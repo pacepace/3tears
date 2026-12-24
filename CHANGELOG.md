@@ -6,6 +6,4861 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.101.0 -- 2026-12-21
+
+### backup: no dump or restore tool is started with a password on its command line
+
+**Fixed (security):** both drivers started `pg_dump`, `pg_dumpall`, `psql`, `ysql_dump`, `ysql_dumpall` and `ysqlsh`
+with the whole connection string, password included, as `--dbname`, so every process on the host could read the
+database password (`ps`, `/proc/<pid>/cmdline`) for as long as a backup, verify or restore ran. Every tool is now
+started with the password taken out of its `--dbname` (a URI's user info or `password` parameter, a key=value
+string's `password` pair) and handed to it as `PGPASSWORD`, which only the tool's own user can read. The password
+libpq uses is the same: the connection string's wins over a `PGPASSWORD` the caller's environment holds, as it did,
+and an empty password hands the tool nothing. A URI is split by libpq's rules, not the general URL grammar, so a
+password holding `?`, `#`, `[` or `]` unencoded is taken out too; the globals dump reads a DSN's database by the same
+rules, and no longer raises `ValueError` on such a password or on an IPv6 host list. New: `threetears.backup.conninfo`
+(`dsn_database`, `without_password`, `URI_SCHEMES`).
+
+**Consumers:** nothing to change. A deployment that already hands the password through `env=` (`PGPASSWORD`) and a
+password-free DSN is unchanged.
+
+### core: a waited-for delta file's states are named in the copy's worker
+
+**Fixed:** when a file a `CopyFollower`'s table waited for arrived (a commit too big to list), the follower found the
+states its keys name on the event loop: one turn held 7.8-11.0 ms for a 200,000-key file on the pool host brooks-nas,
+against the 10 ms bar of `test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns`. A file of 2,000
+keys or more of a table held by file name now has its states found in the copy's worker process, as a keys message's
+are; what the table holds is the same.
+
+**Consumers:** nothing to change.
+
+### enforcement: no lone parenthesised fragment passes unjudged
+
+**Fixed:** a lone parenthesised fragment (`"(SELECT count(*) FROM t)"`, not a statement where it is written) is now
+judged where it is spliced into a statement the walk resolves, where a call runs it, or where it is handed to a call:
+
+- a builder returning one and run as the call's argument (`conn.execute(counted())`) is judged at the call;
+- one handed to a call that neither runs it nor builds a statement from it (`ordered("(SELECT ...)")`, a name bound
+  to one, a builder returning one) is judged at the literal or the call handing it, since the helper splices it
+  from a parameter;
+- a builder returning a local it binds once (`sql = "(SELECT ...)"; return sql`), a statement in every branch, or
+  another builder's statement has a template, so its splice is judged;
+- one run through a call that only carries its text (`conn.execute(text("(SELECT ...)"))`, `text(sub)`,
+  `text(counted())`, `dedent(...)`), or handed as the running call's `sql=` / `query=` / `statement=` keyword, is
+  judged at the call. A bare head run that way (`conn.execute(text("SELECT v FROM t"))`) passed unjudged before, and
+  is now reported as the same head run without the wrapper is.
+
+A FROM item or CTE body that is only an interpolation (`FROM ({sub}) AS d`, `x AS ({helper()})`) was read as bound
+rows, so the read inside it passed in both places. It is now `unknown-predicate` unless the walk reads it as its
+caller's (a parameter, an attribute of one, a `str.join` of pieces, a local built from those, a constant that is
+one format field the running call fills) or as a builder's statement judged where it is written. The walk marks
+those two readings with tokens in the statement's text (`{judged}`, `{caller}`, beside the key's `{pk}`); a template
+whose own field is spelled like one (`"... FROM ({caller}) AS d".format(**parts)`) is read as any other field, so a
+field's name never decides whether its body is judged.
+
+**Consumers:** two repos run this gate in their own `tests/enforcement/test_no_whole_reads.py`. Each was walked at
+its develop head (the heads the other v0.101.0 entries cite; a fresh fetch on 2026-12-23 was refused by the org's
+SSO), with that test's own config, by the walker before this change (`c32f63402^`) and after it; what is new:
+
+- `14-eng-ai-bot` develop `09cf82546`: three new findings, one cause.
+  `src/aibots/hub/datasources/sql_safety.py:602` in `aggregate_over_sql`: `unknown-predicate ({})`, the FROM body of
+  `SELECT ... FROM (\n{body}\n) AS "__whole_result"` spliced from a local bound to a call the walk cannot read
+  (`body = _statement_body(query)`). It carries to its callers as `calls-whole-read aggregate_over_sql` at
+  `src/aibots/hub/datasources/capped_read.py:436` (`summarize_whole_result`) and `whole-call summarize_whole_result`
+  at `src/aibots/hub/datasources/tools.py:944` (`execute_read_query`). The body is the caller's validated warehouse
+  read: splice it from a name the walk reads as the caller's, or declare the read in the repo's ledger. The cited
+  `src/aibots/hub/datasources/datasource_removal.py:134` (`_LIST_WITHOUT_DATASOURCE`) is not reported: it is judged
+  where it is handed to `Fragment(...)` (line 462) and reads no table, only `jsonb_array_elements` over the row being
+  updated; the same site handing a fragment that counts a table is reported. These three are all the gate reports
+  there at 0.101.0, so the relock goes red on them alone.
+- `14-eng-ai-bot-agents` develop `df08319b7`: no new findings (none before, none after). The cited
+  `src/aibots_agents/cluster/yb_ops.py:635` (`SELECT count(*) FROM ({near}) q`) passes: `near` is a local the
+  function binds once to an f-string the walk reads (`SELECT 1 FROM {rel} ORDER BY ... LIMIT {SEARCH_LIMIT}`), so
+  the body is that statement, not an unseen interpolation, and `self.yb.ysql` is not a call the walk runs. The same
+  splice from a local bound to a call the walk cannot read is reported `unknown-predicate q`.
+
+Elsewhere, key a new finding, or bind the text so the walk reads it. A statement spliced from a parameter is judged
+at the caller's literal, so a caller handing a helper a whole-reading fragment is reported there.
+
+### evals: the record switch and the fallback-list names have one home
+
+**Changed:** `threetears.evals.kernel.RECORD_ENV` (`THREETEARS_EVALS_RECORD`, provisional) and
+`threetears.evals.kernel.rerecording()`, the switch's one reading, are new; `threetears.evals.quick.tools.RECORD_ENV`
+re-exports the first, unchanged. A key's fallback-list name is `threetears.evals.providers.wire.fallback_list_variable`,
+and the failover warning names the list that moved the key (`listed=`). The completion client, the quick path's tool
+recordings and the on-ramp ask `rerecording()`; no reader spells either name.
+
+**Consumers:** nothing to change. A script that spells either name can import it instead.
+
+### evals: a spread read decides on floats first, with the same results (#1668)
+
+**Fixed:** `separation_test` and `no_spread_p` built a `Fraction` for every value and every difference before the
+t-test, even for samples whose spread is millions of units in the last place wide. Both now ask floats first: where
+the float spread is past the rounding tolerance plus twelve units in the last place of the largest value (twice the
+most float arithmetic can be off here), the exact read would say "spread" too, so it is skipped. Every other sample
+is read exactly, as before, and every result is the same. `test_looks_run_past_the_plan_lose_its_guarantee[2]`, which
+stalled slow pool runners, takes 40 s where it took 153 s.
+
+**Consumers:** nothing to change.
+
+### evals: spreads of values near 1e300 are read, not raised
+
+**Fixed:** a standard deviation, the t-test's pooled deviation and standard error, a clustered or prediction-powered
+standard error, a pairing correlation, and `variance_components` / `paired_case_variance` squared deviations past the
+float range on values near 1e300: they raised a bare `OverflowError`, or read infinity, and a pairing correlation
+read 0.0. Where the plain form overflows on finite values, each is now read on deviations divided by the largest one
+and multiplied back; every result the plain form reads is unchanged, bit for bit. A quantity itself past the float
+range (a variance of values near 1e160) raises a `ValueError` naming the values' range. Values that are not finite
+read as before.
+
+**Consumers:** nothing to change.
+
+### agent-acl: a member's oldest live membership in a group, read by key
+
+**Added:** `GroupMemberCollection.find_live_membership(group_id, member_type, member_id)` returns the member's oldest
+live membership in the group (by `date_added`, its `id` breaking a tie), or `None`. `group_members` holds no unique
+key over `(group, member)`, so a caller adding a membership idempotently looks for the live row first; this read goes
+through `idx_group_members_reverse` (member_type, member_id) a page at a time, as the loaders read a member's
+memberships, never a scan of the group; agent-acl v002's purpose comment names it, and `test_members_reverse` proves the
+plan. A retired row is never found. Proven on Postgres: none, one, two live rows (the older found whatever the write and id
+order), a tie on `date_added` (the smaller id), a retired row, the member in another group, and an older membership
+elsewhere that must not hide this group's.
+
+**Consumers:** additive. scriob replaces its own SQL look-up in `ensure_group_membership` with it.
+
+### agent-acl: a deployment whose group names are labels runs agent-acl's own migrations
+
+**Added:** `threetears.agent.acl.migrations.register(runner, *, group_names_unique=True)`. A deployment that tells a
+group apart by `group_id` alone, and lets two groups of one scope share a `name` (a label a person reads: "Editors"
+twice in one tenant), registers with `group_names_unique=False`. v001 then creates neither `uq_groups_platform_name`
+nor `uq_groups_customer_name` but two indexes that are not unique in their place, `(name)` and
+`(customer_id, name, group_id)`, and v008 replaces those with live-only `groups_platform_live_by_name` and
+`groups_customer_live_by_name` (it swaps the role name indexes alone), so `get_by_name` and `page_by_customer` read
+their scope's rows alone rather than every tenant's. Every other statement runs as before. v001 and v008 are
+registered under their own names either way, so the ledger is the same: a schema migrated with either setting applies
+nothing under the other, and keeps the group-name indexes it was built with.
+`threetears.agent.acl.l3_tables.register_acl_tables(metadata, *, group_names_unique=True)` takes the setting the
+schema was built with, so a consumer's SQLAlchemy `groups` declares the indexes its database holds; the parity test
+holds the tables to the migrations under both settings.
+
+**Changed:** `GroupCollection.page_by_customer` pages by `(name, group_id)`, not by `name` alone, so a page's end never
+falls between two groups of one name and skips the second. With names unique the order is the one it was.
+`GroupCollection.get_by_name` reads every live row the name names and raises `LookupError` when there are two, rather
+than answer whichever row the database read first; with names unique there is never more than one.
+
+**Changed:** the `groups` keys for keyset reads follow the schema, not the setting: only a read of the catalog
+registers them (`threetears.agent.acl.collections.declare_group_keys_from_the_catalog(conn)`, new). It reads which of
+the two unique group name indexes the schema holds (`pg_indexes`, through any pool or connection with `fetch`) and
+declares from that: both, the name keys `(customer_id, name)` and `(name,)`; neither, none beyond `(group_id,)`, so a
+page past a cursor of a read ordered by the name alone is refused rather than skip the second of two groups named
+alike. A schema holding one of the two and not the other is refused. Every migration run `register` sets up ends with
+it, and says at WARNING when its setting differs from the schema's; `register` itself declares nothing.
+`register_acl_tables` records its setting (`threetears.agent.acl.collections.declare_group_names`, new) and registers
+no key. Importing `collections` now registers `(group_id,)` alone. A process holds one setting: a second declaration
+with the other raises `ValueError` naming both, so a catalog read of a schema built the other way from the process's
+metadata refuses, and `register_acl_tables` refuses a metadata that already declares `groups` the other way, changing
+nothing. `GROUP_NAME_INDEXES` moved from `migrations.v001_create_acl_tables` to `collections`.
+
+**Added:** `threetears.interfaces.keyed.register_table_setting(table, name, value, keys=())` records a table's
+declared setting with the keys it gives the table, refusing another value of the same setting in the process; the
+look and the store are one step under a lock, so two threads declaring conflicting values at once refuse exactly one. It is
+part of `declarations()` / `restore_declarations()`, so a harness putting back each test's declarations puts back a
+setting and its keys together. A test comparing two settings puts back the declarations between them.
+
+**Consumers:** a label deployment resolves a group by `group_id`, never `get_by_name`. A process that serves the acl
+tables without running the migrations calls `await declare_group_keys_from_the_catalog(pool)` at start-up, after it
+builds its metadata: it then holds the keys its schema holds, or is refused when its metadata says the other setting.
+Until a catalog read (a migration run's end, or that call), a process holds no name key, and a keyset read of `groups`
+ordered by name alone (not ending in `group_id`) is refused past its first page; agent-acl's own reads all end in
+`group_id`. Pass `register_acl_tables` the setting the schema was built with.
+
+**Added (core):** `PackageMigrations.after_each_run(body)` declares a body the runner calls at the end of every run
+that leaves the package at its last migration, whether or not the run applied any of its migrations: after the run's
+index repair, under its DDL lock, on its store. A run capped below the package's last migration and a preview call
+none; an exception it raises fails the run. `PackageMigrations.after_each_run_bodies` lists them. agent-acl declares
+its `groups` keys from the catalog this way.
+
+**Changed (interfaces):** `register_table_keys` and `restore_declarations` take the lock `register_table_setting`
+holds, so a table's keys registered while another thread registers a setting's keys are never stored over.
+
+### conversations: a request recorded or answered inside the caller's transaction, and one pending request per key
+
+**Added:** `RequestBroker.record(new, *, within=None)` and `RequestBroker.answer(..., within=None)` take a
+`CallerTransaction` the caller opened. The request's rows, its answer and its settle are written on that
+transaction's connection and commit or roll back with the caller's own rows; the audit events and the listeners'
+events wait for the commit (`after_commit`), so a rolled-back caller announces nothing. A second answer or a
+duplicate key the database refuses there rolls back a savepoint of its own and leaves the caller's transaction
+usable. A request found overdue is expired on the caller's transaction too, so the expiry stands only if the caller
+commits (one that rolls back leaves it to `expire_due`), and a held call is refused `held_in_transaction` (it runs
+once, and its effects could not roll back with the caller).
+
+**Added:** `NewRequest.dedupe_key` (and `ConversationRequest.dedupe_key`). While a request with a key is pending and
+not closed in a tenant, recording another with the same key is refused `duplicate_pending`, with that one in the new
+`RequestRefused.existing_request_id`. The key is freed when the request settles, expires, is withdrawn or is closed.
+Reopening a settled or closed question (`RequestBroker.reopen`, or `revise`) while a newer request holds its key is
+refused `duplicate_pending` the same way, naming the newer one, and changes nothing. A message is never pending, so a
+key on one is refused `dedupe_needs_answer`. `CollectionRequestStore.pending_with_key` finds the request holding a
+key. The stores raise the new `DuplicatePendingError` (a `StaleRequestError`).
+
+**Changed:** `CollectionRequestStore.insert` without `conn` writes the request and its delivery rows in one
+transaction of its own, so a refused row leaves none of them, as `RequestStore.insert` promises.
+
+**Migration:** `conversation_requests` v004 adds the nullable `dedupe_key` column and the partial unique index
+`uq_conv_requests_pending_dedupe`; v005 replaces that index with `uq_conv_requests_unclosed_dedupe` on
+`(customer_id, dedupe_key) WHERE status = 'pending' AND dedupe_key IS NOT NULL AND closed_by IS NULL`, built before
+v004's is dropped, so the rule holds throughout. Every statement is guarded (`IF NOT EXISTS`, `IF EXISTS`); every
+earlier row has no key. `register_requests` registers both and `ConversationRequestsCollection`'s schema declares the
+column and v005's index, so a consumer that registers the request tables gets them on its next migration run.
+
+**Consumers:** nothing to change if you use the shipped stores. A `RequestStore` of your own has two new duties: take
+a keyword `conn` on `insert`, `get`, `replace`, `add_answer` and `answers` (the broker passes it only when its caller
+passes `within`, so a store without it keeps working for every call made without `within`), and raise
+`DuplicatePendingError`, naming the holder, from `insert` and `replace` whenever the write would leave a keyed
+request pending and not closed while another such request holds the key. `MemoryRequestStore` refuses a `conn` with
+`ValueError`: it cannot roll back with a caller.
+
+### enforcement: `index_purposes --write` keeps a generated plan test an index's DDL comment names
+
+**Fixed:** a `--write` run kept a previously generated plan test only while the ledger named it, so it deleted every
+generated test whose index is declared inline (`-- plan_test:` beside its DDL): on develop, seven of
+`tests/integration/test_index_plans_generated.py`'s tests, which the request and waiting-message migrations name. A
+test named either way is now kept.
+
+**Consumers:** nothing to change.
+
+### core, agent-acl, agent-tools, conversations, langgraph, agent-audit: every platform table a consumer declares, as its migrations build it
+
+**Added:** a consumer that holds its database to SQLAlchemy metadata (alembic autogenerate, a schema drift guard)
+had to copy the platform's tables by hand, and the copies lagged every migration (metallm's: 73 differences against
+0.97.0). Each table now has one declaration that builds what its migrations build, held there by a parity test that
+builds the migrations in one schema and the declaration in another and compares the catalogs: columns with their
+types, lengths, nullability, defaults and generation expressions, every constraint by name and definition, every
+index by name and definition (`threetears.core.testing.catalog_parity`, new; the skills and wake parity tests now
+use it too).
+
+- the five access tables: `threetears.agent.acl.l3_tables.register_acl_tables`, with
+  `threetears.agent.tools.namespace_columns.add_tool_columns` for the columns and index the tools platform
+  migrations add to `namespaces`;
+- `folders` and `conversations`: `to_sqlalchemy_table` of their collections' schemas, which now say the whole table.
+  `Column(max_length=)` (new) declares `VARCHAR(n)`, and `TableSchema(checks=)` with `CheckDef` (new) a named
+  `CHECK`; `conversations` declares its lengths, the folder foreign key and both pair checks, `folders` its two
+  unique indexes;
+- `checkpoints` and `checkpoint_writes`: `threetears.langgraph.l3_tables.register_checkpoint_tables`;
+- `audit_events`: `threetears.agent.audit.l3_tables.audit_events_table`;
+- `threetears_tenant_moves` (core's, created by agent-acl's v007): `TENANT_MOVES_SCHEMA.to_sqlalchemy_table`, now held
+  to v007's table by agent-acl's parity test. It needs no factory of its own: the schema already says the whole table.
+
+The langgraph and audit factories take the consumer's `l1_eviction` (no 3tears collection caches their rows). Each
+declaration is the table after its package's held contract step.
+
+**Changed:** a `folders` read by owner ordered by name is now served by `uq_folders_agent_user_name`, so on YugabyteDB it carries
+that index's hint. The no-whole-reads walk reads an SQLAlchemy index's `postgresql_where=text(...)` and accepts a
+stamped table's partial key written `col IS NOT NULL AND NOT gone`.
+
+**Consumers:** register these in place of hand-written copies; a consumer still on the pre-contract schema
+(`held_contract=False`) holds the indexes the contract step drops beside them until it applies the step.
+
+### models: DeepSeek's native tool-call block is a written call
+
+**Added.** `threetears.models.written_tool_calls` reads DeepSeek's native block, `<｜tool▁calls▁begin｜>` holding
+`<｜tool▁call▁begin｜>` calls, in both bodies: V3 `function<｜tool▁sep｜>NAME` then fenced JSON, and V3.1
+`NAME<｜tool▁sep｜>{json}`. Two rows join `WRITTEN_CALL_OPENERS`, so the detector, the stripper, the parser and a
+model's stream hold (`recover_written_tool_calls`) all know it; an unclosed block or call runs to the end. Arguments
+must be a JSON object: a call whose name or arguments cannot be read without guessing is no call, and is still
+stripped (#1644). A host that kept its own DeepSeek parser can delete it.
+
+### models: a model can cut written-call markup it cannot promote
+
+**Added.** `drop_unpromoted_written_calls` (a `create_chat_model` argument and a field on the OpenAI, Anthropic,
+OpenRouter and Claude subscription models, beside `recover_written_tool_calls`): with recovery on, written-call markup
+that is not promoted (a call to a tool that was not bound, or markup echoed beside a call the model made) is cut from
+the stream and from the finished reply, rather than released as written. `promote_written_tool_calls` takes it as
+`drop_unpromoted=`. For a host whose reader must never see call syntax; with it, the host needs no stream filter of
+its own (#1644). Off by default: nothing changes for a consumer that does not set it.
+
+### models, langgraph: a cut written call keeps its paragraph break and still reaches the middleware's reply
+
+**Fixed.** A stream that cut written-call markup lost the blank line around it: `"A.\n<call>\n<call>\nB."` streamed as
+`"A.\nB."` while the finished reply read `"A.\n\nB."`. The stream filter now cuts the held text as
+`strip_written_tool_calls` cuts the whole reply, and holds trailing whitespace back until the text after it comes, so
+the streamed and the finished reply agree, the promoted case included (`"Working it out.\n\n<invoke ...>"` now streams
+`"Working it out."`, not `"Working it out.\n\n"`). Whitespace that goes out with the text after it rides that chunk:
+`"2 <"` then `" 3"` streams `"2"`, `" < 3"`.
+
+**Fixed.** With `drop_unpromoted_written_calls`, a reply that was only a call that cannot run (to a tool that was not
+bound, or a tag cut off) came back empty, so `WrittenToolCallMiddleware` saw no markup and ended the turn on nothing,
+never reaching its corrective rounds or `fallback_text`; a reply with prose before such a call ended on the prose
+alone ("Sure."), promising an action that never came. A reply whose unrunnable calls were cut now carries
+`response_metadata["written_calls_dropped"]` (`threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), the
+names the cut calls were written under (empty when none could be read), prose left or not, streamed or finished. It
+is not set for markup echoed beside a call the model made, whose call runs. The middleware handles a flagged reply as
+a written call that cannot run: its corrective rounds, then at the cap the reply's prose followed by a blank line and
+`fallback_text` (`fallback_text` alone when no prose is left). An unflagged capped reply still keeps its prose alone.
+
+**Fixed.** `WrittenToolCallMiddleware`'s capped reply reached only the saved thread: it swapped the reply in state
+after the model step, so a live stream carried the model's own tokens alone (`"Reading."`) while the thread saved
+`"Reading.\n\n<fallback_text>"`. The cap now happens in `wrap_model_call`. It hears what the step's own model run
+streamed (a callback handler set for that call alone, reading each chunk's text, so a list-content token from Anthropic
+with tools or the Responses API counts, and keyed by run, so another middleware's model call in the same step does
+not), and what the capped reply adds to that, compared as the stripper reads the stream, runs through the model chain
+as a one-message stand-in model: the mechanism `ToolLoopBudgetMiddleware` uses for its fallback (the stand-in now lives
+in `threetears.langgraph._said_text` and both use it). A reply the model cut is saved as its prose streamed (a leading
+line break or a run of blank lines kept), then the fallback, so the streamed tokens, a stream's end content and the
+saved reply agree. Where the markup itself streamed (no `drop_unpromoted_written_calls`), the fallback streams after
+it. If the stand-in's call fails, the failure is logged by class and status only (never its text), and the capped
+reply is saved unstreamed, as the budget's fallback does. One limit: under LangGraph's `stream_mode="messages"`, which sends a run that
+did not stream as one whole message, a model that never streams shows the capped reply's prose twice; `astream_events`
+shows it once.
+
+**Added.** `threetears.models.written_tool_calls.log_dropped`, beside `log_promoted`: every cut of a written call that
+cannot run, streamed or finished, logs the cut calls' names and count, at WARNING when the reply made no call of its
+own and at INFO for an echo beside one. The finished path's bare INFO line is gone.
+
+**Fixed.** `strip_written_tool_calls` left an opening tag the reply ended inside (`<invoke name="look_u`, before its
+`>`) in place, though `has_written_tool_call` detects it; it now cuts it, so `drop_unpromoted_written_calls` never
+shows one.
+
+**Fixed.** `strip_written_tool_calls` closed up three or more line breaks to one blank line only in LF; a CRLF reply
+kept `"A.\r\n\r\n\r\nB."`. Both now close up the same way, in the run's own line breaks (`"A.\r\n\r\nB."`), streamed
+or finished.
+
+**Fixed.** `strip_written_tool_calls` cut a call from inside a line and left the spaces on both sides:
+`"Reading <call> now."` gave `"Reading  now."` on a finished reply, and, once the stream agreed with the finished
+reply (above), on a streamed one too, where the stream had hidden it. A cut
+inside a line now rejoins with one space (none when neither side had whitespace), and a cut across lines keeps the
+line breaks around it and drops the spaces beside them (`"A. <call>\nB."` gives `"A.\nB."`), in every syntax,
+DeepSeek's native block included.
+
+**Consumer note.** A host with `drop_unpromoted_written_calls` on and `WrittenToolCallMiddleware` in its agent needs
+no change: the corrective rounds and `fallback_text` now come instead of an empty reply or a bare "Sure.", and with
+`max_corrections=0` the turn ends at once on the prose and `fallback_text`. A host that reads the cut reply itself
+checks `WRITTEN_CALLS_DROPPED in message.response_metadata` to tell "the model wrote a call that did not run" from an
+answer. A test that pinned the streamed chunks of a reply with markup sees the blank line before the markup gone and
+trailing whitespace moved to the next chunk; the summed text is unchanged where no markup is cut.
+
+### models, interfaces, evals: every chat model sends what the model takes, learned from the provider
+
+**Added.** Every chat model `threetears.models` builds over HTTP (Anthropic with an API key, OpenAI and compatible
+endpoints, chat completions and the Responses API alike, OpenRouter) sends each request body as the model takes it, and answers a refusal it recognises with one
+resend per setting. No model is named anywhere: the facts come from what the provider publishes and what its 400s
+say, kept per (provider, endpoint, model) for the process. A forced tool call goes as `auto`, thinking disabled goes
+as adaptive on a model that cannot turn it off, a refused sampling parameter (`top_p`, `top_k`, `seed`, or any the
+provider names) is dropped, the output cap is lowered to the model's, and a replayed thinking block bound to another
+conversation gets `thinking.block_binding.prefix_mismatch_behavior: drop_block` under the
+`thinking-binding-controls-2026-08-01` beta (on OpenRouter, which has no binding parameter, the replayed reasoning is
+left out). This is what made every Claude Sonnet 5.5 and 5.6 tool turn fail. Owner ruling 2026-12-22 in
+`.prawduct/owner-rulings.md`.
+
+- One read of what is known of a model: `threetears.models.request_facts(provider, model)` (the same function as
+  `threetears.interfaces.negotiation.request_facts`). The evals client reads the same layers in the same order for its
+  completions, its tool turns and its pre-send check, with its catalogue's own lessons beside the process's, so a
+  budget a completion learned the model refuses is refused before the next tool turn sends it. Highest first: a deployment's
+  `CapabilityOverride`, what refusals taught this process, what the provider published. A static capability row
+  decides nothing a request carries, its `max_output_tokens` included: it describes the model for whoever reads the
+  registry. The evals client and every chat model read in this one order.
+- interfaces: the negotiation moved here from `threetears.evals.negotiation`, stdlib only, and gained
+  `BodyNegotiation`, `PreparedBody`, `closest_effort`, `request_facts`, `declared_facts`, `DeclaredFacts`,
+  `set_declared_facts_source` (which `threetears.models` sets on import, over any source set before it),
+  `endpoint_provider`, `shared_learned_settings`, `negotiate(..., override=)`,
+  `LearnedSettings.forget`, the `tool_choice`, `parameter` and `thinking_binding` refusals and their readers in the
+  Anthropic, OpenAI and router shapes, and `SettingFacts.refused_parameters`, `forced_tool_choice`,
+  `thinking_binding`, `thinking_binding_beta`.
+- models: `load_published_request_facts("anthropic", api_key=...)` reads the Models API and
+  `load_published_request_facts("openrouter")` OpenRouter's model list. The Models API's `max_tokens` is now read as
+  the model's `max_output_tokens`.
+- models: a learned fact lasts for the process. A host clears one with
+  `threetears.interfaces.negotiation.shared_learned_settings().forget(provider, model)`. Learning a fact nothing
+  declared logs at INFO; a refusal that contradicts a deployment's override or a published fact logs at WARNING.
+  A router catalogue states only what no endpoint takes, so a refusal of a parameter it lists logs at INFO. A call
+  that reaches `MAX_RESENDS` (4) keeps what its resends proved before the refusal is raised, so a model refusing more
+  settings than one call answers is sent right within a few calls.
+- models: each endpoint keeps its own facts. A model on Anthropic's or OpenAI's own API is keyed `anthropic` /
+  `openai`; on any other base URL, `anthropic@<host>` / `openai@<host>`, and what a provider publishes applies to its
+  own API only.
+- models: a Claude model built with no `max_tokens` takes the model's published or learned output cap instead of
+  `ChatAnthropic`'s value (its model profile's cap, or 4,096 for a model it has no profile of), at build time and at
+  each request that names no cap. A cap passed at build, bound, or passed with the call is the caller's.
+- models: a key pool reserves a call that names no `max_tokens` at the output cap its requests read
+  (`request_facts`, under the key the request goes under: a deployment's override, a learned cap, what the provider
+  published, OpenRouter's `top_provider.max_completion_tokens` among them), and at the static row's
+  `max_output_tokens` only where none of those knows one. With the rows' new caps a pooled Claude call that names no
+  cap reserves up to 128,000 output tokens where nothing else is known. `deepseek/deepseek-v4-flash`, whose row
+  states no cap and for which OpenRouter's list publishes none today, still raises `NoOutputLimitError` on a pooled
+  call that names no `max_tokens`: pass one, or set a `CapabilityOverride(max_output_tokens=...)`.
+- models: registering a static entry (`register_capabilities`, `register_capabilities_batch`,
+  `register_model_capabilities_bulk`) that sets `accepts_temperature`, `reasoning_*` or `structured_output` logs a
+  WARNING once a model per process, naming the fields: no request reads them there, and a `CapabilityOverride` is
+  what does.
+- interfaces: a refusal of what carries a request's context (`previous_response_id`, `conversation`, `prompt`,
+  `stop_sequences`, `stop`) is raised as it came, never answered by sending the request without it. Thinking the
+  negotiation turns on (for a model that cannot turn it off, or to carry a block binding) sends a forced
+  `tool_choice` as `auto`, since the API takes no forced tool call beside thinking; a caller's own thinking keeps
+  the choice it asked.
+- models: the Anthropic rows' `max_output_tokens` are langchain-anthropic 1.7.5's profile caps: 64,000 for
+  `claude-haiku-4-5-20251001` (was 8,192), 128,000 for `claude-opus-4-8`, `claude-sonnet-5` and `claude-sonnet-4-6`
+  (were 64,000). A test holds every Anthropic row with a profile to it.
+- models: the request-facts module is `threetears.models.provider_facts` (`threetears.models.request_facts` is the
+  function). langchain-openai's floor is 1.6.7, the release its private client builders are verified against.
+- models: no static row states `accepts_temperature`, `reasoning_*` or `structured_output` any more (the Anthropic,
+  OpenAI and OpenRouter rows all carried some), and `deepseek/deepseek-v4-flash` lost its guessed 8,192 output cap,
+  which OpenRouter does not publish. Prices, context windows and the other facts stay.
+- models: an OpenAI model built with no HTTP client gets the clients LangChain itself would build (its TCP keepalive
+  socket options, its proxy-environment rule, a proxied pair for `openai_proxy` or `OPENAI_PROXY`), built by
+  LangChain's own builders, with the negotiation's auth flow attached.
+- evals: the per-model facts table (`_DECLARED_FACTS`) is gone. The client reads `request_facts`, so a tool turn
+  refuses a setting before sending it only when a deployment, the provider or a refusal said the model takes none.
+  `threetears.evals.negotiation` keeps its names; `SettingFacts`, `SettingRefusal` and `RefusedSetting` grew.
+- The Claude CLI subscription route builds its own requests and is not negotiated.
+
+**Consumer note.** What a host must do:
+
+- Call `threetears.models.load_published_request_facts("anthropic", api_key=key)` and
+  `load_published_request_facts("openrouter")` at startup and again daily. Without it the first request to each
+  model is sent as asked and corrected only by the provider's refusal.
+- Read `threetears.models.request_facts(provider, model)` before forcing a tool call: when `forced_tool_choice` is
+  `False` the model takes none, and a forced call is sent as `auto`.
+- Know what is sent unnegotiated: an OpenAI model's own `http_client` / `http_async_client` that carries an auth of
+  its own, and every Claude CLI subscription model. OpenAI's Responses API is negotiated (`max_output_tokens`,
+  `reasoning.effort`, `text.format`, `tool_choice`, `temperature`, `top_p` and the other top-level parameters); a
+  Responses request that continues a stored one (`previous_response_id`) is negotiated on what it sends, not on what
+  the stored response carried.
+- An evals host without `threetears.models` registers a declared-facts source of its own
+  (`threetears.interfaces.negotiation.set_declared_facts_source`), or knows nothing of a model before its first
+  refusal; its tool turns negotiate nothing, so a setting the model refuses there comes back as the provider's 400.
+- A match over `RefusedSetting` handles `tool_choice`, `parameter` and `thinking_binding`. Code that read a static
+  row's `accepts_temperature`, `reasoning_*` or `structured_output` reads `request_facts` instead.
+- A client of its own that calls `threetears.interfaces.negotiation.negotiate` gets back a
+  `threetears.interfaces.negotiation.Negotiated`: its `reply`, the `wire` settings the served request carried (its
+  `temperature` among them), the `notes` on what moved and the `refusals` it answered. It reports `wire` as its
+  completion's settings; it has no `sent_settings`, which only the evals `Negotiated` (a subclass, from
+  `threetears.evals.negotiation`) adds. An evals host keeps importing `Negotiated` from `threetears.evals.negotiation`
+  and changes nothing.
+
+**Consumers checked** (2026-12-23, each fetched and read at its default branch's remote head: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `scriob` develop f992ef287, `samhla` main 57b4bb06c, `metallm` develop
+a33e9caee, `discodon` develop 4d1932d32; first read on 2026-12-22 in sibling checkouts behind those heads, and every
+verdict below held at the heads; nothing in them was changed):
+
+- `14-eng-ai-bot`: `src/aibots/gateway/model_capabilities.py` `register_configured_rows` (called by
+  `register_configured_models`) registers each configured model's record twice, in one `register_capabilities_batch`:
+  over the built-in row as a static entry (`capabilities_from_row`), and, through `configured_override`, every field it
+  sets that a `CapabilityOverride` has (`max_output_tokens` and the request fields among them) as the model's override.
+  That override now ranks first for every request the model sends, above what refusals teach and what the provider
+  publishes. A `null` in the record is left out of it, so the published or learned fact answers there, and no longer
+  the built-in row. Its static entries carry the same request fields, so the process logs the static-entry WARNING once
+  a configured model; leaving them out of `capabilities_from_row` quiets it and changes nothing a request sends.
+  `gateway/provider_pool.py` builds Anthropic models with no `max_tokens` (they take the model's cap where one is
+  known, where they had 4,096) and OpenAI and OpenRouter models with no client of their own.
+- `14-eng-ai-bot-agents`: passes `max_tokens` from its config to every model; builds no OpenAI model with a client of
+  its own; reads no request field from the registry.
+- `14-eng-ai-bot-agent-admin` and `14-eng-ai-bot-agent-reports`: build no chat model (admin imports only
+  `threetears.models.DEFAULT_FAST_MODEL`; reports imports nothing of `threetears.models`), so nothing here reaches them.
+  Neither is checked out beside this one and the `gh` token is refused for `bluelabsio`; both were read through a
+  shallow clone over SSH.
+- `scriob`: passes its own `max_tokens` (`SCRIOB_CHAT_MODEL_MAX_TOKENS`, default 4096) through `create_chat_model`;
+  reads no request field; builds no OpenAI client of its own.
+- `samhla`: passes its own cap (`CHAT_MAX_OUTPUT_TOKENS`) through `create_chat_model`; reads no request field.
+- metallm (`api/src`): reads none of the removed fields. Its `model_capability_overrides` table, loaded by
+  `services/capability_overrides.py` `load_capability_overrides` and set by the admin `set_capability_override`
+  route (`PUT /{model_id}/capability-override`), registers `CapabilityOverride`s, so an admin's `max_output_tokens`
+  there is now the cap a request is lowered to, and the cap a model built with no `max_tokens` is sent with. It binds
+  `llm_max_completion_tokens` only when it is above 0; at its default 0 its Claude models are built with no cap and
+  take the model's own (published, learned or overridden), up to 128,000, where `ChatAnthropic` gave them its
+  profile's cap or 4,096. It gains the default-client swap and the resends.
+- `discodon` (an evals host): builds tool turns on the evals `Model` (`Model.turn_session`, in
+  `discodon/evals/completion_clients.py`) and imports `threetears.models` (`discodon/llm/connections.py`), so its process
+  has the declared-facts source; it reads its facts from the Models API only once it calls
+  `load_published_request_facts`.
+
+### core: a takeover no longer drops an edit saved at a stale trailer's own number
+
+**Fixed.** `OpLogTail` decided "committed" from the `Op-Seq` number alone, with the stale-trailer verdict kept only
+in memory. When an op-log was made again (a memory-only broker restarted, a stream deleted: it numbers from 1)
+behind a history whose newest trailer was `Op-Seq: N`, its first N saved edits reused those numbers. A process
+taking the repository over read "trailer N, log head N" as committed, put the folder back as HEAD has it and
+replayed nothing: the edits were gone, with no error, and the sweep committed nothing. In the same process, any
+commit outside the folder (it moves HEAD) cleared the verdict, with the same loss at the next save.
+
+Each commit under a tail's folder now also carries `Op-Seq-Hash: <digest>`, a digest of the id and bytes of the op
+its `Op-Seq` names; the trailer counts only while the log holds that op at that number. A trailer from before the
+digest (`Op-Seq` alone) is judged by time: when the stream stored the op at its number more than 60 seconds after
+that commit's committer time, the commit cannot hold it and the trailer is stale. Both are read from git and the
+log on every read, so every process, a takeover's included, reaches the same verdict. A log made again (empty,
+short of the trailer, or holding other ops at its number) reads as stale and is replayed whole, never refused;
+only a log that kept its numbering past a purge of the op the trailer names raises (`GitStoreError`, or the
+`OpLogError` `OpLog.replay` raises for a start it purged).
+
+**Added (nats):** `OpRecord.stored_at`: when the stream stored the op, by the broker's clock (JetStream's message
+timestamp, the same on every replay), set by `OpLog.replay`; `None` by default, for a record built by hand.
+
+**Consumers:** nothing to change; `Op-Seq` and `committed_seq_from` are unchanged, and a commit gains one trailer
+line. An op-log that does not stamp its records (`stored_at` left `None`) keeps the number rule for a bare trailer:
+stale only while it is ahead of the log, so a restart in that window can still lose an edit saved at the stale
+number, until the first commit under the folder. The time rule assumes the broker's clock runs no more than 60
+seconds ahead of the committing process's; a skew past that reads a current bare trailer as stale and replays its
+ops onto the HEAD that holds them. Edits made again up to the trailer's number within 60 seconds of its commit fall
+back to the number rule. The log must keep the op the newest trailer names: a stream purged up to and including
+that op, its numbering kept, now raises where it used to replay; a trim must never pass it. The sweep logs such a
+folder (`git_store.safety_commit.failed`) and goes on to the others. To recover, delete the stream: `OpLog.open`
+makes it again, it reads as a log made again, and the ops it still held are lost. One commit touching the folders of two pending
+tails was already refused ("commit them apart") when their `Op-Seq` values differed; it is now refused also when
+the two numbers match, since their digests differ.
+
+### core: the sweep's hand-edit warning test runs the sweep itself
+
+**Fixed (tests).** `test_status_lists_hand_edits_and_the_sweep_warns_about_old_ones` polled for the sweep loop's
+`git_store.dirty` warning for two seconds against a file written that instant with `safety_idle=0`, so the verdict
+turned on the host's speed and on the file clock against the process clock; it failed on slow pool hosts. It now
+runs `GitRepo.sweep()` once, with the old edit's time set an hour before its own mtime and a fresh edit inside the
+window, and asserts which path is warned about; `test_a_listener_can_tell_the_sweeps_commits_from_an_intents` runs
+`GitRepo.sweep()` too. `.testament.toml` keeps the hand-edit cutoff's clock live at `GitRepo.sweep`, where it is
+now read. Nothing for a consumer to do.
+
+### core: a commit listener can tell the sweep's commits from a caller's
+
+**Added.** `CommitResult.swept`: `True` on a commit the git store's own sweep made (saved edits left idle past
+`safety_idle`), `False` on every commit a caller asked for. A host that meters its users' commits from
+`on_committed` counts an intent once and can now leave the sweep's commit of the same edits out, or count it apart.
+A forwarded commit is always a caller's, so the wire format is unchanged. `GitRepo.sweep()` runs the sweep's pass
+once, now, on the writer, and returns the commits it made: for a host that opened a repository its last writer left
+with saved edits. Nothing for a consumer to do.
+
+### interfaces, object-store, agent-tools: a signed URL a client uploads a file to
+
+**Added:** `threetears.interfaces.media.PresignedUploadStore`, a runtime-checkable Protocol for a store that can sign an
+upload: `presigned_put_url(key, *, content_type, size_bytes, expires_in=300, tagging=None) -> PresignedUpload`. It is
+separate from `ObjectStore`, so no existing implementer or fake changes. `threetears.interfaces.media.PresignedUpload` is
+a frozen dataclass of the signed `url` (left out of its repr) and `headers: Mapping[str, str]`, the headers the
+signature binds, named as the store's backend names them. The store builds them because only it knows what it signed:
+an Azure or GCS store returns its own (`x-ms-blob-type`, `x-goog-*`), and no caller adds S3's. `S3ObjectStore`
+implements it, signing `ContentType`, `ContentLength` and (when given) `Tagging` and returning `Content-Type`,
+`Content-Length` and `x-amz-tagging`, so S3 refuses an upload of another size or type, or one that leaves the tag out.
+It signs on the same worker thread and kept client as `presigned_get_url`, and raises `ValueError` outside S3's own
+limits (1 byte to 5 GiB, 1 second to 7 days). `EncryptedObjectStore` and `FilesystemObjectStore` do not implement it (an
+upload straight to the backend would skip the encryption; a filesystem has nothing to sign).
+
+`threetears.agent.tools.upload`: `presign_upload(filename=, content_type=, size_bytes=, expires_in=, tagging=)` reads
+the store and the verified customer off the call scope, builds the key under the new
+`threetears.interfaces.media.PENDING_UPLOADS_CATEGORY` (`pending-uploads`) and returns a frozen `UploadTicket`
+(`object_key`, `url`, the store's `PresignedUpload.headers` copied unchanged as the exact headers the client sends, an
+aware-UTC `expires_at`). `require_own_upload(key)` refuses any key that is not one of that customer's pending uploads,
+and logs why without the key. Both fail closed with
+`UploadError`, which never carries the URL. `threetears.agent.tools.call_scope` gains `owning_scope_label(context)`, the
+scope label `produce` already used, now shared.
+
+`threetears.interfaces.media.object_key_category(key)` answers the category of a key `build_object_key` made, or `None` for
+one it could not have made, so one module owns the key layout.
+
+**Changed:** `stream_result_to_object_store` raises `ProduceObjectError` for the category `pending-uploads`, so a
+produced object can't pass as a client's upload. Nothing in the Hub, the SDK or the survey product uses that name.
+
+**Consumers:** nothing to change; neither metallm nor scriob calls `presigned_put_url`. A host implementing
+`PresignedUploadStore` for another backend returns a `PresignedUpload` carrying that backend's headers. To take
+uploads, wire an `S3ObjectStore` (not an `EncryptedObjectStore`) into the tool pod. An upload is temporary: it is in no catalog, and its URL can replace it, even just after it expires. The tool that accepts one
+copies it through `stream_result_to_object_store`, returns that handle and deletes the upload. Uploads nobody accepts are
+the host's to remove, by its orphan sweep or a bucket lifecycle rule on the signed tag. An upload from a browser needs a
+CORS rule on the bucket allowing `PUT` from the page's origin with `Content-Type` (and `x-amz-tagging` when a tag is
+signed). On AWS a tagged upload also needs `s3:PutObjectTagging`. Signing checks neither, so without them the pod logs a
+signed upload and the browser's is refused.
+
+### enforcement: the no-whole-reads gate lets a table bounded by one partition read whole, and prints each read
+
+**Added:** `NoWholeReadsConfig.partition_bounds`, a table onto
+`threetears.enforcement.no_whole_reads.PartitionBound(partition=..., reason=...)`: a table that holds one partition's
+derived rows alone, rebuilt from that partition's source (one story's index). A read of a declared table of any of
+these kinds passes: `whole-select`, `whole-aggregate`, `whole-delete`, `whole-update`, `non-key-where`,
+`unbound-where`, `unknown-schema` (a filtered read of a declared table with no key) and `unknown-predicate` (a
+predicate interpolated at run time); `truncate`, `whole-maintenance`, `whole-copy-out` and `unkeyed-sort` (a keyset
+listing's sort column with no index fitting it) are judged as before. So does a call into a function whose every
+whole read is one, and a `whole-call` (`rebuild()`) reaching only such functions, or rebuilds of them. The bound is
+applied per relation inside the SQL judge: a declared table counts as read by key, so a join of it to another table's
+whole read (`FROM entities e JOIN accounts a ON a.owner = e.name`, `FROM entities, accounts`) still reports that
+table, and a join from it by the other table's key passes. Every read the bound is what lets through is printed and
+warned on each run, `partition-bound <partition> <path>:<line> in <function>: <kind> <table> -- <reason>`; one an
+exemption or a declaration already accepts is printed by that alone. A read of any table not declared is judged as
+before. A bound with a reason under 30 characters
+(`partition-bound-no-reason`), no partition (`partition-bound-no-partition`), on a table no declaration the gate
+reads creates (`partition-bound-unknown-table`), or that no whole read goes through (`partition-bound-unused`) is a
+finding, and lets nothing through.
+
+**Changed:** the relations an `UPDATE ... FROM` or a `DELETE ... USING` names beside its target are judged as reads,
+as a `SELECT`'s relations are (owner ruling 2026-12-23): one read by no key of its own and no join to a keyed relation
+(`non-key-where`, `unbound-where`, `whole-select` with no `WHERE`, `unknown-predicate` beside a bare interpolation) is
+reported, whether the target is keyed or not; one joined by its key to a keyed relation passes, and bound arrays
+(`FROM unnest($1::uuid[]) AS u(id)`, several arrays alike) read no table. A `SET`'s `IS DISTINCT FROM` names no
+relation. In a write, a derived table or a CTE's body, an unqualified column-to-column condition (`WHERE tid =
+aid`) now joins that level's own relations, as it already did at a statement's top level and as an `ON` does; before,
+it counted every relation there as read by key, as if compared with an outer row. It binds an outer row's column only
+in a subquery that has one (in a predicate, a select list, an expression such as `IS DISTINCT FROM (SELECT ...)`, or
+a `LATERAL` item), over one relation. One declared key compared with another (`({_key_row(t, key)}) =
+({_key_row(k, key)})`, each side a key list the code qualifies inside its own interpolation, so the walk reads both as
+`{pk}`) joins a level of exactly two relations by their keys: a relation's key equal to itself is no condition, so the
+two sides are those two relations', and a staged change set or bound rows on one side key the other. Over three or more
+relations it cannot say which two it joins, so it joins none and keys none: a third relation joined to the stage only
+by a column that is not its key (`DELETE FROM t USING stage s, lookup o WHERE ({pk}) = ({pk}) AND o.label = s.label`)
+is reported, and so is the target. A `WITH` whose CTEs are followed by an
+`INSERT INTO`, `UPDATE ... SET` or `DELETE FROM` and no `SELECT` (`WITH gone AS (DELETE FROM t WHERE id = $1
+RETURNING tid) DELETE FROM u WHERE owner = $2`) is SQL, judged as any write is, its CTE's write included; before,
+only a `WITH` holding a `SELECT ... FROM` was taken for SQL, so neither write was judged. The write's words must be
+upper case, as a statement's verb is, so prose stays prose. A query written in parentheses with more after them (`(SELECT ...) UNION
+(SELECT ...)`, `(SELECT ...) ORDER BY k LIMIT 9`), or handed straight to a call running it (`execute("((SELECT
+...))")`), is SQL the gate judges and the use-the-helper rule shapes; before, it was taken for text and nothing in it
+was judged. One parenthesised group alone, not run where it is written, stays a fragment (a scalar subquery, a derived
+table's body) judged in the statement that splices it in. 3tears' own `ScopeEpochs._read_changed` writes its legs'
+columns as named (`"pending"`, `"epoch"`, `"scope"`), the same statement, so the gate reads each leg's key and index. A `CREATE VIRTUAL TABLE ... USING vec0(...)` (sqlite-vec) declares a table
+keyed by its `PRIMARY KEY` column or its `rowid`; its reads were `unknown-schema`. A raw statement interpolating a
+loop name that `declared_parameters` declares (`for table in self._tables`, declared as `<function>.table`) is
+judged once per declared table, as that option's documentation says, not as written with its relation unknown.
+
+**Fixed (#1653):** a Python module's DDL strings are replayed in source order, whatever their nesting, so a
+module-level `DROP INDEX` written after a migration function's `CREATE INDEX` drops it. A migration's downgrade (a
+function named `downgrade`, or one registered with `@<registry>.downgrade(n)`) is not replayed, so its `DROP` of
+what the upgrade creates does not drop it from the schema the gate judges against. A column's inline
+`REFERENCES` is a foreign key, named `<table>_<column>_fkey` (or by its `CONSTRAINT` name), so an `fk:` purpose
+naming one is no longer `index-fk-unknown`.
+
+**Consumers:** nothing to change in the two repos that run this gate: `14-eng-ai-bot` develop `09cf82546` and
+`14-eng-ai-bot-agents` develop `df08319b7`, walked with their own test configs, report nothing from this entry. Before
+the declared-key join above, `14-eng-ai-bot` reported its staged Arrow delete, `src/aibots/hub/broker/proxy.py:3694`
+(`_stage_rows`, `unknown-schema {}`: `DELETE FROM {table} USING (SELECT DISTINCT ... FROM "L3Rows") AS "L3Keys"
+WHERE ({_key_row(request.table, key)}) = ({_key_row(_KEYS_ALIAS, key)})`, the CTE emptying its declared transient
+stage), and its caller `:3918` (`_copy_rows`, `calls-whole-read _stage_rows`); the unqualified-condition change read
+that key match as a condition on the target alone. The delete reads the target by its key, so the repo changes
+nothing. The `WITH` ending in a write changes nothing there either: no source module in 3tears, `14-eng-ai-bot` or
+`14-eng-ai-bot-agents` writes one, and each gate's findings are the same with it (3tears 0, `14-eng-ai-bot` 3, all
+from the no-lone-fragment entry, `14-eng-ai-bot-agents` 0). A repo whose tables each hold one partition's derived
+rows (scriob's engine index)
+declares them in `partition_bounds` with the reason; an index declared on a table only through a module-level
+`DROP INDEX` after a function's `CREATE INDEX` is now dropped, as the database drops it; a downgrade's DDL is no
+longer replayed. A repo declaring a bound sees a join of the bounded table to another table read by no key reported,
+naming the other table. A repo may see new findings on an `UPDATE ... FROM` or a `DELETE ... USING` whose source
+table is read by no key: key it (join it on its key to the keyed target, or to bound rows such as
+`unnest($1::uuid[])`), or, for a whole read by nature (a schema change's dedup before a unique index), take the
+exemption or `whole_read` declaration the same read as a `SELECT` would take. A write, derived table or CTE body whose only
+narrowing is an unqualified column-to-column condition (`DELETE FROM t USING a WHERE tid = aid`, `DELETE FROM t WHERE
+id = parent_id`) is now reported: qualify the columns and bind the key. A statement opening with a parenthesised
+query and more after it, or run as written, is judged for the first time, and its whole reads are reported as any
+statement's are.
+
+### agent-audit: a tenant's own name is allowed in its create and rename audit details
+
+**Changed.** `tenant.create` and `tenant.rename` may carry `name` in their details: a tenant's name is an
+admin-chosen organization name beside its tenant id, no person's. No other tenant event gets it (`tenant.member.*`,
+`tenant.suspend` still refuse a `name`). A host may now write it; nothing else changes for a consumer.
+
+### core: the L1 ledger's thread holds no store
+
+**Fixed.** `L1Ledger`'s thread kept the last hand-off it settled bound while it waited for the next one, and a write
+hand-off names its store, so a `SQLiteBackend` its owner dropped stayed alive, its connection open, until another
+store handed off or the next measure (#1640). The thread now drops it after every pass. Nothing for a consumer to do.
+
+### core: a BigQuery dataset as an L3
+
+**Added:** `threetears.core.backends.BigQueryL3Backend` (the `bigquery` extra), opened by
+`l3_store("bigquery://<project>/<dataset>[?location=<location>]")`: the tables of one BigQuery dataset behind the
+durable-store seams, held to the contract suite the Postgres and SQLite stores keep. It creates a registered table
+or checks the stored one (a nullable or defaulted column is added; any other difference raises
+`BigQueryStoreFormatError`), enforces the primary key, unique constraints, unique indexes and declared `NOT NULL`
+itself, raises the `asyncpg` exceptions Postgres raises, runs a caller's transaction as a BigQuery session, and
+rewrites raw statements written for Postgres. Every statement is a job of seconds and a table has one writer at a
+time (docs/adoption/core-bigquery.md).
+
+**Consumers:** nothing to change. A host whose durable data is in BigQuery installs `3tears-core[bigquery]` and
+names the dataset in its L3 URL.
+
+### core: a store reads and deletes the rows a filter names, and reads the rows nearest a vector
+
+**Added:** `threetears.core.backends.row_filter.RowFilter` (and `Membership`): the rows of one table that meet
+every condition given (a value held, one of several, none of several, not null, a pattern, an age, a membership in
+another table). Three optional store contracts take it, and none takes SQL:
+`FilteredReadingStore.fetch_where` (paged in key order, or the newest by a column),
+`FilterDeletingStore.delete_where` (one filter or several, in one transaction; a filter with no condition is
+refused) and `NearestReadingStore.fetch_nearest` (the rows nearest a vector by cosine or euclidean distance, each
+with its distance; refused unless the filter pins a column and the table declares a vector index of the column).
+The Postgres, SQLite and BigQuery stores keep the first two and Postgres and BigQuery the third, each held to one
+contract suite (`packages/core/tests/filtered_contract.py`). The no-whole-reads gate passes one new reviewed
+shape: the Postgres store's nearest read, after the check that refuses an unpinned filter and an undeclared index
+(docs/adoption/core-sqlite.md#rows-by-a-filter).
+
+**Consumers:** nothing to change. A host that wrote SQL for such a read or delete can name the rows in a
+`RowFilter` instead and run on any of the three stores. The keyed helpers stay Postgres only.
+
+### core: a calendar date and a float are column types
+
+**Added:** `DATE_TYPE` and `FLOAT_TYPE` in `threetears.core.collections.schema_backed`. A `date` column holds a
+`datetime.date`: Postgres `date`, BigQuery `DATE`, ISO text in the SQLite store. It is written from a `date` or its
+ISO text; an instant is refused, because the day it falls on depends on a zone the column does not hold. It may be
+a key and a filter operand. A `float` column holds a `float`: Postgres `double precision`, BigQuery `FLOAT64`,
+SQLite `REAL`. It is written from a `float`, an `int` or a `Decimal` and reads back a `float`; a value that is no finite
+number (`nan`, `inf`) is refused with `ValueError`, since the stores disagree on them. A float is a value
+column only: a filter, an array of keys and a restore bucket each refuse it, since a float compares inexactly and
+differently on each store. A stamped table keyed by a date is refused as before. The shared store contract and the
+filter contract write, read and filter both on Postgres, YugabyteDB, SQLite and BigQuery
+(docs/adoption/core-sqlite.md#limits).
+
+**Consumers:** nothing to change. A table that kept a date as text or an instant, or a float as a `NUMERIC`, may
+declare the column as what it is; the stored column's type has to match (a migration on Postgres).
+
+### core: a list of strings is a column type
+
+**Added:** `STRING_LIST_TYPE` in `threetears.core.collections.schema_backed`. A `string_list` column holds a
+`list` of `str` in the order written: Postgres `text[]`, BigQuery `ARRAY<STRING>`, the JSON text of the list in
+the SQLite store. It is written from a list or a tuple of strings; a bare string is refused with `TypeError` (it
+would be stored as its characters), and so is a member that is no string. A row with no list reads back `[]` on
+every store and tier, because BigQuery stores no null array and the empty list is the one answer all of them can
+give. It is a value column only: a filter, an array of keys and a restore bucket each refuse it, and a read of
+the rail as Arrow has no type for it (read it with `fetch`). The shared store contract writes and reads it on
+Postgres, YugabyteDB, SQLite and BigQuery.
+
+**Consumers:** nothing to change. A table that kept a list of strings as `jsonb` may declare the column as what
+it is; the stored column's type has to match (a migration on Postgres), and its readers get `[]` where they got
+`None`.
+
+### evals: an estimate plans and prices under the launch's spend mode, and says what the kind disclosed
+
+**Fixed** (#1618). A kind planning or pricing an estimate's arms read `launch_group.spend_mode` as `apparatus`
+whatever launch was being estimated, and what it disclosed on the group reached no one. A host that refuses or reports
+on a launch by its mode can now do it where the kind plans and prices, for an estimate and a launch alike. One
+change a caller sees: an estimate stating `monitoring` is now refused, as a hand launch is, where it was priced as
+`apparatus` before.
+
+- `quote_launch` takes `spend_mode`, defaulting to `apparatus` as a launch does and refusing `monitoring` as a hand
+  launch does. The arms are planned and priced in a group carrying it. The `launch_estimate` action already took
+  `spend_mode` and now passes it on.
+- `LaunchQuote.notices` and `LaunchEstimate.notices` carry what planning and pricing the arms told the caller, in the
+  order told: what the kind disclosed (`LaunchGroup.disclose`), then each served-model check that could not be made.
+  A launch tells the same in `JobsStarted.notices`. Both also record `spend_mode`. The text an agent reads shows
+  them too: an estimate names its spend mode and a `note:` line for each thing the kind disclosed, and a started job
+  (`run_launch`, a sweep) a `note:` line for each of its notices.
+- A sweep quotes each arm under the sweep's own mode before it creates anything, and its notices carry what each
+  arm's kind disclosed.
+
+### evals: a search a port answered without searching bills no query unit
+
+**Changed.** A host's web search port can say it answered without a search. Nothing a host must change: a port that
+sets neither `searched` nor `replayed` bills as before. A result marked `replayed` now bills no `query` unit, and
+nothing when it reports no cost.
+
+- `WebSearchResult.searched` says whether answering sent a search to a search engine. Set it `False` for an answer
+  served without one, such as a cache hit or a repeat. Left unset, it reads as `not replayed`. A result marked both
+  replayed and searched is refused. The engine bills an answer with no search as a call of the port and no `query`
+  unit, at the cost the result reports, and at nothing (`<identity>:not_searched`) when it reports none. A declared
+  rate or the port's ceiling never prices it. So a judge row's `query` units count only the searches really made.
+  `RecordedWebSearch` answers every replay and repeat with `searched=False`.
+- `spend_by_mode` also totals metered units (`SpendByMode.units`), for each mode by role, provider and unit
+  (`UnitsSpent`). It counts every stored usage row that names a unit, including the rows of a cell's re-judges and
+  re-grades. A row that names its unit but no count of it is counted apart as calls with units unknown, never as
+  none. `SpendByMode.attempts_units_unknown` counts the rows written over an earlier attempt: no stored row keeps
+  that attempt's units.
+
+### evals: wrong numbers and exit codes, and what hurt a host in production
+
+**Fixed.** Nothing a host must change; the new fields and the promoted names are additive.
+
+- `campaign_export` reads one page at a time (#1328). A page call holds the closure's keys and links plus that page's
+  documents, so `OpsHost.campaign_export_max_bytes` limits a page, not the whole campaign, and a campaign of any size
+  exports page by page through the action. Only a single document larger than the ceiling is refused, and the error
+  names its size. `page.byte_ceiling` is the smaller of 1,000,000 and the host's ceiling. The manifest's counts, names
+  and `closure_keys_digest` cover the whole closure on every page and are unchanged. A document removed between a
+  call's walk and its page read returns a conflict asking you to start again from the first page. The command line
+  and `campaign_export(...)` without `paged` are unchanged; campaign_export's help text in the evals tool changed.
+- A report write that ends without a document (failed, refused, or out of budget) stores its sessions under an attempt
+  id (#1257). The failed job's error names the id, and `EvalStorage.load_report_sessions` reads them back. New:
+  `EvalStorage.save_report_sessions`, and `ReportWritten.sessions_attempt_id` and `ReportWritten.sessions_not_stored`.
+- A report document whose scoreboard bars block names a figure the scoreboard does not hold is answered with a verdict
+  at that block (#1258). The check used to raise `AttributeError`.
+- A TLS read error (`ssl.SSLError`) while a model call waits for its response is sent again once, as a dropped
+  connection is, and is recorded as a transport failure (#1343). It used to end the job as `provider_refused` 502.
+- `campaign_disposition` and `campaign_call` accept an arm by the label its page prints, the label it is stored under,
+  or its variant key, and a refusal lists every arm's page label beside its variant key (#1501).
+  `campaign_disposition` returns the disposition this call recorded (#1485); it returned the last one the campaign
+  held.
+- `ClaimRecutRequest` and `ClaimRecutter` are host-contract names, with no change of shape (#1446).
+- Direct Anthropic calls to `claude-fable-5-2` and `claude-mythos-5-2` are priced at Anthropic's published rates
+  ($8 input and $40 output per million tokens, cache reads $0.20), read 2026-12-21 (#1253). Calls priced from the
+  table now name that date in `price_source`.
+- `InMemoryDocumentStore` answers typed reads from an index by scope and document type, so seeding a corpus over it
+  takes time linear in the documents written (#1608).
+- Archiving or unarchiving a template through `update_template` no longer stamps `updated_at` (#1221), so its earlier
+  runs can still be re-judged and keep their intent and their judges' criteria.
+- An eval in which one arm's runner raised on every case no longer fails the gate or exits 4 on that arm (#1239). Its
+  contrasts are not tested, with the reason (it failed on every case without answering, so no answer was graded); the
+  page lays out no contrast against it and says why, and the lead gives no advice or evidence from it. The bundle
+  itself marks such a comparison untested, with its reason and no change, interval or p, so it leaves its Holm family
+  and every reader of the bundle (the report writer's input included) sees it untested; no guardrail is checked against
+  the arm, and the across-aspects row and the cost/quality chart withhold its figures. The run exits 1,
+  its first line the reason: exit 1 now means a run did not complete or an arm had no answer graded, so a candidate
+  that failed on every case never exits 0 (it used to only when no arm had an answer graded).
+- An arm that had no answer graded reads `none (no answer was graded)` on every table of the report page and in
+  `--verbose`, as the console already did, never 0% (#1240): the scorecard and its measure-by-measure fold, the
+  readings, by-stratum and per-label tables, and the comparison's change cell, which reads not tested.
+- A one-arm eval is gated on any bar registered for it: missing the bar exits 4, naming the bar (#1214). With no bar,
+  one arm is still not gated; `python -m threetears.evals --help` now says that exit 0 then holds even with failed or
+  ungraded cases, which the first line counts.
+- A one-arm pass-rate cell names the cases it counts: `100% (7 of 7 graded, 3 not graded)` (#1210). A fully graded
+  arm's cell is unchanged.
+- A run that failed, was cancelled or was stopped by its budget prints a line above its readings saying they cover
+  only the results recorded before it stopped (#1213).
+- A cost-cap set-aside no longer reads "too little left" whatever the cause (#1499). The results line, the per-case
+  line, the stored judge error, the result's judging condition and the report page's lost-trial words say the cap set
+  the judging aside, and the stop line gives the cause.
+
+### evals: seven faults that hung a save, lost paid answers or raised false alerts
+
+**Fixed.** Nothing a host must change.
+
+- Saving an analysis or a report whose text holds a run of some 131,000 quotes or backslashes no longer loops until
+  memory runs out: every stored part holds at least half its budget.
+- A model's blind read that meets a provider failure (not a recording that cannot serve the call, which still fails the
+  run) keeps the answers it already paid for and says what stopped it
+  (`BlindReview.stopped`); the next review asks only the rest.
+- A claim read's repeat that was lost (the provider down, the cap reached) is asked again by the next
+  `claim_read_repeat` on that judge. An item is read by its latest repeat, so one recovered is not counted lost.
+- The first cancel of a run still waiting for its slot ends it at once, rather than when the runs ahead of it finish.
+- A deploy whose schedule tick failed is ticked again by the ticker's next `tick()`, which needs no `deploy=`.
+- A schedule whose cadence is edited (its kind, time or zone) is active from the edit, so no earlier day reads as
+  missed or launches at once.
+- A label of `²` on a 1-5 criterion is refused as off the scale rather than raising `ValueError`.
+- `./scripts/test.sh evals`, run locally, leaves out the statistics certification's shards.
+
+### evals: each person labels a whole blind read from the label queue
+
+**Added:** `label_queue_list(rater=)`, and `rater` on its action: of a blind read, only what that person answered leaves
+their queue. Without it, an item anyone answered is left out, as before, so with several people on one read only the
+first one's answers were a random sample of it. `LabelRecorded.rater` (what `label_queue_rate` returns) is the host's
+own name for the person, which is what `rater` takes.
+
+**Consumers:** a host that serves one blind read to several people passes each as `rater`, named as its
+`attests_person` records them.
+
+### evals: a unit dimension's judge reads the host's material, and people can check its verdicts (#1566)
+
+**Added:** a kind may hand its unit dimensions' judge what it must know beside the case, such as what the candidate's
+research found: `ClaimEvidence.unit_material` (core minor 15.38), one text for the whole cell. Every unit's call reads
+it at the end of the case material, after a blank line, as written, under no heading of the engine's (whitespace at the
+ends of the joined text is dropped, as from every authored judge case). No per-cell judge, claim lister or claims call
+reads it. It is stored on the cell's trace, so the very call can be sent again, and counts towards `CLAIM_TRACE_BYTES`;
+it moves no claim grade's evidence digest. Without one, every call, label key, digest and stored document is unchanged.
+Where the cell's claim evidence, its unit material included, is larger than its trace holds, no unit is asked: each is
+recorded lost with what to shorten, and the cell keeps its other scores.
+
+A run's summary (`summarize_run`, `run_get`) has a line for each unit dimension, in `EvalSummary.dimension_lines` after
+the judged dimensions': the mean share of a result's units that pass, over how many results and units, and how many
+results a unit's failed call lost or the judge could tell on no unit of. Each line says it counts units; the figures are
+on `EvalSummary.unit_dimensions` (a `UnitDimensionSummary` each). It is the rate the report's rows carry. A trial's grades name
+the unit each was given on (`JudgeGrade.unit`, `CaseResult.units_cannot_tell`, `CaseResult.units_failed`). A run with no
+unit dimension prints as before.
+
+A person can check a unit dimension's judge from the label queue. `label_queue_list` offers each unit a judge scored as
+an item of its own, showing exactly what the judge read of it, and `label_queue_rate` records the label; both keep their
+names, so a host's `attests_person` is asked about `label_queue_rate` as before. The label is a new durable document
+type, `unit_rating` (`UnitRating`, durable minor 17.19), which names its unit and carries what was rated. It pairs with
+the judge's score of that unit's very text and no other (`threetears.evals.analysis.agreement.unit_judge_agreement`). A
+bundle reads it apart from agreement on whole results (`AnalysisContextBundle.unit_judge_agreement`, left out where
+nobody labelled a unit), decides the unit dimension's evidence tier on it, counting distinct results and never units,
+and is fingerprinted over it. One judge may be asked one criterion of whole outputs by one template and of units by
+another: each has its own agreement, its own tier (`JudgeEvidenceTier.per_unit`, left out where it is of whole outputs)
+and its own stored judge profile, and neither is ever read for the other. A judge case authored on a unit dimension is
+one of a unit from the moment it is written (`EvalTestCase.judged_per_unit`, durable minor 17.21; `judge_cases_list`
+shows it), and that is part of its id: the same text authored on a dimension of whole outputs is another case. Cases of
+whole outputs keep their ids. The profile recorded from unit cases is the unit dimension's, its criterion digest
+starting `unit:`. `CalibrationRating` is unchanged, and no read of calibration ratings returns a unit's label. A
+campaign's export carries its runs' unit ratings, and the operator wipe deletes them with the durable types.
+
+A blind read can ask unit dimensions: `blind_read_create` with them in `criteria`, over one arm. An item is a case, shown
+as one unit of it exactly as the judge read it, one unit drawn per case so that the answers stay independent; the close
+writes each answer as a `unit_rating`. Each shown unit is named on the stored read (`BlindOutput.unit`, durable minor
+17.20), never on the sheet. Unit dimensions beside criteria of whole outputs are refused, with the two reads to draw
+instead, and so is a candidate (or a sitting), since the units of two arms are not counterparts. A reviewer that is the
+unit judge's own model is refused as for any criterion. A read naming no criteria asks those of whole outputs, as
+before, and the unit dimensions where a run was judged on nothing else.
+
+**An older build sharing the store** never reads `unit_rating`, so everything else it does is unaffected. Its operator
+wipe, its deletes and its campaign exports do not know the type and leave such documents behind: wipe or export from the
+newest build. It lists, opens, serves and answers a blind read over units, and closes one without writing its ratings,
+each listed as not written; closing it again on this build writes them. It runs a judge case of a unit as one of a whole
+output, and its trials say so: run a judge campaign over unit cases on this build. Its boot lists the unit cases this
+build seeded under `needs_reset` and writes none of them. A unit result `.26` or `.27` stored over a case material or
+subject with whitespace at its ends cannot be labelled or blind-read on this build, since its label key is over the
+untrimmed text: run the template again.
+
+**Consumers:** a judge case on a unit dimension that `discodon-search-extract.26` or `.27` stored does not say it is of
+a unit, so it is read as a case of a whole output: its runs, recorded again or not, give a profile for whole outputs,
+and the unit dimension's judge reads `undetermined`. To calibrate that judge, put the cases in a new judge template on
+this build (`judge_template_create` then `judge_case_author`, or a new template in the seed corpus), launch it, and
+record its runs (`judge_profiles_record`).
+
+A host whose unit judge needs the research renders it into `unit_material` beside the `segments` it already cuts. Author
+a judge case on a unit dimension from what `threetears.evals.kernel.unit_judge_evidence` returns (host-contract): its
+`artifact` as the output, its `case_material` as the case material and its `subject` as the subject. A case that leaves
+out the subject of a cell that has one, or is over the cell's case material alone once the cell carries a unit material,
+asks another question. A host that reads the lenses or a bundle through a store class of its own rather than
+`EvalStorage` adds `query_unit_ratings` to it (`LensStore`); it is called only where a unit was scored.
+
+### evals: a campaign whose results people rated assembles its bundle
+
+**Fixed:** a bundle's evidence manifest took each calibration rating's copy of what was rated
+(`CalibrationRating.rated`) as a plain value and raised `TypeError` on it, so a campaign with one rating that carries
+its content, as every rating `rate_result` writes normally does (a label from the label queue, a closed blind read),
+could not be assembled into a bundle or a report. It dates from #1062 and is in every `discodon-search-extract` tag from
+`.1` to `.27`; releases 0.96.6 and 0.96.7 do not have it. The copy is now left out of the fingerprint: the rating's
+label key, which says which output on which criterion was rated, is in it and always was.
+
+**Consumers:** nothing to change. No stored fingerprint moves: a bundle over a rating carrying its content was never
+assembled, and one over ratings stored without it fingerprints as it did.
+
+### evals: seeding a judge case again finds the copy a later revision carries
+
+**Fixed:** a judge template's next revision carries its cases under new ids, and a boot that seeded one of them again
+did not find the copy: it stored the same case a second time in the battery a launch runs. It now finds the copy, as a
+freeze already did.
+
+**Consumers:** nothing to change. A battery that already holds both keeps them; launch it with a case set that lists one.
+
+### evals: a run whose template declares unit dimensions can be re-judged
+
+**Fixed:** a launch records the judge of each unit dimension (`EvalTemplate.unit_rubric`, #1552) beside the rubric
+dimensions' on `EvalRun.effective_judges`, and everything that rebuilds a stored cell's judge call refused such a run,
+taking the unit dimension for a dimension its cells are not scored on. So on a launched run with a unit dimension no
+failed rubric dimension could be re-judged or re-graded, no judge repeat, second judge, temperature comparison or judge
+case freeze could read it, a person's rating of one of its results was stored without what was rated
+(`CalibrationRating.rated_withheld`), and a witnessed run judged against such a template could record no cell. Each now
+reads the rubric dimensions as it always did and leaves the unit dimensions alone, and a witnessed cell's unit
+dimensions are judged by the configs its run recorded.
+
+**Consumers:** nothing to change. A rating stored without its content on such a run stays as it was stored; the same
+person rating the result again stores it with its content.
+
+### evals: an eval a host runs on a schedule, every day or on each deploy
+
+**Added:** a stored schedule re-runs one launch over a pinned case-set version, unattended (`eval_schedule`, durable
+minor 17.12). The engine decides what is due, launches it through the ordinary launch door, holds the day's cap, stops
+a schedule that keeps failing and hands every outcome but `completed` on. The host owns the trigger and where the
+outcomes go.
+
+- `ScheduleTicker` is the one thing a host's loop calls. `tick()` settles, records and launches whatever is due and
+  returns a `ScheduleTick`; `tick(deploy=...)` also fires the schedules due on a new build. Due-ness is in the store,
+  so any number of processes may tick and each slot launches once.
+- `ScheduleSink` is the host's delivery of an outcome (a message, a page, a ticket); the engine ships none.
+  `ScheduleOutcomeKind` is the closed list of what an outcome can be.
+- `schedule_create`, `schedule_update`, `schedule_pause`, `schedule_resume`, `schedule_run_now` (by hand, outside the
+  day's cap), `schedules_list` and `schedule_fires` are what an operator does with one.
+- `spend_by_mode` totals a scope's recorded spend by the mode each launch stated (`SpendByMode`).
+- A watch may check a further measure at figures of its own: `ScheduleWatch.thresholds`, a map from a measure's name to
+  a `MeasureThreshold` (durable minor 17.13).
+- For a host's tests, `threetears.evals.testing.RecordingLauncher` is a `launcher` that starts nothing and keeps each
+  launch asked for as a `RecordedLaunch`.
+
+**Hosts:** set `LaunchSettings.monitoring_max_cost_usd` and `monitoring_day_cap_usd` first: while either is unset every
+scheduled launch is refused. Nothing runs until you build a `ScheduleTicker` and call it. Build one per environment at boot, then call
+`tick()` every minute or so, and once with `deploy=` when a new build is serving.
+
+**Consumers:** discodon (develop 4d1932d32) runs schedules: its ticker and schedule actions are
+`discodon/evals/schedules.py` and `discodon/evals/schedule_actions.py`, and `discodon/evals/host.py` sets the two caps
+from `DD_BUDGET_EVAL_MONITORING_MAX_COST_USD` and `DD_BUDGET_EVAL_MONITORING_DAY_CAP_USD`. Nothing more to do. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a page where people label judged outputs, the ones the judges disagree on first
+
+**Added:** `label_queue_list` serves the outputs a person should label next, and `label_queue_rate` records the answer
+(`threetears.evals.ops`, and actions of the same names). The source is a campaign, runs or a blind read. Each item is a
+`LabelItem`: what the judge read, the criteria as worded, and an opaque handle to answer by. It shows no score, arm,
+run, result or case id.
+
+**Hosts:** a person's label is recorded as theirs only where `EvalHost.attests_person` vouches for the caller on
+`label_queue_rate`; otherwise the call is refused and nothing is written. A label a model drafted and a person confirmed
+is stored as an agent's (`CalibrationRating.confirmed_draft`, durable minor 17.11) and never counts as a person's.
+
+**Consumers:** discodon (develop 4d1932d32) serves the queue at `/eval/label` (`discodon/web/routes/evals.py` calls
+`label_queue_list` and `label_queue_rate`), and its `attests_person` (`discodon/evals/attestation.py`) vouches for a
+repo owner's own GitHub web session alone. Nothing more to do. No other consumer imports `threetears.evals` (at the
+commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a writer eval says when its judge's recorded answers were about an older rendering of the page
+
+**Changed:** `WriterEval` adds a disclosure when its judge's replay served calls recorded over a page that has been
+rendered otherwise since: how many, and that each answer is about the page as it read then.
+
+**Consumers:** nothing to change.
+
+### evals: a seeded judge case on a unit dimension is written
+
+**Fixed:** the definition seed withheld every corpus judge case whose criterion is a unit dimension
+(`EvalTemplate.unit_rubric`, #1552) under `needs_reset`, over a fresh store too, and with it any case set listing one,
+because its check of whether the stored template still words the criterion read the rubric alone. It reads the unit
+rubric beside it, as `judge_case_author` does, so such a case is written at the first boot and the drift read reports
+it `current`.
+
+**Consumers:** a store whose boot withheld these cases writes them at its next boot; no reset is needed.
+
+### evals: `WebSearchFactory` is host contract
+
+`threetears.evals.kernel.host.WebSearchFactory`, the type of `EvalHost.web_search` (`Callable[[], WebSearch]`, the factory
+a claims re-check calls once per job), moves from provisional to host-contract, beside `WebSearch` itself. A host can
+now name it to type the field without binding to a provisional name.
+
+**Consumers:** a host that typed the field as `Callable[[], WebSearch]` can import `WebSearchFactory` instead. Nothing
+else changes.
+
+### evals: rubric dimensions judged once per unit of the host's cut (#1552)
+
+**Added:** a template may declare rubric dimensions on `EvalTemplate.unit_rubric` (durable minor 17.18). Each is asked
+once per unit of the cut the kind already renders for claim criteria (`CandidateOutput.claim_evidence`). The judge is
+shown that unit's segments, each headed by its tags, against the cell's case material
+(`threetears.evals.kernel.unit_judge_evidence`), on the dimension's ordinary rubric call worded as a
+document. A unit dimension is pass/fail, and the template refuses one whose readings' names a rubric dimension, a claim
+criterion or another unit dimension already takes. A unit dimension is read as a capability, so a boundary one is
+refused wherever a template is admitted: it is not supported yet, and never read as a gain. What the judge left on each
+unit is stored on `EvalResult.unit_scores` (`UnitDimScores`, `UnitScore`; core minor 15.37): a score, a can't-tell or a
+failure per unit. A unit's failure is never a `judge_error`.
+
+The readings are computed on read. `<dim>` is the share of a cell's scored units that pass, ranked like a claim
+criterion's per-unit share (higher is better, 0 to 1, a mean over cells, compared on the t-path). `<dim>_units` is its
+n, a diagnostic. A cell with no unit carries no reading, never 0. A cell a unit's failed call lost is counted apart
+(`JudgedArm.n_unit_lost`), and a differential loss withholds the rate as it withholds a claim reading. Each arm carries
+the units its rate was read over (`JudgedArm.n_units`). Score rows mark unit readings with `ScoreRecord.unit_dim`, and
+bundle measures with `JudgedMeasure.unit_dim`. The report input names a judged reading's unit dimension
+(`Judged.unit_dim`) and carries each arm's units (`Judged.units`) and the cells a unit's failure lost (`Judged.lost`),
+each left out while unset; a withheld rate's figures are marked withheld, as a claim reading's are, and the examples
+are never failures on a rate no trial scores. Each arm stands on the tiers of the judges that scored its units
+(`threetears.evals.analysis.agreement.unit_judge_keys`). Like a claim reading, the rate ranks arms and no bar,
+floor or pass reads it: a bar naming it is refused as ranks-only.
+
+The unit calls run in the dims' judge phase after the rubric, under its one hold on the cost cap, which prices every
+unit's call before the first is sent. A launch resolves and may select their judge configs as for any dimension. The
+launch floor still counts the rubric's calls alone. A run of a template with unit dimensions needs a judge and a kind a
+judge reads, and refuses output that renders no claim evidence. A unit dimension is calibrated through judge cases like
+any dimension: a case authored on it from the `artifact`, `case_material` and `subject` `unit_judge_evidence` returns
+for one unit asks the run's call on that unit, under the same label key and judge config. People check its verdicts from
+the label queue and a blind read (#1566, above). Not yet: re-judging a stored cell's lost units, the repeat,
+second-judge and temperature lenses on unit dimensions, the quick path, and freezing judge cases from stored units or
+from people's labels of them.
+
+**Consumers:** discodon (develop 4d1932d32) declares unit dimensions in its seed corpus (`unit_rubric` in
+`discodon/evals/seed/corpus.py` and its `*_full_loop_v1` templates) and renders what the persona was shown into
+`unit_material` for them (`discodon/evals/kinds/persona/cell.py`). A template with no unit dimension keeps its
+fingerprint. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is
+named `THREETEARS_...`").
+
+### evals: a name imported from the schema, kernel or host root loads only what it needs (#1567)
+
+**Changed:** `threetears.evals.schema`, `threetears.evals.kernel` and `threetears.evals.kernel.host` serve each name of
+`__all__` from its defining module on first read (PEP 562), as `threetears.evals` does, rather than importing every
+module they re-export. `from threetears.evals.kernel.host import ApparatusError` loads 4 evals modules where it loaded
+89, and `current_cell_identity` or `ExternalSpend` from the schema root 3 where it loaded 27; none of them loads pydantic.
+A host whose tool or config modules import one small name gains, in import time and in what a test cache keys those
+modules on. The package's own tests gain little: most need the stored models, which are one module.
+
+**Consumers:** import statements, the objects they give, `__all__` and the types a checker sees are unchanged. Three
+things differ for code that went around them. `dir()` and `vars()` on these roots do not list the names they serve: read
+`__all__`. A submodule is an attribute of its root (`schema.models`) only once something has imported it. And a name
+first read inside a running `freezegun` freeze has its module imported under the fake clock, where a pydantic model
+with a `datetime` field fails to build: import it at the top of the test module.
+
+### core, nats, mcp, evals, agent: `dir()` lists only the names a lazy package holds
+
+**Changed:** the packages that serve names lazily (PEP 562: `threetears.core` and its `backends`, `collections`,
+`security` and `utils`, `threetears.nats`, `threetears.mcp`, `threetears.evals` and its `providers` and `testing`, and
+`threetears.agent`'s `identity`, `intention`, `knowledge`, `memory` and `tools`) no longer define `__dir__`, so `dir()`
+lists the names a package holds and a lazily served one appears once it is first read. freezegun's start reads every
+name `dir()` lists of every loaded module, so each listed name was imported by whichever freeze read it first, under
+its fake clock.
+
+**Consumers:** imports, attribute access and `__all__` are unchanged. Code or tooling that read `dir()` to enumerate a
+package's public names (tab completion, introspection) sees a lazily served one only after it is read: read `__all__`. `threetears.mcp` lists its grant-store
+names only where its `grants` extra is installed.
+
+### models: a subscription chat model's class is built once a process (#1548)
+
+`create_subscription_chat` built a new pydantic subclass of `ClaudeCodeChatModel` on every call, about 0.3 s of CPU
+spent on the caller's event loop each time. The class is now built once a process, and it reads
+`claude_agent_sdk.ClaudeSDKClient` as each call opens its session rather than when it was built, so a client patched
+or swapped after a model was made is the one that model runs.
+
+**Consumers:** metallm (develop a33e9caee) and scriob (develop f992ef287) run subscription models, and their tests that
+fake the CLI patch `claude_agent_sdk.ClaudeSDKClient` (with `langchain_claude_code.claude_chat_model.ClaudeSDKClient`
+and `claude_agent_sdk.client.ClaudeSDKClient.__init__`) around each call, which the model now reads as the call opens
+its session: nothing to change. No other consumer builds a subscription model (at the commits named under "each setting
+3tears reads is named `THREETEARS_...`").
+
+### models: the Claude CLI pool on claude-agent-sdk 0.2.201, whose CLI knows claude-sonnet-5-6
+
+- **Changed:** `packages/models` requires `claude-agent-sdk>=0.2.201,<0.3`. The CLI bundled with 0.2.163 (2.1.286)
+  did not know `claude-sonnet-5-6` and logged every call on it as `[claude-code:unrecognized_model]`; 0.2.201's
+  (2.1.354) is the first that knows it, and 0.2.200's (2.1.353) does not. The root `pyproject.toml`'s cooldown
+  exemption for the SDK moves to admit 0.2.201 and nothing newer.
+- **Checked:** every private SDK member the session pool reaches (`ClaudeSDKClient._query` and `._transport`,
+  `Query._send_control_request`, `.sdk_mcp_servers` and `._sdk_mcp_bridges`, `SubprocessCLITransport._process`, the
+  transport's module `anyio`) is unchanged in 0.2.201, and `SdkMcpBridge` is byte-identical. The SDK still has no
+  public call for the `apply_flag_settings`, `mcp_set_servers` or `rewind_conversation` requests.
+- **Changed, the SDK:** 0.2.201 no longer spawns `claude -v` before a CLI start; it reads the version from the CLI's
+  init message. The CLI is the transport's one spawn, still through the module's `anyio`, so the pool's fork-free
+  start covers it. The pool no longer sets `CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK`: it skipped that spawn, and on 0.2.201
+  it would only hide the SDK's warning that a CLI is too old to report its version, which a too-old CLI should give.
+- **Release gate:** the live Claude CLI batch (`scripts/test-live-claude-cli.sh`) also runs each of its schema shapes,
+  invoked and streamed, on the pool with `thinking={"type": "disabled"}` on `claude-sonnet-5-6`
+  (`THREETEARS_LIVE_CLAUDE_CLI_THINKING_OFF_MODEL`), and fails unless every one answers in its schema. The subscription
+  model sends no thinking as `--thinking disabled`, which that model refuses at every effort; the bundled CLI 2.1.354
+  answers the refusal by sending the request again without the thinking field and sends no `disabled` to that model
+  again in the session, so the model then thinks, at the effort the call pins. The case also reads each pooled CLI's
+  own arguments and environment and fails unless it was launched with `--thinking=disabled`, `--effort=low` and
+  `CLAUDE_CODE_EFFORT_LEVEL=low`.
+- **Changed, the subscription model:** a caller that passes `thinking={"type": "disabled"}` itself and names no effort
+  is sent effort `low`, the lowest the CLI takes, in the flag and in `CLAUDE_CODE_EFFORT_LEVEL`; it was `high`. A
+  deliberate subscription-route rule: the CLI cannot be asked for no thinking on a model that refuses `disabled` (it
+  drops the field and the model thinks, at the effort sent), so the cheapest effort stands in. On a model that can
+  switch thinking off, effort still bounds the reply's own spend, so those answers may be shorter than at `high`. No
+  per-model fact is read. A call that gives no thinking at all keeps `high`, as on the API route, and so does one
+  that asks for thinking; a named effort is sent as named.
+- **Added:** each pooled CLI start logs its thinking and effort at DEBUG ("A pooled Claude CLI's thinking and
+  effort"), so a reply shorter or slower than expected can be traced to them.
+
+**Consumers:** a host on the `claude-cli` extra resolves claude-agent-sdk 0.2.201 or newer. A host with a 14-day
+`exclude-newer` cooldown (metallm's `api/pyproject.toml` has one) needs the same `claude-agent-sdk` exemption, or its
+lock cannot resolve 0.2.201 until 2027-01-04. The wheel grows from about 103 MB to 158 MB (linux x86_64). Only a
+subscription call that passes `thinking={"type": "disabled"}` and names no effort moves, from `high` to `low`: in
+metallm that is the cheap stages (`services/model_answer.py`, which passes it); its other calls, which give no
+thinking, keep `high`. A caller that wants `high` with thinking off names it (`effort="high"`). Each pooled CLI is
+keyed on its effort, so calls at different efforts do not share one.
+
+### core: the loop-stall guard counts no time a turn spends in a module's first import
+
+`threetears.core.testing.loop_stall` takes the CPU a turn spends running an import that loads a module off that turn
+before judging it, and a stall it reports names the import seconds it left out. A first import is paid once a process
+by whichever test reaches the module first, so with lazy packages no longer resolved ahead of the tests, which test
+paid it depended on what ran before it: two integration tests stalled importing `threetears.langgraph.middleware`
+(`langchain.agents`, ~1.3 s cold) on slow runners. An import of a module already loaded is never taken off, nor
+one that raised, which runs again at every attempt.
+
+### evals: every A/A check is on the page, and on the first screen unless it is met (#1550)
+
+**Added:** an aspect's A/A check is stated on every page whatever it came to, where it used to reach one only by setting
+an `improved` contrast aside. The aspect's own page and the campaign's Test setup table say each result, the readings it
+covered and the arms it covers; the first screen gains one line (`caveat-aa`) where any check is not `met` (separated,
+undecided, or unreadable), and nothing where every check is. The campaign JSON gains `aspects[].aa` (shape 7, was 6),
+the report input `Aspect.aa` (left out while empty), and the caveat list a class B `aa_check` caveat per aspect whose
+check is not `met`, which the typed first screen ranks. A page with no arm set up twice is unchanged.
+
+**Consumers:** discodon (develop 4d1932d32) serves the campaign JSON as the package writes it (`GET
+/api/v1/evals/reports/{campaign_id}`, and the page's `campaign.json` download) and reads no field of it, so shape 7
+passes through unread. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
+
+### search: the SearXNG notice says why an engine was unresponsive (#1559)
+
+**Changed:** `SearxngAdapter` keeps the reason SearXNG gives for each entry of `unresponsive_engines` (an
+`[engine, error]` pair, or an object with `error`/`reason`) and carries it into the notice and the adapter's warning
+log: `braveapi (access denied)`; an entry with no reason names the engine alone. The notice reads "searxng reported
+engines unresponsive, so this result set is narrower than the query: ..." instead of "searxng engines did not answer,
+...". Hosts that match on the old wording must match on the new one; no code in this repo does.
+
+**Consumers:** discodon (develop 4d1932d32) already expects the new wording in its tests ("searxng reported engines
+unresponsive"); its seeded `dj_research_judgement_v2` case findings quote the old text as recorded data, which nothing
+matches. metallm (develop a33e9caee) hands each notice's text to its agent as it is
+(`api/src/graph/turn/execute/shape.py`), so its agent reads the new wording; it matches none. No other consumer reads
+the notice (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: unverifiable claims re-checked on the web after the run, as a reading of their own (#1553)
+
+**Added:** the `claim_recheck` action (spend, a job). Over a campaign's runs (or one aspect's) or named runs, it asks
+the web again about every world claim a stored grade reads `unverifiable` (skipped by the run's web budget or not),
+except one case evidence both supports and contradicts, under a judge (`recheck_judge`) and a web budget
+(`recheck_queries_per_claim`, `recheck_claims_per_cell`, `recheck_results_per_query`, `recheck_page_chars`,
+`recheck_window_chars`) the caller names. The claims are the stored grade's, as listed; only the web step runs, spread
+across each cell's units. Its job's result (`job_poll`) is the reading: per arm, the claims moved to supported (a page
+stated it true), moved to contradicted (a page stated it false) and left unverifiable (inconclusive, skipped, lost),
+and per cell which claims, by their place in the grade, so a host can set it against claims whose truth it knows. The
+runs' own grades, results and traces are never written. It is priced at its worst case and refused past
+`max_recheck_cost_usd` (itself at most the host's out-of-run cap) before any call or search; each call and each search
+is then admitted at its own price, ledgered as out-of-run spend under `judge` (the run's own judge) or `second_judge`,
+a search as a row of the port's `query` unit (`OutOfRunSpend.provider_unit`, core minor 15.36). The search port is the
+host's, built per job: `EvalHost.web_search: WebSearchFactory | None = None`, where
+`WebSearchFactory = Callable[[], WebSearch]` (`threetears.evals.kernel.host`). The re-check calls it once per job,
+before it prices anything, and that one port prices the job's worst case and makes every search, so a host that
+reloads its search settings or rate mid-run never has a job mix two rates; a host with none is refused by name. A
+search is priced at
+the port's own `price_ceiling()`: no action holds a run's rate table, so a port priced only through one reads unpriced
+and the re-check is refused. The out-of-run spend report (`scope_out_of_run_spend`, `OutOfRunSpendTotals.n_searches`)
+counts searches apart from model calls. The cells are re-checked one after another in one job, whose wall-clock
+budget is sized from the claims it can check (180 s each, at least the hour an action job holds): a job that still
+stops before its end (cancelled, past that budget, or failed by the rig) keeps no reading, and what it spent stays in
+the ledger.
+
+**Consumers:** a host offering the re-check builds its `EvalHost` with `web_search=<a factory of its search port>`
+(a callable taking nothing and returning a fresh port). The jobs conformance kit holds every engine spend action to a
+happy path; `claim_recheck.happy_path` needs that factory, and on a host with none it is not applicable: the case's
+`check` returns the reason ("host has no web_search port") instead of running, and a test reports it as a skip
+(`if (reason := await case.check(build)) is not None: pytest.skip(reason)`; a test that ignores the return passes). A
+happy path signals that with the new `HappyPathNotApplicable` (`threetears.evals.actions`), and
+`JobsConformanceCase.check` now returns `str | None`. A host with a factory is held to the case in full. The reading is the job's result as JSON
+(the fields of `ClaimRecheckReading`, in `threetears.evals.ops.claim_rechecks`); it is not an exported model and the surface snapshot does
+not track it, so a host parsing it pins the field names it reads (`arms[].supported`, `.contradicted`,
+`.unverifiable`; `cells[].result_id`, `.supported`, `.contradicted`, ...). Grades stored before this build re-check
+as they are: nothing they hold is read beyond what every build since the claims web check wrote, and nothing is
+rewritten.
+
+### evals: a cell's web budget is spread across its units (#1554)
+
+**Changed:** a claim criterion's web budget (`WebBudget.max_checked_per_cell`) was spent on a cell's nominated claims
+in claim order, so in a long per-unit cell the later units were under-checked, their doubted claims read
+`skipped_cap` and so unverifiable, and `<criterion>_false_per_unit` read a floor set by how early each arm stated its
+claims. The budget now goes round-robin by unit: every unit holding a nominated claim takes one check before any takes
+a second (its own claims in claim order; the claims outside every unit are one group of their own), and each round's
+unit order is drawn from a digest of the cell's claims as listed, so which units a short round misses is not their
+place in the output and a re-grade reproduces it with no seed to keep (`kernel/claims/web.py`, `web_order`). A cell
+with no units, or one, is checked in claim order as before. The checks are made in that order, so a cost cap stopping
+the step mid-way still leaves them spread, and a grade outgrowing the trace's cap drops its checks last made first; a
+finished lost web step goes on spreading where it stopped; the grade's records stay in claim order. The rule is part
+of the web step's definition, so every claim criterion with a web budget has a new fingerprint: cells graded before
+and after are two definitions and never pool.
+
+**Added:** `ClaimTally.web_units` (core minor 15.35, left out while empty), one `ClaimUnitWeb` per unit holding a
+claim nominated for the web step (`unit`, None for the claims outside every unit; `nominated`; `checked`), so a
+per-unit reading can say how its units were sampled; a criterion with no web budget records none. A tally stored
+before it reads empty until its cell is tallied again.
+
+**Consumers:** web readings graded before this build and after it are not comparable: their criteria's fingerprints
+differ, and the older cells sampled their units in claim order. Only a new live run of the older arms puts them under
+the spread. A re-grade (`result_regrade_claims`) searches nothing: it re-reads the checks the cell stored, which the
+claim-order step chose, so its cell keeps that sampling, and its stored-web readings pool only with other re-graded
+cells.
+
+### evals: a design declares the readings its question is decided on (#1551)
+
+**Added:** `AspectDesign.primary_readings` (durable minor 17.17): the readings a campaign's question is decided on on
+an aspect, declared with the question, each a measure by its key, a goal-state check by its verbatim text, a judged
+dimension by its name, or `passed` for the overall pass rate. The aspect's decision family
+(`multiple_comparisons.families`, `ComparisonFamily.primary_readings`) is then those readings alone, Holm-corrected
+together, the pass rate in it only where named; every other reading the question's axes cover is read in
+`MultipleComparisons.exploratory`, corrected by Holm's method as a family of its own at the same α, labelled
+exploratory (`reading_scope.exploratory_measures`, `exploratory_dimensions`), shown on the aspect page in its own
+table (`exploratory_comparisons`) with its disclosure, and read by no verdict, gate, first screen or call. A primary
+reading no contrast carried is named in the decision family's disclosure. Each is timed as the aspect's bars are, at
+its `asked_at`, and named as a late criterion of the new kind `primary_reading` where that is after the aspect's first
+result; it still scopes the family (disclosed, never enforced). The declaration gate refuses a name that no family on
+the asked axes could hold (unknown, no better end, text or categorical, a per-label classifier statistic, a guardrail,
+or off the asked axes), listing the names offered, and refuses primary readings on a campaign asking no question. The
+MCP `campaign_create` and `campaign_update` `aspects` description names the field.
+
+Set on a finished round: `create_campaign` and MCP `campaign_create` take `primary_readings` (an adopted aspect's
+label to its readings) beside `aspects_from`, as `margins` is taken. The readings are set on the adopted aspect's
+design and dated now in the new `Aspect.primary_readings_declared_at` (`AspectDeclaration.primary_readings_declared_at`
+in the bundle), so only they are named late where results were already stored; the adopted aspect keeps its
+`asked_at`, the decision family narrows to them, and the source campaign is left as it was. A name the aspect cannot
+decide on, an aspect not adopted, or one declaring no design is refused.
+
+**Consumers:** nothing changes for a design declaring none: it is stored, fingerprinted and read byte for byte as
+before, and the bundle shape stays 66. A reader matching `LateCriterion.criterion` exhaustively adds
+`primary_reading`. A 17.16 build reads a campaign declaring primary readings keeping them opaquely, and reads its
+family as it did before the field.
+
+### evals: the control run twice, read against itself as an A/A check (#842)
+
+**Added:** an arm can be set up twice in one campaign and its second set-up read against its first as a check of the
+test setup. `start_run(replicate=...)` and `LaunchRequest.replicate` (a whole number from 1, default 1) say which set-up
+of its arm a run is, and `SweepArm.replicate` declares it on a sweep's arm (recorded on `SweepArmArguments.replicate`,
+core minor 15.34, so a sweep taken up again launches it as it would have). Every launched run records it in
+`EvalRun.apparatus_settings["replicate"]`; a stored run with none reads as replicate 1
+(`threetears.evals.schema.replicate_of`, `REPLICATE`, `refused_replicate`, provisional). Two runs' settings are compared
+through `comparable_settings` (the replicate left out at 1, so a run stored before it was recorded and one launched
+since are one set-up), and `first_setup_settings` gives a run's arm's settings at its first set-up: a schedule's
+boundary, the price and detectable-effects lenses, a resumed launch and the context digest all read them. The engine
+declares it as a core sweepable flagged `Sweepable.no_confound` (registry:
+`SweepableRegistry.unconfounded_coordinates`): it enters a run's measurement context and apparatus class only above 1,
+so a campaign with the control, the control run twice and a candidate holds three cells, and no confound scan, coverage
+row, divergence, aliasing read, seat check or bisection names it.
+
+The bundle reads each arm over its first set-ups, and a run above replicate 1 only in the A/A check
+(`analysis/aa_check.py`): on every reading the aspect's contrasts read, paired by case, two-sided, every reading of a
+pair on every aspect corrected as one Holm family (`assemble_aspects` assembles a campaign's aspects together for it; an
+aspect assembled alone holds its checks only in a campaign of one aspect). Each reading's result is a `Check` of the rig
+in the bundle's `checks` (`against: identical_arms`): `met` only by an equivalence reading at a declared margin,
+`undecided`, `not_met` for `identical_arms_separated`, `insufficient` for `not_recorded` (a candidate launched in
+another launch group) or `identity_unrecorded`, `split` on the rig for a set-up whose arm's first set-ups ran under
+another rig, `not_recorded` for one whose arm has no first set-up, and `not available` for `replayed`. A second set-up
+is listed in the bundle's `run_ids` with every member, though no arm's figures read it. In the report input each
+contrast carries the check covering it (`Contrast.aa`; where the control and the candidate were both set up again, a
+separated check wins over the other); a covered `improved` contrast beside a separated check is set aside
+(`Contrast.state`), raised as a caveat and moves no standing, and a quiet check raises nothing.
+
+**Changed:** two sweep arms that set every setting alike are still refused, the remedy now naming `replicate=2`.
+
+**Consumers:** a host that compares a launched run's `apparatus_settings` to a value it set should expect the engine's
+`replicate` beside its own settings, and compare through `comparable_settings`. A launch given a stored run's settings
+whole takes `replicate: 1` as the first set-up it makes; above 1 it refuses, naming `SweepArm.replicate` and
+`LaunchRequest.replicate`. A kind's contract need not seat `replicate`: every kind's rig holds it. No stored identity,
+golden key, cell or bundle fingerprint moves, and `IDENTITY_VERSION` stays 25. The quick path's
+`Eval(replicate_control=True)` is not in this release.
+
+### evals: a second cancel is never lost to a renewal's timing, and a cancelled re-grade releases its guard
+
+**Fixed:** a job lease handed its job the cancel request it last read from a field the lease pool's threads shared, so
+a renewal whose verdict reached the loop after the job's own write had found a further request handed over the
+further request under the first one's reason, and the first one never: the job heard one cancel, not two, and a run
+drained when it should have been cut. Each read now carries the request it found to the loop, and each request is
+handed over once, with its own reason. A re-grade cancelled again while it left its result's re-grade guard skipped
+the guard's release, so every re-grade of the result was refused until the guard's lease lapsed; the release is now
+made however the exit is cancelled, and the cancellation raised after it.
+
+**Consumers:** nothing to change.
+
+### evals: a host's claim reader sees the items a cell's extraction dropped
+
+**Added:** `ClaimView.dropped`, each item a cell's extraction dropped (#1478), as a `ViewedDroppedClaim`
+(`threetears.evals.kernel.host`, provisional): the model's text and excerpt, its tags, its unit and segment, and the
+failure that dropped it. It defaults to empty, so a view a host builds itself still constructs.
+
+**Changed:** launch reads each claim reader on a third synthetic cell, one whose only listed item was dropped, and
+refuses a reader that fails there.
+
+**Consumers:** a cell with drops is graded over the claims kept, so a host reading counted per unit or as a share over
+`view.claims` alone is over a smaller population than the judge listed. Withhold it on a cell with `view.dropped`, or
+count the drops as the grounded share does, and raise the measure's `definition_revision`.
+
+### evals: an extracted claim no repair fixes is dropped and counted, not the criterion lost (#1478)
+
+**Changed:** an item the claim extraction lists whose excerpt is not in its segment, or whose `restates` quote names
+no single earlier claim, is still asked again alone for its repair rounds, but one still failing after them, or that
+the repair budget left un-asked (a round asks what the budget holds, in list order), is now dropped with its failure,
+and the rest of the cell is graded. What drops is settled among the items kept: a later item whose restatement
+names no claim kept, or another than it named, is dropped too, and one that only the dropped item made ambiguous is
+kept. Before, one such item
+lost the whole criterion for the cell, which on long answers, where some item nearly always fails, lost most cells.
+A cell loses the criterion (`repair_budget_spent`) only when more items are dropped than the larger of 10% of the
+items listed or 2.
+
+**Added:** the grade stores each dropped item as the model gave it, with its failure (`ClaimGrade.dropped`, each a
+`DroppedClaim`, provisional in `threetears.evals.schema`), and the tally counts them (`ClaimTally.dropped`,
+`dropped_specific`). A new diagnostic reading, `<c>_dropped`, counts them on every criterion. The grounded share
+counts a dropped specific item as not grounded (the lower bound), the unresolved share counts it as unplaced, and the
+resolved share leaves it out (the upper bound), so the bracket widens rather than the share rising. A lost criterion
+records the claim step that lost it, `extract` or `truth` (`EvalResult.claim_failure_steps`; `ClaimFailureStep`
+and `CLAIM_FAILURE_STEPS` in `threetears.evals.schema`). Core minor 15.33; each is left out while empty or 0, so a
+document stored before it is unchanged and reads none.
+
+**Hosts:** the claim extractor's identity moves, so every claim criterion's fingerprint moves and cells graded before
+this build pool with none graded after. Grade older runs again under the current definition
+(`result_regrade_claims`) to compare them. A host claim reader that answers `dropped` renames it.
+
+### evals: a run's cost cap states the hold it refused, and a claim criterion's hold is tighter (#1482)
+
+**Changed:** when a run's cost cap refuses a running cell's judging or a claim criterion, its cost-cap stop record
+(`BudgetStop`) now stores the first hold it refused as `refusal`, a `HoldRefusal` (provisional, in
+`threetears.evals.schema`): its `phase` (`rubric_dims` or `claim_criterion`, with the `criterion`), its `cause`
+(`HoldRefusalCause`: `short`, the cap had too little left for a priced hold; `unpriced_phase`, the phase or a call or
+bill of it could not be priced and the run's spend reached the cap; `unpriced_running`, the running cells' spend
+could not be priced; `unpriced_result`, a recorded result's spend could not be priced), the `hold` it asked for
+wherever it was priced, and what the cap had `left` for it, for `short` alone. Core minor 15.32; absent when no hold
+was refused, so a record stored before it is unchanged. The run's stop line, which `run_get` and a run's job status
+print, ends with the refusal in its cause's words, and the run's log line at each refusal states the same.
+
+**Changed:** a claim criterion's price ceiling, the hold it asks the cap for, prices each verify call's evidence at
+the documents' own characters: the bytes of the widest characters the page budget lets the step read, as written or
+after NFKC, and a line for each sentence the selected tiles can show, where it priced four bytes for every character
+read and a line for every sentence of every document. Every verify call is priced so, batches, the re-ask and repairs
+alike (a repair re-sends its batch's evidence). It stays an upper bound on what a call is shown, and now holds for
+characters NFKC widens, which four bytes a character fell short of. In the issue's synthetic cells of 50 fetched
+pages read 60,000 characters a step, the hold falls by 44 to 51%. A web check's windows and every call's output cap
+are priced as before.
+
+**Hosts:** nothing to change. To size a run's `max_cost_usd` from a `short` refusal, read its `hold` against its
+`left`: a cap that leaves the hold beside a cell's other spend admits the phase. An unpriced cause is fixed by pricing
+what could not be priced, not by a larger cap. A claim criterion's hold is still a true bound, so it
+stays above what its grading bills.
+
+### evals: a sweep takes the spend mode a launch takes (#1487)
+
+**Added:** `sweep_launch` takes `spend_mode` (`SweepSettings.spend_mode`, so `SweepArguments` and the action's parameters too), `apparatus` by default or `decision`. It is stamped on every arm's run as `run_launch` stamps it on its runs, so a powered comparison a decision rests on is one sweep, with its one cancel and its one campaign write, rather than one `run_launch` per arm. A sweep stating `monitoring` is refused before its campaign is created, with the refusal `run_launch` gives, since only a schedule's tick launches in it.
+
+**Changed:** the sweep's record keeps the mode (`SweepLaunchArguments.spend_mode`, core minor 15.31, default `apparatus`), so a sweep taken up again launches an arm that never launched under it. `refuse_monitoring_without_a_schedule` (in `threetears.evals.run.launch`, not exported) is the one refusal both launches make.
+
+**Hosts:** a caller that states no `spend_mode` sees no change: its sweeps record `apparatus`, as before. A build before this one launches a taken-up arm as apparatus, so deploy every process that takes sweeps up together.
+
+**Consumers:** discodon (develop 4d1932d32) has no code that calls `sweep_launch`; its operators reach it through the
+evals tool, where a sweep stating no mode records `apparatus` as before. No
+other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
+
+### evals: one re-grade of a result applies at a time, in any process (#1475)
+
+**Fixed:** two claims re-grades of one result could interleave so the second's trace write landed between the first's
+trace and result writes. The result then carried the first's tallies and the trace the second's grades, and the
+first's grade was dropped. The `result_regrade_claims` job key stopped two jobs only inside one process, and
+`regrade(apply=True)` or `rejudge_result` called directly took no guard at all.
+
+**Changed:** `rejudge_result` now takes the result's re-grade guard before its first read and releases it when it
+returns or raises, so every path that applies a claims re-judge or re-grade takes it: `regrade(apply=True)`, the
+`result_regrade_claims` job and a host's direct call. The guard is a stored document (`eval_regrade_guard`, core minor
+15.30; `EvalRegradeGuard`, provisional in `threetears.evals.schema`) on the job lease's numbers. It is renewed while
+the re-grade runs, and a holder that crashed frees it within one lease (`DEFAULT_JOB_LEASE_S`). A holder whose guard
+lapsed and was taken over writes nothing more.
+
+**Hosts:** a re-grade of a result that another re-grade is applying to now raises `ConflictError`, naming the guard and
+since when it is held, before anything is read, called or written. Wait for that re-grade to end, polling it with
+`job_poll` if it is a `result_regrade_claims` job, then re-grade again if a criterion is still lost. A build before
+this one does not honour the guard, so deploy every process that re-grades a store together.
+
+**Consumers:** discodon (develop 4d1932d32) calls `regrade` once, from `regrade_lost` in `discodon/evals/story_sets.py`,
+on a pass's own fresh results (`tools/eval_story_sets.py --regrade-lost`), which no other re-grade holds; a
+`ConflictError` there stops that command, naming the guard. `eval_regrade_guard` is in its runtime document types
+(`tests/unit/audit/test_registry.py`). No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a criterion a re-grade lost is reported as lost, not as redefined (#1479)
+
+**Changed:** under `claims_definition="current"`, a re-grade report (`Regrade`, and the `result_regrade` action's
+result) lists a claim criterion the cell lost under today's definition in a new `claims_lost`, not in
+`claims_redefined`: each a `LostCriterion` (`threetears.evals.run`) with its criterion, today's `fingerprint`, what was
+`lost` (`criterion`, which then carries no reading, or its `ground` or `web` step) and the `loss`, and its price
+ceiling. Before, it was listed under `claims_redefined` with its recorded and today's fingerprints equal, which read as
+a definition mismatch. It is still graded again by the same route, under the same definition, and `claim_criteria`,
+`claim_ceiling_usd` and the `result_regrade_claims` cap count it as before. `claims_redefined` now holds only criteria
+graded under another definition than today's, each a `RegradedCriterion`.
+
+**Hosts:** a host that reads `claims_redefined` to find what a re-grade will take reads `claims_lost` beside it.
+
+**Consumers:** discodon (develop 4d1932d32) keeps each `Regrade` whole (`regrade_lost` in
+`discodon/evals/story_sets.py`) and reads neither `claims_redefined` nor `claims_lost`: nothing to change. No other
+consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a claims re-grade counts a lost write's grade once, and a lost cell does not split a stored-web run
+
+**Fixed:** a claims re-grade under today's definition retried after its result write lost a race was refused, or its
+criterion lost as `evidence_over_cap` after its calls were paid, when the trace had room: the check before spending
+counted the grade the lost write left on the trace twice, once as the live grade and once as a replaced one, though the
+write keeps it only once. The check now counts the replaced grades by the rule the write keeps them by.
+
+**Fixed:** a run re-graded whole over its stored searches was held out of pooling when the re-grade lost a cell:
+the lost cell, holding no tally, read its definition without the `+stored-web` mark its siblings carry, so the run read
+as graded under two definitions (`claims_mixed`), and a loss no re-grade takes (`unresolved_over_ceiling`) kept it so
+for good. A cell that lost the criterion holds no web readings, so it now reads as a sibling under the same definition
+does (owner, 2026-12-12); a run that holds both stored-web and live-searched tallies stays mixed.
+
+**Hosts:** nothing to change. A run held out for that reason pools once read by this build.
+
+### evals: the text map's names join the host contract (#1477)
+
+**Changed:** `threetears.evals.schema.TextMap`, `TextMapPiece`, `TEXT_DECODERS` (the decoders a span may name) and
+`TEXT_MAP_PIECES` (the cap on a map's pieces) are `host-contract`, no longer `provisional`: a host is the only builder
+of a map, so they move only with a `MIGRATIONS.toml` record naming their replacement.
+
+**Hosts:** nothing to change. A public-API gate that refuses provisional names in production now admits these.
+
+### evals: an evidence document carries the host's text map onto its sources
+
+**Added:** an evidence document may carry `source`, the host's map from the text a candidate was shown onto the
+documents that text was cut, excerpted or rendered from. 3tears checks it when the document is built, stores it with
+the evidence and returns it as sent. The map decides nothing: no grade, fingerprint, identity, pooling key or digest
+reads it, the claim evidence digest a grade names included, so a cell graded with a map grades as it does without one,
+and a host can add or fix a map without moving any of them. A host that sends no map sees one change: the 20
+bytes the claims cap now reserves for every cell (below).
+
+**Hosts:** to send a map, set `EvidenceDocument.source` to a `TextMap` (core minor 15.29, optional, left out while
+unset): `document`, the default source, and `pieces`, in order. A source document is named `doc_` and the SHA-256, in
+lowercase hex, of its exact UTF-8 text, with no normalization, trimming or line-ending change; for a UTF-8 response body
+with no byte-order mark, kept as decoded, that is the search fetch record's `body_sha256`, so a map joins its fetch by
+id. Each piece (`TextMapPiece`) sits at `at`, a [start, end) in code points of the document's text, and is one of:
+
+- a span: `from`, a [start, end) in its source, `decoder` (`identity@1`, the text itself, or `json_string@1`, a JSON
+  string's content with its escapes as written), and `document` where it is not the default;
+- a literal: `literal`, text the host wrote;
+- a rule: `rule`, a label `<name>@<version>` such as `excerpt@1`, and `text`, the text that rule wrote.
+
+A map is refused when built, naming the piece and the rule it broke, when its pieces do not cover the text exactly and
+in order from 0, a piece is empty, a literal's or rule's text is not the text at its place, a rule label is malformed,
+an `identity@1` span's `from` and `at` differ in length, a `json_string@1` span's `from` is shorter than its `at`, a
+decoder (`TextDecoder`, a plain string in the type) is one this build does not know (`TEXT_DECODERS`), a range or document id is malformed, or it holds more than
+`TEXT_MAP_PIECES` (16,384) pieces. Spans are not checked against their sources here; whoever holds a source does
+that.
+
+A map yields at the byte caps, so it never costs a grade. Documents are measured against `CLAIM_DOCUMENT_BYTES`,
+and the trace against `CLAIM_TRACE_BYTES`, without their maps for every decision: the evidence's check, the
+runner's evidence-alone check, the web checks a grade keeps and a re-grade's room. Where the trace would not also
+hold the maps, every map in the cell is dropped before it is stored, and the drop is recorded on the evidence
+(`ClaimEvidence.maps_dropped`) and on each tally (`ClaimTally.maps_dropped`), both left out while False. A report
+names such cells in its method section (`claims_maps_dropped`); no reading reads the drop. Every decision reserves
+the 20 bytes the drop's record takes, whether or not the cell carries a map, so a cell is decided alike with a map
+or without one and a stored trace never passes the cap; for every cell the claims cap is so 20 bytes tighter than
+before. A stored trace is read as stored, maps and all, and never refused for them, even one whose maps would not
+fit (a 15.28 build can write one back); only a write decides a drop, so such a trace's maps are dropped, and the
+drop recorded, when it is next written. A re-cut whose documents differ from the stored ones in their maps alone
+changes no document.
+
+### evals: a citation the grader cannot repair leaves its claim unresolved, not the cell's groundedness lost
+
+**Changed:** a claim whose ground citation still fails its checks after its repair rounds, or that the cell's repair
+budget leaves un-asked, no longer loses the cell's ground step, and with it `<c>_grounded_share` (owner, 2026-12-11).
+The claim is unresolved: it reads not grounded, and the step completes. Before, one such claim in a cell of about fifty
+lost the reading, so research-heavy cells kept it about a third of the time. `<c>_grounded_share` keeps its formula
+and is now stated as a lower bound: an unresolved claim is in its denominator and never its numerator. Two readings
+join it, both only for a criterion declaring `grounded_in`: `<c>_unresolved_share` (ranked, lower is better:
+unresolved over asserted specific claims, so the grader's noise is read apart from grounding) and
+`<c>_grounded_share_resolved` (a diagnostic, the upper bound: grounded over asserted specific claims less the
+unresolved ones). The unresolved share is read only where the ground step asked the grader about at least one passage
+of a document the candidate was given: a cell given none carries no unresolved share, never 0, so an arm that did no
+research cannot rank best on it. A cell whose unresolved asserted specific claims exceed the larger of 10% of them or 2 still loses
+its ground step, under a new loss, `unresolved_over_ceiling`, so a grader that cannot cite reads as lost, never as
+ungrounded claims; each unresolved claim on such a grade still stores its failure and the grader's reply (its
+`grounded` None), since they are how a broken grader is seen and its fix confirmed. A hedged or attributed claim left unresolved is stored so and counts toward neither. A truth repair
+that fails still costs the cell the criterion, as before. The verifier's identity moves (the unresolved rule and the
+ceiling's numbers are part of it), so every claim criterion's fingerprint moves.
+
+**Hosts:** each unresolved claim's grade stores why, beside its `grounded` (False): `GradedClaim.unresolved`,
+`unresolved_failure` (the check its last ground answer failed, as a repair names it to the grader) and
+`unresolved_reply` (the grader's last answer for it, as given), and `ClaimJudgeCounts.unresolved_specific` counts the
+asserted specific ones (core minor 15.28, each optional and left out while unset; a tally stored before it reads 0,
+which is true, since then such a claim lost the step). On a grade lost to `unresolved_over_ceiling` the three fields
+stay set with `grounded` None, and the tally counts none of them unresolved. `CLAIM_LOSSES` gains `unresolved_over_ceiling`, a ground loss
+alone, recorded on `ClaimGrade.ground_loss` and `ClaimTally.ground_loss` like `unreadable`; a host listing the losses
+by name adds it. A host listing a criterion's ranked readings gains `<c>_unresolved_share`, which a cell that lost its
+ground step counts as lost, as it does the grounded share. `ClaimTally.ground_asked` (left out while False) records
+that the ground step made a call; a tally stored before it carries no unresolved share. An empty grader reply is
+stored as the empty string it was.
+
+**Hosts, the fingerprint move:** because every claim criterion's fingerprint moves, cells graded before this build and
+after it are two definitions of every claim reading, and never pool: not the groundedness readings alone, but the
+truth readings too (`<c>_false_per_unit`, `<c>_false_unit_share` and the rest), though truth is graded as before. A
+campaign holding runs graded on both sides shares no claim cell across them. To compare older runs with new ones, grade
+the older runs' stored cells again under the current claim definition.
+
+**Changed, pooling keys on claim definitions (owner, 2026-12-11):** the definitions a run's claim criteria were graded
+under (`EvalResult.claim_fingerprints`, else a tally's own) join the definitions coordinate beside its measure
+definitions and claim cuts (`definitions_level`, new `claim_definitions`), so pass^k cells, a campaign's cells and
+apparatus classes, the lenses (history, pivot, frontier, series, step) and a two-run bisection never combine runs graded
+under two definitions of a criterion. **What every host sees:** a run graded under an older claim definition pools and
+compares only with runs graded under that same definition, so with none graded under today's: in a campaign holding
+both, an arm's older and newer runs stand in two cells, a frontier point names the older run's cell apart
+(`other_measure_definition`), a comparison set says the claims were graded under more than one definition, and a
+bisection shows each run's `claim_definitions`. It pools again once each of its cells is graded again under today's
+definition (`result_regrade_claims`, below). Attestation does not cover it: `runs_attest` fills a coordinate a run
+never recorded, and every claims run records its definition, so stating one comparable would replace a record; that is
+left for a later change. A run graded again in part (one cell refused by name, or not yet asked) holds two definitions
+of one criterion: its own pass^k would read trials of two instruments as repeats of one, so it is no pass^k cell's
+(`unresolved`, naming the criteria) and a rig of its own in a campaign until the rest of its cells are graded again;
+a cell that cannot be graded again keeps its run so. A cell that lost a criterion and recorded no definition for it
+pools with nothing. `CELL_MODEL_VERSION` is 17: every claims run's definitions digest moves; a stored analysis's cells
+move only in a campaign whose runs disagree. Runs holding no claim criterion move nothing.
+
+**Hosts, grading stored cells again under today's definition:** `regrade` and the `result_regrade` action take
+`claims_definition` (`"recorded"`, the default, unchanged; or `"current"`). Under `"current"` every claim criterion a
+stored result holds under another fingerprint than today's is graded again whole, whether its grade completed, lost its
+ground step, or was lost whole; one already under today's is left as it is, unless an earlier such re-grade lost
+it, whole or its ground or web step (a provider error, a reply cut short, a hold its calls outgrew), which is graded
+again the same way, so a failed re-grade is retried through the same action. It reads only what the cell stored: its
+claim evidence and documents as its trace keeps them, its case, and the run's recorded judge, asked as the run asked
+it; a criterion whose stored evidence, or documents for a criterion reading groundedness, are missing is refused by
+name before anything is written or spent. **It searches nothing:** a live search would grade an old cell against pages
+read today, so a criterion with a web budget re-reads, under today's prompts, the web checks the cell's trace stores
+(each window's text, title, address and snippet flag, all a reading call is shown; what is not stored is the rest of
+each page, so no new window is cut). Each claim today's grade nominates is read over the windows of the stored check
+made of a claim said at its place (the same proposition first), each stored check for one claim at most, and up to the
+cell's web budget. A nominated claim no stored check is of is never searched: it reads `skipped_cap` and unverifiable,
+with `GradedClaim.web_unstored` (new, core minor 15.28, left out while False) naming why. It counts under
+`web_skipped` and `<c>_web_skipped`, and again apart in `ClaimJudgeCounts.web_unstored` (new, left out while 0), so
+the report tells it from the budget: its own caveat, `claims_web_unstored` ("had no stored web check to re-grade
+from"), whose step is a new run, since only a run searches live and a resume reads what was stored; and a line of its
+own under the scoreboard. The bundle's `n_web_unstored` and the report input's `web_unstored` (by arm) carry it, and
+`n_web_skipped`, `web_skipped` and `claims_web_skipped` now count only cells the budget skipped. A repeat of a stored
+grade marks a claim it doubts that the first grade never checked the same way. A stored check made of another
+proposition said at the same place can decide today's claim; the new record then names that proposition
+(`WebCheckRecord.searched_for`, new, left out while None), so its searches never read as made for this claim. **What
+a re-graded web reading rests on:** the original run's searches and windows, written and cut for the wording then,
+a known input difference from a cell that searched live under today's definition, so the two are kept apart (session
+lead's decision, flagged for the owner): the grade and tally record it (`ClaimGrade.web_stored`,
+`ClaimTally.web_stored`, new, core minor 15.28, left out while False), and the criterion's definitions coordinate
+reads its fingerprint marked `+stored-web` (`claim_definitions`), so a re-graded web cell and a live one of the same
+criterion share no pass^k cell, campaign cell or lens pool, and a run holding both is graded in part. Re-graded cells
+pool with each other; a criterion with no web budget pools with live cells under today's definition as before. A
+criterion whose stored checks were made over other claim evidence
+than its trace stores is refused by name before anything is spent. `web_search` is refused under `"current"`, and
+`external_rates` is unread.
+Report first: without `apply` it names each criterion in `claims_redefined`, with its recorded and today's
+fingerprints and `ceiling_usd`, the most grading it again can cost, priced as the judge phase prices a criterion before
+admitting it (each step under its own repair budget, the web step on the stored windows with no search),
+and `claim_ceiling_usd`, their total; it reads the judge's client for fingerprints and prices and makes no call. Then
+`regrade(..., claims_definition="current", apply=True)` grades them, stores the new grade, tally and
+fingerprint, and reports the actual cost in `claim_cost_usd`; the spend is the re-grade's own, never the cell's
+`cost_usd`, and the program budget counts it with the re-judges'. Every kind of re-judge record a result carries (of its judged
+dims, of its claim criteria, and their re-grades) is a look at an aspect's contrasts when made after the first, so a
+claims re-judge or re-grade now raises an aspect's looks count and marks it a lower bound, as a re-judge of judged dims
+does; the readers take the kinds from one place (`rejudge_records`). The old fingerprint and tally or loss are kept on the
+result's `claim_regrades` (a `ClaimRegrade` per pass, each criterion's `ClaimRegradePrior`: `fingerprint`, `tally`,
+`loss`), and the old grade on the trace's `claim_grades_replaced` (criterion -> the grades replaced, oldest first, each
+naming the definition it was graded under); both core minor 15.28, left out while empty, never read as current, never
+pooled. The grade goes on the trace, written in the trace's own write before the result's, so a result write that loses
+loses no grade, and a retry never records the grade the lost write left as the one it replaced; and no read of a result
+carries a trace-sized grade. A second apply finds every criterion under today's fingerprint and changes nothing,
+unless the first lost one. The grades a re-grade replaces count in the trace's `CLAIM_TRACE_BYTES` beside the live
+ones: a cell whose trace has no room for the grade it keeps beside a new grade of its size is refused by name before
+anything is spent (the old grade is never trimmed to make room), and a new grade is fitted to the room left, as a live
+grade is. A re-grade under holds brings the judge's prices up to date before its first call.
+`regrade` takes `max_cost_usd` (keyword, default None): under `"current"` it admits the re-grade on its price, refused
+with nothing spent or written when the criteria's ceilings together pass it, one cannot be priced, or a judged dim of
+the result failed (its re-ask is priced nowhere) and `claims_only` is not set; applied, each criterion is held to its
+own ceiling, as the judge phase holds one, and a call that would take it past is refused and the criterion lost as
+`hold_exceeded`. `regrade` and `rejudge_result` take `claims_only` (keyword, default False): the claim criteria alone
+are graded, and the result's check and judged dims, a failed judged dim included, are left as stored, untouched.
+
+**Hosts, the reading protocols:** `ResultView` and `SpendView` gain `claim_regrades` (each re-grade as a
+`RescoreView`: its spend and when it was made), and `ResultView` gains `claim_fingerprints`; a host class implementing
+either adds them, and `ResultReading` and `ResultSpend` carry them (a host constructing `ResultReading` directly passes
+both). The spend lenses' grouped read asks a host store's `result_groups` for a new `values` measure, `claim_regrades`,
+beside `judge_rescores` and `claim_rescores`; a store that allow-lists measures adds it. A host handing the engine
+`EvalResult` or `ResultReading.of(...)`, or passing `EvalStorage` or a generic store, does nothing.
+
+**Hosts, applying it through the app:** `result_regrade_claims` (new, a spend action, as a job) applies a re-grade under
+today's definition with a required cap, `max_regrade_cost_usd` (named apart from a launch's `max_cost_usd`, since a tool
+gives one parameter name one meaning), at or below the host's run cost ceiling. Price it first with `result_regrade`
+(`claims_definition="current"`), which spends nothing. The call refuses with nothing spent or written as `regrade` with a
+cap does, and when there is nothing to grade again. It grades the claim criteria alone (`claims_only`): a result whose
+judged dim failed is graded, and the failed dim stays as stored for its own re-judge. A criterion with a web budget is
+graded too, over the web checks its cell stored, since nothing is searched. The job's result, through `job_poll`, is the `Regrade`, its `claim_cost_usd` the actual cost. One
+re-grade of a result runs at a time. `result_regrade` still reports and never applies a claims re-grade; its refusal
+now names `result_regrade_claims`. **Reach-back:** builds of this line at core minor 28 from before `claim_regrades`
+(the claims-unresolved chunk builds pushed before it) refuse a result carrying it, and a trace carrying
+`claim_grades_replaced` (`extra_forbidden`, naming each), so a host that rolls back to such a pin after applying a
+re-grade cannot read the re-graded results: deploy and roll back this line as one, and roll back only to a build at
+core minor 27 or below, which keeps both under its newer-minor tolerance.
+
+**Changed, citations by id:** the grader no longer copies a quote. Each passage, key fact and web window is shown split
+into its sentences or table rows under ids (`S3.1`, `K1.1`, `W2.3`; a document's title as `S3.0`), and a citation
+names the ids of every sentence it relies on, as many as it needs, written bare or in their brackets as shown
+(`[S3.1]`): a value's sentence and the
+earlier one a reference points back to ("Ann Lee joined the band in 1979." and "He left that same year.") are cited
+together. Code checks provenance only (owner, 2026-12-11): that each id exists, was shown for that claim, and belongs
+to evidence the step may cite (the truth step and its re-ask, the case's key facts and documents; the ground step, the
+`grounded_in` documents the candidate was given; the web step, the windows it read). Code checks no word: whether the
+cited sentences support the claim, however they write its subject or value (another language, another date or number
+format, a nickname, a reference, a value stated relative to another), is the grader's judgement, which calibration with
+known answers measures. The grader states the words it relied on, stored with the citation for audit and never
+checked. Code stores a citation per piece of evidence: a citation naming ids of several pieces is a citation of each,
+with its stance, and citations of one piece with one stance join into one, ids in order and each distinct stated word
+kept. A reply naming an id not shown for the claim, naming none, or citing one piece both for and against the claim
+is asked again, and a ground claim whose reply stays malformed is unresolved. A web verdict cites the one window that
+decides it. Code extracts the cited text,
+so a quote that is not on the page can no longer fail a citation. Sentences end at Unicode's sentence terminals (`。`
+and `！` included) and at line breaks. The same citation repeated, or an id named twice, is one citation; a reply's
+answer to a claim not asked, beside an answer to every claim asked, is left out and the reply used, while a reply
+leaving an asked claim out is asked again in full, as before, since its numbering may have slipped. The truth step,
+its re-ask and repairs, the ground step and the web step all cite this way. The extractor finds an excerpt in its
+segment under Unicode-level folding with spaces dropped, on Unicode's word boundaries (through `regex`, now a direct
+dependency of `3tears-evals`), so a space more or less never costs it a repair; a restatement's quote is compared
+with the earlier excerpts the same way, spaces left out, so a quote copied from the model's own excerpt names it. The verifier's, the extractor's and the
+web step's identities move again.
+
+**Hosts, citations by id:** `ClaimCitation` and `WebCheckRecord` gain `ids`, `spans`, `text`, `value_words` and
+`subject_words` (core minor 15.28, each optional and left out while unset). A citation by ids stores no `quote`; a web
+check's record still stores its `quote`, the cited text's first 300 characters, with a `value_span` over the whole of
+it, so a build that reads no ids still reads what decided the check. A grade stored before keeps its quotes and reads
+as it did. A host that renders a citation reads `text`, and may show `value_words` and `subject_words` as the grader's
+own account of its reading, never as checked.
+
+**Hosts, provenance coordinates:** a grade names the exact texts its offsets index, so a citation joins another
+record by code. `ClaimGrade.documents` stores each document its calls were shown passages of, once, as a
+`DocumentDigest` (its id and the SHA-256 of its text exactly as stored: UTF-8, lowercase hex, never normalized, folded
+or trimmed), and `ClaimGrade.segment_sha256` each output segment's SHA-256 of its text as 3tears holds it
+(`Segment.text`, which is trimmed of leading and trailing whitespace when the segment is built, and nothing else), so
+a host joining on a segment hands the other side that same trimmed text (core minor 15.28, each left out while
+empty). Each cited id's span in `spans` is code-point offsets `[start, end)` into that same text: a
+passage's into its document's whole text, never the passage; a key fact's into its line as shown; a web window's
+into the window's text. A claim's `start` and `end` are code-point offsets into its segment's trimmed text. A record that
+names a text by its SHA-256 and a statement by spans in it joins where both hold the same string; a page extracted
+otherwise, or a JSON record shown decoded instead of raw, digests differently and does not join.
+
+**Hosts, the web step's price:** a claims criterion that checks on the web is priced for each window's sentences
+shown one per line under an id. Its ceiling's windows part grows about 2.5 times (from about 3.7 before the ids'
+width was bounded by what a check can show), on every web criterion, so under a tight run cap more criteria are set
+aside as `cost_cap`. Raise the cap, or narrow `WebBudget.page_chars`, to keep the same number running.
+
+**Changed, the page shows the bracket:** the grounded share leads, the lower bound, and where some cell left a claim
+unresolved its upper bound follows it in the same cell as detail, `64% (55 to 72); 73% of placed claims`, with one
+line in the methods' Disclosures saying what the two are; a campaign with no claim unresolved shows the one figure.
+`<c>_unresolved_share` is named for what it now counts, `Share of specific claims the grader's reply could not place`
+(its descriptor's reader name; a host matching the old `Unresolved share of specific claims` updates the string): since
+citations are checked for provenance only, a claim is unresolved only when the grader's reply stays malformed. A claim
+reading's row in the contrasts table names the cells each side lost to claim grading after its cases (`12 paired; 2 of
+the arm's cells lost to claim grading`), so a share over fewer cells is not read as one over all of them, and the
+line under the scoreboard tells a ground step's losses (`unresolved_over_ceiling` among them) apart from the
+criterion's: they cost the grounded and unresolved shares and no truth reading. A claims judge with a grounded share
+that no claim read has asked about groundedness is said to read as a screen on it: the share is the grader's own
+judgement of support, which code does not check.
+
+**Hosts, the bracket's figure:** `JudgedArm.resolved_mean` (bundle, left out while None) carries the bracket's upper
+end on a grounded share's arm where it differs from `mean`, and the report input's `Judged.resolved` (by arm, left out
+while empty) hands it to the analyst beside `Judged.lost`. Neither is written where no claim was left unresolved.
+
+### evals: the analyst's headline is the reader's most important takeaway
+
+**Changed:** the shipped analyst skill frames a report's headline as the single most important takeaway for the
+reader's decision, chosen and worded by the model's judgment: a call, a trade, a gain with its price, "no difference"
+when that is the news, or what is unresolved, with cost free to lead (owner, 2026-12-10). Five truth lines bind every
+takeaway (`writing.md`, What must hold): every figure through a figure key, nothing stronger than its evidence, words
+that agree with their figures, a caveat that could reverse the takeaway travelling with it, and arms named as the
+reader knows them. Every other writing rule is now a consideration with its reason. The editor's first rubric item,
+`First screen`, is renamed `Most important takeaway` (does the page lead with what matters most to this reader, and is
+that takeaway true?), and a takeaway stated stronger than its evidence, or missing a caveat that could reverse it, is
+a must_fix. The 11-of-14 pass bar is unchanged. Promoted on the owner's read of a live run against the previous skill,
+not measured (`PROMOTIONS.toml`).
+
+**Hosts:** an editor's answer names item 1 `Most important takeaway`; one naming `First screen` is refused against the
+shipped `editor.md`. A report writer template created from now on scores `report_writer.most_important_takeaway` in
+place of `report_writer.first_screen`; a template already stored keeps the rubric it was created with.
+
+**Consumers:** discodon (develop 4d1932d32) reads neither `report_writer.first_screen` nor
+`report_writer.most_important_takeaway`, and its scripted editor reads the rubric items from the system text it is sent
+(`tests/unit/evals/scripted_writer.py`), so it names item 1 as `editor.md` does: nothing to change. No other consumer
+imports `threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: an analyst's page over evidence that has since moved says so
+
+**Fixed:** the analyst's page a campaign is served (`campaign_report`, `report_read`) no longer reads as the
+campaign's current takeaway once its evidence has moved since the report was written. Where the campaign holds other
+runs than the report read, or a run it read unfinished has since finished, been archived or left the campaign, the
+page opens with one line under its masthead, after what stopped a run and before a draft's line, in HTML
+(`<p class="callout warn" data-part="moved">`), Markdown and text alike, every count from the data: `Written before 1
+of its runs finished; regenerate the report to read the campaign as it stands.` One check decides it
+(`threetears.evals.analysis.evidence_moved`), and the campaign listing's `why_regenerate` reads the same one, its
+words unchanged. A report over the campaign's current evidence, the code-only page, and a version read by its id
+(`report_doc_id`) are as they were.
+
+**Hosts:** the served page of a campaign whose evidence moved since its report gains that first line (a rendered-page
+change; a host pinning page strings or the HTML's first callouts sees it). `ReportDocument.needs_regeneration` and the
+JSON form are unchanged.
+
+**Consumers:** discodon (develop 4d1932d32) serves the package's page as rendered, so a moved campaign's page gains the
+line; its campaigns page reads `needs_regeneration` and `why_regenerate` (`web/src/evals/CampaignsPage.tsx`), which are
+unchanged. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears reads is named
+`THREETEARS_...`").
+
+### evals: the headline is the campaign's most important conclusion, and a judged host measure is named (#1465)
+
+**Fixed:** a reading every arm ties on is never a campaign's lead nor an aspect's verdict line's, and is not named
+there, declared or exploratory (owner, 2026-12-09 and 2026-12-10): the pass rate where each arm passed the same count
+of the same graded trials, and a grader's measure, check or judged dimension every arm reads the same over the same
+cases (a quick eval's check at 0 of 15 in every arm no longer leads with `Sourced score: Bad level with C`). The lead
+passes over it to the next grader listed, or to what separates the arms (`Reply cites policy check: Bad worse than C.`
+where every arm passes 0 of 60 trials); where nothing does, it says so plainly in the undecided words (`The evidence cannot tell same and current
+apart on any reading.`), never listing what was compared. A choice whose arms tie on the pass rate, which it reads them
+on alone, leads on and folds under `The evidence cannot tell C, R-ground and Bad apart.` A change whose arms tie on the
+pass rate folds, and is listed among several aspects, under what its lead says. No surface says "the pass rule could
+not separate the arms": true but obvious. The tied rows and pairs stay in the scorecard and the aspect's tables, as
+data. One rule decides a tie for every surface (`verdict.arms_tie_on_pass_rate`, `verdict.arms_tie_on`): none where a
+margin settles it (an arm shown no worse than the margin, the reading a row calls `within_margin`, or a contrast read
+separated or equivalent), where the arms are not read against each other (split across cells, under different
+definitions or setups, or one answered nothing), or where the run stopped short or measured its test setup. A reading
+that differs in any arm keeps today's lead. The advice is never moved by a tie: it reads the reading fixed in advance
+(the question's measure, else the first grader), so its promise holds, and where that reading ties it says its action
+alone (`Advice: keep v1.`, no longer `Advice: keep v1. v2 is level with it.`).
+
+**Fixed:** a number in a family the host declared `graded_by="judge"` is named in the bundle's
+`unreported_observations` (`<name> (a judge-graded host measure: only an engine claim criterion or rubric dim ranks;
+dropped, not pooled)`), where it was dropped with no word. It still never ranks. Its text (a rationale, a label), an
+undescribed string, a directionless count and the engine's own judged families stay quiet.
+
+**Consumers:** in discodon (develop 4d1932d32), the judge-graded grounded share
+(`discodon/evals/kinds/persona/grounded_claims.py`, `graded_by="judge"`) is now named in `unreported_observations`, and
+still does not rank; its pages' leads change as above. Nothing to change in its code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: true, false and undetermined claims, and the false share of the decided ones (#1399)
+
+**Added:** three diagnostic readings of a claim criterion, none of which ranks (owner, 2026-12-09: displayed only, for
+now). `<c>_true` counts the asserted world claims read true (supported, or confirmed by the web), `<c>_undetermined`
+those no shared evidence settled, and with `<c>_false` they add up to the asserted claims. `<c>_false_decided_share` is
+false over true and false: an undetermined claim is in neither part, so an arm that says more than the evidence can
+check reads neither better nor worse on it, as it reads better on `<c>_false_share`. A cell with no decided asserted
+claim has no decided share. The counts need one new stored count, `ClaimTally.asserted_true` (core minor 15.27,
+optional), so a tally stored before it carries none of the three until its cell's claims are counted again.
+
+**Consumers:** no consumer reads the three readings or `ClaimTally.asserted_true`: discodon (develop 4d1932d32) declares
+and reads none of them. No other consumer imports `threetears.evals` (at the commits named under "each setting 3tears
+reads is named `THREETEARS_...`").
+
+### evals: several candidates read against the control in one sitting (#1397)
+
+**Added:** `blind_read_sitting_create` draws a sitting over a campaign's control (or reference) and two or more
+`candidates`: one pair read per candidate, each over its own share of the cases every candidate can be read on. The
+cases are dealt at random into balanced shares (`share_cases`), so each case is shown once in the sitting, and the
+control's output never comes back to tell a rater which slot it is. Each candidate is read on about 1/k of the cases.
+`blind_read_sitting` serves one sheet (`BlindSittingSheet`) over a sitting's reads. The items are interleaved in
+rounds, each round holding the next item of every read in a seeded order, so answering from the top answers the first
+items of every read's own order: each read's sample stays random, and each read keeps its own planned length,
+preference and close. A closed read's items leave the sheet. The sheet names no read per item, and reads that show
+one case are refused. `blind_read_sitting_answer` records a person's answer on the read that holds the item, under its
+own `PersonOperation` (`blind_read_sitting_answer`), which a host's `attests_person` vouches for apart from a single
+read's answer. It returns the person's progress through the sitting (`BlindSittingProgress`), never a read's line,
+which names that read's arms. The core is `share_cases`, `sitting_order` and `blind_sitting` in
+`threetears.evals.analysis.blind_read`.
+
+**Consumers:** discodon (develop 4d1932d32) vouches for a person's answer in a sitting: its `attests_person` lists
+`blind_read_sitting_answer` (`discodon/evals/attestation.py`). It draws no sitting in code. No other consumer imports
+`threetears.evals` (at the commits named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a campaign read narrowed to one aspect (#1397)
+
+**Added:** `blind_read_create` and `claim_read_create` take `read_aspect` (ops: `aspect`): one aspect of the campaign,
+by its label or the short name its page prints. The read is drawn over that aspect's runs alone, so a blind read asks
+one template's rubric, and a pair read can name the reference and one candidate on one aspect of a screen. A campaign
+read over aspects of more than one template, with no aspect named, is refused with a remedy that names the aspects.
+An aspect is also reached by the name its page prints, and a read drawn over one is named by the aspect's label.
+An unknown aspect, and an aspect without a campaign, are refused.
+
+**Consumers:** discodon (develop 4d1932d32) draws no read in code; its operators draw them through the evals tool,
+where a campaign read over aspects of more than one template now names an aspect. No other consumer imports `threetears.evals` (at the commits
+named under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: runs counted under two claim cuts never pool (#1439)
+
+**Changed:** a result records the cut its claims are counted under (`EvalResult.claim_cut`, a `ClaimCut`, core minor
+15.26), written whenever the claims phase had evidence, graded or lost, and the cut is part of the definitions a run's
+readings were read under: a campaign's cells, pass^k and every
+contrast keep runs under two cuts apart, as they keep two definitions of a host measure apart (cell model 16). This
+covers the engine's per-unit counts (`units`, `units_with_false`) and every reading a host derives from the criterion,
+so a host changing its cut raises no `definition_revision` by hand, and runs under a cut that did not move keep
+pooling. A two-run bisection names the cut, and a comparison set says the claims were cut two ways.
+
+**Added:** `HostProfile.claim_cuts` names the cuts a host's kinds cut under today, and `HostProfile.claim_recut`
+(`ClaimRecutter`, handed a `ClaimRecutRequest`) cuts a stored cell's claim evidence again under one of them. A
+re-measure records a stored cell's missing cut from its trace (`Remeasure.cuts_recorded`; a cell with no trace stays
+unrecorded, `Remeasure.cuts_unrecorded`), and re-cuts a cell under a cut the host no longer declares through the hook,
+counting each stored grade again under the new cut, the engine's counts and the host's derived readings together
+(`Remeasure.recut`). The trace keeps the evidence its grade graded; the result's cut records each segment's unit and
+tags under the new one, and every later count of the cell (a re-measure of a moved definition, a re-judge, settling a
+pending row) reads it, so a re-cut cell stays re-cut. The run records the counts (`MeasureRemeasure.cuts_recorded`,
+`recut`) and each re-cut result the cut and tallies it held before (`MeasureReread.cut`, a `CutReread`). A
+re-cut that adds, drops, reorders or rewrites a segment, or touches the documents or session record, is refused as the
+host's defect. With no hook, the run is refused naming the stored cut and the current ones. The quick path's `Claims`
+declares its own cut.
+
+**Changed:** a claim reader's view (`ClaimView`) reads each claim's unit off its segment, never off the grade. The two
+agree on every cell graded under its own cut, so no reading moves for a cell that was not re-cut.
+
+**For hosts:** a result stored before this release recorded no cut, so a run holding one pools with nothing until it
+is re-measured (`run_remeasure`), which records each cell's cut from its trace. Re-measure stored claim-graded runs
+once this lands. A stored call or disposition reads its evidence as moved, since every campaign bundle now carries
+cell model 16. Declare `claim_cuts` once you rename a cut, and wire `claim_recut` to bring runs under the old cut
+across; a host declaring none refuses nothing on a cut.
+
+### evals: a campaign records what was decided about each arm, and flags a decision whose evidence moved (#1437)
+
+**Added:** `campaign_disposition` (op and action, write permission) records that an arm was `advanced`,
+`not_advanced` or `stopped`, with a required reason, who decided (a person attested by the host as a call's person is,
+or a model and whom it acted for) and the evidence it was read against: the campaign's runs and the bundle's
+fingerprint at the time (`ArmDisposition`, on `EvalCampaign.dispositions`, durable minor 17.16). One per arm: a new one
+on an arm replaces that arm's earlier one and leaves the others'. It works on a declared or an exploratory campaign, and
+it removes no arm from any reading. The campaign page prints a decisions table, every arm in it (`No decision` where
+none is recorded, the call's arm `Adopted` or `Kept` where the call is the later decision), each with who, when, why
+and what moved since, flagged `evidence moved since` once a run joins or the evidence changes. The report input's first
+screen carries each disposition beside the call (`FirstScreen.dispositions`, outside the input's digest). An arm the
+campaign does not have, or a blank reason, is refused.
+
+**Fixed:** a recorded call stores the bundle's fingerprint (`CampaignCall.evidence_fingerprint`). Nothing wrote it
+before, so a call's read never said whether its evidence had moved.
+
+**For hosts:** a host whose `attests_person` check names the operations it relays adds `campaign_disposition` where it
+relays a person's decisions. An adopted arm stays the campaign's call (`campaign_record`), never a disposition.
+
+### evals: an exploratory campaign names its arms and its reference (#1438)
+
+**Added:** an exploratory campaign names its arms, at creation (`campaign_arms`) or with `campaign_update` at any time,
+replacing them whole, and may mark one candidate as its reference (`reference: true`; `CampaignArm.reference`, durable
+minor 17.15). The reference is listed first, marked with ▸ on the page and as `reference` on the report input's arm,
+and is the arm a blind pair read draws a candidate against. Nothing is tested against it: the campaign stays a choice.
+A control on an exploratory campaign is refused, saying to mark a reference; a reference on a declared campaign is
+refused, saying to name a control. A declared campaign adopting a screen drops the screen's reference and names its own
+control.
+
+**For hosts:** `arms` beside `exploratory: true` is now accepted where it was refused.
+
+### evals: a scheduled run is held to its behaviour's registered bars, read on its frozen cases
+
+**Added:** `ScheduleDeclaration.bars` (`ScheduleBars`, durable minor 17.14) holds a schedule's completed runs to the
+bars registered for `bars.behavior`. Each completed slot reads every such bar on the schedule's window, its newest
+`bars.window` completed runs since its latest boundary (default `ceil(14 / launch.k_runs)`), per arm, with every pooled
+result read as its own case: Wilson on a rate, the mean interval on a value, decided by the rule a campaign's bar is.
+One `bars` outcome (`ScheduleOutcome.bars`, each a `ScheduleBarVerdict`) hands on each verdict `bars.fail_on` names
+(`missed`; `undecided-bar` for `undecided`, `no_interval` and `no_data`, as a campaign's gate maps them) and, whatever
+`fail_on` names, each bar whose reading is not counted. A verdict says what it came to in the package's shared words: `decision` (a campaign's
+`BarDecision`) and `state` (a `StateOf`, None where counted): a judged bar whose judges are not calibrated is set aside
+and an arm whose window is split on the answering model or a measure's definition is withheld, both with no decision
+and always handed on. A short window reads every bar `undecided`, saying how many of its runs it holds since when, and a slot whose
+bars cleared sends nothing, and one whose behaviour no longer has a registered bar says so. A judged bar's judges are
+tiered as a campaign tiers them, their stored profiles included. `bars_propose` takes `schedule=` (the action's
+`schedule`) to seed bars from a full window on the same reading; `BarProposals` gains `schedule`, `window_run_ids` and
+`window_size`, and its `campaign_id` is `None` for a schedule. On ten cases near a 0.8 pass rate a window-seeded bar
+reads `missed` after a 15-point drop about 80% of the time at 14 runs (k=1) or 5 (k=3), and on a steady behaviour under
+5% of the time; a steady behaviour reads `undecided` about 80% of the time, so `missed` is the gate and
+`undecided-bar` only says "not shown cleared". A campaign-seeded bar catches the same drop 7% to 40% of the time.
+Seeded simulations in `tests/test_schedule_bars.py`. The reading assumes runs independent of each other: a shock to a
+whole run (a slow provider, a drifting judge) raises false alarms, most on latency and cost bars. A drop can take up to
+a window of slots to read `missed`; the per-deploy catch is the schedule's `watch`.
+
+**For hosts:** fail a run on `missed`, not on `undecided-bar`, and expect every run after a boundary to read
+`undecided` until its window fills. A sink that matches outcome kinds exhaustively gains `bars`. `BarProposals.campaign_id` and
+`analysis.BaselineBarProposals.campaign_id` are now `str | None`: a reader that assumed a campaign checks
+`schedule` first. Declare `bars` only once every process that ticks runs this build: an older ticker reads no bar, and
+a slot it settles is not read again. `schedule_create` and `schedule_update` refuse an unknown `fail_on` token, a
+window under 2, a `fail_on` without `behavior`, and a behaviour with no registered bar.
+
+### evals: a schedule's watch says what it did not check, follows one judged dimension, and proposes judged bars
+
+**Added:** a schedule's watch (and `scope_history`, `RegressionWatch`) may name a judged rubric dimension by its
+template name (`"<context>.<dim>"`), seriesed as the mean of its counted scores. Its alert is tiered by that
+dimension's own judges, so calibrating one dimension makes it alert while others are uncalibrated; the composite keeps
+its every-dimension rule. A watch built outside a schedule takes the template's rubric as `rubric_dimensions`.
+`bars_propose` proposes a judged bar on each judged dimension of the baseline's cell (`ProposedBar.judged`; register it
+with `judged=True`), seeded and read for vacuity on the dimension's 1-5 or pass/fail scale.
+
+**Changed:** a watched measure that was not checked on a completed scheduled run reaches the outcome sink as one
+`unwatched` outcome (`ScheduleOutcome.unchecked`, each an `UncheckedMeasure` with why), where it passed in silence: a
+step on judges that are not calibrated (reported whether or not it moved), a latency withheld as read under
+concurrency, a measure with no valued step, a refused read, or a failed group. Each group of measures held to one pair
+of figures is checked on its own (#1362). `RegressionWatch.watch_run` returns the `WatchReading`. Writing a schedule
+now refuses a cadence `model_copy` built against its rules (#1363) and a host measure a judge grades (it names no
+dimension whose judges can be looked up), and warns of a `total_ms` watch without `launch.measure_latency` (#1366).
+
+**Fixed (#1356):** a move of one amount on every case, apart from float rounding of its operands, read `separated` by
+a t-test on the rounding residue. It now reads as the uniform move it is: `not_separated` with no declared range, the
+bounded test within one. A per-case mean in a history is taken with a correctly rounded sum.
+
+**For hosts:** a sink that matches outcome kinds exhaustively gains `unwatched`, and hears one on every slot while a
+watched judged measure's judges are uncalibrated. A fixture or recorded campaign whose arms differ by one amount on
+every case may now read `not_separated` where it read `improved` or `regressed`: give each case its own amount. A
+stored watch naming a rubric dimension is refused by a build from before this change, which then checks none of that
+schedule's measures; roll back only after removing such watches.
+
+### evals: a judge repeat is an action
+
+**Added:** `judge_repeat` and `judge_repeat_estimate` in the engine's action catalogue, shaped like `judge_second`
+(`run_id`, optional `result_ids`; the scope is the caller's). `judge_repeat` starts a job whose `job_poll` result is the
+`JudgeRepeatReport`; `judge_repeat_estimate` prices it against the out-of-run cap without spending. A judge that takes
+no temperature is repeated as it was first judged, at its own default: the measurement of its self-agreement that a
+temperature comparison refuses and a second judge cannot make. `judge_repeat_agreement` (read, no model call) reads
+the repeats back: per dimension and judge, n, exact agreement and kappa as `judge_self_agreement` reads them, and on a
+pass/fail dimension the passes and fails on each side of the pairs, a `PassFailSides` each
+(`ops.judge_repeat_agreement`, provisional). A host
+serving the standard tools gets all three actions with no code of its own.
+
+### evals tooling: the statistics are certified when they change, and before every tag
+
+**Changed:** the statistics certificate goes stale when a file that computes a reading or states a claim changes
+(`stats_certificate.DECIDES`), where it went stale when any of the 515 files the certification imports did. A tag is
+held to all of them: `scripts/check-stats-certificate.py` refuses a commit whose certificate is not of its own code, in
+`release.yml` and in a pre-push hook for every tag but `archive/*`. Contributors run `./scripts/install-hooks.sh` once
+more per clone. Hosts need do nothing.
+
+### evals: a case conflict is asked again and never reads supported by default, and a support covers every value
+
+**Fixed (#1338):** a world claim whose case evidence both supported and contradicted it read `supported` with
+`evidence_conflict`. In a broadcast pass, a planted false claim read so whenever a key fact gave another value for what
+it stated ("began in Glasgow", the key "in Edinburgh") and the judge cited a fact about another property as support.
+Such a claim (its citations, once precedence is read, still on both sides) now joins the cell's one re-ask call, shown
+exactly the key facts and case passages it cited on both sides and checked against those alone, with every citation
+check. Only support cited reads `supported`, only contradiction `contradicted`, both from the case. Both sides cited,
+or nothing, reads `unverifiable` with `evidence_conflict`: a conflict's re-ask that cites nothing never falls back to
+the batch's answer, the opposite of a doubted claim's re-ask, where citing nothing leaves the batch's answer standing.
+The web never checks a conflict. Precedence still decides first: a case document's support over an overridden
+document's contradiction reads `supported` and is not asked again. A key fact an overriding document contradicts is now
+a conflict, asked again. The known limit: the re-ask is shown the very evidence the batch misread, so a model that
+cites the other property's fact as the only support again still reads `supported`.
+
+**Changed:** the truth and re-ask rules say a claim stating several values ("performed drums and vocals") is supported
+only where each piece cited as support states its values for the claim's own subject and in the relation the claim
+gives them, and the pieces cited, one or several, state every value it states between them. A value stated in another
+relation (another role, attribute, time or place) supports nothing; evidence that states some values and is silent on
+the rest is not cited as support alone; evidence giving another value for one of them contradicts. A value joint by
+meaning ("written by two people together") is one value. This binds the model by rule. Code checks each support's
+quote against the evidence shown for that claim and its subject and value spans inside the quote, in one sentence, but
+cannot read coverage or relation, so a reply citing a partial support, or facts about other properties pooled to name
+every value, still reads `supported`; pooled beside a contradiction they make a conflict, never a support. A true compound the
+evidence states only in part now reads `unverifiable`, so supported counts may fall.
+
+**Cost:** no added call where a cell already asks a doubted claim again: a conflict rides in that call. A cell with a
+conflict and no doubted claim naming a key entity makes one re-ask (at most three attempts) where it made none. The
+re-ask is priced wherever the truth step is shown evidence, a key fact or a case document, at the truth step's whole
+evidence, so a claims criterion's price ceiling rises for cells with case documents. Its failing items are repaired
+within the truth step's `max_items_per_cell`; `RepairBudget`'s arithmetic is unchanged. The re-ask rule (now
+`reask-v2`) and the every-value rule move the claim verifier's identity once, so every claims criterion's fingerprint
+moves, and grades made before and after this never pool. The web step's identity does not move.
+
+**For hosts:** deploy the reader everywhere before any cell is graded or re-read under this build, and do not roll back
+past it once one has been. A stored claim may now read `unverifiable` with `evidence_conflict` (a `GradedClaim`), and a
+tally may count a conflict among its unverifiable claims (`ClaimJudgeCounts.evidence_conflicts` now nests in supported
+plus unverifiable); a build from before this change refuses both by name ("case evidence in conflict reads
+supported, not 'unverifiable'"; "counts do not nest: evidence_conflicts"). So it refuses every trace graded here that
+holds such a claim, and a result only where one judge's conflicts outnumber the claims it read supported; a result it
+does load describes those conflicts with the old "reads supported" text. Grades stored before load as they were, a conflict among them still `supported`. Nothing to change in code.
+Re-judging stored cells gives a new fingerprint; the `evidence_conflicts` and `unverifiable` readings' descriptions
+say what they now count.
+
+### evals: a claims criterion that loses the cell keeps the calls it made, and why each asked again
+
+**Fixed (#1338):** a claims criterion lost to its repair budget (or any other loss) stored only the loss: the trace
+held no grade, so nothing said which step or call spent the budget, or whether the re-ask was one of them, and the
+only way to find out was a paid re-grade with logging on. The grade's calls are built from what its steps return, and
+the loss is raised past that return. Each step now also writes every call to a record the judge phase owns, as the
+call returns, and the phase reads that record however the criterion ends: graded, lost, or cut by the cell's deadline.
+The trace keeps it as `EvalTrace.claim_losses` (criterion -> a `ClaimLossRecord`): `calls`, each a `ClaimLossCall`
+(the call's `role`, `served_model`, temperature and sent settings, as a grade's `ClaimCall`, plus `step`, one of
+`extract`, `truth`, `reask`, `ground` or `web`, and `reason`, the failure the call named to the model when it asked
+again, a repair or a reply asked again after it could not be read), and `failure`, the failure that lost the
+criterion or its step as the engine named it, which no call carries: the claims and checks still failing when a step
+stopped before its next round or after its last. A provider's or a search port's failure keeps no `failure`, since
+its message is the provider's; nor does a criterion the deadline cut. Each text is cut at 2,000 characters. It is
+kept for each criterion that lost the cell and for each whose ground or web step failed while it ran; those keep
+their grade too, whose calls these are (where the deadline struck in a ground or web step, the grade kept is the
+earlier steps', and the record also holds the calls that returned after them). A cell that lost nothing, or whose
+only loss is a ground step never asked (`documents_undeclared`), stores exactly what it stored before. The loss
+still reaches the result as before (`claim_failures`, or the tally's `ground_loss` and `web_loss`). A re-judge that
+grades a criterion again replaces its record: it drops it when the criterion is graded, and records its own calls
+when it is lost again; finishing a lost web step drops the record, since the grade's calls change.
+
+**For hosts:** nothing to change in code. A build from before this refuses a trace carrying `claim_losses`
+(`extra_forbidden`, naming it), since the field is added within the unreleased core minor 15.24: deploy the line as
+one. A rollback past this build cannot read the trace of any cell with a claims loss but `documents_undeclared`. A
+trace with no such loss is read by either build.
+
+### evals: a type checker refuses a misspelt name from the package root
+
+**Fixed:** `from threetears.evals import Evall` passed strict mypy, typed `Any`, because the root's module
+`__getattr__`, which serves its exports on first use, was visible to the checker. The checker no longer sees it, as
+on `threetears.evals.providers`: it sees each exported name's real type, and `__version__` as a `str`, and refuses a
+name the root does not export. The runtime surface and `__all__` are unchanged.
+
+**Changed:** two protocols a public signature already names are exported from `threetears.evals.kernel`,
+`provisional`: `DefinitionStore` (the `storage` of `run.create_rubric_dim`, `update_rubric_dim`,
+`create_judge_config` and the other definition authoring functions) and `RunResultsStore` (the `storage` of
+`run.list_results`). Each was imported in its signature's module only for the type checker, where the closed-surface
+check could not see it; `DefinitionStore` was to leave `kernel` in this release and stays. `NestedSchema.keyword` is
+typed as its four keywords, `Literal["items", "properties", "additionalProperties", "anyOf"]`, rather than through an
+alias no root exported.
+
+**For hosts:** `kernel.DefinitionStore` was `host-contract` in v0.94.0 and is `provisional` from this release: it
+stays exported, but is promised nothing, so an import gate that refuses provisional names refuses it. Type the
+parameter as `kernel.EvalStorage`, which implements it, or keep the protocol knowing it may move in any release.
+`kernel.RunResultsStore` is new and `provisional`.
+
+### evals: importing `Model` loads no action or operation
+
+**Fixed (#1334):** `from threetears.evals.providers import Model` took about 1.4s cold, since the client takes its
+recorded replays from `threetears.evals.testing`, whose root imported the jobs conformance kit and through it the
+action catalogue, `ops` and the report stack. The testing root now serves each name from its defining module on first
+read, as the client's root does, so importing `Model` loads no module of `actions` or `ops` and takes about 0.7s. Every
+public name of `threetears.evals.testing` and its signature is unchanged.
+
+**For hosts:** nothing to change. A host imports from `threetears.evals.testing` as before; the jobs kit's catalogue
+loads when the host first reads a name of the kit. A strict type checker still sees each name's real type.
+
+### evals: importing `ProviderError` loads none of the engine
+
+**Fixed (#1332):** `from threetears.evals.providers import ProviderError` took over a second cold, since the client's
+root imported its model, which imports `threetears.evals.testing` and through it `actions`, `ops` and the report
+stack. The root now serves each name from its defining module on first read, and the failure's module imports nothing
+of the engine at load, so catching a provider's failure costs about 0.04s. `describe_failure` moves to its own module
+below the root; it is still imported from `threetears.evals.providers`, and every public name and signature is
+unchanged. Importing `Model` still loads the engine.
+
+**For hosts:** nothing to change. A process that imports `ProviderError` only to catch it no longer pays the engine's
+import. `describe_failure` is imported from `threetears.evals.providers`; its old module path, `providers.failures`,
+no longer has it. A strict type checker still sees each name's real type, and refuses one the root does not export.
+
+### evals: only an OpenRouter 403 that blocked the request's content is charged to the candidate
+
+**Fixed (#1331):** `ProviderError` charged every OpenRouter 403 to the candidate as moderation. OpenRouter answers a
+403 for three causes, and only one is the candidate's. Its body now decides: a 403 whose `error.metadata` carries a
+guardrail's `patterns`, moderation's `reasons` or `flagged_input`, or an `error_type` of `content_policy_violation` or
+`refusal` is the `candidate`'s, as before. Any other OpenRouter 403 is the `account`'s, as every other provider's 403
+already was, so it stops the run: a spent guardrail, workspace or key budget (`error.metadata.limit_source`, rejected
+before any provider saw the call), a key lacking a permission, and a 403 whose body says none of these, a body that
+is not JSON among them. A spent budget wins over anything else its metadata carries. A 403 for the key's own spent
+limit (`limit_source` `openrouter_key_limit`) fails over to the next key in `<VARIABLE>_FALLBACKS`, as spent credit
+does, since another key has its own limit; a guardrail's or a workspace's budget, or a `limit_source` the errors page
+does not name, stops the run, since every key under the account shares it.
+
+**Added:** `ProviderError.resets_at`, when the spent budget of an OpenRouter budget 403 rolls over (its
+`error.metadata.resets_at`, in UTC); `None` for every other answer and for a lifetime budget. `credit_spent` is now
+also true for the key's own spent limit. The error's text is unchanged: OpenRouter's own message already says when
+the budget resets. Nothing stored carries the new attribute.
+
+**For hosts:** a describer built on `describe_failure` needs no change. A run whose OpenRouter account hits a budget
+or a permission refusal now stops as the account's (`exhausted`) instead of charging each cell to the candidate; a
+host that reads `owner` on a `ProviderError` itself sees `account` there. `resets_at` is on `ProviderError` only, for
+a host that calls the client directly and catches the error: `describe_failure` does not carry it, so a run's failure
+record never holds it, and nothing in the engine reads it yet.
+
+### evals: a host-contract port answers only with host-contract types
+
+**Changed (#1330):** `ModelListing` (`threetears.evals.schema`), what a client factory's `model_listing` answers, is
+host-contract, and the method itself is declared: `ModelListingReader` (`threetears.evals.kernel.host`, host-contract)
+is the port a factory implements beside `CompletionClients` when it reads its providers' model lists. Launch admission
+finds it by `isinstance(factory, ModelListingReader)`, so a factory without the method is still a `CompletionClients`
+and is not asked, as before. A test now holds every host-contract port to types that
+are host-contract or stable, so a provisional type in a port's signature fails at build.
+
+**For hosts:** a host may now import `ModelListing` as host-contract and drop its provisional-import exemption for it.
+The method must be defined on the factory's class: the engine found it with `getattr` before and finds it with
+`isinstance` now, which since Python 3.12 looks it up statically, so a factory that served `model_listing` only through
+`__getattr__` (a wrapper forwarding to another factory) is no longer asked, and its models go unchecked with no notice.
+Such a host defines `model_listing` on the wrapper and forwards it by name. A factory that defines the method on its
+class already is a `ModelListingReader`, and one without it keeps working unchecked. Nothing stored changes.
+
+### evals: a doubted claim a key fact about its subject contradicts reads contradicted, with or without the web
+
+**Fixed (#1326):** the truth call is shown every key fact, but no check can make the model cite one. A world claim it
+answered with no citation and marked suspect, though a key fact contradicted it, went to the web, which is never shown
+the key: with the web off, past the cell's web budget or inconclusive, a planted false claim read `unverifiable`, not
+`contradicted`, understating the false rate. Every such claim that names a key entity is now asked again before the
+web, all of them in one call per cell (the re-ask), each listed with the refs of its own entities' facts and checked
+against those alone, with every check a truth answer takes. The re-ask has its own prompt: it asks whether any listed
+fact states the claim true or false, and says nothing of the earlier answer. A cited contradiction reads
+`contradicted`, a cited support `supported`, both graded against the case; an answer citing nothing leaves the claim
+nominated for the web as before. Code decides which facts a claim is listed with: those of each key entity whose name,
+or one of its aliases, stands in the claim's proposition or a restatement's as whole words in order. So a key entity
+whose name only shares words with the subject (an entity "Ann Lee's brother", "Annabel Lee" or "Lee Ann", against
+"Ann Lee moved to York") is never listed. A restatement takes its original's outcome.
+
+The known limits. The match reads the key entity, never the fact: a fact filed under Ann Lee's own entry that is about
+someone else ("Her brother moved to York.") is listed for "Ann Lee moved to York", and cited as support it passes every
+code check, so only the model's reading stands between it and a false `supported`. Likewise a fact about another
+attribute of the subject ("Ann Lee was born in Leeds", against "Ann Lee lives in York") cited as a contradiction reads
+`contradicted`. The re-ask's prompt says such facts bear on nothing. A claim naming its subject only by a pronoun or
+an unlisted description, or in a script written without spaces, is asked nothing again; a short name or alias inside a
+longer one ("Lee" for Ann Lee) matches every claim naming the longer.
+
+**Fixed:** a "!" followed by spaces and then "(" or a lower-case letter, or a "?" followed by spaces and a lower-case
+letter, no longer ends a sentence, so a key fact such as "Revolting Cocks were a Wax Trax! (Chicago) act." keeps its
+subject and value in one sentence and needs no repair. Before a capitalised word, a digit or a line break either still
+does ("He left! Then ...", "He left? No."), and so does a "?" before a bracket ("Did Ann Lee stay? (Her brother moved
+to York.)"). The accepted cost: an exclamation before a bracketed sentence reads as one sentence with it ("Wow! (Her
+brother moved to York.)"). Separately, a sentence end followed by closing quotes or brackets (`."`, `.)`, `!'`) is now
+a sentence end, so 'Ann Lee said, "I stay in Leeds." Her brother moved to York.' no longer binds Ann Lee to York; an
+abbreviation inside quotes or brackets ("the U.S.", "(Dr.) John") keeps the abbreviation rule.
+
+**Changed:** the re-ask adds one truth call per cell whose key states a fact, asked again in full only when its reply
+cannot be read (at most three calls), whatever the number of claims doubted; the price ceiling prices it so, at every
+key fact. Its failing items are repaired within the truth step's `max_items_per_cell`, as a truth batch's are, so
+`RepairBudget`'s arithmetic is unchanged. A re-ask reply cut short, unreadable in its attempts, failed by the provider
+or breaking the protocol fails the claims criterion as any truth call does, never as an `unverifiable` claim. The re-ask
+rule, its prompt and the sentence rule (now `sentences-v3`) enter the claim verifier's identity and the web step's, so
+every claims criterion's fingerprint moves, and grades made before and after this never pool. No stored shape changes.
+
+**For hosts:** nothing to change in code. A claims criterion over a case key is priced one call higher (three attempts)
+per cell. Re-judging stored cells gives a new fingerprint.
+
+### evals: a claim names the claim it restates by quoting it, so a miscounted pointer cannot lend it a wrong verdict
+
+**Fixed (#1321):** the claims extractor tagged a restatement with the position, in its own list, of the claim it
+repeats, and checked only that the position was earlier and of the same scope. Lists run to a hundred claims and the
+model miscounts, so a wrong target passed, and since a restatement is never asked about on its own it took that
+claim's verdict. A restatement now quotes the earlier claim's whole excerpt, and the extractor resolves the quote among
+the excerpts of the earlier claims of its scope: an excerpt equal to the quote names its claim ahead of a longer one
+that holds it, and a quote equal to none names a claim only where it could name no other. A number, a fragment, a quote
+no earlier excerpt matches, or one that could name claims of different facts is asked again with the excerpts shown;
+where two facts share the excerpt, the repair offers null, which leaves the claim to be checked on its own. A quote
+still naming no single claim fails the cell's criterion as `repair_budget_spent`. A sentence said word for word in two
+segments resolves to its first saying.
+
+**Changed:** the extractor's prompts and reply schema change, so every claims criterion's fingerprint moves: grades
+made before this never pool with grades made after it, and a repeat of an older grade is refused as another
+definition. The stored grade is unchanged; `restates` is still the earlier claim's place among the grade's claims.
+
+**For hosts:** nothing to change in code. Claims readings from before and after a pin that includes this are two
+definitions, so compare across it only on fresh grades; a repeat of a grade made before it is refused by name.
+
+### evals: an abbreviation between a citation's subject and its value ends no sentence
+
+**Fixed (#1300):** the claim verifier read every full stop before a space as a sentence end, so a passage or key-fact
+quote with an abbreviation between the claim's subject and its value ("U.S.", "Vol. 2", "St. Louis", "No. 5", "Dr.
+John", "J. R. R. Tolkien") was asked again as subject and value in different sentences, costing a repair round and,
+repeated, the criterion. A full stop now ends no sentence after initials or a dotted acronym, or after a capitalised
+token of at most three letters followed by a capitalised word or a digit. A number before a full stop always ends a
+sentence, so "The pamphlet appeared in 1931. The bound volume followed in 1932." still parts the bound volume from
+1931. The rule is English-shaped: case is read in any cased script, but the shapes are how English abbreviates. Its
+known false accept: a real sentence ending on a single letter, a dotted acronym or a short capitalised word before a
+capitalised word or a digit ("printed in May. The bound volume followed in 1932") reads as one sentence, its binding
+left to the model as within any sentence. Lower-case and longer abbreviations ("vol. 2", "ca. 1500", "Prof. Jane",
+"Sept. 1931"), and a short capitalised one before a lower-case word ("Acme Inc. was"), still end a sentence. `!`, `?`,
+line breaks and the semicolon rule are unchanged.
+
+**Changed:** the rule enters the claim verifier's identity and the web step's, so every claims criterion's fingerprint
+moves, and grades made before and after this never pool.
+
+**For hosts:** nothing to change; a host re-judging stored cells with a claims criterion gets a new fingerprint.
+
+### evals: a key fact supports a claim only by naming the value it states
+
+**Fixed (#1322):** the truth step read a planted false claim (an artist's wrong home town) `supported` against the
+case key. A key fact was cited whole, with no quote, so no check bound its support to a value: a reply citing the key
+fact about the artist as support read `supported` whatever town the fact named. A key fact's citation now follows the
+rule a passage's does: it quotes the fact's line as the call is shown it (`A key fact about <entity>: <fact>`, so the
+entity named there can stand as the subject), and names inside that quote the words for the claim's subject and the
+words for the value, in one sentence or row. A citation that quotes nothing, names no value, or names a value the fact
+does not state is asked again within the repair budget, its failure naming a key fact as one (`not in key fact K1
+as shown`), and still failing fails the criterion (`repair_budget_spent`). A key fact stays outside precedence: no document overrules it. What the check leaves to the
+model is a value the fact does state, cited as support for a claim that states another; the stored value span shows
+which words it read. The claim corpus gains an invented, labelled `contradicted` row of that shape
+(`claimset/synthetic.jsonl`, with its key fact in `keys/pointers_synthetic.jsonl`), outside the broadcast counts.
+
+**Changed:** the claim verifier's identity and every claims criterion's fingerprint move (new prompts and checks), so
+grades made before and after this never pool. `RepairBudget`'s docs now count the web step's own repairs: a cell asks
+again at most four times `max_items_per_cell`. A key citation in a new grade stores a `quote`, `subject_span` and
+`value_span`; one in an older grade stores none and reads as before.
+
+**For hosts:** a grade this build writes carries quotes on key citations, in fields an earlier build already reads
+(they were always optional), so rollout and rollback run in either order. A host re-judging stored cells with a claims
+criterion gets a new fingerprint, as for any prompt change.
+
+### evals: a run a host keeps open is held under a lease, and the names that do it are stable
+
+**Changed:** `RUN_JOB` and `JobFenced` (`threetears.evals.kernel`) and `JobRecorder` (`threetears.evals.run`) move
+from provisional to stable. Discodon's story-set grade holds the run it witnesses under its `JobLeases` and writes every
+ending through `JobRecorder.save`, which raises `JobFenced` where the run already ended elsewhere (discodon #3591).
+
+**Fixed:** `record_witnessed_cell`'s docstring said a witnessed run left `running` is written lost by
+`sweep_abandoned_runs`. Every read of a run through the storage writes an open run with no live lease lost at once, from
+any process, so a host saving its witnessed run with no lease saw it written `cancelled` mid-grade. The docstring and
+`docs/serving.md` (with the code) now say how a host holds such a run: a lease on its first write, renewed until its
+ending, and the ending written through `JobRecorder.save`; `docs/adopting-a-host.md` points there.
+
+**For hosts:** nothing to change; a host's exemptions for these three names end with the pin that includes this.
+
+### evals: what a claims-graded eval's print and pages say, and a runner's own bug named as its code's
+
+**Fixed (#1287):**
+
+- **No pass rate where nothing can fail a trial.** A claim reading never enters a trial's pass, and neither does a
+  number, so an eval graded by `Claims` alone, or by numbers alone, passes every trial it answered. Its pages state no
+  pass rate and imply none: the campaign page leads on the aspect's own verdict line (`v1 ran 12 of 12 cases; no
+  grader here says pass or fail.`), the scorecard says the aspect has no pass rate and why, the scoreboard drops
+  `Passed`, `Failed by check` and `Failed by judge`, the cases table marks each trial answered (`●`), failed to answer
+  (`✗`) or lost (`–`), the census counts trials answered, and no pass^k note, pass mark or pass-worded glossary term is
+  printed. An eval with a check or a judged dimension is unchanged.
+- **Where an arm failed to answer some cases, how often each arm answered is compared.** On such an aspect the rate
+  the campaign reads is the share of trials each arm answered, named `Answered`, never a pass rate: a row against the
+  control, a pair in a choice, a measurement's figure, and the scoreboard's `Answered` column. The verdict line and
+  the campaign lead say it (`v2 answered 8 of 12 cases.`), so a runner that crashes on some cases is never read on its
+  survivors alone.
+- **Every uncalibrated judge is said on the quiet print**, a rubric dimension's and a claims criterion's, in the
+  words the pages use (`Judge <model> is uncalibrated on answer.claims: no person has checked its claim verdicts yet,
+  so its readings are directional.`). The pages now say it for a claims judge too.
+- **A claims judge is said in the state its claim read left it.** Where the campaign has a closed claim read of a
+  criterion, of the definition its grades were made under, the print and both pages say what that read's check
+  against people decided, question by question: calibrated (met), not calibrated (not met), or not yet calibrated
+  (undecided, or too little to decide), and name each arm its lean test read no rate on. With no closed read the
+  judge is uncalibrated, as before. A met check leaves no reading directional, so it raises no first-screen line, and
+  the campaign page states it in its own `Judge checked against people` row.
+- **The quiet print says what qualifies a claim reading**, as the aspect page does: cells lost, pending or unread,
+  claims skipped past the web budget, a web check that failed, and web checks that read a recording. That last line is
+  new on the page too, with a class-B caveat, `claims_web_replayed:<criterion>`.
+- **An `Answer` that only carries documents makes no model call.** One with no model, served model, token count or
+  cost reports no candidate usage, so its run no longer reads unpriced calls, an unconfirmed model identity, or that
+  it pools with no other run. A runner that does call a model names it (`model=`) for the call to count.
+- **A reading derived from a claim criterion** is carried by the run's summary (it read `not shown, carried by no
+  result`), its page row names its criterion as the engine's own readings do (`Contradictions per entry
+  (answer.claims, judged)`), unless the host's name already does, and an interval on a non-negative claim count, the
+  engine's or a host's, is drawn no lower than zero.
+- **A runner's own programming error is named as its code's.** A quick-path runner that raises a `KeyError`,
+  `IndexError`, `TypeError`, `AttributeError`, `NameError` or `AssertionError` still fails its trial, and every
+  surface names the cause `code raised`: the candidate's own code raised while handling the reply, usually a bug in
+  that code, though an empty or malformed reply from its model can set one off. The remedy is to check the runner's
+  handling of the reply and fix or guard the code the errors name. The stored "every result failed" sentence names
+  that cause too. Any other raise reads as before.
+
+**For hosts:** a host kind that runs the host's own code as its candidate may set `CandidateOutput.code_raised` beside
+its `candidate_errors` for a raise from `kernel.result_condition.PROGRAMMING_ERRORS`. A host store that assembles a
+campaign's bundle itself (`CampaignReadStore`) must answer `query_claim_reads(scope_id, /, *, campaign_id=None)`, as
+`EvalStorage` does; the bundle carries each criterion's check (`AnalysisContextBundle.claim_checks`) and its evidence
+the reads it stands on (`EvidenceManifest.claim_reads`), each left out while none, so a campaign with no closed claim
+read fingerprints as it did, and one closing a read moves its fingerprint. A floor on an aspect with no rate to row is
+read and sized as before. A campaign with an aspect nothing
+graded can fail a trial on, where every arm answered every trial, reads no pass-rate row or pair there, so its
+comparison family is smaller: re-reading such a stored campaign under this build can move another reading's verdict,
+since the family is corrected together. New stored fields, each left out of the document while unset, so a document
+without them is stored and fingerprinted as before: `EvalResult.candidate_code_raised` and `ClaimTally.web_replayed`
+(core 15.24, still unreleased), and in an analysis bundle `JudgedMeasure.nonnegative`, `JudgedArm.n_web_replayed`,
+the trial cause `code_raised`, the decision surface's `JudgedDimensionFacts.nonnegative`, the report input's
+`web_replayed` counts, a report's cost/quality `ChartBlock.rate_heading` (`Answered`, or `Pass or answered rate`), and a bundle's
+`claim_checks` with its evidence's `claim_reads`. Reach-back: the build before this one, at the same minor, refuses a result, a bundle or an
+analysis carrying any of them (`extra_forbidden`, or the trial cause as no `FailCause`), so the integration line is
+deployed and rolled back as one, as the rest of 15.24 is.
+
+### evals: the claim-loss test reads a large campaign in hundredths of a second
+
+**Changed (#1301):** the test that withholds a claim reading whose arms lost cells unevenly is the same conditional
+permutation within case, with ties counted against withholding. It is now drawn and read faster:
+
+- **Counts, not shuffles.** Each draw takes each case's losses among its cells from the case's margins, as counts by
+  arm (`analysis.permutation.stratified_hypergeometric_totals`). Cases that share margins are drawn together.
+- **A sequential read** (`analysis.permutation.sequential_permutation_p`). The read stops once 49 of its 999 draws are
+  as extreme, since its p can no longer fall under 5%; this changes no decision. At 99, 199, 399 and 799 draws it also
+  stops and withholds when so few draws are as extreme that a true p of 5% would give so few at most 1% of the time.
+  This raises the false-withhold rate by at most 0.0003, bounded over every law a valid test's p can have.
+
+At 4 arms × 10,000 cells, a reading took 0.6 to 6.3 s and now takes about 0.03 to 0.09 s. One whose p sits near 5%
+reads all 999 draws and takes up to about 0.2 s. The draws come from a new random stream, so a reading whose p sits
+near 5% may now land on the other side of it.
+
+### evals: a host draws, answers, closes and repeats a claim read through seven actions
+
+**Added (#1287), provisional:** the claim read's host door, onto the same core, as the blind read's is onto its own.
+Seven actions: `claim_read_create`, `claim_read_sheet`, `claim_read_answer`, `claim_read_close`, `claim_read_repeat`
+(`spend`, a job), `claim_read_get` and `claim_reads_list`.
+
+- **The draw** is over a campaign's runs or named runs, for one claim criterion (`claim_criterion`), with one arm per
+  variant key the graded cells carry. The caller fixes the questions (`true`, `grounded`, `is_claim`; by default all
+  three, `grounded` only where a ground step read the claims), the stratifier (`truth` or `grounded`), and the plan:
+  in all (`claim_items`) or per stratum (`per_stratum`). There is no seed parameter. The seed is derived from the
+  claims drawn over, the stratifier, the questions and how many reads were drawn over the same claims before, and the
+  line states it (`seed`, `earlier_reads`). A run holding graded cells of two arms is refused. So are two definitions
+  of the criterion grading equally many cells. Cells graded under a less common definition are left out, counted
+  `redefined`.
+- **The sheet** shows each claim, its excerpt with offsets, the passage it was said in, and the evidence the grader
+  was shown, numbered. It carries no verdict, stratum or arm, and no run, result or case id. A rater answers each
+  question pass or fail. It shows no window of the grader's web check: the grader checks on the web only a claim it
+  doubted, so a window would point at its verdict. The rater may search on their own.
+- **An answer** is recorded as a person's only when the host attests the caller relaying it (`attests_person`).
+  Otherwise it is refused (403) and nothing is written.
+- **One look.** A read's line carries no figure while it is open. `claim_read_close` reads every figure once and
+  keeps it on the read (`ClaimRead.report`). `claim_read_get` serves that copy, and nothing read later moves it.
+  People's answers on byte-identical views are borrowed only at the close, only from reads closed before it, and the
+  report names those reads (`borrowed_from`). Per
+  question, that is the weighted 2x2, kappa with its interval, recall, the false-fail rate, precision, rate bias, each
+  stratum's agreement, each arm's figures, the lean test's p, and the arms it could not read (`lean_untested`). It
+  also serves the check against people (`Check`, the calibration bar, `instrument_leans`) and the claims the draw
+  left out. A closed read refuses every later answer and a second close. A read closed with items nobody answered
+  says so (`closed_early`).
+- **A repeat** (`claim_read_repeat`) grades the drawn claims' cells again over the evidence and web windows each grade
+  stored. It keeps the claims as listed and searches nothing. It asks each run's own judge (the grader against itself,
+  ledgered `judge`) or a named one (`repeat_judge`, a second judge, ledgered `second_judge`). Its prompts change as
+  repairs ask again, so it is priced at its worst case under the criterion's repair budget, the web step's searches
+  free. Where those ceilings together pass the out-of-run cap, or cannot be priced under an enforced cap, it is
+  refused before any call. Each call is then admitted at its own prompt, and a cell never spends past its worst case
+  (`hold_exceeded`). Its readings are stored on the read, one per item per pass, written only from inside the read's
+  own repeat job. Each judge's figures are counts per question and per stratum of the draw, and the web outcomes of
+  claims both readings decided on the web.
+
+**Stored, additive (durable 17.10):** `ClaimRead.closed_at`, `closed_by`, `report`, `repeat_job_id` and `repeats`.
+`report` is a `ClaimReadReport`: `read_at`, one `ClaimQuestionFigures` per question (the counts, the weighted 2x2,
+each `ClaimFigure` with its ends, `ClaimStratumAgreement`s, `ClaimArmFigures`, the lean test's p, `lean_untested`, and
+the check's decision as a `ClaimCheckRecord`: `result` (met, not met, undecided or insufficient), `reason`, `state`, `sample`, `skipped`),
+`model_answers`, `borrowed`, `borrowed_from` and `excluded`. `repeats` holds `ClaimItemRepeat`s: `item`,
+`repeat_id`, `judge_model`, `against` (`itself` or `model`), `repeated_at`, `verdict`, `grounded`, `first_web`, `web`
+and `loss`. Each is left out while unset, so a read carrying none is stored byte for byte as before. A close carries
+its closer and its report, all or none.
+
+**Changed: the item view leaves out web windows.** `ClaimItemView.evidence` no longer carries the windows the grade's
+web check read. So the view's digest, which is the label's key, moves for every claim the grade checked on the web. No
+claim read was ever released or read in production, so no stored label is orphaned. A read drawn before this change
+still holds its windows, and its sheet never shows them.
+
+**Not yet on the report page:** a closed read's check reaches the host through `claim_read_get`. It does not yet reach
+the campaign report's judged measures or caveats.
+
+**For hosts:** a claim read stored by this build after it was closed or repeated is refused by name
+(`extra_forbidden`) by the build before it. On a rollback, that build's listing of the scope's claim reads
+(`query_claim_reads`) refuses the whole listing once any read carries those fields, not just that read. Claim reads
+were never released, so the integration line is deployed and rolled back as one. `claim_read_answer` needs `attests_person`, as `blind_read_answer` does. `claim_read_repeat` is
+held to your out-of-run cap.
+
+### evals: a silent candidate, undeclared documents, and host doors for claim readings, completeness and regrade
+
+**Changed (#1287):** a candidate that said nothing in an output holding other parties' lines (cut off, or given
+no turn) is claim evidence with no segment, `ClaimEvidence(segments=())`, which is no longer refused. Its cell makes no
+claims call and spends nothing; its grade lists no claim (`calls=()`), and its tally is marked `silent` with no unit
+and no claim. A silent cell carries no claim reading at all: it is in no reading's population, never reads as 0 false
+claims in its arm's mean, and is no loss. But silence is missing data that may track arm (an arm quiet on its hard
+cells would lower its false claims by selection), so the test that withholds a reading on uneven loss counts silent
+cells as unread beside lost ones: arms silent on shares of cells that differ beyond chance have the reading withheld
+(`trials_lost`). The same test now counts pending cells (a tally waiting on its stored grade) and the cells a host's
+claim reader could not read, for the readings derived from the criterion, beside lost ones: an arm-skewed backlog
+withholds a reading until it settles, and the page's pending line says so where the backlog is all that is missing. Each arm counts its silent cells beside its mean, and a class-B caveat
+(`claims_silent:<criterion>`) names each arm that has some, with a line on the page under the scoreboard saying the
+candidate said nothing on so many of that arm's cells. Its remedy is `inspect_arm` (new): a person reads those cells
+to tell whether the candidate declined or its session gave it no turn; no rig is presumed at fault. `claim_evidence=None` on an output that holds something is still refused: no reader could tell
+a kind that forgot from a candidate that said nothing.
+
+**Changed (#1287):** claim evidence whose `documents` is None under a criterion naming `grounded_in` is no longer
+refused. The cell's ground step alone is lost, as the new loss `documents_undeclared`; no ground call is made, and
+truth stands. It is counted and disclosed per arm as any ground loss is, and a share of such cells that differs
+between arms withholds the grounded share. The quick path still refuses an answer that says nothing of what it read
+under `Claims(grounded_in="run")`.
+
+**Added (#1287):** `CLAIM_DOCUMENT_BYTES`, exported from `threetears.evals.schema` (provisional), so a kind can
+truncate its documents to the cap by name.
+
+**Added (#1287):** `claim_readings(criterion, outcome)`, exported from `threetears.evals.kernel` (provisional): a
+cell's claim readings from its stored tally (or its loss), exactly as the ranking path reads them, so a host never
+restates a reading's formula off `ClaimTally`.
+
+**Added:** `summarize_completeness(run, cells)` is exported from `threetears.evals.kernel` again (provisional; it was
+to leave the root unreleased), beside `CellSummary`, so a host closes a witnessed run through public names: it saves
+the run `completed` with `completed_at` and `completeness=summarize_completeness(run, cells)`
+(`host.storage.save_eval_run`), and no sweep for abandoned runs writes it lost.
+
+**Changed (#1287):** `regrade` takes `web_search` and `external_rates` (keyword, default None) and grades again the
+claim criteria a result lost, whole or their web step alone, through `rejudge_result`, after its checks: its report
+names them (`Regrade.claim_criteria`, new) and what grading them cost (`Regrade.claim_cost_usd`, new). Applied, a
+criterion with a web budget and no `web_search` is refused by name before anything is written or spent. The
+`result_regrade` action, which makes no model call, now refuses `apply` on a result with such criteria as it refuses
+one with failed judged dims, and its `apply` description says so; `judges=false` stores the re-graded checks alone.
+A criterion still pending is no loss and never due a paid re-grade: `regrade` reports it apart
+(`Regrade.claims_pending`, new) and, applied, settles it from the stored grade with no call and no web search, and the
+action applies over it.
+
+**For hosts:** render `segments=()` for a cell whose candidate said nothing, rather than leaving `claim_evidence`
+None. The stored shapes gain `ClaimTally.silent`, `JudgedArm.n_claim_silent`, the report input's `Judged.silent` and
+the remedy `inspect_arm`
+(each left out while unset, so no stored document without a silent cell moves) and the loss `documents_undeclared`.
+The build before them is at the same unreleased core minor (15.24) and refuses each by name (an empty `segments` or
+`calls` as too short, the new fields as `extra_forbidden`, the loss as one it does not know), so deploy and roll back
+the evals line as one.
+
+### evals: readings of your own, the session record and the cells read back, on the quick path
+
+**Added (#1287), provisional:** three doors a quick-path eval graded by `Claims` used to need the host path for.
+
+- **`Claims(..., readers={name: ClaimReading(read, better="lower")})`** declares readings of your own.
+  `ClaimReading` (new, served by `threetears.evals.quick`) takes `read` and, keyword-only, `better` (`"lower"` or
+  `"higher"`), `bounds=(low, high)` for a bounded reading (a share), and `revision`, raised whenever what `read` counts
+  changes, so runs read under two versions never pool. `read` is handed a frozen `ClaimView` of one cell (its claims,
+  each with its scope, verdict, excerpt and segment; the segments with their tags; the session record) and returns a
+  number, or `None` where the cell holds nothing it counts. Each is the host's derived measure `<criterion>_<name>`
+  (`MetricDescriptor.derived_from`, family `claims`, described by `read`'s docstring, its `definition_revision` the
+  reading's `revision`; an unbounded one is a count, nonnegative), read through one claim reader the host built by
+  `as_host` (or by `Eval.run` with no host) registers. It ranks, is withheld and is lost as the criterion's own
+  readings are; launch reads it on two synthetic cells first and refuses one that fails there. Two `Claims` of one
+  name share one host when they declare the same readings through the same reader object (`is`); readers that
+  only look alike (two closures of one factory, two lambdas written alike) are refused, saying to define the reader
+  once and share it. Refused: a name that is no identifier
+  or is one of the criterion's own readings, an unusable better end, bounds or revision, two `Claims` of one name in
+  one `as_host` declaring different readings, and a host of your own that does not declare them as `Claims` does.
+- **The run's own record** (`ClaimEvidence.session`), for those readings: `Answer.session` (new, optional), what the
+  runner returns beside its answer and never in `value`, so no grader, judge or prompt reads it; or
+  `Claims(session="field")`, the case's field; or `Claims(session=callable)`, handed the case and the `Answer` the
+  runner returned (a plain return as `Answer(value)`). It is stored as given. A case missing the field, a record that
+  is no JSON object, or a case field beside an `Answer.session`, leaves the cell out by name.
+- **Case documents that override others**, on the quick path: a `Document`, or a `case_documents` mapping, takes `id`
+  (kept as its stored id) and `overrides` (the ids it outranks, `EvidenceDocument.overrides`), so support quoted only
+  from an overridden document the overriding one contradicts reads contradicted. `Answer.documents` refuses a document
+  with `overrides`: what a candidate read never outranks the case's evidence.
+- **`Result.claim_cells(arm=None, *, criterion=None)`** reads every graded cell back as a `ClaimCell` (served by
+  `threetears.evals.quick`): its arm, case, repeat, readings (the criterion's own and yours), its claims as a
+  `ClaimView` (`None` where no grade is stored), why it was lost, and why your readings of it are unread.
+
+For hosts: nothing to do. `Answer.session` defaults to `None`, so a runner returning an `Answer` without it is
+unchanged. Nothing stored gains a field: `ClaimEvidence.session` and `ClaimTally.derived` exist already, so a build
+from before this change reads every document a run with these doors writes.
+
+### evals: a claim read calibrates a claim criterion against people, and a stored grade can be read again
+
+**What ships.** The claim read's stored record, its statistics and the repeat of a stored grade. A host drives them
+through the claim read's door (the section above).
+
+**Added (#1287), provisional:** a new durable type, the claim read (`ClaimRead`, durable 17.10), the human side of a
+claim criterion's calibration. It draws the criterion's graded claims by stratum of the instrument's own answer: its
+truth verdict (`contradicted`, `true_ungrounded`, `unverifiable`, `supported`), or whether it grounded the claim. Each
+stratum is planned by the misses it is expected to hold: a floor of a tenth of the plan each, then Neyman allocation
+over a planning guess of how often people fail a claim of the stratum, so `unverifiable` and `supported`, where the
+instrument's misses hide, are drawn well past an even split. Each claim is selected by a seeded coin at its stratum's
+rate, and a cell that selected more than two keeps two in a seeded order, so every item records its exact chance of
+being drawn (`ClaimItem.inclusion`). The draw records its seed and each stratum's population, its claims by arm, its
+plan and its draws (`ClaimDraw`, `ClaimStratumDraw`), and every claim it left out by why (`ClaimExclusion`:
+`redefined`, `other_evidence`, `replayed`, `restatement`, `no_ground_reading`). Each item shows the claim as the
+instrument read it (`ClaimItemView`: the claim, its excerpt and segment, the numbered evidence and the web windows),
+with no verdict, citation or arm; its digest is the label's key. People answer `true` (the claim is not false),
+`grounded` (a document the candidate was given supports it) and `is_claim` (the extractor's precision) (`ClaimAnswer`,
+`ClaimVerdict`). A model's answer is counted and read in no figure. Stored through `EvalStorage.save_claim_read`,
+`load_claim_read_with_etag` and `query_claim_reads`. Nothing derived is stored.
+
+**Read, per question:** every answered item stands for one over its chance of being drawn, held so each arm's items of
+a stratum stand for exactly that arm's claims of it. The population's 2x2 (the instrument fails a claim, people fail
+it), kappa on it with a smoothed stratified bootstrap interval (Jeffreys' half added in each stratum, so a stratum people
+passed whole still carries its spread), each stratum's agreement, and detection recall, the false-fail rate, precision
+and rate bias, overall and per arm. Every interval end is held to its figure's range. An arm's rate whose answered
+claims expect fewer than five on either side (an arm with three false claims answered) carries no interval. The check's
+floor counts cells, not claims. What the draw left out is carried on the reading beside the figures. A read with
+nothing but replayed grades reads not available (`replayed`).
+
+**The lean test** is one test across every arm, on recall and the false-fail rate: the two rates a fair instrument
+holds equal whatever each arm's share of false claims. Precision and bias move with that share, so they are shown per
+arm and not tested. Arms differ in their verdict mixes and the strata are drawn at rates several-fold apart, so the
+test reads each arm's rates through the draw's weights. Where the instrument's answer is the stratum (truth under a draw
+by truth verdict), the test's law under a fair instrument is drawn by a parametric bootstrap that imposes the pooled
+rates on every arm and lends each cell a frailty from its own arm, so two claims of one cell move together. Where the
+answer varies within a stratum (groundedness under a draw by truth verdict), it is read exactly, by permuting arm labels
+within each stratum and people's answer. A rate whose answered claims expect fewer than five on either side does not
+enter. A lean reads `not_met`, reason `instrument_leans`.
+
+**Certified** (`claim-read.*`): 4,000 seeded campaigns a row (8,000 for groundedness at four arms, whose exact
+permutation sits at its level), at two, three and four arms, 200 labels and at most two claims a cell, on arms alike,
+and on arms whose verdict mixes, base rates and cell sizes differ sharply under a fair instrument, on truth and on
+groundedness. Kappa's one-sided 95% lower end sits above the campaign's own kappa at most
+6% of the time, against its nominal 5% within a tolerance of one point. Its one-sided 97.5% upper end falls short at
+most 3.5%, against its nominal 2.5% within the same tolerance. The lean test reads a lean at most 6%, against its
+nominal α of 5% within the same tolerance. On arms alike, an arm's recall's ends hold the same two levels. An
+instrument catching 80% of one arm's false claims and 45% of the other's, on 400 labels, reads as leaning at least 60%
+of the time (66% measured). That power is certified only for two arms of one verdict mix. The truth lean test is
+conservative: on arms whose mixes differ sharply it rarely has enough answered claims to read a rate at all, and a check
+names every arm its lean test could not read (`Check.lean_untested`, `lean_untested_reason` `too_few`), so a `met` never
+reads as a lean ruled out.
+
+**Also added:** a stored claim grade read again (engine-internal). The claims are kept as listed, truth and groundedness
+are verified again, and each web verdict is asked again over the windows the grade stored, with no search. So the same
+judge's agreement with itself and a second judge's both reach the web step. A claim the repeat doubts that the first
+grade never checked reads unchecked, never searched. A replayed grade is not read again.
+
+**Left out:** a check of the extractor's recall (misses are listed, not checked); judge campaigns
+for claims; a corrected contrast. `CalibrationRating` does not gain a claim reference: a claim read keeps every answer
+beside the view it was given on.
+
+**Exports carry claim reads.** A campaign export (`campaign_export`) now carries the claim reads drawn over the campaign
+(`claim_read`, by `campaign_id`), people's answers included, as it already carries blind reads: they are its claim
+criteria's calibration evidence. Put into another store, a claim read loads whole, names the exported results it was
+drawn from, and reads the same figures.
+
+**For hosts:** nothing to do. A build before this one never reads a claim read, since every read selects by
+`doc_type`; its wipe of durable documents leaves them in place. Rolling back ignores stored claim reads.
+
+### evals: a case document may override another, and a semicolon no longer parts a citation
+
+**Added (#1287):** `EvidenceDocument.overrides` (new, optional, a tuple of document ids, empty by default): the case
+documents a case document overrides, such as house rules over a rulebook, an erratum over its text, or a policy update
+over the old policy. Precedence follows the chain, so an erratum to an update overrides what the update overrides.
+Where an overriding document and one it overrides cite a claim with opposite stances, the overriding document's stance
+decides: a claim supported only from the overridden document, which the overriding one contradicts, reads
+`contradicted` against `case` (before, `supported` with `evidence_conflict`), and support from the overriding document
+stands over the overridden one's contradiction with no conflict. Where the overriding document is silent on a claim,
+the overridden document's citation stands. A key fact is no document and sits outside precedence. Case evidence stays
+the same for every arm, so nothing here depends on what an arm fetched. An override is refused on a `run` document, of
+itself, of a document the cell's evidence lacks, of a `run` document, or in a cycle. The truth call is shown, beneath
+its passages, which shown document overrides which, by title and passage ref, and is told to cite both sides, since
+code applies the precedence. A cell whose documents override none is shown, stored and digested exactly as before.
+
+**Changed (#1287):** a semicolon is no longer a break between a citation's subject and its value: clauses joined by
+one count as one sentence. A quote such as "members may renew a loan once; doing so costs two dollars" now passes with
+no repair call. A full stop, `!`, `?` or a line break between them is still refused and asked again. Binding across a
+semicolon is not proved by code: a value cited for the wrong subject across one ("the pamphlet appeared in 1931; the
+bound volume followed in 1932", the 1931 cited for the bound volume) now passes every code check and is the model's to
+bind, as within any one sentence, and calibration measures what remains. The trade-off is fewer forced repairs on
+rule-style sentences for a weaker code check. This holds for a web window's quote too. The verifier's identity, and with it every claim
+criterion's fingerprint, moves: a grade stored before this build reads as graded under an earlier definition.
+
+For hosts: precedence never reaches the case key's facts. A key fact an overriding document contradicts still reads
+`supported` with `evidence_conflict`, and code cannot tell it is stale, so keep key facts to the values in force.
+`overrides` amends core 15.24, which is unreleased. A build before this change refuses a stored trace whose
+claim evidence carries an override (`extra_forbidden`, naming `claim_evidence.documents.<n>.overrides`), and reads one
+whose documents override none. Roll this build out before any kind renders an override, and roll back only after
+removing them. The quick path's `case_documents` cannot yet declare an override.
+
+### evals: `Claims` on the quick path, and `Answer.documents`
+
+**Added (#1287):** `Claims(model, name="claims", *, unit="answer", segments=None, segmentation=None,
+case_documents=None, grounded_in=None, guidance="", search=None, web=None, pages=..., repairs=...)`, a grader an eval
+lists as it lists a `Judge`. Its template declares one claim criterion (`answer.claims` by default), and the engine
+lists and checks each answer's factual claims in its judge phase: false claims per answer and the share of answers
+holding one, and, with `grounded_in`, the grounded share of specific claims. Each ranks on its own, appears on the
+page beside the other readings, and is no lead or bar a grader's reading is. An eval graded by `Claims` alone is judged:
+its template is the judged callable kind's, and its run's judge pin is the grader's model. An eval graded by a `Judge`
+and `Claims` grades both on one model, through the `Judge`'s client (the `Claims` client is then never called), and two
+models are refused when the eval is built, as are two `Claims`, a `web` budget with no `search`, a `grounded_in` other
+than `run` and `case`, `grounded_in="case"` with no `case_documents`, and a `Claims` with nothing to check a claim
+against (no `case_documents`, no `search`, no `grounded_in`), whose every reading would read 0. With
+`grounded_in="run"` alone, nothing decides truth: the print and the result's pages say its false claims were not
+checked, beside the grounded share that reads what the answers say.
+
+- **The case's evidence** is a field of the case (`case_documents="source"`: a text, a list of texts, or mappings with
+  `text`, `title` and `url`) or a callable rendering a case's documents. A case missing the field is left out of the
+  run by name.
+- **What a candidate read** rides on `Answer.documents` (new, optional, and provisional as `Document` is): each passage it was given or page it fetched,
+  a `Document(text, title=None, url=None)` (new) or its text. `()` says it read none, and reads a grounded share of
+  0. `None` says nothing, and fails a run whose `Claims` reads the candidate's own documents (`grounded_in="run"`),
+  naming the fix. The documents are stored as the cell's claim evidence, never in its answer. The case's documents and
+  the candidate's each take half of what one cell's documents may hold, apart, and a document cut to fit says so in its
+  title, so what an arm read never cuts the case's evidence. Documents whose titles and addresses alone overflow their
+  half leave the cell out by name.
+- **Each answer is one unit** unless `segments` cuts it: `(case, answer) -> [...]`, text pieces each a unit in order,
+  or `Segment` values for a piece in no unit, a unit spanning pieces, or the host's own tags. `unit` names it on the
+  page and is presentation only: the criterion is part of the case set's id and the unit is not, so a renamed unit
+  keeps the case set, its comparison and its template's `updated_at`.
+- **The web:** `search=` takes a `WebSearch` port, or a `RecordedWebSearch` to replay one, and turns the web check on at
+  `web=` (a `WebBudget`; a generic default when left out).
+
+**Added:** the aspect page says each claims caveat under its scoreboard, on the arm it touches: cells a criterion lost,
+cells pending, cells its claim reader could not read, and cells whose web check skipped claims past the budget or
+failed. Before this only the report's caveat list held them.
+
+`Claims` and `Document` are provisional, served by `threetears.evals.quick` (`from threetears.evals.quick import Claims,
+Document`), not the package root, whose names are the stable ladder. `Answer.documents` is optional and defaults to `None`, so a runner returning an
+`Answer` without it is unchanged; nothing stored gains a field.
+
+**Consumers:** no consumer uses the quick path's `Claims` or `Answer.documents`: discodon (develop 4d1932d32) imports
+only `threetears.evals.quick.as_host`, in a test. No other consumer imports `threetears.evals` (at the commits named
+under "each setting 3tears reads is named `THREETEARS_...`").
+
+### evals: a host's own readings of a claim criterion's grade
+
+**Added (#1287), provisional:** a host may read a claim criterion's grade into readings of its own. It declares each as
+a measure with `derived_from: <criterion>` (`MetricDescriptor.derived_from`), named `<criterion>_<what it reads>` in a
+judge-graded family (`claims`, or a host family `graded_by="judge"`), and registers one `ClaimReader` per criterion on
+`HostProfile.claim_readers`: a pure, synchronous `(ClaimView) -> Mapping[str, float | bool]`. The reader is handed a
+frozen `ClaimView`, never the stored grade or evidence. The view holds each claim (`ViewedClaim`: its text, excerpt,
+scope, verdict, `specific`, `hedged`, `attributed`, unit and segment), each segment (`ViewedSegment`: its text, unit
+and read-only tags), and a deep-frozen copy of the cell's `ClaimEvidence.session`. A back-announce order read against
+the play order, or a narrator's "you rolled a 14" against the roll log, is one such reader. The engine runs the reader
+wherever a criterion's tally is made: after the grade lands (a run's cell, a witnessed cell), on a re-judge, and on
+settling a row pending its trace. A re-measure of a moved definition reads it again from the stored grade. Its answer
+is stored on the tally (`ClaimTally.derived`), so each reading is a judged reading under the criterion's key
+(`ScoreRecord.instrument`). It ranks beside the criterion's own readings where it declares a better end, is lost with
+the criterion, and is withheld by the same one test across every arm. A bar naming one is refused (`ranks_only`). A
+reading the reader leaves out is one the cell does not carry, never a zero.
+
+**A reader's defect never costs a paid cell.** Launch runs each reader the template's criteria are read by on two
+synthetic cells (no claim and no session record; a world and a session claim under an empty one). It refuses one
+that raises there, or answers what its measures cannot hold, naming the criterion and the reader, before any spend.
+On a graded cell, such a reader (`ClaimReaderDefect`) leaves the cell its grade and tally. Its derived readings are
+marked unread (`ClaimTally.derived_unread`, the defect), and the defect is logged at error. The run goes on, and the
+defect is never recorded as a loss or a provider error. Each arm counts the unread cells apart (`JudgedArm.n_claim_unread`,
+`Judged.unread`), outside the mean and as no loss. A class-B caveat names the criterion's reader and the arms
+(`claims_unread:<criterion>`), and the cell's disclosure says so. A re-measure with a fixed reader reads every unread
+cell from its stored grade, whether or not a definition moved. A re-measure whose reader still fails is refused before
+anything is written.
+
+**Refused:** a registry refuses a derived measure in a code-graded family, in no family or in another engine family,
+one not named under its criterion's key, one that is not a number, and one declaring a guardrail, a merit axis or
+`shapes_run`. A profile refuses a derived measure whose criterion has no reader, and a reader no measure derives from.
+A template is refused where a derived measure takes one of its criterion's own reading names. A kind landing a derived
+measure on `host_measures` is refused. A launch logs the criteria the host derives readings from that its template
+does not declare.
+
+**Changed:** the claim-loss test's p is its conditional permutation p at every size. Before, the chi-square law gave it
+above 40 lost cells, where the law runs near its nominal level, so no bound on false withholds could hold there, and a
+reading's p could flip as a campaign crossed 40. At about 10,000 cells on each of four arms with a tenth lost, the 999
+draws take about a second a reading. `measure_definition_digests` leaves `derived_from` out of a descriptor that does
+not declare it, so every stored run's measure definitions read as before. The `claim-loss.*` certified claims gain
+`claim-loss.many-20.2-arms` (20% of 40 cases of four repeats at two arms, about 64 lost cells a draw) and
+`claim-loss.sparse-clustered.3-arms` and `.4-arms` (60 cases of one repeat, two fifths carrying most of the loss, about
+49 and 65 lost cells a draw). Every claim-loss null row now certifies that the implementation is not
+anti-conservative: on 4,000 seeded draws, its false-withhold rate's 95% upper bound is at most 6%, α plus one point.
+The 5% itself is held by the test's construction: a conditional permutation's size is its level, and where ties are few
+it reaches it, so no draw count could put a bound under 5%. The lopsided row's power floor is unchanged.
+
+**For hosts:** `ClaimTally` gains `derived` (left out while empty) and `derived_unread` (left out while None). They
+amend core 15.24, which is unreleased. A build before this change refuses a stored result whose tally carries either
+(`claim_tallies.<criterion>.derived`, extra forbidden); a tally with neither reads as before, checked by loading both
+through the previous build's model. Roll this build out to every process that reads results before any host registers
+a claim reader, and roll back only after removing the readers and re-judging or discarding the cells they read.
+`derived_from`, `HostProfile.claim_readers`, `ClaimReader`, `ClaimView`, `ViewedClaim`, `ViewedSegment` and
+`ClaimReaderDefect` are provisional: their shape may change before they are promised. A reader reads `ClaimView` alone.
+A host whose reader comes to read a field the view gains raises its measures' `definition_revision`.
+
+### evals: web checks on witnessed cells, and a re-judge that finishes a lost web step
+
+**Added (#1287):** a witnessed cell checks its nominated claims on the web as a run's cell does.
+`record_witnessed_cell(..., web_search=...)` takes the host's port, or a `RecordedWebSearch` of it to replay, and
+`judge_witnessed_output` takes `web_search`, `external_rates` and `enforced`. The refusals are the run's own, made
+before the judge is called: no port, a port with no identity, a ceiling that is no amount, and, under an enforced
+ceiling, a search that neither its `price_ceiling` nor an `external_rates` entry for `(identity, "query")` prices.
+Searches are billed in the cell's `judge` rows, at what each reports, else the declared rate, else the ceiling, and
+count against the run's ceiling, a protocol defect's included. The web budget, `web_loss` and `skipped_cap` read as
+on a run's cell. A witnessed cell is held to its run's ceiling between cells, so nothing inside its claims phase is
+refused by a cap.
+
+A re-judge finishes the web step of a completed grade whose tally carries `web_loss`, and only that step: the claims
+it left `lost` are checked again on the port handed to `rejudge_result(..., web_search=...)`, within what is left of
+the cell's web budget and repair budget. The truth and ground steps stand as stored, and no claim already checked is
+searched again. `ClaimRescore.web_steps` (new, optional, left out while empty) names each criterion finished this way,
+and its `prior` and `lost` name the web step's loss before and after. A criterion or web step lost to the trace's cap
+(`evidence_over_cap`) is never graded again, since its evidence is unchanged: a re-judge with nothing else to do
+refuses it by name before any call, and one that grades other criteria leaves it as stored and names it in
+`ClaimRescore.skipped` (new, optional, left out while empty) and on its log line.
+
+**Changed:** web windows that would take a trace past `CLAIM_TRACE_BYTES` are the web step's loss alone. The checks are
+kept in claim order while the grade fits, and each check past that is dropped: its claim reads `lost` and
+`unverifiable`, and the grade's and tally's `web_loss` is `evidence_over_cap`. Every verdict case evidence decided
+stands; before this the whole criterion was lost. Recording, a query a `RecordedWebSearch` searched live itself and is
+asked again is answered from that first answer at no cost and is no longer marked replayed, so a recording run never
+marks its own grades `web_replayed`. Only an answer from a recording made earlier reads replayed. A search is admitted
+at its query price and billed at what it reports: a port that reports more overshoots the criterion's hold by that
+one search's excess at most, since the next call or search is then refused (`hold_exceeded`).
+
+**For hosts:** a host grading witnessed cells under a template whose criterion declares a `web` budget passes
+`web_search` to `record_witnessed_cell`, or the cell is refused before the judge is called. Under an enforced
+ceiling it also declares the query's rate in `external_rates`, or gives the port a `price_ceiling`. Spend billed at
+a ceiling is a bound. `ClaimRescore.web_steps` and `ClaimRescore.skipped` join the unshipped core minor 15.24. The
+build before them refuses a result carrying either (`extra_forbidden`, naming it), and reads every other result as
+before. So upgrade every reader of the line before a re-judge finishes a web step or skips a criterion, and roll back
+only to a build that has them.
+
+### evals: claim readings rank arms, and a criterion's losses withhold only what they cost
+
+**Added (#1287):** a claim criterion's readings are read on the ranking path as judged readings. The score projection
+emits one row per reading per cell: the reading's name on `rubric_dim`, no `rubric_scale`, and the criterion on a new
+`ScoreRecord.instrument`. The bundle summarises the three readings that rank (false claims per unit, the share of units
+with a false claim, and, under `grounded_in`, the grounded share) as judged measures. Each one carries its criterion
+(`JudgedMeasure.instrument`) and a reader name in the template's unit noun ("False claims per answer"). The comparison
+family tests each one beside the rubric dimensions: a share takes the bounded test and the per-unit rate the t-path. The
+diagnostics stay in the projection (export and pivot), and a claim about the session itself counts only in
+`<criterion>_session_claims`. A claim reading decides no trial's pass, no floor and no bar: a floor reads none of them
+as a pass rate, and a bar naming one is refused (`BarNameRefusal` gains `ranks_only`), so none is ever cleared on a
+reading, least of all a withheld one.
+A claim reading's judge key is its question (`<criterion>.true`, `<criterion>.grounded`) on a pass/fail scale under
+`claims:<criterion>@<sha12>`, one key per judge that decided its claims.
+
+**Losses are per criterion and per reading.** A lost criterion leaves every reading of the cell, a lost ground step
+only the grounded share, and a tally still waiting on its stored grade (`trace_pending`) is counted apart and is never a
+loss. Each arm counts them (`JudgedArm.n_claim_lost`, `n_claim_pending`), and an arm that lost every cell counts them
+on the grounded share too. A reading is withheld (`trials_lost`) and tested in no family when one test across every arm
+says its arms lost cells at shares that differ beyond chance: the Cochran-Mantel-Haenszel test of arm against loss,
+stratified by case, at 5%, whose p is its conditional permutation p (999 draws from a fixed seed). Its rates are certified claims (`claim-loss.*` in the statistics
+certificate, a thousand seeded draws each, twelve cases): under equal loss at two, three and four arms (10% over two
+repeats, 3%, one repeat a case, and a loss three cases carry most of), it withholds at most 5% of the time, the 95%
+upper bound; a loss of 0% against 30% is withheld more than 75% of the time, the 95% lower bound. Any loss,
+pending cell, claim skipped past the web budget, or failed web step raises a class-B caveat
+(`claims_lost:<criterion>`, `claims_pending:`, `claims_web_skipped:`, `claims_web_lost:`) naming the arms it touches.
+A skipped or unchecked claim reads unverifiable, never false.
+
+**Changed:** a claim reading is a rate or a share on every page, never a score: a share reads as a share and a per-unit
+rate as a bare number its name qualifies. The aspect page heads each claim reading by its reader name ("False claims
+per answer (rules.claims, judged)"), says "no reading" where a cell holds none, and marks a withheld reading as withheld
+in its tables and in its contrasts section. A cell that only claim criteria judged no longer reads "No judge produced
+output". Its judging state is `scored`, or `failed` where every criterion lost it, and its disclosure names each lost
+criterion and each one still pending. A claim reading's unit noun is pluralised by the regular English rules
+("entries", not "entrys"). Claim criterion names that collide with a host measure were already refused at admission
+and launch, and still are.
+
+**For hosts:** `ClaimTally` gains `grounded` (whether the criterion asks groundedness; left out while false), so every
+reading is read off the tally with no template in hand. It amends core 15.24, which is unreleased. A build before this
+change refuses a stored tally that carries `grounded: true`, naming the field, since the claim records forbid unknown
+fields within their minor. The reverse holds too: this build refuses a grounded criterion's tally an earlier 15.24
+build wrote, if it counts grounded claims or a lost ground step, because that tally lacks the field. A tally that counts
+neither reads as asking no groundedness and loses its grounded share. So an integration store holding claim tallies from
+an earlier 15.24 build is re-judged or discarded before this build reads it. Roll this build out before any run writes a
+grounded criterion's tally, and roll back only over stores holding none. `ResultView` now carries `claim_tallies` and `claim_failures`. A hand-built `ClaimTally` of
+a grounded criterion must set `grounded=True`; one that counts grounded claims without it is refused.
+
+### evals: claim criteria check the claims their judge doubts on a host's web search
+
+**Added (#1287):** a claim criterion with a `web` budget checks, on a host's web search, the claims its judge nominated
+by its own suspicion: claims no case evidence bears on that the judge doubts. The new port
+`threetears.evals.schema.WebSearch` (`identity`, `async search(query) -> WebSearchResult`, and `price_ceiling()`, the
+most one query costs) goes on `RunnerOptions.web_search`, or `KindWiring.web_search` at launch. A `WebSearchResult`
+holds the `pages` (`WebPage`), what the search actually cost when the port knows it (`usd`), and whether a recording
+served it (`replayed`). For each
+nominated claim, in claim order and up to `max_checked_per_cell`, the judge writes at most `max_queries_per_claim`
+searches from the claim alone; code cuts windows from the first `results_per_query` results of each, at most
+`page_chars` of a page; and the judge answers true, false or inconclusive. A true or false answer quotes one sentence
+or row of a window it was shown, verbatim, with the claim's subject and value inside it, under the rule a case
+citation follows, or it is asked again within the web step's own repair budget. Case evidence always decides first:
+a claim case evidence supports or contradicts is never searched, and the candidate's own documents are never shown to
+the web step. The windows read are stored on the grade (`WebCheckRecord`), so a stored grade is never searched again.
+`threetears.evals.testing.RecordedWebSearch` records a port once and replays it by identity and query; a query it does
+not hold is refused as a replay miss, which fails the run.
+
+**Changed:** a claim the web did not check (past the cell's budget, refused by the cost cap, or cut by the cell's
+deadline) reads `skipped_cap` and `unverifiable`, never false, and the criterion keeps every other claim. Every way the
+web step fails is its own loss, as a ground step's is, and never the criterion's: how many claims the judge doubts
+differs by arm, so a web failure must never cost a cell the verdicts case evidence decided. A port failing a search
+(`port_error`, never retried), the provider failing a web call (`provider_error`), and a web reply cut short,
+unreadable or still unquoted past its repairs stop the web step: the claims it had not decided read web `lost` and
+`unverifiable`, the checks already decided stand, and the cause is on the grade and the tally as `web_loss` (new,
+optional, beside `ground_loss`). A criterion's own hold refusing a web call or search (`hold_exceeded`) stops the web
+step as the cost cap does: its claims read `skipped_cap`, never a loss. A restatement takes its original's web check
+and shares its one record. A re-judge grades a lost web criterion again whole, its searches included, live through
+the port it is handed (`rejudge_result(..., web_search=...)`), and refuses one by name before any call when it is
+handed none; a take-up searches through the run's own port. Searches are billed to the cell's `judge` role, in rows of
+their own: `provider` the port's identity, `provider_unit` `query`, one unit and one call per search sent, and no tokens.
+Each is billed at what its result reports it cost (price source `<identity>:reported`), else at the rate the run
+declares for `(identity, "query")`, else at the port's own ceiling (price source `<identity>:price_ceiling`), else
+left unpriced. `ClaimGrade.web_replayed` (new, optional, left out while False) marks a grade whose web checks a
+recording served. It is a stored flag only: the checks over claim grades that read it as not available (replayed),
+the claims judge repeats and the claim reads, are not built yet.
+
+**For hosts:** a template whose criterion declares a `web` budget needs a web search on the run, or the run is refused
+at launch. Under an enforcing cost cap the search must be priced, by its `price_ceiling` or a declared rate, or the run
+is refused; a ceiling that is no amount is refused at launch whatever the cap. Spend billed at a ceiling is a bound,
+not an observation: report a search's real cost on its result (`usd`) where the port knows it. A port that wants
+retries makes them inside its own `search`. `ClaimGrade.web_loss`, `ClaimGrade.web_replayed`, `ClaimTally.web_loss`,
+the web state `lost`, and a checked restatement that shares its original's record join core minor 15.24, which has
+not shipped: a 15.23 build keeps them under its newer-minor tolerance. A build of this unreleased line from before
+the web check refuses a document carrying any of them, so upgrade every reader of the line before running a criterion
+with a web budget.
+
+### evals: re-judging claim criteria, and pricing them before launch
+
+**Added (#1287):** `rejudge_result` re-judges a finished cell's lost claim criteria beside its failed dims, from the
+claim evidence its trace stores, by the run's judge pin. A lost criterion is graded again whole; a completed grade is
+never asked again, a lost ground step on it included. The new grades are written to the trace before the result,
+each write conditional on the document as read (`EvalStorage.load_eval_trace_with_etag`, `replace_eval_trace`), so
+two re-judges of one cell never leave one's grades under the other's tallies; a refusal says what was stored. Each
+re-judge is recorded on `EvalResult.claim_rescores` (`ClaimRescore`), whose spend stays out of the cell's and is
+billed in the program budget beside a dims re-judge's.
+
+**Added:** a criterion whose tally waited on its trace (`trace_pending`) is settled with no call, and under no
+apparatus check (an edited template or moved request settings change nothing it reads): its tally is recomputed from
+the grade the trace stores, and a pending criterion whose trace was never stored reads `trace_lost`. A run settles its
+own pending rows when a holding of it ends and when a take-up starts, before it runs a cell
+(`settle_pending_claims`, `settled_pending_claims`), and a re-judge settles any left before anything else.
+A grade now records its ground step's loss (`ClaimGrade.ground_loss`), so a recomputed tally loses groundedness alone,
+never truth. Each cell records the fingerprint of every criterion it was due (`EvalResult.claim_fingerprints`), graded
+or lost, and a re-judge refuses a criterion by name when today's fingerprint differs, or none was recorded. New
+public names: `reproducible_claim_inputs`, `ReproducibleClaimInputs`, `apply_claim_rejudge`
+(`threetears.evals.run.rejudge`), `ClaimRescore` (`threetears.evals.schema`), `EvalStorage.replace_eval_trace` and
+`JudgeService.failure_describer`, `ResultReading.claim_rescores`.
+
+**Added:** a subject arm's call floor (`price_subject_call_floor`) prices each claim criterion's hold before launch,
+over the smallest claim evidence a cell can render, so an arm whose cap cannot hold even that is refused before any
+launcher runs, naming the criterion; a criterion the judge's client cannot price refuses the arm under a cap. A
+witnessed cell of a kind graded by code is graded on its template's claim criteria, and a witnessed claims call that
+breaks the protocol still counts what it cost against the run's judge ceiling.
+
+**Changed:** a claims call the provider refused for the calling account stops the run after its cell
+(`AccountExhaustedError`), as a dimension's does, whichever step it was; the criterion is lost (`provider_error`, or a
+ground loss) and the cell keeps its trial. A call that would spend past the ceiling its criterion was priced and held
+at is lost as `hold_exceeded`, a new value of `CLAIM_LOSSES`, no longer as `cost_cap`: its reply outgrew what the price
+assumed, which is the pricing's miss, not the cap's. A ground call whose completion breaks the protocol is lost as
+`protocol_defect`, a new value of `CLAIM_LOSSES`, logged at error, no longer as `provider_error`: it stays a ground loss,
+so truth stands, and names the host's client, not a provider.
+
+**For hosts:** a claims re-judge needs the host's completion clients, as a dims re-judge does; a recovery of pending
+criteria sends no call and needs none. `ClaimGrade.ground_loss`, `EvalResult.claim_fingerprints` and
+`EvalResult.claim_rescores` join core minor 15.24, which has not shipped: every released build of core 15 reads them
+under its newer-minor tolerance and keeps them, and the unreleased build before them refuses them by name, so deploy
+and roll back the integration line as one.
+
+### evals: claim criteria graded in the judge phase
+
+**Added (#1287):** the judge phase grades every claim criterion a template declares, after the rubric dimensions and on
+the same judge, over the claim evidence the kind renders on its new `CandidateOutput.claim_evidence`. A cell carrying
+claim evidence is claim-graded whatever its kind declares a judge reads, so a kind graded by code is graded on its
+claims too. Each criterion lists the claims, checks them against the case's evidence and, under `grounded_in`, against
+the candidate's own documents, and stores its grade on `EvalTrace.claim_grades` and its counts on
+`EvalResult.claim_tallies`. The rubric hold is released before the first criterion is admitted, and each criterion's
+before the next. Each criterion is priced against the run's cost cap before any call, per step with each step's own
+repair budget, and never spends past what the cap set aside for it. A witnessed cell's claims are graded the same way.
+
+**Changed:** every way a criterion fails is that criterion's loss on `EvalResult.claim_failures`, never a judge error,
+so the trial keeps its pass, its rubric scores and every other criterion. This covers a reply cut short, unreadable or
+past its repairs, the cost cap (`cost_cap`), a deadline inside it (`deadline`), a grade past the trace's cap
+(`evidence_over_cap`), and the judge's provider failing a call (`provider_error`, a new value of `CLAIM_LOSSES`). A
+ground call's failure costs groundedness alone, however the call fails (a deadline striking in the ground step
+included), and truth stands. A criterion the cap sets aside is not counted among the run's cells not judged: the
+cell's dims were judged. A trace that is not stored
+loses the criteria it backs: their tallies are written lost (`trace_lost`), so no reading rests on a grade that is not
+stored. A run cell's row is written before its trace, so its tallied criteria are first written `trace_pending` (a new
+value of `CLAIM_LOSSES` that is no loss: not yet known), then restored once the trace lands, or written `trace_lost`
+once the trace write is known to have failed. A row left `trace_pending` (a store outage, or a process stopped between
+the writes) reads no claim reading and no loss; its grade is on the trace, so a re-judge recovers it. A completion that breaks the protocol in the extraction or a truth call fails the run, as a dimension's does.
+The extraction's repairs count against the criterion's `RepairBudget.max_items_per_cell`, held per step.
+`RepairBudget` and `PageBudget` now say their budgets are per step and separate.
+
+**Not yet:** the quick path's door.
+
+**For hosts:** a template with claim criteria needs a judge at launch, whatever its kind declares a judge reads:
+`build_judge_service` now builds one for an unjudged kind whose template declares claim criteria, and a launch whose
+launcher wired none is refused. A kind renders `claim_evidence` for every non-empty output of such a template, or the
+cell is refused. Claims grading runs inside the cell's deadline, so raise `cell_timeout` for criteria over long
+outputs. `provider_error` joins core minor 15.24, which has not shipped: a build at 15.23 reads a row carrying it under
+its newer-minor tolerance and keeps it, and no released build refuses it.
+
+### evals: the claims family, and the readings of a claim tally (none produced yet)
+
+**Added (#1287):** a seventh engine measure family, `claims`, graded by a judge: a claim criterion's readings, which
+rank where a rubric dimension does, under the rubric rule, and never as code-graded measures (`CODE_GRADED_FAMILIES`
+is unchanged). The engine computes each reading from a result's `ClaimTally` on read, so none is stored. Three rank,
+each on its own and never in a composite: `<criterion>_false_per_unit` (asserted claims the case's evidence or a web
+quote contradicts, per unit; lower is better), `<criterion>_false_unit_share` (units holding at least one; lower is
+better) and, for a criterion declaring `grounded_in`, `<criterion>_grounded_share` (asserted specific claims a document
+the candidate itself was given supports; higher is better; a candidate given no document reads 0). Every other reading
+(`_false`, `_false_hedged`, `_false_attributed`, `_false_share`, `_claims`, `_units`, `_hedged_share`,
+`_unverifiable`, `_true_ungrounded`, `_web_settled_share`, `_evidence_conflicts`, `_web_checked`, `_web_skipped`,
+`_session_claims`, `_lost`) is a diagnostic, and each description states its population and its evidence. Session
+claims count in no world reading; hedged and attributed claims are graded and kept out of the asserted counts; a
+statement the text backs with a source is asserted. `ClaimTally.ground_loss` (new, optional, a `ClaimLoss`, left out
+while None, in core 15.24 beside the other claim shapes) records a ground step lost alone: that cell reads no grounded
+share (never 0, which is what no research reads), a `_ground_lost` diagnostic counts it, and every truth reading
+stands. A grounded claim must cite a document the candidate was given, never a key fact. Nothing grades a criterion
+yet, so no result carries these.
+
+**Changed:** a template whose claim criterion's name, or a name `<criterion>_...` its readings take, is a measure the
+host or the engine describes is refused where it is admitted (create, seed, an update writing `claim_criteria`) and
+where it launches, naming the criterion and the measure.
+
+**For hosts:** a host measure family named `claims` is now refused at registration, as every engine family's name is;
+rename it. Rename a measure named like a claim criterion's readings, or the criterion. `ClaimTally.ground_loss` lands
+in the unreleased core 15.24 step: a 15.23 build keeps a result's `claim_tallies` whole and opaquely and writes them
+back, and nothing writes the field until the judge phase ships; rollout and rollback in any order.
+
+### evals: the stored shapes of claim grading (no grading yet)
+
+**Added (provisional, #1287):** the shapes claim grading stores, ahead of the judge phase that fills them. A template
+may declare `claim_criteria`, each a `ClaimCriterion` (`name`, `guidance`, `grounded_in`, `web` as a `WebBudget`,
+`pages` as a `PageBudget`, `repairs` as a `RepairBudget`, and `judge`, `builtin` only), and `claim_unit_names`, the
+noun a page prints for one unit of each criterion (`stop`, `answer`, `entry`), which is presentation. A criterion owns
+its name and every name `<name>_...` for its readings, so a rubric dimension or another criterion taking one is
+refused. A trace may carry `claim_evidence` (`ClaimEvidence`: the host's `segmentation`, its `Segment`s (the extractor's) with units
+numbered 0..n-1 with no gap, a unit spanning any number of segments, its `EvidenceDocument`s of provenance `case` or `run`, and an opaque `session` record) and
+`claim_grades` (criterion -> `ClaimGrade`, holding each `GradedClaim` with its `scope`, `world` or `session`, its
+verdict, citations and web check). Claim evidence sits beside `judge_evidence`, never in it, so no rubric label key or
+judged-output fingerprint moves, and a cell of an unjudged kind may carry it; a trace holding only claim evidence or
+grades is written beside its result. A result may carry `claim_tallies`
+(criterion -> `ClaimTally`: per cell `units`, `units_with_false` and `session_claims`, and per judge key the
+claims, asserted, hedged, attributed and contradicted counts every claim reading is computed from, refused where no
+set of claims could give them) and `claim_failures` (criterion -> a
+`ClaimLoss`, the open vocabulary `CLAIM_LOSSES`); a criterion is tallied or lost, never both, and a loss is never a
+judge error. Each field is left out of the document while unset: a template, trace or result carrying none is
+stored, digested and fingerprinted exactly as before. Nothing grades a criterion yet.
+
+**Changed:** a launch refuses a template that a newer build stored with a field this build does not know, naming each
+field (`EvalTemplate.kept_field_paths`), where it ran the template as if the field were not there. `claim_criteria` is
+a template field a kind may declare it ignores; the judge kind does.
+
+**For hosts (durable 17.9 and core 15.24, additive):** the stored caps are 3 MiB for a trace's claims payload
+(`CLAIM_TRACE_BYTES`, UTF-8 JSON, documents and web windows included) and 1 MiB for its documents
+(`CLAIM_DOCUMENT_BYTES`), so a host's store must hold a trace row of 3 MiB plus its turns and spans. Checked by reading
+this build's documents through the previous build's model: a 17.8 build reads a stored template carrying either
+template field, keeps it and writes it back unchanged, digests the template as if it declared no criterion, and
+launches it grading no claims (it has no refusal of a kept field); it refuses a corpus file carrying either field at
+boot seed (`extra_forbidden`). A 15.23 build reads a trace or result carrying the new fields, keeps them and writes
+them back. So upgrade every launching process before authoring or seeding a template with a criterion, and before a
+rollback archive or strip the criteria, or the rolled-back launcher runs those templates ungraded. Traces and results
+roll out and back in any order.
+
+### evals: a judge-graded measure no longer passes or fails a trial
+
+**Fixed:** a host's check (a boolean, or a pass/fail scorer, with a better end) fails its trial on its value alone,
+and so moves the ranked pass rate, but the pass rule read every such check whatever its family. A host measure in a
+`graded_by="judge"` family could therefore fail trials and move pass^k, though nothing ranks on a judge-graded number
+and no judge identity or check stood behind it. `MeasureRegistry` now refuses such a measure at startup, naming the
+measure, its family and the rule, whether the host's family is declared `graded_by="judge"` or the measure names one of
+the engine's judged families (`rubric`, `dual_axis`, `composite`). This closes only that route. Rubric dimensions gate
+trials exactly as before, through their scores and the rubric threshold, and no existing eval's pass^k, census of
+trials, bar or report line moves: no measure the engine or a known host declares is a check in a judge-graded family.
+`MetricDescriptor.is_check` stays the one definition the pass rule and every report surface read; it now also answers
+False for such a measure, so a page never names a pass criterion the pass rule ignores. An undirected boolean and a
+directed numeric reading in a judged family are declared as before, and a check in a code-graded family, the engine's
+or a host's, fails its trials exactly as it did. Stored shapes, digests and pages are unchanged.
+
+**For hosts:** a registry that declares a directed boolean or pass/fail measure in a judge-graded family now fails to
+build. Declare the family `graded_by="code"` if code made the number, or drop the measure's better end
+(`higher_is_better=None`) to keep it as a reading. No known host declares one: discodon's judged families
+(`hedged_claims`, `grounded_claims`, `extracted_set`) hold numeric measures only.
+
+### evals: segments, and the first step of claims grading (#1287)
+
+**Added (provisional, `threetears.evals.schema`):** `Segment(text, unit=None, tags={})`, one piece of a candidate's
+text as claims grading will read it, in the order the host cut it. A unit (an answer, an entry, a section, one item of
+a sequence) carries its index, and a cell's units are numbered 0..n-1 with no gap; a unit may span several pieces
+(an entry's description and each of its facts), and its per-unit counts count it once. Any other piece (a preamble, an
+aside) carries None: its claims count, but it is no unit. `tags` are the host's own labels, opaque to the engine and
+never shown to a model.
+
+**Engine-internal, nothing calls it yet:** the step that lists the factual claims a cell's segments state. It sees the
+segments' text only (no key, no document, no tag). It lists one proposition per claim, each with the segment's own
+excerpt and its offsets, found by a verbatim check that forgives typography and case, never a changed word. Each claim
+carries the tags `specific`, `hedged`, `attributed`, `scope` and `restates`. `attributed` marks a claim the text
+reports without vouching for it (a rumour, another party's statement); one the text backs with a source is its own.
+`scope` is `world` or `session`: a session claim is about the output or run itself, such as what was just presented or
+what comes next. A mixed line is split into one claim of each scope. `restates` names the first earlier claim of the
+same scope stating the same fact. The prompt's rules are domain-neutral, and a host's own examples go in its
+guidance. A reply that will not parse is asked again in full, and an item that fails a check (an excerpt not in its
+segment, a `restates` that names no earlier claim of its scope) is asked again alone, for two rounds. A failing item
+is never dropped: the step then fails, and that failure is no `ApparatusError`. Every call is billed to the `judge`
+ledger. The verbatim fold's identity digests its tables and the Unicode version. The claims criterion a template
+declares, and the judge-phase grading that calls this step, follow.
+
+**For hosts:** nothing to do yet. When claims grading lands, a kind cuts each cell's output into `Segment` values. No
+stored shape changes in this entry.
+
+### evals: a set grade shows how each credit was earned, and why a name was refused (#1293)
+
+**Added:** `EntityMatcher.match` may answer an `EntityMatch` (the key entity's name and the matcher's reason, such as a
+tier label) or a `MatchRefusal` (a reason, such as `ambiguous`) beside a bare name or None. `SetGrade.credits` records
+each credited spelling as a `SetCredit` (the name as written, the key entity it earned, the reason), and
+`SetGrade.refusals` each refused pick as a `SetRefusal` (the name as first written, the reason), one of
+`unverified_names`; `SetGrade.unlisted_names` is the unverified picks nobody refused, the names the key does not hold.
+A refusal is still an unverified pick: every count, reading and measure definition is unchanged, the formula stays
+`set grade v1`, and readings graded before and after pool. `FoldingMatcher` gives every credit the reason `folded`, and
+refuses a name that folds to one of the key's context entities with the reason `context` (it was None); its identity
+stays `fold-v1`, since it credits exactly what it did. New, provisional: `EntityMatch`, `MatchRefusal`, `SetCredit`,
+`SetRefusal` (`threetears.evals.kernel`). Engine path only.
+
+**For hosts:** a matcher answering `str | None` works unchanged (its credits carry no reason), so nothing has to move;
+to show tiers and ambiguity, answer `EntityMatch(entity=..., reason=...)` and `MatchRefusal(reason="ambiguous")`
+instead. Code that calls `FoldingMatcher().match` directly now gets an `EntityMatch` or a `MatchRefusal` where it got a
+name (read `.entity`). A grade's JSON (`model_dump(mode="json")`) carries `credits` and `refusals` beside the other
+fields, and `SetGrade.model_validate` reads a grade stored without them. A build from before this change refuses a
+grade document carrying them (`extra_forbidden`, naming `credits` and `refusals`; checked by loading one through the
+previous build's `SetGrade`), so a host that validates stored grades back into `SetGrade` upgrades every reader before
+it writes new grades, and on a rollback drops the two keys first. A host that keeps the grade as a plain JSON payload is
+unaffected.
+
+### evals: the set-grading names a host imports are stable (#1292)
+
+**Changed:** `SetGrader`, `EntityExtractor`, `EXTRACTED_SET_FAMILY`, `NamedEntity` and `reference_material`
+(`threetears.evals.kernel`), and `ReferenceKey` and `fold_name` (`threetears.evals.schema`), move from provisional to
+stable: Discodon's set grader builds and declares a `SetGrader` per graded set, its own matcher reads `NamedEntity` and
+`ReferenceKey` and its exact tier is `fold_name`, and its hedged-claim grader renders `reference_material`.
+`EntityMatcher`, `SetGrade`, `FoldingMatcher`, `EntityExtractionFailed` and the match and provenance shapes stay
+provisional. The recorded Discodon host imports are regenerated from its develop at 3e05bd7a2.
+
+**For hosts:** nothing to change; a host's exemptions for these seven names end with the pin that includes this.
+
+### evals: a reference key carries a context tier, facts that are never answers
+
+**Added:** `ReferenceKey.context`, a third tier of `ReferenceEntity` beside `core` and `acceptable`: entities outside
+the answer set whose facts a grader may check a reply against (a city a stop is in, a person a pick is by). A set grade
+never counts one: `ReferenceKey.entities` stays the answer set (core, then acceptable), which `SetGrader` and
+`FoldingMatcher` read, so a key with context grades every output exactly as the same key without it, and a context
+entity an output names is unverified, as any name outside the answer set is. `ReferenceKey.fact_entities` (new) is
+every entity whose facts the key states, in all three tiers. A name or alias that folds alike for two entities is
+refused across all three tiers, and a key still names at least one core or acceptable entity, so a key of context
+alone is refused. The tier is a set, kept in one order. Left out of the document while empty, so a key without context
+is stored, digested, identified and seeded exactly as before (a keyed case's content hash, seeded id and seed digest
+are pinned from the build before the tier). `reference_material(key)` renders the tier last, under "Context (facts
+only; not answers):", and only when it has an entity, so the text every judge reads for a key without context, and
+its label fingerprint, do not move. A context entity a host matcher answers is refused as before, since it is not in
+the answer set. Engine path only.
+
+**For hosts (durable 17.8, additive):** a 17.7 build reads a stored case whose key carries `context`, keeps the tier
+opaquely and writes it back unchanged (checked by loading a case this build stored through the previous build's stored
+read). Its drift digests that case's key without the tier: after a rollback to a corpus without context, the case
+reads `current` where the corpus case matches it but for the context, and `customized` where its other content differs
+too, since the row's recorded seed digest includes the context (checked by running the previous build's drift over
+such a case; a reset of it then needs `overwrite_customized`). A 17.7 build refuses a corpus file whose key carries
+`context` at boot seed (`extra_forbidden`, naming `reference.context`). So upgrade the package before shipping a corpus
+with context, and roll the corpus back with any rollback of the package.
+
+### evals: a test case carries a reference key, part of its identity
+
+**Added:** a case may carry `reference`, the entities its answer is graded against: a required `core` and the
+`acceptable` others that also count, each entity with its `name`, `aliases` and `facts` (a `claim` and its
+`source_url`). The package states the shape (`ReferenceKey`, `ReferenceEntity`, `ReferenceFact` and `fold_name` in
+`threetears.evals.schema`, provisional) and the host fills it, in a `template_cases/*.json` corpus file or on a case it
+writes. A key naming no entity, a name or alias two entities fold alike to (case, Unicode NFKC, whitespace), or an
+unknown key is refused. The key is part of the case: a template's own case digests it with its content, so an edited
+key reads `stale` in drift, resets into a new revision under a new case id, and never pools or pairs with the old
+case. Its parts are sets, kept in one order, so writing them in another order is the same key and the same case. A
+case without a key is stored, digested and identified exactly as before. `reference_material(key)`
+(`threetears.evals.kernel`, provisional) renders the key as plain text for a judge, opening on a line that an entity
+outside the key is unverified, not wrong; a kind appends it to `JudgeEvidence.case_material` for every judge grading
+against the key, and never hands the key to the candidate. A host writes a keyed case as a `SeedTemplateCase` with
+`reference`, whose seed sets its content hash and id. Repeats are no content: an alias is kept once per folded name
+and never the entity's own name, and a fact once per claim and source. Engine path only.
+
+**For hosts (durable 17.7, additive):** a 17.6 build reads a stored case carrying `reference`, keeps the key opaquely
+and writes it back unchanged (checked by loading a case this build stored through the previous build's stored read).
+Its drift digests that case without the key: after a rollback to a corpus without keys, the case reads `current` where
+the corpus case matches it but for the key, and `customized` where its other content differs too, since the row's
+recorded seed digest includes the key (checked by running the previous build's drift over such a case; a reset of it
+then needs `overwrite_customized`). A 17.6 build refuses a corpus file carrying
+`reference` at boot seed (`extra_forbidden`, naming the field). So upgrade the package before shipping keyed corpus
+files, and roll the corpus back with any rollback of the package.
+
+### evals: grade a named set against a case's reference key (#1286)
+
+**Added (provisional, `threetears.evals.kernel`):** `SetGrader(prefix, *, reader_label, matcher=None, extractor=None)`
+grades the entities an output named (`NamedEntity`: a name and the fields that came with it) against a case's
+`ReferenceKey`, in both directions at once: recall over the whole key, recall over its core, and the share of what was
+named that the key holds (`verified_share`, named "found in the key" because a key may be non-exhaustive). A named
+entity the key lacks is unverified, never wrong: it is listed on `SetGrade.unverified_names`. Only recall and core
+recall judge quality. The verified share, the named count and the unverified count are diagnostics with no better
+direction, so no ranking or bar reads them: an unlisted pick lowers the verified share and never counts against an
+arm. Every spelling the matcher finds as one key entity is one pick, and unmatched names that fold alike are one pick,
+so a name written twice never counts twice. Matching is the host's to replace (`EntityMatcher`, which sees the whole
+key); the default, `FoldingMatcher` (`fold-v1`), folds case and Unicode compatibility forms only, reads no word list
+and strips no accent. **One grader declares and grades:** `SetGrader.descriptors()` declares five measures,
+`<prefix>_recall`, `_core_recall`, `_verified_share`, `_named` and `_unverified`, whose formula names the grader's
+matcher and extractor; `SetGrader.grade(named, key)` grades a structured set and `SetGrader.grade_text(text, key, *,
+ledger)` lists a prose answer's entities with the bound extractor first, each with exactly that matcher and
+extractor. The `SetGrade` it returns records both identities and states the same formula, so a cell is never graded
+one way while its measures are declared another, and a changed matcher or extractor is a changed measure definition
+that never pools. `SetGrade.host_measures()` leaves a reading off a cell where it has no value (core recall on a key
+with no core, the verified share where nothing was named), so that cell is outside the measure's n and an empty output
+reads differently from a perfect one. `EntityExtractor(client, entity_kind, fields)` lists the entities prose names
+with one strict-schema model call that never sees the key (each field a string or null, a null dropped, so the model
+never has to invent a value): every completion is billed to the `judge` ledger, a reply cut short raises
+`EntityExtractionFailed` at once, and one that will not parse is asked twice more, then raises. `EntityExtractionFailed`
+is an `ApparatusError`, a fault of the measuring rig: out of a kind's `invoke` the runner excludes the cell as
+`apparatus_failed` and never scores it. The extractor's identity names its declared model; the model that served each
+call is recorded on the `judge` ledger rows. Engine path only; the quick path is a follow-up.
+
+**For hosts:** build one `SetGrader` per graded set and declare its `descriptors()` on the measure registry, with
+`EXTRACTED_SET_FAMILY` beside them when the grader is bound to an `EntityExtractor` (its measures are then
+judge-graded and never ranked on). Grade each cell with that same grader: `grade` for a structured set, `grade_text`
+for prose, passing the cell's `RoleUsageLedger(role="judge")` and putting its rows on `CandidateTelemetry.usage`.
+Grade inside `invoke`: an `EntityExtractionFailed` left to reach the runner excludes the cell as `apparatus_failed`,
+never scored. Register the cell's `sink.report_progress` reading before calling `grade_text`. A later registration
+replaces an earlier one, so that reading must hold the candidate's usage as well as the extractor's ledger rows:
+otherwise an excluded cell loses the extractor's spend, or the candidate's. Change your matcher's `identity` whenever
+its matching changes. No stored shape changes.
+
+### evals tooling: the statistics certification runs every shard on the pool, and never hangs silently
+
+**Changed:** `packages/evals/scripts/certify_stats.py` sends every shard to the testament pool in its one `simulation`
+request, the restated shards with the product shards; nothing runs on the submitting machine but the request, so the
+certification no longer loads it. `--local` still runs every shard here, for a pool that is down. Each shard records
+only the counts its claims read, under metric names bucketed below what one `testament metrics` call returns, so the
+read-back covers every shard. **Added:** the command prints, flushed as it goes, its start and pid, the pool request's
+id once testament accepts it, where the request stands every minute, the metrics read-back and each phase's end. A
+`testament run` past an hour or a `testament metrics` past two minutes is stopped and fails the run, naming which and
+how long it ran. A request queued behind others' work on a busy pool is alive. The run stalls when the coordinator
+stops answering for ten minutes (`--stall-minutes`), when the request leaves it with no verdict, or when batches run
+thirty minutes with none finishing: it writes every thread's stack to its log, names the phase and why, and exits 3.
+SIGUSR1 is caught from the first line, which gives the pid; a signal stops it with its last line written; a key file
+a killed run left behind is replaced at the next start. **On a stall:** take the stacks before stopping it, `kill -USR1 <pid>` (into
+its log) or `py-spy dump --pid <pid>`, and attach them (`docs/testing.md`, "Statistical simulations").
+
+### evals: a comparison's first screen says what to do beside what is proven
+
+**Added:** a quick comparison's first line is now its advice, above the proof: `Advice: switch to v2. At worst it is
+25 points behind v1.` or `Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.4).` It
+reads the first grader's reading, asked or not: switch once the evidence that the candidate is better has reached
+moderate (3), while it is still ahead and the evidence against it has not reached 3; keep otherwise, a tie keeping the
+control. `Eval(..., undo="hard")` declares a switch hard to undo, and the bar is strong (10); with several arms it is
+that times their count. A question with a margin reads the evidence that the candidate is no worse than the margin.
+Once the proof decides, the advice follows it: decided better reads switch, decided worse keep. At most one caveat
+follows, the one that matters: the worst plausible case (the interval's low end, past the margin where one is
+declared), or the bar a switch needs beside the evidence there is. **Its promise:** however often anyone looks, if the
+candidate is not really better (on a question with a margin: if it is worse by more than the margin), the advice says
+switch at most one time in three, or one time in ten for a switch declared hard to undo, and with several arms for all
+of them together (Ville's inequality on the running maximum of the evidence the bet already holds; the statistics
+certificate counts it: `advice.no-better.*` on pass/fail, on-ramp, full-swing and skewed candidates no better than the
+control, read after every case to 100 and once at 8, 24 and 100; `advice.margin.*` on candidates exactly the margin
+worse; `advice.arms.*` on three arms none better; each asserting its Clopper-Pearson upper bound at most 1/3 or 1/10).
+`undo` is declared before the data and never lowered after it: a `"hard"` declared after the results is honoured, an
+`"easy"` over an earlier `"hard"` is ignored and the print and the page say so; a comparison continued with another
+`undo` is a new comparison. An engine campaign gives no advice: its test is read once at a fixed count,
+keeping no running evidence, and where it asks a question its first line says so. **Changed:** the question's undecided reading says `proof
+pending` (it said `undecided`) and what proving it needs (`The evidence that v2 is better is moderate (3.3); proving it
+needs evidence of 22.`). The page's verdict block, the campaign page's lead of one aspect and the print open on the advice.
+`Result.contrasts()` rows gain `advice` (`switch` or `keep` on the first grader's reading, else None) for an agent to
+branch on. `gate()` is unchanged: it reads the proof, never the advice. The design and its simulations:
+`.prawduct/decide-report.md`.
+
+**For hosts (durable 17.6, additive):** a campaign whose aspect was declared hard to undo stores `undo` (and
+`undo_ignored` where a later lowering was ignored); a 17.5 build reads it, keeping both and writing them back. A stored
+analysis of a quick-path comparison frozen by this build carries `advice` and `advice_bar`, and its bundle's aspect
+`undo`; a build from before this one refuses each by name. Upgrade every reader of stored analyses before any writer;
+after a rollback, regenerate an analysis this build froze. A host pinning a quick comparison's printed first lines or page lead updates its match: the advice line is
+new, and a question's undecided reading says `proof pending`. A host pinning an engine campaign's first line or page
+lead, where the campaign asks a question, updates it too: it now opens on `No advice: ...`. Engine campaigns' bundles
+and fingerprints do not move.
+
+### evals: an engine campaign reads a reading on 0 to 1 by the bounded test, and an eval of one check holds its check once
+
+**Changed:** an engine campaign's comparison family (a fixed count, or each look of a plan at α/L) reads every reading
+on the range 0 to 1 (the overall pass rate, a check's or a goal check's rate, a pass/fail judgment, a grade declared on
+0 to 1) by the bounded test by betting, whatever its spread: the fixed-n plug-in bet its bounded interval was already
+drawn by (`bounded_separation_p` with no mixture), its stakes tuned to the level each of the family's intervals is read
+at (α/m, or α/(L m) under a plan of L looks), paired over the shared cases or, unpaired, at the cut between the two
+arms' bounds. Its p and its interval are one bet's, so a contrast never reads "cannot tell apart" beside an interval
+that excludes zero. `basis` reads `bounded`. Before, such a reading's p was the paired t test's, which errs above α on
+pass/fail answers: computed exactly on two fair coins, 5.28% at 40 cases read at α, and 4.49% over three looks at α/3.
+**Why the bounded test holds α:** each stake is set from the values before it, so under no difference its capital is a
+nonnegative supermartingale started at 1, and by Ville's inequality it ever reaches 1/α at most α of the time, at
+every count and for every distribution on the range. Unpaired, the test is its interval's own inversion: a direction
+separates where some cut lies above one arm's upper bound and below the other's lower bound, each arm's mean bounded by
+the bet at α/4; under no difference one of each cut's two nulls is true, so the same inequality, applied to each arm,
+holds α. **What is shown, and how, on pass/fail values:** paired, every sequence of up to twelve pairs is enumerated
+exactly, and from 10 to 100 pairs, at a fixed count and over three looks at α/3, the rate is certified by seeded
+simulation (the statistics certificate's `engine.null.*` paired claims); unpaired, every pair of sequences of up to ten
+cases a side is enumerated exactly, and from 6 to 96 cases a side, arms equal in size and not, at a fixed count and over
+three looks at α/3, certified by seeded simulation (`engine.null.unpaired.*`). Each simulated claim asserts its
+Clopper-Pearson upper bound at most α; past the enumerated sizes the rate is not walked out exactly, since the
+plug-in's stakes follow the running variance. Other values on 0 to 1 rest on Ville's inequality alone. The
+enumerations are `tests/test_engine_fixed_count_bounded.py`. A reading on any other range (a 1-5 judged scale) or on none (cost, latency, a count)
+keeps the t test where its values have spread.
+
+**Changed:** where every trial of a contrast is graded on one check alone (a classifier's one label included, read as
+its accuracy) and that check is in the family, the overall pass rate is that check case for case, so the family holds
+it once, as the check: the pass rate is no longer tested beside it, on the engine as on the quick path. Holm reads that
+check at α where it read the two at α/2 each. Whether a trial is graded on one check is read off what it was graded
+on, never off how it came out. An eval graded on several checks or on a judged dimension keeps its pass rate in the
+family.
+
+**For hosts:** engine campaigns over pass/fail measures, and over grades on 0 to 1, now read by the bounded test.
+Readings shift when a campaign is read again, with no run changed, and **separations can be lost as well as gained**.
+On a rate (a pass rate, a check's, a pass/fail judgment) a separation needed the bounded interval before too, so the
+change only adds separations there: its p and its interval are now one bet's, and an eval of one check reads its check
+at the family's full level (seven cases out of seven moved from failing to passing read p ≈ 0.022). A local
+enumeration of pass/fail pairs (8 to 60 cases) found separations added in about 6% of one-check configurations and 1%
+of others, and none lost. A grade or other score on 0 to 1 that is no rate was read by the t test and its interval, so
+it can lose a separation, even at large counts: a field accuracy 4.3 points better over 190 cases, which the t test
+called better, reads "cannot tell apart"; the bounded test needs more cases than the t test claimed to on a small
+difference (forty cases where one arm alone passed ten and the other two read p ≈ 0.12 where the t test read 0.019).
+An eval of one check loses its separate pass-rate row; a margin's
+worst case on such an eval is read on the reading's own interval, there being no pass-rate contrast to read. No stored
+shape changes: a bundle is assembled from the runs when read. **A written report is not flagged by this change even
+where its verdicts would now read otherwise:** an analysis recorded over a `v3:` aspect or `v4:` campaign fingerprint,
+which hash the evidence alone, still reproduces its generation; one recorded under an older fingerprint (`v2:` aspect,
+`v3:` campaign), which hashes the readings, reads as not reproducing it (`evidence`). Re-read any campaign whose written
+report you rely on (free, no model call), compare its verdicts with the report's, and regenerate the report (a paid
+writer call) only where a verdict differs. Discodon's campaign 01a1dc0f, whose written report reads "No candidate
+improved" and whose recorded decision "Keep 1017" stands as made, is such a campaign: re-read, a candidate could newly
+read better or worse on a rate (most likely where an eval has one check or one label), and a 0-1 score could lose a
+separation; nothing else it reads moves.
+
+### evals: the engine's first cancel lets the cells in flight finish; every comparison family says how many cells ran again
+
+**Changed:** the engine keeps the quick path's interrupt rule. A run's first cancel (`job_cancel` on the run, or on
+the launch or sweep holding it; a foreground `await_job` interrupted; a cancel asked on the record from
+another process) starts no further cell and lets the cells in flight finish and record, each within its own deadline;
+the run then ends `cancelled` where it left a cell unstarted, and a take-up runs only those, or `completed` where every
+cell had already started when the cancel landed (the run is whole). A second cancel, from any process,
+or a second Ctrl+C, cuts the cells still running, recorded `cancelled`, and a take-up runs them again. Before, the
+first cancel cut, and a cut cell drawn afresh leans a comparison where one arm's wrong answers are its slow ones: a
+null simulation of the engine (`test_engine_take_up_null.py`) drew 13% false separations over three planned looks
+with every interrupt cutting, where the reading's own rate is 4.5%. A process shutdown and a run fenced off its lease
+still cut at once. One rule serves every holder of runs (`kernel.offload.drain_then_cut`), the quick path's included,
+and the job manager reads a run's first cancel as a drain (`EvalJobManager.cancel_job`; `cut_job` cuts at once).
+
+**Added:** a row a take-up writes over a cut or unanswered row records what it replaced
+(`EvalResult.written_over`: `cut` or `unanswered`; core minor 15.23), so the count of cells that ran again
+(`redrawn_cells`) still counts a cell the take-up wrote over. Every comparison family, an engine campaign's included,
+now says that count where any cell ran again, in the one sentence that says it (`redrawn_sentence`); before, only a
+quick-path family did. The sentence says each cell as it stands: one still to run again "runs again when it is
+continued"; one a take-up ran again "ran again when its run was taken up"; one a later launch of a quick comparison
+answered "ran again when the comparison was continued", where it said "runs again" of every cell. `redrawn_cells`
+returns `RedrawnCells` (pending, taken up and continued, each with its cut ones) in place of a pair. Rows a take-up
+wrote over before this build carry no `written_over`, so an engine family over runs taken up before it counts fewer
+cells run again than did, or none, and does not say the count is short.
+
+**For hosts:** a first Ctrl+C, or a first `job_cancel`, now finishes the running cells before the run stops, so a
+cancel no longer lands within one renewal interval: it lands within one renewal interval plus the longest deadline of a
+cell in flight (the run's `cell_timeout_s`, 600 s by default). Size a cancel's poll by that, or cancel again to stop at
+once (`docs/serving.md`, "A cancel drains, then cuts"). `kernel.job_leases.request_job_cancel` returns the request it
+wrote (its `cancel_requested_at`), or None, where it returned a bool. Two
+cancels of a launch or a sweep that land before its job has heard the first are one cancel. `written_over` is left out
+of a row that replaced nothing, so such rows are stored as before; a build before this one reads a row carrying it
+under its newer-minor tolerance and ignores the field, which is correct (the row is the cell's one answer) and only
+misses the count. Roll forward in any order; a rollback loses nothing but that count on rows taken up meanwhile.
+
+### evals: an arm answered by two models reads no cost across aspects where only one of them was priced
+
+**Fixed:** a campaign's figures across aspects read an arm's cost per reply on an aspect off its scoreboard, which
+pools every model that answered it. Where the arm was answered by two models (or read under two definitions of a host
+measure) and only one of its cells there was priced, that pooled cost was taken as the arm's. It now reads no cost on
+that aspect, as its pass rate there already did, and the cost across aspects is withheld, naming the aspect.
+
+**For hosts:** a campaign page or report input that printed such an arm's cost across aspects (the equal-weight row
+and the cost/quality chart) prints none for it now, and says which aspect it lacks. Nothing stored moves.
+
+### evals: what only the package's tests called is deleted or made private
+
+**Removed:** names that no production code calls, whose only callers were the package's own tests:
+`run.resume.resume_run` (the `job_resume` action takes a run up through `take_up_run`, which now carries its
+description), `analysis.service.analysis_report` (reading one stored analysis by its id over the bundles frozen with
+it, which no door offered; `campaign_report` and `report_read` read a campaign's report) with its store port,
+`kernel.usage_capture.resolve_result_usage` with `ResolvedUsage` (on the `kernel` root until now; `MIGRATIONS.toml`
+records it), `gen.variation_gen.price_variations`, `schema.versioning.DURABLE_ADDRESSING_FIELDS`,
+`schema.judge_attribution.judges_sharing_a_candidate_model`, the `campaign_aggregate` wrapper and the report
+document reads' store protocol (the reads take `EvalStorage`). Twenty-eight names used only inside their own module
+are made private; the tests reach what they do through the module's public
+functions. Two sentences that said a run judged on a candidate's model is disclosed on every surface now say what
+happens: the run records it among its judges.
+
+**For hosts:** nothing to do. No root a host imports from loses a name its production code imports, and no stored or
+served shape moves.
+
+### evals: provisional names the package uses across its own modules leave the public roots too
+
+**Removed:** 240 more provisional root spellings (of 237 names) leave the public roots (`MIGRATIONS.toml` records
+the 201 a release shipped). Like the names before them, no declared name reaches them, no host's production code
+imports them, and no shipped example or page uses them; the package's own modules use each, and now import it from the
+module defining it, where it stays, unrenamed. Kept on their roots: what the package's own modules import through a
+root (`ops.frontier_text` and `ops.out_of_run_spend_text`, which the action catalogue reaches `analysis` through), the
+names the toy host imports, the names the shipped completion client (`providers`) imports, which reaches the engine
+only through the roots, `schema.extract_paths` and its result, which the reference page teaches, each leased job kind, the open vocabularies' registries, every type a name that stays
+reaches, and the names the recorded host's tests import. No stored or served shape moves.
+
+**For hosts:** nothing to do. Every name the recorded host's production code imports still resolves from its root,
+and so does every one its tests import that resolved before.
+
+### evals: provisional names nothing reaches leave the public roots
+
+**Removed:** 88 provisional names leave the public roots (`MIGRATIONS.toml` records the 87 a release shipped). Each
+is reached by no declared name's signature, field, base, raised error or docstring, is imported by no host's
+production code, and is used by no shipped example or page and by no module but the one defining it. Twelve that
+nothing called are deleted (`run.cancel_run`, whose work `job_cancel` does, `run.get_judge_config`,
+`run.get_rubric_dim`, `run.list_runs_disclosing`, `schema.JSON_OBJECT_RESPONSE_FORMAT`,
+`analysis.significance_disclosure`, `analysis.difference_was_declared_at_launch`, `analysis.metric_help`,
+`analysis.SCOPED_METRICS_HELP`, and the three job-id helpers `ops.action_job_id`, `ops.judge_temperature_job_id`
+and `ops.second_judge_job_id`); each of the rest stays in the module defining it. No stored or served shape moves,
+and no wire name: an action's parameters and results, and every stored document class, count as reached.
+
+**For hosts:** nothing to do. Every name the recorded host's production code imports still resolves from its root,
+and so do the two that its tests import from among the candidates (`kernel.INCOMPLETE_STOP_REASONS`,
+`kernel.host.UNSEATED_LEVEL`), which stay.
+
+### evals: a second Ctrl+C on a quick comparison is raised as itself, and the comparison is filed wherever it lands
+
+**Fixed:** a quick comparison interrupted twice in a terminal raises the `KeyboardInterrupt` itself once its campaign
+is filed, chained from the first cancel, where before it raised that first cancel: under `asyncio.run` the person sees
+`KeyboardInterrupt` as before, and a host not under `asyncio.run`'s handler now gets the interrupt rather than a
+cancel it might read as its own. The campaign is filed wherever the second interrupt lands: with the loop idle
+awaiting I/O, or inside a cell running on the loop thread (a CPU-busy candidate), it leaves the loop and
+`asyncio.run` cancels every task, and before this fix that cancel ended the comparison's waits and nothing was filed,
+so running it again re-ran every cell. The cells cut are recorded `cancelled`, counted, and run again in a
+continuation, the cell the interrupt landed in among them (see the engine entry below). **For hosts:** a host that
+awaits a quick comparison directly in its own coroutine, and catches `asyncio.CancelledError` there after a second
+interrupt, now gets `KeyboardInterrupt` at that `await` (its `__cause__` the first cancel); catch it to treat it as the
+person's stop. A host that runs the comparison as a task of its own (`create_task`, `gather`, a `TaskGroup`) gets it
+from its event loop's `run_until_complete` or `run_forever` instead, since asyncio raises a `KeyboardInterrupt` out
+of the loop from the task it ends.
+
+### evals: an engine run records a cell a Ctrl+C lands in as cut, then lets the interrupt go
+
+**Changed:** in every engine run, not only the quick path's, a `KeyboardInterrupt` raised in a cell's own step (a
+Ctrl+C landing while candidate code or the cell's scoring runs on the loop thread) records that cell as a cancel does:
+a row of termination `cancelled` carrying what the cell had spent, which the run's cost cap, metered-call ledger and
+summaries count; its log line and `infra_error` say "interrupted (Ctrl+C)" where a cancel's say "cancelled with its
+run". Then the interrupt is raised, whatever that accounting meets: a failure of it (an unexpected store error, say)
+is recorded with `contain()` at error level and the `KeyboardInterrupt` still leaves the cell, and a cancel held the
+same way is raised in the same way. Before, the cell recorded no row. Take-up is unchanged: `runs_again` runs a
+`cancelled` row's cell again, as it ran a cell with no row, and the row replacing it carries the cut row's spend as
+`superseded_spend_usd`. The interrupt waits for the cell's save before it leaves, with no bound of its own: a store
+write that hangs holds it, and a further Ctrl+C then leaves at once (under `asyncio.run`, one more is needed for its
+shutdown, which waits on the cell). **For hosts:** a host reading a run's rows after a Ctrl+C now finds a `cancelled`
+row for the cell the interrupt landed in, where it found none; no stored shape changes, and a build before this one
+reads such a row as the `cancelled` row a cancel writes.
+
+**Changed:** the count of a quick comparison's cells that recorded no answer and run again is one count
+(`analysis.bundle.trials.redrawn_cells`), which the print and the page both say: it now includes the launch that
+prints it, so the two agree, and it counts cells, each once, where it counted rows (a cell cut in two launches was
+two). Its sentence (`comparisons.redrawn_sentence`) keys its verb on the cut count ("2 of them were cut", "1 of them
+was cut", "it was cut") and names what it counts as it is: "cut while running, by an interrupt or a shutdown", where it
+said "cut by a second interrupt".
+
+### evals: a small comparison gets a fair read: where the arm stands, how strongly, and when it is decided
+
+**Changed:** a comparison an `Eval` runs leads on the estimate, its interval and the direction, and grades its
+evidence every time, at any number of cases. Its first line reads `Accuracy: v2 ahead of v1, undecided. Over 8
+paired cases, v2 is 29 points ahead of v1. The interval allows v2 to be as much as 24 points worse or 60 better. The
+evidence that v2 is better is moderate (3.6).`, never "the evidence cannot tell v2 and v1 apart". The evidence is the
+e-value the bet holds now (`stats.bet_evidence`, new): weak below 3, moderate from 3, strong from 10
+(`stats.EVIDENCE_STEPS`, new; words by `style.evidence_grade`, new, the one owner), and chance alone reaches 10 at
+most one time in ten however often it is read. With a question asked, the question is decided on its first grader's
+reading alone, at α = 0.05, by the bet staked nine tenths toward the better side it asks about
+(`stats.DECLARED_DIRECTION_SHARE`, new; `bounded_separation_p(..., toward=)`, new): it decides "better" once that
+capital reaches 20 and "worse" only once the other side's reaches 200, and its interval is at 90%, each end a 95%
+bound. Every other reading is secondary, shown with its change, interval and evidence and decided on nothing. With no
+question asked the read stays two-sided, corrected by Holm across measures. The mixture's ten stakes are weighted in
+proportion to their size, so a few cases can grow it: eight cases all won now decide (they read p 0.041 under a
+correction that held them to 0.025 before), and from six they can. A one-check eval's pass rate is that check, so it is
+tested once, not twice. A money scale's zero end on a page reads at its cells' places (`$0.000`). The case for each
+choice, and the simulations behind it: `.prawduct/smalln-report.md`.
+
+**For hosts:** a stored analysis of a quick-path comparison frozen by this build carries `evidence_better`,
+`evidence_worse` and the family's `primary`, which a build from before it refuses by name: upgrade every reader of
+stored analyses before any writer, and after a rollback regenerate an analysis this build froze. No engine campaign's
+bundle carries them, so its fingerprints and pages do not move. A quick comparison's verdicts move: a secondary
+reading of a question reads `not_separated` where it may have separated before, and its `p_adjusted` is `None`. **A
+CI gate on a quick comparison with a question fails as a regression only on the question's own reading** (its first
+grader): a second check's drop no longer fails `gate()`, so make the reading you gate on the first grader, or a
+guardrail. Ask a gate with a margin (`Eval(question=..., margin=...)`): its bet leans toward worse, and a regression
+decides once the evidence that the arm is worse reaches about 22; a question whether the arm does better needs about
+200 to call it worse. A question that names no range on its first grader reads it untested, and decides nothing else.
+A question, control or margin set after the first result (`Result.against(..., question=...)`) reads the even hedge
+and says so. A decided reading says when it was decided (`decided_at_cases`, `decided_evidence`), and its interval is
+read on the capital now, so it always holds the estimate; `ComparisonFamily.lean` says which side the question leans.
+
+### evals: a quick comparison may be read again as cases are added, with nothing declared
+
+**Changed:** a comparison an `Eval` runs (two arms or more) into a store that holds the one it filed before under its
+name, in its scope, continues it: every case already run is read as it ran, only the cases appended after them run,
+and the new campaign holds every arm's runs of both. It continues only while it is the same comparison, read from
+stored facts: the same arms (name, model, levers) and control, the same repeats, graders (name and declared range,
+direction, margin and guard), guardrails, question and margin, every case run before still at its place and unedited,
+and the same judge criteria, intent and goal checks over them; an arm's new run must carry its earlier runs' variant
+key, measurement context (which holds the judge's model and settings) and graders' declarations. Anything else runs
+every case as a new comparison, and the print says which in one sentence (`quick.continuation`). An arm is known by
+its name, model and levers, and a grader by its name and declaration (a judge by its model and criteria), never by
+its code: a runner or a grader function edited under the same name continues the comparison, its new cases pooled
+with the ones run before, as the continuation's sentence says; give the eval a new name (or run it in another scope or
+store) to compare an edit afresh. A run that stopped or was cancelled (its cost cap, a replay miss, an interrupt, a
+person who stopped it after watching its results) is kept as it ran: every result it recorded counts, and running it
+again, the cap raised, runs only the cells no run recorded (a case's missing arms and repeats, as well as the cases no
+arm reached; `run.KindWiring.observed` hands the recorded ones over as done, as a take-up hands its own), and the
+comparison finishes as any other; the print counts each kind. A row that records no answer runs again, by one public
+rule the engine's take-up reads too (`kernel.result_condition.runs_again`): a cell an interrupt cut (termination
+`cancelled`), a call the account refused (`account_refused`), a model the provider did not serve (`model_unserved`).
+**An interrupt drains:** the first interrupt of a comparison starts no further cell, lets the cells in flight finish
+and record (it says so on stderr: `Interrupted: finishing 4 cells in flight; interrupt again to stop now.`), files the
+campaign and re-raises the cancel that landed (`run.LaunchGroup.stop_starting`, `RunnerOptions.stop_starting`); a
+second interrupt cuts the cells still in flight, each recorded cut, and a continuation runs them again and says how
+many cells of the comparison recorded no answer and run again, a running total with the cut ones among it, on the print
+and in the family's disclosure on the page and in the bundle (`comparisons.redrawn_sentence`), since a cut cell drawn
+afresh can lean the reading where a slow answer is a wrong one. In a terminal a second Ctrl+C that arrives as
+`KeyboardInterrupt` in the comparison's task cuts the same way, and the campaign is still filed. No recorded answer is ever drawn again.
+
+Each paired contrast on a declared range (a pass rate, a score on its scale) of a quick-path comparison is read by a
+mixture bet: the mean of ten bets staking fixed shares of the cap, hedged over the two directions
+(`stats.bounded_separation_p`, `bounded_difference_interval`, `bounded_mean_p` and `paired_equivalence` gain
+`mixture`; `separation_test` too), over the cases in an order **committed before any answer is seen**: launch by
+launch, each launch's new cases shuffled once by a digest of the case set and the case's id and appended, a case left
+unfinished keeping its place (`trials.committed_order`, recomputed from the stored runs by every reader). Each launch
+plays its cells case by case in that order, every arm and repeat of a case together, the arms in turn, four at a time
+(`RunnerOptions.case_order`, `LaunchGroup.play_cases_in`; engine runs keep the shuffle of the whole matrix). The bet
+reads the **longest complete prefix** of the order: the cases up to the first one some arm has not recorded at every
+repeat (`trials.bet_places`). Every reading is then a prefix of one sequence fixed in advance, so Ville's inequality
+bounds the bet's running maximum at every prefix: a reading taken at any time, chosen by someone who watched any
+cells, keeps the error it states, whatever each arm's speed short of a cell's deadline and whether or not it follows
+the answers. No stake depends
+on a declared count, and the quick path never draws a recorded answer twice, so a newcomer may add cases and run it
+again as often as they like, and each such verdict, p and interval keeps its error over every reading. Holm stays the correction: a bet reading's
+adjusted p holds every t reading's p at 1. The print says so in one sentence under its first line, the family's
+disclosure on the page and in the bundle says it too, and it names what it does not cover: guardrails, floors, each
+arm's own rate, cost, latency and the exit status, still read at the cases run so far (`comparisons.REREAD_SENTENCE`,
+`comparisons.read_by_bet`). It is said of a store that outlives the run, so the page is true wherever it is read; kept
+in memory (`store=":memory:"`), where nothing is left to continue, the print's line says instead that running it again
+is a new comparison (`continuation.UNKEPT_SENTENCE`). Simulations driving `Eval.run` itself, two arms passing 50% each: run again as cases are added (k = 1, adds sized
+from the data, up to five runs; seeded and pinned, since every launch there completes and the committed order depends
+on the cases alone), 32 of 1,000 newcomers separate (3.2%, 95% upper bound 4.5%) at α = 5%, where re-running every
+case on each run, read by the same bet, separates 50 of 600 (8.3%, lower bound 6.3%). Stopped by a watcher (drawn,
+since which cells a stop finds in flight depends on time): arms alike in speed (k = 3, stopped when an arm leads by
+four, up to five runs), 0 and 1 of 300 (upper bounds 1.2% and 1.8%), latency apart from the answer or slower when
+wrong on both arms; arms of different speed, arm `a` fast whatever it answers and arm `b` five times slower and four
+or twenty times slower again when wrong (k = 1, four runs in five stopped at a point apart from any answer, then
+continued once: two runs), drained: 19 and 17 of 1,000 (upper bounds 3.0% and 2.7%); with a second interrupt cutting
+in three stops of ten: 20 and 14 of 1,000 (upper bounds 3.1% and 2.3%). Read over three runs instead (800 newcomers
+each, drained), the product drew 12 and 29; at twenty times slower, 29 of 800 is 3.6% with an upper bound of 5.1%,
+which does not clear α at that size. A single read at k = 1, 80% against 60% on 60 cases separates 37.1% of
+the time where the reading it replaces did 43.6%. A quick-path comparison is one the quick path filed
+(`EvalCampaign.created_by` is `kernel.candidate_kind.QUICK_PATH_FILER`) over runs of kinds only it launches
+(`QUICK_PATH_KINDS`), no arm recording a cell in two runs, with no plan of looks (`trials.bet_places`): a campaign a host
+files over the same runs (`campaign_create`) reads as every engine campaign does, α or α/L, and no declaration opts
+one in. In such a comparison a launch that stopped is taken up once a later launch ran (`trials.taken_up`): it is not
+listed among the bundle's `incomplete_runs`, so the page and the print open on the newest launch's ending, and what it
+delivered short of its matrix is still said in `short_runs`.
+
+Quick-path comparisons read differently from this version on; a stored quick campaign reads the new way on upgrade.
+An older build reads the same stored campaign the old way, so two builds can give different verdicts on it. Readings
+move: intervals on bounded readings are wider (rung 3a's Accuracy, 20 points worse or 18 better, now reads 24 or 22),
+and rung 3b's `total` no longer reads equivalent within its 20-point margin on 30 cases.
+
+**For hosts:** nothing to do, in either order. No stored or served shape gains a field: the bet's sentence is carried
+in the family's existing `disclosure`, so a build from before this change reads every bundle, frozen analysis and
+`bundle:<aspect>` file this one writes, and this one reads every document an older build wrote. A rollback reads stored
+quick campaigns the old way again; a host's own campaigns read as before on both builds. The committed order is
+derived from the runs' stored case lists and template, so nothing is stored to carry it. A host that cancels an
+`Eval.run` comparison's task once finds the cells in flight finished and recorded, its campaign filed, its runs
+cancelled, and receives the cancel it sent; cancelled again, the cells in flight are cut. In-process additions, all
+defaulted: `run.KindWiring.observed`, `RunnerOptions.case_order` and `stop_starting`, `LaunchGroup.play_cases_in` and
+`stop_starting`, `kernel.offload.wait_through_cancellation`'s `on_cancel`, `kernel.result_condition.runs_again`, and
+`ResultView.account_refused` (the reading of `EvalResult.account_refused`, already stored; not evidence, since the
+refusal's words are the row's `infra_error`). A continuation's run records a complete matrix in its completeness while
+it holds rows only for the cells it ran: the rest are its arm's earlier runs' rows.
+
+### evals: a scoreboard block and a run's summary read an arm's or a role's unanswered calls without raising
+
+**Fixed:** the scoreboard block (`block_render`, a written page's evidence) summed each figure's values, and an arm
+whose calls went unanswered holds them by role (`ScoreboardRow.unanswered`), so the block raised
+`TypeError: int + Unanswered` and ended a production report (#1250). Its cell now states the calls answered and
+unanswered in the options table's words (`18 calls answered; 8 calls unanswered`; `2 calls lost unanswered` where a
+role counted one kind), each count its `calls.unanswered.<arm>` key's, a zero included, and never a sum. Where some
+trials counted none (`calls.unanswered.<arm>.uncounted`), every count in the cell and in the options table's cost
+flag is a lower bound and reads `at least` (`at least 3 calls answered; at least 2 calls lost unanswered`), as the
+keys' rule says. A bars block over that figure is refused, so a page draws its table.
+
+`run_get` raised `KeyError` on a run where a result's rows for a role held only unanswered calls and no earlier result
+had answered for it (#1238). A role whose every row held only unanswered calls now has a spend line stating
+`no spend, over no answered call`, never unpriced; whether it answered nothing is read off its rows
+(`RoleSpend.answers_nothing`, a new field, default false), so an external row metering units over no counted call
+still reads as unpriced spend. A run none of whose calls were answered prints two lines as a run with no usage row
+does: no `total spend` line, and the same `spend cap` line (none for a run with no cap and no judge; `; it counts
+only spend a result reports, and no result reported any` after a cap).
+
+A usage row holding only unanswered calls is no longer read as an answer anywhere a reader reads one
+(`RoleUsage.answers_nothing`, the one statement of the rule, which a reading of the row now carries:
+`UsageReading.answers_nothing` and `UsageView.answers_nothing`, new): it is no call whose served model went unrecorded (a contestant's served-model reading, and a
+`runs_attest` statement, which it no longer admits), no candidate model a judge shares, no simulator call whose
+request settings went unverified (the disclosure and the rig's `simulator_sent_settings`), no token count left
+unreported (the bundle's token rollup), no model a role ran on (a lever read off what ran), and no production row
+that left its calls uncounted: an arm's priced share (`ArmScoreboard.pricing`) and its unanswered census's answered
+calls and share (`RoleUnanswered.calls`, `.share`) stay counted, the row adding no answered call. The census's
+providers read the same rule: a model row that reported no call, token or dollar and counted no unanswered call (a
+row that counted nothing) is read as a row whose provider was or was not recorded, as any answered row is, where it
+was skipped before; an arm with such a row beside rows that named a provider reads `providers_in_part`.
+
+**For hosts:** nothing to do.
+
+### evals: a blind read's preference stores its counts, and its p and verdict are read off them (#1236)
+
+**Changed (a durable minor):** a closed blind read stores each preference as its counts only: `BlindPreference.shares`
+(each pair item's candidate share, in the order its test reads them) and, on the anytime test,
+`BlindPreference.stake_items` (the planned pair items its stakes were fixed for). It no longer writes `p`, `verdict`
+or a too-few `state`; all three are computed off the counts by one function, which the close and the door's responses
+(`blind_read_get`, `blind_reads_list`, `blind_read_close`) read through, so every response and the quick path's console
+line state the same p, verdict and state as before. A preference a 17.4 build stored holds no shares and reads with the
+p, verdict and state it carries, written back as stored; a stored too-few state its counts contradict is refused, as is
+a sign-test share other than 0, a half or 1. The minor carries a recorded exception, for this step only (owner ruling
+2026-11-17): an older build that cannot read a newer document would make it a major, and 17.4 never reached a released
+host. For hosts: read a preference's p, verdict and state from the door's `blind_read_get`, `blind_reads_list` or
+`blind_read_close` response (a closed read's `preferences`), not off a stored document's `report.preferences`; a build
+on a 17.4 SHA cannot read a blind read closed at this minor; no released host is affected.
+
+### evals: rung 2's judges checked against an adjudicated reference, and the console states a judge's agreement as counts
+
+**Changed:** `examples/2-replies/` checks its judge against a reference (owner rulings, 2026-11-16): `labels.csv`
+holds a person's blind read of 20 replies, adjudicated by the person reader where a model's blind read disagreed, with
+no independent adjudicator; 55 labels, 5 left out and said on their rows (4 unclear on adjudication, 1 borderline
+under the new wording). Two items were re-ruled by the owner on 2026-11-17 under the new wording. The three re-checks
+were chosen after both judges' verdicts were read, two of them because the stronger judge failed those replies, and
+one re-ruling (locked-out) moved the reference toward both judges: the ladder and the examples README show the
+`grounded` rows before the re-checks beside those after, and `adjudication/rechecks.csv` says why each was chosen.
+Agreed `grounded` passes read only under the earlier wording are carried to the new one (a pass under the stricter
+wording is a pass under the more lenient one). Both reads, the rulings, the re-checks and the page the readers read
+(`adjudication/blind_read_as_read.html`, an earlier draw) are in `adjudication/`. `grounded` now asks for consistency with the
+policy, not that the policy states everything: silence in the policy is no failure. A second eval, `stronger_eval`,
+judges the same replies with `claude-sonnet-5-5`. With at most two reference failures per dimension, neither judge is
+shown to catch failures; the ladder states each judge's counts. The model reviewer and `tighter_eval` are gone.
+
+**Changed:** the quick print's judge lines state agreement as counts (#1208): of the answers the reader failed, how
+many the judge failed (the catch rate), and of those it passed, how many the judge failed (the false-fail rate), each
+with its exact 95% interval; a side that gave one verdict, and a rate that cannot exist, are said. No kappa, bar, tier
+word or count of results still needed is printed: `judge uncalibrated` is now `judge not checked`, and the floor's
+"needs N more" is gone. Where a line holds more answers than cases (a pair read, or several readers), it says the
+intervals count each answer as independent, which answers on one case are not. A reviewer whose answers two models
+served prints one block per served model, each naming it (#1231). Labels off the draw are said with whose they are,
+and a label bound to other wording of its criterion is said as such, not as an output no longer among the answers.
+`analysis.blind_read.table_kappa`, whose one caller was the console, is removed.
+The console reads its rate statements from the one owner the host's response reads,
+`analysis.report.blind_rates.blind_rates`, so both say a rate in the same words: the catch rate is now `the judge
+caught 1 of the 2 the reader failed (exact 95% interval ...)` (was `the judge failed 1 of the 2 answers the reader
+failed (...)`), a missing rate `the reader failed no answer: no catch rate` (was `..., so no catch rate`), and a 1-5
+line opens with `a 1-5 criterion has no fixed pass, so no catch rate: the table counts every pair`. Each rate's
+interval is joined by the package's one interval rule, its `%` once after the high end (`exact 95% interval 0 to 97%`,
+was `0% to 97%`), on the console, the host's response and the ladder's tables alike. Rung 2's reference
+names its re-checks on every row's rater: `Brooks (adjudicated by the person reader; no independent adjudicator; 3
+grounded items re-checked after the judges were read)`.
+A judged miss names its dimension as every surface does (`the judge failed it on answer grounded (judged)`), not
+by its stored id (a one-line fix in `analysis/summary.py`, `_judged_missed`).
+
+**For hosts:** a closed blind read's `catch.said` now names what it counts, and its interval stands alone in the
+package's one interval form (number rule 3, `analysis/report/unit_once`), its `%` written once after the high end:
+`caught 0 of the 2 the reader failed (exact 95% interval 0 to 84%)` (was `caught 0 of 2 (exact 95% interval 0% to
+84%)`), and on a reviewer check `caught 1 of the 2 people failed (...)`. `false_fail.said` takes the same interval
+form: `failed 0 of the 18 the reader passed (exact 95% interval 0 to 19%)` (was `(... 0% to 19%)`). `count`, `of` and
+`interval` are unchanged; a host that matches on `said` moves to the new words.
+
+### evals: an ill-shaped tool argument is a refused call; a writer defect is an internal error, never the provider's
+
+**Fixed (#1249):** a model's call to `evals_analyst` that sent `null` for `arm_filter` (on `readings_list`,
+`contrasts_list`, `measure_read`, `examples_list`, `measure_breakdown`, `price_tradeoff`) or for `price_tradeoff`'s
+`what_if` raised a bare `TypeError` from pydantic, which ended the report writer's loop and the paid run. Every call's
+arguments are now held to the action's parameters in one place (`MountedTool.call`), for every action. Those seven
+parameters keep their constraints on the string, inside the optional, and declare `null` the parameter not given,
+so such a call answers exactly as one that left it out. No other parameter's `null` changes meaning: where a
+parameter admits `null` the action receives it as sent (`campaign_update`'s `control_from_run_id: null` still
+clears the control), and where it does not, `null` is refused
+like any value that does not fit. A value that does not fit (a wrong type, a list where a string is expected, `null`
+for a required parameter) is refused `validation_failed` (422) naming the parameter and what it takes, so the model
+calls again. A value pydantic raises as a bare `TypeError` is refused the same way, with one WARNING naming the
+action. A `TypeError` raised by the package's
+own code (a parameter model's validator, the action's handler) is still a defect and propagates. The tools' published
+schemas are unchanged.
+
+**Fixed (#1248):** the report writer's loop filed any exception in its client-failure slot, so a defect in package
+code (a tool's handler, the submission check, a review's reading) reached the host's failure describer, which withheld
+its text and the job ended refused as `provider_refused` (502). The loop now tells the client's failure from the
+package's own by where it was raised: a failure that escaped the turn client keeps its classification, and any other is
+an internal error (`WritingOutcome.defect`, `EditorOutcome.defect`), never handed to the describer. Its record names the
+exception's type, where it was raised (`module:function`, with the package frame it came through), the session and
+round, and the session's last tool call by the tool, the action and the names of the arguments the tool declares
+(any other counted as undeclared, never named), never their values. The
+sessions stay on the outcome, the turns' spend on the attempt and the ledger, and the loop's log record carries the
+traceback as `exc_info`, as it did. No stored shape changes.
+
+**For hosts:** a written report that fails on a package defect now ends `failed` with no refusal (`JobStatus.refusal`
+and the attempt's `refusal` are `None`, not `provider_refused`/502), and its `detail` reads `the report writer ended
+failed on an internal error, not the provider's: TypeError raised in <module:function> (through <module:function>), in
+session analyst round 1; the last tool call was evals_analyst action <action>, with arguments <names>`. A provider's
+failure reads as before. The loop's log record (logger `threetears.evals.ops.report_writer.loop`) carries the traceback
+as the record's `exc_info`; a formatter or shipper that drops `exc_info` drops it, so keep that field (the defect's own
+message names where it was raised either way). Nothing to change in code.
+
+### evals: a page prints a plan of looks' level only where keeping the plan is shown
+
+**Fixed:** under a plan of looks (`AspectDesign.planned_looks`), the aspect page's contrast table head, the change
+scorecard's glyph key and Methods paragraph, the choice scorecard's note under the pairs and the written page's interval
+heads printed the level the plan is for (`95% (adjusted for 16 comparisons)`, or one arm's error rate) from `alpha`
+with no condition. The plan holds that level only where each look's cases were fixed before its results, or where the
+simulation shows planner-sized extends keep it (`significance.plan_kept`: pass rates on the bounded test, not means on
+the t test, where a plan of two errs 5.6% at a nominal 5%). Each now prints the level only where the plan is shown
+kept for every test its readings use, over the looks taken. One decision says so, `caveats.unkept_plan`, which the
+caveat on looks reads too. Otherwise no head or key prints a level, and one line states the plan's level with its
+condition: why it is not shown (a look's cases sized from an earlier reading; the most looks any contrast had, past the
+plan; or a count that may be short), naming the readings behind it. On a change of several candidates that line says
+the level is each arm's intervals', and the Methods paragraph keeps the sentence that the correction does not run
+across the arms, with no rate. The written page's heads and level cells print `multiplicity-corrected` in place of a
+level, for a family of any size, one comparison included: each interval's own level holds no better over several
+looks, and the caveat on looks says why.
+`CampaignReadings` gains `planned_looks`, the plan its `look_alpha` is read under (optional, left out with none). The
+method is unchanged: no reading, interval or verdict moves. With no plan nothing moves. The looks entry below said pages
+print that level; that was the defect, and it is corrected there.
+
+**For hosts:** nothing to do.
+
+### evals: one name per case on every line; no rate over nothing graded; an eval that graded nothing exits 1
+
+**Fixed:** one result numbered the same cases two ways: the first line from 1 (`Cases that failed a trial: case 2,
+case 4.`) and the top misses under it from 0 (`case 1 (repeat 1)`, `case 3 (repeat 1)`), while the report page
+numbered them by the order of their labels. A case with no `id` is now called by its place in the list given, from 1,
+the line of the cases file it is on: on the first line, the top misses, the `error:` lines, `results()` and `misses()`
+(`CaseResult.case` is `"1"` for the first case, was `"0"`), every refusal that names a case, and the page's Cases and
+Trials tables, past the 500 trials a report holds too. A case with an `id` is called by it, with one exception: the
+first line and the page will not print an id that does not read as a name, a bare number (`1042`), one holding
+whitespace (`ticket 7`) or a long hex string, and call that case by its place (`case 12`) where the console and
+`results()` call it by its id (`case 1042`). A case's stored id and every recording key are as before.
+
+The place is the one the runs stored: where the case first stands in the member runs' frozen case lists
+(`EvalRun.test_case_ids`), chained in the order the runs were created. Where every run holds one list (an `Eval`'s
+arms, the usual host campaign), that is the case's line in it, so a host case `invoice-2024` that its runs list first
+is `case 1`. Where the runs' lists differ (a case added or dropped between runs, a run reordered, runs sharded), it is
+the order the campaign first launched its cases in: no two cases share a number, but no one run's list need hold the
+case at that line, and the page says so under its Cases table. It is the same rule for an `Eval`'s case and a host's,
+and no number is read off a case's id, on the page, its first line, the console or an error line. Each trial row of a
+report's bundle carries it, as `TrialRow.case_place`, and the bundle carries `case_lists_differ` where the lists
+differ (both additive and optional, outside every fingerprint). A page over a bundle that carries no place, such as
+one frozen with an analysis stored before this change, numbers its cases by their place among the cases it lists, in
+the Trials table's order, and says so under its Cases table. A host's own `callable_kind`, which holds no case list,
+names a case with no `name` by its stored id where a grader's value contradicts its declaration (it read a number off
+the id, and refused an id ending in none with an unrelated error).
+
+**Fixed:** an arm whose runner raised on every case printed `Accuracy: 0%, 0 of 3 trials` beside another measure
+`not shown, carried by no result`. No answer was graded, so every measure of such an arm now reads one way,
+`Accuracy: none (no answer was graded)`, in the quiet and the full print, and no label's precision or recall is
+printed for it. What is stored is unchanged (a raise is still the classifier's miss, which an arm that answered some
+cases is counted against), so a result stored before reads the new way. The report page's readings tables still show
+such an arm's accuracy as `0% (0 of 3 cases)` under its lead `... so no answer was graded`.
+
+**Changed:** `python -m threetears.evals FILE` (and `Result.exit_code()`) exits 1, not 0, for an eval in which no arm
+had an answer graded: its runner raised on every case, or every trial was lost. Its first line says why. An eval with
+some answers graded, and a comparison in which one arm answered nothing, keep their codes.
+
+**For hosts:** a CI step that gates on the file door's exit code now fails on an eval that measured nothing, where it
+passed before. A caller that retries on 1 (`EXIT_RUN_DID_NOT_COMPLETE`), reading it as a run that did not finish, now
+also gets 1 from a run that finished and graded nothing. Tell the two apart by the eval's first line (a run that did not complete names what stopped it; one that
+measured nothing says `so no answer was graded` or that every trial was lost, and why), or in code by
+`Result.arms`, whose every summary reads `status == "completed"` only in the second. Code that reads
+`CaseResult.case` or an error line's case number for a case with no `id` reads it one higher.
+
+### evals: a host's door onto the blind read, and a recorded call says whether a person or a model made it (#1178)
+
+**Added:** seven actions draw and run a blind read in a host. `blind_read_create` draws a seeded random order over a
+campaign's control and one candidate (or over runs of one arm) and stores it; it takes no seed, which is derived from
+the outputs, the arms and how many reads were drawn over them before (`earlier_reads`). `blind_read_sheet` serves what a
+rater sees: content, criteria and slots, and no arm, run, result or case id, judge score, label key or count of answers.
+`blind_read_answer` records a person's answer only when the host attests the caller relaying it for that person (403
+otherwise, nothing written). `blind_read_review` has the reviewer model the read declared when it was drawn answer the
+sheet, priced and admitted first, as a job; its answers enter the read only from inside that job, and a job that fails
+to start leaves the read free for the next review. `blind_read_close` stores the closed read first, so an answer landing
+meanwhile refuses the close (409) and no rating exists for a read still open; it then writes every answer as a rating
+(a person's as theirs, a model's as an agent's) and refuses later answers. A rating write that fails reaches the caller
+with the read closed, as a 503 whose remedy is to close it again, which writes the ratings still missing; a closed read
+whose missing ratings are each refused (their result gone) says so, rating by rating. A read closed before anyone answered every
+planned item reads its preference by the anytime test, valid wherever it stopped. A model reviewer's preference is
+read once per model that served its answers, never pooled, and each one names that model (`served_model`).
+`blind_read_get` and `blind_reads_list` read them back. A read is a new durable document (durable minor 17.4), carried
+by a campaign's export. Who made each answer is stored as `made_by` (`person` or `model`, the one `Maker` a recorded call
+uses too), never as a third kind of rater.
+
+**Changed (#1208):** a judge's agreement with a blind read's reader is stated as counts. The stored read keeps the
+confusion counts (on 1-5, the full rating cross-table) per criterion and per reader, one per model that served a
+reviewer's answers; no kappa, bar verdict, tier or "more results" figure is stored. A closed read's `checks` serve the
+agreed count, the table, and on pass/fail the catch rate and the false-fail rate, each with its exact 95% interval and
+count (`caught 0 of the 2 the reader failed (exact 95% interval 0 to 84%)`), and say so plainly where one side gave a single verdict or the
+reader failed nothing, so no catch rate exists. A draw leaves out results judged on other wording of a criterion than
+it shows, and counts them, so every rating is bound to what its reader was shown. The quick path's console lines are
+unchanged for now.
+
+**Changed:** a blind read's report says who answered as `person` or `model`: `BlindSample.made_by` replaces
+`rater_kind`, and `BlindAgreement.anchor` and `BlindPreference.anchor` read `model` where they read `reference`.
+`BlindRaterKind` is removed. A labels file's `rater_kind` column is unchanged, and `reference` there still names a
+model.
+
+**Added:** `campaign_record` takes `made_by` (`person` or `model`), `person`, `call_model` and `on_behalf_of`. A model's
+call stores the model and whom it acted for and reads back with both, in the call and in a campaign's listing; a
+person's call needs the host's attestation, as a person's answer does. A call that says neither is never read as a
+person's.
+
+**For hosts:** to record a person's blind-read answer or a person's call through an action, build the host with
+`attests_person`. A host that renders the sheet on its own page keeps its order from `next` on and its slots as drawn;
+the courier example's `courier_sheet_page` and `courier_attests` show both.
+
+### evals: `schema.check_after` is public again, and the host's recorded import list is re-taken
+
+**Fixed:** `threetears.evals.schema.check_after` is exported again, `host-contract`, kind `invoked`. The entry
+"a public name is admitted by criteria" below removed it as a name no production code uses, working from Discodon's
+import list as recorded at a78b15b66 (2026-11-13). That list was stale: Discodon's production store
+(`discodon/evals/storage.py`) imports and calls `check_after` since its 7b2e0afeb pin. The name meets the admission
+criteria: every `DocumentStore` adapter that declares `after` calls it, every store the package ships does, the
+host guide teaches it again, and its meaning is the port's own refusal. That entry claimed Discodon's production code
+imported none of the removed names; the claim was false and is corrected there.
+
+**Changed:** Discodon's recorded lists (`tests/fixtures/host_imports/discodon.txt` and `host_test_imports/`) are
+re-taken at 73996c83e (2026-11-16) by `scripts/record_host_imports.py`, whose header names that commit. A new test
+imports every name on a host's production list from the root the host names it on, from the recorded list alone.
+
+**Added:** a shipped example of `run.update_template`: the courier host renames a stratum that already has a name
+and retires a scenario through it (`tests/fixtures/courierhost/`), the two things only it does.
+
+**For hosts:** nothing to change for `check_after`: `from threetears.evals.schema import check_after` imports as it did
+at 7b2e0afeb. The three names Discodon's tests import that left their roots stay removed; their ports are in the
+entry below.
+
+### evals: a runner that raised on every case says so on the first line; a withheld case key is named in the error; llms.txt says where cases come from
+
+**Fixed:** an eval whose runner raised on every case printed `cases: runner ran 4 of 4 cases; no grader here says pass
+or fail.` over a grader declared `-> bool`. Where the candidate failed every graded trial without answering, the first
+line, the page's lead and every other surface that states a pass count (`passed_clause`, from `pass_count`) now say
+how many it failed on and the first error, once: `gloss failed on all 4 cases, so no answer was graded: the runner
+raised KeyError: 'word'.` Such an arm is compared with nothing: beside other arms it is named in that sentence and
+`Nothing is compared with gloss.`, and no pass share or contrast is stated against it.
+
+**Changed:** whether a line states a pass count is read off each reading's declared kind (a goal check, a classifier's
+accuracy, a host measure declared pass/fail or a boolean with a better end, a judged dimension that counts), over the
+readings the design lists (`AspectDesign.measure_order`) and those the catalog describes. A declared reading no trial
+scored has no stated kind there: it is read as no check, and the line says so (`fields_stripped scored on no trial, so
+it is read as no check`), never guessed to be one.
+
+**Changed:** a runner or grader that raises `KeyError` on a reserved case key the case held (`id`, `stratum`, `world`)
+has its error say the key is withheld from the runner and every grader, and what to do: `the candidate raised
+KeyError: 'id'; the case's 'id' names the case: the package reads it and withholds it from the runner and every
+grader; if your function needs the value, copy it into the case under another key as well`. Every reserved key stays
+withheld. Nothing stored moves: the stored case, its template id and every recording key are as before.
+
+**Docs:** `llms.txt` gains a short `YOUR APP'S CASES` passage: start from the cases the app already has (the data
+files its tests read, tables in its test code, examples in its README or docs), which file shapes load as cases, take
+expected values from its documentation or specification, never from running it, and the package keeps a case's `id`,
+`stratum` and `world`. It says an app that calls no model needs `Eval` alone. The examples' command says it runs from
+the fetched directory, and the KINDS heading points at the surface page named above instead of repeating its address.
+
+### evals: looks are counted from stored facts, a plan of looks tightens every claim, and a reading past it says how often that errs (judges D1)
+
+**Added:** a look is an occasion on which a contrast's test could have been read again on more or different evidence.
+An aspect's reading scope carries `looks` (`planned`, `taken`; `plannable`, `lower_bound` and `late_plan` where they
+say more), the most any contrast there has had, counted from stored facts at read time: the first once both arms hold
+a result; then each launch whose results changed what the test reads (more cases run on one arm and then the other are
+one look), each membership write (a run joined after its results were scored is a look when it joins; a run removed
+or deleted keeps the look it made, and its leaving is another), each re-measure and each re-judge. Judge repeats, a
+second judge's pass and a measure attestation change no value the test reads and are not counted. Where a fact the
+count needs is not stored (a deleted run, an archived member, an untimed result, re-judges stored per result), the
+count is a lower bound and says so. Where a member joined before membership was recorded (durable 17.3), looks were
+not recorded: no count of looks is given (`Looks.recorded` false, `taken` none), since the stored occasions can be too
+many as well as too few, and `evidence_changes` gives the count as what it is. Where looks were recorded since (an
+existing campaign joined or extended after 17.3), `taken` is the first comparison and those, a lower count: at least
+that many looks since looks were recorded, earlier ones not recorded. `Looks.launched` and `largest_step` give the
+cases the first look read and the most one later look added. Each aspect records its runs joining
+and leaving, append-only (`Aspect.membership`), and a new campaign is stamped `EvalCampaign.looks_rule`. `Looks.tests`
+names the tests the aspect's readings are read by (`bounded`, `t`).
+
+**Changed:** under `AspectDesign.planned_looks` = L, declared before the first look, each look of the aspect's family
+reads at α/L (`ComparisonFamily.look_alpha`), and a floor's and a guardrail's `held`, a campaign row's
+`within_margin` and the cases an unclear row projects are read at 1 − (1 − level)/L. `ComparisonFamily.alpha` and
+`CampaignReadings.alpha` are the level the plan is for, which pages print only where keeping the plan is shown
+(the entry "a page prints a plan of looks' level only where keeping the plan is shown" above): it holds over looks whose sizes were fixed
+before their data, and over extends sized by the planner only where the simulation shows it (on pass-rate aspects in
+the simulated setting; not shown on t-test aspects); the per-look level is `look_alpha`. A plan declared after the first look is no plan (`late_plan`). With no plan nothing moves. Past its plan
+(past the first look with none), under a plan a lower-bound count cannot show was kept, or within a plan whose keeping
+is not shown for a test the aspect uses (extends sized by the planner from the reading before are shown to hold α only
+where the measured rate's 97.5% upper bound is at most α: today on the bounded test, not on the t test), the caveat
+list carries one `looks` entry per aspect, class D, naming every claim of the aspect and carrying the looks and, per
+test, a reference false-separation rate: what a seeded simulation of that test, plan and count measured, in the
+setting it states (a single contrast, the launch sizes, the extend cap), with the simulation's own uncertainty and its
+named row (`significance.FALSE_SEPARATION`; the larger of batches fixed in advance and planner-sized extends, since
+which added the looks is not stored). It is never the campaign's own rate, which can be higher. None is quoted where no
+row measured that situation, where the aspect's own launch or largest step falls outside the setting, or where the
+count is a lower count, which is shown alone (`CaveatEntry.looks`, `false_separation`). At method reach where the
+aspect claims nothing or the campaign was created before looks were counted and every member's joining is recorded;
+looks recorded since 17.3 on an older campaign reach the report. An aspect whose looks were not recorded carries one method-reach entry saying so, with no rate, where its
+evidence changed more than once. An aspect's `looks` is outside the report input's digest: a look taken re-keys no
+input and no snapshot.
+
+**For hosts:** nothing to do. A campaign whose author will add cases and read again can declare how many looks it plans
+on the aspect's design before its first result.
+
+### evals: a newcomer's wiring mistakes are refused with the fix named, not scored as 0%
+
+**Changed:** a field grader that no answer of any arm carries is refused once the arms have run (exit 2 at the file
+door), naming the fields the answers do carry: `no answer has a field 'label', so its grader could score none of them;
+the answers carry category: grade the field they carry, or have the runner return 'label'`. It used to score every
+case 0% and exit 0. Answers that hold no fields say which shapes do. The refused eval's runs are archived (kept and
+restorable, as `run_archive` keeps a run): `ls`, the history and the frontier read none of them, and no campaign is
+filed. What is the product failing is still scored as before, 0% included: an arm whose answers lack a field another
+arm's carry, answers that carry the field and are all wrong, and answers that are all `None` from a runner that
+returns a value somewhere (one returning `None` where the model's output never parsed), each case's answer stored as
+`None`.
+
+**Changed:** `Eval(...)` refuses, before anything runs, a runner that cannot be called with one case (a world's agent
+with a case and its tools), a runner whose code has no `return` of a value while a field grader reads its answer, a
+function grader that cannot take `(case, out)`, and a case a field grader other than the classifier cannot read a
+label from. Each names the signature to declare, what to return, or the fields the case carries. The first two used
+to score 0% and exit 0, the others to fail the run after the runner had answered every case. The signature read is
+what is called (a decorator's wrapper, not the function it wraps) and never evaluates annotations, so a name imported
+only under `if TYPE_CHECKING:` is no error; a callable whose signature cannot be read (a C wrapper such as
+`functools.cache`) is not refused. A function grader's annotations are never evaluated either: its argument
+annotations are not read for its kind, and its return annotation is read as written text (a return annotated with a
+name imported only for type checking is refused naming it; see the entry on a function grader's kind).
+
+**Changed:** a field is read off any object answer as `out.<field>`, so a dataclass answer is graded by its field; it
+used to read as no label.
+
+**Changed:** `python -m threetears.evals --help`, and the command with no argument, open with the file door
+(`python -m threetears.evals FILE.py`, rung 1's example); a first argument that is neither an eval file nor a command
+is refused naming both. A model with no key and no recording names `recording=` as the way to run without one, and an
+eval of several arms with no name names `name=` or a cases file, not an example from another app.
+
+**For hosts:** no code to change, and two things a host sees. An eval whose answers are objects other than a dict or
+a pydantic model (a dataclass, a named tuple, a plain object) graded by a field moves from 0% to its real score on
+upgrade: its history then shows a step that is the package's change, not the product's. And a run that was scoring a
+field no answer carried now stops with exit 2, its runs archived; `include_archived=True` lists them, and
+`run_archive(..., archived=False)` restores one.
+
+### evals: a function grader is a check unless it declares a number, and a first line states no pass count nothing judged
+
+**Fixed:** an `Eval` grader written `def right(case, out): return out == case["want"]`, with no return annotation, was
+read as a score no case can fail: the first line printed `passed 3 of 3 cases` over `Right score: mean 0.3333`, and
+a comparison's gate passed over it (an arm right on thirty cases against one wrong on all thirty exited 0). A function
+grader's kind is now read from what its author declared, never from its source: annotated `-> bool`, a check;
+annotated `-> float` or `-> int`, or given a range (`grader(f, range=(1, 5))`), a number; neither, a check. An
+annotation read as both (`-> bool | float`) or as neither (an alias, `-> np.float64`, `-> Any`) is refused when the
+`Eval` is built, saying what was read and the spellings accepted; it is parsed as written, never evaluated. A check's
+False fails the case on the first line, it is listed among the misses, it prints as a pass rate with its count (`33%,
+1 of 3 trials`), and a comparison gates on it. A value the declaration contradicts (anything but `True`, `False`, 0
+or 1 from a check, `None` from a function that falls off its end and a numpy bool among them; from a grader declared
+to grade a number, a bool, `None`, NaN, infinity, a string, or a score outside its declared range) fails the run at
+the first such answer, naming the case and the fix; no cell is dropped from the count or the mean. A grader that
+raises, or a `Measure` that returns no number, leaves its case ungraded and the run goes on, but the first line counts
+every case that ran and says how many were not graded, which, and the first error as recorded (`classify passed 7 of
+10 cases; 3 were not graded. Not graded: c0, c1, c2 (...)`); a comparison says the same of each arm beside its
+figures. The report page's lead, an aspect fold's heading and an analysis listing's line say the same clause, from one
+owner (`analysis.bundle.trials.pass_count`, worded by `report.verdict.passed_clause`), never a count over the graded
+cases alone; the pass rate, its interval and every verdict stay over the graded trials. A grader's own error is named
+as the author's: `the grader right raised TypeError: ...`, where it read `the scorer`. A grader written `async def`, or annotated with `None` among its kinds (`-> bool | None`), is refused when the
+`Eval` is built. Where no grader is a check and no judged dimension counts, one arm's first line states no pass count
+(`classify ran 3 of 3 cases; no grader here says pass or fail.`, its readings carrying the means), and two arms under
+the case floor compare none (`b and a ran 3 cases each; no grader here says pass or fail; too few cases to call a
+difference.`).
+
+**For hosts:** an unannotated function grader that returns numbers (`return 0.5`) now fails its run: annotate it
+`-> float`, or declare its range. A grader annotated `-> float` or `-> int` that returns a bool fails its run: annotate
+it `-> bool`. A run graded before this by an unannotated grader stored its grades under a number's measure
+definition; read back through the same grader, its 0.0s fail their trials, and that recorded definition keeps it from
+pooling with runs graded now. A grader annotated `-> bool | float`, or with an annotation the engine reads as neither
+kind, is refused until it names one. A check returning a numpy bool fails its run: return `bool(...)`. A grader of a number whose `None`, NaN or
+out-of-range score used to exclude its cell now fails its run: return a finite number on its scale, or declare the
+scale it has (`range=`). An old run of an
+unannotated grader of a number (0.25, 0.5), re-read before the grader is annotated, is described as a check, its every
+non-zero value a pass: annotate the grader `-> float` before re-reading it.
+
+### evals: a judge checked against itself: re-score noise in the judge's own table
+
+**Added:** a bundle fills two fields the shape move left unset, from the judge's repeats (`judge_repeat`). Each judged
+arm whose results were re-scored carries `rescore`: the re-score variance with its range (`variance_interval`, new;
+half the mean squared difference between a counted score and its repeat, read only for a repeat by the very judge that
+scored the arm), the repeated results and cases behind it, and, on a pass/fail dimension that counts toward a trial's
+pass, `e` (how often a repeat fails a result whose first reading passed, with its Wilson interval over cases) and the
+ceiling it puts on pass^k, `(1 - e)^(k - 1)`, as a range at the arm's `k` (new optional field on `Rescore`). Below 20
+repeated results from 10 cases its state is `not_available`, `too_few`, and no figure is given; where the ceiling is
+read and cannot be (no first reading passed), it alone is `not_available`, `too_few` (`ceiling_state`, new). Each
+paired judged contrast whose two arms have their figures carries `rescore_share`, the share of the contrast's
+variance that is the judge's re-score noise, low then high; it exists at one trial per case. The variance's and the
+share's ranges are one 95% interval each (Fay and Feuer's gamma interval on a weighted sum of counts), the share's on
+the sum of both arms' terms, not the share at each end of the arms' ranges; their coverage is held from both sides in
+`tests/test_simulated_judge_noise.py`. Both are named re-score noise, never judge error: a judge that repeats itself
+exactly reads none and may still be wrong. Nothing reads them: no interval, verdict, state, caveat or page line moves,
+and the report input carries neither. A bundle over results nobody re-scored is unchanged, byte for byte.
+
+**Changed:** a judge repeat asked of every result of a run (`judge_repeat_work` with no `result_ids`) now asks them in
+an order the engine draws at random, so the results repeated before a stop are a random draw, and each repeat records
+how its result was chosen (`JudgeRepeat.sample`: `random`, or `selected` where results were named by id; core minor
+15.22). Re-score noise reads only a random draw's repeats: an arm whose repeats are none of them one reads
+`not_available`, `not_drawn_at_random` (named by id) or `not_recorded` (stored before this release).
+
+**For hosts:** a repeat stored before this release supports no re-score figure. To read an arm's re-score noise,
+repeat its run with no results named.
+
+### evals: a campaign cell holds one definition of each host measure and one answering model, and an unrecorded coordinate matches nothing (#1187)
+
+**Changed:** what a host measure counts is part of the test setup. In a campaign, runs that recorded different
+definitions of a host measure (`EvalRun.measure_definitions`) are under different test setups: they share no cell and
+no contrast, and the bundle says why (`refused_merges`, `apparatus_differs` on `measure_definitions`). A run whose
+results hold a host measure and that recorded no definition is under a setup of its own: it is pooled and compared
+with nothing (`apparatus_unknown` on `measure_definitions`), `next_experiments` says what stating the definitions
+would pool, and the aspect's page prints the disclosure with the remedy. A run with no host measure, and a campaign
+whose runs all recorded one definition, read exactly as before, under the same cell ids.
+
+**Changed:** two runs whose candidate responses each named no model no longer share a cell. Each is a cell of its own
+under the arm's setup, compared with the control alone (`apparatus_unknown` on `served_model:candidate`), and the
+campaign page says so and names the remedy. A run that names what answered it pools as before, whatever the name: a
+provider's dated model, a scripted client's own name, a recording. One silent run alone in its arm is still that
+arm's one cell.
+
+**Changed:** a replayed call or writer turn whose recorded reply named no model reports its recording as what answered
+(`recording:` and 12 hex digits of the file's sha256), so replays of one recording pool. `Log` takes
+`served_model=` and reads a `served_model` key off a line.
+
+**Changed:** `CELL_MODEL_VERSION` is 15: one move for the served-model split, the measure-definition setup and the
+unrecorded-served-model rule. The frontier's cell sentence and the comparison set's disclosures say what a
+campaign's cells keep apart.
+
+**Changed:** every reader of the test setup reads the definitions, not the cells alone: the confound scans name
+`measure_definitions` (`apparatus_confounds`, a coverage row's `confounded_by`), and the divergence lens tests no pair
+of lever levels whose runs were not read under one recorded definition (counted in `divergences_untested`).
+
+**Changed:** an arm split on either coordinate is read per cell, never as an arm. `Cell.split_on` (new, left out
+when empty) names the coordinates a cell's arm is split on, and every arm-level reader (the campaign's rows, floors
+and pairs, a measurement's rates, the report input's figures, the figures across aspects, a one-arm campaign)
+withholds such an arm. Two arms
+that share no setup, because their runs were read under different definitions or under none recorded, get no floor
+and no row. `AnswerSplit.coordinate` (new; left out when `served_model`) says which coordinate, and the page and the
+report input word it. On an aspect's page, the verdict line gives such an arm no pass count and never says it passed
+more or less often than the control, or that the evidence cannot tell them apart: a sentence says it is not compared,
+and why; its scoreboard row keeps what ran and was lost, its passes and failures are withheld (flagged "read per
+model" or "read per definition"), its cost too where the answering model splits it, and it has no outcome bar. The
+report input's scoreboard row for a split arm carries no `passed` and no `failed`, and no `reply_cost_usd` where the
+answering model splits it, and says why in a typed `state` (new, optional, left out when unset: `withheld`, reason
+`split`, naming the coordinate). A written page's `scoreboard.<arm>.failed` and `count.failures.<aspect>.<arm>` keys
+are refused for it on that aspect because of that state (the campaign's `count.failures` still counts every failed
+trial); an input that never stated `passed` and holds no state reads its failures as it always did. Across aspects
+(`CampaignAggregate`, the scorecard's equal-weight row), such an arm's pass rate is withheld, naming the aspect, and
+`cheaper_on` and `dearer_on` never name an aspect where either arm was answered by more than one model. A contrast's
+figures sentence gives a split arm's side no pass count, only its mean.
+
+**Changed:** one action, `runs_attest` (`write`; `run_ids`, `coordinate`, `measure_definitions?`, `served_model?`,
+`attestation_note?`), states a coordinate of stored runs that they did not record, and answers in one shape whichever
+coordinate (`coordinate`, `run_ids`, `already_attested`, `stated`, `attested_by`). `coordinate` is the closed set
+`AttestableCoordinate` (`measure_definition`, `served_model`). It replaces `runs_attest_definitions`, which no release
+shipped. `coordinate: "served_model"` records the statement on each run (`EvalRun.served_model_attestation`: who,
+when, the model, and the results it covers; core minor 15.21) and **rewrites no row**: the evidence stays as the
+responses left it. The campaign's cells, pass^k, the served-model confound scan and a comparison set read those
+silent rows through the statement; the bundle carries that they did (`ArmServedModel.n_attested` and
+`attested_models`, `RunSummary.attested_coordinates` for either coordinate); the identity disclosure stays and adds
+"Attested, not recorded", and an aspect page names runs whose definitions were stated. A run with no silent candidate
+row, or one already stated as another model, is refused before anything is written; stating the same value twice
+changes nothing. A statement is evidence: it moves the fingerprint of every bundle over the runs it stamps.
+`threetears.evals.run.attest_served_model` is exported.
+
+**Changed:** a comparison set reads the served model: `served_model_differs` where runs that asked for one model were
+answered by two, `context_incomplete` where a run's responses named no model and nothing was stated, and
+`served_model_disclosure` says which runs.
+
+**Changed:** history, a pivot, the frontier's composite, cost and latency, a two-run comparison and a bisection read
+runs outside a campaign's cells and keep apart what the cells keep apart, read through the cells themselves
+(`split_coordinates`): runs answered by different models, or read under different definitions of a host measure, or
+with either unrecorded, never pool. A history marks such a change between two runs as a boundary
+(`SeriesPoint.split_on` and `state`, new, left out when empty): no regression verdict across it, a fresh baseline
+after it, and a run that is itself split has no value. A pivot cell where one arm's observations are apart is
+`withheld` (`PivotCell.split_on` and `state`), and so is a cell, or a pooled column, holding two arms read under
+different definitions or under none recorded; no pooled column figure is read over either; `compute_pivot` takes the
+`runs` and `results` behind its rows. A bisection (`runs_bisect`) names `measure_definitions` and
+`served_model:candidate` among what differs, agrees or is unknown (unknown where a side recorded nothing). A frontier point's composite, cost, latency and cost per acceptable outcome read
+its headline pass^k cell and the runs one cell with them on both coordinates: a run apart on either is named with its
+own pass^k and counted in none of them. A two-run comparison reads no delta where a side is itself split on either
+coordinate, or the two were read under different definitions or under none recorded (`composite_comparability` says
+which); two runs answered by different models are still compared, as a split cell is compared with the control.
+
+**Changed:** a run launched now records every coordinate of its identity, or says it did not. A replayed completion
+or writer turn whose recorded reply named no model is answered by its recording. Where the host's own code answered
+and named nothing, the run says so, naming the coordinate and the remedy (a WARNING and a line of
+`Result.disclosures`): an eval over a `Log` whose lines name no served model as it launches, an eval whose runner
+returns an `Answer` naming no `served_model` once its arm ran. A take-up of a run stored before runs recorded
+definitions stays unrecorded, and says so as it is taken up (a WARNING).
+
+**For hosts:** after this change, two kinds of stored run stop pooling, and each has one remedy.
+- *Every campaign over runs that hold host measures and recorded no definition loses its contrasts until the host
+  attests.* That is every run stored before runs recorded definitions (#1160) on a host with measures of its own.
+- *Runs whose candidate responses named no model each stand alone in their arm* (a router echoing a requested alias
+  back, a logged output, an `Answer` or a kind's usage row naming no `served_model`). Going forward, report
+  `served_model` from the completion client, the `Answer` or the log line; a scripted test double names itself there.
+- *Upgrade procedure, in order:*
+  1. For each measure whose reading code changed what it counts behind an unchanged descriptor, raise
+     `MetricDescriptor.definition_revision` once per change, and deploy that host build. The digest covers the
+     descriptor's fields and its revision, never the reading code, so the descriptors as they were give today's
+     digests: attesting them would pool every era across real changes.
+  2. Deploy this evals build to every reader (an older build pools an attested run on the key its launch stamped).
+  3. Map each stored run to the era of reading code it ran under, from the release the run records.
+  4. Before any statement, re-measure each run a build carrying #1160 recorded before step 1 that did not run under
+     the earliest era's code (`run_remeasure`, with a `measure_rereader` that answers a measure whose code did not
+     change since as stored), so it records today's digests. Such a run recorded revision-0 digests, which step 5
+     states for the earliest era, and a statement never replaces a record: left as it is, it pools with the earliest
+     era's runs once they are stated, whatever code it ran under. One that ran under the earliest era's code is of
+     that era already and needs nothing. Where `run_remeasure` refuses such a run (a moved measure shaped the run,
+     or no reader can answer it from what was stored), it cannot be kept apart from runs recorded or stated at
+     revision 0: run it again under today's code and delete it, and until then state no era at revision 0 (leave
+     the earliest era's runs unrecorded).
+  5. For each era, call `runs_attest` with `coordinate: "measure_definition"` and `measure_definitions` set to
+     `MeasureRegistry(descriptors at that era's revisions, measures removed since included).definition_digests()`;
+     omit `measure_definitions` for runs made under today's code. It touches no result and may be run twice.
+  6. Call `runs_attest` with `coordinate: "served_model"` over the runs `model_identity_disclosure` names, where the
+     host knows what answered.
+  7. Regenerate stored reports over attested runs. Until a run is attested, a stored report over it reads as
+     current (its evidence did not move) while a re-assembled bundle withholds its contrasts; attesting moves the
+     fingerprint.
+- No host apparatus dimension may be named `measure_definitions`. `ApparatusClass.alone_to` (new, optional, left out
+  when unset) names the run a class is alone to. A host that called `runs_attest_definitions` on an unreleased build
+  calls `runs_attest` with `coordinate: "measure_definition"`.
+
+**Not yet:** two readers still pool across definitions of a host measure, and each says so where it is read. The
+frontier's dominance and cheapest-pick tests read contestants' headline cells whatever definition read each. A
+frontier says so, once, in its text and on an aspect page's method, wherever a subject's contestants were not all read
+under one definition (or one recorded none), and wherever a contestant's run is kept out of its headline cell, as the last sentence of the cell sentence
+(`PASS_HAT_K_CELL_READING`). The frontier stores the fact, not the sentence: `FrontierResult.definitions_apart` (new,
+a boolean, left out of a dump when false) is carried in a stored aspect bundle's `frontier`, the sentence is rendered
+at read (`DEFINITIONS_APART_READING`), and rewording it moves no stored bundle and no fingerprint. A frontier read
+under one definition throughout, with no run kept out, says nothing of definitions, and its bundle reads and digests
+as before. A launch estimate's `detectable_effect` plans from variance pooled over every earlier run of the
+template: where those runs were not all read under one definition, or some recorded none, its `assumptions` end
+saying so.
+
+### evals: a public name is admitted by criteria, and the surface's totals are reported, not budgeted
+
+**Changed:** a declared name of `3tears-evals` is public only when it is admitted (owner ruling, 2026-11-15): someone
+outside the package needs it, production code or a shipped example uses it, it is the one way to do its thing, a name
+a user types is taught on a rung or a page, and its meaning can be promised. `tests/test_api_tiers.py` checks what code
+can: every received shape is reached through a signature or a docstring, two near-duplicate shapes say why both
+exist, and a typed name is taught. `tests/test_declared_holdbacks.py` checks that each declared name is used in code:
+another package's source, the shipped client, a shipped example, a Python block on a shipped page, or a host's
+production code. A page's prose and the toy host never count, and a host's tests count only for a kit of the `tests`
+kind a host runs there (`tests/fixtures/host_test_imports/`, generated beside the production list). The function
+behind an action needs a caller of its own like any other name; the catalogue running it is not one. A class a kept
+name's signature names is a shape a host receives through it. The per-kind ceilings and budgets are
+gone; `docs/surface.md` reports the totals by kind as a trend. The adopter's goals stay as tests: a first eval needs 2
+names, rungs 0 to 3 need 5.
+
+**Changed:** a host's import list (`tests/fixtures/host_imports/discodon.txt`) holds its production code's use only,
+generated from the host's checkout by `scripts/record_host_imports.py`, which states what counts as production and
+heads the file with the host's commit and date. The `discodon-tests-only` hold-back is deleted.
+
+**Changed:** kinds. The function behind an action of the catalogue is kind `action` (an agent or operator invokes it
+by name), and `invoked` is now only a function a host's own code calls. `docs/surface.md` and `llms.txt` give each kind
+in one line. A protocol the engine implements and hands a host (a cell's sink, a delivery's recorder, a store area the
+engine's own storage satisfies) is kind `received`, not `bound`. `Answer` is a typed name taught on a page
+(`docs/cost-and-budgets.md`). The reach walk reads what a module imports only for type checking and the classes a
+docstring names.
+
+**Changed:** two debt registers, both settled by issue #1199 with the namespace re-root so a host migrates once.
+`AWAITING_DEMOTION` (22 names: functions and classes no production code or shipped example uses, among them
+`run.start_run`, `run.regrade`, `run.quote_launch` and the functions behind the `campaign_export`, `case_set_mint`,
+`case_sets_list` and `judge_case_author` actions, whose actions stay the door) and `AWAITING_SHIPPED_USE` (4 names
+that are the only door to something a host must do: `ops.start_action_job`, `kernel.failed_call_output`,
+`kernel.host.Ordinal`, `kernel.host.MemberActsOn`). Both only shrink: a test fails when a name joins either.
+`docs/surface.md` lists each in its own section, never among the healthy names, and `llms.txt` offers an agent only
+the second, marked.
+
+**Changed:** a shipped page that names, as code, a name `MIGRATIONS.toml` records removed fails a test, unless the
+page marks it removed where it names it; a page that teaches a provisional name, the `@name(...)` spelling included,
+must mark it provisional there. `@measure(...)` is marked provisional on the two pages that teach it, and the pages that
+told a reader to call `check_names`, `judge_config_of` or `is_builtin_judge_config_id` now give the replacement
+inline.
+
+**Changed:** a host-contract name moves only with a `MIGRATIONS.toml` record naming its replacement, in a single
+cut-over with no shim (owner ruling, 2026-11-15). The host guide (its stability tiers and its upgrading section),
+the README, the reference and `MIGRATIONS.toml`'s header said a deprecation cycle; they no longer do.
+
+**Removed:** names no production code uses, from their public roots: `kernel.CassetteStore`,
+`kernel.RunRecordStore`, `kernel.production_replicating_cost`,
+`schema.sent_settings_of`, `schema.is_builtin_judge_config_id`, `schema.judge_config_of`,
+`schema.utc_now_iso`, `analysis.lint_prose`, `analysis.check_names` and `analysis.host_declarations_digest`. The
+engine still uses each inside; `MIGRATIONS.toml` records each released one with its port. `Log`, `quick.measure` and
+`quick.Measure` stay importable but are provisional now: `Eval`'s signature names `Log`, and the toy host declares its
+measures with `@measure`.
+
+**For hosts:** a single cut-over, with no deprecated re-export: an import of a removed name fails at once. Check your
+imports against this map:
+
+- `kernel.CassetteStore`: type the parameter as `kernel.EvalStorage`. `RunStore`, `ResultStore` and `JobStore` hold
+  no cassette method.
+- `kernel.RunRecordStore`: `kernel.EvalStorage`, or `kernel.RunStore` where only runs are read and
+  `kernel.ResultStore` where only results are.
+- `schema.sent_settings_of`: `getattr(completion, "sent_settings", None)`.
+- `schema.is_builtin_judge_config_id`: `config_id is not None and config_id.startswith("builtin:")`.
+- `schema.judge_config_of`: the part of a recorded `<config id>@<sha12>` before the `@`; `None` for a built-in one.
+- `schema.utc_now_iso`: `datetime.now(UTC).isoformat()`.
+- `kernel.production_replicating_cost` (Discodon's tests import it): read an arm's production cost off the bundle
+  scoreboard, `ArmScoreboard.reply_cost_usd`.
+- `analysis.host_declarations_digest` (Discodon's tests import it): read `AnalysisContextBundle.host_declarations_digest`
+  off a bundle, or the profile file `ops.campaign_export` writes.
+- `analysis.check_names` (Discodon's tests import it): assert the name a page prints for a goal check, or declare it
+  in the template's `goal_check_names`.
+- `analysis.lint_prose`: no replacement; nothing imported it.
+
+Discodon's production code imports none of these, by its list as re-recorded at 73996c83e. Its tests import three:
+`kernel.production_replicating_cost`, `analysis.check_names` and `analysis.host_declarations_digest`. Nothing stored
+changes.
+
+### evals: the one caveat list is filled and the first screen computed, with a typed next step per reason (#1192)
+
+**Added:** what S5a-1's shape was for, still rendering nothing. No page, print line, golden or recording moved; a
+report input built from a bundle now carries `caveat_list` and `first_screen`.
+
+- Every source of caveats raises typed entries into the one list (`analysis/caveats.py`): what the input's `caveats`
+  part states (the same ids as before, for every fixture), what it implies, every reading, contrast, pair and figure
+  in a state other than counted, a judge's checks, looks taken past their plan, and what only the bundle holds (an
+  arm read per answering model, an arm holding several cells of one rig, results with no ordered time, request
+  settings not confirmed). A stored input with no list is given one on read.
+- The builder attaches the first-screen value: the gate (setup, an unfinished run or too few cases, with the runs
+  it names), at most three ranked reasons and the count past them, the call, and `steps`: what would change each
+  reason, one per reason shown, as a typed `RemedyStep`: a remedy kind; the catalogue action that takes it, each
+  call of it named and typed as the action's own parameters, and the parameters left to the taker (`needs`); for
+  more evidence, a planned size read from the figure it would settle, against the rule and the interval that lift its
+  caveat (the new cases a design needs for that two-sided interval to clear its line at least four times in five at
+  today's estimate, or, below the floor where an interval is stated, the cases that reach it), launched as exactly
+  that many new cases (`n_variations`); a step with no size states why (`unsized`) and makes no call; and the action
+  that prices a step that spends. A step that launches runs is the whole act, in order (`then`): the launch, its runs
+  joined to the campaign that reads them (`campaign_runs_add`, since a launched run joins none), and for a re-run the
+  runs it replaces taken out (`campaign_runs_remove`); what only an earlier call returns is named, not filled
+  (`after`: the run ids job_poll names once the launch starts, the control's among them, the created campaign). The
+  launch repeats the arms' set-up: the template, subject, models, repeats, latency declaration and schedule their
+  runs were launched with are filled from the bundle where it holds one value, every other setting that defines an
+  arm is named to be set as those runs were launched (`as_launched`, with the case set for a re-run and the case
+  writer for a generating launch), and each call says which arms it runs (`call_arms`). A step ships a sequence only
+  where following it through the real actions on a fixture campaign does what it says
+  (`test_caveat_steps_driven.py`): more cases on arms that differ only in their model, a re-run that holds an
+  apparatus confound's dimension at one value on every call (`alike`) with the control re-run beside it, and a
+  confirmation. A re-run with no sequence driven to lift it makes no call (`no_action`: `lift_not_shown`): one whose
+  fault no launch parameter sets (an answering model the provider split, a rig, recording, a replay, a confound no
+  setting holds alike), and the serial re-run of cases run at once, which a launch can ask for (`measure_latency`)
+  but which has not been driven. What following a step cannot guarantee is stated, typed (`limits`): an arm that
+  moved beyond its model would run in a launch call of its own whose new cases the control does not run, so it gains
+  no pair (`unpaired_arms`, naming each). A step whose caveat reads a contrast (an unsettled result) launches no such
+  arm, and where no arm it names is left beside the control, as in an A/B of two prompts on one model, it makes no
+  call (`lift_not_shown`) and states no size; a confirmation launches it and names it; a gate's or a figure's step
+  reads each arm's own cases and names none. The reading holds no template's axes, so new cases are
+  new only on an axis a model writes (`axis_may_not_generate`); a confirmation leaves this report's caveat raised
+  (`this_report_stays_flagged`). A late criterion or a pick among many is confirmed on unseen cases in a new
+  campaign: `campaign_create` first with its criteria and floors, then the launch of that many new cases, its runs
+  joined to it and its control named from them as soon as they start, before any result is scored, or the new
+  campaign reads its control late (`control_may_read_late`); the size is stated, and a pick's marked too small
+  (`size_bias`). A step that adds cases says it is one more look at its readings
+  (`declared_look`); nothing counts looks yet, so a reading taken after it is read at its full level, and adding cases
+  and reading again even once errs more often than that level says. Every one of the sixteen reasons, and every kind
+  the first screen can show, has the act that addresses it (a judge below its bar is replaced, raters who disagree
+  sharpen the criterion, every case reading alike takes more cases, with no size it can promise); where no act the
+  engine takes can close a caveat, the step says why (`no_action`): a percentile's point estimate gains no interval
+  from more cases; an analyst's own kind or a method-only kind takes `no_action`, saying which.
+- Caveat ids are unique by construction: a typed caveat adds its reason, then its coordinate, where its reading holds
+  another in the same state; one stated id on several parts (a late floor under one key on two aspects, a short run
+  on two arms) is one caveat naming every part, where the second part was dropped before; and two raisers that raise
+  different caveats under one id are refused rather than one kept.
+- A check against people silences a check against a model on its criterion only where its result decides (met or
+  not met). A reading withheld on one arm silences only what is scoped to that arm.
+- The decision read is on the numbers side: `analysis/answer.py` (standing, survivors, dominance, materiality),
+  `analysis/criteria.py` (a gate's status per arm), `analysis/costs.py` (the one cost rule) and
+  `analysis/per_input.py`; `analysis/report/call.py` keeps its names, each a read of the list or of `answer`.
+- `ResultCondition.judging`'s `set_aside` is `not_asked`; a condition handed back under the old spelling reads as
+  the new one.
+
+**For hosts:** neither `caveat_list` nor `first_screen` is in `report_input_digest`: no stored or built digest, and
+no snapshot id, moves. Durable minor 17.2 adds `SweptAxis.ordered`, `AspectDesign.planned_looks`,
+`EvalCampaign.volume_per_month` and `CampaignCall.made_by`, `model`, `on_behalf_of` and `evidence_fingerprint`, each
+optional and written only when set: deploy this build to every reader before a campaign sets one. Thirteen new
+provisional names, the types the campaign bundle's new in-memory fields hold: `threetears.evals.analysis` exports
+`CaveatEntry`, `FirstScreen`, `Gate`, `GateRun`, `CallRead`, `RemedyStep`, `Remedy`, `StepArgument`,
+`UnsizedReason` and `NoActionReason`; `threetears.evals.schema`
+exports `CaveatClass`, `CaveatReach` and `Maker`.
+
+### evals: a recorded judge call over a report page is keyed by what the page was rendered from, not by its words
+
+**Changed:** a word the package prints differently on a report writer's page, or in its computed facts, no longer
+moves any recorded judge call. A judge call over evidence that names its inputs is keyed by them in place of its
+prompt (recording format 4): the page's stored document digest, the snapshot it was written over and its open
+findings' digest, for a pair both pages in the order shown, beside the criterion asked (its system prompt's digest),
+the template's intent, the case's variation, the goal outcomes shown, the reply format, model, temperature and
+settings. The components and why each moves only when what is asked moves are a table in
+`testing/recorded_completions.py`. A replay of such a call checks the plumbing and the arithmetic; judging today's
+page is the paid lane's job.
+
+**Changed:** a replay miss of such a call names its inputs and each one that differs from the nearest recorded call,
+by its path (`the inputs differ at evidence.pair[0].document (asked sha256:..., recorded sha256:...)`), and the run
+fails at the miss, as since #1162.
+
+**Changed:** rung 5's `judge.jsonl` is re-keyed in place, for $0 and with no call made again
+(`packages/evals/scripts/rekey_judge_recording.py`): 112 lines before and after, each changing only its `key`, its
+`recorder_version` (3 to 4) and the `inputs` and `prompt_key` (its old key) it gains. Every replayed response, share
+and score is as it was.
+
+**Added:** a format-4 line keyed by its inputs keeps `prompt_key`, the key its prompt had. A replay serves such a call
+whatever its prompt says now, and counts each one served over a prompt that has changed since
+(`RecordedCompletions.served_over_changed_prompts`, `Model.served_over_changed_prompts`). A writer eval says the count
+among its disclosures: `judge: N call(s) replayed over a page rendered otherwise since it was recorded`.
+
+**For hosts:** nothing to do. A recording made before format 4 still replays: a call naming its inputs that no line
+holds under them is served by its prompt, as before. Your own kinds' evidence names no inputs unless you set
+`JudgeEvidence.inputs` (new, optional, core v15.20 and durable v17.1, left out of the stored document while unset), and their calls are
+keyed by their prompts as they were. Setting it adds no fingerprint input: `fingerprint_judged_output` hashes the
+evidence's three strings alone. Recording keys are over inputs (what was asked) and label keys over what was read, so
+a label does not carry across a re-render. Set `inputs` so that, with the package's rendering code, they determine all
+three strings; anything else that can change them belongs in `inputs`.
+
+### evals: every declared name has a kind, each kind its ceiling, and the surface page and an agent's first read are generated
+
+**Added:** the tier map the wheel ships (`threetears/evals/surface_tiers.json`) gains `kinds`: each of the 503 declared
+names is exactly one of `typed` (a newcomer writes it in an eval file, 14: the 11 the ladder's rungs import, and
+`Answer`, `Log` and `quick.measure`, which no rung teaches), `bound` (a host implements it or hands it to the engine,
+107), `invoked` (an operation called by name, 117, of which 37 are helpers an owner may demote), `received` (a value
+someone is handed and reads, 249) or `tests` (a host's test kit, 16). `surface_tier` and `declared_names` read the
+map as before.
+
+**Changed:** the one ceiling on the declared surface is replaced by a ceiling per kind, each its budget or today's
+count where that is over it, and held there: `typed` 25 (2 names for a first eval against a budget of 8, 5 through
+rung 3 against 12), `bound` 107 (budget 100), `invoked` 117 (budget 110), `tests` 16, and no total for `received`,
+whose every shape must be reached from a name a reader meets first.
+
+**Changed:** `docs/surface.md` is generated (`scripts/generate_surface.py`): the names a first eval needs and what
+each rung adds, then the host's contract, the operations, the action catalogue, a host's test kits, the shapes by
+concept, the reading states with each reason's remedy, the findings, and last the counts.
+
+**Added:** `llms.txt`, at the package's root and in the wheel as `threetears/evals/llms.txt`: what an AI agent adopting
+the package reads first (what it is, the first example whole, how to fetch and run the examples, that they replay for
+free and how to record live, how to read what comes back, where a later task's names are, the actions), generated from
+the same kinds.
+
+### evals: one closed set of reading states, one caveat entry and one first-screen value, all unset
+
+**Added:** the shape every later first-screen change fills, with nothing filled yet. Nothing a report, a page, a
+command line or an action prints changed, and no digest, fingerprint or golden moved
+(`tests/test_shape_move_moves_no_digest.py`).
+
+- `schema/reading_states.py` holds the one closed set of states a reading or a contrast is in (`counted`,
+  `set_aside`, `withheld`, `not_available`), the one closed set of sixteen reasons, an arm's identity state per coordinate
+  (`one`, `split`, `unrecorded`, on the served model, a measure's definition, the template and the rig), and
+  `check_state`, which refuses a reason outside its state's set and a split or an unrecorded identity that names no
+  coordinate.
+- `analysis/state_words.py` maps every earlier word for "this reading is not counted" onto them: 155 words of 37
+  vocabularies. A test finds the package's closed vocabularies by structure and holds that each is mapped there or
+  listed as no word about a reading, with why, so one added later is mapped or listed the day it lands. No call site
+  moved onto the shared words yet.
+- The report input gains, all optional and left out of the document when unset: a typed state on a reading, a
+  contrast, a pair and an arm's figure (`state`); the one caveat list (`caveat_list`, each entry with its class,
+  reach, state and reason); the first-screen value of four slots (`first_screen`, outside the input's digest); and
+  the fields the judge and structure work fills (`checks`, `corrected`, `aa`, `looks`, `baseline`, `family`,
+  `delta_note`, `spread`, `no_variation`, `ordered`, `flip_margin`, `margin_informative`, `cost`, an arm's `arm_id`,
+  `cell`, `spelling` and `identity`). The bundle gains the matching fields, unset.
+- `analysis/first_screen.py` holds `first_screen`, the one function that ranks caveats in eight ranks and applies
+  the cap of three reasons and a count, each rule held by one test (`tests/test_first_screen.py`). Nothing calls it
+  yet.
+- The report input's builder is numbers: `analysis/report/input_build.py` is now `analysis/report_input_build.py`,
+  and the names it read from the page moved down with it (`declared_arm_names`, `printed_arm_labels`,
+  `trial_dimension` and `measure_name_of` to `analysis/style.py`; `bundle_stopped_short` to
+  `analysis/completeness.py`).
+
+**For hosts:** nothing, if you import from the public roots. A stored bundle or report input without the new fields
+reads as it did. An import written against a module below a root follows the moves above; none has a forwarding
+import. Eleven new provisional names, the types the bundle's new fields hold: `threetears.evals.schema` exports
+the shapes `StateOf` and `ArmIdentity` and the aliases `ReadingState`, `Reason`, `Coordinate`, `IdentityState` and
+`SampleKind`; `threetears.evals.analysis` exports the shapes `Check`, `Corrected`, `Rescore` and `Looks`.
+
+A blind read's preference says why it was not read with the same states: `BlindPreference.verdict` is `improved`,
+`regressed` or `not_separated` where the preference was read and None where it was not, and `BlindPreference.state`
+then says `withheld`, `unfinished` (the planned items are not all answered) or `not_available`, `too_few` (too few
+items carry a preference). The quick path prints the same lines. `BlindSample.sample` and a check's `sample` are one
+vocabulary, `SampleKind`. Neither shape is stored, and the blind read shipped in no release.
+
+### evals: a bundle's fingerprint is over the evidence it was assembled from, not the statistics computed from it (#1062)
+
+**Changed:** `AnalysisContextBundle.fingerprint()` is `v3:` and the sha256 of the bundle's new `evidence` manifest: one
+digest for each kind of input the assembly read (the declaration, the host's criteria, the member runs, every result
+as the readers read it, the cases, the ratings, the judge profiles consulted, the prior insights, and the host
+declarations digest). It hashes nothing the package computes. A better formula, another platform's maths library or a
+reordered sum moves no fingerprint; a changed, added or removed input moves it, and the manifest names which kind
+moved. Anything that can change a verdict or a printed number is evidence: the host's pass threshold, its registered
+bars and each catalogued measure's declaration are the `criteria` component, and every stored field of a run, a
+result, a rating and an insight is decided as evidence or not, with the reason, when the package is imported.
+Records are built from named fields, so a field a stored record gains later moves no stored fingerprint.
+Stored values are rendered by `schema.hashing.input_json` (new): keys sorted at every depth, a whole float as the
+integer it equals and any other as Python's shortest round-trip `repr`, so a `jsonb` store that reorders keys or
+hands a whole number back as an integer moves nothing and no platform renders a number another way. Names, prose
+and pricing stay out, as before.
+
+**Changed:** `CampaignBundle.fingerprint()` is `v4:` and means the same for a campaign: the digest of what the campaign
+declares and each aspect's `v3:` fingerprint. The campaign's computed readings and stored reasons, which a `v3:`
+campaign fingerprint hashed, are no part of it.
+
+**Fixed:** `hedges_j` is computed without subtracting two large log-gammas (an exact rational product below 100
+degrees of freedom, Stirling's series from there), within 3 ULP of the exact value at every df; the old form was off
+by up to 1e-9 relative at a million degrees of freedom. It lands with version 3 so that no stored fingerprint moves
+with it. A g shown at its four figures moves only where that error straddled the fourth figure's rounding boundary.
+
+**For hosts:** nothing stored needs regenerating, and nothing is rewritten on a read.
+- An analysis, a frame or a frozen bundle stored with a `v2:` fingerprint keeps it. `evidence_digest(document)` and
+  `fingerprint()` answer `v2:` for a bundle that carries no manifest, `CampaignBundle.from_frame` compares each
+  aspect in the version the frame holds, and a stored analysis's page prints the fingerprint it was stored with.
+- A host that compares a stored fingerprint with a bundle assembled today passes the stored one as `like`:
+  `bundle.fingerprint(like=stored)` or `evidence_digest(document, like=stored)`. A `v2:` record is then compared the
+  version 2 way, over a pre-image frozen at bundle shape 66 with the earlier small-sample factor, so the same evidence
+  still matches. Comparing `bundle.fingerprint()` with a stored `v2:` string directly never matches: that is a
+  version difference, not moved evidence.
+- `inspect_analysis_bundle` does this already. Its `fingerprint` is in the recorded one's version, and
+  `mismatch_cause` is never `package_shape` against a `v3:` record.
+- A new analysis stores `v3:` aspect fingerprints and a `v4:` campaign fingerprint
+  (`generation.bundle_fingerprint`). A stored `v3:` campaign fingerprint is compared through
+  `campaign_bundle.fingerprint(like=stored)`, which answers the version 3 way (the frame, each aspect named by its
+  `v2:` fingerprint); a campaign bundle frozen before the manifest answers `v3:` whatever is asked.
+- `AnalysisContextBundle` gains `evidence` (`EvidenceManifest`, optional, left out while unset); bundle shape stays 66.
+
+### evals: a judged run writes a blind read, and a person's labels say whether they are a random sample (#848)
+
+- A judged result's `write()` writes `blind_read.html` and `blind_read.csv` in place of `to_label.csv`: the run's
+  judged answers in one seeded random order, one per case, with no arm, run or result id and no judge score. The page
+  is one static file that opens from disk, loads nothing, and saves `labels.csv`.
+- `Judge(labels=...)` keeps its name and meaning. The print now says how far the person read and whether the answers
+  are the first cases of the drawn order (a random sample) or any other set (not drawn at random), then per dimension the
+  results paired with their cases, kappa with its bounds, the tier, and, where the person failed some answers, how
+  many of those the judge failed. `to_label.csv` listed answers arm by arm in store order, so no prefix of it was a
+  random sample.
+- With two arms each item is a pair in slots A and B, and the person's preference is read by the exact two-sided sign
+  test (ties counted, never split; fewer than 6 non-tie items too few to test). It is given once, when the first 30
+  items (or all of them, where fewer) are answered, and over those items only. Before that the print says how far the
+  read is and no direction or p: a sign test re-read after every item and stopped when it separates is falsely
+  separated about 18% of the time (`tests/test_simulated_blind_read.py`).
+- `Judge(reviewer=...)` and `Result.reviewed_by(model)` have a model answer the same sheet, one call per case. Its
+  answers are a model's, never a person's: the judge's agreement with it prints as "checked against a model (<id>)"
+  with no tier word, it is not read as a check where it is the judge's own model or where which model served either
+  side was not recorded, and a person's reading decides once it is itself decided. Its calls are held to the eval's
+  `max_cost_usd`, written to the out-of-run ledger under a new purpose, `reviewer` (core v15.19), and printed with
+  what they cost; beside a file store its answers are kept and the same draw is not asked again. A reply that cannot
+  be used leaves its case not answered and the run completes.
+- Labels carry a fingerprint of the output each was given on, so when the answers change the labels whose outputs
+  are still there are kept, as not drawn at random, and the print counts the rest with why.
+- Measured and recorded (`docs/open-problems.md`): two results of one case whose judge errors coincide award the
+  tier to a judge at the bar up to 7% of the time against the 5% its bound claims. Every agreement line states its
+  cases beside its results.
+- No name a user types is added beyond `Judge(reviewer=)` and `Result.reviewed_by`. `Result.blind_read` is what
+  the read found, as typed data (`BlindReadReport`, with the six shapes it holds, provisional on
+  `threetears.evals.schema`): the cases read and how they were sampled, agreement per criterion, the preference with
+  its test, and what a model's reading cost. `Result.blind_read_files` is the two files' text by file name,
+  `Result.judge_read` the judge lines the print says, and `Result.reviews_kept` where a model's answers are kept. The
+  read's working records (the draw, the items, the answers, the sheet) stay the engine's. `judge_agreement` and
+  `person_scores_by_result` take `rated_by=` (people by default).
+- Removed: `Result.to_label`. A `to_label.csv` filled in under an earlier version still reads as a labels file, and
+  counts as not drawn at random.
+
+**For hosts:** no stored document changes shape and no action is added; the host door for blind reads is a later
+change. The out-of-run ledger gains the purpose `reviewer` at core v15.19: a build that lists purposes lists it.
+A host that read `Result.to_label` or the `to_label` key of `Result.write()` reads `Result.blind_read_files` and the
+`blind_read` and `blind_read_csv` keys.
+
+### evals: numbers never import presentation, with no exemption
+
+**Changed:** no module on the numbers side of `threetears.evals.analysis` (the statistics, the bundle, the lenses, the
+campaign's readings, the report input) imports a presentation module, by any route, and
+`tests/test_report_layer_direction.py` holds it with no list of exceptions. Nothing a report, a page, a command line
+or an action prints changed. What moved:
+
+- Reading a floor is numbers: `analysis/report/decision.py` is now `analysis/floors.py`. The two functions that word
+  a projection in a page's forms (`projected_cell`, `projection_note`) are in
+  `analysis/report/projection_words.py`.
+- A sentence held as words and typed figures (`Said`, `SaidFigure`) is numbers: `analysis/report/said.py` is now
+  `analysis/said.py`.
+- A judge's tier sentence is wording: `tier_sentence_in` moved from `analysis/agreement.py` to
+  `analysis/lens_text.py`, beside `tier_sentence`.
+- `judged_name` moved from `analysis/report/words.py` to `analysis/style.py`, beside `measure_name`.
+- A numbers module spells a fixed-form figure through `kernel/numbers.py` alone, as the engine's packages do, never
+  through `PageForms.off_page()`. Two fixed forms joined that module for it: `spell_share` (a share in whole percent)
+  and `spell_ledger_dollars` (a ledger's dollars, to four decimals); `PageForms.share` and `PageForms.money_ledger`
+  call them. `tests/test_one_owner_of_number_forms.py` holds the numbers side to that route on the engine's terms.
+
+**For hosts:** nothing, if you import from the public roots, whose names are unchanged. Each moved name has one
+home and no forwarding import, so an import written against a module below a root follows it: the floor names from
+`threetears.evals.analysis.floors`, `projected_cell` and `projection_note` from
+`threetears.evals.analysis.report.projection_words`, `Said` and `SaidFigure` from `threetears.evals.analysis.said`, `judged_name` from
+`threetears.evals.analysis.style`, `tier_sentence_in` from `threetears.evals.analysis.lens_text`.
+
+### evals: a campaign's cells never pool two answering models, and an operator's judge case takes the next revision
+
+**Changed:** a campaign cell is one arm under one test setup answered by one candidate model (owner ruling,
+2026-10-23: no pooling by assumption; it replaces #684's "disclosed, not split" for campaign cells). Where an arm's
+results under one setup were answered by more than one model, or some by a model no response named, the arm holds a
+cell per answering model, each compared with the control under that setup on its own, and the bundle says why they
+stayed apart (`refused_merges` on `served_model:candidate`). An arm answered by one model throughout, or by none any
+response named, is one cell exactly as before. The arm-level readings (the scoreboard's counts, `arm_served_models`,
+the frontier, history and pivot lenses) still span the arm and disclose the mixture. Nothing is read for a split arm
+as a whole: the campaign's readings give it no row, floor status or pair on that aspect, the campaign page reads the
+aspect as not compared with one line naming the models, and the report input gives it no figure there and says why.
+
+**Changed:** `judge_case_author` and `judge_cases_freeze` adding a case to a judge template that already holds cases
+write the template's next revision, as a definitions reset does, carrying every case of the revision it supersedes.
+Runs of two revisions never pool, so a judge's runs before and after the write are never read as one battery. A write
+into a superseded revision is refused, naming the newest.
+
+**For hosts:** `Cell.rig_class_id` (new, optional, left out when unset) names the setup a split cell shares; pair an
+arm's cell with the control's by `rig_class_id or apparatus_class_id`, not by equal `apparatus_class_id`. Stored runs
+that stop pooling: within one arm and setup of a campaign, results whose candidate responses named different models,
+and those that named none beside those that named one. No host apparatus dimension may be named
+`served_model:candidate`. `CampaignReadings.answer_splits` (new, optional, left out when empty) names each arm read
+per model, as an `AnswerSplit` (new, provisional, `threetears.evals.analysis`); a host that expects a row per candidate and aspect handles its absence there. After a judge-case write, read the receipt's `template_id` (with `revision`,
+`superseded_template_id`, `carried`, `stranded_case_sets`, all new): it is the template to launch and to write the
+next case into, and a case set left on the superseded revision needs its next version minted over `carried`'s
+copies. `freeze_judge_cases` writes in place unless called with `revise=True`.
+
+### evals: pass^k keeps runs read under two definitions of a host measure apart, and a stored run can be attested or re-measured (#1160)
+
+**Changed:** a run records the definition digest of every measure its host declares (`EvalRun.measure_definitions`),
+and the map is an additive component of its measurement context: composed into the context key only where it is
+non-empty, so `IDENTITY_VERSION` stays 25 and a run with no host measure keeps its key (core minor 15.18). In the
+frontier's pass^k, two runs that recorded different definitions are two cells (`other_measure_definition`), and a run
+whose results hold a host measure and that recorded none is a cell of its own (`no_recorded_measure_definitions`),
+pooling with no other run (owner ruling, 2026-11-14: a silence is never a match). A comparison set names both
+(`measure_definitions_differ`, `context_incomplete`, `measure_definition_disclosure`). A take-up of a run that recorded
+other definitions than the host's current ones is refused; one that recorded none is taken up and stays unrecorded.
+
+**Added:** two actions reach the doors below, `runs_attest_definitions` (since replaced by `runs_attest`, #1187) and `run_remeasure` (both `write`).
+`threetears.evals.run.attest_measure_definitions` records a host's statement of the definitions stored runs
+ran under (`EvalRun.measure_attestation`: who, when, what), touching no result and refusing a run that already records
+definitions. `threetears.evals.run.remeasure_run(host, run_id, scope_id, apply=False)` reads a stored run's host
+measures again from what its cells stored, through `HostProfile.measure_rereader`: each result keeps the values it
+held (`EvalResult.measure_rereads`), the run is marked (`EvalRun.measure_remeasures`) and joins the cell of the
+definitions it was read under. Nothing is interpolated: an unanswered stored value, a missing reader or a moved
+measure that declares `shapes_run` refuses the run before anything is written.
+
+A campaign's own cells follow in the entry "a campaign cell holds one definition of each host measure" (#1187).
+
+**For hosts:**
+- *Marking a change:* raise `MetricDescriptor.definition_revision` (default 0) on a measure whenever its reading code
+  changes what it counts. A measure whose definition decides what a run does declares `shapes_run=True`.
+- *What moves a definition:* only the fields below. Editing a measure's `description`, reader name or prose,
+  `nonnegative` flag, better end, margin, merit axis or population moves nothing, and cuts no run off.
+- *How the digest is derived:* sha256 of the canonical JSON of the descriptor's `name`, `data_type`, `family`, `unit`,
+  `value_range`, `categories`, `formula`, `pass_fail`, `contained_by`, `definition_revision` and
+  `shapes_run` (read it with `MeasureRegistry.definition_digests()`). Names, descriptions and how a value is read move nothing.
+- *On upgrade:* nothing to migrate and no stored key moves. Stored runs whose results hold a host measure each stand
+  alone in pass^k until backfilled. A host that assembles runs itself sets
+  `measure_definitions=profile.measures.definition_digests()`.
+- *Backfilling old runs:* follow the numbered procedure in the #1187 entry above, which raises
+  `definition_revision` first. Call `attest_measure_definitions(host, run_ids, scope_id, definitions, attested_by=...)`
+  with the digests of the descriptors, at the revisions they had, when those runs ran
+  (`MeasureRegistry(descriptors_then).definition_digests()`), and with today's for runs made since the change. It
+  reads no result or trace, takes any number of runs, and may be run twice: a run already attested with the same
+  definitions is left as it was (`Attested.already_attested`), and one attested with other definitions is refused. To read
+  an old run under the current definition, wire `measure_rereader` and call `remeasure_run`.
+  `packages/evals/MIGRATIONS.toml` has the detail.
+
+### evals: a run that did not finish never opens with a verdict, on any surface (#1173)
+
+**Changed:** a failed run's print opened on its failure with no verdict; its HTML and Markdown report, and every
+surface of a cancelled, budget-stopped or exhausted run, still opened with a verdict over the results recorded before
+the stop. Whether a reading may open with a verdict is now one decision (`analysis.run_ending.stopped_short`), read off
+each member run's stored status alone: only `completed` may. Every surface asks it and, where a run did not finish,
+opens on what stopped it, in the run's own words, and says there is no verdict:
+
+| Surface | Opens with |
+|---|---|
+| `Result.render()`, `WriterResult.render()` | `<name>: the run was cancelled, so there is no verdict: <reason>`, then how many results the readings cover |
+| An aspect's page (Markdown, HTML, JSON) | its verdict line, rule `unfinished`, tone `failed`: `<arm>'s run was stopped by its budget, so there is no verdict: <reason>.` |
+| A campaign's page | the same line, before code's lead on the aspects that finished and before a caller's own lead |
+| A written page (Markdown, HTML, text) | code's line first under the masthead, before the document's headline |
+| `analyses_list`, `campaigns_list` | `AnalysisLine.verdict` and `report.headline` lead with it; `outcome_short` reads `Did not finish`; `verdict_short` reads `No call` unless a person recorded one |
+| `evals gate` | prints the same line and exits 1, reading no verdict; it passed such a campaign before |
+
+On a page, the line then says what the readings under it are and what to do: `The readings below include the partial
+results recorded before the stop, so resume the run or leave it out of the campaign to read a verdict.` A campaign's
+contrasts still count an unfinished run's partial results beside every finished run's. In a campaign of several
+aspects only the aspect holding the run loses its verdict; the others keep their lead, after it.
+
+A run still `running` or `pending` when it is read (one interrupted and never taken up again) reads the same way. A
+failed run that recorded no error, which printed a verdict, prints none. A failed setup keeps its own line, which
+already states no verdict. Pages, inputs and listings over runs that all finished are unchanged.
+
+**For hosts:** a host that pins a page's first line, or shows `report.headline`, `outcome_short` or `verdict_short`,
+sees them move for a campaign holding a run that did not finish. A pipeline calling `evals gate` gets exit 1 for such
+a campaign, where it could get 0. To read a verdict, resume the run (`job_resume`) or take it out of the campaign: a
+code-only page and the gate read the evidence as it stands, so they follow at once. A written report is frozen over
+the evidence it was written from: once its unfinished run has finished or left the campaign, its listing line reads
+`needs_regeneration` (`FINISHED_SINCE`), `outcome_short` is null, and the report is generated again
+(`analysis_generate`) to read a verdict. `campaign_stopped_short(host, campaign_id, scope_id)` (new, provisional,
+`threetears.evals.analysis`) answers what the gate asks. A host branching on `VerdictLine.rule` or a verdict block's
+tone meets `unfinished` (tone `failed`). `RunSummary.ended_because`,
+`Caveats.unfinished` and `DocPage.stopped` are new, optional and left out of a document while unset, so nothing stored
+moves; `EvalSummary.ending` replaces `EvalSummary.failed_text`, which no release shipped.
+
+### evals: a mean cost or latency takes an interval that holds 95% on lognormal-like values
+
+**Changed:** the interval on the mean of a spend or a time (a `nonnegative` measure on the cost or latency axis,
+or in dollars, `ms` or `s`) is the union of the t interval over cases, clipped at zero, and a log-scale interval on the case means. The clipped t
+interval alone, labelled 95%, covered a lognormal mean 83% of the time at 10 cases and 91% at 50 (log-SD 1.0), and 72%
+at 10 cases at log-SD 1.5; the new interval covered at least 96% from 5 to 50 cases on the shapes tested: lognormal to log-SD 1.5, gamma,
+exponential, normal, repeated cases, a fifth of cases free (`tests/test_simulated_floored_mean.py`). **It does not
+hold where rare large cases dominate the cost**: with one case in ten 30 times the rest it is the t interval and
+covers as it does, about 40%, 66% and 89% at 5, 10 and 30 cases (pinned there as a strict xfail). It is wider, by about 1.4 times at 10 cases of moderate skew and several
+times on heavy skew, and **under five cases above zero no interval is stated**, every case free included, only the mean, and a bar
+proposal, a readings cell and an evidence row say why and that five cases above zero give one
+(`docs/measuring-soundly.md`, "Variance, k and how many cases"; limits in `docs/open-problems.md`). Measures on a
+declared range, counts, rates and differences between arms are unchanged.
+
+**Changed:** a launch estimate's detectable difference names its test (`paired t-test`) and marks each rate:
+`DetectableEffect.rate` (new, default false), and a rate's printed line says its bounded interval must exclude zero
+too, so a difference that size needs more cases. The figures themselves are unchanged.
+
+**For hosts:** a host pinning a report page, a bundle's `ci_low` / `ci_high` on a spend or a time, or the launch
+estimate's text updates its match; a reader of those intervals must accept none where the arm holds under five
+differing cases. Nothing stored changes shape.
+
+### core: `THREETEARS_CPUS` names the CPUs a process may use
+
+**Added:** `effective_cpu_count()` (`threetears.core.utils.cpu_quota`) reads `THREETEARS_CPUS`, a whole number of at
+least 1, before this process's own cgroup quota, and the cores the process may run on still bound it. It sizes
+DuckDB's threads, the process workers, pyarrow's pools and a tool pod's default executor, as the quota does. Set it
+where the cgroup is not the limit; testament's runners set it to 4, so no test reads the runner's cgroup file.
+
+**Consumers:** none unless the variable is set. A set value that is not a whole number of at least 1 (an empty one
+included) raises `ValueError` where the count is first read, at a tool pod's boot or a pool's first sizing.
+
+### backup, object-store, interfaces: a backup engine closes the store it owns
+
+**Fixed:** `BackupEngine` and `ClusterBackup` had no `aclose()` and kept their store private, inside an
+`EncryptedObjectStore` that had no `aclose()` either, so an app that built an engine over an `S3ObjectStore` could not
+close its aiobotocore client through the engine, and each build left an aiohttp session open ("Unclosed client
+session") unless the app kept the store's handle itself.
+
+**Added:** `BackupEngine(..., owns_store=False)` and `ClusterBackup(..., owns_store=False)`, with `aclose()`. With
+`owns_store=True` the engine closes the store once; a second `aclose()` closes nothing. With the default it closes
+nothing and the store stays the caller's, as every resource handed to a 3tears class does (`BigQueryL3Backend`'s
+`owns_client`). Either way a closed engine refuses: every later call that reads or writes the store raises
+`threetears.backup.EngineClosedError` (a `RuntimeError` naming the engine), since an `S3ObjectStore` opens a new client
+on its next request after `aclose()` and nothing would close that one; `ClusterBackup.get_manifest` raises it rather
+than `ManifestNotFoundError`, and a close that lands while `ClusterBackup.create_backup` is dumping raises it once,
+from the database the run reached, rather than logging each remaining database at ERROR as "FAILED to dump" and
+recording it as a `DatabaseFailure`. Both engines share the store and its close (`threetears.backup.store.EngineStore`).
+`EncryptedObjectStore.aclose()` closes the inner store when it has an `aclose`, and does nothing over one that does
+not (a `FilesystemObjectStore`).
+`threetears.interfaces.media.ClosableObjectStore`: a runtime-checkable Protocol for a store with `aclose()`, which
+`S3ObjectStore` and `EncryptedObjectStore` satisfy. It is separate from `ObjectStore`, as `PresignedUploadStore` is, so
+no existing implementer or fake changes. Proven over a real `S3ObjectStore` and aiohttp session against a local S3
+listing: the session is closed after an owning engine's `aclose()`, open after a non-owning one's, and no session
+opens for a call after the close.
+
+**Changed:** the epoch-bypass gate (`threetears.enforcement.epoch_discipline`) no longer counts an object store's
+`delete_many(keys)` as a row delete. It matched `delete_many` by name alone; every L3 backend's takes
+`(table, keys, *, max_rows, conn=None)`, so a call with one argument and no keyword is an object store's. The two
+waivers that excused such calls (`BackupEngine.apply_retention`, `EncryptedObjectStore.delete_many`) are gone. It now
+also watches `delete_many_returning`, which it did not see at all; its one call,
+`SchemaBackedCollection._delete_rows_returning`, is `delete_rows`' own body and is listed with it as the write path.
+
+**Consumers:** scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101
+`d88e511`), `build_backup_engine` (`server/src/scriob_server/backup/store.py`) builds an `S3ObjectStore` as a local and
+returns only the `BackupEngine`; `build_backup_runner`, `build_restore_tester` and `build_disaster_recovery` each build
+one engine through it at app start. Each engine's store is never closed: one aiohttp session left open per engine per
+app start, plus one per build in tests and scripts. At the relock: pass `owns_store=True` in `build_backup_engine`, and
+`await engine.aclose()` for each engine at shutdown. 14-eng-ai-bot builds neither engine any more (its hub backup
+engine is retired), so nothing to change there.
+
+### backup: retention judges only the backups the caller names as verified
+
+**Fixed:** `BackupEngine.plan_retention` / `apply_retention` and `ClusterBackup.plan_retention` / `apply_retention`
+ran GFS retention over every backup listed under the prefix, and a listing cannot tell a backup that restores from one
+that does not. After nights whose backups failed restore verification, the next prune kept the newest backup of each
+daily, weekly and monthly slot, the unverified ones included, and deleted the older backups that restore.
+
+**Added:** `eligible: Collection[str] | None = None`, keyword-only, on all four methods and on `GfsRetention.select`,
+which both engines call. `None` judges every listed backup, as before. Given, the policy judges only the listed
+backups whose key is in it: any other listed backup holds no slot, pushes no judged backup out, and is never deleted
+by retention. A key naming no listed backup is ignored, and an empty `eligible` judges nothing and deletes nothing. A
+`str` or `bytes` `eligible`, or one holding a key that is not a `str`, raises `TypeError` before anything is
+deleted: a string is a collection of its characters, and a `UUID` never equals a record's key, so either would judge
+nothing silently. A `BackupEngine` backup's key is its object key; a `ClusterBackup` set's is `str(backup_id)`, the
+key its decision records already carry. `RetentionDecision.not_judged` (a tuple of `BackupRecord`, default empty, so
+every existing construction still works) lists the backups retention was told not to judge, newest first; `keep` and
+`delete` hold judged backups only. The `gfs retention evaluated`, `retention pruned` and `set retention pruned` log
+lines carry its count as `not_judged`. A non-empty `eligible` that matches none of the listed backups logs `retention
+eligible matched no listed backup` at WARNING, with the listed and eligible counts and one sample key of each: keys in
+the wrong form (run ids for object keys, object keys for `str(backup_id)`) would otherwise prune nothing on every
+night while the bucket grows, with `keep=0 delete=0` at INFO the only sign.
+
+**Consumers:** with `eligible` unset nothing changes, and the defect stays: unverified backups still push restorable
+ones out. scriob changes at its 0.101.0 relock. In its pushed code (develop `f992ef2`, chore/3tears-0.101 `d88e511`),
+`BackupRunner._prune_best_effort` (`server/src/scriob_server/backup/runner.py:120`) calls
+`self._engine.apply_retention()` with no argument, and its engine Protocol `BackupCapable` declares
+`apply_retention(self)` (line 41), so nothing in scriob passes `eligible` yet. At the relock: widen `BackupCapable` to
+`apply_retention(self, *, eligible: Collection[str] | None = None)`, pass `eligible=` the object keys (`s3_key`) of its
+`backup_runs` rows whose verification passed, and delete the runs whose verification failed itself with
+`BackupEngine.delete_backup(key)`, since retention never prunes a backup it was not told to judge. Its runner prunes
+before it verifies the new backup (`_prune_best_effort` runs before `_verify_best_effort`, lines 110-111), so the
+newest backup is always `not_judged` when that prune runs and is judged from the next night's. A `ClusterBackup`
+caller deletes a failed set with `ClusterBackup.delete_set(backup_id)`.
+
+### backup: the globals dump connects to the dsn's own database
+
+**Fixed:** `PostgresDriver.dump_globals_argv` and `YugabyteDriver.dump_globals_argv` pass `--database=<the dsn's
+database>` to `pg_dumpall` / `ysql_dumpall`. Both tools ignore the database named in `--dbname` and connect to
+`postgres`, then `template1`, unless `--database` names one, so a backup role with no CONNECT on those two failed
+every `ClusterBackup.create_backup` at its first step ("User does not have CONNECT privilege"). The database is read
+from either dsn form libpq takes: a URI (its path, or a `dbname` query parameter) or `key=value` pairs. A dsn naming
+no database, or a name libpq would expand as a connection string (one holding `=` or starting `postgres://` /
+`postgresql://`), gets the argv it got before.
+
+**Added:** `make_temp_db_provisioner(..., template=None)`: a name makes the temp database `CREATE DATABASE ...
+TEMPLATE "<name>"`, for a restore role that may not CREATE EXTENSION and needs a template already holding them.
+`BackupConfig.excluded_databases` (default empty; a tuple or list of names, anything else raises `ValueError`):
+databases a cluster backup leaves out by exact name. Each one present in the cluster is logged at WARNING and
+recorded in the new `BackupManifest.excluded_databases`; a manifest written before reads it as empty, and an
+exclusion does not make a set incomplete. A database the role cannot connect to is still recorded failed in the
+manifest unless it is named here; nothing is left out on its own.
+
+**Consumers:** nothing to change. A host whose backup role may connect only to its own databases now gets a
+backup: hand `create_backup` a dsn naming a database the role can connect to, and name in `excluded_databases`
+every other database it cannot, or each is recorded failed and the set is incomplete. A host whose restore role may
+not CREATE EXTENSION passes `template=` a database holding the extensions its dumps create.
+
+### backup: a dump or restore tool that cannot be started is named
+
+**Fixed:** when `pg_dump`, `ysql_dump`, `pg_restore`, `psql`, `ysqlsh` or a dumpall tool was not on PATH, the error
+read only `[Errno 2] No such file or directory`: under uvloop the `FileNotFoundError` that
+`asyncio.create_subprocess_exec` raises carries no filename, so nothing said which tool was missing.
+`threetears.backup.process.stream_stdout`, `feed_stdin` and `pipe_through` now start their child through one spawn,
+which raises the same error type with a message naming the program: `[Errno 2] ysqlsh not found on PATH
+(/usr/local/bin:/usr/bin)`. The PATH is the child's own (the `env` passed in, else this process's); nothing else of
+`env` is printed, since it carries `PGPASSWORD`. A program given as a path reads `<path> does not exist`, a program
+on PATH whose interpreter or loader is missing reads `<program> is at <path> but cannot start`, and one that is
+found but not executable raises `PermissionError` reading `<program> cannot be executed: permission denied (PATH:
+...)`. The spawn's own error is chained as `__cause__`. `RestoreVerifier.verify` over a `BackupEngine` whose
+restore tool is missing raises it with that message.
+
+**Consumers:** nothing to change. A caller catching `FileNotFoundError` or `PermissionError` still catches it.
+scriob's backup status, its alert email and its catalogue record `str(exc)`, so they now name the missing tool.
+
+### nats: a key watch moves to the successor at a credential renewal, with no moment unwatched
+
+**Fixed:** a key watch (`NatsKvBucket.watch_key`, `watch_prefix`) stayed on the connection a credential renewal
+replaced, and noticed only once that connection had closed and its wait for a frame ran out: up to three heartbeats
+with no listener for its consumer (scriob on 0.74.0, at every 1 h renewal: five watches a pod, about 14 s each, carrying
+ACL cache invalidations). Its unsubscribe on the closed connection then logged a contained WARNING with a traceback.
+The renewal now moves each watch as it moves a plain subscription (`NatsClient.renew_connection`): it subscribes the
+watch's inbox on the successor before the successor becomes current, and after the same hold moves the watch onto it,
+taking first what the old inbox still holds. The consumer is kept, so every write reaches the watcher once and in
+order; while both inboxes are subscribed the server pushes each delivery to both, and the watch skips the copy by the
+consumer's delivery number. A delivery neither inbox kept (a gap in those numbers) ends the consumer for a replacement,
+as before. A watch lost any other way is still replaced when it notices, and its replacement's first delivery is the
+key's latest message, which the watch does not yield again when it is the one it last yielded. An unsubscribe refused
+because the connection is closed or draining is the inbox already dropped, logged at DEBUG; any other failure is still
+contained. A watch cancelled while it waited on a closed connection now ends: nats-py answers that cancel with
+`ConnectionClosedError`, which the watch took for the close and replaced its consumer, running on.
+
+**Consumers:** nothing to change. The renewal's handover logs `key_watches_moved` beside `subscriptions_moved`.
+
+### nats: the NATS user JWT TTL is `THREETEARS_NATS_USER_JWT_TTL_SECONDS`, and the responder reads it too
+
+**Breaking:** `NATS_USER_JWT_TTL_ENV` is now `"THREETEARS_NATS_USER_JWT_TTL_SECONDS"`, and only that name is read.
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, the name before, is no longer read: a deployment that still sets only it
+gets the 24 h default. There is no fallback.
+
+**Changed:** `AuthCalloutResponder` (and `AuthCalloutResponder.from_secret`) take `user_jwt_ttl_seconds: int | None =
+None`. With none given, the responder mints the TTL `nats_user_jwt_ttl_seconds()` reads, the same reading a client's
+`renew_credential` schedules against by default, so one setting keeps the minted `exp` and the renewal cadence equal;
+unset, both are `DEFAULT_NATS_USER_JWT_TTL_SECONDS` (86,400 s) as before. A value given still wins. A set value that is
+no positive whole number of seconds, which a client takes as an unknown TTL and only re-checks, refuses the
+responder's construction with `ValueError` naming the variable, since it cannot mint an unknown lifetime.
+
+**Added:** the responder owns the TTL floor its consumers each kept. `AuthCalloutResponder` and `from_secret` take
+`longest_request_seconds: float = SYNC_REPLY_BUDGET_SECONDS` (30 s, `renew_credential`'s own default): the longest
+request its clients carry across a renewal. At construction a TTL that `unsafe_renewal_reason(ttl,
+longest_request_seconds=...)` names, one at or below the longest request plus `REAUTH_MARGIN_SECONDS` (90 s), is
+refused with `ValueError` naming `THREETEARS_NATS_USER_JWT_TTL_SECONDS` and the reason, whether the TTL was given or
+read from the environment. The judge is the client's own, which until now could only log an ERROR every renewal cycle
+and run on. A responder built with a TTL it now refuses, below 121 s at the 30 s default, fails to start: pass the
+longest request your clients make, or a longer TTL. A TTL of 0 or below is refused too, naming the value, since a
+credential minted with it is expired as it is issued.
+
+**Consumers:** set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` where `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS` was set.
+- 14-eng-ai-bot `docker/docker-compose.yaml:631`: set `THREETEARS_NATS_USER_JWT_TTL_SECONDS` in place of
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot `src/aibots/hub/security/auth_callout_responder.py:212-266`: stop reading the variable, build the
+  3tears responder with no `user_jwt_ttl_seconds` and with `longest_request_seconds=120` (its model-call time), and
+  delete `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with its own check: the 3tears responder's default and floor decide,
+  by the same inequality.
+- 14-eng-ai-bot `tests/unit/hub/security/test_auth_callout_responder.py:61`: `_TTL_ENV` hardcodes
+  `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; read the exported `NATS_USER_JWT_TTL_ENV` instead, and delete the cases
+  on `MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS` with that constant.
+- 14-eng-ai-bot `src/aibots/hub/app.py:2676`: a comment names `FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`; name
+  `THREETEARS_NATS_USER_JWT_TTL_SECONDS`.
+- 14-eng-ai-bot-agents: no change; its tests (`tests/unit/runtime/test_nats_credential_ttl.py`,
+  `test_data_version.py`) read the exported `NATS_USER_JWT_TTL_ENV`, which carries the new name.
+- A consumer that kept its own TTL setting or floor to keep both sides equal (scriob's `config.py`) can drop both for
+  this variable and `longest_request_seconds`.
+- scriob `server/tests/integration/test_authed_nats.py` (branch `chore/3tears-0.101`): the floor refuses any TTL of
+  90 s or less, whatever `longest_request_seconds` is, so its short-TTL tests fail at construction:
+  `_callout_server(user_jwt_ttl_seconds=...)` building the responder (`:134`), `_SHORT_TTL_SECONDS = 4` (`:168`), the
+  `short_ttl_callout` fixture (`:174`) and the renewal test that uses it (around `:251`). Rewrite them as 3tears'
+  own tests do (`packages/nats/tests/integration/test_server_reported_credential_ttl_live.py`): a small longest request,
+  `longest_request_seconds=2.0`, passed to the responder and to the client's `renew_credential`, and the shortest TTL
+  the responder then accepts, `REAUTH_MARGIN_SECONDS + 2 + 1` (93 s); the renewal fires about a second after each
+  connect, and the test waits past one minted TTL rather than three.
+
+### every package: each setting 3tears reads is named `THREETEARS_...`
+
+**Changed:** every environment variable 3tears defines is read under a `THREETEARS_` name (owner ruling,
+2026-12-23). Each is a clean rename: the old name is no longer read, and nothing falls back to it.
+
+| Old | New | Where it is read |
+|---|---|---|
+| `MIGRATION_ENFORCEMENT_MODE` | `THREETEARS_MIGRATION_ENFORCEMENT_MODE` | `threetears.core.data.migrations.enforcement.get_enforcement_mode`, `MigrationYugabyteConfig.mode_env_var` |
+| `AUDIT_DETAILS_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_DETAILS_ENFORCEMENT_MODE` | `AuditDetailsConfig.mode_env_var` |
+| `AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `THREETEARS_AUDIT_ROW_DELETES_ENFORCEMENT_MODE` | `AuditRowDeletesConfig.mode_env_var` |
+| `AWAIT_RACE_ENFORCEMENT_MODE` | `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE` | `AwaitRaceConfig.mode_env_var` |
+| `CACHE_ENFORCEMENT_MODE` | `THREETEARS_CACHE_ENFORCEMENT_MODE` | `CacheEnforcementConfig.mode_env_var` |
+| `CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE` | `CodebaseConventionsConfig.mode_env_var` |
+| `COERCE_ENFORCEMENT_MODE` | `THREETEARS_COERCE_ENFORCEMENT_MODE` | `CoerceCoverageConfig.mode_env_var` |
+| `DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `THREETEARS_DEPENDENCY_ALIGNMENT_ENFORCEMENT_MODE` | `DependencyAlignmentConfig.mode_env_var` |
+| `DICT_STATE_ENFORCEMENT_MODE` | `THREETEARS_DICT_STATE_ENFORCEMENT_MODE` | `DictStateConfig.mode_env_var` |
+| `FAKE_PARITY_ENFORCEMENT_MODE` | `THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE` | `FakeParityConfig.mode_env_var` |
+| `GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `THREETEARS_GREP_Q_PIPEFAIL_ENFORCEMENT_MODE` | `GrepQPipefailConfig.mode_env_var` |
+| `INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `THREETEARS_INVALIDATION_LISTENER_ENFORCEMENT_MODE` | `InvalidationListenerConfig.mode_env_var` |
+| `JWT_ALG_PINNING_ENFORCEMENT_MODE` | `THREETEARS_JWT_ALG_PINNING_ENFORCEMENT_MODE` | `JwtAlgPinningConfig.mode_env_var` |
+| `LOGGER_COVERAGE_ENFORCEMENT_MODE` | `THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE` | `LoggerCoverageConfig.mode_env_var` |
+| `NATS_ENFORCEMENT_MODE` | `THREETEARS_NATS_ENFORCEMENT_MODE` | `NatsWrapperConfig.mode_env_var`, nats' own wrapper gate |
+| `NO_SILENT_SWALLOW_MODE` | `THREETEARS_NO_SILENT_SWALLOW_MODE` | `NoSilentSwallowConfig.mode_env_var` |
+| `STDLIB_LOGGING_ENFORCEMENT_MODE` | `THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE` | `NoStdlibLoggingConfig.mode_env_var` |
+| `PRINT_LOG_LINES_ENFORCEMENT_MODE` | `THREETEARS_PRINT_LOG_LINES_ENFORCEMENT_MODE` | `PrintLogLinesConfig.mode_env_var` |
+| `SINGLE_RETURN_ENFORCEMENT_MODE` | `THREETEARS_SINGLE_RETURN_ENFORCEMENT_MODE` | `SingleReturnConfig.mode_env_var` |
+| `UNDERSCORE_AUDIT_MODE` | `THREETEARS_UNDERSCORE_AUDIT_MODE` | `UnderscoreAccessConfig.mode_env_var` |
+| `RECORD` | `THREETEARS_EVALS_RECORD` | `threetears.evals.providers.Model`, `threetears.evals.quick.tools.RECORD_ENV` |
+| `<VARIABLE>_FALLBACKS` | `THREETEARS_EVALS_<VARIABLE>_FALLBACKS` | `threetears.evals.providers.wire.fallback_key_variables` |
+| `DELIVER_PRESIGN_TTL_SECONDS` | `THREETEARS_DELIVER_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.deliver` |
+| `REPORT_PRESIGN_TTL_SECONDS` | `THREETEARS_REPORT_PRESIGN_TTL_SECONDS` | `threetears.agent.tools.report` |
+| `DELIVER_TIMEOUT_SECONDS` | `THREETEARS_DELIVER_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_deliver_timeout` |
+| `REPORT_TIMEOUT_SECONDS` | `THREETEARS_REPORT_TIMEOUT_SECONDS` | `threetears.agent.tools.config.get_report_timeout` |
+| `MCP_ADMIN_USER_ID` | `THREETEARS_MCP_ADMIN_USER_ID` | `threetears.mcp.EnvVarIdentityProvider(user_id_env_var=)` default |
+| `MCP_E2E_URL` | `THREETEARS_MCP_E2E_URL` | `threetears.mcp.PlatformHttpClient.from_env(url_env_var=)` default |
+| `MCP_ADMIN_EMAIL` | `THREETEARS_MCP_ADMIN_EMAIL` | `PlatformHttpClient.from_env(email_env_var=)` default |
+| `MCP_ADMIN_PASSWORD` | `THREETEARS_MCP_ADMIN_PASSWORD` | `PlatformHttpClient.from_env(password_env_var=)` default |
+| `NATS_CONF` | `THREETEARS_NATS_CONF` | the NATS test container `threetears.core.testing.fixtures` starts |
+| `RESTORED_DATABASE_URL` | `THREETEARS_BACKUP_RESTORED_DATABASE_URL` | `threetears.backup.verify.make_subprocess_hook(dsn_env=)` default: the variable a post-restore hook reads the restored dsn from |
+| `HITL_MAX_SLOTS`, `HITL_SESSION_TTL_SECONDS`, `HITL_REAPER_INTERVAL_SECONDS` | `THREETEARS_SCRAPE_SIDECAR_HITL_MAX_SLOTS`, `..._HITL_SESSION_TTL_SECONDS`, `..._HITL_REAPER_INTERVAL_SECONDS` | the scrape sidecar image (`packages/scrape/sidecar/hitl.py`) |
+| `DISPLAY_NUM`, `SCREEN_GEOM`, `PORT`, `BIND_HOST` | `THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM`, `..._SCREEN_GEOM`, `..._PORT`, `..._BIND_HOST` | the sidecar's `entrypoint.sh`, `hitl.py` and `main.py`, its Dockerfile `ENV` and compose file |
+| `CHROMIUM_PATH`, `EGRESS_PROXY`, `EGRESS_NAME`, `UI_SCALE` | `THREETEARS_SCRAPE_SIDECAR_CHROMIUM_PATH`, `..._EGRESS_PROXY`, `..._EGRESS_NAME`, `..._UI_SCALE` | the sidecar's `main.py` and `openbox-autostart` |
+
+This repository's own test gates move the same way: `PARTITION_ENFORCEMENT_MODE`, `JSONB_ENFORCEMENT_MODE`,
+`L2_SCOPE_WIRING_ENFORCEMENT_MODE`, `EAGER_BUCKET_OPEN_ENFORCEMENT_MODE`, `KV_OPEN_ENFORCEMENT_MODE`,
+`KV_GRANT_ENFORCEMENT_MODE`, `L2_SCOPE_ENFORCEMENT_MODE` and `REUSE_ENFORCEMENT_MODE` each gain the `THREETEARS_`
+prefix; `RECORD_KEYED_GOLDEN` is `THREETEARS_RECORD_KEYED_GOLDEN`, `HOT_PATH_ORACLE_REGEN` is
+`THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN`, `SHAPE_MOVE_PINS` is `THREETEARS_EVALS_SHAPE_MOVE_PINS`, the evals on-ramp
+harness's `ONRAMP_LIVE` and `ONRAMP_CONTROL_REF` (`scripts/onramp-agent.sh`) are `THREETEARS_EVALS_ONRAMP_LIVE` and
+`THREETEARS_EVALS_ONRAMP_CONTROL_REF` (it reads `THREETEARS_EVALS_RECORD`, and refuses a live run while a
+`THREETEARS_EVALS_<VARIABLE>_FALLBACKS` list is set, as `scripts/rekey_judge_recording.py` refuses a replay while
+`THREETEARS_EVALS_RECORD` is), `SCRAPE_SIDECAR_IMAGE` is `THREETEARS_SCRAPE_SIDECAR_IMAGE`, and the
+search smoke test's `SEARXNG_BASE_URL`, `SEARXNG_ALLOW_PRIVATE` and `SEARXNG_REQUIRE_RESULTS` are
+`THREETEARS_LIVE_SEARXNG_BASE_URL`, `THREETEARS_LIVE_SEARXNG_ALLOW_PRIVATE` and
+`THREETEARS_LIVE_SEARXNG_REQUIRE_RESULTS`. `scripts/test.sh` keeps a run local while `THREETEARS_EVALS_RECORD` is
+set, where it watched `RECORD`, and now also while a `THREETEARS_LIVE_SEARXNG_*` variable is set, which its
+`THREETEARS_LIVE_*` gate already matches: the SearXNG smoke test runs where its instance is, never skips on the pool.
+`tests/enforcement/test_settings_are_threetears_named.py` fails on any read of a variable that is not `THREETEARS_...`
+or one of its listed third-party names (`ANTHROPIC_API_KEY`, `PATH`, the Claude CLI's `CLAUDE_CODE_*`, and the rest,
+each with why). It walks every python file in the repository (the packages, the scrape sidecar, `scripts`, `docker`,
+`docs`, the examples), leaving out only directories whose name starts with `.`, so a new tree is walked by default; it
+does not read shell scripts, Dockerfiles, compose files or CI YAML, and a module's helper handed the environment only
+by a call in another module is not seen as reading it. A planted source holding each read shape it claims is flagged,
+and its `THREETEARS_` twin passes.
+
+**Added:** `BackupConfig.from_env` takes the passphrase as a secret reference too: `THREETEARS_BACKUP_PASSPHRASE_REF`
+(`k8s://backup/passphrase`, or any scheme `threetears.core.security.secret_refs.resolve_secret` resolves), beside the
+raw `THREETEARS_BACKUP_PASSPHRASE`. Both set raises `ValueError`, and so does a reference that does not resolve. The
+reference is resolved once, when `from_env` builds the config, which then holds the passphrase in a `SecretStr`; a
+`k8s://` one reads the mount under `THREETEARS_DATASOURCE_SECRETS_DIR` (`/var/run/secrets/3tears` by default). The
+passphrase is never in a message or a log line, and neither is a `_REF` value that does not parse as a reference (it
+may be the passphrase, pasted into the wrong variable): it is described by its length and form. The dump and restore
+tools inherit the process environment when the engine is given no `env`, so a raw passphrase there reaches each of
+them; a `k8s://` reference keeps it out (an `env://NAME` one only moves it to `NAME`).
+
+**Fixed:** `k8s://` secret references read the file's exact bytes, decoded as UTF-8
+(`threetears.core.security.secret_refs`). Text mode's universal newlines turned a `\r\n` or a lone `\r` into `\n`,
+so one secret resolved to two values by scheme, and a backup made with a passphrase holding `\r` would not decrypt
+under `THREETEARS_BACKUP_PASSPHRASE_REF=k8s://...`. A file that is not UTF-8 now raises `SecretResolutionError`
+naming the reference, where it raised `UnicodeDecodeError` quoting a byte of the secret. The two other credential
+files 3tears reads move off text mode the same way: the numbers caller token (`file://`) and the MCP channel's app
+key file (`threetears.mcp.channel.read_key`, which used the locale's encoding).
+
+**Fixed:** a `secret_refs` refusal never quotes a string that has not parsed as a usable reference. `parse_ref`,
+`validate_ref` and `resolve_secret` quoted the whole string when it did not parse, named an unknown scheme or held a
+malformed `env://` name, in the `SecretResolutionError` and in its WARNING line, so a secret pasted where its reference
+belongs was printed and logged. Such a string is now described by its length, whether it holds `://`, and its scheme
+when one parses; a parsed reference with a known scheme is still named. The `datasources` connection configs,
+`DatasourceConfig` and `ExportConfig` set pydantic's `hide_input_in_errors`, since their `ValidationError` printed a
+refused `*_ref` field's input whole.
+
+**Consumers:** a deployment, CI job or script that sets an old name sets the new one instead; the old one is now
+ignored. A post-restore hook built with `make_subprocess_hook`'s default reads `THREETEARS_BACKUP_RESTORED_DATABASE_URL`
+(the child is handed only the new name). A deployment of the scrape sidecar image built from this release sets its
+`THREETEARS_SCRAPE_SIDECAR_*` names; an image built before reads the old ones. Searched on 2026-12-23 after a fetch,
+each at its default branch's remote head, and every line number below is at that commit: `14-eng-ai-bot` develop
+09cf82546, `14-eng-ai-bot-agents` develop df08319b7, `14-eng-ai-bot-agent-admin` develop 4242e142c,
+`14-eng-ai-bot-agent-reports` develop f7f27c641, `metallm` develop a33e9caee, `discodon` develop 4d1932d32, `samhla`
+main 57b4bb06c, `scriob` develop f992ef287 and `faidh` develop 40acc81e2. Each was searched for the old names in the
+table above, for `monkeypatch.setenv`/`delenv` of a gate mode, for a `mode_env_var=` or `*_env_var=` argument passing an
+old name, and for `EnvVarIdentityProvider` and `PlatformHttpClient.from_env` built on their defaults. A branch not yet
+merged that holds more is named with its commit. What each holds:
+
+- `14-eng-ai-bot`: `src/aibots/hub/app.py:3934` builds `EnvVarIdentityProvider()` with the default, so the hub's
+  admin user id is now read from `THREETEARS_MCP_ADMIN_USER_ID`, where it was `MCP_ADMIN_USER_ID`; no file in the
+  repository sets either, so the deployment that sets it renames it. `scripts/aibot-mcp-server.py:147` passes
+  `principal_id=`, so it reads neither. `CLAUDE.md:273` (`UNDERSCORE_AUDIT_MODE=report`),
+  `docs/guides/cache-primitives.md:18` (`CACHE_ENFORCEMENT_MODE`) and `docs/guides/fake-protocol-parity.md:15`
+  (`FAKE_PARITY_ENFORCEMENT_MODE`) name old names, as do finished plans under `docs/done/`. Its migration gate names its
+  own variable (`FOURTEENAIBOTS_MIGRATION_ENFORCEMENT_MODE`) and is unaffected.
+- `14-eng-ai-bot-agents`: `tests/enforcement/test_migration_yugabyte_safety.py:41` passes
+  `mode_env_var="MIGRATION_ENFORCEMENT_MODE"` (and its docstring, line 10, names it). It keeps working, since the name
+  is passed, but it is 3tears' old name: pass the consumer's own name or drop the argument for
+  `THREETEARS_MIGRATION_ENFORCEMENT_MODE`.
+- `14-eng-ai-bot-agent-admin`: the same as `14-eng-ai-bot-agents`, at the same lines of its
+  `tests/enforcement/test_migration_yugabyte_safety.py`. `scripts/agent-admin-mcp-server.py:151` passes `principal_id=`
+  to `EnvVarIdentityProvider`, so it reads neither admin id name.
+- `14-eng-ai-bot-agent-reports`: none of the old names.
+- `metallm`: every `PlatformHttpClient.from_env` call passes its own `METALLM_*` names, and
+  `scripts/metallm-mcp-server.py:172` passes `principal_id=`, so nothing it runs changes. Two comments describe the
+  old defaults as `MCP_*`: `api/tests/enforcement/test_from_env_uses_metallm_names.py:3` and
+  `scripts/metallm-mcp-server.py:158`.
+- `discodon`: the `pyproject.toml` comment on `providers.Model`'s key failover names `<VARIABLE>_FALLBACKS`; its evals
+  client passes `api_key=` (`discodon/evals/completion_clients.py`), so no fallback list is read.
+- `samhla`: none of the old names.
+- `scriob`: develop holds none of the old names. Its branch moving it to 0.101, `chore/3tears-0.101` at d88e51164, adds
+  `server/tests/enforcement/test_await_race.py:59` and `engine/tests/enforcement/test_await_race.py:57`, which call
+  `monkeypatch.delenv("AWAIT_RACE_ENFORCEMENT_MODE")`, and `server/tests/enforcement/test_dict_state_detection.py:77`,
+  which calls `monkeypatch.delenv("DICT_STATE_ENFORCEMENT_MODE")`. The configs no longer read those names, so these
+  positive controls do not clear the mode: with `THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE=report` set they fail with no
+  clue why. Each clears the `THREETEARS_` name instead.
+- `faidh`: `tests/enforcement/test_cache_primitive_usage.py:41` passes `mode_env_var="CACHE_ENFORCEMENT_MODE"`, which
+  still works since the name is passed; pass its own name or drop the argument. Its unmerged `feature/ingest-fixes` at
+  57abab1e8 also has `docker-compose.dev.yaml:131-134`, setting the sidecar's `SCREEN_GEOM`, `PORT`, `BIND_HOST` and
+  `EGRESS_PROXY` for the pinned image `nodriver-sidecar:v0.48.0`. Once that branch lands and moves to an image built
+  from this release, they become `THREETEARS_SCRAPE_SIDECAR_*`, with the comments at lines 120 and 123 and the
+  assertions that read them (`tests/unit/test_dev_outbound_proxy.py:268`, `tests/unit/test_dev_stack_services.py:105`).
+
+### tests: four tests that failed by host load wait for what they assert, or time what they bound
+
+**Fixed.** Nothing for a caller to change; each cause was the test's, proved before the fix.
+
+- core: `test_a_stopped_load_that_landed_nothing_is_confirmed_empty_with_no_l3_read` read the copy's one ask after a
+  fixed 50 ms sleep, but the writer answers it only once its empty file is written and fsynced; at `-n 8` 75 of 400
+  runs read no answer yet, and stacks taken at a stall sat in `os.fsync` past 2 s. It now waits for the answer, then
+  for a few poll intervals in which a second ask would come. In `test_copy_follower_delta_files.py` one 60 s hang
+  cap, `_HANG_SECONDS`, bounds every `_until` condition (in place of 5 s caps an fsync on a shared disk outlasted),
+  every `folds.wait()`, which had no cap, and `_until_current`, which a count of 40 passes bounded.
+- core: `test_a_version_made_from_another_names_its_own_parts` asked `part_names` of a version it did not hold after a
+  newer one superseded it, racing the sweep the publish leaves on the store's thread (37 of 2,000 runs; with that
+  sweep settled first, 50 of 50). It holds the version with a lease, as `part_names` asks of its caller, and settles
+  the sweep before the asks, so the case is the same every run.
+- nats: `test_a_token_costs_within_twice_one_csprng_read` timed each side on the wall clock, one after the other; on a
+  host with every core busy a 9 ms run of tokens waited for a core in every run, and the ratio read 2.3-2.8x where the
+  thread's CPU read 1.31-1.42x. Both sides are now timed turn about on the thread's CPU clock
+  (`threetears.core.testing.calibrate.thread_cpu_seconds`), under the same 2x bound.
+- core: `test_a_duration_the_host_was_busy_for_every_time_could_not_measure` scripted a host 50 ms late with one tick
+  spanning the measured block, so the block's own wall time rode on the lateness: beside 24 CPU burners its first
+  attempt read 50.1-50.7 ms in 22 of 2,000 runs, missing the message's `50.0 ms`. The scripted host in
+  `test_loop_lateness.py` now ticks end to end across the block, each tick exactly as late as the script says, for
+  every test that scripts it.
+- core: the tests in `test_loop_lateness.py` whose host is scripted still read the process's real major page faults,
+  so a real fault during a scripted block marked the window untrusted. The scripted host now has its own fault
+  reading, scripted like its ticks (`_ScriptedHost.disk_waits`, none unless a test scripts faults), and the `scripted`
+  fixture puts it where `trusted` and `quietly` read faults on a call that names no `disk_waits=`:
+  `resource.getrusage`. The tests that script windows directly get no faults the same way (`unfaulted`). With the
+  real reading made to report 5 faults a read, every scripted-host test passes, and fails with that patch taken out;
+  the tests that time the real host keep the real reading.
+- core: `test_plans_and_calibrate.py`'s two quiet-host tests of `best_seconds_interleaved` read the real page faults
+  the same way (both failed with the real reading made to report 5 faults a read). One fixture, `quiet_host`, now
+  scripts the host's idle loop and its page faults together, for those two and the disk-wait test that already
+  scripted its faults; the two tests beside a real `HostTicker` keep the real reading.
+
 ## v0.100.1 -- 2026-12-20
 
 ### core: a recreate's key work runs on a thread

@@ -20,11 +20,10 @@ import socket
 import string
 import subprocess
 import sys
-import time
 import tomllib
 import types
 from collections import Counter
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
@@ -33,7 +32,7 @@ from typing import Any
 import pytest
 from nats.aio.client import Client
 
-from threetears.core.testing.calibrate import budget_problem
+from threetears.core.testing.calibrate import budget_problem, thread_cpu_seconds
 from threetears.core.testing.loop_lateness import quietly
 from threetears.nats import NatsClient, Subject, set_default_namespace
 from threetears.nats._nats_py_internals import (
@@ -390,15 +389,26 @@ _NUID_HOST_MAY_BE_LATE = 0.020
 _NUID_BARE_BYTES = 32
 
 
-def _best_tokens(work: object) -> float:
-    """the best of the runs of :data:`_NUID_TOKENS` calls of ``work``, in seconds."""
-    best = float("inf")
+def _best_tokens_turn_about(bare: Callable[[], object], path: Callable[[], object]) -> tuple[float, float]:
+    """the best of the runs of :data:`_NUID_TOKENS` calls of each of ``bare`` and ``path``, run turn about, in the
+    calling thread's CPU seconds.
+
+    The thread's own CPU clock (:func:`thread_cpu_seconds`), never the wall clock: on a host with every core busy, a
+    run of tokens waited for a core in each of its runs while the shorter bare run fitted in one time slice, so the
+    wall-clock ratio read 2.3-2.8x where the thread's CPU read 1.31-1.42x in the same runs (24 burners on 24 cores,
+    2026-12-23). The CSPRNG read is a system call on the calling thread, whose kernel time that clock counts. Turn
+    about, so what the host does to a core's speed meanwhile lands on both sides alike."""
+    best_bare = best_path = float("inf")
     for _ in range(_NUID_RUNS):
-        began = time.perf_counter()
+        began = thread_cpu_seconds()
         for _ in range(_NUID_TOKENS):
-            work()  # type: ignore[operator]
-        best = min(best, time.perf_counter() - began)
-    return best
+            bare()
+        best_bare = min(best_bare, thread_cpu_seconds() - began)
+        began = thread_cpu_seconds()
+        for _ in range(_NUID_TOKENS):
+            path()
+        best_path = min(best_path, thread_cpu_seconds() - began)
+    return best_bare, best_path
 
 
 @pytest.mark.loop_timing
@@ -407,10 +417,10 @@ def test_a_token_costs_within_twice_one_csprng_read() -> None:
     read at a time, as before, is about 20x)."""
     nuid = CsprngNuid()
     bare, took = quietly(
-        lambda: (_best_tokens(lambda: secrets.token_bytes(_NUID_BARE_BYTES)), _best_tokens(nuid.next)),
+        lambda: _best_tokens_turn_about(lambda: secrets.token_bytes(_NUID_BARE_BYTES), nuid.next),
         host_may_be_late=_NUID_HOST_MAY_BE_LATE,
     )
-    problem = budget_problem(f"{_NUID_TOKENS:,} request tokens", took, bare)
+    problem = budget_problem(f"{_NUID_TOKENS:,} request tokens (the thread's CPU)", took, bare)
     assert problem is None, problem
 
 

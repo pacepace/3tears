@@ -176,7 +176,7 @@ def opus(route: str, reply: Mapping[str, Any]) -> Model:
 
 
 #: What the published rates and the catalogue row name a call they price as.
-PUBLISHED: Final = "anthropic-published:2026-10-28"
+PUBLISHED: Final = "anthropic-published:2026-12-21"
 CATALOGUED: Final = "openrouter-catalogue:anthropic/claude-opus-5.5"
 
 #: What each recorded turn's ceiling, cost and source were, on each default route, before the port existed.

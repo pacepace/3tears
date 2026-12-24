@@ -39,7 +39,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 # would have made the readiness check fail on every start, hard-exiting a container whose window
 # manager was fine.
 #
-# x11-xserver-utils carries xrdb, which is how UI_SCALE reaches openbox and tint2: both size
+# x11-xserver-utils carries xrdb, which is how THREETEARS_SCRAPE_SIDECAR_UI_SCALE reaches openbox and tint2: both size
 # their furniture from Xft.dpi and read it once at startup. Without it the page would scale and
 # the titlebars and taskbar would not, and a mismatch like that reads as a rendering fault
 # rather than a setting. It also brings xrandr, which is what established that Xvfb has a single
@@ -99,19 +99,19 @@ COPY hitl.py /app/hitl.py
 COPY entrypoint.sh /app/entrypoint.sh
 RUN chmod +x /app/entrypoint.sh
 
-# EGRESS_PROXY / EGRESS_NAME are unset by default: the default route, named
+# THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY / THREETEARS_SCRAPE_SIDECAR_EGRESS_NAME are unset by default: the default route, named
 # "direct". A deployment that wants this container to leave by TOR or a VPN sets
-# EGRESS_PROXY to a --proxy-server value and EGRESS_NAME to the identifier it
+# THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY to a --proxy-server value and THREETEARS_SCRAPE_SIDECAR_EGRESS_NAME to the identifier it
 # records results against.
 #
 # That sets the container's DEFAULT exit, not its only one: a render can ask for a
 # different one per request, because a browser context carries its own proxy even
 # though the --proxy-server flag is process-wide. One container therefore serves
 # several exits, and a second copy is not how you get a second exit.
-ENV DISPLAY_NUM=99 \
-    SCREEN_GEOM=1920x1080x24 \
-    CHROMIUM_PATH=/usr/bin/chromium \
-    PORT=8088
+ENV THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM=99 \
+    THREETEARS_SCRAPE_SIDECAR_SCREEN_GEOM=1920x1080x24 \
+    THREETEARS_SCRAPE_SIDECAR_CHROMIUM_PATH=/usr/bin/chromium \
+    THREETEARS_SCRAPE_SIDECAR_PORT=8088
 
 # 8088 only. The display is reached over the pod's shared loopback by the MIT
 # container beside this one, and x11vnc binds 127.0.0.1, so there is nothing on

@@ -87,7 +87,7 @@ class NoSilentSwallowConfig:
         ``_no_silent_swallow_exemptions.txt``; ``None`` means "no
         exemptions file" (used by tests).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``NO_SILENT_SWALLOW_MODE``.
+        report mode. defaults to ``THREETEARS_NO_SILENT_SWALLOW_MODE``.
     :ivar logger_names: known receiver names for a logger reference
         (``log``, ``logger``, ``_log``, ``_logger``, ``LOGGER``). a
         bare-name receiver matching one of these counts as a logger
@@ -120,7 +120,7 @@ class NoSilentSwallowConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "NO_SILENT_SWALLOW_MODE"
+    mode_env_var: str = "THREETEARS_NO_SILENT_SWALLOW_MODE"
     logger_names: frozenset[str] = field(
         default_factory=lambda: _DEFAULT_LOGGER_NAMES,
     )

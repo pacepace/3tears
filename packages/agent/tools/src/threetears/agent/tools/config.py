@@ -208,19 +208,19 @@ def get_namespace_discovery_request_timeout() -> float:
 def get_deliver_timeout() -> float:
     """return the deliver tool's declared timeout in seconds.
 
-    :return: positive seconds from DELIVER_TIMEOUT_SECONDS or the platform default
+    :return: positive seconds from THREETEARS_DELIVER_TIMEOUT_SECONDS or the platform default
     :rtype: float
     """
-    return _env_positive_float("DELIVER_TIMEOUT_SECONDS", _PLATFORM_DEFAULT_DELIVER_TIMEOUT)
+    return _env_positive_float("THREETEARS_DELIVER_TIMEOUT_SECONDS", _PLATFORM_DEFAULT_DELIVER_TIMEOUT)
 
 
 def get_report_timeout() -> float:
     """return the report tool's declared timeout in seconds.
 
-    :return: positive seconds from REPORT_TIMEOUT_SECONDS or the platform default
+    :return: positive seconds from THREETEARS_REPORT_TIMEOUT_SECONDS or the platform default
     :rtype: float
     """
-    return _env_positive_float("REPORT_TIMEOUT_SECONDS", _PLATFORM_DEFAULT_REPORT_TIMEOUT)
+    return _env_positive_float("THREETEARS_REPORT_TIMEOUT_SECONDS", _PLATFORM_DEFAULT_REPORT_TIMEOUT)
 
 
 def get_connect_retry_budget() -> float:

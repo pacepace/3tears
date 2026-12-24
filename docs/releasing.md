@@ -74,7 +74,7 @@ An intra-family API addition ships in a MINOR bump
      follows a tag with no section of its own (the next release's records would pile into the last
      one's section), or while the `unreleased` section starts at an older tag. The tree follows the
      newest final release tag (`v<x>.<y>.<z>`) at or below its `pyproject.toml` version wherever that tag
-     is, so `develop`, which never merges `main` back, follows a release tagged on `main`. A pre-release
+     is, so a branch that cannot reach a release tagged on `main` follows it all the same (step 6). A pre-release
      tag (any suffix) is never followed and gets no section. Only names that a final release shipped are
      recorded: a name added and dropped between two releases needs no entry. 0.70.0 is the package's
      first release, so its section is `since = "v0.69.0"` (a release with no `packages/evals`, which needs
@@ -86,12 +86,18 @@ An intra-family API addition ships in a MINOR bump
      fails while `RELEASED_AT` lags the section's `since`, and
      `test_the_released_table_is_the_one_the_release_shipped` fails while the table differs from the
      tag's.
+   - **The evals statistics are certified on what is tagged.** Run
+     `uv run python packages/evals/scripts/certify_stats.py` on the release's code and commit the certificate with it;
+     `release.yml` refuses a commit whose certificate is not of its own code, and the pre-push hook refuses the tag
+     (`docs/testing.md`, "Statistical simulations"). Nothing that certificate read may change after it.
 2. PR into `develop`.
 3. PR `develop` into `main`, with no version bump on that second PR.
 4. **The live Claude CLI batch runs in the release workflow.** `release.yml`'s `live-claude-cli` job
    runs `./scripts/test-live-claude-cli.sh` on the tagged commit, and `build` waits for it, so a
    failing batch publishes nothing. Nothing is run by hand. It makes a batch of real structured calls
-   through the real CLI, six at a time, that passes only if every one answers in its schema, and runs
+   through the real CLI, six at a time, that passes only if every one answers in its schema, the same
+   shapes on the pool with thinking off on a model that refuses a disabled thinking parameter
+   (`claude-sonnet-5-6`), which must answer in their schemas too, and runs
    the session pool's live proofs: a reused pooled CLI shows the next call nothing of the last, and
    one pooled CLI switches between system prompts. Every other test of the subscription route fakes
    the CLI's messages, which is how 0.55.0 shipped with a third of one consumer's structured calls
@@ -107,6 +113,21 @@ An intra-family API addition ships in a MINOR bump
    To run it before tagging, for instance to check a fix: `CLAUDE_CODE_OAUTH_TOKEN=<token>
    ./scripts/test-live-claude-cli.sh` on a clean checkout of the commit.
 5. Tag from `main`.
+6. **Merge `main` back into `develop` at once**, right after the tag push: a PR from `main` into
+   `develop`, merged with a merge commit like any other. Do not wait for the next release to carry
+   it. A release that reached `main` by a hotfix or records PR leaves its records on `main` alone:
+   `MIGRATIONS.toml`'s section renamed for the release and the `CHANGELOG.md` section folded for it.
+   The checks that read those records follow the newest final release tag wherever it is, not the
+   newest one a branch can reach: `packages/evals/tests/test_api_surface.py`'s labelling checks
+   (`test_the_main_tag_flow_follows_a_release_tagged_where_develop_cannot_reach_it` says why that is
+   deliberate: read by reachability, `develop` would hold its records against the release before
+   and fail the moment a release is cut), and
+   `tests/enforcement/test_changelog_names_consumer_changes.py`, which refuses a newest tag with no
+   `CHANGELOG.md` section. So the moment the tag exists, `develop` and every branch cut from it
+   that lacks the release's records goes red, on changes that have nothing to do with it, until
+   those records reach `develop` and the branch takes them. The same merge carries anything else
+   that landed on `main` alone, such as a hotfix's test fixes, which a branch cut from `develop`
+   otherwise fails on in CI.
 
 **The release's unit gate runs on the testament pool.** `release.yml`'s `unit (testament pool)` job
 runs `./scripts/ci-unit-pool.sh run` and then `./scripts/ci-unit-pool.sh run loop_timing` on the
@@ -143,6 +164,9 @@ the tag. Do not bump the version to carry one artifact.
    workflow whose file is on the repo's default branch, which here is `develop`. Land it on
    `main` alone and `gh workflow run` returns 422 with the trigger apparently missing. This is a
    hotfix, so it goes to both branches anyway. The ordering is what matters.
+   Where both pull requests have the same head commit, let the first one's CI finish before you
+   merge it. Closing a pull request cancels its CI, its `check` then fails on that commit, and
+   `main` requires `check`. If that has already happened, re-run the CI of the pull request into `main`.
 3. Run `gh workflow run release.yml --ref main -f version=X.Y.Z`. The `--ref` decides which
    version of the workflow file runs and which tree is built, so it must carry both the fix and
    the version being published. Do not dispatch against the old tag: that tree predates the fix.

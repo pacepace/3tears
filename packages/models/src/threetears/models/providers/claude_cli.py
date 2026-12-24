@@ -175,6 +175,11 @@ Read from the Agent SDK (``_internal/transport/subprocess_cli.py``) and the bund
   the API route's own parameters, in the same shapes -- are passed through instead. The effort is
   also set in ``CLAUDE_CODE_EFFORT_LEVEL``, which outranks every other source in the CLI's effort
   resolution, launch pins included.
+- One deliberate difference from the API route: a caller that passes ``thinking={"type": "disabled"}``
+  and names no effort is sent effort ``low`` (:data:`_EXPLICIT_NO_THINKING_EFFORT`). The CLI cannot be
+  asked for no thinking on a model that refuses ``disabled``: it drops the field and the model thinks,
+  at the effort sent. The cheapest effort stands in for the no thinking the caller asked for. A call
+  that gives no thinking at all keeps ``high``.
 
 """
 
@@ -221,6 +226,7 @@ from threetears.models.written_tool_calls import promote_written_tool_calls
 from threetears.tool_schema import self_contained_input_schema
 
 from threetears.observe import get_logger
+from threetears.observe.build_once import BuildOnce
 
 #: why the claude-cli extra is unavailable, when it is not installed
 _CLAUDE_CLI_IMPORT_ERROR: ImportError | None = None
@@ -270,6 +276,8 @@ _FORWARDED_KWARGS = frozenset(
         "effort",
         # Promote tool calls the model wrote out as text (see _SubscriptionChatModel's field).
         "recover_written_tool_calls",
+        # Cut written-call markup that is not promoted, rather than release it (see the field).
+        "drop_unpromoted_written_calls",
         # The CLI's own API retries and output cap, set through its environment (see
         # _SubscriptionChatModel.max_retries / .max_output_tokens). The anthropic factory forwards
         # max_retries only when a caller set it, so the CLI's default stands otherwise.
@@ -315,12 +323,37 @@ _RESETS = re.compile(r"\bresets?\s+(?:at\s+)?(?P<when>[^\n]+)", re.IGNORECASE)
 
 #: Thinking when a caller asks for none. The API route sends no ``thinking`` then, and the model does
 #: not think; the CLI left unset turns adaptive thinking on. On a model that rejects a disabled
-#: thinking parameter the CLI omits it, which is what the API route sends too.
+#: thinking parameter (claude-sonnet-5-6 at every effort) the CLI omits it, which is what the API route
+#: sends too: the bundled CLI 2.1.354 sends the refused request again without the field and sends no
+#: ``disabled`` to that model again in the session. The live batch's thinking-off case proves it.
 _NO_THINKING: dict[str, Any] = {"type": "disabled"}
 
-#: Effort when a caller asks for none: what the Messages API applies when a request omits it. The
-#: CLI left unset sends each model's own launch effort instead (``xhigh`` on one current model).
+#: Effort when a caller names none: what the Messages API applies when a request omits it. The CLI
+#: left unset sends each model's own launch effort instead (``xhigh`` on one current model).
 _API_DEFAULT_EFFORT = "high"
+
+#: Effort when a caller passes ``thinking={"type": "disabled"}`` itself and names no effort: the lowest
+#: the CLI takes. A subscription-route rule, not the API route's: on a model that refuses a disabled
+#: thinking parameter (claude-sonnet-5-6) the CLI drops it and the model thinks at the effort sent, so
+#: the cheapest effort stands in for the no thinking the caller asked for. On a model that can switch
+#: thinking off, effort still bounds the reply's own spend, and a caller that wants ``high`` names it.
+#: No per-model fact is read. A call that gives no thinking at all is sent :data:`_API_DEFAULT_EFFORT`.
+_EXPLICIT_NO_THINKING_EFFORT = "low"
+
+
+def _default_effort(asked_thinking: Any) -> str:
+    """the effort a call that names none is sent, from the thinking its caller passed (before any default).
+
+    :param asked_thinking: the ``thinking`` the caller passed for this call or on the model, or ``None``
+    :ptype asked_thinking: Any
+    :return: :data:`_EXPLICIT_NO_THINKING_EFFORT` for an explicit disabled thinking, else
+        :data:`_API_DEFAULT_EFFORT`
+    :rtype: str
+    """
+    if isinstance(asked_thinking, dict) and asked_thinking.get("type") == _NO_THINKING["type"]:
+        return _EXPLICIT_NO_THINKING_EFFORT
+    return _API_DEFAULT_EFFORT
+
 
 #: The CLI's effort variable. It outranks the ``--effort`` flag, the settings and the per-model launch
 #: pins in the bundled CLI's effort resolution, so the effort sent is pinned here as well as in the flag.
@@ -656,11 +689,16 @@ def _pooled_launch_options(options: Any) -> Any:
     )
 
 
-def _subscription_model_cls() -> type:
-    """The ``ClaudeCodeChatModel`` subclass with the bound-tool wrapper fixed.
+#: the subscription chat model class, built once a process: building it is a pydantic schema build of a large
+#: LangChain model, about 0.3 s of CPU, which a call building it each time spent on the caller's event loop (#1548)
+_SUBSCRIPTION_MODEL: BuildOnce[None, type] = BuildOnce()
 
-    ``ClaudeSDKClient`` is read off :mod:`claude_agent_sdk` here, when the class is built, so the
-    class drives whatever client the SDK module holds at that moment.
+
+def _subscription_model_cls() -> type:
+    """The ``ClaudeCodeChatModel`` subclass with the bound-tool wrapper fixed, built on first use.
+
+    The class reads ``ClaudeSDKClient`` off :mod:`claude_agent_sdk` each time it opens a session, never when it is
+    built, so one class drives whatever client the SDK module holds at the call.
 
     :return: the subscription chat model class
     :rtype: type
@@ -670,7 +708,15 @@ def _subscription_model_cls() -> type:
         raise ImportError(
             "a Claude subscription model needs the claude-cli extra: install 3tears-models[claude-cli]",
         ) from _CLAUDE_CLI_IMPORT_ERROR
-    sdk_client_cls = claude_agent_sdk.ClaudeSDKClient
+    return _SUBSCRIPTION_MODEL.get(None, _built_subscription_model_cls)
+
+
+def _built_subscription_model_cls() -> type:
+    """The subscription chat model class, built: :func:`_subscription_model_cls` builds it once.
+
+    :return: the subscription chat model class
+    :rtype: type
+    """
 
     class _SubscriptionChatModel(ClaudeCodeChatModel):
         """``ClaudeCodeChatModel`` whose bound-tool wrapper invokes via the public ``ainvoke`` API.
@@ -694,7 +740,8 @@ def _subscription_model_cls() -> type:
         # ``ThinkingConfig`` is the Messages API's). Declared here for the same reason as
         # :attr:`tools`: the base class drops a field it does not declare. ``None`` means what it
         # means on the API route -- no extended thinking, the API's default effort -- not Claude
-        # Code's defaults (see :data:`_NO_THINKING` and :data:`_API_DEFAULT_EFFORT`).
+        # Code's defaults (see :data:`_NO_THINKING` and :data:`_API_DEFAULT_EFFORT`). An explicit
+        # disabled thinking with no effort named is sent ``low`` (:data:`_EXPLICIT_NO_THINKING_EFFORT`).
         thinking: dict[str, Any] | None = None
         effort: str | None = None
 
@@ -711,6 +758,11 @@ def _subscription_model_cls() -> type:
         # the CLI's ``mcp__<server>__<name>`` -- instead of calling one. A promoted call is handed
         # back exactly as a made one is: under the name the caller bound, with a fresh id.
         recover_written_tool_calls: bool = False
+        #: With ``recover_written_tool_calls``, cut written-call markup that is not promoted rather than release
+        #: it as written. A reply that made no call of its own names the cut calls in
+        #: ``response_metadata["written_calls_dropped"]``
+        #: (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), prose left or not. Off by default.
+        drop_unpromoted_written_calls: bool = False
 
         def _written_call_names(self) -> list[str]:
             """The names the caller bound its tools under, when written calls are to be promoted.
@@ -734,8 +786,10 @@ def _subscription_model_cls() -> type:
             for what an un-isolated CLI reads.
             """
             overrides.setdefault("tools", self.tools)
+            # The effort default reads the thinking the caller passed, before _NO_THINKING fills an unset one.
+            asked_thinking = overrides["thinking"] if "thinking" in overrides else self.thinking
             overrides.setdefault("thinking", self.thinking or _NO_THINKING)
-            overrides.setdefault("effort", self.effort or _API_DEFAULT_EFFORT)
+            overrides.setdefault("effort", self.effort or _default_effort(asked_thinking))
             # Not options of the SDK's: the CLI reads both from its environment. A per-call value
             # outranks the model's.
             cli_env: dict[str, str] = {}
@@ -927,7 +981,7 @@ def _subscription_model_cls() -> type:
                 if client is None:
                     # started without forking the worker, as a pooled CLI is (_claude_cli_spawn)
                     spawn_clis_without_fork()
-                    client = await stack.enter_async_context(sdk_client_cls(options=options))
+                    client = await stack.enter_async_context(claude_agent_sdk.ClaudeSDKClient(options=options))
                 try:
                     yield client
                 except ModelProviderError as failure:
@@ -1046,7 +1100,7 @@ def _subscription_model_cls() -> type:
             )
             drop_junk_tool_calls(message)
             if names := self._written_call_names():
-                promote_written_tool_calls(message, names)
+                promote_written_tool_calls(message, names, drop_unpromoted=self.drop_unpromoted_written_calls)
             return message
 
         async def _astream(
@@ -1070,7 +1124,7 @@ def _subscription_model_cls() -> type:
                 async for chunk in self._cli_stream(messages, stop, run_manager, **kwargs):
                     yield chunk
                 return
-            written = WrittenToolCallStreamFilter(names)
+            written = WrittenToolCallStreamFilter(names, drop_unpromoted=self.drop_unpromoted_written_calls)
             stream = self._cli_stream(messages, stop, None, **kwargs)
             try:
                 async for chunk in stream:

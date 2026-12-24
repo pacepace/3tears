@@ -22,7 +22,8 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.references import resolve_reading
 from threetears.evals.analysis.stats import wilson_interval
 from threetears.evals.schema import EvalResult
-from threetears.evals.kernel import MetricDescriptor, classifier_label_measure, classifier_label_of, confusion_cell
+from threetears.evals.kernel import MeasureFamily, MetricDescriptor, classifier_label_measure, confusion_cell
+from threetears.evals.kernel.metrics import classifier_label_of
 from threetears.evals.kernel.analysis_measures import MeasureCollection, MeasureSummary
 from threetears.evals.kernel.host import SHARED_CORE, HostProfile, MeasureRegistry
 from threetears.evals.kernel.metrics import confusion_of, describe_measure, measure_value_misfit
@@ -376,6 +377,80 @@ def test_a_core_named_covariate_no_writer_lands_is_dropped_and_named_never_poole
     assert "execution_mode" in summaries, "a covariate the writer lands is read as before"
     (dropped,) = [entry for entry in collection.unreported_observations if "covariate" in entry]
     assert dropped.startswith("cost_usd ")
+
+
+#: A host family a judge grades: its measures are described, and nothing ranks on them.
+_TABLE_FEEL = MeasureFamily(name="table_feel", graded_by="judge", description="How a table felt, as a judge read it.")
+
+
+def _judged_profile() -> HostProfile:
+    """A host declaring a judge-graded measure beside a directionless code-graded count."""
+    judged = _measure("grounded_share", "numeric", higher_is_better=True, value_range=(0.0, 1.0)).model_copy(
+        update={"family": _TABLE_FEEL.name, "transferability_class": "judge_mediated"}
+    )
+    return HostProfile(
+        host_id="judged",
+        host_sweepables=SHARED_CORE,
+        measures=MeasureRegistry(
+            (
+                judged,
+                _measure("rationale", "text").model_copy(
+                    update={"family": _TABLE_FEEL.name, "transferability_class": "judge_mediated"}
+                ),
+                _measure("tool_calls_made", "numeric"),
+            ),
+            families=(_TABLE_FEEL,),
+        ),
+    )
+
+
+def _collection_of(results: list[EvalResult], profile: HostProfile) -> MeasureCollection:
+    (cell,) = one_batch_bundle(results, profile=profile).cell_measures
+    return cell.measures
+
+
+def test_a_judge_graded_host_measure_is_named_with_its_reason_and_never_pooled() -> None:
+    """A host's judged number reaches no measure surface, so the bundle says it was dropped and why."""
+    results = [_result(f"c{i}", grounded_share=share) for i, share in enumerate([0.5, 0.6])]
+
+    bundle = one_batch_bundle(results, profile=_judged_profile())
+
+    ((cell,), (run,)) = (bundle.cell_measures, bundle.run_summaries)
+    for collection in (cell.measures, run.measures):
+        assert "grounded_share" not in {summary.name for summary in collection.measures}
+        assert collection.unreported_observations == [
+            "grounded_share (a judge-graded host measure: only an engine claim criterion or rubric dim ranks; "
+            "dropped, not pooled)"
+        ]
+
+
+def test_the_other_filtered_measures_stay_quiet_beside_a_named_judged_one() -> None:
+    """An undescribed string, a directionless count, the engine's own judged rubric dims and a judged host family's
+    text (a rationale, which could never have ranked) are each filtered on purpose and named nowhere; only the judged
+    host family's number is."""
+    results = [
+        make_eval_result(
+            test_case_id=f"c{i}",
+            host_measures={
+                "grounded_share": 0.5,
+                "rationale": "every claim cites a page",
+                "tool_calls_made": 3.0,
+                "trace_ref": "t-1",
+            },
+            goal_state_outcomes=[],
+        )
+        for i in range(2)
+    ]
+    assert all(result.rubric_scores for result in results), "the control: the engine's judged rubric dims are read"
+
+    filtered = {"grounded_share", "rationale", "tool_calls_made", "trace_ref"} | {
+        score.dim for result in results for score in result.rubric_scores
+    }
+
+    collection = _collection_of(results, _judged_profile())
+
+    named = [entry.split(" ")[0] for entry in collection.unreported_observations]
+    assert [name for name in named if name in filtered] == ["grounded_share"]
 
 
 def test_the_covariate_writer_writes_exactly_the_covariate_keys() -> None:

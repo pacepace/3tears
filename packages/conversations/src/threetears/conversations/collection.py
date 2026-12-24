@@ -46,7 +46,9 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     TSVECTOR_TYPE,
     UUID_TYPE,
+    CheckDef,
     Column,
+    ForeignKeyDef,
     SchemaBackedCollection,
     TableSchema,
 )
@@ -133,15 +135,15 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             Column("conversation_id", UUID_TYPE),
             Column("customer_id", UUID_TYPE, immutable=True),
             Column("user_id", UUID_TYPE, immutable=True),
-            Column("channel_type", STRING_TYPE, immutable=True),
-            Column("conversation_ref", STRING_TYPE, nullable=True, immutable=True),
+            Column("channel_type", STRING_TYPE, immutable=True, max_length=50),
+            Column("conversation_ref", STRING_TYPE, nullable=True, immutable=True, max_length=500),
             Column("name", STRING_TYPE, nullable=True),
             # v008: mutable FK into the app-agnostic ``folders`` table
             # (a generic Folder primitive). conversations are
             # filed / moved / unfiled over their lifetime, so unlike
             # ``conversation_ref`` this column is NOT immutable.
             Column("folder_id", UUID_TYPE, nullable=True),
-            Column("status", STRING_TYPE),
+            Column("status", STRING_TYPE, max_length=20),
             Column("summary", STRING_TYPE, nullable=True),
             Column(
                 "search_vector",
@@ -177,6 +179,13 @@ class ConversationsCollection(SchemaBackedCollection[Conversation]):
             Column("yolo_since", DATETIMETZ_TYPE, nullable=True),
         ],
         cas_column="date_updated",
+        # v009: a folder's deletion unfiles its conversations
+        foreign_keys=(ForeignKeyDef(("folder_id",), "folders", ("folder_id",), on_delete="SET NULL"),),
+        # v011 and v016: each pair both NULL or both set
+        checks=(
+            CheckDef("conversations_parent_set_together", "(parent_type IS NULL) = (parent_id IS NULL)"),
+            CheckDef("conversations_yolo_set_together", "(yolo_by IS NULL) = (yolo_since IS NULL)"),
+        ),
         indexes=(
             # one person's conversations by owner alone: the hub's person erasure (OWNED_CONVERSATIONS_SQL). A user
             # merge's repoint under the schema's agent reads v012's agent-led idx_conv_agent_user_* instead

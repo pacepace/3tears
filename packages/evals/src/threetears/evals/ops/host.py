@@ -31,7 +31,6 @@ def _reading_settings() -> LaunchSettings:
     host has no kind to launch. Built per call rather than held at module level, so no two hosts share an instance.
 
     :return: The settings.
-    :rtype: LaunchSettings
     """
     return LaunchSettings(
         max_launch_arms=1,
@@ -49,7 +48,7 @@ def _reading_settings() -> LaunchSettings:
 #: host's allowed writers and asking whether its turns can be priced — in seconds. The job starts with no budget of its
 #: own (the writing enters ``AnalysisGeneration.budget_s`` itself), so without this a client that hangs while it is
 #: built or refreshes its prices would leave the attempt ``running`` for as long as its lease kept renewing.
-#: Preparation makes no model call, so the bound is tight, unlike a launch's (``LAUNCH_PREPARATION_BUDGET_S``), whose
+#: Preparation makes no model call, so the bound is tight, unlike a launch's, whose
 #: launchers call providers: a hang reads as refused within minutes rather than ``running`` for hours. A host that
 #: wants another bound sets it per call.
 ANALYSIS_PREPARATION_BUDGET_S = 900.0
@@ -120,12 +119,13 @@ class OpsHost:
         rename reads so a rename never changes how definition drift finds the case; ``None`` for a host that
         seeds no template cases.
     :ivar campaign_export_max_bytes: The most characters of canonical JSON (sorted keys, no whitespace, ASCII) the
-        documents one ``campaign_export`` action call keeps may total before it is refused, counted as the closure is
-        read, a chunk of documents at a time. Characters, not heap: decoded, a document takes about 3 to 5 times its
-        JSON on the heap (3.3 to 4.8 measured on the package's fixtures), and a refused call holds the ceiling and one
-        chunk, so size it at a tenth of the serving process's headroom or less. The default, 16,000,000, holds about
-        80 MB at its peak. A campaign past it is exported in a process of its own (``python -m
-        threetears.evals.harness export``, or :func:`~threetears.evals.ops.campaign_export`), which holds no ceiling.
+        documents of one ``campaign_export`` page may total. A page call walks the closure's keys and links, then
+        reads only its own page's documents, so this bounds a page, never the closure: a page holds at most this and
+        the package's page size (1,000,000), whichever is less, and a document past it alone is refused, naming its
+        size. Characters, not heap: decoded, a document takes about 3 to 5 times its JSON on the heap. The default,
+        16,000,000, is past the page size, so it refuses only a document of more than 16,000,000 characters. A
+        campaign holding one is exported in a process of its own (``python -m threetears.evals.harness export``, or
+        :func:`~threetears.evals.ops.campaign_export`), which holds no ceiling.
     :ivar model_family: The host's reading of a model's family (the vendor that trained it, such as ``anthropic``), by
         the id a launch names it by, or ``None`` for a model it cannot place. Read where a judge is held to another
         family than the model whose output it scores (``writer_pairwise``); ``None`` for a host that places no
@@ -155,12 +155,9 @@ class OpsHost:
         (templates, runs, campaigns, reports, gates) works over ``eval_host``'s storage.
 
         :param eval_host: The host whose runs are read, as :func:`~threetears.evals.quick.as_host` builds one.
-        :ptype eval_host: EvalHost
         :param campaign_export_max_bytes: The ``campaign_export`` action's ceiling
             (:attr:`campaign_export_max_bytes`).
-        :ptype campaign_export_max_bytes: int
         :return: The host.
-        :rtype: OpsHost
         """
         # The registry is the host's template checks' ``kinds``, so nothing launches here by emptying it.
         checks = eval_host.template_checks

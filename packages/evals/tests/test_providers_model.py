@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import ssl
 import subprocess
 import sys
 import time
@@ -19,6 +20,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 import httpx
+from threetears.evals.kernel import RECORD_ENV
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -694,6 +696,59 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
         )
 
 
+#: OpenRouter's budget 403 as its errors page shows it: a guardrail, workspace or key budget spent, rejected before any
+#: provider, with when the window rolls over.
+ROUTER_BUDGET_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": (
+            "Budget limit exceeded (weekly limit). Contact your org admin. $52.00 of $50.00 used; "
+            "resets 2026-10-12T00:00:00.000Z."
+        ),
+        "metadata": {
+            "limit_source": "openrouter_guardrail_budget",
+            "scope": "workspace_default_member",
+            "limit_usd": 50,
+            "spend_usd": 52,
+            "resets_at": "2026-10-12T00:00:00.000Z",
+            "remedy_hint": "Wait for the budget window to reset (see metadata.resets_at).",
+        },
+    }
+}
+
+#: OpenRouter's guardrail 403 as its errors page shows it: the request's content matched a blocked pattern.
+ROUTER_GUARDRAIL_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "Request blocked: prompt injection patterns detected",
+        "metadata": {"patterns": ["ignore all previous instructions"]},
+    }
+}
+
+#: OpenRouter's moderation 403, its metadata the errors page's ``ModerationErrorMetadata``.
+ROUTER_MODERATION_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "Input was flagged",
+        "metadata": {
+            "reasons": ["violence"],
+            "flagged_input": "a passage...the rest",
+            "provider_name": "Moderator",
+            "model_slug": "vendor/m",
+        },
+    }
+}
+
+#: OpenRouter's 403 for a key that lacks a permission: its typed ``error_type`` and no content metadata.
+ROUTER_PERMISSION_403: Final[dict[str, Any]] = {
+    "error": {
+        "code": 403,
+        "message": "This key lacks the required permission",
+        "metadata": {"error_type": "permission_denied"},
+    }
+}
+
+
 @pytest.mark.parametrize(
     ("provider_name", "status", "body", "owner"),
     [
@@ -708,6 +763,29 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
             "account",
         ),
         ("openai", 429, {"error": {"message": "quota", "code": "insufficient_quota"}}, "account"),
+        # OpenRouter's 403 is the account's unless its body says the request's content was blocked: a spent budget,
+        # a key lacking a permission, a message alone, and a body that is not JSON.
+        ("openrouter", 403, ROUTER_BUDGET_403, "account"),
+        ("openrouter", 403, ROUTER_PERMISSION_403, "account"),
+        ("openrouter", 403, {"error": {"message": "flagged by moderation"}}, "account"),
+        ("openrouter", 403, "<html>Forbidden</html>", "account"),
+        ("openrouter", 403, {"error": {"code": 403, "message": "no", "metadata": "patterns"}}, "account"),
+        # A spent budget is the account's whatever else its metadata carries: no filter saw the call.
+        (
+            "openrouter",
+            403,
+            {"error": {"code": 403, "message": "Budget", "metadata": {"limit_source": "x", "patterns": ["y"]}}},
+            "account",
+        ),
+        # Another provider's 403 is the account's, content metadata or not.
+        (
+            "anthropic",
+            403,
+            {"error": {"type": "permission_error", "message": "x", "metadata": {"patterns": []}}},
+            "account",
+        ),
+        ("openai", 403, {"error": {"message": "x", "metadata": {"reasons": ["violence"]}}}, "account"),
+        ("openai", 403, {"error": {"message": "x", "metadata": {"error_type": "content_policy_violation"}}}, "account"),
         # The provider: it declined the call (rate-limited, overloaded or unavailable), which says nothing about the
         # model.
         ("openai", 429, {"error": {"message": "slow down", "code": "rate_limit_exceeded"}}, "provider"),
@@ -722,8 +800,17 @@ async def test_an_error_in_a_200_body_is_a_failure_not_a_reply() -> None:
         ),
         ("openrouter", 503, {"error": {"code": 503, "message": "No available provider"}}, "provider"),
         ("openai", 503, "<html>Service Unavailable</html>", "provider"),
-        # The candidate: everything else, charged as any failure.
-        ("openrouter", 403, {"error": {"message": "flagged by moderation"}}, "candidate"),
+        # The candidate: OpenRouter's 403 for the request's content (a guardrail's patterns, moderation's metadata,
+        # or a typed content flag or refusal, on either wire), and everything else, charged as any failure.
+        ("openrouter", 403, ROUTER_GUARDRAIL_403, "candidate"),
+        ("openrouter", 403, ROUTER_MODERATION_403, "candidate"),
+        (
+            "openrouter",
+            403,
+            {"error": {"code": 403, "message": "flagged", "metadata": {"error_type": "content_policy_violation"}}},
+            "candidate",
+        ),
+        ("openrouter", 403, {"error": {"code": 403, "message": "declined", "error_type": "refusal"}}, "candidate"),
         ("anthropic", 400, {"error": {"type": "invalid_request_error", "message": "bad request"}}, "candidate"),
         ("openai", 500, "<html>oops</html>", "candidate"),
         (
@@ -745,6 +832,69 @@ def test_whose_failure_a_providers_answer_is_read_off_its_status_and_body(
     error = error_from_response(provider_name, status, raw)
     assert error.owner == owner
     assert describe_failure(error).owner == owner
+
+
+def test_an_openrouter_budget_403_says_when_the_budget_resets_and_is_no_spent_credit() -> None:
+    """A spent budget stops the run as the account's until its window rolls over; it is not spent credit."""
+    from threetears.evals.providers.failures import error_from_response
+
+    error = error_from_response("openrouter", 403, json.dumps(ROUTER_BUDGET_403))
+    assert (error.owner, error.credit_spent) == ("account", False)
+    assert error.resets_at == datetime(2026, 10, 12, tzinfo=UTC)
+    assert str(error) == f"openrouter 403: {ROUTER_BUDGET_403['error']['message']}"
+
+
+@pytest.mark.parametrize(
+    ("resets", "expected"),
+    [
+        (None, None),  # a lifetime budget
+        ("not a time", None),
+        ("2026-10-12T02:00:00+02:00", datetime(2026, 10, 12, tzinfo=UTC)),
+        ("2026-10-12T00:00:00", datetime(2026, 10, 12, tzinfo=UTC)),
+    ],
+    ids=["lifetime", "unreadable", "offset", "naive-read-as-utc"],
+)
+def test_a_budget_403_reset_is_an_instant_in_utc_or_none(resets: str | None, expected: datetime | None) -> None:
+    from threetears.evals.providers.failures import error_from_response
+
+    body = {"error": {"code": 403, "message": "Budget", "metadata": {"limit_source": "x", "resets_at": resets}}}
+    error = error_from_response("openrouter", 403, json.dumps(body))
+    assert (error.owner, error.resets_at) == ("account", expected)
+
+
+@pytest.mark.parametrize(
+    ("provider_name", "status", "body"),
+    [
+        ("openrouter", 403, ROUTER_GUARDRAIL_403),
+        ("openrouter", 403, ROUTER_MODERATION_403),
+        ("openrouter", 403, ROUTER_PERMISSION_403),
+        ("openrouter", 403, "<html>Forbidden</html>"),
+        (
+            "openrouter",
+            402,
+            {"error": {"code": 402, "message": "Budget", "metadata": ROUTER_BUDGET_403["error"]["metadata"]}},
+        ),
+        ("anthropic", 403, ROUTER_BUDGET_403),
+        ("openai", 403, ROUTER_BUDGET_403),
+    ],
+)
+def test_no_answer_but_an_openrouter_budget_403_names_a_reset(provider_name: Any, status: int, body: object) -> None:
+    from threetears.evals.providers.failures import error_from_response
+
+    raw = body if isinstance(body, str) else json.dumps(body)
+    assert error_from_response(provider_name, status, raw).resets_at is None
+
+
+@pytest.mark.parametrize(
+    ("body", "owner"),
+    [(ROUTER_GUARDRAIL_403, "candidate"), (ROUTER_BUDGET_403, "account"), (ROUTER_PERMISSION_403, "account")],
+)
+def test_an_openrouter_403_in_a_200_body_is_owned_by_its_metadata(body: dict[str, Any], owner: str) -> None:
+    from threetears.evals.providers.wire import read_reply
+
+    with pytest.raises(ProviderError) as raised:
+        read_reply("openrouter", "vendor/m", 200, body)
+    assert (raised.value.status, raised.value.owner) == (403, owner)
 
 
 @pytest.mark.parametrize(
@@ -972,6 +1122,43 @@ async def test_a_call_the_server_dropped_with_no_response_is_sent_again_once() -
     assert len(drops) == 2 and raised.value is drops[0] and raised.value.__cause__ is drops[1]
 
 
+async def test_a_tls_read_error_before_any_response_is_sent_again_once_and_is_no_provider_refusal() -> None:
+    """An ``ssl.SSLError`` escapes httpx as itself when the socket's TLS fails reading the response headers: the same
+    case as a drop with no response, so it is sent again once, named among what the resend followed; a second one
+    raises the first, and is described as the transport's, never withheld."""
+    status, reply = message("answered")
+    sent: list[int] = []
+
+    def bad_record_then_answered(request: httpx.Request) -> httpx.Response:
+        sent.append(1)
+        if len(sent) == 1:
+            raise ssl.SSLError(1, "[SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert bad record mac")
+        return httpx.Response(status, json=reply)
+
+    waits = Waits()
+    completion = await answering(bad_record_then_answered, waits).generate(system="", user="x")
+    assert isinstance(completion, Completion)
+    assert len(sent) == 2 and waits.asked == [1.0] and completion.content == "answered"
+    assert completion.resent_after == (
+        "the connection broke before any response began (SSLError: [SSL: SSLV3_ALERT_BAD_RECORD_MAC] ssl/tls alert "
+        "bad record mac), so the provider may have served and billed the call",
+    )
+    assert completion.maybe_billed_sends == 1
+
+    faults: list[ssl.SSLError] = []
+
+    def always_bad(request: httpx.Request) -> httpx.Response:
+        faults.append(ssl.SSLError(1, f"fault {len(faults) + 1}"))
+        raise faults[-1]
+
+    with pytest.raises(ssl.SSLError) as raised:
+        await answering(always_bad, Waits()).generate(system="", user="x")
+    assert len(faults) == 2 and raised.value is faults[0] and raised.value.__cause__ is faults[1]
+    failure = describe_failure(raised.value)
+    assert (failure.owner, failure.payload_withheld) == ("candidate", False)
+    assert "withheld" not in failure.description
+
+
 class _CutShort(httpx.AsyncByteStream):
     """A response body the connection broke part-way through: the response began, so the call was served."""
 
@@ -1185,7 +1372,7 @@ async def test_a_judge_named_by_id_is_built_from_the_judges_request_settings(mon
 async def test_a_recording_is_made_live_once_then_replayed_with_no_key_and_no_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "triage.jsonl"
     live = model("deepseek/deepseek-v4-flash", Scripted(chat('{"category": "bug", "urgent": true}')), recording=path)
     assert await live.json("Triage.", Triage) == Triage(category="bug", urgent=True)
@@ -1202,17 +1389,21 @@ async def test_a_recording_is_made_live_once_then_replayed_with_no_key_and_no_ne
         Model("vendor/other", recording=path)  # a recording holds one model's calls
 
 
+@pytest.mark.testament_pin(
+    clock="live",
+    why="compares a file's mtime, stamped on the real clock, with the process's cached run start: both must be real",
+)
 async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_this_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("new")), recording=path).text("x")
     await model("vendor/m", Scripted(chat("newer")), recording=path).text("x")
-    monkeypatch.delenv("RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     lines = path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["result"]["content"] for line in lines] == ["new", "newer"]
     replay = RecordedCompletions.replay(path, settings=ClientRequestSettings(max_tokens=8192))
@@ -1231,12 +1422,16 @@ def test_importing_the_model_module_reads_no_clock() -> None:
     assert done.returncode == 0, done.stderr
 
 
+@pytest.mark.testament_pin(
+    clock="live",
+    why="compares a file's mtime, stamped on the real clock, with the process's cached run start: both must be real",
+)
 async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("first")), recording=path).text("x")
     stamp = path.stat().st_mtime
     # a later call within the same run keeps what was written since the first check
@@ -1245,12 +1440,13 @@ async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monke
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
-#: A fresh process recording one file twice under ``RECORD=1``: the first model creates it, the second is built ten
+#: A fresh process recording one file twice under ``THREETEARS_EVALS_RECORD=1``: the first model creates it, the second is built ten
 #: seconds later, as a second eval deriving the same model is, and the count of lines the file kept is printed.
 _RECORDS_A_NEW_FILE_TWICE: Final = """
 import asyncio, os, sys, time
 from pathlib import Path
-os.environ["RECORD"] = "1"
+from threetears.evals.kernel import RECORD_ENV
+os.environ[RECORD_ENV] = "1"
 from packages.evals.tests.test_providers_model import Scripted, chat, model
 path = Path(sys.argv[1])
 async def record() -> None:
@@ -1274,3 +1470,52 @@ def test_a_file_this_run_created_is_never_read_as_an_earlier_run_s(tmp_path: Pat
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "2", "the second model kept the first's line: the file is this run's"
+
+
+async def test_an_openai_compatible_endpoint_reads_its_own_request_facts_not_openai_s() -> None:
+    """The client keys a base_url's model per host, as every chat model ``threetears.models`` builds does: what is
+    declared of a model on OpenAI's own API says nothing of the same id on a gateway."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    no_temperature = DeclaredFacts(published=SettingFacts(accepts_temperature=False))
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            no_temperature if (provider, model_id) == ("openai", "keyed-m") else before(provider, model_id)
+        )
+    )
+    try:
+        gateway, direct = Scripted(chat()), Scripted(chat())
+        await model("keyed-m", gateway, base_url="https://gw.example/v1", temperature=0.3).generate(system="", user="x")
+        await model("keyed-m", direct, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert gateway.sent[0][2]["temperature"] == 0.3, "the gateway is told only what was declared of it"
+    assert "temperature" not in direct.sent[0][2], "OpenAI's own API is told what was declared of it"
+
+
+async def test_a_deployment_s_override_reaches_what_generate_sends_over_what_was_published() -> None:
+    """The client reads in the family's order: a deployment's override over what refusals taught over what the
+    provider published. Published says no temperature; the override says one is taken; the request carries it."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    declared = {
+        "overridden-m": DeclaredFacts(
+            override=SettingFacts(accepts_temperature=True), published=SettingFacts(accepts_temperature=False)
+        ),
+        "published-m": DeclaredFacts(published=SettingFacts(accepts_temperature=False)),
+    }
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            declared[model_id] if provider == "openai" and model_id in declared else before(provider, model_id)
+        )
+    )
+    try:
+        overridden, published = Scripted(chat()), Scripted(chat())
+        await model("overridden-m", overridden, provider="openai", temperature=0.3).generate(system="", user="x")
+        await model("published-m", published, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert overridden.sent[0][2]["temperature"] == 0.3, "the override wins over the published fact"
+    assert "temperature" not in published.sent[0][2], "with no override, the published fact holds"

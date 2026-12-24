@@ -248,6 +248,7 @@ class MigrationRunner:
             applied = await self._query_applied_versions(session)
             result = await self._apply_scope(session, MigrationScope.PLATFORM, target, applied)
             await _rebuild_unusable_indexes(session)
+            await _after_each_run(session, self._topological_sort(MigrationScope.PLATFORM), applied)
             await self._announce_run(session, began, result)
         return result
 
@@ -283,6 +284,7 @@ class MigrationRunner:
             applied = await self._query_applied_versions(session)
             result = await self._apply_scope(session, MigrationScope.AGENT, target, applied)
             await _rebuild_unusable_indexes(session)
+            await _after_each_run(session, self._topological_sort(MigrationScope.AGENT), applied)
             await self._announce_run(session, began, result)
         return result
 
@@ -532,6 +534,7 @@ class MigrationRunner:
             self._verify_ledger_identity([package], applied)
             count = await self._apply_package_pending(session, package, applied)
             await _rebuild_unusable_indexes(session)
+            await _after_each_run(session, [package], applied)
             await self._announce_run(session, began, count)
         return count
 
@@ -1103,6 +1106,30 @@ async def _rebuild_unusable_indexes(store: DataStore) -> None:
     schema = rows[0]["schema_name"] if rows else None
     if schema:
         await rebuild_unusable_indexes(_Fetching(store), [schema])
+
+
+async def _after_each_run(
+    store: DataStore, packages: list[PackageMigrations], applied: Mapping[tuple[int, str], str | None]
+) -> None:
+    """call each package's :meth:`~PackageMigrations.after_each_run` bodies, in order, for every package the run left
+    at its last migration, still under the run's DDL lock.
+
+    WHY only those: a run capped by ``target`` builds an older shape on purpose, and what a body reads may not exist
+    yet; the run that reaches the package's last migration reads the schema it will serve.
+
+    :param store: the run's locked store, bound to its schema
+    :ptype store: DataStore
+    :param packages: the run's packages, in the order it applied them
+    :ptype packages: list[PackageMigrations]
+    :param applied: every (version, package) the schema's ledger holds after the run
+    :ptype applied: Mapping[tuple[int, str], str | None]
+    :return: nothing
+    :rtype: None
+    """
+    for package in packages:
+        if all((version, package.name) in applied for version in package.versions):
+            for body in package.after_each_run_bodies:
+                await body(store)
 
 
 async def _clock(store: DataStore) -> datetime:

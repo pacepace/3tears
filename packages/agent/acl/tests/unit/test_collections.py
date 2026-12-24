@@ -149,7 +149,7 @@ class TestGroupCollectionPages:
 
     @pytest.mark.asyncio
     async def test_a_customers_page_is_by_name_with_a_cursor(self) -> None:
-        """one more row than the page keeps means a next page; the cursor reads past the page's last name."""
+        """one more row than the page keeps means a next page; the cursor reads past the page's last name and id."""
         customer_id = uuid7()
         rows = [_group_row(customer_id=customer_id, name=name) for name in ("A", "B", "C")]
         pool = AsyncMock()
@@ -162,15 +162,16 @@ class TestGroupCollectionPages:
         assert page.next_cursor is not None
         sql = pool.fetch.await_args.args[0]
         assert 't."row_scope" = $1 AND t."customer_id" = $2' in sql
-        # keyset_page orders by the name alone: the pinned columns are constants on every row
-        assert sql.endswith('ORDER BY t."name" ASC LIMIT 3'), sql
+        # by the name, a tie by the id (names may be labels: group_names_unique=False); the pinned columns are
+        # constants on every row
+        assert sql.endswith('ORDER BY t."name" ASC, t."group_id" ASC LIMIT 3'), sql
         assert pool.fetch.await_args.args[1:] == ("customer", customer_id)
 
         pool.fetch.return_value = rows[2:]
         last = await coll.page_by_customer(customer_id, limit=2, cursor=page.next_cursor)
         assert [e.name for e in last.entities] == ["C"]
         assert last.next_cursor is None
-        assert pool.fetch.await_args.args[-1] == "B"
+        assert pool.fetch.await_args.args[-2:] == ("B", str(rows[1]["group_id"]))
 
     @pytest.mark.asyncio
     async def test_every_group_pages_by_id(self) -> None:

@@ -23,15 +23,26 @@ end-of-archive marker without waiting for EOF, so that check failed every real r
 outside the process, "ignored the archive" and "consumed it and exited early" are the same
 observation. A caller that needs certainty for small archives must verify the restored database --
 which is what :mod:`threetears.backup.verify` is for.
+
+A program that cannot be started raises the spawn's own FileNotFoundError or PermissionError, its
+message naming the program and the PATH searched, because uvloop drops the filename and callers
+record only the message.
+
+No child is started with a password on its command line, which every process on the host can read
+(``ps``, ``/proc/<pid>/cmdline``) for as long as the dump or restore runs: a ``--dbname`` connection
+string's password is taken out of it and handed to the child as ``PGPASSWORD``, which libpq reads and
+only the child's own user can read (:func:`threetears.backup.conninfo.without_password`).
 """
 
 from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
+from threetears.backup.conninfo import without_password
 from threetears.observe import cancel_and_wait, contain, get_logger
 
 __all__ = [
@@ -65,6 +76,107 @@ class BackupToolError(RuntimeError):
         self.tool = tool
         self.returncode = returncode
         self.stderr = stderr
+
+
+def _cannot_start(program: str, exc: FileNotFoundError | PermissionError, env: Mapping[str, str] | None) -> str:
+    """Say which program could not be started, and where it was looked for.
+
+    uvloop raises the spawn's error with no filename, so without this the operator reads only
+    "[Errno 2] No such file or directory" and cannot tell which tool is missing. Only the program
+    and the PATH directories are named: the rest of ``env`` can hold a password.
+
+    :param program: the command that failed to start (argv[0])
+    :param exc: what the spawn raised
+    :param env: the child's environment, whose PATH the spawn searched; ``None`` is this process's
+    :return: the message
+    """
+    if os.sep in program:
+        # a path is run as given; PATH is never searched for it
+        path: str | None = None
+        found: str | None = program if os.path.exists(program) else None
+    else:
+        path = os.pathsep.join(os.get_exec_path(env))
+        found = shutil.which(program, path=path)
+    if isinstance(exc, PermissionError):
+        where = "" if path is None else f" (PATH: {path})"
+        return f"{program} cannot be executed: permission denied{where}"
+    if found is not None:
+        # the file is there, so ENOENT came from what it needs to start: a missing interpreter or loader
+        return f"{program} is at {found} but cannot start: its interpreter or loader is missing"
+    if path is None:
+        return f"{program} does not exist"
+    return f"{program} not found on PATH ({path})"
+
+
+_DBNAME = "--dbname"
+
+
+def _password_off_argv(argv: list[str], env: Mapping[str, str] | None) -> tuple[list[str], Mapping[str, str] | None]:
+    """``argv`` with the password out of each ``--dbname`` connection string, and ``env`` carrying it.
+
+    The password goes to the child as ``PGPASSWORD``, set over any the caller's environment holds: the
+    connection string's password was the one the tool used, since libpq reads a connection string's
+    password ahead of ``PGPASSWORD``. A command naming no password is returned as given.
+
+    :param argv: the command and its arguments
+    :ptype argv: list[str]
+    :param env: environment for the child; ``None`` inherits
+    :ptype env: Mapping[str, str] | None
+    :return: the command, and the child's environment
+    :rtype: tuple[list[str], Mapping[str, str] | None]
+    """
+    out = list(argv)  # function-local: the command as the child is started with it
+    password: str | None = None
+    for at, arg in enumerate(argv):
+        if arg == _DBNAME and at + 1 < len(argv):
+            out[at + 1], found = without_password(argv[at + 1])
+        elif arg.startswith(f"{_DBNAME}="):
+            dsn, found = without_password(arg.removeprefix(f"{_DBNAME}="))
+            out[at] = f"{_DBNAME}={dsn}"
+        else:
+            continue
+        password = found if found is not None else password
+    if password is None:
+        return argv, env
+    child = dict(env) if env is not None else dict(os.environ)
+    child["PGPASSWORD"] = password
+    return out, child
+
+
+async def _spawn(
+    argv: list[str],
+    *,
+    env: Mapping[str, str] | None,
+    stdin: int | None = None,
+    stdout: int | None = None,
+    stderr: int | None = None,
+) -> asyncio.subprocess.Process:
+    """Start ``argv`` in its own process group, naming the program when it cannot be started.
+
+    The error keeps its type (FileNotFoundError, PermissionError) so a caller that caught it before
+    still catches it; only the message changes, because callers record ``str(exc)``.
+
+    :param argv: the command and its arguments
+    :param env: environment for the child; ``None`` inherits
+    :param stdin: the child's stdin disposition; ``None`` inherits
+    :param stdout: the child's stdout disposition; ``None`` inherits
+    :param stderr: the child's stderr disposition; ``None`` inherits
+    :return: the started process
+    :raises FileNotFoundError: when the program, or what it needs to start, does not exist
+    :raises PermissionError: when the program exists but cannot be executed
+    """
+    argv, env = _password_off_argv(argv, env)
+    try:
+        return await asyncio.create_subprocess_exec(
+            *argv,
+            stdin=stdin,
+            stdout=stdout,
+            stderr=stderr,
+            env=dict(env) if env is not None else None,
+            start_new_session=True,  # own process group, so _kill can take down the whole tree
+        )
+    except (FileNotFoundError, PermissionError) as exc:
+        raise type(exc)(exc.errno, _cannot_start(argv[0], exc, env)) from exc
 
 
 async def _drain(stream: asyncio.StreamReader | None) -> bytes:
@@ -109,14 +221,10 @@ async def stream_stdout(
     :param env: environment for the child (e.g. ``PGPASSWORD``); ``None`` inherits.
     :param timeout: wall-clock ceiling in seconds; ``None`` disables it.
     :raises BackupToolError: when the command exits non-zero or exceeds ``timeout``.
+    :raises FileNotFoundError: when the program cannot be found; the message names it and the PATH searched.
+    :raises PermissionError: when the program exists but cannot be executed; the message names it.
     """
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
-        stdout=asyncio.subprocess.PIPE,
-        stderr=asyncio.subprocess.PIPE,
-        env=dict(env) if env is not None else None,
-        start_new_session=True,  # own process group, so _kill can take down the whole tree
-    )
+    proc = await _spawn(argv, env=env, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE)
     stderr_task = asyncio.ensure_future(_drain(proc.stderr))
     deadline = None if timeout is None else asyncio.get_running_loop().time() + timeout
     assert proc.stdout is not None
@@ -168,14 +276,15 @@ async def feed_stdin(
     :param env: environment for the child; ``None`` inherits.
     :param timeout: wall-clock ceiling in seconds; ``None`` disables it.
     :raises BackupToolError: when the command exits non-zero or exceeds ``timeout``.
+    :raises FileNotFoundError: when the program cannot be found; the message names it and the PATH searched.
+    :raises PermissionError: when the program exists but cannot be executed; the message names it.
     """
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
+    proc = await _spawn(
+        argv,
+        env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.DEVNULL,
         stderr=asyncio.subprocess.PIPE,
-        env=dict(env) if env is not None else None,
-        start_new_session=True,  # own process group, so _kill can take down the whole tree
     )
     stderr_task = asyncio.ensure_future(_drain(proc.stderr))
     pumped = False
@@ -231,14 +340,15 @@ async def pipe_through(
     :param timeout: wall-clock ceiling in seconds; ``None`` disables it.
     :raises BackupToolError: when the command exits non-zero, exceeds ``timeout``, or closes its
         stdin before ``source`` is fully written.
+    :raises FileNotFoundError: when the program cannot be found; the message names it and the PATH searched.
+    :raises PermissionError: when the program exists but cannot be executed; the message names it.
     """
-    proc = await asyncio.create_subprocess_exec(
-        *argv,
+    proc = await _spawn(
+        argv,
+        env=env,
         stdin=asyncio.subprocess.PIPE,
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
-        env=dict(env) if env is not None else None,
-        start_new_session=True,  # own process group, so _kill can take down the whole tree
     )
     stderr_task = asyncio.ensure_future(_drain(proc.stderr))
 

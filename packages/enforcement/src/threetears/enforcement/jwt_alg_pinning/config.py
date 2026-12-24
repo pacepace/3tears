@@ -93,4 +93,4 @@ class JwtAlgPinningConfig:
     repo_root: Path
     modules: tuple[PinnedModule, ...]
     banned_algorithms: frozenset[str] = DEFAULT_BANNED_ALGORITHMS
-    mode_env_var: str = "JWT_ALG_PINNING_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_JWT_ALG_PINNING_ENFORCEMENT_MODE"

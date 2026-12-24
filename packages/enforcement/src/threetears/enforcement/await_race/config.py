@@ -29,4 +29,4 @@ class AwaitRaceConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     non_serving_roots: tuple[Path, ...] = ()
-    mode_env_var: str = "AWAIT_RACE_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_AWAIT_RACE_ENFORCEMENT_MODE"

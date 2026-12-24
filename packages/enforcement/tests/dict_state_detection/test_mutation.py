@@ -135,7 +135,7 @@ class Owner:
 def test_the_runner_refuses_a_change_the_allowlist_names_and_tracks_a_named_debt(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo, root = _module(tmp_path, _OLD_FOLLOWER)
     (repo / "pyproject.toml").write_text('[project]\nname = "synthetic"\n')
     allowed = tuple(
@@ -362,7 +362,7 @@ class Reader:
 
 
 def test_the_runner_walks_widened_only_when_a_repo_opts_in(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo, root = _module(tmp_path, _PUBLIC_STORE)
     (repo / "pyproject.toml").write_text('[project]\nname = "synthetic"\n')
     run_dict_state_enforcement(DictStateConfig(repo_root=repo, src_roots=(root,), immutable_roots=(root,)))
@@ -519,7 +519,7 @@ def test_non_serving_roots_are_skipped_by_the_narrow_and_the_widened_walks(tmp_p
 
 
 def test_the_runner_honours_non_serving_roots_in_every_walk(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo, root, tooling = _two_modules(tmp_path)
     (repo / "src" / "pkg" / "mod.py").write_text("class Quiet:\n    def __init__(self):\n        self._x = ()\n")
     for widened in (False, True):

@@ -55,7 +55,9 @@ from threetears.evals.analysis.report.words import given_name
 from threetears.evals.analysis.report.parts.words import (
     ALL_PRICED_TEMPLATE,
     ARM_HEADERS,
+    AT_LEAST_COUNT_TEMPLATE,
     ARM_ROLE_WORDS,
+    REFERENCE_ROLE_WORD,
     ARMS_EYEBROW,
     ASPECT_HEADER_TEMPLATE,
     ARMS_TABLE_ORDER,
@@ -71,12 +73,12 @@ from threetears.evals.analysis.report.parts.words import (
     TOOL_SPEND_TEMPLATE,
     UPLIFT_NOT_COMPARABLE,
 )
-from threetears.evals.analysis.report_input import Aspect, Pricing, ReportInput
+from threetears.evals.analysis.report_input import Arm, Aspect, Pricing, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
 
-__all__ = ["arms_key", "arms_table", "pass_rate_cell"]
+__all__ = ["arms_key", "arms_table", "pass_rate_cell", "unanswered_calls_said"]
 
 
 def _said(figure: Figure | None, forms: PageForms, filters: tuple[str, ...] = ()) -> str | None:
@@ -84,20 +86,65 @@ def _said(figure: Figure | None, forms: PageForms, filters: tuple[str, ...] = ()
     return format_figure(figure, filters, forms=forms) if figure is not None else None
 
 
-def _unanswered_marks(arm: str, report_input: ReportInput, forms: PageForms, where: str = "") -> list[str]:
-    """How many of the arm's calls went unanswered, where any did: retried and lost together, else each kind a role
-    counted alone (the two together are not counted there). ``where`` is the keys' aspect prefix
-    (``aspects.<aspect>.``), empty for the lead aspect's."""
+def _unanswered_counts(arm: str, report_input: ReportInput, where: str) -> list[tuple[str, Figure]]:
+    """The arm's unanswered calls as counted: retried and lost together, else each kind a role counted alone (the two
+    together are not counted there), each with the words its count reads in; empty where no role counted them.
+    ``where`` is the keys' aspect prefix (``aspects.<aspect>.``), empty for the lead aspect's."""
     together = held_figure(f"{where}calls.unanswered.{arm}", report_input)
     if together is not None:
-        return [_calls(together, "unanswered", forms)] if together.value else []
+        return [("unanswered", together)]
     kinds = ((kind, held_figure(f"{where}calls.unanswered.{arm}.{kind}", report_input)) for kind in ("lost", "retried"))
-    return [_calls(held, f"{kind} unanswered", forms) for kind, held in kinds if held is not None and held.value]
+    return [(f"{kind} unanswered", held) for kind, held in kinds if held is not None]
 
 
-def _calls(figure: Figure, what: str, forms: PageForms) -> str:
-    """A count of calls in words: ``1 call unanswered``, ``3 calls unanswered``."""
-    return f"{format_figure(figure, forms=forms)} {'call' if figure.value == 1 else 'calls'} {what}"
+def _counted_in_part(arm: str, report_input: ReportInput, where: str) -> bool:
+    """Whether some of the arm's trials counted none of their calls in a role that counted unanswered ones
+    (``calls.unanswered.<arm>.uncounted``): each count is then a lower bound, read ``at least`` (the keys' rule)."""
+    uncounted = held_figure(f"{where}calls.unanswered.{arm}.uncounted", report_input)
+    return uncounted is not None and bool(uncounted.value)
+
+
+def _unanswered_marks(arm: str, report_input: ReportInput, forms: PageForms, where: str = "") -> list[str]:
+    """How many of the arm's calls went unanswered, where any did (:func:`_unanswered_counts`), each ``at least``
+    where some trials counted none."""
+    at_least = _counted_in_part(arm, report_input, where)
+    return [
+        _calls(held, what, forms, at_least=at_least)
+        for what, held in _unanswered_counts(arm, report_input, where)
+        if held.value
+    ]
+
+
+def unanswered_calls_said(arm: str, report_input: ReportInput, forms: PageForms, where: str = "") -> str | None:
+    """An arm's calls answered and unanswered, as a scoreboard's cell states them: the answered calls of the roles that
+    counted unanswered ones (``18 calls answered``), then its unanswered ones in the words the options table flags
+    them in (``8 calls unanswered``, else each kind a role counted alone), a zero included. Each count is its key's
+    (``calls.unanswered.<arm>`` and ``.calls``), never a sum of the roles' records, which hold no one number; a count
+    no role counted is left out, and an arm none counted is None (a dash). Where some trials counted none
+    (``.uncounted``), every count is a lower bound and reads so (``at least 18 calls answered``), as the options
+    table's flag does.
+
+    :param arm: The arm, by id.
+    :param report_input: The report input.
+    :param forms: The page's forms, which print each count.
+    :param where: The keys' aspect prefix (``aspects.<aspect>.``), empty for the input's own scoreboard.
+    :return: The counts in words, joined by ``; ``; None where no role counted any.
+    """
+    at_least = _counted_in_part(arm, report_input, where)
+    answered = held_figure(f"{where}calls.unanswered.{arm}.calls", report_input)
+    said = [_calls(answered, "answered", forms, at_least=at_least)] if answered is not None else []
+    said += [
+        _calls(held, what, forms, at_least=at_least) for what, held in _unanswered_counts(arm, report_input, where)
+    ]
+    return "; ".join(said) or None
+
+
+def _calls(figure: Figure, what: str, forms: PageForms, *, at_least: bool = False) -> str:
+    """A count of calls in words: ``1 call unanswered``, ``3 calls unanswered``; ``at least 3 calls unanswered`` where
+    the count is a lower bound (:data:`~threetears.evals.analysis.report.parts.words.AT_LEAST_COUNT_TEMPLATE`)."""
+    count = format_figure(figure, forms=forms)
+    said = AT_LEAST_COUNT_TEMPLATE.format(count=count) if at_least else count
+    return f"{said} {'call' if figure.value == 1 else 'calls'} {what}"
 
 
 def _chip(arm: ArmLook) -> TableCell:
@@ -133,16 +180,11 @@ def arms_table(
     """The arms table, a report document's options table (this module's account).
 
     :param report_input: The report input the document was written from.
-    :ptype report_input: ReportInput
     :param look: The page's look.
-    :ptype look: PageLook
     :param recommends: The arms the document recommends, by id; empty for no call.
-    :ptype recommends: Collection[str]
     :param forms: The page's forms (:meth:`~threetears.evals.analysis.report.forms.PageForms.of` over the same
         input), which state each arm's pass rate.
-    :ptype forms: PageForms
     :return: The table, a row per arm in the input's order.
-    :rtype: TableBlock
     :raises ValueError: The forms were built from another input.
     """
     forms = forms.checked(report_input)
@@ -170,7 +212,7 @@ def arms_table(
     for arm in report_input.arms:
         row = {
             "option": _option_cell(arm.id, look),
-            "role": TableCell(value=ARM_ROLE_WORDS[arm.role], flag=RECOMMENDED_MARK if arm.id in recommends else None),
+            "role": TableCell(value=_role_word(arm), flag=RECOMMENDED_MARK if arm.id in recommends else None),
         }
         if described:
             row[_RUNS] = TableCell(value=_runs(report_input, arm.id) or None)
@@ -361,16 +403,11 @@ def pass_rate_cell(report_input: ReportInput, arm: str, aspect: str | None = Non
     one, so the options, arms and full-results tables state one rate for an arm, in the pass rate's form on the page.
 
     :param report_input: The report input.
-    :ptype report_input: ReportInput
     :param arm: The arm, by id.
-    :ptype arm: str
     :param aspect: The aspect, by id (:func:`~threetears.evals.analysis.report_margins.aspect_board`); None for the
         lead aspect's, the input's own scoreboard.
-    :ptype aspect: str | None
     :param forms: The page's forms, which hold the pass rate's wherever a scoreboard counts passes.
-    :ptype forms: PageForms
     :return: The cell; a dash where neither the scoreboard nor, on the lead aspect, the figure states a rate.
-    :rtype: TableCell
     :raises ValueError: The forms were built from another input.
     """
     forms = forms.checked(report_input)
@@ -467,13 +504,9 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
     """The arms key (this module's account).
 
     :param report_input: The report input.
-    :ptype report_input: ReportInput
     :param look: The page's look.
-    :ptype look: PageLook
     :param forms: The page's forms, which state each arm's reasoning share.
-    :ptype forms: PageForms
     :return: The key, under code's eyebrow and takeaway.
-    :rtype: PageArmsKey
     :raises ValueError: The forms were built from another input.
     """
     forms = forms.checked(report_input)
@@ -494,7 +527,7 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
         reasoning = held_figure(f"reasoning_ratio.{arm.id}", report_input) if arm.reasoning_ratio is not None else None
         cells: dict[str, TableCell] = {
             "arm": _chip(look.arm(arm.id)),
-            "role": TableCell(value=ARM_ROLE_WORDS[arm.role]),
+            "role": TableCell(value=_role_word(arm)),
             "settings": TableCell(value=_settings(report_input, arm.id) or None),
             "served_model": TableCell(value=arm.served_model),
             "reasoning": TableCell(value=_said(reasoning, forms)),
@@ -511,3 +544,8 @@ def arms_key(report_input: ReportInput, look: PageLook, *, forms: PageForms) -> 
         total_rows=len(rows),
     )
     return PageArmsKey(eyebrow=ARMS_EYEBROW, takeaway=ARMS_TAKEAWAY, table=table)
+
+
+def _role_word(arm: Arm) -> str:
+    """An arm's role cell: an exploratory campaign's reference by that word, every other arm by its role's."""
+    return REFERENCE_ROLE_WORD if arm.reference else ARM_ROLE_WORDS[arm.role]

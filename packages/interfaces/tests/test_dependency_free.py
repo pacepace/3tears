@@ -16,6 +16,7 @@ import pytest
         "threetears.interfaces.access",
         "threetears.interfaces.media",
         "threetears.interfaces.keyed",
+        "threetears.interfaces.negotiation",
     ],
 )
 def test_importing_a_domain_loads_nothing_outside_the_stdlib(module: str) -> None:

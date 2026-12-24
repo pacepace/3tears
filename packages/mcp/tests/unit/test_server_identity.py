@@ -12,7 +12,7 @@ import contextlib
 from collections.abc import AsyncIterator
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx2
 import mcp
@@ -88,7 +88,10 @@ async def test_left_unset_the_version_is_empty_and_no_instructions_are_sent(loop
             assert client.instructions is None
 
 
-_PRINCIPALS = {"alice": uuid4(), "bob": uuid4()}
+_PRINCIPALS = {
+    "alice": UUID("46f7c3dd-98e4-5ef5-9a83-6d8d0d12dbdd"),
+    "bob": UUID("298565c1-5e7f-54da-ac22-f3891180aa8e"),
+}
 
 
 async def _resolve(token: str) -> Identity:

@@ -19,7 +19,7 @@ else, which is why they are enforced statically.
     reads as defensive tidying -- restores exactly the silent degradation the distinct type
     was introduced to prevent: the fleet runs with L2 off and nothing says so.
 
-Mode via ``L2_SCOPE_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling guards.
+Mode via ``THREETEARS_L2_SCOPE_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling guards.
 Exemptions live in ``_l2_scope_exemptions.txt`` and require a specific ``# rationale:`` line.
 Each file's findings are kept in the gitignored scan cache by its bytes (``file_facts``).
 """
@@ -48,7 +48,7 @@ from threetears.enforcement.common.scan_cache import facts_root, file_facts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EXEMPTIONS_PATH = _REPO_ROOT / "tests" / "enforcement" / "_l2_scope_exemptions.txt"
-_MODE_ENV_VAR = "L2_SCOPE_ENFORCEMENT_MODE"
+_MODE_ENV_VAR = "THREETEARS_L2_SCOPE_ENFORCEMENT_MODE"
 
 _SCOPE_PROVENANCE_CATEGORY = "l2_scope.derived_outside_the_helper"
 _BACKSTOP_SWALLOW_CATEGORY = "l2_scope.backstop_caught_with_kv_error"

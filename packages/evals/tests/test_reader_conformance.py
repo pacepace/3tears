@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.schema import EvalResult, EvalRun
+from threetears.evals.schema import REPLICATE, EvalResult, EvalRun
 from threetears.evals.kernel.host import HostProfile, Sweepable, SweepableRegistry
 from threetears.evals.schema import SweepableValue
 from threetears.evals.testing import (
@@ -239,3 +239,17 @@ def test_a_sweepable_declaration_is_what_the_kit_reads() -> None:
     names = {declared.name for declared in sample.profile.sweepables.declarations}
     assert any(name.startswith("extractor.") for name in names)
     assert all(isinstance(declared, Sweepable) for declared in sample.profile.sweepables.declarations)
+
+
+def test_a_run_set_up_again_conforms_on_a_kind_whose_contract_seats_no_replicate() -> None:
+    """The toy extractor's contract seats a short list, and no replicate: a launch sets it on every kind's rig, so a
+    host's sample holding a second set-up reads its replicate as a level, never as a stamp on a seat the kind lacks."""
+    sample = _sample()
+    run, results = sample.runs[0]
+    assert run.candidate_kind is not None and sample.profile.kind_contract(run.candidate_kind).seats is not None
+    again = run.model_copy(
+        update={"id": f"{run.id}-again", "apparatus_settings": {**run.apparatus_settings, REPLICATE: 2}}
+    )
+    case = next(c for c in READER_CONFORMANCE_CASES if c.name == "apparatus.blank_when_unseated")
+
+    case.run(replace(sample, runs=[*sample.runs, (again, results)]))

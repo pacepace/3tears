@@ -51,6 +51,7 @@ from typing import TYPE_CHECKING, Any, Final, NamedTuple, Protocol, runtime_chec
 from uuid import uuid7
 
 from nats.errors import ConnectionClosedError as _NatsConnectionClosedError
+from nats.errors import ConnectionDrainingError as _NatsConnectionDrainingError
 from nats.errors import Error as NatsError
 from nats.errors import MaxPayloadError as _NatsMaxPayloadError
 from nats.errors import NotJSMessageError
@@ -80,6 +81,7 @@ from threetears.nats.diagnostics import kv_grant_remedy, kv_timeout_remedy
 from threetears.nats._stream_listing import stream_subjects
 from threetears.nats._kv_markers import KV_OPERATION_HEADER, is_kv_removal
 from threetears.nats._publish import publish_bounded, run_bounded
+from threetears.nats._nats_py_internals import take_queued_messages
 from threetears.nats.errors import (
     ChangeLogKeyMovedError,
     ChangeLogUpdateRefusedError,
@@ -1569,10 +1571,9 @@ def _is_stream_temporarily_unavailable(exc: BaseException | None) -> bool:
 def _failure_remedy(exc: BaseException | None, *, full_name: str, answered: str, certain: bool = True) -> str:
     """the remedy for a KV call that failed, chosen by whether a missing grant can be its cause: the ONE owner.
 
-    Every site in this module that used to append the grant remedy to a failure reads it from here,
-    because the grant remedy was right for only one of three shapes and was being appended to all
-    three -- a NATS restart's ``stream is offline`` told the operator to grant a bucket the principal
-    already held:
+    Every site in this module that names a remedy for a failure reads it from here, because the grant
+    remedy is right for only one of three shapes -- given for a NATS restart's ``stream is offline``,
+    it tells the operator to grant a bucket the principal already holds:
 
     - **the stream is temporarily unavailable** (:func:`_is_stream_temporarily_unavailable`): the
       server answered, the condition ends on its own, and nothing needs granting;
@@ -1885,12 +1886,66 @@ class ReconnectSignal:
     while the connection was down is counted delivered and never sent again. A blip shorter than the consumer's
     inactivity threshold keeps the consumer, and its heartbeats resume, so the missed-heartbeat replacement never
     runs and the watcher would never hear of a key that changed -- or expired -- in the gap.
+
+    **It also knows every live watch, so a credential renewal can move them.** A renewal opens a successor connection
+    and retires the old one (:meth:`threetears.nats.NatsClient.renew_connection`). A watch's consumer pushes to an
+    inbox subscribed on one connection; left there, the watch would hear nothing from the old connection's drain
+    until it noticed the close, which nats-py reports only when its wait for a frame runs out -- up to three
+    heartbeats (about 14 s with the default heartbeat, at every renewal). So the renewal subscribes each watch's
+    inbox on the successor too (:meth:`move_watches_onto`), before it makes the successor current, and later moves
+    the watch onto it (:class:`KeyWatchMove`): the same consumer keeps delivering, to a listener on both connections
+    and then on the successor, and the watch takes each delivery once, by the consumer's delivery number.
     """
 
-    __slots__ = ("_next",)
+    __slots__ = ("_next", "_watches")
 
     def __init__(self) -> None:
         self._next: asyncio.Future[None] | None = None
+        #: the live watch consumers a renewal moves; replaced whole, so the renewal's walk never sees it change
+        self._watches: frozenset[_KeyWatchConsumer] = frozenset()
+
+    def watching(self, consumer: _KeyWatchConsumer) -> None:
+        """count ``consumer`` among the live watches a renewal moves.
+
+        :param consumer: a key watch's freshly created consumer
+        :ptype consumer: _KeyWatchConsumer
+        :return: nothing
+        :rtype: None
+        """
+        self._watches = self._watches | {consumer}
+
+    def unwatched(self, consumer: _KeyWatchConsumer) -> None:
+        """stop counting ``consumer``: its watch ended or replaced it.
+
+        :param consumer: the consumer being closed
+        :ptype consumer: _KeyWatchConsumer
+        :return: nothing
+        :rtype: None
+        """
+        self._watches = self._watches - {consumer}
+
+    async def move_watches_onto(self, connection: _NatsPyClient, moves: list[KeyWatchMove]) -> None:
+        """subscribe every live watch's inbox on a renewal's successor connection, recording each in ``moves``.
+
+        The first half of each move, made before the successor becomes current: from its ``SUB`` the consumer's
+        deliveries reach the successor as well as the old connection, so something is always listening. Each is
+        appended as it is made, so a subscribe that raises part way leaves ``moves`` naming every inbox the
+        renewal has to give up again.
+
+        :param connection: the successor nats-py connection
+        :ptype connection: nats.aio.client.Client
+        :param moves: where each subscribed watch is recorded, for :meth:`KeyWatchMove.move_to` or
+            :meth:`KeyWatchMove.give_up`
+        :ptype moves: list[KeyWatchMove]
+        :return: nothing
+        :rtype: None
+        :raises Exception: whatever subscribing on the successor raised
+        """
+        for consumer in self._watches:
+            # sender-posture: own-consumer -- each watch's own inbox, where an update counts only with its own ack reply
+            incoming = await consumer.subscribe_on(connection)
+            if incoming is not None:
+                moves.append(KeyWatchMove(consumer, incoming))
 
     def next_reconnect(self) -> asyncio.Future[None]:
         """the future the next reconnect resolves; every caller before it gets the same one.
@@ -1913,6 +1968,51 @@ class ReconnectSignal:
         pending, self._next = self._next, None
         if pending is not None and not pending.done():
             pending.set_result(None)
+
+
+class KeyWatchMove:
+    """one key watch's inbox, subscribed on a credential renewal's successor, to be moved there or given up.
+
+    Made by :meth:`ReconnectSignal.move_watches_onto`. The renewal calls :meth:`move_to` once the successor is
+    current, as it moves each plain subscription (``Subscription.move_to``), and :meth:`give_up` when it will not
+    complete.
+
+    :param consumer: the watch's consumer
+    :ptype consumer: _KeyWatchConsumer
+    :param incoming: its inbox's subscription on the successor
+    :ptype incoming: nats.aio.subscription.Subscription
+    """
+
+    __slots__ = ("_consumer", "_incoming")
+
+    def __init__(self, consumer: _KeyWatchConsumer, incoming: _NatsSubscription) -> None:
+        self._consumer = consumer
+        self._incoming = incoming
+
+    def move_to(self, *, hold: float) -> asyncio.Task[None]:
+        """move the watch onto the successor once ``hold`` is over, in the background.
+
+        The old inbox stays subscribed for ``hold`` -- the same hold a plain subscription's old half keeps in its
+        group -- so a delivery the server matched to the old connection alone, before the successor's interest
+        reached it, still lands there. Then the watch takes what the old inbox holds and reads the successor's from
+        there on (:meth:`_KeyWatchConsumer.move`).
+
+        :param hold: seconds the old inbox stays subscribed beside the successor's
+        :ptype hold: float
+        :return: the task; the renewal retires the old connection only after it
+        :rtype: asyncio.Task[None]
+        """
+        return asyncio.create_task(
+            self._consumer.move(self._incoming, hold=hold), name=f"nats-key-watch-handover:{self._consumer.name}"
+        )
+
+    async def give_up(self) -> None:
+        """drop the successor's inbox subscription of a renewal that will not complete; the watch reads on as it was.
+
+        :return: nothing
+        :rtype: None
+        """
+        await self._consumer.give_up(self._incoming)
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -2833,7 +2933,7 @@ class NatsKvBucket:
         lifetime is the marker's alone: a write that lands on the key before it lapses replaces it,
         and lives as long as that write asks. A stream that refuses the marker (no
         ``allow_msg_ttl``, or no rollups) gets the plain delete, under the same revision, and keeps
-        its marker, as before, and the refusal's code and description are logged.
+        its marker, and the refusal's code and description are logged.
 
         :param key: key to delete
         :ptype key: str
@@ -3511,11 +3611,31 @@ class NatsKvBucket:
         return AgedMarkerPurge(read=read, purged=purged, oldest_marker=oldest, next_sequence=sequence, done=done)
 
 
+@dataclasses.dataclass(frozen=True, slots=True)
+class _PendingMove:
+    """a renewal's move of one key watch, from :meth:`_KeyWatchConsumer.subscribe_on` until the watch switches.
+
+    :ivar incoming: the watch's inbox subscribed on the renewal's successor
+    :ivar due: the old inbox's hold is over, so the watch switches at its next chance (:meth:`_KeyWatchConsumer.move`)
+    """
+
+    incoming: _NatsSubscription
+    due: bool = False
+
+
 class _KeyWatchConsumer:
     """one named push consumer on one key, and the inbox subscription it delivers to.
 
     Built by :meth:`open` and consumed once by :meth:`updates`; :meth:`NatsKvBucket.watch_key`
     replaces it when it goes quiet.
+
+    **A credential renewal moves it rather than losing it.** One made with the client's :class:`ReconnectSignal` is
+    counted among its live watches, and a renewal subscribes its inbox on the successor connection too
+    (:meth:`subscribe_on`), then, once the old inbox's hold is over, has it take what the old inbox holds and read the
+    successor's from there on (:meth:`move`). While both are subscribed, the server pushes each delivery to both; the
+    consumer numbers its deliveries 1, 2, 3 ..., so a delivery numbered no later than the last one taken is the other
+    copy and is skipped, and one numbered past the next is a delivery neither inbox kept, which ends the consumer for
+    its replacement to catch up.
 
     :param subscription: the core subscription on the consumer's deliver inbox
     :ptype subscription: Any
@@ -3546,18 +3666,24 @@ class _KeyWatchConsumer:
     """
 
     __slots__ = (
+        "_carried",
         "_checked",
         "_client",
+        "_closed",
         "_delivered",
         "_ended_unsequenced",
         "_heartbeat",
         "_lost_delivery",
+        "_moved",
         "_name",
         "_pending",
+        "_pending_move",
         "_reconnected",
+        "_signal",
         "_stream",
         "_subject",
         "_subscription",
+        "_wake",
         "_window",
     )
 
@@ -3591,6 +3717,27 @@ class _KeyWatchConsumer:
         self._client = client
         self._pending = pending
         self._ended_unsequenced = False
+        # a renewal's move (:meth:`subscribe_on`, :meth:`move`): the move while it is pending (``None`` with none);
+        # what the old inbox still held when the watch moved, taken before anything the successor's holds; and
+        # whether the watch reads a subscription a move put it on, where copies arrive and are skipped
+        self._pending_move: _PendingMove | None = None
+        self._carried: tuple[Msg, ...] = ()
+        self._moved = False
+        self._closed = False
+        # resolved to wake :meth:`updates` while it waits on the inbox, so a move falling due is taken by the reader
+        # rather than under it; ``None`` while it is not waiting
+        self._wake: asyncio.Future[None] | None = None
+        # the client's signal this consumer is counted on, so a renewal moves it; ``None`` for none
+        self._signal: ReconnectSignal | None = None
+
+    @property
+    def name(self) -> str:
+        """the consumer's name.
+
+        :return: the name
+        :rtype: str
+        """
+        return self._name
 
     @property
     def ended_unsequenced(self) -> bool:
@@ -3643,7 +3790,7 @@ class _KeyWatchConsumer:
         A create the server answers with "stream not found" (``err_code`` 10059) is the bucket being
         absent -- a broker restart on memory storage, until the bucket's declarer creates it again --
         not a refused grant: it goes to ``absence``, which says so without a traceback. Every other
-        failure is logged as before, naming the grant to check.
+        failure is logged naming the grant to check, since an ungranted create blocks to its deadline.
 
         :param client: the connected wrapper client
         :ptype client: KvStreamClient
@@ -3755,6 +3902,10 @@ class _KeyWatchConsumer:
                 )
         if consumer is not None:
             absence.present()
+            if reconnects is not None:
+                # counted only once created: a renewal moves a consumer that exists
+                consumer._signal = reconnects
+                reconnects.watching(consumer)
             log.debug(
                 "key watch consumer created",
                 extra={"extra_data": {"subject": subject, "stream": stream, "consumer": name}},
@@ -3794,11 +3945,19 @@ class _KeyWatchConsumer:
                     raise TimeoutError
                 msg = await self._next_unless_reconnected(remaining)
             except _NatsConnectionClosedError as exc:
+                current = asyncio.current_task()
+                if current is not None and current.cancelling():
+                    # nats-py answers the cancel of a wait on a closed connection with ConnectionClosedError instead
+                    # of the cancellation (Subscription.next_msg). taken for the close, the watch would replace its
+                    # consumer and run on, and whoever cancelled it would wait on it forever
+                    raise asyncio.CancelledError from exc
                 if self._client.is_closed:
                     raise KvError(f"key watch on {self._subject} ended: the NATS connection is closed") from exc
-                # NOSILENT: the consumer's connection was retired by a credential renewal while the
-                # client lives on a successor; the caller replaces the consumer there, and the
-                # replacement redelivers the key's latest message.
+                # NOSILENT: the consumer's connection closed while the client lives on a successor -- a renewal
+                # retired it without moving this watch (a move of an earlier renewal still pending, or a renewal
+                # that could not subscribe the inbox on its successor). the caller replaces the consumer there, and
+                # the replacement's first delivery is the key's latest message, which the watch yields unless it is
+                # the one it last yielded.
                 log.info(
                     "key watch consumer %s on %s lost its connection to a credential renewal; replacing it",
                     self._name,
@@ -3855,6 +4014,9 @@ class _KeyWatchConsumer:
                         # nothing past its window meanwhile, as it should
                         last_heard = time.monotonic()
                     continue
+                if self._moved and self._heartbeat_shows_a_lost_delivery(headers):
+                    # the server sent a delivery before this heartbeat that neither inbox kept for the watch
+                    return
                 # proof of life, and nothing to yield
                 last_heard = time.monotonic()
                 continue
@@ -3893,11 +4055,14 @@ class _KeyWatchConsumer:
                 )
                 self._ended_unsequenced = True
                 return
-            if self._checked:
-                if delivery != self._delivered + 1:
-                    self._lost(f"delivery {delivery} came after {self._delivered}")
-                    return
-                self._delivered = delivery
+            if self._moved and delivery <= self._delivered:
+                # the other connection's copy of a delivery already taken: while a renewal's move overlaps the two
+                # inboxes, the consumer pushes each delivery to both
+                continue
+            if (self._checked or self._moved) and delivery != self._delivered + 1:
+                self._delivery_lost(f"delivery {delivery} came after {self._delivered}")
+                return
+            self._delivered = delivery
             yield self._update_of(
                 msg, key=key if key is not None else msg.subject[len(key_prefix) :], revision=revision
             )
@@ -3907,6 +4072,9 @@ class _KeyWatchConsumer:
 
         Waits on the reconnect itself beside the inbox, so a reconnect ends the wait at once -- not at the next
         heartbeat, and not after a timer. With no signal it is the inbox's ``next_msg`` alone.
+
+        A renewal's move that falls due meanwhile ends the wait too: the watch takes what the old inbox holds, then
+        reads the successor's (:meth:`_switch`), within the same ``timeout``.
 
         :param timeout: the most seconds to wait for a frame
         :ptype timeout: float
@@ -3919,20 +4087,167 @@ class _KeyWatchConsumer:
         if reconnected is None:
             msg: Msg = await self._subscription.next_msg(timeout=timeout)
             return msg
-        if reconnected.done():
-            return None
+        deadline = time.monotonic() + timeout
+        frame: Msg | None = None
+        while frame is None and not reconnected.done():
+            if self._pending_move is not None and self._pending_move.due:
+                await self._drop_moved_from(self._switch())
+            if self._carried:
+                frame, self._carried = self._carried[0], self._carried[1:]
+            else:
+                frame = await self._next_or_woken(max(deadline - time.monotonic(), 0.0), reconnected)
+        return frame
+
+    async def _next_or_woken(self, timeout: float, reconnected: asyncio.Future[None]) -> Msg | None:
+        """the inbox's next frame, or ``None`` when the reconnect or a renewal's move ended the wait first.
+
+        :param timeout: the most seconds to wait for a frame
+        :ptype timeout: float
+        :param reconnected: resolved at the client's next reconnect
+        :ptype reconnected: asyncio.Future[None]
+        :return: the frame, or ``None`` when woken without one
+        :rtype: Msg | None
+        :raises TimeoutError: when no frame arrived within ``timeout``
+        :raises nats.errors.ConnectionClosedError: when the consumer's connection closed
+        """
         # one task a frame: a watch hears a few frames a heartbeat, so this is never a hot path
         receiving = asyncio.create_task(self._subscription.next_msg(timeout=timeout))
+        wake: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+        self._wake = wake
+        waited: set[asyncio.Future[Any]] = {receiving, reconnected, wake}
         try:
-            waited: set[asyncio.Future[Any]] = {receiving, reconnected}
             await asyncio.wait(waited, return_when=asyncio.FIRST_COMPLETED)
         finally:
+            self._wake = None
+            if not wake.done():
+                wake.cancel()
             if not receiving.done():
                 await cancel_and_wait(receiving)
+        frame: Msg | None = None
         if receiving.done() and not receiving.cancelled():
-            # a frame that arrived with the reconnect is still this consumer's: yielded, and the next wait ends it
-            return receiving.result()
-        return None
+            # a frame that arrived with the reconnect, or the move, is still this consumer's: taken first
+            frame = receiving.result()
+        return frame
+
+    async def subscribe_on(self, connection: _NatsPyClient) -> _NatsSubscription | None:
+        """subscribe this consumer's inbox on a renewal's successor connection, beside the one it reads.
+
+        The first half of a move (:class:`KeyWatchMove`). From the server's processing of this ``SUB`` the consumer
+        pushes each delivery to both inboxes; the watch keeps reading the old one until :meth:`move`. Nothing is
+        subscribed for a consumer that is closed, or whose move from an earlier renewal is still pending: that
+        renewal's connection is the one its watch moves to, and once that one is retired the watch notices the close
+        and is replaced.
+
+        :param connection: the successor nats-py connection
+        :ptype connection: nats.aio.client.Client
+        :return: the inbox's subscription there, or ``None`` when none was made
+        :rtype: nats.aio.subscription.Subscription | None
+        """
+        if self._closed or self._pending_move is not None:
+            return None
+        # sender-posture: own-consumer -- the same inbox as the one it reads; an update counts only with its own ack
+        incoming: _NatsSubscription | None = await connection.subscribe(self._subscription.subject)
+        if self._closed and incoming is not None:
+            # closed while subscribing: nothing will read it
+            await _drop_subscription(incoming, subject=self._subject)
+            incoming = None
+        if incoming is not None:
+            self._pending_move = _PendingMove(incoming)
+        return incoming
+
+    async def move(self, incoming: _NatsSubscription, *, hold: float) -> None:
+        """after ``hold``, move the watch onto the inbox :meth:`subscribe_on` made, and drop the old one.
+
+        A watch waiting for its next frame is woken and moves itself, so it takes nothing out of turn; one that is
+        not waiting -- its caller is busy with the last update -- is moved here, so the old inbox is emptied and
+        dropped before its connection drains, however long the caller takes. Never raises.
+
+        :param incoming: the inbox's subscription on the successor
+        :ptype incoming: nats.aio.subscription.Subscription
+        :param hold: seconds the old inbox stays subscribed beside the successor's first
+        :ptype hold: float
+        :return: nothing
+        :rtype: None
+        """
+        await asyncio.sleep(hold)
+        pending = self._pending_move
+        if pending is None or pending.incoming is not incoming or pending.due:
+            # dropped meanwhile: the watch was closed, or the renewal gave it up
+            return
+        self._pending_move = dataclasses.replace(pending, due=True)
+        wake = self._wake
+        if wake is not None and not wake.done():
+            wake.set_result(None)
+        elif wake is None:
+            await self._drop_moved_from(self._switch())
+
+    async def give_up(self, incoming: _NatsSubscription) -> None:
+        """drop the successor's inbox of a renewal that will not complete; the watch reads on where it was.
+
+        :param incoming: the inbox's subscription on the abandoned successor
+        :ptype incoming: nats.aio.subscription.Subscription
+        :return: nothing
+        :rtype: None
+        """
+        if self._pending_move is None or self._pending_move.incoming is not incoming:
+            # already dropped, by the watch's close
+            return
+        self._pending_move = None
+        await _drop_subscription(incoming, subject=self._subject)
+
+    def _switch(self) -> _NatsSubscription | None:
+        """read the successor's inbox from here on, taking first what the old one holds; no await, so nothing reads
+        either inbox in between.
+
+        :return: the old inbox's subscription, for :meth:`_drop_moved_from`; ``None`` when there was no move to take
+        :rtype: nats.aio.subscription.Subscription | None
+        """
+        pending, previous = self._pending_move, self._subscription
+        self._pending_move = None
+        moved_from: _NatsSubscription | None = None
+        if pending is not None:
+            # the deliveries the old inbox already holds come before any the successor's holds that are not copies
+            self._carried = (*self._carried, *take_queued_messages(previous))
+            self._subscription = pending.incoming
+            self._moved = True
+            moved_from = previous
+        return moved_from
+
+    async def _drop_moved_from(self, previous: _NatsSubscription | None) -> None:
+        """drop the inbox a move left; what still arrives there is a copy of what the successor's receives.
+
+        :param previous: the old inbox's subscription, or ``None`` for none
+        :ptype previous: nats.aio.subscription.Subscription | None
+        :return: nothing
+        :rtype: None
+        """
+        if previous is None:
+            return
+        log.debug(
+            "key watch consumer %s on %s moved to the renewal's successor connection",
+            self._name,
+            self._subject,
+            extra={"extra_data": {"subject": self._subject, "consumer": self._name, "carried": len(self._carried)}},
+        )
+        await _drop_subscription(previous, subject=self._subject)
+
+    def _lost_across_move(self, how: str) -> None:
+        """log a delivery neither inbox kept across a renewal's move; the caller replaces the consumer, and the
+        replacement's first delivery is the key's latest message.
+
+        :param how: what showed it
+        :ptype how: str
+        :return: nothing
+        :rtype: None
+        """
+        log.info(
+            "key watch consumer %s on %s lost a delivery across a credential renewal's move (%s); replacing it to "
+            "catch up",
+            self._name,
+            self._subject,
+            how,
+            extra={"extra_data": {"subject": self._subject, "consumer": self._name}},
+        )
 
     async def _checked_control(self, msg: Msg, headers: Mapping[str, str]) -> bool:
         """take one status-100 frame on a checked read's inbox: answer a flow control request (or the one a heartbeat
@@ -3956,18 +4271,40 @@ class _KeyWatchConsumer:
         stalled = headers.get(Header.CONSUMER_STALLED)
         if stalled and not await self._answer_flow_control(stalled):
             return False
-        # the server sends a heartbeat after the deliveries before it, on the same inbox (nats-server v2.14.2
-        # consumer.go sendIdleHeartbeat): one naming a later delivery than the last one taken is a delivery lost (a
-        # slow-consumer cut, a reconnect)
-        last = headers.get(Header.LAST_CONSUMER)
-        try:
-            sent = int(last) if last else 0
-        except ValueError:
-            sent = 0
-        if sent > self._delivered:
-            self._lost(f"the server sent delivery {sent}, the last taken is {self._delivered}")
+        return not self._heartbeat_shows_a_lost_delivery(headers)
+
+    def _heartbeat_shows_a_lost_delivery(self, headers: Mapping[str, str]) -> bool:
+        """whether a heartbeat names a later delivery than the last one taken; one that does ends the consumer.
+
+        The server sends a heartbeat after the deliveries before it, on the same inbox (nats-server v2.14.2
+        consumer.go sendIdleHeartbeat), so a later delivery it names is one that never arrived (a slow-consumer cut,
+        a reconnect, a delivery neither inbox of a move kept). Asked only where deliveries are numbered without a
+        gap: a checked read, and a watch a move put on its successor.
+
+        :param headers: the heartbeat's headers
+        :ptype headers: Mapping[str, str]
+        :return: ``True`` when a delivery was lost, which :meth:`_delivery_lost` has recorded
+        :rtype: bool
+        """
+        sent = _last_consumer_delivery(headers)
+        if sent <= self._delivered:
             return False
+        self._delivery_lost(f"the server sent delivery {sent}, the last taken is {self._delivered}")
         return True
+
+    def _delivery_lost(self, how: str) -> None:
+        """a delivery the consumer numbered and the watch never took: a checked read fails (:meth:`_lost`), and a
+        moved watch is replaced (:meth:`_lost_across_move`).
+
+        :param how: what showed it
+        :ptype how: str
+        :return: nothing
+        :rtype: None
+        """
+        if self._checked:
+            self._lost(how)
+        else:
+            self._lost_across_move(how)
 
     async def _answer_flow_control(self, reply: str) -> bool:
         """answer the flow control request ``reply`` names, when it is this consumer's own.
@@ -4051,11 +4388,20 @@ class _KeyWatchConsumer:
         return KvKeyUpdate(key=key, value=None if removed else bytes(msg.data), revision=revision)
 
     async def close(self) -> None:
-        """drop the inbox subscription; the server reaps the consumer after its inactivity threshold.
+        """drop the inbox subscription, and a renewal's subscription of it on a successor; the server reaps the
+        consumer after its inactivity threshold.
 
         :return: nothing
         :rtype: None
         """
+        # closed FIRST: a renewal subscribing or moving this consumer checks it, and must not leave a subscription on
+        # a successor for a consumer nothing reads
+        self._closed = True
+        if self._signal is not None:
+            self._signal.unwatched(self)
+        pending, self._pending_move = self._pending_move, None
+        if pending is not None:
+            await _drop_subscription(pending.incoming, subject=self._subject)
         await _drop_subscription(self._subscription, subject=self._subject)
 
 
@@ -4147,6 +4493,22 @@ class _StreamAbsence:
         self._warned = False
 
 
+def _last_consumer_delivery(headers: Mapping[str, str]) -> int:
+    """the last delivery a consumer's heartbeat says it sent (``Nats-Last-Consumer``); ``0`` when it names none.
+
+    :param headers: the heartbeat's headers
+    :ptype headers: Mapping[str, str]
+    :return: the delivery number
+    :rtype: int
+    """
+    last = headers.get(Header.LAST_CONSUMER)
+    try:
+        sent = int(last) if last else 0
+    except ValueError:
+        sent = 0
+    return sent
+
+
 async def _pause_after_unsequenced(
     consumer: _KeyWatchConsumer, unsequenced: int, *, retry: timedelta, subject: str
 ) -> int:
@@ -4176,8 +4538,19 @@ async def _pause_after_unsequenced(
     return unsequenced
 
 
+#: what nats-py raises for an unsubscribe on a connection that closed or is draining: either way the server keeps
+#: no interest in the subscription for long, so :func:`_drop_subscription` counts it dropped
+_CONNECTION_GOING_AWAY: Final = (_NatsConnectionClosedError, _NatsConnectionDrainingError)
+
+
 async def _drop_subscription(subscription: _NatsSubscription, *, subject: str) -> None:
     """unsubscribe a key watch's inbox, logging rather than raising a failure.
+
+    An inbox on a connection that is already closed, or draining, is as good as dropped: the server forgot every
+    subscription of a closed connection with it, and a drain unsubscribes each one itself. nats-py refuses the
+    unsubscribe of either (``ConnectionClosedError``, ``ConnectionDrainingError``), so that refusal is the drop done,
+    said at DEBUG. It is how the inbox of a consumer whose connection a credential renewal retired ends. Any other
+    failure is contained, so an operator sees it.
 
     :param subscription: the core subscription on the deliver inbox
     :ptype subscription: _NatsSubscription
@@ -4188,6 +4561,14 @@ async def _drop_subscription(subscription: _NatsSubscription, *, subject: str) -
     """
     try:
         await subscription.unsubscribe()
+    # NOSILENT: logged at DEBUG; nothing is left to drop on a connection that closed or is draining
+    except _CONNECTION_GOING_AWAY as exc:
+        log.debug(
+            "key watch inbox on %s already closed with its connection (%s); nothing left to unsubscribe",
+            subject,
+            exc,
+            extra={"extra_data": {"subject": subject, "error": str(exc)}},
+        )
     # NOSILENT: logged; the consumer behind it is reaped by the server once nothing listens
     except Exception as exc:  # noqa: BLE001 -- teardown continues regardless
         contain(exc, log=log, what=f"key watch unsubscribe on {subject} failed: {exc}")
@@ -4970,7 +5351,7 @@ class NatsChangeLog:
         :ptype keep: bool
         :param expected_last: the sequence of the key's last record the log must hold for the append to land (``0``:
             none), sent as ``Nats-Expected-Last-Subject-Sequence``; the server compares it against the key's subject
-            alone and stores nothing when it differs. ``None`` sends no expectation (as before)
+            alone and stores nothing when it differs. ``None`` sends no expectation
         :ptype expected_last: int | None
         :return: the record's sequence
         :rtype: int

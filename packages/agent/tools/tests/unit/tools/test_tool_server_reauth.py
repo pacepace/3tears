@@ -25,7 +25,7 @@ import pytest
 from threetears.agent.tools.server import ToolServer
 from threetears.nats import SYNC_REPLY_BUDGET_SECONDS
 
-_TTL_ENV = "FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS"
+_TTL_ENV = "THREETEARS_NATS_USER_JWT_TTL_SECONDS"
 
 
 def _callout_pod() -> ToolServer:

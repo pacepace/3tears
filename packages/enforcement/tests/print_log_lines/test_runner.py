@@ -30,7 +30,7 @@ def test_the_defaults_scope_to_3tears_with_a_floor_of_one(tmp_path: Path) -> Non
     assert config.scope_import_roots == ("threetears",)
     assert config.minimum_scoped_modules == 1
     assert config.line_marker == "# print-log: ok"
-    assert config.mode_env_var == "PRINT_LOG_LINES_ENFORCEMENT_MODE"
+    assert config.mode_env_var == "THREETEARS_PRINT_LOG_LINES_ENFORCEMENT_MODE"
 
 
 def test_an_unknown_walker_is_refused(tmp_path: Path) -> None:

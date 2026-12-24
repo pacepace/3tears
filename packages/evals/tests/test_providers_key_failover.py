@@ -1,4 +1,4 @@
-"""A provider key whose credit is spent fails over to the next key ``<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
+"""A provider key whose credit is spent fails over to the next key ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
 
 Every test sends through ``httpx.MockTransport``, answering by the key each request carries, so which key a call went
 out on is read off the request itself. Each test's keys are fresh values: a key spent in one test is spent for the
@@ -14,6 +14,7 @@ import logging
 import types
 import uuid
 from collections.abc import Mapping
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
 
@@ -22,12 +23,14 @@ import pytest
 
 from threetears.evals.providers import Catalogue, DeclinedRetry, Model, ProviderError, describe_failure
 from threetears.evals.providers.failures import error_from_response
+from threetears.evals.providers.wire import fallback_list_variable
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.schema import TurnMessage, TurnToolSpec
 
 PRIMARY: Final = "ANTHROPIC_API_KEY"
 LUMENS: Final = "ANTHROPIC_API_KEY_LUMENS"
 THIRD: Final = "ANTHROPIC_API_KEY_3"
-FALLBACKS: Final = "ANTHROPIC_API_KEY_FALLBACKS"
+FALLBACKS: Final = fallback_list_variable("ANTHROPIC_API_KEY")
 
 #: Anthropic's answer when an account's prepaid credit is spent: a 400, not a 402.
 CREDIT_SPENT: Final = (
@@ -133,7 +136,7 @@ async def test_a_spent_key_fails_over_to_the_next_and_the_same_request_is_resent
     assert server.keys == [key[PRIMARY], key[LUMENS]]
     assert server.sent[0][1] == server.sent[1][1], "the refused request is resent unchanged"
     [switch] = switches(caplog)
-    assert PRIMARY in switch and LUMENS in switch
+    assert PRIMARY in switch and LUMENS in switch and f"listed={FALLBACKS}" in switch
     assert all(value not in caplog.text for value in key.values()), "a log line names variables, never a key"
 
 
@@ -268,7 +271,7 @@ async def test_a_tool_turn_fails_over_as_a_completion_does(monkeypatch: pytest.M
 
 async def test_no_key_and_no_variable_name_enters_a_recording(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     key = keys(monkeypatch, PRIMARY, LUMENS)
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     server = KeyedServer({key[PRIMARY]: CREDIT_SPENT, key[LUMENS]: reply("recorded")})
     completions, turns = tmp_path / "completions.jsonl", tmp_path / "turns.jsonl"
     model = opus(server, recording=completions, turn_recording=turns)
@@ -323,7 +326,7 @@ def chain(monkeypatch: pytest.MonkeyPatch, primary: str, fallback: str) -> dict[
     values = {name: f"sk-{name.lower()}-{uuid.uuid4().hex}" for name in (primary, fallback)}
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv(f"{primary}_FALLBACKS", fallback)
+    monkeypatch.setenv(fallback_list_variable(primary), fallback)
     return values
 
 
@@ -338,6 +341,32 @@ async def test_openrouters_402_out_of_credit_fails_over(monkeypatch: pytest.Monk
     assert server.keys == [key["OPENROUTER_API_KEY"], key["OPENROUTER_API_KEY_SPARE"]]
 
 
+async def test_openrouters_403_for_the_keys_own_spent_limit_fails_over(monkeypatch: pytest.MonkeyPatch) -> None:
+    key = chain(monkeypatch, "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_SPARE")
+    spent = (403, router_budget("openrouter_key_limit"))
+    server = KeyedServer({key["OPENROUTER_API_KEY"]: spent, key["OPENROUTER_API_KEY_SPARE"]: chat("on the spare")})
+
+    completion = await routed("deepseek/deepseek-v4-flash", server).generate(system="Be brief.", user="Hi.")
+
+    assert completion.content == "on the spare"
+    assert server.keys == [key["OPENROUTER_API_KEY"], key["OPENROUTER_API_KEY_SPARE"]]
+
+
+@pytest.mark.parametrize("limit_source", ["openrouter_workspace_budget", "openrouter_guardrail_budget", "unnamed"])
+async def test_openrouters_403_for_a_budget_every_key_shares_never_fails_over(
+    monkeypatch: pytest.MonkeyPatch, limit_source: str
+) -> None:
+    key = chain(monkeypatch, "OPENROUTER_API_KEY", "OPENROUTER_API_KEY_SPARE")
+    spent = (403, router_budget(limit_source))
+    server = KeyedServer({key["OPENROUTER_API_KEY"]: spent, key["OPENROUTER_API_KEY_SPARE"]: chat()})
+
+    with pytest.raises(ProviderError) as raised:
+        await routed("deepseek/deepseek-v4-flash", server).generate(system="Be brief.", user="Hi.")
+
+    assert (raised.value.owner, raised.value.resets_at) == ("account", datetime(2026, 10, 12, tzinfo=UTC))
+    assert server.keys == [key["OPENROUTER_API_KEY"]]
+
+
 async def test_openais_insufficient_quota_never_fails_over(monkeypatch: pytest.MonkeyPatch) -> None:
     key = chain(monkeypatch, "OPENAI_API_KEY", "OPENAI_API_KEY_SPARE")
     quota = (429, {"error": {"code": "insufficient_quota", "message": "You exceeded your current quota."}})
@@ -350,6 +379,17 @@ async def test_openais_insufficient_quota_never_fails_over(monkeypatch: pytest.M
     assert server.keys == [key["OPENAI_API_KEY"]]
 
 
+def router_budget(limit_source: str) -> dict[str, Any]:
+    """OpenRouter's 403 for a spent budget, as its errors page shows one, naming ``limit_source``."""
+    return {
+        "error": {
+            "code": 403,
+            "message": "Budget limit exceeded (weekly limit). $52.00 of $50.00 used; resets 2026-10-12T00:00:00.000Z.",
+            "metadata": {"limit_source": limit_source, "resets_at": "2026-10-12T00:00:00.000Z"},
+        }
+    }
+
+
 @pytest.mark.parametrize(
     ("provider", "status", "body", "spent"),
     [
@@ -360,6 +400,12 @@ async def test_openais_insufficient_quota_never_fails_over(monkeypatch: pytest.M
         ("openrouter", 400, {"error": {"message": "Your credit balance is too low"}}, False),
         ("anthropic", 401, {"error": {"type": "authentication_error", "message": "invalid x-api-key"}}, False),
         ("anthropic", 403, {"error": {"type": "permission_error", "message": "not allowed"}}, False),
+        # OpenRouter's spent budget (a 403): the key's own limit is that key's, so another key may serve the call; a
+        # guardrail's or a workspace's budget, or a source the errors page does not name, is every key's.
+        ("openrouter", 403, router_budget("openrouter_key_limit"), True),
+        ("openrouter", 403, router_budget("openrouter_workspace_budget"), False),
+        ("openrouter", 403, router_budget("openrouter_guardrail_budget"), False),
+        ("openrouter", 403, router_budget("openrouter_some_new_budget"), False),
         ("openai", 429, {"error": {"code": "insufficient_quota", "message": "You exceeded your quota."}}, False),
         ("openrouter", 429, {"error": {"message": "Rate limit exceeded"}}, False),
         ("anthropic", 529, {"error": {"type": "overloaded_error", "message": "Overloaded"}}, False),

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-agent-audit"
-version = "0.100.1"
+version = "0.101.0"
 description = "unified audit envelope, fire-and-forget publish helper, and the audit erasure rule and hub anonymization request for the 3tears platform"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -25,13 +25,19 @@ classifiers = [
 dependencies = [
     # the persister stores ``details`` through threetears.core.serialization.to_stored_json, the
     # one stored form of a datetime every storage tier writes
-    "3tears[security]>=0.100.0,<0.101.0",
+    "3tears[security]>=0.101.0,<0.102.0",
     # [client]: this package uses the NATS client at runtime, and nats-py is an
     # extra of 3tears-nats so an L1-SQLite-only consumer is not forced to build it.
-    "3tears-nats[client]>=0.100.0,<0.101.0",
-    "3tears-observe>=0.100.0,<0.101.0",
+    "3tears-nats[client]>=0.101.0,<0.102.0",
+    "3tears-observe>=0.101.0,<0.102.0",
     "pydantic>=2.0",
 ]
+
+[project.optional-dependencies]
+# threetears.agent.audit.l3_tables imports SQLAlchemy, and this extra is where the package declares it: the
+# declared-imports gate wants every import declared, and the package's pinned dependency floor keeps it off the hard
+# list. It installs nothing more: 3tears itself requires SQLAlchemy. Nothing needs to ask for it; metallm does.
+tables = ["sqlalchemy"]
 
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"

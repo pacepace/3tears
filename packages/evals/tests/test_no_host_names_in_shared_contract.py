@@ -195,8 +195,21 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "schema/campaign_upgrade.py",
     # The one rule naming an aspect after its campaign's behavior, which every site that does so calls.
     "schema/aspect_label.py",
+    # The blind read's stored shapes: a draw, a sheet, answers and what a close found. No host is named.
+    "schema/blind_read.py",
+    "schema/claim_read.py",
+    # A schedule and its slots' records: a launch re-run unattended, which a host fills. No host is named.
+    "schema/schedule.py",
     # The one function reading a lever id as words, which every surface naming a lever calls.
     "schema/lever_words.py",
+    # A case's reference key, which a host fills, and the case material a judge reads it as. No host is named.
+    "schema/reference.py",
+    # The segments a candidate's text is cut into for claims grading: engine vocabulary every host fills.
+    "schema/claims.py",
+    # The web search port claims grading's web check sends its queries to: a page and a search, named by no host.
+    "schema/web_search.py",
+    "kernel/reference.py",
+    "kernel/seeded_draw.py",
     "kernel/declaration.py",
     "kernel/eval_scope.py",
     # The measure names one result carries, read off the result model, below the declaration and the host profile.
@@ -207,6 +220,8 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "kernel/chart_query.py",
     # The snapshot every analyst tool reads: one report input frozen whole, in the engine's vocabulary.
     "kernel/report_snapshot.py",
+    # How a document too large for one row is stored: a head and its parts, in the engine's vocabulary.
+    "kernel/stored_parts.py",
     # The report document the analyst writes from a snapshot, and its stored form: the engine's vocabulary too.
     "kernel/report_doc.py",
     "kernel/analyst_gap.py",
@@ -230,6 +245,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "schema/subject.py",
     "schema/external_spend.py",
     "schema/traces.py",
+    "schema/call_inputs.py",
+    # The clock and id source a host hands the engine: the engine's own vocabulary.
+    "schema/stamps.py",
     # Which stored documents are kept and how an old one is upgraded: the engine's own version policy.
     "schema/versioning.py",
     "analysis/bundle/assemble.py",
@@ -265,6 +283,10 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     "kernel/errors.py",
     # The spend ledger a runner call's model calls are counted in: the engine's own usage vocabulary.
     "kernel/runner_spend.py",
+    # The set grader and the model step that lists a prose answer's entities: engine vocabulary for grading any
+    # named set against a case's key, so a host noun here would reach every host's set measures.
+    "kernel/set_grade.py",
+    "kernel/entity_extraction.py",
     # Where an eval file's relative paths resolve while `python -m threetears.evals FILE` loads it:
     # the engine's own loading vocabulary, read by Eval, Model, World, Judge and Log alike.
     "kernel/eval_file.py",
@@ -383,10 +405,14 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # Which of a result's judged dims failed, and how a re-judge's outcomes land on it: pure
     # functions over eval models and the judge's outcome type, with the I/O left to the service.
     "run/rejudge.py",
+    # The per-result guard one re-grade of a result holds while it applies: a store document, its lease and the
+    # conditional writes that take, renew and release it, named in the engine's own words.
+    "run/guarded_regrade.py",
     # The re-grade that re-grades a stored result's checks from what its cell stored, through the run's own grading
     # function, and asks its failed judged dims again through the re-judge. It reads no kind's trace shape, so a host
     # noun here would be one kind's replay written back into the engine.
     "run/regrade.py",
+    "run/remeasure.py",
     "schema/store_port.py",
     # The curation family, the variation generator and the job manager moved off
     # _HOST_COUPLED_MODULES when the runtime tier's host-named partition became `scope_id`: that
@@ -401,6 +427,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # and stores a rating, in the engine's own words. Shared contract from the day it existed, and
     # scanned because the noun that would most plausibly arrive here is a host's name for its people.
     "run/ratings.py",
+    # A model reading a blind read's sheet, one call per item: the sheet's content and nothing of a host's, so the
+    # engine's own words from the day it existed.
+    "run/blind_review.py",
     # What a result scored, what a set of results scored together, and whether a run's loop
     # delivered the matrix it promised. It carries `CellSummary` with it — the bounded per-cell
     # record `summarize_completeness` counts. Shared contract from the day it existed rather than
@@ -427,6 +456,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # is what every host's kind is written against, so a host noun here would be one host's
     # candidate shape written into every host's contract.
     "kernel/cassettes.py",
+    # The recording switch every shipped recorder asks (``THREETEARS_EVALS_RECORD``): the engine's own setting,
+    # read the same for every host, so it names none.
+    "kernel/record_switch.py",
     # The safe-edit protocol for a run document, and the two-method port it composes. It moved
     # out of `storage.py` because the policy names no backend, no tier and no host — `EvalStorage`
     # is one implementation of the two methods it drives and a test double is another — while
@@ -505,6 +537,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # listing order, so a host noun here would be one host's codec written into every host's paging.
     "kernel/list_pages.py",
     "schema/job_lease.py",
+    "schema/regrade_guard.py",
+    # The shared reading states: the engine's own closed sets, which every layer holds.
+    "schema/reading_states.py",
     "schema/refusal.py",
     # The generic trial loop and the per-result covariate derivation, both importing nothing of the
     # host. Moved off _HOST_COUPLED_MODULES when a host tool's delivery record became
@@ -524,6 +559,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # where its price came from and the ledger stores that, so a provider name arriving here would
     # be one host's pricing claimed for every host's dollars.
     "kernel/usage_capture.py",
+    # A unit dimension's judge evidence and readings: segments, units and tags are the host's, opaque here, so the
+    # module names no host.
+    "kernel/unit_rubric.py",
     # Which build of the engine is installed, from its own distribution metadata: the engine's own name only.
     "kernel/build_stamp.py",
     # A stored result as the engine's readers read it, and the protocol a result and its reading share: the
@@ -576,7 +614,9 @@ _SHARED_CONTRACT_TYPES: dict[str, tuple[str, ...]] = {}
 #: ``gen/prompts`` is the two proposers' seed prompts, which belong to the gen package and are
 #: scanned on exactly the terms above. It is a nested tree because its parent
 #: ``gen`` is not classifiable whole yet: see :func:`test_every_eval_module_is_classified_one_way_or_the_other`.
-#: ``kernel/host`` and ``kernel/prompts`` are nested for the same reason: ``kernel`` and ``schema`` are
+#: ``kernel/claims`` is claims grading's engine-internal steps (listing a text's claims, the verbatim fold): one
+#: instrument every host's judge phase runs, so a host noun there would reach every host's claim readings.
+#: ``kernel/host``, ``kernel/claims`` and ``kernel/prompts`` are nested for the same reason: ``kernel`` and ``schema`` are
 #: classified module by module (every ``kernel/`` and ``schema/`` entry above).
 #:
 #: ``storage`` and ``testing`` are whole trees from birth: the adapters the engine ships behind the
@@ -598,6 +638,7 @@ _SHARED_CONTRACT_TYPES: dict[str, tuple[str, ...]] = {}
 #: would report the design as a violation.
 _SHARED_CONTRACT_TREES: tuple[str, ...] = (
     "kernel/host",
+    "kernel/claims",
     "analysis",
     "kernel/prompts",
     "gen/prompts",

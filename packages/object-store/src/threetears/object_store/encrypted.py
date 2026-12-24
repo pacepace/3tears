@@ -3,7 +3,7 @@
 :class:`EncryptedObjectStore` composes over another ``ObjectStore`` (S3, filesystem, …) and
 transparently encrypts on ``put`` / decrypts on ``open_read`` -- so a large artifact (a DB dump)
 never sits whole in memory and never lands on the backend in the clear. Everything else
-(``delete`` / ``list_keys`` / ``list_entries`` / ``presigned_get_url``) passes straight through
+(``delete`` / ``list_keys`` / ``list_entries`` / ``presigned_get_url`` / ``aclose``) passes straight through
 (listings + deletes operate on opaque keys; a presigned URL yields the *ciphertext*).
 
 **Wire format** (one self-describing stream per object)::
@@ -30,7 +30,7 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
 from pydantic import SecretStr
 
-from threetears.interfaces.media import ObjectListing, ObjectStore
+from threetears.interfaces.media import ClosableObjectStore, ObjectListing, ObjectStore
 
 __all__ = ["EncryptedObjectStore"]
 
@@ -174,6 +174,25 @@ class EncryptedObjectStore:
     def list_entries(self, prefix: str | None = None) -> AsyncIterator[ObjectListing]:
         return self._inner.list_entries(prefix)
 
+    # deliberately NO presigned_put_url (PresignedUploadStore): a client uploading straight to the backend would skip
+    # the encryption this wrapper applies on put, leaving plaintext at rest.
     async def presigned_get_url(self, key: str, *, expires_in: int = 300) -> str:
         # yields a URL to the CIPHERTEXT — the caller must decrypt client-side.
         return await self._inner.presigned_get_url(key, expires_in=expires_in)
+
+    async def aclose(self) -> None:
+        """Close the inner store, when it holds anything to close (:class:`ClosableObjectStore`).
+
+        The wrapper is a view of its inner store and holds nothing of its own, so closing it closes the inner store,
+        as often as it is called: harmless twice when the inner store's close is (``S3ObjectStore``'s is). An inner
+        store with no ``aclose`` (a filesystem store) is left as it is.
+
+        :return: nothing
+        :rtype: None
+        """
+        if isinstance(self._inner, ClosableObjectStore):
+            await self._inner.aclose()
+
+
+#: static conformance guarantee: the wrapper closes as any closable store does
+_CLOSABLE_IMPL: type[ClosableObjectStore] = EncryptedObjectStore

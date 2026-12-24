@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import math
 from collections import Counter
+from contextlib import contextmanager
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
@@ -29,7 +30,8 @@ from threetears.evals.analysis.bundle.assemble import assemble_context_bundle
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.storage import READINGS_PAGE, EvalStorage
-from threetears.evals.schema import GroupMeasure, JudgedArtifact, JudgeEvidence
+from threetears.evals.schema import GroupMeasure, JudgedArtifact, JudgeEvidence, RubricScore, UnitDimScores, UnitScore
+from threetears.evals.schema.models import ClaimCriterion, PageBudget, RepairBudget
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import (
     DEFAULT_SUBJECT,
@@ -52,47 +54,69 @@ _CASES = 3
 
 
 class _CallCounter(InMemoryDocumentStore):
-    """The reference store, counting every read by method and ``doc_type`` (``get`` by id has none)."""
+    """The reference store, counting every read a caller makes by method and ``doc_type`` (``get`` by id has none).
+
+    A read the store makes inside another of its own (a typed read walks its type through ``iter_by_doc_type``) is
+    part of the caller's one read, so only the outermost call is counted.
+    """
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: Counter[tuple[str, str]] = Counter()
+        self.depth = 0
+
+    @contextmanager
+    def counted(self, method: str, doc_type: str) -> Iterator[None]:
+        if self.depth == 0:
+            self.calls[method, doc_type] += 1
+        self.depth += 1
+        try:
+            yield
+        finally:
+            self.depth -= 1
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
-        self.calls["get", "-"] += 1
-        return super().get(doc_id, scope_id)
+        with self.counted("get", "-"):
+            return super().get(doc_id, scope_id)
 
     def get_with_etag(self, doc_id: str, scope_id: str) -> tuple[dict[str, Any] | None, str | None]:
-        self.calls["get_with_etag", "-"] += 1
-        return super().get_with_etag(doc_id, scope_id)
+        with self.counted("get_with_etag", "-"):
+            return super().get_with_etag(doc_id, scope_id)
 
     def get_many(self, doc_type: str, doc_ids: Sequence[str], scope_id: str, **kwargs: Any) -> list[dict[str, Any]]:
-        self.calls["get_many", doc_type] += 1
-        return super().get_many(doc_type, doc_ids, scope_id, **kwargs)
+        with self.counted("get_many", doc_type):
+            return super().get_many(doc_type, doc_ids, scope_id, **kwargs)
 
     def by_doc_type(
         self, doc_type: str, scope_id: str, *, field_in: Mapping[str, Sequence[Any]] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
-        self.calls["by_doc_type", doc_type] += 1
-        return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
+        with self.counted("by_doc_type", doc_type):
+            return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
 
     def iter_by_doc_type(self, doc_type: str, scope_id: str) -> Iterator[str]:
-        self.calls["iter_by_doc_type", doc_type] += 1
-        return super().iter_by_doc_type(doc_type, scope_id)
+        with self.counted("iter_by_doc_type", doc_type):
+            return super().iter_by_doc_type(doc_type, scope_id)
 
     def iter_narrowed(self, doc_type: str, scope_id: str, **kwargs: Any) -> Iterator[dict[str, Any]]:
-        self.calls["iter_narrowed", doc_type] += 1
-        return super().iter_narrowed(doc_type, scope_id, **kwargs)
+        with self.counted("iter_narrowed", doc_type):
+            return super().iter_narrowed(doc_type, scope_id, **kwargs)
 
     def grouped(
         self, doc_type: str, scope_id: str, *, by: Sequence[str], measures: Mapping[str, GroupMeasure], **kwargs: Any
     ) -> list[dict[str, Any]]:
-        self.calls["grouped", doc_type] += 1
-        return super().grouped(doc_type, scope_id, by=by, measures=measures, **kwargs)
+        with self.counted("grouped", doc_type):
+            return super().grouped(doc_type, scope_id, by=by, measures=measures, **kwargs)
 
 
 def _assembly_reads(
-    *, runs: int, archived: int, templates: int, insights: int, capable: bool
+    *,
+    runs: int,
+    archived: int,
+    templates: int,
+    insights: int,
+    capable: bool,
+    claims: bool = False,
+    units: bool = False,
 ) -> Counter[tuple[str, str]]:
     """The store calls one assembly makes over a campaign of this size, whose declared control needs its archived runs.
 
@@ -101,11 +125,15 @@ def _assembly_reads(
     :param templates: Distinct templates the runs ran.
     :param insights: Prior insights of the subject, each minted by an analysis of its own.
     :param capable: Read through the store as it is (the store's path), or behind the port alone (the engine's).
+    :param claims: Whether the templates declare a claim criterion, whose judge's claim reads assembly then reads.
+    :param units: Whether each result holds a unit a unit dimension's judge scored, whose labels assembly then reads.
     """
     store = _CallCounter()
     storage = EvalStorage(store if capable else EngineOnlyStore(store))
     for index in range(templates):
-        storage.save_template(make_template(id=f"tpl-{index}", name=f"template-{index}"))
+        storage.save_template(
+            make_template(id=f"tpl-{index}", name=f"template-{index}", claim_criteria=[_CRITERION] if claims else [])
+        )
     run_ids = []
     for index in range(runs):
         run = make_eval_run(
@@ -115,7 +143,11 @@ def _assembly_reads(
         run_ids.append(run.id)
         for case in range(_CASES):
             result = make_eval_result(
-                id=f"res-{index}-{case}", eval_run_id=run.id, test_case_id=f"tc-{case}", scope_id=_SCOPE
+                id=f"res-{index}-{case}",
+                eval_run_id=run.id,
+                test_case_id=f"tc-{case}",
+                scope_id=_SCOPE,
+                unit_scores={_UNIT_DIM: _UNIT_SCORES} if units else {},
             )
             storage.save_eval_result(
                 result,
@@ -168,6 +200,36 @@ _BATCHES = Counter(
 )
 
 
+#: A claim criterion a template may declare, so its bundle reads the claim reads of its judge.
+_CRITERION = ClaimCriterion(
+    name="answer.claims",
+    pages=PageBudget(per_document_chars=2000, total_chars=4000, window_chars=1000),
+    repairs=RepairBudget(rounds=2, max_items_per_cell=4),
+    judge="builtin",
+)
+
+
+#: One unit scored on a unit dimension, so a bundle reads the labels people gave its units.
+_UNIT_DIM = "answer.on_topic"
+_UNIT_SCORES = UnitDimScores(
+    segmentation="answers",
+    judge_config_id="builtin:abc",
+    units=(
+        UnitScore(
+            unit=0,
+            score=RubricScore(
+                dim=_UNIT_DIM,
+                scale="pass_fail",
+                axis="capability",
+                score=1,
+                output_fingerprint="a" * 64,
+                criterion_fingerprint="b" * 64,
+            ),
+        ),
+    ),
+)
+
+
 def test_on_the_stores_path_the_store_calls_do_not_grow_with_the_campaign() -> None:
     small = _assembly_reads(runs=2, archived=1, templates=1, insights=1, capable=True)
     large = _assembly_reads(runs=16, archived=3, templates=4, insights=6, capable=True)
@@ -188,3 +250,23 @@ def test_on_the_engines_path_the_results_take_a_key_read_per_run_and_a_read_per_
         pages = math.ceil(runs * _CASES / READINGS_PAGE)
 
         assert reads == _BATCHES + Counter({("by_doc_type", "eval_result"): runs, ("get_many", "eval_result"): pages})
+
+
+def test_a_bundle_grading_claims_reads_its_claim_reads_in_one_batch_more() -> None:
+    """A template declaring a claim criterion adds one batch, the claim reads its judge's check stands on, on either
+    path; a bundle grading no claims never asks (the budgets above)."""
+    stores = _assembly_reads(runs=6, archived=2, templates=3, insights=4, capable=True, claims=True)
+    engines = _assembly_reads(runs=2, archived=1, templates=2, insights=3, capable=False, claims=True)
+
+    one_more = Counter({("by_doc_type", "claim_read"): 1})
+    assert stores == _BATCHES + one_more + Counter({("iter_narrowed", "eval_result"): 1})
+    pages = math.ceil(2 * _CASES / READINGS_PAGE)
+    assert engines == _BATCHES + one_more + Counter(
+        {("by_doc_type", "eval_result"): 2, ("get_many", "eval_result"): pages}
+    )
+
+
+def test_a_bundle_whose_units_were_judged_reads_their_labels_in_one_batch_more() -> None:
+    reads = _assembly_reads(runs=6, archived=2, templates=3, insights=4, capable=True, units=True)
+
+    assert reads == _BATCHES + Counter({("by_doc_type", "unit_rating"): 1, ("iter_narrowed", "eval_result"): 1})

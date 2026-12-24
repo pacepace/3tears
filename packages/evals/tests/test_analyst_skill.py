@@ -122,7 +122,7 @@ def test_the_editor_text_carries_the_rubric_and_the_answer_shape() -> None:
     """The editor's text names all seven rubric items, the pass rule, both severities and the fenced answer."""
     text = load_skill().editor().text
     for item in (
-        "First screen",
+        "Most important takeaway",
         "Coherent story",
         "Honest emphasis",
         "Sound elision",

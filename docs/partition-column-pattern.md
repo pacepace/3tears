@@ -357,7 +357,7 @@ Two enforcement tests guard the partition primitive:
    AST walker that scans every package's source files for SQL string
    literals touching a partitioned table without including the
    partition column name in the WHERE / SET / VALUES context. Mode is
-   strict by default; `PARTITION_ENFORCEMENT_MODE=report` available
+   strict by default; `THREETEARS_PARTITION_ENFORCEMENT_MODE=report` available
    during cleanup windows.
 2. **`SchemaBackedCollection.__init_subclass__`** — runtime guard at
    class-definition time that flags any public method on a partitioned

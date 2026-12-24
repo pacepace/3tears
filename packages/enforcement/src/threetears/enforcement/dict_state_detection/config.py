@@ -159,7 +159,7 @@ class DictStateConfig:
         in practice this domain leans on :attr:`allowlist` and
         :attr:`known_violations` for its escape hatches.
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``DICT_STATE_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_DICT_STATE_ENFORCEMENT_MODE``.
     :ivar allowlist: tuple of :class:`DictStateAllowlistEntry`
         describing legitimately-ephemeral state — live connection
         objects, state machines, per-process counters. matched on
@@ -192,7 +192,7 @@ class DictStateConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "DICT_STATE_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_DICT_STATE_ENFORCEMENT_MODE"
     allowlist: tuple[DictStateAllowlistEntry, ...] = ()
     known_violations: tuple[DictStateAllowlistEntry, ...] = ()
     immutable_roots: tuple[Path, ...] = ()

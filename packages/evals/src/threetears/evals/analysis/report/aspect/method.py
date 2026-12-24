@@ -8,7 +8,8 @@ import re
 from collections.abc import Callable, Sequence
 from itertools import chain
 
-from threetears.evals.analysis.agreement import tier_sentence_in
+from threetears.evals.analysis.cells import MEASURE_DEFINITIONS_DIMENSION
+from threetears.evals.analysis.lens_text import tier_sentence_in
 from threetears.evals.analysis.bundle.schema import (
     AliasedFactors,
     AnalysisContextBundle,
@@ -17,16 +18,19 @@ from threetears.evals.analysis.bundle.schema import (
     GoalCheckProofReading,
     UnexercisedFactor,
 )
-from threetears.evals.analysis.lenses.frontier import PASS_HAT_K_CELL_READING, pass_hat_k_cell_lines
+from threetears.evals.analysis.lenses.frontier import (
+    DEFINITIONS_APART_READING,
+    PASS_HAT_K_CELL_READING,
+    pass_hat_k_cell_lines,
+)
 from threetears.evals.analysis.report.aspect.common import (
-    _case_namer,
+    case_namer,
     _control_key,
     _date,
     _listed,
     _namer,
     _readings_table,
 )
-from threetears.evals.analysis.report.campaign.names import measure_name_of
 from threetears.evals.analysis.report.campaign.provenance import calibration_blocks, setup_disclosure
 from threetears.evals.analysis.report.cost_unit import PRICED_TRIALS_TEMPLATE, money_ruler
 from threetears.evals.analysis.report.forms import PageForms
@@ -41,7 +45,7 @@ from threetears.evals.analysis.report.model import (
     TableColumn,
 )
 from threetears.evals.analysis.report.verdict import arm_exclusions, cause_short, loss_words
-from threetears.evals.analysis.report.words import judged_name
+from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.style import (
     CANNOT_TELL_APART,
     GOAL_CHECK,
@@ -50,6 +54,7 @@ from threetears.evals.analysis.style import (
     lever_reader_name,
     measure_name,
 )
+from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.metrics import METRIC_DESCRIPTORS, RUN_MARGIN_MEASURES, goal_check_of
 from threetears.evals.kernel.surface import DecisionSurface, TimeAxis
 from threetears.evals.schema.models import (
@@ -57,6 +62,7 @@ from threetears.evals.schema.models import (
     ClientRequestSettings,
     sent_settings_phrase,
 )
+from threetears.evals.analysis.style import measure_name_of
 
 #: What the methods say of a report no analysis was written for.
 NO_ANALYSIS = "none written yet; generating an analysis writes one from this same evidence"
@@ -107,7 +113,7 @@ def _not_tested_blocks(
             said.append(f"Each {lever} ran too few repeats to read what changing the {lever} does.")
     said += [_unexercised_sentence(factor, bundle, arm) for factor in bundle.unexercised_factors]
     usable = {(trial.arm, trial.case_id) for trial in bundle.trials if trial.state != "lost"}
-    case_name = _case_namer(bundle)
+    case_name = case_namer(bundle)
     for board in bundle.scoreboard:
         unusable = sorted(
             {
@@ -125,7 +131,7 @@ def _not_tested_blocks(
             said.append(_unproven_check_sentence(proof, bundle.named_checks().get(proof.check)))
     blocks: list[ReportBlock] = [DisclosureBlock(section="not_tested", source="not_tested", text=text) for text in said]
     blocks += _no_margin_blocks(bundle)
-    blocks += calibration_blocks(bundle)
+    blocks += calibration_blocks(bundle, arm)
     blocks += also
     quoted = [bundle.held_fixed_reading.disclosure] if bundle.held_fixed_reading.disclosure else []
     if bundle.cost_unmeasured:
@@ -199,7 +205,7 @@ def _no_margin_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
     names = list(
         dict.fromkeys(
             tested.name
-            for family in bundle.multiple_comparisons.families
+            for family in bundle.multiple_comparisons.stated_families()
             for tested in family.comparisons
             if tested.name in catalog and tested.reading == "measure" and tested.margin_source is None
         )
@@ -301,6 +307,8 @@ def _method_blocks(
         blocks.append(routed)
     if (latency := setup_disclosure("latency", bundle, arm, forms=forms)) is not None:
         blocks.append(latency)
+    if (aa := setup_disclosure("aa", bundle, arm, forms=forms)) is not None:
+        blocks.append(aa)
     for _, sentence in sorted(bundle.short_runs.items()):
         say("runs", sentence)
     for negative in bundle.negative_values:
@@ -397,12 +405,21 @@ def _judge_sentences(bundle: AnalysisContextBundle, forms: PageForms) -> list[st
     (``tier_sentence_in`` states one dimension in full)."""
     alike: dict[str, list[str]] = {}
     for tier in bundle.judge_evidence_tiers:
-        said = tier_sentence_in(tier.model_copy(update={"rubric_dim": _DIMS, "judge_config_id": None}), forms)
+        said = tier_sentence_in(
+            tier.model_copy(update={"rubric_dim": _DIMS, "judge_config_id": None, "per_unit": False}), forms
+        )
         said = said.replace(sent_settings_phrase(tier.judge_sent_settings), _sent_words(tier.judge_sent_settings))
         # The dimension by the name every other surface gives it, never its stored id.
-        if (dim := judged_name(tier.rubric_dim)) not in alike.setdefault(said, []):
+        if (dim := _tier_dimension(tier)) not in alike.setdefault(said, []):
             alike[said].append(dim)
     return ["Judge: " + said.replace(_DIMS, _listed_words(dims), 1) for said, dims in alike.items()]
+
+
+def _tier_dimension(tier: JudgeEvidenceTier) -> str:
+    """A tier's dimension as a page names it, saying so where the tier is of units: the same dimension asked of whole
+    outputs has a tier of its own."""
+    name = judged_name(tier.rubric_dim)
+    return f"{name} (each unit)" if tier.per_unit else name
 
 
 def _sent_words(sent: ClientRequestSettings | None) -> str:
@@ -428,7 +445,7 @@ def _uncarried(bundle: AnalysisContextBundle) -> list[str]:
     names = [name for name in bundle.measure_catalog if name not in carried]
     names += [
         comparison.name
-        for family in bundle.multiple_comparisons.families
+        for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
         if min(comparison.control.n_cases, comparison.contrast.n_cases) == 0
     ]
@@ -489,6 +506,9 @@ def _run_disclosures(
     if cell_lines:
         # What "kept out" covers, once, before the first: the arm's tables above still count those runs.
         say("runs", PASS_HAT_K_CELL_READING)
+    elif bundle.frontier.definitions_apart:
+        # Where the contestants' definitions differ: the reading's last sentence, which no cell line brought.
+        say("runs", DEFINITIONS_APART_READING)
     for line in cell_lines:
         say("runs", line)
 
@@ -572,6 +592,21 @@ def _design_disclosures(
         if row.cannot_be_an_arm:
             why = row.cannot_be_an_arm.rstrip(".")
             say("comparisons", f"Declared axis {lever} reads unswept whatever the runs did: {why}.")
+    # Why runs read under another definition of a host measure, or under none recorded, share no cell and no contrast,
+    # and what their host does about it: said wherever the campaign's cells keep such runs apart.
+    unrecorded = any(MEASURE_DEFINITIONS_DIMENSION in cell.unknown_dimensions for cell in bundle.cells)
+    for compared in bundle.comparison.comparison_sets:
+        if compared.measure_definition_disclosure and (unrecorded or "measure_definitions_differ" in compared.badges):
+            say("apparatus", compared.measure_definition_disclosure)
+    # A campaign that pools only because its host stated the definitions some runs ran under says so: the runs did not
+    # record them (#1187: an attestation is evidence read through, never a record).
+    attested = sum(1 for summary in bundle.run_summaries if "measure_definition" in summary.attested_coordinates)
+    if attested:
+        say(
+            "apparatus",
+            f"Attested, not recorded: the host stated after the fact the definitions of its measures {attested} "
+            "run(s) were read under, and they pool on its word.",
+        )
     for merge in bundle.refused_merges:
         dimensions = f" on {_listed(merge.dimensions)}" if merge.dimensions else ""
         say(

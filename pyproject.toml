@@ -69,6 +69,9 @@ dev-dependencies = [
     # own docker/ directory (a namespace package) and saw no `from_env`. Stubs here rather than a
     # `# type: ignore[attr-defined]` at each use, so the daemon probes stay checked.
     "types-docker>=7.1",
+    # regex ships no inline types, and 3tears-evals' claims grading reads Unicode word boundaries and properties
+    # through it. Stubs here rather than an ignore, so its patterns and matches stay checked.
+    "types-regex>=2024.11",
     "ruff>=0.15.18,<0.16",  # 0.16 reformats 56 files: its own PR after 0.75, not mixed into one
     # the same floors and ceilings as 3tears-observe's `otel` extra (see the comment there); the
     # dev install must never resolve below what the package itself declares it needs, nor past
@@ -230,20 +233,21 @@ dev-dependencies = [
 # the first release that surfaces OpenRouter's served `provider` in response_metadata, and admits
 # nothing newer. It stops mattering on its own once the 14-day window passes that date.
 "langchain-openrouter" = "2026-09-22T05:00:00Z"
-# claude-agent-sdk (owner, 2026-10-04): admits 0.2.163 (published 2026-09-30T19:46Z), the first
-# release whose bundled CLI knows claude-sonnet-5-5; 0.2.118's sends thinking "disabled", which that
-# model refuses, so every structured call on it failed. Admits nothing newer, and stops mattering on its
+# claude-agent-sdk (owner, 2026-12-22): admits 0.2.201 (published 2026-12-21T20:18Z), the first
+# release whose bundled CLI (2.1.354) knows claude-sonnet-5-6; older CLIs log every call on it as
+# unrecognized_model. Admits nothing newer (0.2.202 is 2026-12-22T06:44Z), and stops mattering on its
 # own once the 14-day window passes that date.
-"claude-agent-sdk" = "2026-09-30T20:00:00Z"
+"claude-agent-sdk" = "2026-12-21T21:00:00Z"
 
 [tool.ruff]
 line-length = 120
 target-version = "py314"
-# scripts/integration_marks.py runs under whatever python3 is on PATH (3.11 or later), not the
-# workspace's 3.14: the formatter must not write 3.14-only syntax there (unparenthesised
-# multi-exception `except`). tests/test_integration_marks_script.py parses it as 3.11.
+# scripts/integration_marks.py, gate_scope.py and integration_areas.py run under whatever python3 is on PATH (3.11 or
+# later), not the workspace's 3.14: the formatter must not write 3.14-only syntax there (unparenthesised
+# multi-exception `except`). tests/test_integration_marks_script.py and tests/test_integration_areas_script.py parse
+# them as 3.11.
 # web/packages/suggest/spec/check.py is vendored by hosts and runs under theirs (3.12 or later), so the same holds of it.
-per-file-target-version = { "scripts/integration_marks.py" = "py311", "web/packages/suggest/spec/check.py" = "py312" }
+per-file-target-version = { "scripts/integration_marks.py" = "py311", "scripts/gate_scope.py" = "py311", "scripts/integration_areas.py" = "py311", "web/packages/suggest/spec/check.py" = "py312" }
 
 [tool.ruff.lint]
 # F as well as SLF, enabled 2026-07-27 after an undefined name reached a RUNNING container.
@@ -360,6 +364,10 @@ ignore = ["N818", "N811"]
 # the one owner of the mcp SDK private member the CLI pool needs (a copied server's own handler
 # table under mcp 2.x); its entries are in tests/enforcement/_underscore_exemptions.txt
 "packages/models/src/threetears/models/_mcp_sdk_internals.py" = ["SLF001"]
+# the one owner of the langchain-openai private members the request negotiation needs (its default
+# HTTP-client builders and socket-option resolution, so the clients handed to ChatOpenAI are
+# LangChain's own); its entries are in tests/enforcement/_underscore_exemptions.txt
+"packages/models/src/threetears/models/providers/_langchain_openai_internals.py" = ["SLF001"]
 # the one owner of the mcp SDK private member 3tears-mcp needs (a request session's connection, for
 # pushing list changes and dropping a closed session); its entry is in tests/enforcement/_underscore_exemptions.txt
 "packages/mcp/src/threetears/mcp/_mcp_sdk_internals.py" = ["SLF001"]
@@ -457,6 +465,10 @@ filterwarnings = [
     # discord.py 2.7.1, the newest release, calls ``asyncio.iscoroutinefunction`` inside its own
     # ``Client.event``; nothing on our side can change the call. Remove when discord.py does.
     "ignore:'asyncio.iscoroutinefunction' is deprecated:DeprecationWarning:discord.client",
+    # langchain-claude-code 0.1.0, the only release, declares a pydantic v1 ``class Config`` on ``ClaudeChatModel``,
+    # which pydantic 2 warns about when threetears.models.providers.claude_cli imports it; nothing on our side can
+    # change the class. Remove when langchain-claude-code moves to ``model_config = ConfigDict(...)``.
+    "ignore:Support for class-based `config` is deprecated:pydantic.warnings.PydanticDeprecatedSince20:langchain_claude_code.claude_chat_model",
 ]
 markers = [
     "integration: marks tests that require docker-backed services; run with -m integration",
@@ -473,6 +485,16 @@ markers = [
     "process_only: checks the test services started as child processes (THREETEARS_TEST_SERVICES=process, the testament pool); deselected anywhere else",
     "yugabyte_only: proves what YugabyteDB alone does (a plan, a budget); deselected in a run that does not name it (THREETEARS_TEST_ENGINE=yugabyte)",
     "postgres_only: proves what PostgreSQL alone does (its major, its client tools); deselected in a run naming YugabyteDB (THREETEARS_TEST_ENGINE=yugabyte)",
+    # A tag set joins a testament suite's environment key, so only .testament.toml's `release` suite ships tags and
+    # every other suite deselects this; tests/enforcement/test_release_tag_readers_are_marked.py holds every reader to it.
+    # testament's own mark (`testament guide project`, "Declining a cause"): a test whose result is never reused, with
+    # why. The root conftest puts it on every Hypothesis test.
+    "uncacheable(why): never reuse this test's result (testament); the why says what it reads on purpose",
+    "release_tags: reads this checkout's release tags (git tag, a tagged tree); runs in the pool's `release` suite, which alone ships them",
+    # testament's own mark for its per-test pin (.testament.toml's [suites.default.pin]; docs/testing.md, "The pinned
+    # clock"): clock="live" or entropy="live" keeps that read on the real source for one test, clock="frozen" stands its
+    # clock at its anchor; a live part with why= declares the test. On plain pytest it does nothing.
+    "testament_pin(clock, entropy, why): set testament's pinned clock or entropy for this test (live, or a frozen clock)",
     # Opts a test out of the scrape suite's autouse offline-robots fixture, for the few whose
     # subject IS the real default fetcher. Without the opt-out that builder was patched
     # suite-wide and never executed, so the code binding a robots read to the configured exit
@@ -484,6 +506,10 @@ markers = [
     # on it. scripts/ci-unit-tests.sh runs these apart, one process, after every parallel session.
     "loop_timing: asserts a wall-clock bound that needs a quiet host (a loop's lateness, a speed ratio); runs apart and serially (tests/timing_suite.py)",
     "memory_probe: measures a run's peak heap with tracemalloc; deselect with -m 'not memory_probe' if slow",
+    # The statistics certification's product shards (packages/evals/tests/test_certified_simulations.py). The unit
+    # suite leaves them out; the certification command sends them to the pool as .testament.toml's `simulation` suite:
+    # `uv run python packages/evals/scripts/certify_stats.py` (docs/testing.md, "Statistical simulations").
+    "long_simulation: a shard of the statistics certification; left out of the unit suite, run only by its command",
 ]
 # Note on the `allowed_objects` warning:
 # `langgraph.checkpoint.serde.jsonplus` instantiates a module-level

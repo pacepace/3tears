@@ -13,10 +13,10 @@ it is the reason the workflow classifies with shell ``case`` rather than
 ``grep -qv``: "some line did not match" and "no line matched" read alike and
 differ exactly here.
 
-The classifier lives in ``scripts/ci-scope.sh``, the one file both the
-``check`` job, every ``unit`` shard and the ``unit-pool`` job run as their
-``scope`` step: a unit job that ran a different rule could skip a suite
-``check`` believes ran. This test pins that those jobs' ``scope`` steps run that script, then runs the script
+The classifier lives in ``scripts/ci-scope.sh``, the one file the ``static``
+job, every ``unit`` shard, and the ``unit-pool`` and ``loop-timing``
+jobs run as their ``scope`` step: a job that ran a different rule could skip a
+suite ``check`` believes ran. This test pins that those jobs' ``scope`` steps run that script, then runs the script
 itself rather than restating its logic -- a copy of the rule here could agree
 with itself forever while the script drifted. The git-diff line is swapped for
 a fixture file, which is the only substitution made.
@@ -36,7 +36,7 @@ _WORKFLOW = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
 _SCOPE_SCRIPT = "scripts/ci-scope.sh"
 
 #: the jobs whose suite the doc-only skip governs; each must classify with the shared script.
-_SCOPED_JOBS = ("check", "unit", "unit-pool")
+_SCOPED_JOBS = ("static", "unit", "unit-pool", "loop-timing")
 
 #: changesets and whether the suite MUST run for them. The mixed entries are
 #: the point of the file; the pure-docs ones stop the skip from becoming a
@@ -77,7 +77,7 @@ def _scope_step(job: str) -> dict[str, object]:
 
 @pytest.mark.parametrize("job", _SCOPED_JOBS)
 def test_every_scoped_job_classifies_with_the_shared_script(job: str) -> None:
-    """``check``, every unit shard and the pool job run the one classifier, fed the event and the PR base.
+    """``static``, every unit shard and the pool jobs run the one classifier, fed the event and the PR base.
 
     :param job: the job name in ci.yml
     :ptype job: str
@@ -110,18 +110,54 @@ def _scope_script() -> str:
 
 
 @pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
+@pytest.mark.parametrize("event", ["pull_request", "merge"])
 @pytest.mark.parametrize(("changed", "suite_required"), _CASES)
-def test_the_ci_scope_step_classifies_a_changeset(changed: list[str], suite_required: bool, tmp_path: Path) -> None:
-    """The real workflow step demands the suite for anything that is not a doc.
+def test_the_ci_scope_step_classifies_a_changeset(
+    changed: list[str], suite_required: bool, event: str, tmp_path: Path
+) -> None:
+    """The real workflow step demands the suite for anything that is not a doc, for a pull request's changes and for
+    a merge's (yugabyte-on-merge.yml) alike.
 
     :param changed: paths the fixture reports as changed
     :ptype changed: list[str]
     :param suite_required: whether lint/typecheck/tests must run
     :ptype suite_required: bool
+    :param event: the event the step is told it runs for
+    :ptype event: str
     :param tmp_path: pytest's per-test directory
     :ptype tmp_path: Path
     :return: nothing
     :rtype: None
+    """
+    assert _needed(changed, event, tmp_path) == suite_required, (
+        f"changeset {changed} on {event}: expected needed={str(suite_required).lower()}"
+    )
+
+
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the workflow step is bash; none on this host")
+def test_a_push_runs_the_suite_whatever_it_changed(tmp_path: Path) -> None:
+    """ci.yml's push to develop stamps the commit the release PR is gated on, so a documentation-only push still runs
+    everything. Fails if the skip a merge's YugabyteDB run takes leaks into that event.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: nothing
+    :rtype: None
+    """
+    assert _needed(["README.md"], "push", tmp_path) is True
+
+
+def _needed(changed: list[str], event: str, tmp_path: Path) -> bool:
+    """Run the real scope step over a fixture changeset and read what it decided.
+
+    :param changed: paths the fixture reports as changed
+    :ptype changed: list[str]
+    :param event: the step's ``EVENT_NAME``
+    :ptype event: str
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :return: whether the step wrote ``needed=true``
+    :rtype: bool
     """
     fixture = tmp_path / "changed.txt"
     fixture.write_text("\n".join(changed))
@@ -134,7 +170,7 @@ def test_the_ci_scope_step_classifies_a_changeset(changed: list[str], suite_requ
             "PATH": "/usr/bin:/bin:/usr/local/bin",
             "FIXTURE": str(fixture),
             "GITHUB_OUTPUT": str(output),
-            "EVENT_NAME": "pull_request",
+            "EVENT_NAME": event,
         },
         capture_output=True,
         text=True,
@@ -145,6 +181,5 @@ def test_the_ci_scope_step_classifies_a_changeset(changed: list[str], suite_requ
 
     written = [line for line in output.read_text().splitlines() if line.startswith("needed=")]
     assert written, f"the step wrote no 'needed=' output; it emitted: {result.stdout}"
-    assert written[-1] == f"needed={str(suite_required).lower()}", (
-        f"changeset {changed} classified as {written[-1]}, expected needed={str(suite_required).lower()}"
-    )
+    assert written[-1] in ("needed=true", "needed=false"), written[-1]
+    return written[-1] == "needed=true"

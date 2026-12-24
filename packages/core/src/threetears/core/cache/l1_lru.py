@@ -890,6 +890,9 @@ class L1Ledger:
                     self.measure()
             except Exception as exc:  # noqa: BLE001  # NOSILENT: the thread outlives one bad pass; said
                 contain(exc, log=log, what="L1 ledger pass failed; the next pass tries again")
+            # a hand-off names its store; held across the next wait (settled or not) it would keep a store its
+            # owner dropped alive until some other store hands off, or the next measure
+            first = None
 
     def measure(self) -> dict[str, int]:
         """take the queued hand-offs, measure every store's tables, set the gauges, fold and rescale the estimate, and

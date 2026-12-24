@@ -368,3 +368,105 @@ def test_the_watcher_survives_loop_threads_that_have_ended(pytester: pytest.Pyte
     result = pytester.runpytest_subprocess(*_PLUGIN, "-q")
     result.assert_outcomes(passed=1)
     assert result.ret == 0, result.stderr.str()
+
+
+#: a module whose import holds the thread's CPU, with the same hold the spinner uses
+_HOLDS_AT_IMPORT = """
+import time
+
+began = time.thread_time()
+while time.thread_time() - began < SECONDS:
+    sum(range(1000))
+"""
+
+_FIRST_IMPORTS = f"""
+import asyncio
+import importlib
+import time
+
+
+def hold_the_loop_with_cpu(seconds):
+    began = time.thread_time()
+    while time.thread_time() - began < seconds:
+        sum(range(1000))
+
+
+async def test_a_failed_import_first():
+    await asyncio.sleep(0)
+    try:
+        import no_such_module_anywhere  # noqa: F401
+    except ImportError:
+        pass
+
+
+async def test_a_first_import_that_holds_the_loop():
+    await asyncio.sleep(0)
+    import holds_at_import  # noqa: F401
+
+
+async def test_a_lazily_served_first_import():
+    await asyncio.sleep(0)
+    importlib.import_module("holds_too")
+
+
+async def test_a_failed_import_that_holds_the_loop():
+    await asyncio.sleep(0)
+    try:
+        import holds_then_raises  # noqa: F401
+    except ImportError:
+        pass
+
+
+async def test_a_turn_that_holds_the_loop_after_its_first_imports():
+    await asyncio.sleep(0)
+    import imports_a_holder  # noqa: F401
+
+    hold_the_loop_with_cpu({STALL_LIMIT_SECONDS * 1.6})
+"""
+
+
+def test_a_modules_first_import_is_not_counted_and_the_rest_of_the_turn_is(pytester: pytest.Pytester) -> None:
+    """Flips if a first import's CPU is charged to the turn that ran it (whether ``import`` or
+    ``importlib.import_module``, after an import that failed), if an import that raised is taken off (it runs again at
+    every attempt, so it is no first import), or if an import inside an import is taken off twice: the last test's own
+    hold (1.6 x the limit) passes once its nested import's 1 x the limit comes off twice."""
+    _host_at(pytester, 1.0)
+    hold = _HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS * 2))
+    pytester.makepyfile(
+        holds_at_import=hold,
+        holds_too=hold,
+        holds_inside=_HOLDS_AT_IMPORT.replace("SECONDS", repr(STALL_LIMIT_SECONDS)),
+        imports_a_holder="import holds_inside  # noqa: F401\n",
+        holds_then_raises=hold + "\nraise ImportError('a missing optional dependency, after the hold')\n",
+        test_subject=_FIRST_IMPORTS,
+    )
+    result = pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly")
+    result.assert_outcomes(passed=3, failed=2)
+    out = result.stdout.str()
+    assert "FAILED test_subject.py::test_a_failed_import_that_holds_the_loop" in out
+    assert "FAILED test_subject.py::test_a_turn_that_holds_the_loop_after_its_first_imports" in out
+    assert "held by: test_subject.hold_the_loop_with_cpu" in out
+    assert re.search(r"\(0\.2\d\d s more went to first imports, not counted\)", out), out
+
+
+_WARNED = """
+import warnings
+
+
+async def test_the_warning_names_this_file():
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        import warns_its_importer  # noqa: F401
+    assert [warning.filename for warning in caught] == [__file__]
+"""
+
+
+def test_a_warning_a_module_raises_for_its_importer_names_the_importer(pytester: pytest.Pytester) -> None:
+    """Flips if timing first imports puts a frame between a module and its importer: a ``stacklevel=2`` deprecation
+    raised on import then named the timer's file, and a consumer's filter on its own module stopped matching."""
+    _host_at(pytester, 1.0)
+    pytester.makepyfile(
+        warns_its_importer="import warnings\n\nwarnings.warn('moved', DeprecationWarning, stacklevel=2)\n",
+        test_subject=_WARNED,
+    )
+    pytester.runpytest_subprocess(*_PLUGIN, "-q", "-p", "no:randomly").assert_outcomes(passed=1)

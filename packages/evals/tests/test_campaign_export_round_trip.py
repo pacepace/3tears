@@ -29,11 +29,12 @@ from packages.evals.tests.fixtures.writer_cases.export_writer_cases import FROZE
 from packages.evals.tests.hot_path_support import campaign_id_of, courierhost_from
 from packages.evals.tests.ops_support import TOYHOST_SCOPE, judged_as_launched, ops_fixture
 from threetears.evals.actions import Caller, eval_catalogue, standard_tools
-from threetears.evals.harness import WriterCaseFile
+from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.harness.__main__ import main
 from threetears.evals.kernel.host import EvalHost, HostProfile
-from threetears.evals.ops import OpsHost, campaign_export
+from threetears.evals.ops import CampaignExport, OpsHost, campaign_export
 from threetears.evals.quick.cli import EXIT_FAILED, EXIT_OK, EXIT_REFUSED
+from threetears.evals.schema.hashing import canonical_json
 from threetears.evals.storage import InMemoryDocumentStore
 
 #: The courier's capture: every document of its planner bake-off, as stored.
@@ -338,24 +339,41 @@ def test_an_empty_out_directory_is_filled_and_one_holding_other_files_is_refused
     assert [path.name for path in busy.iterdir()] == ["notes.txt"]
 
 
-async def test_the_command_line_exports_a_closure_past_the_actions_ceiling(tmp_path: Path) -> None:
-    """The action refuses what its host's ceiling does not hold; the command line, reading once in its own process,
-    exports the same campaign whole."""
-    host = await asyncio.to_thread(courier_export_host)
-    ceilinged = dataclasses.replace(OpsHost.reading(host), campaign_export_max_bytes=10_000)
-    campaign = _courier_campaign()
-    (evals, _admin) = eval_catalogue().mount_all(standard_tools("evals"))
-    refused = await evals.call(
-        {"action": "campaign_export", "campaign_id": campaign},
-        host=ceilinged,
-        caller=Caller(scope_id=COURIER_SCOPE, identity="agent:test"),
-    )
-    assert refused.is_error and "export ceiling of 10,000 bytes" in refused.text
-
+async def test_the_actions_pages_under_a_ceiling_join_to_the_command_lines_files_byte_for_byte(tmp_path: Path) -> None:
+    """The command line reads the closure once, whole; the action, under a ceiling a fraction of the closure, reads it
+    a page at a time. Its pages' documents joined, and any page's profile and manifest, are the command line's three
+    files byte for byte."""
     out = tmp_path / "export"
-    args = _export_args(out, host=f"{__name__}:courier_export_host", scope=COURIER_SCOPE, campaign=campaign)
+    factory = f"{__name__}:courier_export_host"
+    campaign = _courier_campaign()
+    args = _export_args(out, host=factory, scope=COURIER_SCOPE, campaign=campaign)
     assert await asyncio.to_thread(main, args) == EXIT_OK
-    assert len((out / "documents.json").read_bytes()) > ceilinged.campaign_export_max_bytes
+    files = {name: (out / name).read_bytes() for name in FILES}
+    sizes = [len(canonical_json(document)) for document in json.loads(files["documents.json"])]
+    ceiling = max(max(sizes), sum(sizes) // 3)
+    assert ceiling < sum(sizes), "the ceiling is under the closure, so the action pages it"
+
+    host = await asyncio.to_thread(courier_export_host)
+    ceilinged = dataclasses.replace(OpsHost.reading(host), campaign_export_max_bytes=ceiling)
+    (evals, _admin) = eval_catalogue().mount_all(standard_tools("evals"))
+    call: dict[str, Any] = {"action": "campaign_export", "campaign_id": campaign, "built_by": factory}
+    pages: list[CampaignExport] = []
+    while True:
+        outcome = await evals.call(call, host=ceilinged, caller=Caller(scope_id=COURIER_SCOPE, identity="agent:test"))
+        assert not outcome.is_error, outcome.text
+        pages.append(CampaignExport.model_validate(outcome.structured))
+        page = pages[-1].page
+        assert page is not None, "a closure past the ceiling is answered a page at a time"
+        if page.next_after_doc_type is None:
+            break
+        call |= {
+            "export_after_doc_type": page.next_after_doc_type,
+            "export_after_document_id": page.next_after_document_id,
+        }
+
+    assert len(pages) >= 2
+    joined = pages[0].model_copy(update={"documents": [d for page in pages for d in page.documents], "page": None})
+    assert joined.files() == files
 
 
 def test_a_campaign_a_configured_judge_scored_exports_and_mints(

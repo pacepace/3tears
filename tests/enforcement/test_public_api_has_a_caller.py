@@ -83,7 +83,14 @@ _SOURCE_ROOTS = tuple(
 #: public with no caller in this repo, and empty the map once the release that made the move is the baseline:
 #: the baseline then holds the new modules, and the pool ships release tags' trees, not the history between them.
 #: The 3tears-interfaces consolidation (media-contracts into threetears.interfaces.media) shipped in v0.93.0.
-_MOVED_MODULES: tuple[tuple[str, str], ...] = ()
+#: Reading a floor moved from the page's package to the numbers side of the evals analysis package: ``NeedKind`` (a
+#: field's type, exported from threetears.evals.analysis) and ``project_sample`` were public there with no caller here.
+_MOVED_MODULES: tuple[tuple[str, str], ...] = (
+    (
+        "packages/evals/src/threetears/evals/analysis/report/decision.py",
+        "packages/evals/src/threetears/evals/analysis/floors.py",
+    ),
+)
 
 
 def _public_at_baseline(
@@ -209,6 +216,7 @@ def _ledger() -> dict[tuple[str, str], str]:
 
 
 class TestPublicApiHasACaller:
+    @pytest.mark.release_tags
     def test_the_scan_covers_the_workspace(self, scan: _Scan) -> None:
         """non-vacuity: the modules read, the surface seen, and a known caller found."""
         assert len(scan.uses) > 900, f"only {len(scan.uses)} src modules read; discovery has collapsed"
@@ -269,13 +277,14 @@ class TestPublicApiHasACaller:
         assert not _public_at_baseline(new, "Moved", before, ())
         assert not _public_at_baseline(new, "Moved", before, ((old, "packages/other/src/threetears/other.py"),))
 
+    @pytest.mark.release_tags
     def test_every_moved_module_is_a_real_move(self, scan: _Scan) -> None:
         """guard the guard: a map entry with a mistyped path would excuse nothing, silently.
 
         The old path is gone from the tree and was released: it is a file in the tree of some release tag at or
         before the baseline, by version (still true once a later tag is the baseline); the new path is in the tree.
         Read from the tags' trees alone, not from history, since a testament runner's checkout carries the release
-        tags (``.testament.toml``'s ``[git] tags``) as refs to their trees but no commits or ancestry. The map
+        tags (``.testament.toml``'s ``[suites.release.git] tags``) as refs to their trees but no commits or ancestry. The map
         empties once its release is the baseline, so an empty map passes.
         """
         tags = release_tags(_REPO_ROOT)
@@ -295,6 +304,7 @@ class TestPublicApiHasACaller:
             kinds = [line.split()[1] for line in found.stdout.splitlines() if not line.endswith(" missing")]
             assert "blob" in kinds, f"{old} is in no release tag's tree at or before {scan.baseline}"
 
+    @pytest.mark.release_tags
     def test_every_name_added_since_the_last_release_has_a_caller_or_names_one(self, scan: _Scan) -> None:
         ledger = _ledger()
         missing = sorted(
@@ -308,6 +318,7 @@ class TestPublicApiHasACaller:
             f"caller outside this repo in {_LEDGER.name}:\n" + "\n".join(missing)
         )
 
+    @pytest.mark.release_tags
     def test_every_ledger_entry_is_live_and_reasoned(self, scan: _Scan) -> None:
         problems: list[str] = []
         for (module, name), reason in sorted(_ledger().items()):

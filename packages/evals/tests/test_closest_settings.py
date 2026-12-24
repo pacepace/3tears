@@ -21,13 +21,13 @@ import pytest
 
 from threetears.evals.negotiation import (
     BUDGET_SHARES,
-    EFFORT_LADDER,
     SettingFacts,
     WireSettings,
     closest_settings,
     facts_from_router_catalogue,
     wire_settings_for,
 )
+from threetears.evals.negotiation.settings import EFFORT_LADDER
 from threetears.evals.run import JUDGE_REQUEST_SETTINGS, SIMULATOR_REQUEST_SETTINGS
 from threetears.evals.schema import REASONING_EFFORTS, ClientRequestSettings
 
@@ -402,10 +402,30 @@ def test_a_temperature_refused_beside_reasoning_is_dropped_only_beside_reasoning
 def test_a_router_catalogue_states_only_what_no_endpoint_takes() -> None:
     """``supported_parameters`` is a union over endpoints: a listed parameter is unknown, an unlisted one not taken."""
     assert facts_from_router_catalogue(None) == SettingFacts()
-    listed = facts_from_router_catalogue(["temperature", "reasoning", "structured_outputs", "max_tokens"])
+    sampling = ["top_p", "top_k", "top_a", "min_p", "presence_penalty", "frequency_penalty", "repetition_penalty"]
+    every = ["temperature", "reasoning", "structured_outputs", "max_tokens", "tool_choice", "seed", *sampling]
+    listed = facts_from_router_catalogue([*every, "logit_bias", "logprobs", "top_logprobs"])
     assert listed == SettingFacts(), "listed says only that SOME endpoint takes it"
-    assert facts_from_router_catalogue(["max_tokens"]) == SettingFacts(
-        accepts_temperature=False, reasoning_efforts=(), reasoning_budget=False, structured_output=False
+    assert facts_from_router_catalogue(["max_tokens", "top_p"]) == SettingFacts(
+        accepts_temperature=False,
+        reasoning_efforts=(),
+        reasoning_budget=False,
+        structured_output=False,
+        forced_tool_choice=False,
+        refused_parameters=frozenset(
+            {
+                "top_k",
+                "top_a",
+                "min_p",
+                "presence_penalty",
+                "frequency_penalty",
+                "repetition_penalty",
+                "seed",
+                "logit_bias",
+                "logprobs",
+                "top_logprobs",
+            }
+        ),
     )
 
 

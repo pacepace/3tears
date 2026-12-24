@@ -56,11 +56,12 @@ from packages.evals.tests.fixtures.writer_cases.writer_acceptance import (
 from packages.evals.tests.offline_support import Connect, assert_no_connects, refuse_connects
 from packages.evals.tests.writer_case_support import SEED
 from threetears.evals.analysis.analyst.skill import load_skill
-from threetears.evals.harness import WriterCaseFile
+from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS
 from threetears.evals.ops.report_writer.preference import preference_rubric
 from threetears.evals.ops.report_writer.writer_contract import BOUNCES_MEASURE
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion
+from threetears.evals.providers.wire import fallback_list_variable
 
 #: The variables a live run reads its keys from: a dry run reads neither.
 KEYS: Final = ("ANTHROPIC_API_KEY", "OPENROUTER_API_KEY")
@@ -628,7 +629,7 @@ def test_a_live_run_under_ten_cases_prints_its_floor_line_before_anything_is_bou
     would begin."""
     for name in KEYS:
         monkeypatch.setenv(name, "unused")
-        monkeypatch.delenv(f"{name}_FALLBACKS", raising=False)
+        monkeypatch.delenv(fallback_list_variable(name), raising=False)
 
     async def launched(**_: object) -> Acceptance:
         raise RuntimeError("the launch would begin here")
@@ -647,12 +648,12 @@ def test_a_live_run_under_ten_cases_prints_its_floor_line_before_anything_is_bou
 def test_a_live_run_says_how_many_fallback_keys_each_key_has_and_names_no_key(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """``<VARIABLE>_FALLBACKS`` lists the keys tried when one's credit is spent: the launch line counts them, and
+    """``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` lists the keys tried when one's credit is spent: the launch line counts them, and
     prints no key's value."""
     for name in (*KEYS, "ANTHROPIC_API_KEY_LUMENS", "ANTHROPIC_API_KEY_3"):
         monkeypatch.setenv(name, f"secret-{name.lower()}")
-    monkeypatch.setenv("ANTHROPIC_API_KEY_FALLBACKS", "ANTHROPIC_API_KEY_LUMENS, ANTHROPIC_API_KEY_3")
-    monkeypatch.delenv("OPENROUTER_API_KEY_FALLBACKS", raising=False)
+    monkeypatch.setenv(fallback_list_variable("ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY_LUMENS, ANTHROPIC_API_KEY_3")
+    monkeypatch.delenv(fallback_list_variable("OPENROUTER_API_KEY"), raising=False)
 
     async def launched(**_: object) -> Acceptance:
         raise RuntimeError("the launch would begin here")
@@ -672,9 +673,9 @@ def test_a_fallback_naming_an_unset_variable_is_refused_before_its_directory(
     bought, as a missing key is: the run would otherwise stop on it only once the first key's credit ran out."""
     for name in KEYS:
         monkeypatch.setenv(name, "unused")
-    monkeypatch.setenv("ANTHROPIC_API_KEY_FALLBACKS", "ANTHROPIC_API_KEY_UNSET")
+    monkeypatch.setenv(fallback_list_variable("ANTHROPIC_API_KEY"), "ANTHROPIC_API_KEY_UNSET")
     monkeypatch.delenv("ANTHROPIC_API_KEY_UNSET", raising=False)
-    monkeypatch.delenv("OPENROUTER_API_KEY_FALLBACKS", raising=False)
+    monkeypatch.delenv(fallback_list_variable("OPENROUTER_API_KEY"), raising=False)
 
     async def launched(**_: object) -> Acceptance:
         raise RuntimeError("the launch would begin here, and the check is before it")
@@ -682,7 +683,8 @@ def test_a_fallback_naming_an_unset_variable_is_refused_before_its_directory(
     monkeypatch.setattr(writer_acceptance, "acceptance", launched)
     out = tmp_path / "out"
     with pytest.raises(
-        SystemExit, match="ANTHROPIC_API_KEY_FALLBACKS entries 1 name variables the environment does not set"
+        SystemExit,
+        match=f"{fallback_list_variable('ANTHROPIC_API_KEY')} entries 1 name variables the environment does not set",
     ):
         writer_acceptance.main(["--cap-usd", "45", "--out", str(out)])
     assert not out.exists()
@@ -700,8 +702,8 @@ def test_a_fallback_list_the_client_refuses_is_refused_before_its_directory(
     model is built: the script reads it with the client's reader and refuses it before anything is made."""
     for name in (*KEYS, "ANTHROPIC_API_KEY_LUMENS"):
         monkeypatch.setenv(name, "unused")
-    monkeypatch.setenv("ANTHROPIC_API_KEY_FALLBACKS", listed)
-    monkeypatch.delenv("OPENROUTER_API_KEY_FALLBACKS", raising=False)
+    monkeypatch.setenv(fallback_list_variable("ANTHROPIC_API_KEY"), listed)
+    monkeypatch.delenv(fallback_list_variable("OPENROUTER_API_KEY"), raising=False)
 
     async def launched(**_: object) -> Acceptance:
         raise RuntimeError("the launch would begin here, and the check is before it")
@@ -709,7 +711,8 @@ def test_a_fallback_list_the_client_refuses_is_refused_before_its_directory(
     monkeypatch.setattr(writer_acceptance, "acceptance", launched)
     out = tmp_path / "out"
     with pytest.raises(
-        SystemExit, match=f"ANTHROPIC_API_KEY_FALLBACKS entries {places} repeat ANTHROPIC_API_KEY or an earlier entry"
+        SystemExit,
+        match=f"{fallback_list_variable('ANTHROPIC_API_KEY')} entries {places} repeat ANTHROPIC_API_KEY or an earlier entry",
     ):
         writer_acceptance.main(["--cap-usd", "45", "--out", str(out)])
     assert not out.exists()
