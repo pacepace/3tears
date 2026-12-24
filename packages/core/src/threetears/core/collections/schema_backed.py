@@ -5248,7 +5248,11 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         # its touch of the scopes meets every other writer's just before the COMMIT, so YugabyteDB may refuse it with a
         # conflict; nothing of a refused one stays in L3, and the delete stamps anew, so the whole of it is run again
         transaction = await retry_serialization_conflicts(
-            deleted, attempts=_REPLACED_CONFLICT_ATTEMPTS, first_wait=_REPLACED_CONFLICT_FIRST_WAIT
+            deleted,
+            attempts=_REPLACED_CONFLICT_ATTEMPTS,
+            first_wait=_REPLACED_CONFLICT_FIRST_WAIT,
+            what="the delete of the prefixes a load replaces",
+            extra={"table": self.table_name},
         )
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)

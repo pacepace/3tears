@@ -21,8 +21,10 @@ The duplicate check reads the table under the index's predicate, grouped by its 
 run only for an index found unusable.
 
 YugabyteDB answers a statement planned on a table's schema version from before a DDL just run with a serialization
-conflict (SQLSTATE 40001, "schema version mismatch for table ...: expected 7, got 6"), to be run again by the client. The repair runs right after the DDL that raised the version (the build that failed), so its duplicate check and
-each index's drop-and-build are run again on one, a bounded number of times, and any other error is raised at once.
+conflict (SQLSTATE 40001, "schema version mismatch for table ...: expected 7, got 6"), to be run again by the client.
+The repair runs right after the DDL that raised the version (the build that failed), so its duplicate check and each
+index's drop-and-build are run again on a serialization conflict or a deadlock (40P01), a bounded number of times and
+each saying so (``retry_serialization_conflicts``); any other error is raised at once.
 Both are safe to run again: the check only reads, and the drop is ``IF EXISTS``, so a build that conflicted, whatever
 it left under the name, is dropped and built whole.
 """
@@ -66,7 +68,7 @@ def ddl_body(statement: str) -> str:
     return "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--")).lstrip()
 
 
-#: a repair statement's runs on a serialization conflict, and the seconds before the second, doubled for each after
+#: a repair statement's runs on a serialization conflict or a deadlock, and the seconds before the second, doubled for each after
 #: (3.1 s in all)
 _CONFLICT_ATTEMPTS: Final = 6
 _CONFLICT_FIRST_WAIT: Final = 0.1
@@ -193,6 +195,8 @@ async def _duplicate_keys(conn: Any, index: UnusableIndex) -> list[tuple[tuple[A
             ),
             attempts=_CONFLICT_ATTEMPTS,
             first_wait=_CONFLICT_FIRST_WAIT,
+            what="an unusable index's duplicate check",
+            extra={"index": f"{index.schema}.{index.name}"},
         ),
         kind="schema_change",
         reason="a unique index a failed build left unusable is built again only once its table holds no duplicate key",
@@ -290,6 +294,8 @@ async def rebuild_unusable_indexes(
                 partial(_drop_and_build, conn, index, declared.get(index.name, index.definition)),
                 attempts=_CONFLICT_ATTEMPTS,
                 first_wait=_CONFLICT_FIRST_WAIT,
+                what="an unusable index's drop and build",
+                extra={"index": f"{index.schema}.{index.name}"},
             )
         still = {(i.schema, i.name) for i in await unusable_indexes(conn, schemas, names=names)} & {
             (i.schema, i.name) for i in found

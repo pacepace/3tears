@@ -940,7 +940,9 @@ _TOUCH_BATCH: Final = 500
 #: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes met it (2026-12-24, YugabyteDB
 #: 2026.1.0.0-b118). Run again whole after a wait, all of 5,600 transactions committed, by the second run; and all of
 #: 2,800 by the fifth with the database held to 3 re-runs, where a first wait of 20 ms left 28 of 1,600 refused.
-#: PostgreSQL never refuses the touch: one run
+#: PostgreSQL never refuses the touch: one run. Each run keeps the load's stamp, minted before the first: runs that each
+#: take most of a long ``timeout_ms`` and are then refused can commit it past the age a ``CallerTransaction`` refuses
+#: (``MAX_TRANSACTION_AGE_MS``), as a load of many transactions already may
 _LOAD_CONFLICT_ATTEMPTS: Final = 5
 _LOAD_CONFLICT_FIRST_WAIT: Final = 0.1
 
@@ -2769,6 +2771,8 @@ class SqlL3Backend:
                     ),
                     attempts=_LOAD_CONFLICT_ATTEMPTS,
                     first_wait=_LOAD_CONFLICT_FIRST_WAIT,
+                    what="a load's transaction",
+                    extra={"table": table},
                 )
             loaded.extend(FileLoad(index=index, rows_loaded=count) for index, count in zip(group, counts))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
