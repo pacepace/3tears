@@ -77,7 +77,7 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
-from threetears.evals.quick.ran import asked_of
+from threetears.evals.quick.source import asked_of
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,

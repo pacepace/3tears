@@ -190,13 +190,13 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # Never "no difference", never "not separated": the campaign's lead sentence, then what the guardrail means.
     assert lines[5] == f"**{_ADVICE} {_LEAD} v2 may do worse than v1 on the No invented total score guardrail.**"
     # The one failure cause beside checks and the judge heads its own column; no legend line is needed under it. Both
-    # prompts cost well under a cent per invoice, so the cost column reads per 1,000 replies. The page prints a cost,
+    # prompts cost under ten cents per 1,000, so the cost column reads per 1,000,000 replies. The page prints a cost,
     # and its provider routing is said in the methods, not between the result and the scoreboard (owner reading,
     # 2026-11-06): the scoreboard follows the result.
     assert lines[7] == HOW_TO_READ_LUCK
     assert lines[9] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
     assert lines[11] == (
-        "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |"
+        "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |"
     )
     assert page_violations(result.report) == []
 

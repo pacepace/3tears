@@ -496,6 +496,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "quick/ran.py": {},
     "quick/result.py": {},
     "quick/signatures.py": {},
+    "quick/source.py": {},
     "quick/toml_file.py": {},
     "quick/tools.py": {},
     "quick/world.py": {},

@@ -79,8 +79,12 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name. Where
   that was not recorded, the verdicts decide and the gate prints `not known:`.
 - A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
-  comparison, as editing its rubric does. Only what is written in a file counts as code: a value a process holds is never
-  called changed code, a text bound to a credential's name is in no digest, and source that cannot be read stops no run.
+  comparison, as editing its rubric does.
+- An edit to what a runner was built with is noticed however it is written: an f-string, `.format()`, a joined list, a
+  helper's return, a decorator's argument, a partial's or an object's. So is an edit to a text imported from a module of
+  yours, to an agent on a `World` and to the world's state. Where the package cannot find what a runner was built with, the
+  print, the page and the gate say it is not known, naming the arm. What a program works out as it runs (a key, a date, a
+  path) is never an edit and is never recorded.
 - A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
 - A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
 - An arm with no graded trial prints no pass rate and no change, where it printed 100%.

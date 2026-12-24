@@ -179,13 +179,15 @@ from threetears.evals.quick.levers import CallableLevers, levers_model
 from threetears.evals.quick.logged import Log
 from threetears.evals.quick.measures import Measure
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, carries_field, declares_a_check, predicted_label
-from threetears.evals.quick.ran import asked_of, log_record, ran_payload, record_of, shown_record
+from threetears.evals.quick.ran import log_record, ran_payload, record_of, shown_record
+from threetears.evals.quick.source import asked_of
 from threetears.evals.quick.tools import CellTools, Tool, ToolRecording, ToolUsingCandidate
 from threetears.evals.quick.world import (
     World,
     WorldAgent,
     WorldCellKind,
     WorldOutcome,
+    WorldRunner,
     carries_a_starting_state,
     world_case_payload,
 )
@@ -1668,8 +1670,8 @@ def _what_runs(
 ) -> tuple[list[dict[str, Any]], dict[str, dict[str, Any]]]:
     """What each arm's run records of its runner, in arm order (a log's is of the cases it runs, so it is left empty
     here), and of everything else its answers come through, by what a reader calls it: each function that grades them,
-    the model a judge or a claims grader asks and the functions it reads a case by, and a world's tools. A field grader
-    is this package's own, and a judge's client that states nothing of what it asks is left out. Reads source files."""
+    the model a judge or a claims grader asks and the functions it reads a case by, and a world's state and tools. A runner
+    on a world is recorded as the agent it hosts. A field grader is this package's own, and a judge's client that states nothing of what it asks is left out. Reads source files."""
     shown = (
         {}
         if judge is None or judge.case_material is None
@@ -1685,7 +1687,10 @@ def _what_runs(
     ):
         functions |= {} if asked_of(client) is None else {name: client}
     functions |= {} if world is None else {f"the tool {name}": act for name, act in world.functions.items()}
-    return [{} if isinstance(arm.candidate, Log) else record_of(arm.candidate) for arm in arms], {
+    if world is not None and world.state is not None:
+        functions[f"the world's state {world.state.__name__}"] = world.state
+    runners = [arm.candidate.agent if isinstance(arm.candidate, WorldRunner) else arm.candidate for arm in arms]
+    return [{} if isinstance(runner, Log) else record_of(runner) for runner in runners], {
         **shown,
         **{name: record_of(function) for name, function in functions.items()},
     }
