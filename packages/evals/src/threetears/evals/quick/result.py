@@ -92,7 +92,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     undo_lowering_ignored,
 )
 from threetears.evals.quick.continuation import MEMORY_WHERE, UNKEPT_SENTENCE
-from threetears.evals.analysis.bundle.trials import trial_order
+from threetears.evals.analysis.bundle.trials import case_outcomes, trial_order
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.confusion import confusion_matrix, label_statistics
 from threetears.evals.analysis.run_ending import stopped_short
@@ -715,14 +715,16 @@ class Result:
         expected = "" if miss.expected is None else f", expected {miss.expected!r}"
         return [f"{graded}{expected}", *reasons[1:]]
 
-    def _page_order(self) -> Callable[[str, CaseResult], tuple[str, int, str, int, int]]:
+    def _page_order(self) -> Callable[[str, CaseResult], tuple[int, str, int, str, int, int]]:
         """Where an arm's result stands in the page's Trials order (:func:`trial_order`), so the console lists misses
         as the page does: case by case, then arm as the bundle lists them, then repeat."""
         arm_of_variant = {variant: key for key, variant in self.arm_variants.items()}
         position = {
             arm_of_variant.get(row.variant_key): index for index, row in enumerate(self.report.bundle.scoreboard)
         }
-        return lambda arm, result: trial_order(result.case_id, position.get(arm, len(position)), result.repeat)
+        places = {case.case_id: case.place for case in case_outcomes(self.report.bundle)}
+        order = trial_order(places, places)
+        return lambda arm, result: order(result.case_id, position.get(arm, len(position)), result.repeat)
 
     def _guardrail_said(self, arm: str) -> dict[str, str]:
         """What this comparison came to on each guardrail for ``arm``, by measure name, as its measure line says it:
@@ -1481,7 +1483,9 @@ def _label_text(forms: PageForms, statistics: LabelStatistics) -> str:
 def _dimension_text(forms: PageForms, dimension: DimensionSummary) -> str:
     """One judged dimension's line as the quiet print says it: under the name the page gives it
     (:func:`~threetears.evals.analysis.report.words.judged_heading`) and its scale, a pass/fail one in percent with its
-    count of trials, a scored one's mean with its trials named, and how often the judge could not tell."""
+    count of trials, a scored one's mean with its trials named, those nothing graded beside either, and how often the
+    judge could not tell."""
+    ungraded = f"{dimension.n_ungraded} not graded" if dimension.n_ungraded else ""
     scale = {"ordinal": ", scored 1-5", "pass_fail": ", scored pass/fail", None: ""}[dimension.scale]
     line = f"{judged_heading(dimension.name)}{scale}: "
     if dimension.mean is None or dimension.minimum is None or dimension.maximum is None:
@@ -1490,13 +1494,14 @@ def _dimension_text(forms: PageForms, dimension: DimensionSummary) -> str:
         line += (
             f"{forms.in_unit(100 * dimension.mean, PERCENT, role='level', measure=dimension.name, kind='judged').text}, "
             f"{forms.hits(dimension.mean, dimension.n, measure=dimension.name, kind='judged').text} of "
-            f"{dimension.n} trials"
+            f"{dimension.n} trials{f' ({ungraded})' if ungraded else ''}"
         )
     else:
         line += (
             f"mean {forms.lone(dimension.mean, measure=dimension.name, kind='judged').text} ({dimension.n} trials, "
             f"min {forms.lone(dimension.minimum, measure=dimension.name, kind='judged').text}, "
-            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text})"
+            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text}"
+            f"{f', {ungraded}' if ungraded else ''})"
         )
     if dimension.cannot_tell:
         line += f", the judge could not tell on {dimension.cannot_tell}"

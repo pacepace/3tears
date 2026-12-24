@@ -83,6 +83,8 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.bundle.trials import (
     PassCount,
+    cases_ended,
+    counts_every_trial,
     declared_kind,
     declared_readings,
     holds_a_check,
@@ -591,7 +593,8 @@ _FAILED_ROLE_WORDS: Final[dict[str, str]] = {
 
 def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm: str | None = None) -> str:
     """`` Not graded: c0, c1, c2 (`the grader right raised TypeError: ...`).`` — after :func:`passed_clause`, the
-    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest, and why, in
+    cases of the trials nothing graded, the first :data:`_MISSES_NAMED` by name and a count of the rest (``and
+    others`` where the evidence names only some of them), and why, in
     the words the run recorded and whose failure it was: a grader's own error as it reads (``the grader right
     raised ...``), a judge's as ``the judge's call failed`` (its error names dimensions by stored ids no page prints),
     any other with its role (``the test setup failed: ...``), and where no trial's error is held, the census's cause in
@@ -623,21 +626,27 @@ def ungraded_sentence(count: PassCount, case_name: Callable[[str], str], *, arm:
     cases = count.ungraded_cases
     shown = [case_name(case) or case for case in cases[:_MISSES_NAMED]]
     more = f", and {len(cases) - _MISSES_NAMED} more" if len(cases) > _MISSES_NAMED else ""
+    if count.ungraded_cases_in_part:
+        # Fewer lost trials are held than were lost, so how many more cases there are is not known.
+        more = " and others"
     return f" Not graded{on}: {', '.join(shown)}{more} ({why})."
 
 
-def not_graded_words(count: PassCount) -> str:
+def not_graded_words(count: PassCount, ungraded: int | None = None) -> str:
     """``3 not graded``, or ``6 trials not graded`` where cases ran more than once: a cell's note beside a count over
     the graded trials, from the same count as :func:`passed_clause`; empty where every trial was graded.
 
     :param count: The arm's count.
+    :param ungraded: How many of its trials nothing graded on the reading the cell is over, where that is one grader's
+        and not the pass rate; None for the pass rate's, the count's own.
     :return: The words, or empty.
     """
-    if not count.ungraded:
+    lost = count.ungraded if ungraded is None else ungraded
+    if not lost:
         return ""
     if count.ran == count.cases:
-        return f"{count.ungraded} not graded"
-    return f"{count.ungraded} trial{'' if count.ungraded == 1 else 's'} not graded"
+        return f"{lost} not graded"
+    return f"{lost} trial{'' if lost == 1 else 's'} not graded"
 
 
 def ungraded_sentences(
@@ -1331,11 +1340,11 @@ _MISSES_NAMED = 5
 def _missed_cases(bundle: AnalysisContextBundle, case_name: Callable[[str], str]) -> str:
     """`` Cases that failed a trial: crash, both.`` — the cases one arm failed on at least one usable trial, in the
     trials' order, the first :data:`_MISSES_NAMED` by name and a count of the rest, a sentence of its own so the
-    count line before it keeps its three figures; empty where it failed on none, or where the bundle holds only some
-    of its failed trials (``trials_omitted``)."""
-    if bundle.trials_omitted:
+    count line before it keeps its three figures; empty where it failed on none, or where the bundle does not say how
+    every trial ended (:func:`~threetears.evals.analysis.bundle.trials.counts_every_trial`)."""
+    if not counts_every_trial(bundle):
         return ""
-    missed = list(dict.fromkeys(trial.case_id for trial in bundle.trials if trial.state == "failed"))
+    missed = cases_ended(bundle, "failed")
     if not missed:
         return ""
     shown = [case_name(case) or case for case in missed[:_MISSES_NAMED]]

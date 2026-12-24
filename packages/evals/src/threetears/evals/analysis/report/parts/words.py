@@ -22,6 +22,7 @@ __all__ = [
     "FROM_LEVEL_TEMPLATE",
     "LEVEL_COUNT_TEMPLATE",
     "TRIALS_COUNT_TEMPLATE",
+    "GRADED_COUNT_TEMPLATE",
     "CASES_MEAN_TEMPLATE",
     "OPEN_MARKS_NOTE",
     "MARGIN_BAND_TEMPLATE",
@@ -357,6 +358,8 @@ FROM_LEVEL_TEMPLATE = "{change} from {level}"
 #: A reference level and what it counts: a pass rate's passes of its trials, a figure's mean of its cases, as the scorecard says it.
 LEVEL_COUNT_TEMPLATE = "{level}, {count}"
 TRIALS_COUNT_TEMPLATE = "{passed} of {trials} trials"
+#: The same count where some of the arm's trials were not graded: over the graded ones, with the rest beside it.
+GRADED_COUNT_TEMPLATE = "{passed} of {trials} graded trials, {ungraded} not graded"
 CASES_MEAN_TEMPLATE = "mean of {cases} cases"
 
 #: A change chart drawn as dots where some row carries no interval: its open mark says so.

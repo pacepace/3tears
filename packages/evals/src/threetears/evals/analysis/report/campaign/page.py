@@ -498,6 +498,8 @@ def _lead_blocks(
                     words=words,
                     luck=luck,
                     brief=several and luck is not None,
+                    bundle=report.bundle,
+                    control_key=readings.control,
                 )
                 sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)

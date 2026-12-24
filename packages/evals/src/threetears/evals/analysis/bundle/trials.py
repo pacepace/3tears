@@ -21,7 +21,9 @@ trial ``trial_exclusion`` leaves out of the measures needing every dimension, th
 The census (:class:`ArmScoreboard`) is a count, never a score: it says how many trials each arm ran, lost, could
 use, passed and failed. The rows (:class:`TrialRow`) carry what a reader needs to see why — the failed checks, the
 judge's scores and reasons, what the case asked and the tail of what the judge was handed — each capped by
-:mod:`~threetears.evals.analysis.bundle.caps`, and the rows themselves capped with the lost and failed kept first.
+:mod:`~threetears.evals.analysis.bundle.caps`, and the rows themselves capped with the lost and failed kept first. Where
+the cap leaves rows out, every case's outcomes are carried beside them, so no per-case reading is made of the rows that
+happen to be held (:func:`case_outcomes`, the one reader of a case's states).
 Part of the bundle assembler (:mod:`threetears.evals.analysis.bundle.assemble`).
 """
 
@@ -31,7 +33,7 @@ import hashlib
 import math
 import re
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -53,6 +55,7 @@ from threetears.evals.analysis.bundle.schema import (
     ArmCostSources,
     ArmPricing,
     ArmScoreboard,
+    CaseOutcomes,
     CostSourceSpend,
     FailCause,
     JudgedMeasure,
@@ -104,22 +107,91 @@ _STALE_TRIALS_REMEDY = "a member run changed while the report was read; read it 
 _NUMBERED_ID = re.compile(r"(.*)-(\d+)")
 
 
-def trial_order(case_id: str, arm_position: int, repeat: int) -> tuple[str, int, str, int, int]:
-    """A trial's place in the order the page's Trials table lists them and the console lists its misses: case by
-    case, then arm, then repeat.
+def trial_order(
+    places: Mapping[str, int | None], case_ids: Collection[str]
+) -> Callable[[str, int, int], tuple[int, str, int, str, int, int]]:
+    """The order the page's Trials table lists trials in and the console lists its misses: case by case, then arm,
+    then repeat. Cases go by their stored place (:func:`case_places`), the number a page calls an unnamed case by.
 
-    A case id ending in ``-<number>`` sorts by that number under its prefix, so a generated ``{template}-2``
-    precedes ``{template}-10``; any other id sorts as its text.
+    Where some case carries no place (a bundle assembled before places were carried, or a case no member run's list
+    holds), every case goes by its id instead, so one list holds one order: an id ending in ``-<number>`` sorts by that
+    number under its prefix, so a generated ``{template}-2`` precedes ``{template}-10``; any other as its text.
 
-    :param case_id: The trial's stored test case id.
-    :param arm_position: Its arm's place among the arms as the bundle lists them.
-    :param repeat: Which repeat of the case it is.
-    :return: The sort key.
+    :param places: Each case's place, by case id.
+    :param case_ids: Every case the list holds.
+    :return: The sort key of a trial: its stored test case id, its arm's place among the arms as the bundle lists
+        them, and which repeat of the case it is.
     """
-    numbered = _NUMBERED_ID.fullmatch(case_id)
-    if numbered is None:
-        return (case_id, -1, case_id, arm_position, repeat)
-    return (numbered.group(1), int(numbered.group(2)), case_id, arm_position, repeat)
+    placed = all(places.get(case) is not None for case in case_ids)
+
+    def order(case_id: str, arm_position: int, repeat: int) -> tuple[int, str, int, str, int, int]:
+        place = (places.get(case_id) or 0) if placed else 0
+        numbered = _NUMBERED_ID.fullmatch(case_id)
+        prefix, number = (case_id, -1) if numbered is None else (numbered.group(1), int(numbered.group(2)))
+        return (place, prefix, number, case_id, arm_position, repeat)
+
+    return order
+
+
+def counts_every_trial(bundle: AnalysisContextBundle) -> bool:
+    """Whether the bundle says how every trial of every case ended, so a per-case reading can be made: it holds every
+    trial's row, or every case's outcomes beside the rows it holds. False only for a bundle past the trial cap that was
+    assembled before those were carried: no page states a case's state from it."""
+    return not bundle.trials_omitted or bool(bundle.case_outcomes)
+
+
+def holds_every_failure(bundle: AnalysisContextBundle) -> bool:
+    """Whether the bundle holds the row of every trial that failed, which alone says what failed it and shows its
+    reply. The cap keeps every lost and failed trial before any that passed, so it is False only where they number more
+    than :data:`~threetears.evals.analysis.bundle.caps.MAX_TRIALS`."""
+    return not bundle.trials_omitted or sum(trial.state == "failed" for trial in bundle.trials) == sum(
+        sum(board.failed.values()) for board in bundle.scoreboard
+    )
+
+
+def case_outcomes(bundle: AnalysisContextBundle) -> list[CaseOutcomes]:
+    """How each case's trials ended on each arm, in the trials' order: over every trial that ran, whether the bundle
+    holds its row or not, so every per-case state a page or a report's input gives is read here and never off the rows,
+    which stop at :data:`~threetears.evals.analysis.bundle.caps.MAX_TRIALS`. Over the rows held alone where
+    :func:`counts_every_trial` is False, which only names cases may read.
+
+    :param bundle: The aspect's evidence.
+    :return: The cases.
+    """
+    if bundle.case_outcomes:
+        return bundle.case_outcomes
+    position = {board.variant_key: index for index, board in enumerate(bundle.scoreboard)}
+    cases: dict[str, CaseOutcomes] = {}
+    # By repeat where a case ran twice on one arm at one repeat, as the rows are; stable, so ties keep the rows' order.
+    for trial in sorted(bundle.trials, key=lambda trial: trial.repeat):
+        held = cases.get(trial.case_id)
+        if held is None:
+            held = cases[trial.case_id] = CaseOutcomes(
+                case_id=trial.case_id,
+                label=trial.case_label,
+                place=trial.case_place,
+                stratum=trial.stratum,
+                arms=[[] for _ in position],
+            )
+        if trial.arm in position:
+            held.arms[position[trial.arm]].append((trial.state, trial.cause))
+    return [cases[case] for case in dict.fromkeys(trial.case_id for trial in bundle.trials)]
+
+
+def cases_ended(bundle: AnalysisContextBundle, state: TrialState, *, arm: str | None = None) -> list[str]:
+    """The cases with a trial that ended in ``state``, by id, in the trials' order (:func:`case_outcomes`).
+
+    :param bundle: The aspect's evidence.
+    :param state: How the trial ended.
+    :param arm: The arm that ran it, by variant key; any arm where None.
+    :return: The cases, each once.
+    """
+    read = [index for index, board in enumerate(bundle.scoreboard) if arm is None or board.variant_key == arm]
+    return [
+        case.case_id
+        for case in case_outcomes(bundle)
+        if any(ended == state for index in read for ended, _ in case.arms[index])
+    ]
 
 
 #: The roles a trial's recorded errors are written under, in the order :attr:`TrialRow.error_words` lists them.
@@ -227,8 +299,9 @@ class PassCount:
     :ivar ran: Trials that ran.
     :ivar cases: Distinct cases that ran.
     :ivar graded_cases: Distinct cases with a graded trial.
-    :ivar ungraded_cases: The cases of the trials not graded that the bundle holds, in the trials' order (a bundle
-        that holds only some trials keeps the lost ones first); ``ran - graded`` counts them all.
+    :ivar ungraded_cases: The cases of the trials not graded, in the trials' order.
+    :ivar ungraded_cases_in_part: Whether those are only some of them: the bundle holds fewer lost trials than were
+        lost, and no outcome of the rest (:func:`counts_every_trial`).
     :ivar ungraded_role: The role the first held ungraded trial's error was recorded under (``judge``, ``test setup``,
         ...); None where none is held, or it names none.
     :ivar ungraded_error: That error, in its own words; None where none is held.
@@ -248,6 +321,7 @@ class PassCount:
     ungraded_role: str | None
     ungraded_error: str | None
     ungraded_causes: tuple[str, ...] = ()
+    ungraded_cases_in_part: bool = False
     candidate_failed: int = 0
     candidate_error: str | None = None
 
@@ -269,7 +343,7 @@ def pass_count(bundle: AnalysisContextBundle, board: ArmScoreboard) -> PassCount
     :param board: The arm's scoreboard row in it.
     :return: The count.
     """
-    # Lost trials are kept first where a bundle holds only some trials, so the held ones are the lost ones it has.
+    # Lost trials are kept first where a bundle holds only some trials, so an error is held wherever one was lost.
     lost = [trial for trial in bundle.trials if trial.arm == board.variant_key and trial.state == "lost"]
     recorded = next((trial.error_words for trial in lost if trial.error_words), None)
     role, words = first_recorded_error(recorded) if recorded is not None else (None, None)
@@ -290,7 +364,8 @@ def pass_count(bundle: AnalysisContextBundle, board: ArmScoreboard) -> PassCount
         ran=board.ran,
         cases=board.cases,
         graded_cases=board.usable_cases,
-        ungraded_cases=tuple(dict.fromkeys(trial.case_id for trial in lost)),
+        ungraded_cases=tuple(cases_ended(bundle, "lost", arm=board.variant_key)),
+        ungraded_cases_in_part=not counts_every_trial(bundle) and len(lost) < board.ran - board.usable,
         ungraded_role=role,
         ungraded_error=words,
         ungraded_causes=tuple(sorted(board.lost, key=lambda cause: (-board.lost[cause], cause))),
@@ -346,6 +421,8 @@ class TrialsAndCensus:
     scoreboard: list[ArmScoreboard]
     trials: list[TrialRow]
     trials_omitted: int
+    #: How every trial of every case ended, where ``trials`` leaves some out; else empty.
+    case_outcomes: list[CaseOutcomes]
     #: Whether the member runs' case lists differ, so a case's place is where it first stands in their union, in run
     #: order, and no one run's list need hold it at that line (``AnalysisContextBundle.case_lists_differ``).
     case_lists_differ: bool = False
@@ -400,10 +477,12 @@ def trials_and_census(
     arms = sorted({result.variant_key for result in results}, key=lambda key: (position.get(key, len(position)), key))
     by_arm = {arm: [result for result in results if result.variant_key == arm] for arm in arms}
     scoreboard = [_census(arm, by_arm[arm], readings) for arm in arms]
+    places = case_places(case_lists)
+    order = trial_order(places, {result.test_case_id for result in results})
     ordered = sorted(
         results,
         key=lambda result: (
-            trial_order(result.test_case_id, position.get(result.variant_key, len(position)), result.k_iteration),
+            order(result.test_case_id, position.get(result.variant_key, len(position)), result.k_iteration),
             result.eval_run_id,
             result.id,
         ),
@@ -411,9 +490,10 @@ def trials_and_census(
     kept, omitted = capped(ordered, MAX_TRIALS, weight=lambda result: _KEEP_WEIGHT[readings[result.id].state])
     traced = [result.id for result in kept if result.has_trace]
     evidence = load_judge_evidence(traced) if traced else {}
-    labels = _case_labels(kept, strata, evidence, names or {})
+    # A case whose trials were all left out is labelled too where no transcript would label it, as a held one is.
+    left_out = [result for result in ordered if not result.has_trace] if omitted else []
+    labels = _case_labels([*kept, *left_out], strata, evidence, names or {})
     whole = _whole(kept, load_results)
-    places = case_places(case_lists)
     rows = [
         _row(
             f"T{index}",
@@ -432,6 +512,7 @@ def trials_and_census(
         scoreboard=scoreboard,
         trials=rows,
         trials_omitted=omitted,
+        case_outcomes=_outcomes(ordered, arms, readings, labels, strata, names or {}, places) if omitted else [],
         case_lists_differ=len({tuple(cases) for cases in case_lists}) > 1,
     )
 
@@ -635,6 +716,35 @@ def taken_up(created_by: str, runs: Sequence[EvalRun], results: Sequence[ResultV
         for run in runs
         if run.status != "completed" and run.launch_group_id is not None and run.launch_group_id != newest
     )
+
+
+def _outcomes(
+    ordered: Sequence[ResultView],
+    arms: Sequence[str],
+    readings: Mapping[str, TrialReading],
+    labels: Mapping[str, str],
+    strata: Mapping[str, str | None],
+    names: Mapping[str, str],
+    places: Mapping[str, int],
+) -> list[CaseOutcomes]:
+    """How every trial of every case ended, in the trials' order (``ordered``), each arm's in ``arms``' order: a state
+    and a cause a trial, with what names the case. A case no held trial labels (``labels``) carries the name its author
+    gave it, or none: what it asked was not read."""
+    by_case: dict[str, dict[str, list[tuple[TrialState, str | None]]]] = {}
+    for result in ordered:
+        reading = readings[result.id]
+        by_arm = by_case.setdefault(result.test_case_id, {arm: [] for arm in arms})
+        by_arm[result.variant_key].append((reading.state, reading.cause))
+    return [
+        CaseOutcomes(
+            case_id=case,
+            label=labels.get(case) or names.get(case),
+            place=places.get(case),
+            stratum=strata.get(case),
+            arms=list(by_arm.values()),
+        )
+        for case, by_arm in by_case.items()
+    ]
 
 
 def _whole(
@@ -855,20 +965,20 @@ def _unanswered(results: Sequence[ResultView]) -> list[RoleUnanswered]:
 
 
 def _case_labels(
-    kept: Sequence[ResultView],
+    results: Sequence[ResultView],
     strata: Mapping[str, str | None],
     evidence: Mapping[str, JudgeEvidence],
     names: Mapping[str, str],
 ) -> dict[str, str]:
-    """Each kept case's label: the name its author gave it; else its stratum, then the first input its first kept
-    trial's transcript recorded, else its id.
+    """Each case's label, over ``results``, the kept trials first: the name its author gave it; else its stratum, then
+    the first input its first trial's transcript recorded, else its id.
 
     A given name is the one label a person chose, and the report names the case by it. The rest is derived rather
     than declared: a generated test case carries no human label, and the first thing it asked, as the judge was shown
     it, is evidence of what it is, where a guessed name would not be.
     """
     labels: dict[str, str] = {}
-    for result in kept:
+    for result in results:
         if result.test_case_id in labels:
             continue
         if (given := names.get(result.test_case_id)) is not None:
