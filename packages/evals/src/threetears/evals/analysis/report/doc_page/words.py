@@ -244,7 +244,12 @@ NO_SIGN_ON: Final = "No sign of a difference on {places}: the full results give 
 
 #: Over the pass rate's columns: what a pass is, where the campaign's rules say, and what each rate is over: the cases
 #: and how often each was tried, never their product, which reads as that many separate cases.
-PASS_HEAD: Final[dict[bool, str]] = {True: "Passed every check", False: "Pass rate"}
+#: A pass an aspect declares the checks of is headed as that, since other checks were graded and count for nothing in it.
+PASS_HEAD: Final[dict[str, str]] = {
+    "every": "Passed every check",
+    "declared": "Passed the checks that count",
+    "unstated": "Pass rate",
+}
 TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
 TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.

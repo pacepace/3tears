@@ -39,7 +39,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, Result
-from threetears.evals.analysis import ComparisonFamily, assemble_context_bundle
+from threetears.evals.analysis import AnalysisContextBundle, ComparisonFamily, assemble_context_bundle
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
@@ -188,6 +188,10 @@ async def _tallied_result(k: int, v1: Sequence[int], v2: Sequence[int], *, quest
     calls: Counter[tuple[str, int]] = Counter()
     arms = {"v1": _tallied("v1", v1, calls), "v2": _tallied("v2", v2, calls)}
     return await Eval(_cases(len(v1)), arms, [_passed], k=k, name="smalln", question=question).run(store=":memory:")
+
+
+def _never(case: Mapping[str, Any], output: Any) -> bool:
+    return False
 
 
 def _family(result: Result) -> ComparisonFamily:
@@ -402,30 +406,45 @@ async def test_a_question_asked_after_the_results_reads_the_even_hedge_and_says_
     assert LATE_QUESTION_SENTENCE in str(asked).splitlines() and LATE_QUESTION_SENTENCE in family.disclosure
 
 
+def _under_a_pass_of(checks: Sequence[str], result: Result, *, set_at: str | None = None) -> AnalysisContextBundle:
+    """A comparison read again with its pass declared to be ``checks``: with its question, or at ``set_at``."""
+    campaign = off_loop(get_campaign, result.host.storage, result.campaign_id, result.scope_id)
+    (aspect,) = campaign.aspects
+    assert aspect.design is not None
+    design = aspect.design.model_copy(update={"pass_checks": list(checks)})
+    ruled = aspect.model_copy(update={"design": design, "pass_checks_declared_at": set_at})
+    return off_loop(
+        assemble_context_bundle,
+        campaign.model_copy(update={"aspects": [ruled]}),
+        storage=result.host.storage,
+        profile=result.host.profile,
+    )
+
+
 async def test_what_a_pass_is_set_after_the_results_leans_the_question_no_way() -> None:
     """What a pass is made of, chosen with the readings in view, could be the choice that favours the arm asked about,
     so the bet reads the even hedge, as it does for a margin or a control set then."""
     n = 12
     arms = {"v1": _planned("v1", {i: 1 for i in range(n)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(n)})}
     asked = await Eval(_cases(n), arms, [_passed], k=1, name="late pass", question=_QUESTION).run(store=":memory:")
-    campaign = off_loop(get_campaign, asked.host.storage, asked.campaign_id, asked.scope_id)
-    (aspect,) = campaign.aspects
-    assert aspect.design is not None
-    ruled = campaign.model_copy(
-        update={
-            "aspects": [
-                aspect.model_copy(
-                    update={
-                        "design": aspect.design.model_copy(update={"pass_checks": ["_passed"]}),
-                        "pass_checks_declared_at": "2999-01-01T00:00:00+00:00",
-                    }
-                )
-            ]
-        }
-    )
-    bundle = off_loop(assemble_context_bundle, ruled, storage=asked.host.storage, profile=asked.host.profile)
-    (family,) = bundle.multiple_comparisons.families
+    (family,) = _under_a_pass_of(["_passed"], asked, set_at="2999-01-01T00:00:00+00:00").multiple_comparisons.families
     assert (_family(asked).lean, family.primary, family.lean) == ("better", "_passed", None)
+
+
+async def test_the_advice_under_a_declared_pass_reads_the_trials_the_pass_count_does() -> None:
+    """A second grader every answer fails takes every pass away until the pass is declared to be the first alone; the
+    advice, on that first grader, then reads the very trials the page counts as passed."""
+    n = 30
+    arms = {"v1": _planned("v1", {i: 0 for i in range(n)}), "v2": _planned("v2", {i: int(i < 25) for i in range(n)})}
+    result = await Eval(_cases(n), arms, [_passed, _never], k=1, name="ruled", question=_QUESTION).run(store=":memory:")
+    assert {board.passed for board in result.report.bundle.scoreboard} == {0}
+    bundle = _under_a_pass_of(["_passed"], result)
+    (family,) = bundle.multiple_comparisons.families
+    (advised,) = [one for one in family.comparisons if one.name == family.primary]
+    passed = {board.variant_key: board.passed for board in bundle.scoreboard}
+    assert advised.advice == "switch"
+    assert [side.mean for side in (advised.control, advised.contrast)] == [0, 25 / n]
+    assert [passed[side.variant_key] for side in (advised.control, advised.contrast)] == [0, 25]
 
 
 async def test_a_decision_says_when_it_was_made_and_where_the_arm_stands_now() -> None:

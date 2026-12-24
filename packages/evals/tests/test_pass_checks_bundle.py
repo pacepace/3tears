@@ -18,133 +18,33 @@ from __future__ import annotations
 
 from collections import Counter
 from collections.abc import Sequence
-from dataclasses import replace
 from typing import Any
 
 import pytest
 
-from packages.evals.tests.factories import (
-    fixture_variant_key,
-    make_aspect_campaign,
-    make_eval_result,
-    make_eval_run,
-    minimal_aspect_design,
+from packages.evals.tests.factories import fixture_variant_key
+from packages.evals.tests.pass_checks_support import (
+    CASES,
+    CITED,
+    FILED,
+    RESOLVES,
+    UNCITED,
+    UNFILED,
+    WARM,
+    asked_campaign,
 )
-from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
-from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis import AnalysisContextBundle
 from threetears.evals.analysis.bundle import trials as trials_module
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, ArmScoreboard
 from threetears.evals.analysis.bundle.trials import case_outcomes, declared_kind, holds_a_check
-from threetears.evals.kernel.declaration import CampaignArm
-from threetears.evals.kernel.host.measures import MeasureRegistry
-from threetears.evals.kernel.identity import IDENTITY_VERSION
-from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
+from threetears.evals.kernel.metrics import goal_check_measure
 from threetears.evals.kernel.scoring import pass_hat_k_at
-from threetears.evals.schema.models import EvalResult, EvalRun, GoalStateOutcome, RubricScore
 
-FILED = 'call_count("ticket.file") >= 1'
-RESOLVES = "support.resolves_the_request"
-WARM = "support.reads_warmly"
-CITED = "source_cited"
 RULE = (FILED, RESOLVES)
 
-CITED_MEASURE = MetricDescriptor(
-    name=CITED,
-    data_type="boolean",
-    family="mechanical",
-    transferability_class="mechanical",
-    attribution_scope="end_to_end",
-    description="Whether the reply cited its source.",
-    merit_axis="quality",
-    reader_name="Source cited",
-    higher_is_better=True,
-)
 
-CASES = 6
-#: The candidate's cases: one whose request was never filed, one that cited nothing, one the judge could not tell the
-#: warmth of, and warmth under the bar on every other. Only the first fails the declared pass.
-UNFILED, UNCITED, UNTOLD = 0, 1, 2
-
-
-def _results(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
-    """One trial a case; the control holds every check."""
-
-    def trial(case: int) -> EvalResult:
-        untold = candidate and case == UNTOLD
-        warmth = 4 if not candidate or case == UNCITED else 1
-        return make_eval_result(
-            id=f"{run.candidate_model}-{case}",
-            eval_run_id=run.id,
-            scope_id=run.scope_id,
-            model=run.candidate_model,
-            test_case_id=f"tc-{case}",
-            goal_state_outcomes=[GoalStateOutcome(expression=FILED, passed=not (candidate and case == UNFILED))],
-            host_measures={CITED: not (candidate and case == UNCITED)},
-            rubric_scores=[
-                RubricScore(dim=dim, score=score, scale="ordinal", axis="capability", judge_temperature=0.0)
-                for dim, score in ((RESOLVES, 4), (WARM, warmth))
-                if not (untold and dim == WARM)
-            ],
-            judge_cannot_tell={WARM: "The transcript does not say."} if untold else {},
-            judge_model="judge-model",
-        )
-
-    return [trial(case) for case in range(CASES)]
-
-
-def _bundle(
-    pass_checks: Sequence[str] = (), *, asked: bool = False, primary: Sequence[str] = (), late: bool = False
-) -> AnalysisContextBundle:
-    """``steady`` holding every check beside ``brisk``, under a design declaring ``pass_checks``; with ``asked``, under
-    the question whether ``brisk`` is better, decided on ``primary``, its pass checks declared after the results where
-    ``late``."""
-    runs = [
-        make_eval_run(
-            id=f"run-{model}",
-            status="completed",
-            candidate_model=model,
-            rubric_scales={RESOLVES: "ordinal", WARM: "ordinal"},
-        )
-        for model in ("steady", "brisk")
-    ]
-    results = {run.id: _results(run, candidate=run.candidate_model == "brisk") for run in runs}
-    at = min(run.created_at for run in runs)
-    question: dict[str, Any] = {
-        "question": "is brisk better?",
-        "asked_at": at,
-        "control": CampaignArm(
-            label="steady",
-            role="control",
-            variant_key=fixture_variant_key("steady"),
-            identity_version=IDENTITY_VERSION,
-            named_at=at,
-        ),
-    }
-    campaign = make_aspect_campaign(
-        label="b",
-        run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(
-            pass_checks=list(pass_checks),
-            merit_axes=["quality"] if asked else None,
-            primary_readings=list(primary),
-        ),
-        **(question if asked else {}),
-        scope_id=runs[0].scope_id,
-        name="pass checks",
-        subject_id=runs[0].subject_snapshot.subject_id,
-        subject_kind="s",
-    )
-    if late:
-        (aspect,) = campaign.aspects
-        campaign = campaign.model_copy(
-            update={"aspects": [aspect.model_copy(update={"pass_checks_declared_at": "2999-01-01T00:00:00+00:00"})]}
-        )
-    profile = toyhost_profile()
-    measures = MeasureRegistry((*TOYHOST_MEASURES, CITED_MEASURE), families=profile.measures.families)
-    return assemble_context_bundle(
-        campaign, storage=ToyhostStorage(runs, results), profile=replace(profile, measures=measures)
-    )
+def _bundle(pass_checks: Sequence[str] = (), **asked: Any) -> AnalysisContextBundle:
+    return asked_campaign(pass_checks, **asked).bundle()
 
 
 def _board(bundle: AnalysisContextBundle, model: str = "brisk") -> ArmScoreboard:

@@ -59,6 +59,7 @@ from functools import partial
 from types import MappingProxyType
 from typing import Any, Literal
 
+from threetears.evals.analysis.also_graded import also_graded
 from threetears.evals.analysis.arms import writer_arms
 from threetears.evals.analysis.bundle.caps import capped_text
 from threetears.evals.analysis.bundle.comparisons import described_measures
@@ -79,7 +80,12 @@ from threetears.evals.analysis.bundle.schema import (
     TrialRow,
 )
 from threetears.evals.analysis.bundle.measures import JUDGED_HOST_DROP
-from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial, holds_every_failure
+from threetears.evals.analysis.bundle.trials import (
+    case_outcomes,
+    counts_every_trial,
+    declared_pass_checks,
+    holds_every_failure,
+)
 from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.aa_check import check_reading
@@ -105,6 +111,9 @@ from threetears.evals.analysis.report_input import (
     SHARE_UNIT,
     ANALYST_ASPECT_FIELDS,
     ANALYST_CONTRAST_FIELDS,
+    AlsoGraded,
+    AlsoGradedArm,
+    EveryCheck,
     ApparatusConfound,
     Arm,
     Aspect,
@@ -171,6 +180,7 @@ from threetears.evals.kernel.metrics import (
     goal_check_of,
     reads_as_share,
 )
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.kernel.surface import CellFacts
 from threetears.evals.kernel.usage_capture import PRODUCTION_COST_SOURCES, ProductionCostSource
 
@@ -346,6 +356,7 @@ class _Builder:
                     PriorInsight(statement=insight.statement, confidence=insight.confidence)
                     for insight in bundle.aspects[0].prior_insights
                 ],
+                "also_graded": self.also_graded(),
                 **tallies,
                 # Only where a run recorded its rig, so an input over runs that recorded none carries no key.
                 **({"apparatus": apparatus} if (apparatus := self.apparatus()) is not None else {}),
@@ -528,16 +539,21 @@ class _Builder:
 
     def pass_rule(self, aspect: AnalysisContextBundle, *, k: int | None) -> PassRule:
         """How a trial on the aspect passes, as the bundle's census decided it (``read_trial``): every check, every
-        capability dimension at the behavior's threshold, a boundary dimension apart; and the trials that passed with
-        nothing to fail them."""
+        capability dimension at the behavior's threshold, a boundary dimension apart, or only those its design declares
+        a pass is made of; and the trials that passed with nothing to fail them."""
         threshold = aspect.frontier.rubric_threshold
+        declared = declared_pass_checks(aspect.declared)
+        standard = PassStandard(threshold=threshold, catalog=aspect.measure_catalog, pass_checks=declared)
         judged = [measure for measure in aspect.judged_measures if measure.family == RUBRIC_FAMILY]
-        dimensions = sorted(measure.name for measure in judged if measure.axis == "capability")
-        checks = sorted(
+        graded = sorted(measure.name for measure in judged if measure.axis == "capability")
+        dimensions = [name for name in graded if standard.holds(name)]
+        every = sorted(
             name
             for name, descriptor in aspect.measure_catalog.items()
             if goal_check_of(name) is not None or name == MATCH_MEASURE or descriptor.is_check
         )
+        checks = [name for name in every if standard.holds(name)]
+        guardrails = [name for name in every if name not in checks and aspect.measure_catalog[name].guardrail]
         named = [check_held(name, aspect.measure_catalog[name]) for name in checks if goal_check_of(name) is None]
         criteria: list[PassCriterion] = []
         if any(goal_check_of(name) is not None for name in checks):
@@ -547,13 +563,39 @@ class _Builder:
         return PassRule(
             criteria=criteria,
             threshold=threshold,
-            label=pass_threshold_label(k, threshold, criteria=criteria, checks=named),
+            label=pass_threshold_label(k, threshold, criteria=criteria, checks=named, declared=len(declared)),
             dimensions=dimensions,
             boundary=sorted(measure.name for measure in judged if measure.axis == "boundary"),
             checks=checks,
             named_checks=named,
             no_criterion=sum(row.no_criterion for row in aspect.scoreboard),
+            declared=bool(declared),
+            outside=[name for name in (*every, *graded) if name not in {*checks, *dimensions, *guardrails}],
+            guardrail_checks=guardrails,
         )
+
+    def also_graded(self) -> list[AlsoGraded]:
+        """Each check an aspect's declared pass leaves out, once, over the aspects that do
+        (:func:`~threetears.evals.analysis.also_graded.also_graded`)."""
+        catalog = {
+            name: described for aspect in self.bundle.aspects for name, described in aspect.measure_catalog.items()
+        }
+        return [
+            AlsoGraded(
+                check=check.name,
+                held_as=check_held(check.name, catalog[check.name])
+                if check.name in catalog and goal_check_of(check.name) is None
+                else None,
+                aspects=list(check.aspects),
+                arms={
+                    self.arm(key): AlsoGradedArm(
+                        passed=arm.passed, graded=arm.graded, rate=arm.rate, missing=list(arm.missing)
+                    )
+                    for key, arm in check.arms.items()
+                },
+            )
+            for check in also_graded(self.bundle.aspects)
+        ]
 
     def reading(self, row: AspectReading) -> Reading:
         """One candidate's reading on its aspect, as code read it."""
@@ -720,6 +762,10 @@ class _Builder:
                 else None,
                 # None where the census read none, which the row leaves out of its document.
                 pricing=_pricing(row.pricing),
+                # None where the aspect declares no pass checks, or where the arm has no one count of passes.
+                every_check=EveryCheck(passed=held.passed, usable=held.usable)
+                if (held := row.held_every_check) is not None and row.variant_key not in split
+                else None,
                 # The typed fact a reader withholds the row's counts by: never the counts' absence, which an input
                 # that never stated them shares.
                 state=_split_state(split[row.variant_key]) if row.variant_key in split else None,
@@ -1721,9 +1767,12 @@ def _pass_rule_sentence(rule: PassRule) -> str:
     """How a trial on an aspect passes, in one plain sentence built from its pass rule: goal checks summed up, every
     other check named as the rule names it (``PassRule.named_checks``)."""
     judged = "every judged dimension, guardrails aside," if rule.boundary else "every judged dimension"
+    goals = "every goal check passed"
+    if rule.declared:
+        judged, goals = "each judged dimension its pass declares", "each goal check its pass declares passed"
     held = [
         "its candidate did not fail",
-        *(["every goal check passed"] if "goal_checks" in rule.criteria else []),
+        *([goals] if "goal_checks" in rule.criteria else []),
         *rule.named_checks,
         *([f"{judged} scored at least {rule.threshold} of 5"] if rule.dimensions else []),
     ]

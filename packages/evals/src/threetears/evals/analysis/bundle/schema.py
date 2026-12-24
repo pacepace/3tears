@@ -3457,6 +3457,14 @@ class EveryCheckCount(EvalDocumentModel):
     )
 
 
+class OutsideCheckCount(EvalDocumentModel):
+    """How often an arm held one check its aspect's declared pass leaves out."""
+
+    name: str = Field(min_length=1, description="The check's measure key, or the judged dimension's name.")
+    passed: int = Field(ge=0, description="Trials that held it: a judged dimension's, at the bar a pass would ask.")
+    graded: int = Field(ge=1, description="Trials it graded.")
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3473,6 +3481,16 @@ class ArmScoreboard(EvalDocumentModel):
         description=(
             "The count with every check held, where the aspect declares the checks its pass is made of "
             "(`AspectDesign.pass_checks`). None = none declared, and `passed` is that count."
+        ),
+    )
+    # Left out while empty, for the same reason.
+    outside_checks: list[OutsideCheckCount] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check the arm's trials were graded on that the aspect's declared pass leaves out, by name, with how "
+            "many held it. A guardrail is read in `guardrails`, never here. Empty = no pass checks declared, or none "
+            "left out."
         ),
     )
     cases: int = Field(ge=0, description="Distinct cases run.")

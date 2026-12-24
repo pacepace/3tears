@@ -533,7 +533,8 @@ def _pass_head(report_input: ReportInput, arms: Sequence[str], aspects: Sequence
     """What heads the pass rate's columns: what a pass is, where every aspect's rule says, and how many tries each rate is
     over, a range where they differ."""
     rules = [aspect.pass_rule for aspect in report_input.aspects if aspect.pass_rule is not None]
-    head = PASS_HEAD[bool(rules) and all(rule.checks or rule.dimensions for rule in rules)]
+    stated = bool(rules) and all(rule.checks or rule.dimensions for rule in rules)
+    head = PASS_HEAD["unstated" if not stated else "declared" if any(rule.declared for rule in rules) else "every"]
     boards = [aspect_board(report_input, aspect) for aspect in aspects]
     counts = [row.usable for board in boards for arm, row in board.items() if arm in arms and row.usable]
     depth = _depth(report_input, arms, aspects, forms)

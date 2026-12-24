@@ -45,6 +45,7 @@ from threetears.evals.kernel.scoring import (
     PassStandard,
     TrialVerdict,
     measure_catalog_of,
+    outside_checks,
     pool_pass_hat_k,
     trial_verdict,
 )
@@ -302,6 +303,35 @@ class TestPassK:
         reason = entry["pass_hat_k_unmeasured_reason"]
         assert reason != NO_PASS_CRITERION_REASON, "the trial carried goal checks and a judge, only none declared"
         assert reason.startswith("no attempt carried a reading of any check the aspect's pass is made of")
+
+
+# --- what a declared pass leaves out --------------------------------------------------------------------------------
+
+
+def _left_out(result: EvalResult, *pass_checks: str) -> dict[str, bool]:
+    return outside_checks(result, PassStandard(threshold=3, catalog=CATALOG, pass_checks=frozenset(pass_checks)))
+
+
+def test_each_check_left_out_says_whether_the_trial_held_it_and_a_guardrail_is_none_of_them() -> None:
+    trial = _trial(goals={TAGGED: False}, scores={WARM: 2}, measures={STALLED: True, LEAKED: True})
+    assert _left_out(trial, FILED, RESOLVES) == {
+        goal_check_measure(TAGGED): False,
+        CITED: True,
+        STALLED: False,
+        WARM: False,
+    }
+    assert _left_out(trial) == {}, "with nothing declared a pass leaves nothing out"
+
+
+def test_a_check_left_out_says_nothing_of_a_trial_it_did_not_grade_or_the_setup_broke() -> None:
+    assert WARM not in _left_out(_trial(cannot_tell=(WARM,)), FILED)
+    assert _left_out(_trial(infra_error="the sandbox died"), FILED) == {}
+
+
+def test_a_trial_the_candidate_never_answered_holds_no_goal_check_and_no_judged_dimension() -> None:
+    """As every rate counts it: a check that nothing was done holds on a conversation nobody took part in."""
+    held = _left_out(_trial(candidate_error="the model refused"), FILED)
+    assert held[goal_check_measure(TAGGED)] is False and held[WARM] is False and held[RESOLVES] is False
 
 
 # --- the declaration -----------------------------------------------------------------------------------------------

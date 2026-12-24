@@ -302,7 +302,10 @@ The first screen carries the minimum a reader needs to grasp the result; every c
 - **Scoreboard**: a bare table of counts and the cost per 1,000 replies (per 1,000,000 when that is under a cent), the ruler every table of the campaign states the cost on.
   A trial passed when every check passed (a goal check, the label and a check the host declares; on the quick path a
   field grader is the label and a `bool` grader a check) and every judged dimension cleared its bar, and a case
-  passed when every trial of it did, on the console as on the page. A failure cause beside checks and the judge
+  passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
+  made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
+  graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
+  A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
   cause the scoreboard lumps together). Under it, in normal weight, never bold, never first, the facts that change

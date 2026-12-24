@@ -38,7 +38,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from threetears.evals.analysis.cells import unread_arms
@@ -62,6 +62,7 @@ from threetears.evals.analysis.bundle.schema import (
     CaseOutcomes,
     CostSourceSpend,
     EveryCheckCount,
+    OutsideCheckCount,
     FailCause,
     JudgedMeasure,
     RoleUnanswered,
@@ -83,7 +84,7 @@ from threetears.evals.kernel.result_condition import (
     delivered_a_turn,
     runs_again,
 )
-from threetears.evals.kernel.scoring import FailedCheck, PassStandard, failed_checks, trial_verdict
+from threetears.evals.kernel.scoring import FailedCheck, PassStandard, failed_checks, outside_checks, trial_verdict
 from threetears.evals.kernel.usage_capture import (
     ProductionCostSource,
     SourceCost,
@@ -404,6 +405,8 @@ class TrialReading:
     :ivar outside_checks: The checks it failed that its aspect's declared pass leaves out; empty where none is declared.
     :ivar every_check: How it would have ended with every check held, where its aspect declares its pass checks; None
         where none are declared, when ``state`` is that.
+    :ivar outside_held: Whether it held each check that pass leaves out, by name, guardrails aside
+        (:func:`~threetears.evals.kernel.scoring.outside_checks`).
     """
 
     state: TrialState
@@ -412,6 +415,7 @@ class TrialReading:
     no_criterion: bool = False
     outside_checks: tuple[TrialCheck, ...] = ()
     every_check: TrialState | None = None
+    outside_held: Mapping[str, bool] = field(default_factory=dict)
 
 
 def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
@@ -434,6 +438,7 @@ def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
         every_check=(
             trial_verdict(result, replace(standard, pass_checks=frozenset())).state if standard.pass_checks else None
         ),
+        outside_held=outside_checks(result, standard),
     )
 
 
@@ -820,6 +825,7 @@ def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, Tria
         passed=sum(1 for reading in states if reading.state == "passed"),
         failed=dict(failed),
         held_every_check=_held_every_check(states),
+        outside_checks=_outside_counts(states),
         cases=len({result.test_case_id for result in results}),
         usable_cases=len({result.test_case_id for result in usable}),
         no_criterion=sum(1 for reading in states if reading.state == "passed" and reading.no_criterion),
@@ -839,6 +845,13 @@ def _held_every_check(states: Sequence[TrialReading]) -> EveryCheckCount | None:
     if not ended:
         return None
     return EveryCheckCount(passed=ended.count("passed"), usable=len(ended) - ended.count("lost"))
+
+
+def _outside_counts(states: Sequence[TrialReading]) -> list[OutsideCheckCount]:
+    """How often an arm held each check its aspect's declared pass leaves out, by the check's name."""
+    graded = Counter(name for reading in states for name in reading.outside_held)
+    passed = Counter(name for reading in states for name, held in reading.outside_held.items() if held)
+    return [OutsideCheckCount(name=name, passed=passed[name], graded=graded[name]) for name in sorted(graded)]
 
 
 def _cost_sources(results: Sequence[ResultView]) -> ArmCostSources | None:
