@@ -8,6 +8,19 @@ packages (bumped in lock-step).
 
 ## v0.101.0 -- 2026-12-21
 
+### backup: no dump or restore tool is started with a password on its command line
+
+**Fixed (security):** both drivers started `pg_dump`, `pg_dumpall`, `psql`, `ysql_dump`, `ysql_dumpall` and `ysqlsh`
+with the whole connection string, password included, as `--dbname`, so every process on the host could read the
+database password (`ps`, `/proc/<pid>/cmdline`) for as long as a backup, verify or restore ran. Every tool is now
+started with the password taken out of its `--dbname` (a URI's user info or `password` parameter, a key=value
+string's `password` pair) and handed to it as `PGPASSWORD`, which only the tool's own user can read. The password
+libpq uses is the same: the connection string's wins over a `PGPASSWORD` the caller's environment holds, as it did.
+New: `threetears.backup.conninfo` (`conninfo_pairs`, `without_password`, `URI_SCHEMES`).
+
+**Consumers:** nothing to change. A deployment that already hands the password through `env=` (`PGPASSWORD`) and a
+password-free DSN is unchanged.
+
 ### enforcement: no lone parenthesised fragment passes unjudged
 
 **Fixed:** a lone parenthesised fragment (`"(SELECT count(*) FROM t)"`, not a statement where it is written) is now

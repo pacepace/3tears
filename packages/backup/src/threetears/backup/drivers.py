@@ -18,6 +18,7 @@ from collections.abc import AsyncIterator, Mapping
 from typing import ClassVar, Protocol, runtime_checkable
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from threetears.backup.conninfo import URI_SCHEMES, conninfo_pairs
 from threetears.backup.process import feed_stdin, pipe_through, stream_stdout
 
 __all__ = [
@@ -247,9 +248,6 @@ class YugabyteDriver(DbDumpDriver):
         return ["ysqlsh", "--dbname", dsn, "--quiet", "--set", "ON_ERROR_STOP=1"]
 
 
-_URI_SCHEMES = ("postgresql://", "postgres://")
-
-
 def _globals_argv(tool: str, dsn: str) -> list[str]:
     """Argv for ``tool`` (pg_dumpall or its ysql_dumpall fork) dumping globals over ``dsn``.
 
@@ -293,64 +291,19 @@ def _dsn_database(dsn: str) -> str | None:
     :return: the database name, or None
     :rtype: str | None
     """
-    if dsn.startswith(_URI_SCHEMES):
+    if dsn.startswith(URI_SCHEMES):
         parts = urlsplit(dsn)
         database = unquote(parts.path[1:]) if parts.path.startswith("/") else ""
         query = parse_qs(parts.query, keep_blank_values=True).get("dbname")
         if query:
             database = query[-1]
         return database or None
-    return _conninfo_pairs(dsn).get("dbname") or None
+    return conninfo_pairs(dsn).get("dbname") or None
 
 
 def _is_conninfo(value: str) -> bool:
     """Whether libpq would expand ``value``, given as a ``dbname``, as a connection string."""
-    return "=" in value or value.startswith(_URI_SCHEMES)
-
-
-def _conninfo_pairs(conninfo: str) -> dict[str, str]:
-    """Parse ``key=value`` conninfo as libpq does: optional spaces around ``=``, single-quoted
-    values, and backslash escapes for a quote or a backslash. A later key wins over an earlier one.
-
-    :param conninfo: the key=value connection string
-    :ptype conninfo: str
-    :return: each keyword's value
-    :rtype: dict[str, str]
-    """
-    pairs: dict[str, str] = {}
-    i, end = 0, len(conninfo)
-    while i < end:
-        while i < end and conninfo[i].isspace():
-            i += 1
-        start = i
-        while i < end and conninfo[i] != "=" and not conninfo[i].isspace():
-            i += 1
-        key = conninfo[start:i]
-        while i < end and conninfo[i].isspace():
-            i += 1
-        if not key or i >= end or conninfo[i] != "=":
-            # not key=value at all; libpq refuses it, and the dump tool will say so in its own words
-            break
-        i += 1
-        while i < end and conninfo[i].isspace():
-            i += 1
-        value: list[str] = []
-        quoted = i < end and conninfo[i] == "'"
-        if quoted:
-            i += 1
-        while i < end:
-            char = conninfo[i]
-            if char == "\\" and i + 1 < end:
-                value.append(conninfo[i + 1])
-                i += 2
-                continue
-            if (quoted and char == "'") or (not quoted and char.isspace()):
-                i += 1
-                break
-            value.append(char)
-            i += 1
-        pairs[key] = "".join(value)
-    return pairs
+    return "=" in value or value.startswith(URI_SCHEMES)
 
 
 _EXTENSION_COMMENT = b"COMMENT ON EXTENSION "
