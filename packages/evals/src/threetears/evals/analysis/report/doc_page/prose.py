@@ -27,7 +27,7 @@ from threetears.evals.analysis.quantities import MONEY, UNIT_NAMES
 from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.report.keys.figure import Figure, FigureKey, PERCENTILE_NAMES
 from threetears.evals.analysis.report.keys.names import internal_arm_ids, reader_names
-from threetears.evals.analysis.report.keys.reads import cost_basis
+from threetears.evals.analysis.report.keys.reads import cost_basis, cost_ruler
 from threetears.evals.analysis.report.keys.resolve import format_figure, keys_in, literal_numbers, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -190,7 +190,7 @@ def unit_faults(
     :raises ValueError: ``forms`` were built from another input.
     """
     per_thousand = _states_cost_per_thousand(report_input)
-    basis = per_count(cost_basis(report_input).noun)
+    basis = per_count(cost_basis(report_input).noun, cost_ruler(report_input).counted)
     # Each key is read as the page prints it: a prose check reads off any page, so in forms built as its page's are.
     forms = forms.checked(report_input) if forms is not None else PageForms.of(report_input)
     for path, text in texts:

@@ -25,6 +25,7 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.cost_unit import REPLIES, money_ruler, per_count
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import cost_basis, cost_ruler, literal_numbers, render, resolve
+from threetears.evals.analysis.report.keys.reads import money_set
 from threetears.evals.analysis.report.gates import task_costs
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.errors import RefusedInput
@@ -74,10 +75,10 @@ def test_a_pages_cost_reads_per_what_its_source_counts(name: str) -> None:
     else:
         assert basis.noun == REPLIES, "money per one thing, and the scoreboard's reply cost, is per reply"
     arm = next(arm.id for arm in held.arms if _resolves(f"cost_per_1k.{arm.id}", held))
-    # Per 1,000, or per 1,000,000 where a cost is under a cent per 1,000 (#993: the ruler moves); per its own noun.
+    # Per 1,000, or per 1,000,000 where cents say too little of it (#993: the ruler moves); per its own noun.
     said = render(f"{{cost_per_1k.{arm}|usd_per_1k}}", {}, forms=PageForms.of(held))
-    # The count the one owner of money's scale moves the page's cost to (#993): per 1,000, or per 1,000,000 where a
-    # cost is under a cent per 1,000; per its own noun.
+    # The count the one owner of money's scale moves the page's cost to (#993): per 1,000, or per 1,000,000 where
+    # cents say too little of it; per its own noun.
     assert said.endswith(f" {per_count(basis.noun, cost_ruler(held).counted)}"), said
 
 
@@ -92,10 +93,10 @@ def test_a_counted_measures_own_figure_reads_per_what_its_label_counts(name: str
             continue  # its figures sit in slices alone, which the gate matrix and lattice tests read
         said = render(f"{{measure.{key}.{arm}.mean|usd_per_1k}}", {}, forms=PageForms.of(held))
         noun = _label_noun(held, key)
-        # The count the family's ruler moves to (#993): its every arm's mean, per 1,000 at least.
-        own = 1000 if measure.unit == "usd_per_1k" else 1_000_000
-        means = [stat.mean for stat in measure.per_arm.values()]
-        assert said.endswith(per_count(noun, money_ruler(means, per=own, start=1000).counted)), said
+        # The count everything the page prints of the measure moves to (#993), per 1,000 at least.
+        own, printed = 1000 if measure.unit == "usd_per_1k" else 1_000_000, money_set(held, key)
+        ruler = money_ruler(printed.amounts, per=own, start=1000, beside=printed.beside)
+        assert said.endswith(per_count(noun, ruler.counted)), said
 
 
 def _page_costs(held: ReportInput) -> list[Any]:

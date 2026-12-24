@@ -182,8 +182,8 @@ class TestTheKairoPlanResolves:
     def test_why_not_prints_each_candidates_uplift_and_contrast(self) -> None:
         text = _rendered(_slot("why_not"))
         # A tenth for both rates' changes, under the precision rule (owner ruling, 2026-11-14).
-        assert "28% more per reply, in-character -6.0 points, pass rate -7.6." in text
-        assert "27% more per reply, in-character -4.7 points." in text
+        assert "28% more per reply, in-character -6.1 points, pass rate -7.6." in text
+        assert "27% more per reply, in-character -4.9 points." in text
 
     def test_watch_prints_the_reasoning_shares_in_whole_percents(self) -> None:
         assert "spent 55% of its output reasoning against September's 76%" in _rendered(_slot("watch"))
@@ -241,7 +241,7 @@ class TestAPathIsMatchedNotSplit:
 
     def test_a_dimension_key_with_dots_resolves(self) -> None:
         assert _figure("judged.persona.holds_character.1017", "pct") == "86.6%"
-        assert _figure("contrast.1017.persona.holds_character.delta", "pts") == "-4.7"
+        assert _figure("contrast.1017.persona.holds_character.delta", "pts") == "-4.9"
 
     def test_an_aspect_id_with_spaces_and_parentheses_resolves(self) -> None:
         assert _figure("aspects.character adherence (v2).margin") == "15"
@@ -348,8 +348,8 @@ class TestFilters:
     def test_usd_per_1k_states_its_ruler(self) -> None:
         assert _figure("scoreboard.September.reply_cost_usd", "usd_per_1k") == "$1.89 per 1,000 replies"
         assert _figure("cost_per_1k.September", "usd_per_1k") == "$1.89 per 1,000 replies"
-        # A change reads to the two figures its interval's width supports (#993): +$0.49 on an interval $0.64 wide.
-        assert _figure("contrast.1017.production_replicating_cost.delta", "usd_per_1k") == "+$0.49 per 1,000 replies"
+        # An input frozen before a comparison held the control's level: the change is the two printed costs' difference.
+        assert _figure("contrast.1017.production_replicating_cost.delta", "usd_per_1k") == "+$0.51 per 1,000 replies"
 
     def test_a_price_per_million_states_its_ruler_in_what_its_label_counts(self) -> None:
         counted = _counted("r3", "cost_per_1m")

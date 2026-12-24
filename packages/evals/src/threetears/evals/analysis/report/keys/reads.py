@@ -15,7 +15,16 @@ from threetears.evals.analysis.costs import (
     with_reply_costs,
 )
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
-from threetears.evals.analysis.report.cost_unit import REPLIES, CostBasis, MoneyRuler, money_ruler, per_count, per_noun
+from threetears.evals.analysis.per_input import kept_for
+from threetears.evals.analysis.report.cost_unit import (
+    REPLIES,
+    CostBasis,
+    MoneyRuler,
+    MoneySet,
+    money_ruler,
+    per_count,
+    per_noun,
+)
 from threetears.evals.analysis.report.keys.figure import (
     MULTIPLE_UNIT,
     DIRECTION_WORDS,
@@ -624,19 +633,20 @@ def cost_basis(report_input: ReportInput) -> CostBasis:
 
 def cost_ruler(report_input: ReportInput) -> MoneyRuler:
     """How a column of the page's cost (``cost_per_1k.<arm>`` for every arm) is stated, by the one owner of money's
-    scale: per 1,000 of what the cost counts, or per 1,000,000 where an arm's cost is under a cent per 1,000, a table's
-    head naming the count (:meth:`~threetears.evals.analysis.report.cost_unit.MoneyRuler.words`).
+    scale over everything the page prints of it (:func:`cost_set`): per 1,000 of what the cost counts, or per 1,000,000,
+    a table's head naming the count (:meth:`~threetears.evals.analysis.report.cost_unit.MoneyRuler.words`).
 
     :param report_input: The report input.
     :return: The ruler.
     """
-    return money_ruler(costs_per_thousand(report_input).values(), per=1000, start=1000)
+    held = cost_set(report_input)
+    return money_ruler(held.amounts, per=1000, start=1000, beside=held.beside)
 
 
 def criterion_ruler(report_input: ReportInput, criterion: Criterion, line: Figure) -> tuple[MoneyRuler, int]:
     """The ruler a money criterion's figures are stated on, where its count is named once beside them (a gate's
-    reason, a gate row's line): the one owner of money's scale over the measure's every arm's figure and the line, per
-    1,000 of what it counts at least, never a per-1,000 mark.
+    reason, a gate row's line): the one owner of money's scale over everything the page prints of the measure
+    (:func:`money_set`) and the line, per 1,000 of what it counts at least, never a per-1,000 mark.
 
     :param report_input: The report input.
     :param criterion: The criterion, on a money measure.
@@ -644,11 +654,9 @@ def criterion_ruler(report_input: ReportInput, criterion: Criterion, line: Figur
     :return: The ruler, and the count its measure's own unit is per.
     """
     own = _SCALE_COUNTS[line.scale]
-    measure = report_input.measures.get(criterion.measure)
-    amounts = [
-        float(stat.mean) for stat in (measure.per_arm.values() if measure is not None else ()) if stat.mean is not None
-    ]
-    return money_ruler([*amounts, float(criterion.threshold)], per=own, start=max(own, 1000)), own
+    held = money_set(report_input, criterion.measure)
+    amounts = [*held.amounts, float(criterion.threshold)]
+    return money_ruler(amounts, per=own, start=max(own, 1000), beside=held.beside), own
 
 
 def aspect_costs_per_thousand(report_input: ReportInput, aspect_id: str | None) -> dict[str, float]:
@@ -892,9 +900,9 @@ def _board_figure(row: ScoreboardRow, statistic: str, path: str) -> Figure:
     if statistic in ("lost", "failed"):
         return _number(path, sum(getattr(row, statistic).values()), f"trials {statistic}", "count")
     if statistic.endswith("_usd"):
-        read = replace(_number(path, getattr(row, statistic), f"the {statistic}", "usd"), per=REPLIES)
+        read = _number(path, getattr(row, statistic), f"the {statistic}", "usd")
         # A run's test cost counts nothing: a total.
-        return read
+        return replace(read, per=REPLIES) if statistic == "reply_cost_usd" else replace(read, total=True)
     return _number(path, getattr(row, statistic), f"trials {statistic}", "count")
 
 
@@ -1126,9 +1134,52 @@ def _latency(report_input: ReportInput, _: tuple[str, ...], path: str) -> Figure
     return _text(path, report_input.caveats.latency, "why latency is not compared")
 
 
+def money_set(report_input: ReportInput, key: str) -> MoneySet:
+    """Everything a page prints of a money measure, which every surface of it picks its scale over
+    (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`), so a table, a strip, a chart and a key state one
+    measure per one count: every mean the input holds of it (:func:`held_means`) and the two costs a comparison prints
+    in their place, then every comparison's change and the ends of its two ranges.
+
+    :param report_input: The report input.
+    :param key: The measure, by key.
+    :return: The set, in the measure's own unit; empty for one the input holds no figure of.
+    """
+    return kept_for(report_input).get((money_set, key), lambda: _money_set(report_input, key))
+
+
+def _money_set(report_input: ReportInput, key: str) -> MoneySet:
+    amounts, beside = held_means(report_input, key), []
+    for contrast in report_input.every_contrast:
+        if contrast.measure != key:
+            continue
+        amounts += contrast_levels(report_input, contrast) or ()
+        change = printed_change(report_input, contrast)
+        beside += [change] if change is not None else []
+        beside += [float(end) for ends in (contrast.interval, contrast.luck_range) if ends is not None for end in ends]
+    return MoneySet(tuple(amounts), tuple(beside))
+
+
+def cost_set(report_input: ReportInput) -> MoneySet:
+    """Everything a page prints of its own cost, per 1,000 of what it counts: each arm's cost on each aspect
+    (:func:`aspect_costs_per_thousand`), and, where the page's cost is read off a measure, everything it prints of that
+    measure (:func:`money_set`).
+
+    :param report_input: The report input.
+    :return: The set; empty where the input states no cost.
+    """
+    aspects = [None, *(aspect.id for aspect in report_input.aspects)]
+    costs = [cost for one in aspects for cost in aspect_costs_per_thousand(report_input, one).values()]
+    source = cost_basis(report_input).source
+    measure = report_input.measures.get(source)
+    if measure is None:
+        return MoneySet(tuple(costs))
+    held = money_set(report_input, source).times(PER_THOUSAND_FACTORS[measure.unit or ""])
+    return MoneySet((*costs, *held.amounts), held.beside)
+
+
 def held_means(report_input: ReportInput, key: str) -> list[float]:
     """Every mean the input holds for a measure or judged dimension: overall, per aspect, per task, stratum and cell.
-    A money ruler over the amounts a chart's changes compare, a rate's scale and a rubric's bounds all read this set.
+    A money ruler (:func:`money_set`), a rate's scale and a rubric's bounds all read this set.
 
     :param report_input: The report input.
     :param key: The measure or judged dimension.

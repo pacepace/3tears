@@ -18,7 +18,7 @@ from typing import Final
 from threetears.evals.analysis.analyst.cited import cite_if
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, BarsPanel, LuckRead
-from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, set_rate_tools
+from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_set, set_rate_tools
 from threetears.evals.analysis.report.keys.names import reader_name
 from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, LUCK_WITHHELD, luck_said
 from threetears.evals.analysis.report.parts.charting import ChartContext, Drawn, figure_kind, money_drawn
@@ -83,12 +83,13 @@ def _ordered_sources(splits: list[CostSplit]) -> list[str]:
 
 
 def _drawn(context: ChartContext, splits: list[CostSplit]) -> tuple[Quantity, Quantity]:
-    """How the amounts are drawn, in one form, and the changes between them on the same ruler."""
-    parts: list[CostSource] = [getattr(split.sources, source) for split in splits for source in _PARTS]
+    """How the amounts are drawn, on the ruler of the cost they add up to
+    (:func:`~threetears.evals.analysis.report.keys.cost_sources.cost_source_set`), and the changes between them on the
+    same one."""
     kind = figure_kind(context, _COST)
     factor = context.forms.chart_quantity("usd", measure=_COST, kind=kind).factor
-    amounts = [float(part.usd) * factor for part in parts if part.usd is not None]
-    drawn = context.forms.chart_quantity("usd", amounts, measure=_COST, kind=kind)
+    held = cost_source_set(context.report_input).times(factor)
+    drawn = context.forms.chart_quantity("usd", held.amounts, measure=_COST, kind=kind, beside=held.beside)
     return drawn, context.forms.chart_changes(drawn)
 
 

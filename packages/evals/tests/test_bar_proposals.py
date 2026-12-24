@@ -202,12 +202,23 @@ class TestWhatAProposalReads:
 
         accuracy = next(p for p in _proposals(host).proposals if p.bar.measure == "field_accuracy")
 
-        expected = summary.mean - (math.sqrt(2) - 1) * (summary.mean - summary.ci_low)
+        # A share that is no yes/no rate states an interval reaching further below than the t interval does. The seed
+        # is placed from the clustered t interval, clipped to the range, as a spend's is: a seed moved toward the
+        # further end sits lower and catches fewer real falls.
+        assert summary.sem is not None
+        t_interval = mean_interval(summary.mean, summary.sem, summary.n_independent, value_range=(0.0, 1.0))
+        assert t_interval is not None and summary.ci_low < t_interval[0], "the stated interval is the wider one"
+        expected = summary.mean - (math.sqrt(2) - 1) * (summary.mean - t_interval[0])
         assert accuracy.bar.threshold == pytest.approx(expected)
-        assert summary.ci_low < accuracy.bar.threshold < summary.mean, "neither end: the mean, moved by its own error"
+        assert accuracy.bar.threshold > summary.mean - (math.sqrt(2) - 1) * (summary.mean - summary.ci_low)
+        assert t_interval[0] < accuracy.bar.threshold < summary.mean, "neither end: the mean, moved by its own error"
         assert accuracy.bar.threshold != pytest.approx(0.9), "the median would be 0.9"
         assert "baseline" in accuracy.bar.rationale and f"{len(values)} observations" in accuracy.bar.rationale
-        assert "√2 − 1 of the way to the low end of its 95% interval" in accuracy.bar.rationale
+        assert (
+            "√2 − 1 of the way to the low end of its 95% clustered t interval over the cases" in accuracy.bar.rationale
+        )
+        assert "the interval a bar on it is read on is widened for skew" in accuracy.bar.rationale
+        assert "nominal rate" not in accuracy.bar.rationale, "no miss rate is claimed where the bar reads a wider end"
 
     def test_a_measure_observed_once_has_no_interval_and_is_not_proposed(self) -> None:
         """One value vouches for no interval, so no bar is seeded on it rather than one at the value."""
@@ -414,28 +425,36 @@ class TestAJudgedDimensionIsProposedOn:
 
     # Each baseline is built when its test runs, never at import: a run built at import stamps the clock then.
     @pytest.mark.parametrize(
-        "build",
+        ("build", "score_range"),
         [
-            _judged,
+            (_judged, (1.0, 5.0)),
             # Pass on the first two repeats of each document, fail on the third: a pass rate of 2/3, on 0-1.
-            lambda: _rescored(_judged(), lambda result: int(result.k_iteration != 3), scale="pass_fail"),
+            (lambda: _rescored(_judged(), lambda result: int(result.k_iteration != 3), scale="pass_fail"), None),
         ],
         ids=["1-5", "pass/fail"],
     )
-    def test_the_seed_is_the_verdict_s_own_mean_moved_by_its_own_interval(
-        self, build: Callable[[], tuple[EvalRun, list[EvalResult]]]
+    def test_the_seed_is_the_verdict_s_own_mean_moved_by_its_own_error(
+        self, build: Callable[[], tuple[EvalRun, list[EvalResult]]], score_range: tuple[float, float] | None
     ) -> None:
+        """A pass rate is seeded from the interval its verdict states. A mean score is seeded from its clustered t
+        interval, clipped to the scale: the interval its verdict is read on reaches further below, and a seed moved
+        toward that end catches fewer real falls."""
         baseline = build()
         verdict = _verdict(baseline)
         assert verdict.value is not None and verdict.ci_low is not None and verdict.ci_high is not None
+        seeded_from = (verdict.ci_low, verdict.ci_high)
+        if score_range is not None:
+            assert verdict.sem is not None
+            t_interval = mean_interval(verdict.value, verdict.sem, verdict.n_independent, value_range=score_range)
+            assert t_interval is not None and verdict.ci_low <= t_interval[0]
+            seeded_from = t_interval
 
         result = _proposals(_host([baseline]))
         proposal = _on_the_dimension(result)
 
         assert proposal.bar.judged and proposal.bar.higher_is_better and proposal.bar.behavior == BEHAVIOR
-        assert proposal.bar.threshold == pytest.approx(
-            bar_seed(verdict.value, (verdict.ci_low, verdict.ci_high), higher_is_better=True)
-        )
+        assert proposal.bar.threshold == pytest.approx(bar_seed(verdict.value, seeded_from, higher_is_better=True))
+        assert ("clustered t interval over the cases" in proposal.bar.rationale) == (score_range is not None)
         assert verdict.ci_low < proposal.bar.threshold < verdict.value, "neither end: the mean, moved by its own error"
         assert not proposal.vacuous and proposal.reason == ""
         assert TOYHOST_JUDGED_DIMENSION not in result.not_proposed

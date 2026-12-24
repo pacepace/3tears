@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
+from threetears.evals.analysis.report.cost_unit import MoneySet
 from threetears.evals.analysis.report.keys.figure import Figure, PERCENTILE_NAMES, Scale, _SCALE_COUNTS
 from threetears.evals.analysis.report.number_forms.kinds import Role
 from threetears.evals.analysis.report.parts.words import (
@@ -121,9 +122,9 @@ class _Family:
     otherwise copied family that are (a slice's ``vs_control``, a floor's ``held_above``). ``example`` is a key on the
     grammar's made-up input, which the grammar renders. ``derived_note`` replaces the grammar's "descriptive, no
     interval" line for a derived family that is not descriptive: one whose figures are read off stated spreads.
-    ``compares`` gives, for a family whose money figures are changes, the amounts a change compares (each arm's cost per
-    1,000 for a cost gap, the measure's means for a contrast), whose form the change reads in; ``None`` from it, or no
-    ``compares``, reads the family's own amounts (:func:`_money_amounts`). ``ledger_as`` says where the page's tables
+    ``scaled_with`` gives the set a family's money is scaled with where its path does not say (the page's cost for a
+    cost gap, the measure a contrast is on); ``None`` from it, or no ``scaled_with``, scales a figure with its
+    measure's set, or its family's own amounts (:func:`_money_amounts`). ``ledger_as`` says where the page's tables
     hold a figure of the family whose path names no measure they hold it under, or whose statistic names no role they
     hold it in (:attr:`Figure.ledger_as`); every family reads a percentile of its measure as a level of it. ``rate`` is
     the rate a family's figures in points are differences of where its path names no measure (an aspect's pass rate, a
@@ -137,7 +138,7 @@ class _Family:
     derived_statistics: tuple[str, ...] = ()
     example: str = ""
     derived_note: str = ""
-    compares: Callable[[ReportInput, tuple[str, ...]], Iterable[float] | None] | None = None
+    scaled_with: Callable[[ReportInput, tuple[str, ...]], MoneySet | None] | None = None
     ledger_as: _LedgerAs = _a_percentile_is_a_level
     rate: _RateOf | None = None
 

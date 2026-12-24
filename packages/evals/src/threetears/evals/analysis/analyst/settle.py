@@ -125,9 +125,10 @@ _SHOWN = 24
 
 #: What every result says it is.
 _READS_AS = (
-    "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread "
-    "(a normal approximation), and how often today's design would read the other way if the truth equals today's "
-    "estimate; it plans a run, it tests nothing"
+    "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread (a "
+    "normal approximation, except a row its basis calls paired, a margin's and a pass-rate floor's, whose size is the "
+    "cases the strict test that reads the rerun needs), and how often today's design would read the other way if the "
+    "truth equals today's estimate; it plans a run, it tests nothing"
 )
 
 #: What a row against a line reads, and what one between two arms reads.
@@ -154,10 +155,12 @@ _TWO_SIDED = (
 
 #: What a row against a margin or a floor reads.
 _AGAINST_MARGIN = (
-    "one-sided at the reading's own level: the candidate's change from the control, in points, against minus the "
-    "margin, each arm running cases_needed, sized for the strict test that reads the rerun (the bounded interval at "
-    "the level) from the spread of one case's change the reading states, never from its interval's width (a floor on "
-    "another rate: the candidate's rate on that measure minus the control's, as independent arms). Settles says which "
+    "the candidate's change from the control, in points, against minus the margin, each arm running the size, sized "
+    "for the strict test that reads the rerun (the bounded interval at the level) from the spread of one case's "
+    "change the reading states, never from its interval's width (a floor on another rate: the candidate's rate on "
+    "that measure minus the control's, as independent arms). The level is the one the rerun is judged at, which level "
+    "states: inside the margin 95%, tighter under a plan of looks; past it the reading's family level. The two-sided "
+    "sizes are the ones a page reads; the one-sided are smaller and no page reads a claim on them. Settles says which "
     "side today's change is on; cost_needed and its siblings say about what each size costs"
 )
 

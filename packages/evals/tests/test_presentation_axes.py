@@ -608,6 +608,18 @@ def test_a_money_strips_ticks_read_as_money() -> None:
         assert "<title>Nano-XS\n$0.07" in svg, width
 
 
+@pytest.mark.parametrize("domain", [(0, 0.012), (0, 0.004), (4.81, 4.823)])
+def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float]) -> None:
+    """Over a cent or so, every step a tick can take prints an amount twice ("under $0.01", "$0.01", "$0.01"): the later
+    tick is left out rather than drawn beside its double."""
+    middle = sum(domain) / 2
+    row = DotIntervalRow(label="Nano-XS", value=middle, lo=domain[0], hi=domain[1])
+    data = DotIntervalChart(rows=[row], domain=domain, fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks and len(set(ticks)) == len(ticks), (width, ticks)
+
+
 # --- the interval level -----------------------------------------------------------------------------------------------
 
 

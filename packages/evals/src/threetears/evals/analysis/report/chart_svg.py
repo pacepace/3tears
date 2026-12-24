@@ -287,20 +287,26 @@ def _ticks(a: float, b: float, n: int = 5) -> list[float]:
     return _ticks_raw(a, b, n)
 
 
+def _once(values: Sequence[float], f: Callable[[float], str]) -> list[float]:
+    """Ticks, each label once (``kOnce``): one whose label repeats the label before it names no second position, so it is
+    dropped."""
+    return [value for i, value in enumerate(values) if not i or f(value) != f(values[i - 1])]
+
+
 def _format_ticks(a: float, b: float, n: int, f: Callable[[float], str]) -> list[float]:
     """Nice ticks whose labels are all distinct: the step widens until each label names one position."""
     for k in range(n, 1, -1):
         found = _ticks(a, b, k)
         if len({f(v) for v in found}) == len(found):
             return found
-    return _ticks(a, b, 2)
+    return _once(_ticks(a, b, 2), f)
 
 
 def _thin_ticks(values: Sequence[float], x: _Scale, f: Callable[[float], str]) -> list[float]:
     """Explicit tick values, thinned left to right so no two labels touch at the drawn width."""
     out: list[float] = []
     last = -1e9
-    for value in values:
+    for value in _once(values, f):
         half = len(f(value)) * 3.2
         if x(value) - half < last + 6:
             continue
@@ -1206,7 +1212,7 @@ def _log_ticks(a: float, b: float, f: Callable[[float], str], x: _Scale) -> list
         return found
 
     def fits(found: list[float]) -> bool:
-        return all(
+        return len(_once(found, f)) == len(found) and all(
             not i or x(v) - x(found[i - 1]) >= (len(f(v)) + len(f(found[i - 1]))) * 3.2 + 6 for i, v in enumerate(found)
         )
 
@@ -1483,7 +1489,7 @@ def _scatter(d: _ScatterLike, w: float, gate: bool) -> _Drawn:
     xf, yf = _kit_format(_need(d.x_fmt, "x_fmt")), _kit_format(_need(d.y_fmt, "y_fmt"))
     (x0, x1), (y0, y1) = _need(d.x_domain, "x_domain"), _need(d.y_domain, "y_domain")
     narrow = w < 560
-    y_ticks = d.y_ticks or _format_ticks(y0, y1, 5, yf)
+    y_ticks = _once(d.y_ticks, yf) if d.y_ticks else _format_ticks(y0, y1, 5, yf)
     h = d.height or round(min(380, max(300, w * 0.45)))
     # a y title takes a line of its own above the plot, top left, so no mark is ever drawn over it (kScatter)
     head = drawn_head(d)

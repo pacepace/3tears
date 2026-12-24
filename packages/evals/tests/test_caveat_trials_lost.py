@@ -19,7 +19,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.analysis.caveats import raise_caveats, remedy, screen
+from threetears.evals.analysis.caveats import caveat_step, raise_caveats, remedy, screen
 from threetears.evals.analysis.report_input import CaveatEntry, ReportInput
 from threetears.evals.analysis.stats import lost_trials_could_flip
 from packages.evals.tests.analyst_support import fixture_inputs
@@ -198,3 +198,111 @@ def test_a_bar_met_by_an_arm_that_lost_trials_is_named_and_an_unclear_one_is_not
         "report",
     )
     assert _raised(fixture_inputs()["r1 reading only bars"]) == []
+
+
+# =============================================================================
+# A bar on a rate is read on its own counts
+# =============================================================================
+
+_RATE, _SCORE = "persona.booth_stays_offstage", "__outcome__"
+
+
+def _bar(measure: str, line: float, *, held: int | None = None) -> Callable[[dict[str, Any]], None]:
+    """The candidate lost 37 of its 897 trials (4.1%, under one in twenty), and meets a bar at ``line`` on
+    ``measure``; for the pass/fail dimension it held ``held`` of the 860 observations left."""
+
+    def change(data: dict[str, Any]) -> None:
+        _lost(_LOSER, 37)(data)
+        _no_short_runs(data)
+        for contrast in data["contrasts"]:
+            contrast["verdict"] = "not_separated"
+        for aspect in data["aspects"]:
+            aspect.pop("pass_k", None)
+        stat = data["judged"][measure]["per_arm"][_LOSER]
+        if held is not None:
+            stat["mean"], stat["n"] = held / 860, 860
+        data["bars"] = [
+            {
+                "aspect": _ASPECT,
+                "arm": _LOSER,
+                "measure": measure,
+                "bar": line,
+                "direction": "higher_is_better",
+                "status": "met",
+                "value": stat["mean"],
+            }
+        ]
+
+    return change
+
+
+def test_a_bar_on_a_rate_leads_where_the_lost_trials_could_put_it_on_the_other_side_of_its_line() -> None:
+    """800 of 860 held, a 90% bar met, 37 trials lost: had they all failed it is 800 of 897, 89.2%. Under one trial
+    in twenty, so the share alone would have left it a note."""
+    assert lost_trials_could_flip(37, 897) is False
+    (caveat,) = _raised(_changed("r5", _bar(_RATE, 0.90, held=800)))
+    assert (caveat.reach, caveat.arms, caveat.readings) == ("report", [_LOSER], [f"{_ASPECT}/{_RATE}"])
+    held = _changed("r5", _bar(_RATE, 0.90, held=800))
+    assert screen(held, raise_caveats(held)).reasons[0] == f"trials_lost:{_ASPECT}"
+
+
+def test_a_bar_on_a_rate_that_no_outcome_of_the_lost_trials_could_turn_is_a_note() -> None:
+    """The same loss against an 80% bar: all failed it is still 89.2%."""
+    (caveat,) = _raised(_changed("r5", _bar(_RATE, 0.80, held=800)))
+    assert caveat.reach == "method"
+
+
+def test_a_bar_on_a_score_has_no_count_to_bound_it_and_is_read_by_the_share() -> None:
+    """A 1-to-5 score's lost trials have no best and worst outcome a count gives: under one in twenty, a note."""
+    (caveat,) = _raised(_changed("r5", _bar(_SCORE, 4.4)))
+    assert (caveat.reach, caveat.readings) == ("method", [f"{_ASPECT}/{_SCORE}"])
+
+
+# =============================================================================
+# The remedy follows the cause
+# =============================================================================
+
+
+def _lost_by(arm: str, **causes: int) -> Callable[[dict[str, Any]], None]:
+    """``arm`` lost trials of the 897 it ran, by cause, and passed 630 of the rest; no run of its came up short."""
+
+    def change(data: dict[str, Any]) -> None:
+        _no_short_runs(data)
+        row = data["scoreboard"][arm]
+        row["lost"], row["usable"], row["passed"] = dict(causes), row["ran"] - sum(causes.values()), 630
+
+    return change
+
+
+def test_trials_the_rig_lost_are_closed_by_its_repair() -> None:
+    (caveat,) = _raised(_changed("r5", _lost_by(_LOSER, infra=90)))
+    assert (caveat.id, caveat.reason) == (f"trials_lost:{_ASPECT}", "trials_lost")
+    assert remedy(caveat) == caveat_step(caveat).remedy == "repair_rig"
+    assert f"{_ASPECT}/production_replicating_cost" in caveat.readings, "every claim read past them"
+
+
+def test_trials_no_declared_pass_check_was_read_on_are_closed_by_recording_the_checks_and_running_again() -> None:
+    """Nothing in the rig broke: the checks were not recorded. They are lost to the pass alone, so only the pass
+    rate's contrast and the pass^k comparison are named."""
+    (caveat,) = _raised(_changed("r5", _lost_by(_LOSER, pass_unread=90)))
+    assert (caveat.id, caveat.reason) == (f"trials_lost:{_ASPECT}:pass_unread", "not_recorded")
+    assert remedy(caveat) == caveat_step(caveat).remedy == "record_and_rerun"
+    assert caveat.readings == [f"{_ASPECT}/pass_hat_k", f"{_ASPECT}/passed"]
+    assert (caveat.kind, caveat.cls, caveat.arms, caveat.reach) == ("trials_lost", "B", [_LOSER], "report")
+
+
+def test_an_arm_that_lost_trials_both_ways_says_both_each_with_its_own_remedy() -> None:
+    rig, unread = _raised(_changed("r5", _lost_by(_LOSER, infra=50, pass_unread=40)))
+    assert (rig.id, rig.reason, remedy(rig)) == (f"trials_lost:{_ASPECT}", "trials_lost", "repair_rig")
+    assert (unread.id, unread.reason) == (f"trials_lost:{_ASPECT}:pass_unread", "not_recorded")
+    assert remedy(unread) == caveat_step(unread).remedy == "record_and_rerun"
+    # The rig's loss is behind every claim; the unread checks only behind the pass's.
+    assert set(unread.readings) == {f"{_ASPECT}/pass_hat_k", f"{_ASPECT}/passed"} < set(rig.readings)
+    assert rig.reach == unread.reach == "report", "one loss, weighed whole: ninety trials of 897"
+
+
+def test_two_arms_each_losing_one_way_are_each_named_under_their_cause() -> None:
+    held = _changed("r5", _lost_by(_LOSER, infra=90), _lost_by(_CONTROL, pass_unread=90))
+    rig, unread = _raised(held)
+    assert (rig.arms, unread.arms) == ([_LOSER], [_CONTROL])
+    assert (remedy(rig), remedy(unread)) == ("repair_rig", "record_and_rerun")

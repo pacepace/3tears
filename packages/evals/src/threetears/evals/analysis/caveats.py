@@ -19,7 +19,9 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   holds of an arm not being one cell (an arm read per answering model, an arm holding several cells of one rig), all
   grouped once; then every check of a judge that does not speak for it (a claim criterion's readings sharing one
   caveat per question and rater), every aspect an arm lost trials on whose bars, contrasts or pass^k read only the
-  trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``), every claim criterion whose readings lost
+  trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``, and ``trials_lost:<aspect>:pass_unread``,
+  reason ``not_recorded``, for trials none of the declared pass checks was read on), every claim criterion whose
+  readings lost
   cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
   the web budget (``claims_lost:<criterion>``, ``claims_pending:<criterion>``, ``claims_unread:<criterion>``,
@@ -123,6 +125,7 @@ from threetears.evals.analysis.criteria import criterion_reads
 from threetears.evals.analysis.first_screen import first_screen
 from threetears.evals.analysis.report_input import (
     Aspect,
+    BarRead,
     CallRead,
     DispositionRead,
     CaveatEntry,
@@ -131,7 +134,9 @@ from threetears.evals.analysis.report_input import (
     FirstScreen,
     Gate,
     GateRun,
+    Judged,
     LateCriterion,
+    Measure,
     NoActionReason,
     Reading,
     RemedyStep,
@@ -147,6 +152,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     lead_aspect,
+    on_aspect,
 )
 from threetears.evals.analysis.separation import (
     POWER,
@@ -165,6 +171,7 @@ from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR, lost_trials_coul
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.reading_states import CaveatClass, CaveatReach, Coordinate, ReadingState, Reason
 
 #: Nothing is declared yet: the list's readers are the report input's builder and the page's thin reads of it.
@@ -1234,22 +1241,88 @@ def _lost_arms(report_input: ReportInput, aspect_id: str | None, measure: str) -
     return lost
 
 
+#: The causes of a lost trial, as the reasons a caveat's remedy is chosen by (:data:`REMEDY_OF_REASON`), in the order
+#: their caveats are raised: the rig lost it, or nothing recorded the checks its pass is made of.
+_LOST_CAUSES: Final[tuple[Reason, ...]] = ("trials_lost", "not_recorded")
+
+
+def _lost_causes(row: ScoreboardRow | None, measure: str) -> set[Reason]:
+    """Why a claim on ``measure`` lost trials of one arm that lost some, as the reason its remedy follows from.
+
+    A trial none of its aspect's declared pass checks was read on (``pass_unread``) was lost by no fault of the rig:
+    the checks were not recorded, so the reason is ``not_recorded``, whose remedy is to record them and run again.
+    Every other cause is the rig's (``trials_lost``, whose remedy is its repair), and so is the loss of an arm no
+    row counts a lost trial for (a run that came up short): nothing says the checks were at fault.
+
+    :param row: The arm's scoreboard row on the aspect; None where it has none.
+    :param measure: The claim's measure, by key.
+    :return: The reasons, one or both.
+    """
+    if row is None:
+        return {"trials_lost"}
+    lost = _lost_to(row, measure)
+    unread = row.lost.get("pass_unread", 0) if measure in _READS_THE_PASS else 0
+    causes: set[Reason] = set()
+    if unread:
+        causes.add("not_recorded")
+    if lost > unread or not lost:
+        causes.add("trials_lost")
+    return causes
+
+
+def _bar_rate(report_input: ReportInput, bar: BarRead) -> tuple[int, int, float] | None:
+    """What a bar on a rate holds for its arm, as the rule reads it: the observations that held, the observations
+    counted, and the bar's line as a share.
+
+    A rate here is a share of counted observations: a measure graded pass or fail, or a judged dimension on the
+    pass/fail scale. Its scale is read as the package reads any rate's: a share where the figure and the line both
+    lie in 0 to 1, a percent otherwise. The count is the arm's own figure's on the bar's aspect (its mean times its
+    observations), never the trials' pass count: a bar on one check counts that check's observations.
+
+    :param report_input: The report input.
+    :param bar: One arm against one bar.
+    :return: ``(held, observations, line)``; None for a bar on anything but a rate, or whose arm's figure states no
+        mean or no count of observations.
+    """
+    table = report_input.measures.get(bar.measure) or report_input.judged.get(bar.measure)
+    graded = (isinstance(table, Measure) and table.grade == "pass_fail") or (
+        isinstance(table, Judged) and table.scale == "pass_fail"
+    )
+    if table is None or not graded:
+        return None
+    stat = on_aspect(report_input, table, bar.aspect if report_input.aspects else None).get(bar.arm)
+    if stat is None or stat.mean is None or not stat.n:
+        return None
+    percent = not (0.0 <= float(stat.mean) <= 1.0 and 0.0 <= float(bar.bar) <= 1.0)
+    scale = 100.0 if percent else 1.0
+    held = int(round_half_even(float(stat.mean) / scale * stat.n, 0))
+    return (held, stat.n, float(bar.bar) / scale) if 0 <= held <= stat.n else None
+
+
 def _could_flip(
-    board: Mapping[str, ScoreboardRow], measure: str, arm: str, control: str | None, losing: Collection[str]
+    board: Mapping[str, ScoreboardRow],
+    measure: str,
+    arm: str,
+    control: str | None,
+    losing: Collection[str],
+    *,
+    rate: tuple[int, int, float] | None = None,
 ) -> bool:
     """Whether the trials lost on one aspect could change the side of one claim there: the one place this module
     asks the rule (:func:`~threetears.evals.analysis.stats.lost_trials_could_flip`).
 
-    A claim about the trials' own pass rate, of an arm against another, is given both outcomes from the two rows'
-    counts. Any other claim (a bar, a contrast on a cost or a score, a pass^k) is read by the stated share, on
-    each arm it names. An arm that lost trials no row counts (a run that came up short, whose cells never started)
-    could change it: how many is not known.
+    A claim about a rate is given both outcomes of every lost trial: the trials' own pass rate, of an arm against
+    another, from the two rows' counts; a bar on a rate (``rate``, :func:`_bar_rate`), from what its arm held of
+    the observations counted and the trials it lost, against the bar's line. Any other claim (a bar or a contrast
+    on a cost or a score, a pass^k) is read by the stated share, on each arm it names. An arm that lost trials no
+    row counts (a run that came up short, whose cells never started) could change it: how many is not known.
 
     :param board: Each arm's scoreboard row on the aspect.
     :param measure: The claim's measure, by key.
     :param arm: The arm the claim is about.
     :param control: The arm it is read against; None for a claim about one arm alone.
     :param losing: The arms the claim lost trials of (:func:`_lost_arms`).
+    :param rate: For a bar on a rate, what the arm held, the observations counted and the line as a share.
     :return: True where the lost trials could change the claim's side.
     """
 
@@ -1267,6 +1340,10 @@ def _could_flip(
     (passed, ran, lost), theirs = known[0], known[1] if len(known) > 1 else None
     if measure == _PASSED and theirs is not None and passed is not None and theirs[0] is not None:
         return lost_trials_could_flip(lost, ran, passed=passed, against=(theirs[0], theirs[1], theirs[2]))
+    if rate is not None and theirs is None:
+        # Each lost trial lost one observation of the bar's measure: counted failed, then passed, beside the rest.
+        held_on_it, observations, line = rate
+        return lost_trials_could_flip(lost, observations + lost, passed=held_on_it, line=line)
     return any(lost_trials_could_flip(found[2], found[1]) for found in known)
 
 
@@ -1283,10 +1360,19 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     not whole and its remedy is the rig's repair. A trial none of its aspect's declared pass checks was read on is
     lost to the pass rate and pass^k alone (:func:`_lost_to`).
 
+    **The caveat's reason is the loss's cause, and its remedy follows from the reason.** Trials the rig lost raise
+    ``trials_lost:<aspect>`` with the reason ``trials_lost`` (repair the rig). Trials none of the declared pass
+    checks was read on raise ``trials_lost:<aspect>:pass_unread`` with the reason ``not_recorded`` (record the
+    checks and run again): nothing in the rig broke. An aspect that lost trials both ways raises both, each naming
+    the arms and readings it is the cause on, so a page that words a caveat by its remedy says both and reads no
+    cause itself (:func:`_lost_causes`).
+
     **It leads only where the lost trials could change a claim** (:func:`_could_flip`): one cell lost of nine
     hundred changes no claim's side, and a caveat that led every such page would be read past on the page where a
-    third of an arm's trials were lost. Where no claim could change, the caveat reaches the method only, a note
-    that trials were lost and which readings read past them; the count is the scoreboard's.
+    third of an arm's trials were lost. A bar on a rate is read on its own counts, so forty trials lost of nine
+    hundred lead where the bar is 90% and the arm held 800 of the 860 left: all failed, it is at 88.9%. Where no
+    claim could change, the caveat reaches the method only, a note that trials were lost and which readings read
+    past them; the count is the scoreboard's.
 
     :param report_input: The report input.
     :return: The caveats, in the aspects' order.
@@ -1307,7 +1393,7 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
             lost = _lost_arms(report_input, here, bar.measure)
             if (aspect is None or bar.aspect == here) and bar.arm in lost and bar.status in _BAR_CLAIMS:
                 touched.setdefault(bar.measure, set()).add(bar.arm)
-                flips = flips or _could_flip(board, bar.measure, bar.arm, None, lost)
+                flips = flips or _could_flip(board, bar.measure, bar.arm, None, lost, rate=_bar_rate(report_input, bar))
         for contrast in report_input.contrasts:
             if (contrast.aspect or lead) != (here or lead) or contrast.verdict not in _CLAIMS:
                 continue
@@ -1320,19 +1406,27 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
             if measured := lost - set(compared.unmeasured_for):
                 touched.setdefault(FRONTIER_RANKING_MEASURE, set()).update(measured)
                 flips = flips or any(_could_flip(board, FRONTIER_RANKING_MEASURE, arm, None, lost) for arm in measured)
-        if not touched:
-            continue
-        arms = set().union(*touched.values())
         report_wide = not asked or here is None or here in asked
-        yield _entry(
-            report_input,
-            "trials_lost" if here is None else f"trials_lost:{here}",
-            "trials_lost",
-            "method" if not flips else "report" if report_wide else "scoped",
-            reason="trials_lost",
-            arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
-            readings=[f"{here or ''}/{measure}" for measure in sorted(touched)],
-        )
+        base = "trials_lost" if here is None else f"trials_lost:{here}"
+        for cause in _LOST_CAUSES:
+            # The readings and arms this cause is behind: a caveat per cause, its remedy its reason's.
+            caused = {
+                measure: {arm for arm in arms if cause in _lost_causes(board.get(arm), measure)}
+                for measure, arms in touched.items()
+            }
+            caused = {measure: arms for measure, arms in caused.items() if arms}
+            if not caused:
+                continue
+            arms = set().union(*caused.values())
+            yield _entry(
+                report_input,
+                base if cause == "trials_lost" else f"{base}:pass_unread",
+                "trials_lost",
+                "method" if not flips else "report" if report_wide else "scoped",
+                reason=cause,
+                arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
+                readings=[f"{here or ''}/{measure}" for measure in sorted(caused)],
+            )
 
 
 #: The claim caveats, by the count on a claim reading's input that raises each.
@@ -1684,8 +1778,9 @@ def _criteria_plan(
 def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
     two-sided at the level a rerun of it is judged at
-    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: the nominal interval's against a margin, which
-    is what lifts an unsettled reading, and the reading's own family level against no change), the level its
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: inside a margin the nominal interval's, which
+    is what lifts an unsettled reading, tightened under a plan of looks; past a margin or against no change the
+    reading's own family level), the level its
     ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
     the cases at which the rule that decides a reading calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
@@ -1697,7 +1792,12 @@ def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     case_spread = None if reading.precision is None else reading.precision.case_spread
     margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
-    level = reading_rerun_level(level_share(reading.gain_confidence), against_margin=margin is not None)
+    level = reading_rerun_level(
+        level_share(reading.gain_confidence),
+        change=float(reading.change),
+        line=None if margin is None else line,
+        planned_looks=None if aspect.looks is None else aspect.looks.planned,
+    )
     try:
         spread = difference_spread(
             float(reading.change), None if case_spread is None else float(case_spread), level, counts

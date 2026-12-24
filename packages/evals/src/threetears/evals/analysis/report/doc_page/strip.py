@@ -50,7 +50,7 @@ from threetears.evals.analysis.report.doc_page.words import (
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
-from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
+from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_band, luck_spent
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
@@ -279,8 +279,8 @@ def switching_costs(
         return ""
     volume, noun = report_input.meta.volume_per_month, per_noun(measure)
     # The table's own scale, so a small gap between large costs is never per another count than they are.
-    levels = [level * factor for level in held_means(report_input, source)]
-    ruler, monthly = forms.money_ruler_of(levels, per=1000), None
+    held = money_set(report_input, source).times(factor)
+    ruler, monthly = forms.money_ruler_of(held.amounts, per=1000, beside=held.beside), None
     if volume is not None:
         thousands = float(volume) / 1000.0
         months = {arm: [gap * thousands for gap in held] for arm, held in gaps.items()}

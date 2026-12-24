@@ -1034,8 +1034,8 @@ def unit_quantities(context: ChartContext, values: Mapping[str, Sequence[float]]
         )
         for each in shown
     }
-    # Each figure at its own factor, times what the class's money is drawn at past it (a thousand where some amount is
-    # under a cent: look's money), so every figure on the axis is drawn as its one form reads it.
+    # Each figure at its own factor, times what the class's money is drawn at past it (a thousand where cents say too
+    # little of an amount: look's money), so every figure on the axis is drawn as its one form reads it.
     quantities = {}
     for key in values:
         lead_factor = forms.chart_quantity(lead[alike[key]], measure=key, kind=kinds[key]).factor

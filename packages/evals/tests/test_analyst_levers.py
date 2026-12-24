@@ -48,6 +48,7 @@ from threetears.evals.actions.analyst_analyses import ANALYSES_WORKFLOW
 from threetears.evals.analysis.analyst.levers import LeverEffects, lever_effects
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.luck import printed_change
 from threetears.evals.analysis.report.figure_keys import figure_key_grammar, resolve
 from threetears.evals.analysis.report_input import Measure, ReportInput, Stat
 from threetears.evals.kernel.errors import RefusedInput
@@ -294,8 +295,9 @@ def _lead_contrast(held: ReportInput, arm: str, key: str) -> tuple[float, tuple[
     if len(found) != 1:
         return None
     (contrast,) = found
-    assert contrast.delta is not None and contrast.interval is not None
-    return float(contrast.delta), (float(contrast.interval[0]), float(contrast.interval[1]))
+    change = printed_change(held, contrast)
+    assert change is not None and contrast.interval is not None
+    return change, (float(contrast.interval[0]), float(contrast.interval[1]))
 
 
 def test_an_effect_between_the_control_and_an_arm_it_contrasts_is_that_contrasts_paired_difference() -> None:

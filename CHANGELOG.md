@@ -22,6 +22,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   trial. The pass rate, contrasts, advice, floors, A/A checks and rerun sizes all count the same trials. Set on results
   already stored, it re-reads them with no rerun, and the page says the pass was chosen after the results. The report
   names the checks and gives each arm's count with every check held.
+  A trial none of those checks was read on is counted apart, by arm, and never as passed; a check read on one arm and
+  never on another is a caveat.
 - **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
   levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
 - **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table
@@ -81,6 +83,14 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   called changed code, a text bound to a credential's name is in no digest, and source that cannot be read stops no run.
 - A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
 - A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
+- An arm with no graded trial prints no pass rate and no change, where it printed 100%.
+- A pass-rate bar that lost trials could turn leads the page with that, and a caveat on lost trials says what to do by what
+  lost them. A proposed bar on a score or a share is set from the narrower t interval, so it catches a real fall.
+- **A cost reads per 1,000,000 where cents cannot tell its family apart:** where, per 1,000, any of its amounts is under a
+  cent, all are under ten cents, or, all under a dollar, a change or a range's end beside them is under a cent. An arm at
+  $0.03 beside one at $3.48 stays per 1,000. Where a report's prose types the count itself, the amount is written on that
+  count. An axis never prints one label at two ticks. Where a comparison holds no level of its own, its change is the
+  difference of the two figures printed.
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
   were shared and asked for far more (1,173 where 376 would do).
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as

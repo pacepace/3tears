@@ -44,6 +44,7 @@ from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import (
     Figure,
+    cost_ruler,
     criterion_ruler,
     format_figure,
     render,
@@ -51,6 +52,8 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.forms import ColumnMoney, PageForms
 from threetears.evals.analysis.report.gates import gate_check
+from threetears.evals.analysis.report.keys.luck import printed_change
+from threetears.evals.analysis.report.keys.reads import money_set
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import figure_text, quantity
 from threetears.evals.analysis.report.parts.model import PageChart
@@ -346,8 +349,8 @@ def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() 
 
 
 def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
-    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls: its key and every table read ``$0.30``, exactly two decimals
-    under $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
+    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls, beside arms of $0.03 and $3.48: its key and every table read
+    ``$0.30``, exactly two decimals under $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
     by the same rule: the month is worked out from the cost, not from its rounded text."""
     held = INPUTS["r2"]
     said = format_figure(resolve("cost_per_1k.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
@@ -422,17 +425,19 @@ def test_a_money_change_reads_by_the_rule_on_its_amounts_scale(name: str) -> Non
         measure = held.measures.get(contrast.measure)
         if measure is None or measure.unit not in ("usd", "usd_per_1k", "usd_per_1m") or contrast.interval is None:
             continue
-        means = [float(stat.mean) for stat in measure.per_arm.values() if stat.mean is not None]
         figure = resolve(f"contrast.{contrast.arm}.{contrast.measure}.delta", held)
-        assert contrast.delta is not None, contrast
+        change = printed_change(held, contrast)
+        assert change is not None, contrast
         text = format_figure(figure, forms=PageForms.of(held))
-        if figure.per and min(abs(mean) for mean in means if mean) < CENT:
-            # Money per something under a cent reads per 1,000 of it with its count, on its amounts' ruler.
-            own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[measure.unit]
-            ruler = money_ruler(means, per=own, start=1000)
-            assert text == f"{ruler.spell(float(contrast.delta), signed=True)} {ruler.words(figure.per)}"
+        # Everything the page prints of the measure, on the one ruler: where that moves past the measure's own count,
+        # the change reads per that many with the count said.
+        own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[measure.unit]
+        printed = money_set(held, contrast.measure)
+        if money_ruler(printed.amounts, per=own, beside=printed.beside).counted > own:
+            ruler = money_ruler(printed.amounts, per=own, start=1000, beside=printed.beside)
+            assert text == f"{ruler.spell(change, signed=True)} {ruler.words(figure.per)}"
         else:
-            assert text == spell_dollars(float(contrast.delta), signed=True)
+            assert text == spell_dollars(change, signed=True)
         checked += 1
     if not checked:
         pytest.skip(f"{name} holds no money contrast with an interval")
@@ -456,9 +461,8 @@ def test_a_cost_gap_reads_by_the_rule_on_the_scale_of_the_costs_it_compares(name
     figure = resolve(f"cost.gap.{first}.{second}.per_1k", held)
     text = format_figure(figure, ("usd",), forms=PageForms.of(held))
     gap = figure_number(figure)
-    if figure.per and min(abs(cost) for cost in costs.values() if cost) < CENT:
-        # Money per something under a cent reads per 1,000 more of it with its count, on its amounts' ruler.
-        ruler = money_ruler(costs.values(), per=1000, start=1000)
+    ruler = cost_ruler(held)
+    if ruler.counted > 1000:
         assert text == f"{ruler.spell(gap, signed=True)} {ruler.words(figure.per)}"
     else:
         assert text == spell_dollars(gap, signed=True)
@@ -1392,6 +1396,78 @@ def test_a_counted_set_stops_at_a_million_and_a_total_is_never_scaled() -> None:
     total = money_ruler([0.0004, 0.008], per=0)
     assert (total.scale, total.counted, total.words("replies")) == (1.0, 0, "")
     assert total.spell(0.008) == "$0.01"
+
+
+@pytest.mark.parametrize(
+    ("costs", "beside", "counted", "said"),
+    [
+        # All under ten cents: a cent is a fifth of what is printed, and $0.045 and $0.044 would read a cent apart.
+        ([0.045, 0.044], [], 1_000_000, ["$45.00", "$44.00"]),
+        ([0.099], [], 1_000_000, ["$99.00"]),
+        ([0.045, 0.10], [], 1000, ["$0.05", "$0.10"]),
+        # One small amount beside a large one is told apart by cents, until cents cannot print it at all.
+        ([0.03, 3.48], [], 1000, ["$0.03", "$3.48"]),
+        ([0.01, 3.48], [], 1000, ["$0.01", "$3.48"]),
+        ([0.009, 3.48], [], 1_000_000, ["$9.00", "$3,480"]),
+        # All under a dollar, and a change, or an end of its range, would read "under $0.01".
+        ([0.45, 0.451], [0.001], 1_000_000, ["$450", "$451"]),
+        ([0.45, 0.47], [0.02, 0.004, 0.036], 1_000_000, ["$450", "$470"]),
+        ([0.45, 0.47], [0.02, 0.01, 0.03], 1000, ["$0.45", "$0.47"]),
+        # Beside costs of dollars the same change is nothing, and an exact zero moves nothing.
+        ([4.82, 4.821], [0.001], 1000, ["$4.82", "$4.82"]),
+        ([0.45, 1.20], [0.001], 1000, ["$0.45", "$1.20"]),
+        ([0.45, 0.45], [0.0], 1000, ["$0.45", "$0.45"]),
+        # A change too small to print even per 1,000,000 would read the same there.
+        ([0.45, 0.45], [0.000004], 1000, ["$0.45", "$0.45"]),
+    ],
+)
+def test_the_count_moves_where_cents_say_too_little(
+    costs: list[float], beside: list[float], counted: int, said: list[str]
+) -> None:
+    """The one owner of a cost's scale: per 1,000, or per 1,000,000 where an amount is under a cent, where all are
+    under ten cents, or where, all under a dollar, a change printed beside them would read under a cent."""
+    ruler = money_ruler(costs, per=1000, start=1000, beside=beside)
+    assert (ruler.counted, [ruler.spell(cost) for cost in costs]) == (counted, said)
+    assert money_ruler(costs, per=0, beside=beside).scale == 1.0, "a total is never scaled"
+
+
+@pytest.mark.parametrize(
+    ("prose", "said"),
+    [
+        # With no count typed, the amount says the count its page moved to.
+        ("It costs {A}.", "It costs $8.00 per 1,000,000 calls."),
+        # Typed right after it, in any spelling, the amount prints alone, on that count.
+        ("It costs {A} per 1k calls.", "It costs $0.01 per 1k calls."),
+        ("It costs {A|usd_per_1k} per 1,000 calls.", "It costs $0.01 per 1,000 calls."),
+        ("It costs {B} more a thousand calls.", "It costs $0.02 more a thousand calls."),
+        ("It costs {A} per million calls.", "It costs $8.00 per million calls."),
+        ("It costs {A} a call.", "It costs under $0.01 a call."),
+        # Typed elsewhere in the sentence, each amount says that count, once.
+        ("Per 1,000 calls they cost {A} and {B}.", "Per 1,000 calls they cost $0.01 per 1,000 calls and $0.02."),
+        # A count of something else, or in another sentence, says nothing of it.
+        ("It fails 3 per 1,000 users at {A}.", "It fails 3 per 1,000 users at $8.00 per 1,000,000 calls."),
+        ("Read per 1,000 calls. It costs {A}.", "Read per 1,000 calls. It costs $8.00 per 1,000,000 calls."),
+    ],
+)
+def test_a_cost_is_written_on_the_count_its_prose_types_and_never_says_a_second(prose: str, said: str) -> None:
+    """A stored report that typed its own unit after a cost key read "$8.00 per 1,000,000 calls per 1k calls" once its
+    page counted per 1,000,000."""
+    held = INPUTS["r2"]
+    arms = [arm.id for arm in held.arms]
+    held = _costing(held, {arm: 0.008 * (index + 1) for index, arm in enumerate(arms)})
+    text = prose.replace("{A", f"{{cost_per_1k.{arms[0]}").replace("{B", f"{{cost_per_1k.{arms[1]}")
+    forms = PageForms.of(held)
+    assert render(text, {}, forms=forms) == said
+    # The page's ledger holds the amounts printed, and none the typed count replaced.
+    assert all(issued.text in said for issued in forms.ledger)
+
+
+def test_an_interval_on_a_count_its_prose_types_prints_its_ends_alone() -> None:
+    held = INPUTS["r5"]
+    key = "contrast.1017.production_replicating_cost.interval"
+    forms = PageForms.of(held)
+    assert render(f"{{{key}}} a reply.", {}, forms=forms) == "+under $0.01 a reply."
+    assert render(f"{{{key}}} per million replies.", {}, forms=forms) == "+$174 to +$811 per million replies."
 
 
 def test_the_kit_money_cases_read_as_the_package_spells_them() -> None:

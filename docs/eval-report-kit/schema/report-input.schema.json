@@ -2463,10 +2463,15 @@
     "graded": {"description": "Trials it graded there.", "type": "integer"},
     "rate": {
      "anyOf": [{"type": "integer"}, {"type": "number"}, {"type": "null"}],
-     "description": "The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing`."
+     "description": "The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing` or `apart`."
     },
     "missing": {
      "description": "The aspects it graded another arm on and not this one, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "apart": {
+     "description": "The aspects it graded the arm on that keep the arm's results apart, so it has no one count there, by id.",
      "items": {"type": "string"},
      "type": "array"
     }
