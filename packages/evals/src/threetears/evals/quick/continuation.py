@@ -62,15 +62,16 @@ is still in it. And the bet's error is stated over an order fixed before any ans
 
 **What cannot be known is said, never assumed.** A plain function's code is not all it depends on, so a change to it
 does not start a new comparison by itself: the comparison continues, and :func:`code_since` opens its print and its
-page with what changed, how many cases ran before, and how to run it afresh, and no gate over it passes. What grades the
-answers is compared both ways, so a tool or a grader's function added or taken away is a change as an edited one is.
-What a judge is shown (its ``case_material``) decides its verdicts as its rubric does, so an edit to it, or giving or
-removing it, starts a new comparison. A record that is missing is neither
-"changed" nor "the same". A run stored before runs recorded their arms never joins a ``Model.prompt`` arm or a log, whose
-content is now known and was not then (:func:`_unrecorded_sentence`), as a run that froze no template digest joins no
-cell; for a function, whose code is only ever partly known, the comparison continues and opens by saying it is not known.
-So it does where a run's record was read by an earlier version's rules, or where the source of something a function was
-built with is not to be found.
+page with what changed, how many cases ran before, and how to run it afresh, and no gate over it passes. Where a file it
+may depend on was edited, and the edit may be none to it, they open by saying it is not known, with that file's name,
+and the gate is decided by its verdicts. What grades the answers is compared both ways, so a tool or a grader's function
+added or taken away is a change as an edited one is. What a judge is shown (its ``case_material``) decides its verdicts
+as its rubric does, so an edit to it, or giving or removing it, starts a new comparison. A record that is missing is
+neither "changed" nor "the same". A run stored before runs recorded their arms never joins a ``Model.prompt`` arm or a
+log, whose content is now known and was not then (:func:`_unrecorded_sentence`), as a run that froze no template digest
+joins no cell; for a function, whose code is only ever partly known, the comparison continues and opens by saying it is
+not known. So it does where a run's record was read by an earlier version's rules, or where a function's source is not to
+be found.
 """
 
 from __future__ import annotations
@@ -89,8 +90,8 @@ from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import runs_again
-from threetears.evals.quick.ran import listed, names_known, ran_of, what_moved
-from threetears.evals.quick.source import ITSELF, pieces_moved, pieces_unread
+from threetears.evals.quick.ran import listed, moved, names_known, ran_of, what_moved
+from threetears.evals.quick.source import ITSELF
 from threetears.evals.run.reads import list_results
 from threetears.evals.schema import EvalRun
 
@@ -365,9 +366,9 @@ def continued_sentence(
         f"Continues the comparison run before under this name: its {already} case{'s' if already != 1 else ''} already "
         f"run {'are' if already != 1 else 'is'} read as {'they' if already != 1 else 'it'} ran, and {ran}.{again} An edit to "
         "what a Model.prompt arm sends starts a new comparison. An edit to a function, a runner's or a grader's, does "
-        "not: the first line says so where it is in the function, in what the function uses from its own file, or in what "
-        "it was built with, and says it is not known where that cannot be found. An edit to another module's code, or to "
-        "a file it opens, is not noticed. To start afresh, give the eval a new name, or run it in another scope or store."
+        "not: the first line says so where the function is known to have changed, and names the file you edited where that "
+        "is not known. An edit to a file it opens is not noticed. To start afresh, give the eval a new name, or run it in "
+        "another scope or store."
     )
 
 
@@ -441,17 +442,32 @@ def runners_changed(
     return _unrecorded_sentence(list(dict.fromkeys(unrecorded))) if unrecorded else None
 
 
-def _code_of(record: Mapping[str, Any]) -> tuple[Mapping[str, str] | None, bool]:
+def _code_of(record: Mapping[str, Any]) -> tuple[Mapping[str, Mapping[str, Any]] | None, bool]:
     """A function's code as a run recorded it, a grader's or what writes what a judge is shown, ``None`` where it could
     not be read; and whether the record is of a function's code at all."""
     kept = next((part for part in ("code", "shown") if part in record), None)
     return (None, False) if kept is None else (record[kept], True)
 
 
-def _named(pieces: Iterable[str]) -> str:
-    """The pieces of a function's code by name, in parentheses; empty where it is the function itself alone."""
-    named = [piece for piece in pieces if piece != ITSELF]
-    return f" ({', '.join(named)})" if named else ""
+def _some(words: Sequence[str]) -> str:
+    """The first few of ``words`` listed, and how many more there are."""
+    return listed(words) if len(words) <= 4 else f"{', '.join(words[:3])} and {len(words) - 3} more"
+
+
+def _named(names: Iterable[str]) -> str:
+    """The names edited, in parentheses, less a function itself or a file's nameless statements; empty for none."""
+    named = [name for name in names if name != ITSELF]
+    return f" ({_some(named)})" if named else ""
+
+
+def _edits(files: Mapping[tuple[str, str], Mapping[str, None]]) -> str:
+    """What happened to the files a function may depend on, as a clause: ``prompts.py was edited``."""
+    clauses = []
+    for how in dict.fromkeys(how for how, _ in files):
+        those = {file: names for (was, file), names in files.items() if was == how}
+        named = [f"{file}{_named(names)}" if how == "edited" else file for file, names in those.items()]
+        clauses.append(f"{_some(named)} {'was' if len(named) == 1 else 'were'} {how}")
+    return listed(clauses)
 
 
 def code_since(
@@ -461,10 +477,10 @@ def code_since(
     n_cases: int,
 ) -> CodeSince | None:
     """What is known of the code a continued comparison's earlier cases ran on, and what opens its print and page, and
-    leads its gate, of it: known to have changed, or not known; ``None`` where every piece the package can read is as it
-    was. A function that came to grade the answers, or no longer does, is a change. A piece one of the two readings could not
-    find the source of is not known, as is code that was not recorded, or was read by an earlier version's rules. The one
-    owner of the sentence.
+    leads its gate, of it: known to have changed, or not known; ``None`` where nothing that can reach it was edited. A
+    function that came to grade the answers, or no longer does, is a change. A function that may depend on a file edited
+    since is not known, with that file's name, and so is one whose code was not recorded, was read by an earlier version's
+    rules, or is not to be found. The one owner of the sentence.
 
     :param earlier: The comparison continued.
     :param runners: Each arm, by how it was launched: its name for a reader, and its record now.
@@ -473,10 +489,13 @@ def code_since(
     :return: What is known, with its sentence, or ``None``.
     """
     unrun = set(earlier.unrun)
-    moved: dict[str, dict[str, None]] = {}
+    changed: dict[str, dict[str, None]] = {}
     came_or_went: dict[str, None] = {}
-    unknown: dict[str, dict[str, None]] = {}
+    # What was edited, added or removed of the files each function may depend on past what changed it, by its names.
+    beside: dict[str, dict[tuple[str, str], dict[str, None]]] = {}
+    unrecorded: dict[str, None] = {}
     before: set[str] = set()
+    before_an_edit: set[str] = set()
     # Each arm's runner, then what graded them all, which every arm's run of a launch records alike.
     held = [(key, "runner", {name: record}) for key, (name, record) in runners.items()]
     for key, part, functions in [*held, (earlier.control, "graded_by", graded_by)]:
@@ -498,33 +517,51 @@ def code_since(
                 if not known:
                     continue
                 was = None if recorded is None or whose not in recorded else _code_of(recorded[whose])[0]
-                if was is None or code is None:
-                    unknown[whose] = {}
+                # A definition read on one side alone, the other's being installed code, shows no edit.
+                if was is None or code is None or (ITSELF in was["pieces"]) != (ITSELF in code["pieces"]):
+                    unrecorded[whose] = None
                     continue
-                if pieces := pieces_moved(was, code):
-                    moved.setdefault(whose, {}).update(dict.fromkeys(pieces))
+                if pieces := moved(was["pieces"], code["pieces"]):
+                    changed.setdefault(whose, {}).update(dict.fromkeys(pieces))
                     before |= ran
-                if unread := pieces_unread(was, code):
-                    unknown.setdefault(whose, {}).update(dict.fromkeys(unread))
-    if moved or came_or_went:
-        edited = [f"{whose}'s code{_named(pieces)}" for whose, pieces in moved.items()]
+                for file in moved(was["files"], code["files"]):
+                    then, now = was["files"].get(file, {}), code["files"].get(file, {})
+                    if names := moved(then, now):  # a file with nothing in it that may reach the function is no matter
+                        how = "added" if file not in was["files"] else "edited" if file in code["files"] else "removed"
+                        beside.setdefault(whose, {}).setdefault((how, file), {}).update(dict.fromkeys(names))
+                        before_an_edit |= ran
+
+    def which(ran: set[str]) -> str:
+        return f"these {len(ran)} cases" if len(ran) == n_cases else f"{len(ran)} of these {n_cases} cases"
+
+    if changed or came_or_went:
+        edited = [f"{whose}'s code{_named(pieces)}" for whose, pieces in changed.items()]
         said = listed([*([f"{listed(edited)} changed"] if edited else []), *came_or_went])
-        which = f"these {len(before)} cases" if len(before) == n_cases else f"{len(before)} of these {n_cases} cases"
         as_it_was = "as it was" if len(before) == n_cases else "as it was and as it is now, together"
         return CodeSince(
             state="changed",
-            said=f"{said} after {which} ran, and they were not run or graded again: the advice and every figure here are "
-            f"about the code {as_it_was}. To test it as it is now, give the eval a new name (name=).",
+            said=f"{said} after {which(before)} ran, and they were not run or graded again: the advice and every figure "
+            f"here are about the code {as_it_was}. To test it as it is now, give the eval a new name (name=).",
         )
-    if unknown:
-        return CodeSince(
-            state="not_known",
-            said=f"Whether the code of {listed([whose + _named(pieces) for whose, pieces in unknown.items()])} changed since "
-            "these cases ran is not known: it was not recorded then as this version reads it, or its source cannot be "
-            "found. If you edited it, the advice and figures here are about the code as it "
-            "was: to test it as it is now, give the eval a new name (name=).",
+    if not beside and not unrecorded:
+        return None
+    whose_edits: dict[str, list[str]] = {}
+    for whose, files in beside.items():
+        whose_edits.setdefault(_edits(files), []).append(whose)
+    sentences = [
+        f"Not known whether {listed(names)} changed: {edits} after {which(before_an_edit)} ran."
+        for edits, names in whose_edits.items()
+    ]
+    if unrecorded:
+        sentences.append(
+            f"Not known whether {listed([*unrecorded])} changed since these cases ran: the code was not recorded then as "
+            "this version reads it, or its source cannot be found."
         )
-    return None
+    return CodeSince(
+        state="not_known",
+        said=f"{' '.join(sentences)} If it did, the advice and figures here are about the code as it was: to test it as it "
+        "is now, give the eval a new name (name=).",
+    )
 
 
 __all__ = [

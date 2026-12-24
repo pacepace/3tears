@@ -77,7 +77,8 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
-from threetears.evals.quick.source import asked_of
+from threetears.evals.quick.ran import asked_of
+from threetears.evals.quick.source import written_in
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -478,6 +479,7 @@ class Eval:
         self.question = question
         self.margin = margin
         self.undo: Literal["easy", "hard"] = undo
+        self._written_in = written_in()
 
     def __repr__(self) -> str:
         """The eval, by name, cases and arms."""
@@ -733,6 +735,7 @@ class Eval:
             # A comparison cancelled while it runs is filed as a stopped one is, before the cancel goes on: every result
             # it recorded is kept, and a run again runs only the cells it never recorded.
             on_cancel=file_cancelled if self.comparison else None,
+            written_in=self._written_in,
         )
         summaries = launched.summaries
         if (

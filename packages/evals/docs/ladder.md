@@ -380,26 +380,27 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
   (`A new comparison: v2's prompt changed ...`). So does a `Log` whose outputs for the cases already graded changed.
 - **Why an edit runs the control again too.** You edited v2 after reading v1's answers. If v2 looked better by luck, an
   edit no better than it looks better against the same stored answers far more often than against new ones.
-- **What does not.** A plain function's code is not all it depends on, so an edit to one, a runner's or a grader's, does
-  not start a new comparison by itself. What is noticed is an edit to what is written in the function, in the constants,
-  helpers and classes of its own file that it uses, in what it was built with (a factory's argument, a decorator's, a
-  `functools.partial`'s, an object's: `build(f"Be {TONE}.")` is those words and `TONE`'s own line), or in a text or table
-  one of these imports from a module of yours. The print and the page then open with it (`v2's code (PROMPT) changed after
-  these 24 cases ran ...`): the figures under that line are about the code as it was, or about both together once cases
-  are added. **No gate passes on them**: `result.gate()`, an eval file and
-  `python -m threetears.evals gate` all fail and exit 4, leading with the same line ([Serving](serving.md#gate)). Give
-  the eval a new `name=` (or another scope or store) to test the edit. A tool added or removed is a change too. A comment
-  or a reformatting is no edit.
-- **What is not noticed.** An edit to another module's functions and classes, to a file the function opens (a prompt read
-  from `prompt.txt` is the line that reads it, not the text), or to a setting outside the code: what the program works
-  out as it runs (a key, a date, an environment variable) is never compared. Where the package cannot find what a runner
-  was built with (its call is made out of sight, or nothing written sets a value it holds), the print, the page and the
-  gate say it is not known whether that changed, naming the arm. Build an arm with `Model.prompt` and none of this is
-  yours to remember.
-- **A comparison stored by an earlier version** recorded none of this, which is neither "changed" nor "the same": a
-  `Model.prompt` arm, a log or a judge starts a new comparison once, and a function's continues, its print opening
-  with what is not known; its verdicts still decide its gate, which prints that it is not known. One stored by a version
-  that read code by other rules is the same for its functions, never an edit, and its prompts and logs are compared.
+- **What does not.** An edit to a plain function, a runner's or a grader's, starts no new comparison, since its code is
+  not all it depends on. The print and the page open with what the edit means, one of two ways:
+  - **It changed**, where that is certain: the edit is to the function, or to a constant, helper or class of its own file
+    that it uses (`v2's code (PROMPT) changed after these 24 cases ran ...`). The figures are about the code as it was,
+    or about both together once cases are added, so **no gate passes on them**: `result.gate()`, an eval file and
+    `python -m threetears.evals gate` all fail and exit 4 ([Serving](serving.md#gate)). Give the eval a new `name=` (or
+    another scope or store) to test the edit. A tool added or removed is a change too.
+  - **It is not known**, where a file of yours that it may depend on was edited (`Not known whether v2 changed: prompts.py
+    was edited after these 24 cases ran ...`): one that what it uses imports; its own, where the edit is to what the
+    program sets or configures as it starts; or, for an arm built by a call (a factory, `functools.partial`, an object),
+    any of its own file, the eval's, and those these import. A case added beside a built arm says so too. The verdicts
+    still decide the gate.
+
+  Nothing is said of a comment, or of an edit that cannot reach the function: a case added beside a plain function, or
+  another arm.
+- **What is not noticed.** An edit to a file your code opens (a prompt read from `prompt.txt`), to an environment setting,
+  to an installed package, to a module imported by a name worked out as the program runs, to a text under a credential's
+  name (`api_key="..."`), or to a file the program has already imported, which is recorded as it reads when the eval
+  runs. Build an arm with `Model.prompt` and none of this is yours to remember.
+- **A comparison stored by an earlier version** recorded none of this, or read code by other rules. A `Model.prompt` arm,
+  a log or a judge that recorded nothing starts a new comparison once; a function's continues, and is not known.
 - **A store kept in memory** (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison,
   and the line under the first line says so in place of the one above.
 - **A run that stopped.** A run stopped by its cost cap, a replay miss or an interrupt is kept as it ran: every answer

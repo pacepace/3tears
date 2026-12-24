@@ -242,9 +242,9 @@ known to have changed after those cases ran, the gate fails and exits `4`, whate
 test the code as it is; in CI, a store that starts empty on each build does the same. Every door agrees:
 `Result.gate()`, `Result.exit_code()`, an eval file's exit, and `gate` over the campaign that run filed. In code,
 `Result.code_since` says which it is (`state` is `changed` or `not_known`), and `gate_verdicts()` takes a stored
-campaign's as `code_since=campaign.code_since`. Where it is only not known (a comparison stored by an earlier version,
-or a runner built where the package cannot find with what), the verdicts decide as they do otherwise, and the gate prints
-`not known:` and whose code. An edit to another module's code, or to a file the code opens, is
+campaign's as `code_since=campaign.code_since`. Where it is only not known (a file the code may depend on was edited, or
+a comparison was stored by an earlier version), the verdicts decide as they do otherwise, and the gate prints
+`Not known whether v2 changed:` and the file. An edit to a file the code opens, or to an installed package, is
 [not noticed](ladder.md#rung-3a-two-prompts-compared): name the eval by its version where that is a risk.
 
 ## Exit codes

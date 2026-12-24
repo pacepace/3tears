@@ -31,7 +31,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from random import Random
 from typing import Any, Literal, Self
@@ -154,7 +154,7 @@ def _is_right(case: dict[str, Any], answer: str) -> bool:
     return answer == _RIGHT
 
 
-def _depth(case: dict[str, Any], answer: str) -> float:
+def _depth(case: Mapping[str, Any], answer: str) -> float:
     """A score with no declared range."""
     return (8.0 if answer == _RIGHT else 3.0) + int(case["n"]) % 5 / 10
 

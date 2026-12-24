@@ -177,7 +177,7 @@ class GateResult:
         """
         lines = [self._outcome_line()]
         if self.code_since is not None and not self.code_changed:
-            lines.append(f"  not known: {one_line(self.code_since.said)}")
+            lines.append(f"  {one_line(self.code_since.said)}")
         lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
         lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
         return "\n".join(lines)

@@ -232,12 +232,12 @@ class CodeSince(EvalDocumentModel, CoreShapeModel):
 
     A comparison run again under its name reads the cases it ran as they ran. ``changed``: a runner's or a grader's code
     is known to have changed after cases it reads ran, so its verdicts are about the code as it was, and no gate over it
-    passes. ``not_known``: nothing recorded shows whether it did, so its verdicts decide as they would, and the gate
-    says so.
+    passes. ``not_known``: a file that code may depend on was edited since, or nothing recorded shows whether it changed,
+    so its verdicts decide as they would, and the gate says so.
     """
 
     state: Literal["changed", "not_known"] = Field(
-        description="`changed`: known to have changed after cases the campaign reads ran. `not_known`: it was not recorded."
+        description="`changed`: known to have changed after cases the campaign reads ran. `not_known`: it may have."
     )
     said: str = Field(min_length=1, description="What a page or a gate prints of it: whose code, and what to do.")
 
