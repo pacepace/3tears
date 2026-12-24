@@ -348,7 +348,9 @@ def test_a_measure_with_a_declared_range_is_not_read_as_a_count() -> None:
     assert scored is not None and counted is not None
     assert scored[1] == 5.0 < counted[1]
     # Nor is it the t interval clipped to the scale: near the top its lower end reaches further.
-    assert scored[0] == pytest.approx(2.20, abs=0.01) and _clipped_t(values, cases)[0] == pytest.approx(3.95, abs=0.01)
+    symmetric = _clipped_t(values, cases)
+    assert symmetric is not None
+    assert scored[0] == pytest.approx(2.20, abs=0.01) and symmetric[0] == pytest.approx(3.95, abs=0.01)
 
 
 # =============================================================================
