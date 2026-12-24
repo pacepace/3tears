@@ -55,6 +55,7 @@ from threetears.evals.analysis import (
 from threetears.evals.analysis.agreement import tier_for_judges
 from threetears.evals.analysis.stats import cohen_kappa
 from threetears.evals.analysis.report import DisclosureBlock, build_code_only_report
+from threetears.evals.analysis.report.campaign.provenance import calibration_sentences
 from threetears.evals.kernel.evidence_tiers import (
     JUDGED_TIER_RULE,
     CALIBRATION_MIN_AGREEMENT,
@@ -947,6 +948,19 @@ class TestTheReportStatesEachTier:
 
 
 class TestTheWordsClaimOnlyWhatWasMeasured:
+    def test_a_judge_whose_labels_all_say_one_thing_is_told_to_rate_outputs_that_differ(self) -> None:
+        """#1208: more labels of the same kind settle nothing, so the page asks for the kind that would."""
+        bundle = _bundle()
+        (tier,) = bundle.judge_evidence_tiers
+        one_sided = tier.model_copy(
+            update={"calibration": calibration_criterion(12, 12, 0.0, agreed=11, one_verdict=True)}
+        )
+        (said,) = calibration_sentences(bundle.model_copy(update={"judge_evidence_tiers": [one_sided]}))
+        assert said.endswith(
+            "people or the judge gave every answer the same score (the judge agreed on 11 of 12), so its scores are "
+            "directional. Rate outputs that should score differently to calibrate it."
+        )
+
     def test_separation_never_says_the_judge_went_unchecked_against_people(self) -> None:
         # `separation` is also the tier of a judge checked against people over enough results and found wanting
         # (calibration `not_met`), so "not checked" would be false there — and kinder than the truth.

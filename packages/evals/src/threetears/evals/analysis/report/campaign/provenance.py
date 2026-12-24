@@ -447,7 +447,7 @@ def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
             why = "no human labels are stored with its runs (labels read from a file are not)"
         else:
             state = "is not yet calibrated"
-            agreed = "" if criterion.agreed is None else f" (it agreed with {criterion.agreed} of {criterion.n})"
+            agreed = "" if criterion.agreed is None else f" (the judge agreed on {criterion.agreed} of {criterion.n})"
             why = f"too few human labels so far{agreed}"
             if criterion.one_verdict:
                 why = f"people or the judge gave every answer the same score{agreed}"

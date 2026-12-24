@@ -493,7 +493,10 @@ def test_a_caveat_landed_only_on_a_claim_is_ranked_and_a_claim_repeats_none_page
     page = _page(doc)
     (lead,) = page.confidence.leads
 
-    assert (lead.label, lead.text) == ("No person's check of the judge's scoring is on record", "the judge favours one arm")
+    assert (lead.label, lead.text) == (
+        "No person's check of the judge's scoring is on record",
+        "the judge favours one arm",
+    )
     late = "One choice was made after the results were in: which aspects to test"
     assert [claim.caveats for claim in page.claims[:2]] == [[late], []]
 
