@@ -1155,10 +1155,14 @@ async def _found_as_walked(rows: StandingRows, standing: Standing, values: Mappi
     held = await rows.held()
     for column in standing.found_by:
         distinct = list(dict.fromkeys(values[column]))
+        found: list[tuple[Any, ...]] = []
         for value in distinct:
-            assert await rows.found_by(column, value) == _walked(held, column, value), f"{column} = {value!r}"
-        found = [key for value in distinct for key in await rows.found_by(column, value)]
-        assert sorted(found) == sorted(key for key, row in held.items() if row[column] is not None), column
+            answered = await rows.found_by(column, value)
+            # the held rows walked and sorted on a thread: a walk a value, all in one turn, held a pool runner's loop
+            assert answered == await asyncio.to_thread(_walked, held, column, value), f"{column} = {value!r}"
+            found += answered
+        with_a_value = [key for key, row in held.items() if row[column] is not None]
+        assert await asyncio.to_thread(sorted, found) == await asyncio.to_thread(sorted, with_a_value), column
 
 
 @pytest.mark.parametrize(
