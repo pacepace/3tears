@@ -78,6 +78,9 @@ memo = [".cache/enforcement-scans/**"]
 # packages/ and tests/, split by marker) runs here, as do options with no path (`-- -k foo`).
 [suites.default]
 adapter = "pytest"
+# `fly`: when the queue is long, its batches may run on the pool's rented Fly machines, which take contained work only
+# and whose spend the pool caps (owner, 2026-12-23). A timing suite never carries it: testament refuses it there.
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
 default_selection = ["packages/", "tests/"]
 default_for_paths = true
@@ -335,6 +338,7 @@ why = "names the tree a release tag points at, so the public-API ledger reads th
 # (`loop_timing`) are not here: they run in `integration_timing`, below, alone on a quiet runner.
 [suites.integration]
 adapter = "pytest"
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = [
     "packages/agent/acl/tests/integration",
@@ -498,6 +502,7 @@ env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THR
 # runner within its memory. The timing suite runs each batch alone on a quiet runner, as integration_timing does.
 [suites.integration_yugabyte]
 adapter = "pytest"
+fly = true
 command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 max_batches_per_runner = 4
