@@ -188,7 +188,8 @@ def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:
 
     found = re.match(r"\*\*\$([\d.]+) to \$([\d.]+) more\*\* per 10,000 replies, depending on the test\.", several)
     assert found is not None, several
-    assert (float(found[1]), float(found[2])) == (pytest.approx(one, rel=0.02), pytest.approx(2 * one, rel=0.05))
+    assert float(found[1]) == pytest.approx(one, rel=0.02)
+    assert float(found[2]) == pytest.approx(2 * one, rel=0.05)
 
 
 # --- what to do, and what would change this ------------------------------------------------------------------------
