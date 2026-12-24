@@ -112,8 +112,8 @@ from threetears.evals.analysis.report.verdict import (
     not_graded_words,
     passed_clause,
 )
-from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
-from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
+from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
@@ -962,7 +962,7 @@ def _glyph_key(
     drops = Counter(row.arm for row in readings.readings if row.drop_interval is not None)
     sizes = {max(gains[arm], drops[arm]) for arm in {row.arm for row in readings.readings}}
     guarantee = joint_guarantee(readings.alpha, max(sizes, default=0), corrected=corrected)
-    if not levels or (unkept and guarantee is not None):
+    if not levels or unkept:
         interval_said = "its interval"
     elif guarantee is None:
         interval_said = f"its {_level_text(forms, min(levels))} interval"
@@ -1277,15 +1277,14 @@ def _level_lines(
 
 
 def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[tuple[str, UnkeptPlan]]:
-    """Each aspect on which the campaign's plan (``planned_looks``) is not shown held on the bounded test every pass
-    rate here is read by (:func:`~threetears.evals.analysis.caveats.unkept_plan`), with why. A candidate's family runs
+    """Each aspect on which the campaign's level is not shown to hold over the looks taken, under its plan
+    (``planned_looks``) or with none, on the bounded test every pass rate here is read by
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`), with why. A candidate's family runs
     across its aspects, so one aspect not shown is its family's level not shown."""
-    if readings.planned_looks is None:
-        return []
     found = []
     for aspect in readings.aspects:
         looks = reports[aspect].bundle.reading_scope.looks if aspect in reports else None
-        if looks is not None and (unkept := unkept_plan(looks, ("bounded",), planned=readings.planned_looks)):
+        if (unkept := plan_unshown(looks, ("bounded",), planned=readings.planned_looks)) is not None:
             found.append((aspect, unkept))
     return found
 
@@ -1299,10 +1298,10 @@ def _plan_lines(
 ) -> list[str]:
     """The plan's ``level`` with its condition (``plan_condition``), one per reason and count, naming each aspect's
     rate as its page names it (:func:`rate_words`)."""
-    grouped: dict[tuple[str, int | None], tuple[UnkeptPlan, list[str]]] = {}
+    grouped: dict[tuple[str, int | None, bool], tuple[UnkeptPlan, list[str]]] = {}
     for aspect, plan in unkept:
         noun = rate_words([reports[aspect].bundle]).noun if aspect in reports else PASS_WORDS.noun
-        grouped.setdefault((plan.why, plan.taken), (plan, []))[1].append(f"{noun} on {names(aspect)}")
+        grouped.setdefault((plan.why, plan.taken, plan.at_least), (plan, []))[1].append(f"{noun} on {names(aspect)}")
     return [plan_condition(level, plan, named, per_arm=per_arm) for plan, named in grouped.values()]
 
 
@@ -2025,12 +2024,12 @@ def pair_blocks(
         )
     )
     notes = [CHOICE_NOTE]
+    unkept = _unkept(readings, reports)
     if (guarantee := joint_guarantee(readings.alpha, len(levels))) is not None:
         # The package's own words state what the pairs' intervals guarantee together (owner ruling, level in
-        # headings): each pair's own step-down level is the Method's, never this line's. Where the plan of looks they
-        # are read under is not shown to hold it, the level is stated with its condition.
+        # headings): each pair's own step-down level is the Method's, never this line's. Where they are not shown to
+        # hold it over the looks taken, the level is stated with its condition.
         joint = FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
-        unkept = _unkept(readings, reports)
         notes += (
             _plan_lines(joint, unkept, names, False, reports)
             if unkept
@@ -2038,6 +2037,7 @@ def pair_blocks(
         )
     elif levels:
         notes.append(f"Each interval is read at {_level_text(forms, levels[0])}.")
+        notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names, False, reports)
     notes += [
         _rig_line(names(pair.aspect), f"the difference between {pair.first_label} and {pair.second_label}", pair.rig)
         for pair in readings.pairs

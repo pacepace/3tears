@@ -96,6 +96,7 @@ from threetears.evals.analysis.report.words import (
     cases_to_decide_sentence,
     comparison_words,
     decided_words,
+    disclosure_at_each_look,
     disclosure_words,
     estimate_sentence,
     evidence_sentence,
@@ -727,7 +728,7 @@ def _family_guarantee(
     joint level its correction holds them at, over its size (``95% (adjusted for 11 comparisons)``), never its
     per-interval level, which is the family's disclosure's and the glossary's; a family of one at its own level. A
     ``noun`` follows the level, as a column's head names what it holds (``95% interval (adjusted for 11
-    comparisons)``). None where the family's plan of looks is not shown to hold that level (:func:`_unkept`): the
+    comparisons)``). None where the family is not shown to hold that level over the looks taken (:func:`_unkept`): the
     head and the cell then print no level, and :func:`_plan_lines` states it with its condition."""
     if _unkept(bundle, family) is not None:
         return None
@@ -746,19 +747,26 @@ def _joint_text(family: ComparisonFamily, forms: PageForms, *, noun: str = "") -
 
 
 def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPlan | None:
-    """Whether the family's plan of looks is not shown to hold the level it is for over the aspect's looks, on the
+    """Whether the family is not shown to hold the level it is for over the aspect's looks, planned or not, on the
     tests its own comparisons are read by (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`);
-    None where it is shown, or no plan is in force (``look_alpha`` None)."""
-    if family.look_alpha is None or family.interval_level is None:
+    None where it is shown, or the family states no level."""
+    if family.interval_level is None:
         return None
     tests = {comparison.interval_basis for comparison in family.comparisons if comparison.interval_basis is not None}
     return plan_unshown(bundle.reading_scope.looks, tests)
 
 
+def _disclosed(bundle: AnalysisContextBundle, family: ComparisonFamily) -> str:
+    """A family's disclosure in the page's words, what its intervals hold together at said of each look where they are
+    not shown to over the looks taken (:func:`_unkept`)."""
+    unkept = _unkept(bundle, family) is not None
+    return disclosure_words(disclosure_at_each_look(family.disclosure) if unkept else family.disclosure)
+
+
 def _plan_lines(
     bundle: AnalysisContextBundle, surface: DecisionSurface, forms: PageForms, families: Sequence[ComparisonFamily]
 ) -> list[str]:
-    """Per family of ``families`` (a table's) whose plan of looks is not shown to hold its level (:func:`_unkept`),
+    """Per family of ``families`` (a table's) not shown to hold its level over the looks taken (:func:`_unkept`),
     the sentence stating that level with its condition
     (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_condition`): within the plan, the readings whose
     test is not shown to keep it; past the plan, or with more looks possible, every reading of the family."""
@@ -778,8 +786,9 @@ def _plan_lines(
             # prose-canary: allow — UnkeptPlan.why is a Literal code decides (past, uncounted, sized), not a model's
             and (unkept.why != "sized" or comparison.interval_basis in unkept.tests)
         ]
-        # The plan's level: the joint one, or a family of one's 1 − α, never its interval's level at each look.
-        level = _joint_text(family, forms) if family.family_size > 1 else _level_text(1 - family.alpha, forms)
+        # The joint level, or a family of one's: under a plan its 1 − α, never its interval's level at each look.
+        joint = family.family_size > 1 or family.look_alpha is None
+        level = _joint_text(family, forms) if joint else _level_text(1 - family.alpha, forms)
         lines.append(plan_condition(level, unkept, list(dict.fromkeys(named))))
     return lines
 
@@ -1373,7 +1382,7 @@ def _comparison_blocks(
             ):
                 blocks.append(_note(MARGIN_DRAWN))
     blocks += _nothing_compared_note(bundle, arm)
-    blocks.extend(_note(disclosure_words(family.disclosure)) for family in comparisons.families)
+    blocks.extend(_note(_disclosed(bundle, family)) for family in comparisons.families)
     # The decision's plan sentence follows its own table's notes, before the leads' table and theirs.
     if shown:
         blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, comparisons.families))
@@ -1399,7 +1408,7 @@ def _comparison_blocks(
                     term="case floor",
                 )
             )
-        blocks.append(_note(disclosure_words(comparisons.exploratory.disclosure)))
+        blocks.append(_note(_disclosed(bundle, comparisons.exploratory)))
     if bracketed:
         blocks.append(_note(BRACKET_NOTE))
     unranged = sorted(

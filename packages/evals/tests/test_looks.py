@@ -28,9 +28,10 @@ What the plan buys, and what looking without one costs, is measured in ``test_si
 from __future__ import annotations
 
 import random
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any, Literal, cast
 
 import pytest
@@ -49,6 +50,7 @@ from threetears.evals.analysis.campaign_readings import CampaignReadings, campai
 from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.floors import floor_readings
+from threetears.evals.analysis.analyst.facts import contrasts_list, readings_list
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import drawn_head
 from threetears.evals.analysis.report.fact_arms import fact_arms
@@ -60,8 +62,16 @@ from threetears.evals.analysis.report.number_forms.intervals import interval_lev
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.words import UNSHOWN_PLAN_LEVEL
-from threetears.evals.analysis.report_input import CaveatEntry, FalseSeparation, ReportInput, report_input_digest
+from threetears.evals.analysis.report.parts.appendix_words import STRICTER_LEAD
+from threetears.evals.analysis.report.parts.words import UNSHOWN_LOOKS_LEVEL, UNSHOWN_PLAN_LEVEL
+from threetears.evals.analysis.report_input import (
+    Aspect,
+    CaveatEntry,
+    ContrastFamily,
+    FalseSeparation,
+    ReportInput,
+    report_input_digest,
+)
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.significance import (
     FALSE_SEPARATION,
@@ -92,8 +102,11 @@ from threetears.evals.schema.models import (
     GoalStateOutcome,
     JudgeRepeat,
     JudgeRescore,
+    MeasureRemeasure,
     RepeatedScore,
+    RunLifetime,
 )
+from threetears.evals.schema.job_lease import JobLoss
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -233,6 +246,10 @@ def _bundle(
     guardrail_margin: float | None = None,
     stripped: bool = True,
     second_check: bool = False,
+    amend_run: Callable[[EvalRun], EvalRun] = lambda run: run,
+    amend_result: Callable[[EvalResult], EvalResult] = lambda result: result,
+    label: str = _ASPECT,
+    ranged: bool = False,
 ) -> tuple[AnalysisContextBundle, EvalCampaign, dict[str, dict[str, float]]]:
     """A two-arm campaign asked a question, its runs launched as ``launches`` says: each a launch group (None: each
     arm launched alone, the candidate five minutes after the control), when it started in minutes, the cases it ran,
@@ -243,7 +260,9 @@ def _bundle(
     appended. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
     destructive call a case, read as a guardrail on its declared range at ``guardrail_margin``. With ``second_check``
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
-    family holds it beside the checks. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
+    family holds it beside the checks. ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
+    fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``ranged`` leaves accuracy its
+    declared range, so every reading is on the bounded test. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
     rng = random.Random(seed)
     # Each other draw on a stream of its own, so the accuracy a seed was chosen for is drawn as it always was.
     passes, spend, calls = (random.Random(f"{seed}:{stream}") for stream in ("passes", "spend", "calls"))
@@ -353,7 +372,7 @@ def _bundle(
                 )
             results[run.id] = members
     campaign = make_aspect_campaign(
-        label=_ASPECT,
+        label=label,
         run_ids=[run.id for run in runs],
         design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned),
         question="is the candidate better?",
@@ -373,8 +392,14 @@ def _bundle(
         looks_rule=1 if stamped else None,
     )
     record = [*membership, *left] if recorded else list(left)
-    campaign = campaign.model_copy(update={"aspects": [campaign.aspects[0].model_copy(update={"membership": record})]})
+    # One id for every campaign built, so two that differ in one stored fact differ in nothing else.
+    held = campaign.aspects[0].model_copy(update={"membership": record})
+    campaign = campaign.model_copy(update={"id": "looks-campaign", "aspects": [held]})
     profile = _unranged_accuracy() if guardrail_margin is None else _with_guardrail(guardrail_margin)
+    if ranged:
+        profile = toyhost_profile()
+    runs = [amend_run(run) for run in runs]
+    results = {run_id: [amend_result(result) for result in members] for run_id, members in results.items()}
     bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile)
     return bundle, campaign, written
 
@@ -485,6 +510,156 @@ def test_a_deleted_run_s_departure_is_counted_and_makes_the_count_a_lower_bound(
     gone = MembershipChange(run_id="gone", change="left", at=_stamp(300))
     bundle, _, _ = _bundle([("g1", 0, range(20))], left=[gone])
     assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
+
+
+def _minutes_apart(result: EvalResult) -> EvalResult:
+    """The result scored a minute after the case before it, its run's first case when the run started."""
+    started = 5 if result.eval_run_id.endswith(_CANDIDATE) else 0
+    return result.model_copy(update={"scored_at": _stamp(started + int(result.test_case_id.removeprefix("tc-")))})
+
+
+def test_arms_launched_alone_that_ran_at_the_same_time_are_one_look() -> None:
+    """#1218: a candidate launched alone five minutes into its control's twenty is the other half of one comparison.
+    The control's results after the first pair are no second look."""
+    together, _, _ = _bundle([(None, 0, range(20))], amend_result=_minutes_apart)
+    assert together.reading_scope.looks is None, "one look, as a launch of both arms in one group is"
+
+
+def test_an_arm_extended_after_it_finished_is_a_look_however_long_the_other_arm_ran() -> None:
+    """The control ran alone for the whole hour; the candidate ran its first cases, finished, and was launched again on
+    more: two launches of one arm, so two looks, though both overlap the control."""
+
+    def hour(result: EvalResult) -> EvalResult:
+        case = int(result.test_case_id.removeprefix("tc-"))
+        return result.model_copy(update={"scored_at": _stamp(case)}) if "run-0" in result.eval_run_id else result
+
+    extended, _, _ = _bundle(
+        [(None, 0, range(40), "control"), (None, 25, range(20), "candidate"), (None, 32, range(20, 32), "candidate")],
+        amend_result=hour,
+    )
+    assert _counted(extended) == Looks(planned=None, taken=2)
+
+
+def _taken_up(*, lost: bool) -> Callable[[EvalRun], EvalRun]:
+    """Each run stopped (or, ``lost``, its process gone) at 60 minutes and taken up again at 100."""
+
+    def amend(run: EvalRun) -> EvalRun:
+        ended = RunLifetime(
+            started_at=run.created_at,
+            status="cancelled",
+            ended_at=_stamp(60),
+            lost=JobLoss(at=_stamp(60), cause="its process stopped") if lost else None,
+        )
+        again = RunLifetime(started_at=_stamp(100), status="completed", ended_at=_stamp(140))
+        return run.model_copy(update={"lifetimes": [ended, again]})
+
+    return amend
+
+
+def _half_after_the_take_up(result: EvalResult) -> EvalResult:
+    case = int(result.test_case_id.removeprefix("tc-"))
+    return result.model_copy(update={"scored_at": _stamp(120 + case)}) if case >= 10 else result
+
+
+def test_a_run_taken_up_again_after_it_was_stopped_is_a_look_and_one_after_its_process_died_is_none() -> None:
+    """#1218: what a stopped run had was there to read before the rest came, so both arms' take-up is one more look. A
+    run whose process died was ended by nobody: finishing it is the launch it was, and an honest single reading takes
+    no caveat for a restart."""
+    stopped, _, _ = _bundle(
+        [("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up
+    )
+    assert _counted(stopped) == Looks(planned=None, taken=2)
+    lost, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=True), amend_result=_half_after_the_take_up)
+    assert lost.reading_scope.looks is None
+
+
+@pytest.mark.parametrize(("reread", "looks"), [(["field_accuracy"], Looks(planned=None, taken=2)), ([], None)])
+def test_a_re_measure_of_both_arms_is_one_look_and_one_that_read_nothing_again_is_none(
+    reread: list[str], looks: Looks | None
+) -> None:
+    """#1218: a re-measure is stored on each run it covered, and the runs moved to the same definitions are one pass."""
+
+    def remeasured(run: EvalRun) -> EvalRun:
+        done = _stamp(300 if run.id.endswith(_CONTROL) else 310)
+        entry = MeasureRemeasure(
+            remeasured_at=done, completed_at=done, was=None, now={"field_accuracy": "b" * 64}, reread=reread
+        )
+        return run.model_copy(update={"measure_remeasures": [entry]})
+
+    bundle, _, _ = _bundle([("g1", 0, range(20))], amend_run=remeasured)
+    assert _counted(bundle) == looks
+
+
+#: A stored time with no offset, which cannot be ordered against another.
+_UNORDERED = "2026-11-01T09:00:00"
+
+
+def _unordered_rejudge(result: EvalResult) -> EvalResult:
+    moved = [rescore.model_copy(update={"rejudged_at": _UNORDERED}) for rescore in result.judge_rescores]
+    return result.model_copy(update={"judge_rescores": moved})
+
+
+def _unordered_score(result: EvalResult) -> EvalResult:
+    return result.model_copy(update={"scored_at": _UNORDERED})
+
+
+def _unordered_remeasure(run: EvalRun) -> EvalRun:
+    entry = MeasureRemeasure(
+        remeasured_at=_UNORDERED, was=None, now={"field_accuracy": "b" * 64}, reread=["field_accuracy"]
+    )
+    return run.model_copy(update={"measure_remeasures": [entry]})
+
+
+def _unordered_take_up(run: EvalRun) -> EvalRun:
+    taken_up = _taken_up(lost=False)(run)
+    ended, again = taken_up.lifetimes
+    unordered = again.model_copy(update={"started_at": _UNORDERED})
+    return taken_up.model_copy(update={"lifetimes": [ended, unordered]})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"amend_result": _unordered_score},
+        {"rescores": 1, "amend_result": _unordered_rejudge},
+        {"amend_run": _unordered_remeasure},
+        {"amend_run": _unordered_take_up},
+        {"left": [MembershipChange(run_id="gone", change="left", at=_UNORDERED, first_result_at=_stamp(-60))]},
+        {
+            "left": [
+                MembershipChange(run_id="gone", change="joined", at=_UNORDERED),
+                MembershipChange(run_id="gone", change="left", at=_stamp(300), first_result_at=_stamp(-60)),
+            ]
+        },
+    ],
+    ids=["scored", "rejudged", "remeasured", "taken-up", "left", "rejoined"],
+)
+def test_a_time_that_cannot_be_ordered_makes_the_count_a_lower_bound(stored: dict[str, Any]) -> None:
+    """#1218: a look whose time cannot be ordered may be missing from the count, which then says so."""
+    bundle, _, _ = _bundle([("g1", 0, range(20))], **stored)
+    looks = bundle.reading_scope.looks
+    assert looks is not None and looks.lower_bound
+
+
+def test_when_a_re_judge_was_made_moves_the_looks_and_nothing_else() -> None:
+    """#1218: ``rejudged_at`` dates a look. Two campaigns that differ in it alone differ in their looks, and read every
+    verdict and interval alike, under one fingerprint and one input digest."""
+
+    def before_the_first_look(result: EvalResult) -> EvalResult:
+        moved = [rescore.model_copy(update={"rejudged_at": _stamp(-30)}) for rescore in result.judge_rescores]
+        return result.model_copy(update={"judge_rescores": moved})
+
+    after, campaign, _ = _bundle([("g1", 0, range(20))], rescores=1, **_TWO_LOOKS_AND_A_GAIN)
+    before, _, _ = _bundle(
+        [("g1", 0, range(20))], rescores=1, amend_result=before_the_first_look, **_TWO_LOOKS_AND_A_GAIN
+    )
+    assert _counted(after) == Looks(planned=None, taken=2, lower_bound=True)
+    assert before.reading_scope.looks is None
+    assert after.multiple_comparisons == before.multiple_comparisons
+    assert (after.guardrails, after.floor_contrasts) == (before.guardrails, before.floor_contrasts)
+    assert after.fingerprint() == before.fingerprint()
+    assert after.fingerprint(like="v2:") == before.fingerprint(like="v2:")
+    assert report_input_digest(_built(after, campaign)) == report_input_digest(_built(before, campaign))
 
 
 def test_an_aspect_whose_members_joining_was_never_recorded_states_its_looks_were_not_recorded() -> None:
@@ -1172,8 +1347,9 @@ def test_a_written_page_prints_no_level_for_a_family_of_one_where_its_plan_is_no
 
 
 def test_the_one_decision_of_a_plan_s_keeping_reads_past_short_unrecorded_and_sized_looks() -> None:
-    """``caveats.unkept_plan`` decides for the caveat on looks and every page alike; a page qualifies only a plan of
-    more than one look (``plan_unshown``), so no plan, or one of one look, leaves its level as it was."""
+    """``caveats.unkept_plan`` decides for the caveat on looks and every page alike, planned or not (#1245). A page
+    (``plan_unshown``) parts from it only where looks were never recorded and none were planned: how the evidence was
+    stored is no sign it was read twice, so the level stands and the caveat says, at method reach, what is not known."""
     assert unkept_plan(Looks(planned=2, taken=2, tests=["bounded"])) is None
     assert unkept_plan(Looks(planned=2, taken=3, tests=["bounded"])) == UnkeptPlan(2, 3, "past", ("bounded",))
     assert unkept_plan(Looks(planned=2, taken=2, lower_bound=True, tests=["bounded"])) == UnkeptPlan(
@@ -1182,9 +1358,208 @@ def test_the_one_decision_of_a_plan_s_keeping_reads_past_short_unrecorded_and_si
     assert unkept_plan(Looks(planned=2, taken=2, tests=["bounded", "t"])) == UnkeptPlan(2, 2, "sized", ("t",))
     assert unkept_plan(Looks(planned=2, recorded=False, evidence_changes=3)) == UnkeptPlan(2, None, "uncounted", ())
     assert unkept_plan(Looks(planned=None, taken=2, tests=["t"])) == UnkeptPlan(None, 2, "past", ("t",))
-    assert plan_unshown(Looks(planned=None, taken=2, tests=["t"])) is None, "no plan: no plan's level"
-    assert plan_unshown(Looks(planned=1, taken=2, tests=["t"])) is None, "a plan of one look: none either"
+    # Corrected for #1245, from pins that a page qualified nothing with no plan, or with a plan of one look.
+    assert plan_unshown(Looks(planned=None, taken=2, tests=["t"])) == UnkeptPlan(None, 2, "past", ("t",))
+    assert plan_unshown(Looks(planned=1, taken=2, tests=["t"])) == UnkeptPlan(1, 2, "past", ("t",))
+    assert plan_unshown(Looks(planned=None, taken=1, lower_bound=True, tests=["t"])) is None, "read once"
+    assert plan_unshown(Looks(planned=None, recorded=False, evidence_changes=3, tests=["t"])) is None
+    assert plan_unshown(Looks(planned=2, recorded=False, evidence_changes=3)) == UnkeptPlan(2, None, "uncounted", ())
     assert plan_unshown(Looks(planned=2, taken=3, tests=["t"])) == UnkeptPlan(2, 3, "past", ("t",))
+
+
+def test_a_family_read_again_with_no_plan_prints_no_level_and_one_sentence_says_why() -> None:
+    """#1245: read twice with no plan, a family is held to no less than one under a plan. No head or cell prints its
+    joint level, the disclosure says it of each look, and one sentence says why; read once, the page is unhedged."""
+    once, _, _ = _bundle([("g1", 0, range(40))], **_GAIN_TWICE)  # type: ignore[arg-type]
+    twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_GAIN_TWICE)  # type: ignore[arg-type]
+    (family,) = twice.multiple_comparisons.families
+    assert family.look_alpha is None and family.family_size > 1
+
+    head, lines, _ = _page_lines(once)
+    assert once.reading_scope.looks is None
+    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)"
+    assert not [line for line in lines if "each look" in line]
+    assert any(line.endswith("The family's intervals hold together at 95%.") for line in lines)
+
+    head, lines, rows = _page_lines(twice)
+    assert head == "Stricter interval"
+    assert not [row for row in rows if "adjusted for" in row["interval"]]
+    said = (
+        f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together at "
+        "each look; the most looks any contrast behind Field accuracy and Ok check had is {taken}, and the design "
+        "plans no second one, so it is not shown to hold over them."
+    )
+    assert [line for line in lines if "is the level" in line] == [said.format(taken=2)]
+    assert any(line.endswith("The family's intervals hold together at 95% at each look.") for line in lines)
+    _, lines, _ = _page_lines(_with_looks(twice, lower_bound=True))
+    assert [line for line in lines if "is the level" in line] == [said.format(taken="at least 2")]
+
+
+def test_a_written_page_read_again_with_no_plan_prints_no_level_for_a_family_of_any_size() -> None:
+    """#1245, on the written page: no head or cell prints a level for a family read twice unplanned, of several
+    comparisons or of one. A family of one corrects nothing, so its interval is each look's own, never "corrected"."""
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    several = _built(*_bundle(launches, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    (family,) = several.contrast_families
+    assert family.level is not None
+    looks = looks_of(several, family.aspect)
+    assert interval_level(family.level, family, looks) == UNSHOWN_PLAN_LEVEL
+    assert joint_level(family, looks) is None and joint_level(family) == (0.95, family.family_size)
+
+    one = _built(*_bundle(launches, stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
+    assert _written_level(one) == {
+        "level cell": UNSHOWN_LOOKS_LEVEL,
+        "chart head": f"{UNSHOWN_LOOKS_LEVEL} intervals",
+    }
+    read_once = _built(*_bundle([("g1", 0, range(40))], stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
+    assert _written_level(read_once) == {"level cell": "95%", "chart head": "95% intervals"}
+
+
+def _cited(held: ReportInput, *keys: str) -> list[str]:
+    """What each figure key prints on a written page over ``held``."""
+    return [format_figure(resolve(key, held), forms=PageForms.of(held)) for key in keys]
+
+
+#: The keys stating a level of the campaign's one family and its accuracy contrast: the family's level, the contrast's
+#: own, and the same contrast as two arms compared (#1244).
+_LEVEL_KEYS = (
+    "family.level",
+    "contrast.candidate.field_accuracy.level",
+    f"aspects.{_ASPECT}.contrast.candidate.field_accuracy.level",
+    "compare.candidate.control.field_accuracy.overall.level",
+)
+
+
+def test_a_key_states_a_level_plainly_only_where_the_looks_taken_keep_it() -> None:
+    """#1244: a writer citing the family's alpha, its level or a contrast's gets it plainly where the comparison was
+    read once or its plan is shown kept, and otherwise said of what it does hold for."""
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    unkept = _built(*_bundle(launches, planned=2, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    kept = _restated(unkept, planned=2, taken=2, tests=["bounded"])
+    (family,) = unkept.contrast_families
+    (level,) = set(_cited(kept, *_LEVEL_KEYS))
+    assert level == family.level
+    assert _cited(kept, "family.alpha") == ["0.05"]
+    assert set(_cited(unkept, *_LEVEL_KEYS)) == {f"{level} at each look"}
+    assert _cited(unkept, "family.alpha") == ["0.05 over the 2 looks planned, which is not shown to hold"]
+    assert _cited(unkept, "family.disclosure") == [family.disclosure], "its own words already say what it rests on"
+
+    unplanned = _built(*_bundle(launches, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    (family,) = unplanned.contrast_families
+    assert _cited(unplanned, "family.level") == [f"{family.level} at each look"]
+    assert all(said.endswith("% at each look") for said in _cited(unplanned, *_LEVEL_KEYS))
+    assert _cited(unplanned, "family.alpha") == ["0.05 at each look"]
+    assert "hold together at 95% at each look." in _cited(unplanned, "family.disclosure")[0]
+    once = _built(*_bundle([("g1", 0, range(40))], **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    assert not [said for said in _cited(once, *_LEVEL_KEYS) if "look" in said]
+    assert _cited(once, "family.alpha", "family.disclosure") == ["0.05", once.contrast_families[0].disclosure]
+
+
+def test_a_pass_rate_reading_s_level_is_the_one_its_interval_is_read_at() -> None:
+    """A reading's interval is tightened by its plan of looks, and its level key said the nominal 95% beside it."""
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    key = f"aspects.{_ASPECT}.reading.candidate.level"
+    planned = _built(*_bundle(launches, planned=2, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    assert _cited(_restated(planned, planned=2, taken=2, tests=["bounded"]), key) == ["97.5%"]
+    unplanned = _built(*_bundle(launches, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    assert _cited(unplanned, key) == ["95% at each look"]
+    once = _built(*_bundle([("g1", 0, range(40))], margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    assert _cited(once, key) == ["95%"]
+
+
+def test_the_analyst_reads_a_family_s_level_as_a_writer_cites_it() -> None:
+    """#1244: the analyst's contrast and reading listings give the family's alpha and level by the same keys, so an
+    unkept plan's are said of what they hold for and a kept plan's plainly."""
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    unkept = _built(*_bundle(launches, planned=2, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    kept = _restated(unkept, planned=2, taken=2, tests=["bounded"])
+    level = unkept.contrast_families[0].level
+    for held, alpha, stated in (
+        (kept, "0.05", level),
+        (unkept, "0.05 over the 2 looks planned, which is not shown to hold", f"{level} at each look"),
+    ):
+        (family,) = contrasts_list(held).families
+        (aspect,) = readings_list(held).aspects
+        for figures in (family.figures, aspect.family):
+            read = {figure.key.rpartition(".")[2]: figure.reads for figure in figures}
+            assert (read["alpha"], read["level"]) == (alpha, stated)
+
+
+def test_a_family_naming_no_aspect_is_read_by_the_looks_of_every_aspect_it_covers() -> None:
+    """#1247: such a family holds only where it holds on each aspect it corrects, so one read past its plan withholds
+    its level. An aspect another family names is not its."""
+    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], planned=2, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
+    (aspect,), (named,) = built.aspects, built.contrast_families
+    family = named.model_copy(update={"aspect": None})
+    level = named.level
+    assert level is not None
+    kept, past = Looks(planned=2, taken=2, tests=["bounded"]), Looks(planned=2, taken=3, tests=["bounded"])
+    aspects = [
+        aspect.model_copy(update={"id": "first", "looks": kept}),
+        aspect.model_copy(update={"id": "second", "looks": past}),
+    ]
+
+    def held(*families: ContrastFamily, reads: list[Aspect] = aspects) -> ReportInput:
+        return cast(ReportInput, built.model_copy(update={"aspects": reads, "contrast_families": list(families)}))
+
+    spans = held(family)
+    assert looks_of(spans, None) == past
+    assert interval_level(level, family, looks_of(spans, None)) == UNSHOWN_PLAN_LEVEL
+    assert _cited(spans, "family.level") == [f"{level} at each look"]
+    both_kept = held(family, reads=[one.model_copy(update={"looks": kept}) for one in aspects])
+    assert _cited(both_kept, "family.level") == [level]
+    beside = held(family, named.model_copy(update={"aspect": "second"}))
+    assert _cited(beside, "families.0.level", "families.1.level") == [level, f"{level} at each look"]
+
+
+# --- the pages of campaigns looked at twice, pinned (#1246) -----------------------------------------------------------
+
+#: The pinned pages. ``python -m packages.evals.tests.test_looks`` writes them again; read the diff before keeping it.
+_PAGES = Path(__file__).parent / "fixtures" / "looks_pages"
+
+
+def _pinned_page(planned: int | None) -> str:
+    """What a campaign of two aspects prints of its levels: the scorecard, each aspect's contrasts and what is said
+    under them, and the Methods paragraph. Under a plan of two looks both aspects are read twice, and the plan is shown
+    kept on the one the bounded test reads and not on the one the t test does. With no plan one is read once and the
+    other twice."""
+    twice = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    kept, unkept = ("kept", "not shown kept") if planned else ("read once", "read twice")
+    first, campaign, _ = _bundle(
+        twice if planned else [("g1", 0, range(40))],
+        planned=planned,
+        label=kept,
+        ranged=True,
+        **_GAIN_TWICE,  # type: ignore[arg-type]
+    )
+    second, other, _ = _bundle(twice, planned=planned, label=unkept, **_GAIN_TWICE)  # type: ignore[arg-type]
+    campaign = campaign.model_copy(update={"aspects": [*campaign.aspects, *other.aspects]})
+    bundles = {kept: first, unkept: second}
+    read = campaign_readings(campaign, bundles, arms=[*campaign.arms, _candidate_arm()])
+    reports = {
+        label: build_code_only_report(bundle, assembled_at=_stamp(0), arm_labels=read.arm_labels())
+        for label, bundle in bundles.items()
+    }
+    sections: list[tuple[str, list[str]]] = []
+    for line in campaign_report_markdown(build_campaign_report(campaign, read, reports)).splitlines():
+        if line.startswith(("## ", "### ")):
+            sections.append((line, []))
+        elif sections:
+            sections[-1][1].append(line)
+    said: list[str] = []
+    for title, lines in sections:
+        if title == "### Aspect methods":
+            # The table of the evidence and the test setup say nothing of a level; the stricter test's notes do.
+            lines = lines[lines.index(STRICTER_LEAD) :]
+        elif title not in ("## Scorecard", f"## {kept}", f"## {unkept}", "### Contrasts", "## Methods"):
+            continue
+        said += [title, *lines]
+    return "\n".join(said).strip() + "\n"
+
+
+@pytest.mark.parametrize(("name", "planned"), [("planned.md", 2), ("unplanned.md", None)])
+def test_the_page_of_a_campaign_looked_at_twice_is_the_one_pinned(name: str, planned: int | None) -> None:
+    assert _pinned_page(planned) == (_PAGES / name).read_text(encoding="utf-8")
 
 
 def test_a_campaign_s_scorecard_states_its_plan_s_error_rate_only_where_keeping_it_is_shown() -> None:
@@ -1218,9 +1593,10 @@ def test_a_campaign_s_scorecard_states_its_plan_s_error_rate_only_where_keeping_
             ) in methods
 
 
-def _past_plan(shape: Shape) -> CampaignReport:
-    """``shape``'s page with its readings read under a plan of two looks, and every aspect looked at three times."""
-    looks = Looks(planned=2, taken=3, tests=["bounded"])
+def _read_past(shape: Shape, planned: int | None) -> CampaignReport:
+    """``shape``'s page with its readings read under a plan of ``planned`` looks, or none, and every aspect looked at
+    three times."""
+    looks = Looks(planned=planned, taken=3, tests=["bounded"])
     reports = {
         label: report.model_copy(
             update={
@@ -1231,7 +1607,8 @@ def _past_plan(shape: Shape) -> CampaignReport:
         )
         for label, report in shape.reports.items()
     }
-    readings = shape.readings.model_copy(update={"look_alpha": looks_alpha(2), "planned_looks": 2})
+    under = {"look_alpha": looks_alpha(planned), "planned_looks": planned} if planned else {}
+    readings = shape.readings.model_copy(update=under)
     return build_campaign_report(shape.campaign, readings, reports)
 
 
@@ -1249,7 +1626,15 @@ def test_a_change_of_several_candidates_past_its_plan_states_each_arm_s_level_an
     assert _glyph_key(shape.page()).endswith("with its 95% interval (adjusted for 3 comparisons); right is better."), (
         "no plan: the key states the joint level"
     )
-    page = _past_plan(shape)
+    unplanned = _read_past(shape, None)
+    assert _glyph_key(unplanned).endswith("with its interval; right is better.")
+    assert (
+        "95% (adjusted for 3 comparisons) is the level each arm's intervals are read to hold together at each look; "
+        "the most looks any contrast behind the pass rate on billing, the pass rate on tone and the pass rate on "
+        "refunds had is 3, and the design plans no second one, so it is not shown to hold over them."
+    ) in campaign_report_markdown(unplanned)
+    assert "at most 2.5%" not in campaign_report_markdown(unplanned)
+    page = _read_past(shape, 2)
     methods = campaign_report_markdown(page)
     assert (
         "95% (adjusted for 3 comparisons) is the level each arm's intervals are read to hold together over the 2 looks "
@@ -1271,7 +1656,7 @@ def test_a_choice_past_its_plan_states_its_pairs_level_with_its_condition() -> N
     shape = s2_choice()
     held = "The intervals hold together at 95% (adjusted for 3 comparisons)."
     assert held in campaign_report_markdown(shape.page()).splitlines()
-    said = campaign_report_markdown(_past_plan(shape))
+    said = campaign_report_markdown(_read_past(shape, 2))
     assert held not in said.splitlines()
     assert (
         "95% (adjusted for 3 comparisons) is the level the intervals are read to hold together over the 2 looks the "
@@ -1389,3 +1774,8 @@ def test_an_aspect_s_looks_are_outside_the_input_s_digest() -> None:
         update={"aspects": [aspect.model_copy(update={"looks": None}) for aspect in built.aspects]}
     )
     assert report_input_digest(built) == report_input_digest(recounted) == report_input_digest(unset)
+
+
+if __name__ == "__main__":
+    for written, looks_planned in (("planned.md", 2), ("unplanned.md", None)):
+        (_PAGES / written).write_text(_pinned_page(looks_planned), encoding="utf-8")

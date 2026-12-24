@@ -9,7 +9,7 @@ from dataclasses import dataclass
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.reads import _cell_spelling, _scale_of
 from threetears.evals.analysis.report.keys.separation import _Difference, _OVERALL, _mean_difference, _read_difference
-from threetears.evals.analysis.report.keys.vocabulary import _Ids, _Word, _control, _level, _refuse, _unstated
+from threetears.evals.analysis.report.keys.vocabulary import _Ids, _Word, _control, _refuse, _unstated
 from threetears.evals.analysis.report.level_words import level_of
 from threetears.evals.analysis.report_input import Arm, ReportInput, SettingValue, Stat
 from threetears.evals.analysis.separation import NoSpread
@@ -165,9 +165,7 @@ def _lever_figure(report_input: ReportInput, key: str, effect: _Effect, field: s
     if field == "basis":
         return Figure(path=path, kind="text", value=read.basis)
     if field == "level":
-        if read.level is None:
-            raise _unstated(path, "names the level of the contrast's interval, which the input does not state")
-        return _level(path, read.level, "the interval's level")
+        return read.stated(report_input, path)
     if field == "interval":
         return Figure(path=path, kind="interval", value=(read.low, read.high), scale=scale, unit=unit, change=True)
     end = read.low if field == "low" else read.high
@@ -226,7 +224,7 @@ def _interaction(report_input: ReportInput, values: tuple[str, ...], path: str) 
         (first_read.difference, first_read.low, first_read.high),
         (second_read.difference, second_read.low, second_read.high),
     )
-    read = _Difference(change, low, high, first_read.level, "")
+    read = _Difference(change, low, high, first_read.level, "", first_read.contrast or second_read.contrast)
     return _lever_figure(report_input, key, _Effect(change, read, ""), field, path)
 
 
