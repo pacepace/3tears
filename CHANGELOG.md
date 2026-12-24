@@ -47,16 +47,21 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
   the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was
   zero on every case states none (#1183, #1185).
-- **A rerun has one size and a price.** It is read from the spread of one case's change, for the test that decides the
-  reading, so it asks for fewer cases than before. The launch estimate plans the pass rate and says about how big a gap it
-  would find four times in five.
+- **A rerun has one size and a price.** The size is for the strict test that will read the rerun, so about four runs in
+  five of that many cases settle the reading, and the report, its settle figures and a planned step state the same one.
+  Two versions that ran different cases, and a floor on one check, need more cases than was said before; where every case
+  read alike, the report says "at least". The launch estimate and page one each say how big a gap in the pass rate they
+  could miss, and name the test.
+- **A gate's next step asks for enough cases.** A bar on a pass rate is sized for the interval a pass rate is read on. An
+  arm that passed 20 of 20 is told 65 cases against 90%; it was told 27, which could never settle it. A bar above the
+  arm's rate asks for somewhat fewer than before.
 - Money prints one way: cents under $100, whole dollars from $100, `under $0.01` below a cent. One cost gap reads one size
   everywhere.
 - "Costs less" adds, once a page, that a rare, very dear reply could be missed at this many cases.
 - Judge agreement is stated as counts of verdicts, never a kappa, and a page says "We have no record of a person checking
   the judge's scoring" where that is all that is known (#1254, #1208, #1231).
 - Advice reads a question's margin on the first grader's own scale, and an undecided claim share says about how many cases
-  would decide it. The default gate of a build also fails on strong evidence that a candidate is worse where the advice is
+  would decide it in four runs of five. The default gate of a build also fails on strong evidence that a candidate is worse where the advice is
   to keep the control.
 - Every pass count over graded trials says how many were not graded (#1211). Trials are listed by their case's place in
   the run's list, so a host campaign's T numbers may change (#1243).
@@ -100,7 +105,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   count. An axis never prints one label at two ticks. Where a comparison holds no level of its own, its change is the
   difference of the two figures printed.
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
-  were shared and asked for far more (1,173 where 376 would do).
+  were shared and asked for far more (1,173 where 376 would do). Two candidates beside a control are still counted as if
+  they ran different cases, and the row says so.
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
   a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
   another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
