@@ -79,6 +79,20 @@ def trials_of(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
     return [trial(case) for case in range(CASES)]
 
 
+def cited_on(**read: int) -> Callable[..., list[EvalResult]]:
+    """The same trials, whether the reply cited its source read on each arm's first cases only, as a host measure that
+    lands where its condition holds: ``cited_on(brisk=2)`` leaves it off four of ``brisk``'s six."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        kept = read.get(run.candidate_model, CASES)
+        return [
+            trial if case < kept else trial.model_copy(update={"host_measures": {}})
+            for case, trial in enumerate(trials_of(run, candidate=candidate))
+        ]
+
+    return trials
+
+
 @dataclass(frozen=True)
 class Asked:
     """The two arms' campaign of one aspect, with what it was assembled from."""

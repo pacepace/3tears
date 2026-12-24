@@ -482,6 +482,8 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
       being asked), unless a failed check or a dimension under the bar has already decided it: no answer could rescue
       it, and dropping it would raise the pass rate by exactly the trials it failed. Judging outside the declared pass
       checks is not needed, so its absence loses nothing.
+    - **A trial none of the declared pass checks was read on is lost** (``pass_unread``): its candidate answered, and
+      nothing says whether the answer passes. A trial some of them were read on is decided on those.
 
     :param result: The trial.
     :param standard: What it is held to.
@@ -502,6 +504,8 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
         decided is not None or not _judging_is_missed(result, exclusion, graded_on, standard)
     ):
         exclusion = None
+    if exclusion is None and failure is None and standard.pass_checks and not graded_on:
+        exclusion = "pass_unread"
     if exclusion is not None:
         return TrialVerdict("lost", exclusion, failed_checks=(), below_bar=(), graded_on=graded_on, asked=asked)
     cause = failure or decided
@@ -683,10 +687,14 @@ def _no_criterion_count(results: Iterable[ResultView], standard: PassStandard) -
     """The attempts pass^k leaves out because they had nothing to pass (:attr:`TrialVerdict.no_criterion`).
 
     Only those it would otherwise have read: an attempt left out for a fault or a judge's can't-tell is counted
-    there, not here.
+    there, not here. One that declared pass checks were never read on is lost for that alone, so it is counted here.
     """
     verdicts = (trial_verdict(result, standard) for result in results)
-    return sum(1 for verdict in verdicts if verdict.state != "lost" and verdict.no_criterion)
+    return sum(
+        1
+        for verdict in verdicts
+        if verdict.no_criterion and (verdict.state != "lost" or verdict.cause == "pass_unread")
+    )
 
 
 def _pass_hat_k_entry(

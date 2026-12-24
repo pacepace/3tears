@@ -802,8 +802,9 @@ def cell_arm_exclusions(
     (:func:`~threetears.evals.kernel.result_condition.judge_truncated_dims`), as each call's completion reported what
     it was sent; one that reported nothing makes the arm's cap unreported rather than guessed.
 
-    Where the aspect declares the checks its pass is made of, a trial whose missing judging that pass never reads is
-    counted here as it is on the scoreboard, usable (:func:`~threetears.evals.kernel.scoring.trial_verdict`).
+    Where the aspect declares the checks its pass is made of, each trial is counted here as it is on the scoreboard
+    (:func:`~threetears.evals.kernel.scoring.trial_verdict`): one whose missing judging that pass never reads is usable,
+    and one that pass was never read on is lost to that.
 
     :param results_by_cell: Each cell's results (:func:`group_results_by_cell`).
     :param standard: What the aspect holds a trial to.
@@ -815,8 +816,8 @@ def cell_arm_exclusions(
         caps: set[int] = set()
         unreported = False
         for result in members:
-            cause = trial_exclusion(result)
-            if cause is None or (standard.pass_checks and trial_verdict(result, standard).state != "lost"):
+            cause = _lost_to(result, standard)
+            if cause is None:
                 continue
             by_cause[cause] += 1
             if cause == "truncated":
@@ -838,6 +839,17 @@ def cell_arm_exclusions(
             )
         )
     return arms
+
+
+def _lost_to(result: ResultView, standard: PassStandard) -> ExclusionCause | None:
+    """What left one trial out of its arm's readings, or None; under declared pass checks, what left it out of the pass."""
+    cause = trial_exclusion(result)
+    if not standard.pass_checks:
+        return cause
+    verdict = trial_verdict(result, standard)
+    if verdict.state != "lost":
+        return None
+    return "pass_unread" if verdict.cause == "pass_unread" else cause
 
 
 def differential_exclusions(

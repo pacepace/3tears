@@ -1613,7 +1613,7 @@
     "lost": {
      "type": "object",
      "additionalProperties": {"type": "integer"},
-     "description": "Trials lost, by cause."
+     "description": "Trials lost, by cause: `pass_unread` counts those none of the checks the aspect declares its pass is made of was read on, which its pass leaves out."
     },
     "usable": {
      "type": ["integer", "null"],
@@ -1623,6 +1623,11 @@
     "every_check": {
      "anyOf": [{"$ref": "#/$defs/EveryCheck"}, {"type": "null"}],
      "description": "The count with every check held, where the aspect declares the checks its pass is made of; none where it declares none, and `passed` is that count."
+    },
+    "unread_pass_checks": {
+     "type": "array",
+     "items": {"type": "string"},
+     "description": "The checks the aspect declares its pass is made of that were read on no trial of the arm, by key: its passes say nothing of them."
     },
     "failed": {
      "type": "object",

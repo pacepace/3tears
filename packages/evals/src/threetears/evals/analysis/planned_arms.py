@@ -447,24 +447,41 @@ def _shown(levers: Mapping[str, SweepableValue], lever: str) -> str:
     return repr(elide_level(levers[lever].display)) if lever in levers else "sets none"
 
 
-def awaited_arms_words(campaign: EvalCampaign) -> str | None:
-    """The sentence a page says of the arms declared ahead that no run it holds is a run of; None where there is none.
+def awaited_arms_words(campaign: EvalCampaign, measured: Collection[str]) -> str | None:
+    """The sentences a page says of the arms declared ahead that no run it holds is a run of, and of the runs it holds
+    that are on no declared arm; None where there is neither.
+
+    A run joins its arm when it is added, so one a process of an earlier version added, which knew no arm declared
+    ahead, is held on none. It is not the arm that has no run then, so the page says what is so and how to place them.
 
     :param campaign: The campaign.
-    :return: The sentence.
+    :param measured: The variant keys of the arms its runs measured.
+    :return: The sentences.
     """
-    awaited = campaign.arms_without_runs
-    if not awaited:
+    if not campaign.planned_arms:
         return None
+    awaited = campaign.arms_without_runs
+    placed = {key for arm in campaign.arms for key in (arm.variant_key, *resolve_control_arm(arm).variant_keys)}
+    stray = not placed.issuperset(measured)
     named = ", ".join(
         f"{arm.label} ({'an A/A arm' if arm.replicate > 1 else 'the control' if arm.role == 'control' else 'a candidate'})"
         for arm in awaited
     )
-    several = len(awaited) > 1
-    return (
-        f"Declared, and not measured: {named}. The campaign holds no run of {'them' if several else 'it'}, so nothing "
-        f"on this page is about {'them' if several else 'it'}."
-    )
+    them = "them" if len(awaited) > 1 else "it"
+    said = []
+    if awaited and stray:
+        said.append(f"Declared, and no run is on {them} yet: {named}.")
+    elif awaited:
+        said.append(
+            f"Declared, and not measured: {named}. The campaign holds no run of {them}, so nothing on this page is "
+            f"about {them}."
+        )
+    if stray:
+        said.append(
+            "The campaign holds runs that are on no arm it declares, and this page reads them as arms of their own. Add "
+            "them again (campaign_runs_add) to put each on its arm."
+        )
+    return " ".join(said) or None
 
 
 __all__ = [

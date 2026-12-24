@@ -271,10 +271,16 @@ class TestADeclaredPass:
         assert _verdict(leaked, FILED).state == "passed"
 
     def test_a_trial_carrying_no_declared_check_had_nothing_to_pass(self) -> None:
-        """An answered trial the declared measure never landed on: said, never read as held to its other checks."""
+        """An answered trial the declared measure never landed on has no pass and no failure, whatever its other checks
+        read; one that was read on a declared check is decided on that one."""
         verdict = _verdict(_trial(), MATCH_MEASURE)
 
+        assert (verdict.state, verdict.cause) == ("lost", "pass_unread")
         assert verdict.graded_on == () and verdict.no_criterion
+        assert _verdict(_trial(), MATCH_MEASURE, FILED).state == "passed"
+        assert _verdict(_trial(candidate_error="the model refused"), MATCH_MEASURE).state == "failed"
+        assert _verdict(_trial(infra_error="the sandbox died"), MATCH_MEASURE).cause == "infra"
+        assert _verdict(_trial()).state == "passed", "with none declared nothing is left unread"
 
 
 class TestPassK:
