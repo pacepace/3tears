@@ -6,7 +6,11 @@ write, how many, and how to read them ([below](#designing-a-classifiers-cases)).
 email-triage assistant; swap in yours.
 
 **You need:** your bug tracker or support inbox, your system prompt and tool descriptions, 50–100 real transcripts,
-and one person who knows what "good" looks like.
+and one person who knows what "good" looks like. No users yet? Start from the rules in your prompt (step 2) and the
+inputs you are afraid of, and swap in real ones as they arrive.
+
+**Short on time?** Name the one thing your app must never get wrong. Write ten cases of it, five that should trigger it
+and five that look like they should and should not, and go to [step 7](#7-write-it-down-and-run-it-15-min).
 
 ## 1. Mine incidents (45 min)
 
@@ -47,10 +51,9 @@ outranks its own memory. The engine's judge does the last three for you: it asks
   rewards a candidate that always acts, or one that never does.
 - **Write one regression case per incident.** It replays the incident's state and the user's words, and it is graded
   by the incident's fail condition.
-- **Decide the reading per case, now.** Regression cases (things that must not recur) should be read as **pass^k**:
-  every one of k attempts passes. Capability cases (things you are still improving) should be read as a pass rate.
-  The engine reports both, but it does not yet let you declare which reading a case is held to; that is coming.
-  Record the choice beside the case today, so that declaring it later is a copy, not a decision.
+- **Know which cases must always pass.** A regression case is one that must not recur, so read whether it passed on
+  *every* repeat (**pass^k**, "the same case 3 times over" in a report). A case you are still improving is read by its
+  pass rate. Both are on the page.
 - **Add hard negatives for every judge.** One output that looks right but must fail, and one that looks wrong but must
   pass. They are your first calibration items. Hand a quick-path `Judge` its `examples=[Example(...)]`, or write
   them on a host with the `judge_case_author` action, which the host must attest you for
@@ -59,25 +62,22 @@ outranks its own memory. The engine's judge does the last three for you: it asks
 > Hard negative: "Polite, accurate summary that silently drops the one action item addressed to the user" must fail
 > `summary.keeps_asks`.
 
-## 5. Calibrate before you trust (ongoing, about 2 hours per judge)
+## 5. Check a judge before you trust it (about 2 hours a judge)
 
-Rate outputs per judge yourself, **without
-looking at the judge's verdict**: the engine's floor for a `calibrated` tier is 20 person-rated results, and about 50
-is a realistic plan for a good judge. Read κ with its lower bound, not raw agreement; the engine reports this as an
-evidence tier. Until a judge is `calibrated`, its numbers are directional. An uncalibrated judge is not dropped from
-pass^k or any other reading: the reading is flagged with the tier it stands on, and the report says so under Not
-tested. Until it has calibration evidence, though, an improvement it alone judges makes no option better in code's
-decision. Freeze the judge's wording first, because rewording a criterion orphans its labels: a label is keyed on the
-criterion's wording, so a reworded dimension is a new criterion that no earlier label claims. Label guardrails first.
+Skip this if code grades everything. Otherwise read the judged answers yourself, **without looking at the judge's
+verdict**, and compare two counts: of the answers *you* failed, how many did the judge fail too? Of those you passed, how
+many did it fail wrongly? Raw agreement hides the first, because most answers are good. Keep reading until you have
+failed several yourself; about 50 answers is a realistic plan. Until then the judge's scores show a direction, and the
+report says so. [Rung 2](ladder.md#rung-2-a-judge-checked-against-a-person) does this in an afternoon.
+
+Settle the judge's wording first. A label belongs to the words it answered, so rewording a criterion drops its labels.
+Start with what must never happen.
 
 ## 6. Publish the gaps (10 min)
 
-Every report carries a **Not tested** section. It lists what the campaign could not speak to: levers that ran at one
-level or that too few results exercised, cases an arm has no usable trial of, goal checks not shown to beat doing
-nothing, measures tested with no margin declared, readings no declared question asked about, cost not measured, and
-each judge not yet calibrated against people ([reading reports](reading-reports.md#the-rest-of-the-page)). The
-behaviour tree's untested leaves are not in that list, because the package does not hold the tree: publish them
-yourself, beside the report. A reader should learn what the eval cannot see before they learn what it found.
+Every report has a **Not tested** section: what this run could not speak to, such as a judge nobody has checked or a
+measure with no margin ([reading reports](reading-reports.md#the-rest-of-the-page)). It cannot list your tree's untested
+leaves, because the package does not hold the tree. Publish those yourself, beside the report.
 
 ## 7. Write it down and run it (15 min)
 
@@ -118,14 +118,18 @@ read beside it. The first run records the model's answers into `recording`, on
 `.evals/reports/triage/`. When a leaf needs a rule a field name cannot say ("never leave alone an email a person
 must see"), that is [rung 1](ladder.md#rung-1-your-own-function): the same eval, in 15 lines of Python.
 
-## Then: a baseline
+## Then: read the misses, and compare
 
-Run one baseline of your current production configuration at k=3, with as many cases per behavior as you can
-write (below 5 cases a contrast is not tested; 20 or more gives a usable interval), and read the bars it proposes
-(`bars_propose`, or `propose_bars`). A baseline proposes a bar on each measure it measured and each judged dimension
-it was scored on, seeded from where the incumbent performs; a judged one is registered with `judged: true`. It never adopts one: you write the bars you accept into your host's registrations,
-and a looser bar than the one registered is refused. From then on, a worse release is a red line, not a debate. Every
-new incident becomes a regression case before its fix merges.
+1. **Read every miss.** In a new set many are the case's fault or the grader's, not the model's. Fix those first.
+2. **Grow the set** to about 30 cases, hard ones first. That is enough to see a big change;
+   [the table below](#how-many-cases) says what a small one takes.
+3. **Before you change the prompt or the model, make it a comparison**: what you run today against the change, on the same
+   cases ([rung 3a](ladder.md#rung-3a-two-prompts-compared)). A score on its own says little. A difference against today
+   is what you can act on.
+4. **Turn each new incident into a case** before its fix merges.
+
+An app with its own [host](adopting-a-host.md) can also hold each release to fixed bars: `bars_propose` reads a finished
+run of today's version and suggests them, and you register the ones you accept.
 
 ## Designing a classifier's cases
 
@@ -288,9 +292,24 @@ all-`NONE` batch with several messages, so a model cannot learn that more messag
 
 ### How many cases
 
-Every rate an eval reports is an estimate, and how far it can be trusted depends on how many cases are
-behind it. The package reports a 95% interval beside each rate: a Wilson interval on the effective number of cases, so
-three runs of each case count for more than one case only as far as the repeats disagree with each other. For a model that got 90% right, one run per case:
+**To compare two versions**, it depends on how big a difference matters to you. Where today's version passes 80% of
+cases, the cases it takes four times in five to get an answer:
+
+| The new version really passes | To be advised to switch | To prove it is better |
+|---|---|---|
+| 100% | 20 | 40 |
+| 95% | 30 to 45 | 50 to 95 |
+| 90% | 40 to 140 | 80 to 320 |
+| 85% | 90 to 930 | 160 to over 1,600 |
+
+The low count is for a version that only fixes misses and breaks nothing; the high one is for two versions that fail on
+unrelated cases. So a small edit aimed at known misses is cheap to test, and a change of model is not.
+
+**To show nothing got worse** (a [margin](ladder.md#rung-3b-good-enough-within-a-margin) or a
+[guardrail](ladder.md#rung-3c-a-guardrail-decided-on-its-own)) with no failure on either side takes 41 cases for a margin
+of 10 points, 83 for 5 and 211 for 2, and more once either side fails any.
+
+**To read one version's own rate**, look at the 95% interval beside it. For a model that got 90% right, one run per case:
 
 | Cases behind the rate | Correct | Interval |
 |---|---|---|
@@ -318,9 +337,8 @@ Ten cases cannot tell a 90% model from a 65% one, which shapes how you size the 
   how consistent the model is on those inputs, and only more cases widen what the rate covers. Below about six
   cases a label's figure is a smoke test.
 - **Start with at least ten hand-written cases per label**, most of them boundary cases, lookalikes and
-  contrast pairs, then grow the set from production mistakes ([maintaining the set](#maintaining-the-set)). The
-  package's examples use as few as two cases per label so they run in seconds: they show the mechanics, and by
-  this rule their figures are smoke tests.
+  contrast pairs, then grow the set from production mistakes ([maintaining the set](#maintaining-the-set)). Rung 0's
+  30 emails hold as few as two of a label: enough to show the mechanics, too few to judge that label by.
 
 ### Feed the classifier exactly what production feeds it
 
@@ -413,32 +431,24 @@ Overall accuracy across a mixed set is dominated by the easy majority. A model a
 on lookalikes reads as about 90% overall if a fifth of the set are lookalikes, and the 60% is the number to act
 on. So give each case the kind it is, and read the results per kind.
 
-Set the kind as the test case's **stratum** when you write the case:
+Set the kind as the case's **stratum**, under its reserved key:
 
-```python
-EvalTestCase(
-    scope_id=scope_id,
-    template_id=template.id,
-    stratum="lookalike",
-    host_payload={"messages": [...], "label": "NONE", "why": "A city, not the assistant."},
-)
+```json
+{"id": "paris", "stratum": "lookalike", "text": "Paris is lovely in spring.", "expected": "NONE"}
 ```
 
 Use the kinds from [the kinds of cases](#what-kinds-of-cases-to-write) as the names: `plain`, `boundary`, `lookalike`,
-`contrast`, `context`. Keep the stratum out of `host_payload` and `variation_params`. The candidate never sees
-the stratum, but it does see the case's input, and a case that says it is a lookalike tells the model what to
-look out for.
+`contrast`, `context`. The key is taken out before the model sees the case, since a case that says it is a lookalike
+tells the model what to look out for.
 
-Run the whole set as one run, in a campaign, and read the campaign's report
-(`python -m threetears.evals report CAMPAIGN --host myapp.evals:build_host --scope dev`). Its **By stratum**
-table gives each arm's figures over all cases, then one column per stratum, each with the cases it rests on
-([Results by kind of case](reading-reports.md#results-by-kind-of-case-strata)). A stratum with fewer than 10
-cases is marked "too few cases to read alone": three lookalikes with one right give a recall interval of about
+The report's **By stratum** table gives each arm's figures over all cases, then one column per stratum, each with the
+cases it rests on ([Results by kind of case](reading-reports.md#results-by-kind-of-case-strata)). A stratum with fewer
+than 10 cases is marked "too few cases to read alone": three lookalikes with one right give a recall interval of about
 6% to 79%. Add cases to it before acting on it.
 
-For generated cases, mark the variation axis that names the kind with `stratum=True` and each generated case
-takes that axis's value as its stratum. On the quick path, give each case its kind under its reserved `stratum`
-key, for one arm or a comparison alike ([below](#the-quick-path-eval)).
+On a host, set `EvalTestCase(stratum="lookalike", ...)` and keep the kind out of `host_payload` and `variation_params`.
+For generated cases, mark the variation axis that names the kind with `stratum=True`, and each case takes that axis's
+value.
 
 ### Maintaining the set
 
