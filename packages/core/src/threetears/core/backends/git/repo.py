@@ -47,7 +47,7 @@ from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Final, Literal, NoReturn, TypeVar
 
 from pydantic import SecretStr
 
@@ -66,6 +66,7 @@ from threetears.core.backends.git.errors import (
     HandEditPendingError,
     NewerLayoutFormatError,
     NotTheWriterError,
+    TakeoverDeferredError,
 )
 from threetears.core.backends.git.git import Author, CommitEntry, FileChange, Git, GitError
 from threetears.core.backends.git.layout import FormatMigration, FormatVersioned, Layout, locate
@@ -83,7 +84,7 @@ from threetears.core.backends.git.wire import (
     encode_rows,
 )
 from threetears.core.backends.git.writer import COMMIT_HANDLER, READ_HANDLER, WriterRole
-from threetears.nats.errors import NatsClientError, OpLogError
+from threetears.nats.errors import NatsClientError, OpLogError, OpLogTrimmedError
 from threetears.nats.forward import ForwardedHandlerError, ForwardHandler, NoOwnerError
 from threetears.observe import PeriodicTask, contain, get_logger, retry_bounded
 
@@ -721,10 +722,12 @@ class GitRepo:
         Recover a change that was being written when its writer stopped (its paths go back to HEAD:
         its caller never heard "saved"), put each pending tail's folder back as HEAD has it, catch up
         with origin when this branch is only behind it, report every commit made since the store last
-        looked, rebuild each tail's saved edits on top, and push what origin lacks.
+        looked, rebuild each tail's saved edits on top, and push what origin lacks. A tail whose edits cannot be
+        rebuilt ends the takeover with every tail's folder back as HEAD has it (:meth:`_defer_takeover`).
 
         :return: None
         :rtype: None
+        :raises TakeoverDeferredError: when a tail's saved edits could not be rebuilt on HEAD
         """
         async with self._lock:
             recovered = await asyncio.to_thread(self._recover_journal)
@@ -735,12 +738,14 @@ class GitRepo:
                 )
             for scope in list(self._tails):
                 await self._restore_tail(scope)
-            if self.config.remote_url is not None:
-                await self._catch_up_with_origin()
+            caught_up = await self._catch_up_with_origin() if self.config.remote_url is not None else None
             await self._notice_head()
             await asyncio.to_thread(self._record_head, self._seen_head)
             for scope in list(self._tails):
-                await self._replay_tail(scope)
+                try:
+                    await self._replay_tail(scope)
+                except (OpLogError, GitStoreError) as exc:
+                    await self._defer_takeover(scope, exc, caught_up)
             if self.config.push != "never" and self.config.remote_url is not None:
                 ahead, _ = await asyncio.to_thread(self.git.ahead_behind, self.config.branch)
                 if ahead:
@@ -749,6 +754,52 @@ class GitRepo:
             # migration commits as the rest of takeover writes: under this lock, with no writer check
             await self._migrate_format()
         log.info("git_store.takeover: the working tree is current", extra={"extra_data": self._log})
+
+    async def _defer_takeover(
+        self, scope: str | None, error: OpLogError | GitStoreError, caught_up: bool | None
+    ) -> NoReturn:
+        """give a takeover up: a tail's saved edits could not be rebuilt on HEAD. Call under the lock, from takeover.
+
+        A tail whose log refuses the replay cannot be rebuilt, and replaying the others while it is left out would
+        serve a working tree that lacks its edits. Most often the log was trimmed to the op a newer trailer names, one
+        on origin that this clone could not fetch: its own HEAD is older, and its trailer names an op the log has
+        dropped. So nothing is replayed onto that HEAD: every tail's folder is put back as HEAD has it and the
+        takeover ends, for the next claim to try again once the fetch may work.
+
+        :param scope: the folder whose tail could not be rebuilt
+        :ptype scope: str | None
+        :param error: what its replay raised
+        :ptype error: OpLogError | GitStoreError
+        :param caught_up: whether origin was fetched; ``None`` without an origin
+        :ptype caught_up: bool | None
+        :return: never
+        :rtype: NoReturn
+        :raises TakeoverDeferredError: always
+        """
+        for other in list(self._tails):
+            await self._restore_tail(other)
+        trimmed = error if isinstance(error, OpLogTrimmedError) else None
+        log.warning(
+            "git_store.takeover.deferred: a folder's saved edits could not be rebuilt on HEAD; this process does not "
+            "become the writer, and the next claim tries again",
+            extra={
+                "extra_data": {
+                    **self._log,
+                    "scope": scope,
+                    "origin_fetched": caught_up,
+                    # the first op the replay asked for (the one this clone's newest trailer under the folder names,
+                    # or 1 when no trailer counts), and the first op the log still holds
+                    "replay_from_seq": None if trimmed is None else trimmed.from_seq,
+                    "log_first_seq": None if trimmed is None else trimmed.first_seq,
+                    "error": f"{type(error).__name__}: {error}",
+                }
+            },
+        )
+        raise TakeoverDeferredError(
+            f"{self.config.key}: the saved edits under {scope!r} could not be rebuilt on HEAD "
+            f"({type(error).__name__}: {error}); this process did not become the writer",
+            scope=scope,
+        ) from error
 
     def _format_of_layout(self) -> tuple[int, FormatMigration | None]:
         """the format this repository's layout writes, and its migration: ``(0, None)`` for a layout naming none.
@@ -881,11 +932,11 @@ class GitRepo:
             extra={"extra_data": {**self._log, "from": stored, "to": declared, "sha": result.sha}},
         )
 
-    async def _catch_up_with_origin(self) -> None:
+    async def _catch_up_with_origin(self) -> bool:
         """fetch origin and fast-forward to it when this branch is only behind; never merge or force.
 
-        :return: None
-        :rtype: None
+        :return: whether origin was fetched (``False``: the fetch failed, and the branch is as it was)
+        :rtype: bool
         """
         branch = self.config.branch
         try:
@@ -893,7 +944,7 @@ class GitRepo:
             remote = await asyncio.to_thread(self.git.rev_parse, f"origin/{branch}")
             head = await asyncio.to_thread(self.git.head)
             if remote is None or remote == head:
-                return
+                return True
             if head is None or await asyncio.to_thread(self.git.is_ancestor, head, remote):
                 await asyncio.to_thread(self.git.merge_ff_only, f"origin/{branch}")
             elif not await asyncio.to_thread(self.git.is_ancestor, remote, head):
@@ -910,6 +961,8 @@ class GitRepo:
                 "git_store.fetch.failed: carrying on with the working tree as it is",
                 extra={"extra_data": {**self._log, "error": str(exc)}},
             )
+            return False
+        return True
 
     def _recover_journal(self) -> list[str]:
         """put the paths an interrupted change was writing back as HEAD has them. BLOCKING.

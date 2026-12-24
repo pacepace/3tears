@@ -30,6 +30,7 @@ from threetears.core.backends.git.errors import (
     HandEditPendingError,
     NewerLayoutFormatError,
     NotTheWriterError,
+    TakeoverDeferredError,
 )
 from threetears.core.backends.git.git import Author, CommitEntry, GitError
 from threetears.core.backends.git.layout import FormatMigration, FormatVersioned, Layout, TableLayout, TemplateLayout
@@ -91,6 +92,7 @@ __all__ = [
     "RowChange",
     "RowCodec",
     "TableLayout",
+    "TakeoverDeferredError",
     "TemplateLayout",
     "bind_collections",
     "committed_seq_from",

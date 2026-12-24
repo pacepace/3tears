@@ -23,7 +23,7 @@ from datetime import timedelta
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final
 
-from threetears.core.backends.git.errors import ForwardTooLargeError
+from threetears.core.backends.git.errors import ForwardTooLargeError, TakeoverDeferredError
 from threetears.core.coordination import HeldLease, KVLease, LeaseLossReason, LeaseUnavailable
 from threetears.nats.forward import ForwardHandler, forward, serve_owner
 from threetears.observe import get_logger, spawn_background
@@ -209,9 +209,13 @@ class WriterRole:
     async def claim(self) -> bool:
         """try once to become the writer; on winning, run takeover and start serving.
 
+        A takeover that could not make the working tree current (:class:`TakeoverDeferredError`) gives the lease
+        back and returns ``False``: this process stays a reader, and the next claim (the watch loop's, or a
+        change that finds no writer) tries again.
+
         :return: ``True`` when this process is the writer on return
         :rtype: bool
-        :raises Exception: whatever takeover raised; the lease is released first
+        :raises Exception: whatever else takeover raised; the lease is released first
         """
         async with self._claiming:
             if self.is_writer:
@@ -240,6 +244,14 @@ class WriterRole:
                     await stack.aclose()
                     raise
                 self._serving = stack
+            except TakeoverDeferredError:
+                await held.release()
+                log.info(
+                    "git_store.writer.deferred: the takeover could not make the working tree current; the lease "
+                    "was given back and the next claim tries again",
+                    extra={"extra_data": self._log_extra},
+                )
+                return False
             except BaseException:
                 await held.release()
                 raise

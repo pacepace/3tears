@@ -12,16 +12,21 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import SecretStr
 
 from threetears.core.backends.git import (
     CommitResult,
     DivergedError,
     GitRepo,
+    GitRepoConfig,
     GitStoreError,
     OpLogTail,
+    TakeoverDeferredError,
     committed_seq_from,
+    new_signing_seed,
 )
 from threetears.core.backends.git.git import GitError
+from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.backends.git.wire import (
     ForwardedRequest,
     decode_reply,
@@ -29,7 +34,7 @@ from threetears.core.backends.git.wire import (
     encode_failure,
     encode_request,
 )
-from threetears.nats.errors import OpLogError
+from threetears.nats.errors import OpLogError, OpLogTrimmedError
 from threetears.nats.oplog import AppendResult, OpRecord
 
 
@@ -990,8 +995,14 @@ class TrimmingLog(MemoryLog):
         self.first_seq = max(self.first_seq, keep_from)
 
     async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
-        if from_seq <= await self.last_seq() and from_seq < self.first_seq:
-            raise OpLogError(f"op-log replay cannot start at {from_seq}: purged or trimmed")
+        last = await self.last_seq()
+        if from_seq <= last and from_seq < self.first_seq:
+            raise OpLogTrimmedError(
+                f"op-log replay cannot start at {from_seq}: purged or trimmed",
+                from_seq=from_seq,
+                first_seq=self.first_seq,
+                last_seq=last,
+            )
         async for record in super().replay(from_seq):
             yield record
 
@@ -1130,3 +1141,150 @@ async def test_only_the_folders_a_push_carried_a_commit_for_are_trimmed(
     await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
     await repo.commit_intent("stories/one", "edit")
     assert first.trims == [1] and second.trims == [1]
+
+
+# a takeover whose clone could not catch up with origin, after the log was trimmed
+
+
+class ServingNats(FakeNatsClient):
+    """the in-memory NATS double, able to carry a writer: it holds the lease in the double's KV and takes the forward
+    subscriptions a writer serves. Nothing is forwarded in these tests, so a subscription is never delivered to."""
+
+    async def subscribe(
+        self, subject: Any, *, cb: Any, queue: str | None = None, deadletter_on_failure: bool = True
+    ) -> object:
+        return object()
+
+    async def flush(self) -> None:
+        return None
+
+
+def unreachable_origin(*args: Any, **kwargs: Any) -> None:
+    raise GitError(["fetch", "-q", "origin"], 128, "fatal: Could not read from remote repository.")
+
+
+async def until(check: Any, *, within: float = 10.0) -> None:
+    deadline = time.monotonic() + within
+    while not check():
+        if time.monotonic() > deadline:
+            raise AssertionError("the condition never held")
+        await asyncio.sleep(0.05)
+
+
+async def lagging_clone_of_a_trimmed_log(layout: Any, nats: ServingNats, config: Any) -> TrimmingLog:
+    """pod a commits op 1 (trailer 1); pod b clones origin there and stops; pod a commits ops 2 and 3 (trailer 3,
+    pushed, the log trimmed to op 3), saves op 4 without committing it, and stops, giving the lease up. Pod b's clone
+    is left at trailer 1, which names an op the log no longer holds."""
+    a = GitRepo(config("a"), layout, nats=nats)  # type: ignore[arg-type]  # the double stands in for NatsClient
+    await a.open()
+    assert a.is_writer
+    await a.commit_files({"stories/one/scene.md": b"start\n"}, "a story")
+    log = TrimmingLog()
+    one = tail(log)
+    await a.add_tail(one)
+    await one.save(a, payload=op("stories/one/scene.md", add="first"), op_id="op-1")
+    await a.commit_intent("stories/one", "edit")
+
+    b = GitRepo(config("b"), layout, nats=nats)  # type: ignore[arg-type]  # the double stands in for NatsClient
+    await b.open()  # a reader: its own clone of origin, at trailer 1
+    assert not b.is_writer
+    await b.aclose()
+
+    for n, text in ((2, "second"), (3, "third")):
+        await one.save(a, payload=op("stories/one/scene.md", add=text), op_id=f"op-{n}")
+    result = await a.commit_intent("stories/one", "edit")
+    assert result.pushed and held(log) == [3]
+    await one.save(a, payload=op("stories/one/scene.md", add="saved"), op_id="op-4")
+    await a.aclose()
+    return log
+
+
+def pod_config(tmp_path: Path, origin: Path, seed: SecretStr) -> Any:
+    def config(name: str, **settings: Any) -> GitRepoConfig:
+        settings.setdefault("watch_interval", timedelta(hours=1))
+        return GitRepoConfig(
+            work_tree=tmp_path / name,
+            key="characters",
+            remote_url=str(origin),
+            clone="own",
+            forward_signing_seed=seed,
+            **settings,
+        )
+
+    return config
+
+
+async def test_a_takeover_that_cannot_fetch_past_a_trimmed_log_gives_the_lease_back_and_the_next_claim_takes_over(
+    tmp_path: Path, origin: Path, layout: Any, caplog: pytest.LogCaptureFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if a process that won the lease but could not fetch origin, on a clone whose trailer names an op the
+    log has trimmed, raises out of the claim (opening the repository fails, and nothing tries again), stays the
+    writer of a working tree it could not make current, or leaves saved edits half replayed: it must give the lease
+    back as a reader, say which folder and which sequences, and take over at its next claim once the fetch works,
+    with every saved edit there."""
+    monkeypatch.setenv("THREETEARS_NATS_SUBJECT_NAMESPACE", "gitstoreunit")
+    nats = ServingNats()
+    config = pod_config(tmp_path, origin, new_signing_seed())
+    log = await lagging_clone_of_a_trimmed_log(layout, nats, config)
+
+    again = GitRepo(config("b", watch_interval=timedelta(milliseconds=100)), layout, nats=nats)  # type: ignore[arg-type]
+    again.git.fetch = unreachable_origin  # type: ignore[method-assign]
+    other = MemoryLog()  # a second folder, rebuilt first, whose saved edit must not be left behind half a takeover
+    other.records.append(OpRecord(1, op("stories/two/scene.md", add="other"), "two-1"))
+    await again.add_tail(tail(other, "stories/two"))
+    await again.add_tail(tail(log))
+    with caplog.at_level(logging.WARNING, logger="threetears.core.backends.git.repo"):
+        await again.open()  # wins the free lease; the takeover gives it back
+    try:
+        assert not again.is_writer
+        deferred = [record for record in caplog.records if "git_store.takeover.deferred" in record.getMessage()]
+        assert deferred, "the deferred takeover was not logged"
+        said = deferred[0].extra_data  # type: ignore[attr-defined]
+        assert (said["scope"], said["replay_from_seq"], said["log_first_seq"]) == ("stories/one", 1, 3)
+        assert said["origin_fetched"] is False
+        scene = tmp_path / "b/stories/one/scene.md"
+        assert scene.read_text() == "start\nfirst\n"  # HEAD's text: nothing replayed onto the older HEAD
+        assert not (tmp_path / "b/stories/two/scene.md").exists()  # the folder rebuilt first is put back too
+        assert again.pending_paths() == set()
+        assert held(log) == [3, 4]  # nothing dropped
+
+        del again.git.fetch  # origin answers again
+        await until(lambda: again.is_writer)  # the watch loop claims again
+        assert scene.read_text() == "start\nfirst\nsecond\nthird\nsaved\n"
+        assert (tmp_path / "b/stories/two/scene.md").read_text() == "other\n"
+        assert again.pending_paths() == {"stories/one/scene.md", "stories/two/scene.md"}
+        result = await again.commit_intent("stories/one", "edit")
+        assert result.pushed and committed_seq_from(last_message(again)) == 4
+        assert again.git.show("HEAD", "stories/one/scene.md") == b"start\nfirst\nsecond\nthird\nsaved\n"
+        assert held(log) == [4]
+    finally:
+        await again.aclose()
+
+
+async def test_without_nats_a_takeover_that_cannot_fetch_past_a_trimmed_log_refuses_to_open(
+    tmp_path: Path, origin: Path, layout: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if, with no lease to give back (without NATS this process is always the writer), a takeover that could
+    not rebuild a folder's saved edits opens anyway, or replays them onto its older HEAD: it must refuse to open,
+    and a later open whose fetch works must take over with every saved edit there."""
+    monkeypatch.setenv("THREETEARS_NATS_SUBJECT_NAMESPACE", "gitstoreunit")
+    config = pod_config(tmp_path, origin, new_signing_seed())
+    log = await lagging_clone_of_a_trimmed_log(layout, ServingNats(), config)
+
+    alone = GitRepo(config("b"), layout, nats=None)
+    alone.git.fetch = unreachable_origin  # type: ignore[method-assign]
+    await alone.add_tail(tail(log))
+    with pytest.raises(TakeoverDeferredError, match="stories/one") as refused:
+        await alone.open()
+    assert refused.value.scope == "stories/one"
+    assert isinstance(refused.value.__cause__, OpLogTrimmedError)
+    assert (tmp_path / "b/stories/one/scene.md").read_text() == "start\nfirst\n"
+    assert held(log) == [3, 4]
+
+    later = GitRepo(config("b"), layout, nats=None)
+    await later.add_tail(tail(log))
+    await later.open()
+    try:
+        assert (tmp_path / "b/stories/one/scene.md").read_text() == "start\nfirst\nsecond\nthird\nsaved\n"
+    finally:
+        await later.aclose()

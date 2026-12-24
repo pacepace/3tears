@@ -62,7 +62,7 @@ from threetears.observe import contain, get_logger
 
 from threetears.nats._publish import publish_bounded, run_bounded
 from threetears.nats.client import DEFAULT_JETSTREAM_PUBLISH_TIMEOUT
-from threetears.nats.errors import OpLogError, OpLogSequenceConflict, PublishTimeoutError
+from threetears.nats.errors import OpLogError, OpLogSequenceConflict, OpLogTrimmedError, PublishTimeoutError
 from threetears.nats.own_consumer import delivered_by_own_consumer, random_consumer_name
 from threetears.nats.raw_errors import api_description, api_err_code
 from threetears.nats.subjects import Subjects
@@ -518,7 +518,8 @@ class OpLog:
         each) before the head read up front has been delivered raise :class:`OpLogError` instead,
         after every op delivered so far has been yielded; so does a ``from_seq`` below the
         stream's first sequence, before anything is yielded, since the ops in between were purged
-        or trimmed. A short replay read as complete corrupts materialise and failover.
+        or trimmed (:class:`OpLogTrimmedError`, which names both sequences). A short replay read
+        as complete corrupts materialise and failover.
 
         The consumer is named at random and a fetched message counts only when it carries that
         consumer's ack reply: any client in the account can get bytes delivered onto the fetch
@@ -547,10 +548,13 @@ class OpLog:
         if from_seq < first_seq:
             # the ops from from_seq up to first_seq are no longer in the stream (purged, trimmed):
             # replaying what is left would hand the consumer a log with its start missing.
-            raise OpLogError(
+            raise OpLogTrimmedError(
                 f"op-log replay cannot start at {from_seq}: stream={self._stream} holds seqs "
                 f"{first_seq}..{last_seq}; {from_seq}..{first_seq - 1} were purged or trimmed. To recover, delete "
-                f"the stream so the next OpLog.open makes it again; the ops it still holds are lost"
+                f"the stream so the next OpLog.open makes it again; the ops it still holds are lost",
+                from_seq=from_seq,
+                first_seq=first_seq,
+                last_seq=last_seq,
             )
 
         consumer = random_consumer_name(_REPLAY_CONSUMER_PREFIX)

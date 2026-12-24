@@ -21,6 +21,7 @@ __all__ = [
     "HandEditPendingError",
     "NewerLayoutFormatError",
     "NotTheWriterError",
+    "TakeoverDeferredError",
 ]
 
 
@@ -218,3 +219,28 @@ class NotTheWriterError(GitStoreError):
     Another process holds the writer lease and did not answer, or this process lost the lease while
     committing (nothing was committed). Retry; the change was not applied.
     """
+
+
+class TakeoverDeferredError(PicklesWhole, GitStoreError):
+    """this process won the writer lease but could not make its working tree current, so it did not become the writer.
+
+    A pending tail's saved edits could not be rebuilt on its HEAD: its op-log refused (trimmed past the op this
+    clone's trailer names, because origin has commits the clone could not fetch; or the broker failed). Nothing was
+    replayed or committed: every tail's folder is back as HEAD has it. With NATS the lease is given back and the
+    next claim tries again; without NATS, where this process is always the writer, opening the repository refuses.
+
+    :ivar scope: the folder whose tail could not be rebuilt
+    """
+
+    def __init__(self, message: str, *, scope: str | None) -> None:
+        """describe the refusal.
+
+        :param message: the error text
+        :ptype message: str
+        :param scope: the folder whose tail could not be rebuilt; ``None`` for the whole repository
+        :ptype scope: str | None
+        :return: None
+        :rtype: None
+        """
+        super().__init__(message)
+        self.scope = scope

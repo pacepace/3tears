@@ -39,8 +39,32 @@ and `packages/core/tests/integration/test_git_writer_live.py::test_a_pushed_comm
 (two pods on their own clones of one origin and one stream: commit, push, trim, the writer goes away, the next one
 replays the saved edit, saves, commits and trims again).
 
+**A takeover that cannot rebuild a tail.** A trim makes one case likely: a process wins the lease on its own clone,
+its fetch of origin fails (`_catch_up_with_origin` carries on with the tree as it is), and its newest trailer names
+an op the log has trimmed. The replay raised `OpLogError` out of `_takeover`. `WriterRole.claim` released the lease
+and re-raised, so `GitRepo.open()` failed and nothing claimed again. A change that found no writer
+(`_become_writer`) got the `OpLogError`, and the watch loop logged a failed tick each interval. Other tails already
+replayed were left written and marked pending until a later sync. Now `_takeover` catches `OpLogError` or
+`GitStoreError` from a tail's replay. `_defer_takeover` puts every tail's folder back as HEAD has it, logs
+`git_store.takeover.deferred` at WARNING (`scope`, `origin_fetched`, `replay_from_seq`, `log_first_seq`, `error`) and
+raises `TakeoverDeferredError`. `WriterRole.claim` releases the lease and returns `False` (INFO
+`git_store.writer.deferred`). The process stays a reader, a forwarded change that finds no writer gets
+`NotTheWriterError`, and the next claim tries again. Without NATS `open()` raises `TakeoverDeferredError`, since
+that process is always the writer. `OpLog.replay` raises `OpLogTrimmedError` (an `OpLogError`, with `from_seq`,
+`first_seq`, `last_seq`) for a start below the stream's first op, so the warning can name both sequences.
+
+Not changed: a clone whose fetch fails while the log still holds its trailer's op (no trim since) replays onto its
+HEAD as it always has. Its HEAD may be older than origin's, and nothing in the log says so. Refusing every takeover
+whose fetch fails would leave no writer through an origin outage, and that trade belongs to a design decision, not
+to this fix.
+
+Tests for the takeover: `packages/core/tests/backends_git/test_tail.py`
+`::test_a_takeover_that_cannot_fetch_past_a_trimmed_log_gives_the_lease_back_and_the_next_claim_takes_over` (two
+processes over the in-memory NATS double: the lease is given back, nothing is replayed onto the older HEAD, a second
+folder already rebuilt is put back, and the watch loop's next claim, with the fetch working, takes over with every
+saved edit) and `::test_without_nats_a_takeover_that_cannot_fetch_past_a_trimmed_log_refuses_to_open`.
+
 ## Consumer note
-Nothing to change. A repository with no origin, or `push="never"` with no explicit push, never trims. A writer
-whose own clone could not catch up with origin when it took over (a failed fetch) reads an older trailer than the
-one the log was trimmed to and now gets `OpLogError` ("purged or trimmed") from the tail's replay, where it used to
-replay already-pushed ops onto its older HEAD.
+Nothing to change. A repository with no origin, or `push="never"` with no explicit push, never trims. Code that
+catches `OpLogError` from a replay still catches the refusal (`OpLogTrimmedError` is one). A caller of
+`GitRepo.open()` without NATS may catch `TakeoverDeferredError` (a `GitStoreError`) and open again later.

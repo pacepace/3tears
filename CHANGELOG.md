@@ -20,10 +20,22 @@ repository over from origin still reads back the op its trailer names. A trim th
 `OpLogTail` trims only a log with a `trim(keep_from=)` method, so an `OpLogLike` without one keeps every op, as
 before.
 
+A takeover that cannot rebuild a folder's saved edits no longer raises out of the claim. The case the trim makes
+likely: a process wins the writer lease on its own clone, cannot fetch origin, and its clone's newest trailer names an
+op the log has since trimmed. Before, the replay's `OpLogError` propagated out of `WriterRole.claim`, so
+`GitRepo.open()` failed and nothing claimed again, a forwarded change got the `OpLogError` instead of
+`NotTheWriterError`, and the watch loop logged it as a failed tick. Now `GitRepo`'s takeover puts every tail's folder
+back as HEAD has it, logs `git_store.takeover.deferred` at WARNING (the folder, whether origin was fetched, the
+sequence the replay asked for and the first one the log holds), and raises the new `TakeoverDeferredError`.
+`WriterRole.claim` gives the lease back and returns `False`, so the process stays a reader and the next claim (the
+watch loop's, or a change that finds no writer) tries again. Without NATS, where the process is always the writer,
+`GitRepo.open()` raises `TakeoverDeferredError`. New in `threetears.nats`: `OpLogTrimmedError`, an `OpLogError`
+that `OpLog.replay` raises for a `from_seq` below the stream's first op, with `from_seq`, `first_seq` and
+`last_seq`.
+
 **Consumers:** nothing to change. A repository with no origin, or `push="never"` and no explicit push, never trims.
-A stream trimmed this way refuses a replay from below its first op (`OpLogError`, "purged or trimmed") as before, so
-a writer whose own clone could not catch up with origin on takeover (a failed fetch) now raises there instead of
-replaying already-pushed ops onto an older HEAD.
+Code that catches `OpLogError` from a replay still catches the refusal. A caller of `GitRepo.open()` without NATS
+may catch `TakeoverDeferredError` (a `GitStoreError`) and open again later.
 
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
