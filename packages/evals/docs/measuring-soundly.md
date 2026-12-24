@@ -606,7 +606,8 @@ failure but the provider declining to serve it, as it would any request, so it i
 ([design](design.md#a-failure-is-charged-to-whoever-caused-it)); its lost trials are given their best and worst outcomes wherever a floor or a
 campaign reading is decided (`held`, `broken`, a gain or a drop shown), and nowhere else: a bar, the frontier's
 pass^k and an aspect page's contrasts read the trials that were left, and a cell a budget stop never started is in
-no count of lost trials at all. An
+no count of lost trials at all. A trial the arm answered and one check or the judge did not read is not lost: every
+reading of that check counts it [both ways](reading-reports.md#excluded-trials-by-cause). An
 arm that loses more than a tenth of its trials to one cause is flagged.
 
 - **The candidate was told something the seed contradicted.** A "you were just restarted" notice fired at
