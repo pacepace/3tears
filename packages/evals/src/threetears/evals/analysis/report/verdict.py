@@ -959,6 +959,8 @@ def verdict_line(
         result, undecided = "; ".join(said), False
     elif declared_question and not any(family.aspect is not None for family in bundle.multiple_comparisons.families):
         result, undecided = "The declared question is untested", False
+    elif read and (leaning := _leaning_costs(bundle, verdicts)):
+        result = f"{_undecided(bundle, arm, verdicts, ' on every reading but cost')}; " + "; ".join(leaning)
     elif read:
         result = _undecided(
             bundle, arm, verdicts, " on any reading the question asks" if declared_question else " on any reading"
@@ -1181,6 +1183,22 @@ def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> 
         and not graded_contrast(bundle, verdict)
     ]
     return min(held, key=lambda verdict: verdict.luck or 0.0, default=None)
+
+
+def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
+    """Each cost the strict test leaves undecided and luck is unlikely to give, as its row says it: a line that said no
+    reading differs would deny it."""
+    return [
+        f"{verdict.heading}: {verdict.words}"
+        for verdict in verdicts
+        if verdict.kind == "contrast"
+        and verdict.outcome == "not_separated"
+        and _is_cost(verdict.name, bundle)
+        and verdict.luck is not None
+        and NO_CLEAR_DIFFERENCE not in verdict.words
+        and UNDECIDED not in verdict.words
+        and not graded_contrast(bundle, verdict)
+    ]
 
 
 def _undecided(

@@ -77,6 +77,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 
 **Fixed.**
 
+- A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a
+  cost gap luck was unlikely to give. The line names that cost.
 - Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide
   every regression. Every per-case reading counts all trials, and the page says how many it lists. A larger campaign frozen
   before this build does not hold what each case came to, so its page says so: analyze it again to see its cases (#1226).
