@@ -690,7 +690,8 @@ def _log_scale_mean_bounds(positives: Sequence[float], level: float) -> tuple[fl
 
 
 #: Why a spend or a time with a standard error states no interval, and what would give one: the sentence every
-#: surface that meets one says (a bar proposal's refusal, a reading's cell, an evidence row's dispersion).
+#: surface that meets one says (a bar proposal's refusal, a reading's cell, an evidence row's dispersion), through
+#: :func:`interval_withheld`.
 SKEWED_INTERVAL_WITHHELD: Final = (
     f"no interval: a spend or a time states one from {SMALL_N_BAND_FLOOR} cases above zero, and this has fewer"
 )
@@ -789,6 +790,94 @@ def _floored_mean_interval(
     return low, high
 
 
+#: Why a measure whose every case read zero states no interval: the sentence every surface that meets one says.
+ALL_ZERO_INTERVAL_WITHHELD: Final = "no interval: every case read zero, so nothing shows how far above it a case can be"
+
+
+def interval_withheld(sem: float) -> str:
+    """Why a mean that has a standard error states no interval, in the one sentence every surface prints.
+
+    Two readings withhold one, and the standard error says which. It is exactly zero only where every case read zero
+    (:data:`ALL_ZERO_INTERVAL_WITHHELD`): equal values above zero keep an interval of no width, so no spread and no
+    interval together mean every case sat at the floor. Any other is a spend or a time with under five cases above
+    zero (:data:`SKEWED_INTERVAL_WITHHELD`), the only reading with a spread that states none.
+
+    :param sem: The mean's standard error over its cases (:func:`clustered_standard_error`).
+    :return: The reason, with no closing stop.
+    """
+    return ALL_ZERO_INTERVAL_WITHHELD if sem == 0.0 else SKEWED_INTERVAL_WITHHELD
+
+
+def _count_mean_interval(
+    values: Sequence[float], *, cases: Sequence[Hashable], floor: float = 0.0
+) -> tuple[float, float] | None:
+    """The interval at :data:`INTERVAL_LEVEL` on the mean of a count: bounded below only, its spread growing with its
+    mean (#1183).
+
+    A count (turns, calls, findings, tokens) is right-skewed, and the smaller its mean the more so. The symmetric t
+    interval clipped at the floor, which a count stated until now, puts its error on the upper side: a sample that
+    happens to hold few events has a small mean and a small standard error together. On Poisson counts at mean 0.1
+    over 50 cases it covered 87% of the time; on over-dispersed counts (negative binomial, size 0.5) 82% to 90% from
+    5 to 20 cases; and every sample of zeros stated ``[0, 0]``, which never holds a mean above zero (22% of 5-case
+    samples at mean 0.3).
+
+    **The lower end is the t interval's. The upper end is the score bound for a spread that grows with the mean**,
+    which is to a count what :func:`wilson_interval` is to a rate: the values of the mean ``m`` at which the observed
+    mean is within ``t`` standard errors, the standard error read at ``m`` and not at the sample's own mean,
+
+        ``(mean − m)² ≤ t² · sem² · (m / mean)``,
+
+    whose larger root is ``mean + k/2 + √(t²·sem² + k²/4)`` with ``k = t²·sem² / mean`` (both measured from the
+    floor). The variance is taken in proportion to the mean, as a Poisson count's is and an over-dispersed one's
+    about is, and its size is the sample's own (:func:`clustered_standard_error`, over the cases), so a count that
+    varies little keeps an interval near the t interval's and repeats of a case are not counted as draws. The upper
+    end is never below the t interval's.
+
+    **Every case at the floor states no interval** (:data:`ALL_ZERO_INTERVAL_WITHHELD`), as a spend's does. A run of
+    zeros bounds how often a case is above zero and says nothing of how far above: an upper end would need to know
+    that the measure counts whole events one at a time, which a measure does not declare.
+
+    **What it holds, by seeded simulation** (``tests/test_simulated_count_mean.py``), counting an interval of no
+    width as a miss: at least 95%, less the simulation's error, wherever it states one, from 5 to 50 cases, on
+    Poisson counts from mean 0.1 to 10; on negative-binomial counts whose variance is up to six times their mean; on
+    counts that are zero in seven cases of ten; on turns that are never zero; and on cases repeated three times that
+    share their case's rate. Its median width was 1.02 to 1.5 times the t interval's at means of 1 and above, and
+    up to 2.5 times at 5 cases of mean 0.3, where the t interval's narrowness was the error.
+
+    **What it does not.** Counts whose variance is far above their mean (negative binomial at size 1 or 0.5, token
+    counts as skewed as a spend at log-SD 1.0) are covered 88% to 96% from 5 to 50 cases, where the t interval
+    covered 82% to 94%; a variance in proportion to the mean understates theirs. Where one case in ten holds thirty
+    times the events of the rest it covers little better than the t interval does (about 55%, 65% and 88% at 5, 10
+    and 20 cases): no interval on an unbounded mean holds its level against rare large cases a sample may not
+    contain. Equal counts above zero keep an interval of no width, as any equal values do
+    (``docs/open-problems.md``).
+
+    A value below the floor is a host's defect (the bundle names it), and the clipped t interval stands alone there.
+
+    :param values: The observations.
+    :param cases: Each observation's case, aligned with ``values``.
+    :param floor: The lowest value the measure can take (``MetricDescriptor.interval_floor``).
+    :return: ``(low, high)`` containing the mean of ``values``; ``None`` below two cases, and where every
+        observation is at the floor.
+    :raises ValueError: ``values`` and ``cases`` differ in length.
+    """
+    _require_aligned(values, cases)
+    sem = clustered_standard_error(values, cases)
+    if sem is None:
+        return None
+    mean = sum(values) / len(values)
+    groups = len(set(cases))
+    symmetric = mean_interval(mean, sem, groups, floor=floor)
+    if symmetric is None or any(value < floor for value in values):
+        return symmetric
+    above = mean - floor
+    if above <= 0.0:
+        return None
+    half = _t_multiplier(groups - 1) * sem
+    reach = half * (half / above)
+    return symmetric[0], max(symmetric[1], mean + 0.5 * reach + math.hypot(half, 0.5 * reach))
+
+
 def observed_mean_interval(
     values: Sequence[float],
     *,
@@ -805,10 +894,10 @@ def observed_mean_interval(
     and ``match`` over the same observations state one interval rather than two different ones — and
     a perfect score keeps a width instead of the t interval's zero-width point. A spend or a time
     (``skewed``) is bounded below only and right-skewed, and takes :func:`_floored_mean_interval`, which holds
-    its level there. Every other numeric measure takes :func:`mean_interval` on the
-    :func:`clustered_standard_error` over its cases, clipped to its declared scale, or at its floor where it is
-    bounded below only. **A count is one of those**: its clipped t interval is not checked on skewed counts
-    (``docs/open-problems.md``).
+    its level there. Any other measure bounded below only is a count (turns, calls, findings, tokens) and takes
+    :func:`_count_mean_interval`, whose upper end allows for a spread that grows with the mean. Every other numeric
+    measure takes :func:`mean_interval` on the :func:`clustered_standard_error` over its cases, clipped to its
+    declared scale.
 
     :param values: The observations.
     :param cases: Each observation's case, aligned with ``values`` — required, because whether fifteen
@@ -823,7 +912,9 @@ def observed_mean_interval(
         position :func:`standard_error_of_mean` takes, held for a proportion too, so a numeric
         measure's interval appears and disappears at one n whatever its values — and ``None`` when the
         observations all repeat one case, which has no between-case spread to estimate. A ``skewed`` measure has
-        none under five differing cases above its floor (:func:`_floored_mean_interval`).
+        none under five differing cases above its floor (:func:`_floored_mean_interval`), and no measure bounded
+        below only has one where every observation is at its floor (:func:`interval_withheld` is the reason a
+        surface gives for either).
     :raises ValueError: ``values`` and ``cases`` differ in length.
     """
     _require_aligned(values, cases)
@@ -832,8 +923,10 @@ def observed_mean_interval(
         return None
     if value_range == (0.0, 1.0) and all(value in (0.0, 1.0) for value in values):
         return proportion_interval([value == 1.0 for value in values], cases)
-    if skewed and value_range is None and floor is not None:
-        return _floored_mean_interval(values, cases=cases, floor=floor)
+    if value_range is None and floor is not None:
+        if skewed:
+            return _floored_mean_interval(values, cases=cases, floor=floor)
+        return _count_mean_interval(values, cases=cases, floor=floor)
     sem = clustered_standard_error(values, cases)
     if sem is None:
         return None
@@ -3621,6 +3714,8 @@ __all__ = [
     "PPI_MIN_LABELLED_RESULTS",
     "SIGNIFICANCE_ALPHA",
     "SKEWED_INTERVAL_WITHHELD",
+    "ALL_ZERO_INTERVAL_WITHHELD",
+    "interval_withheld",
     "SMALL_N_BAND_FLOOR",
     "UNPAIRED_TEST_NAME",
     "ChangeLabel",
