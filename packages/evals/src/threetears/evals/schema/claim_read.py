@@ -248,11 +248,22 @@ class ClaimAnswer(EvalDocumentModel, CoreShapeModel):
     @model_validator(mode="after")
     def _a_skip_answers_nothing_and_a_question_once(self) -> Self:
         """:raises ValueError: A skip carries a verdict, or a question is answered twice."""
-        if self.skipped and self.verdicts:
-            raise ValueError(f"the answer to item {self.item!r} is skipped, so it carries no verdict")
+        claim_skip_answers_nothing(self.item, skipped=self.skipped, answered=bool(self.verdicts))
         if twice := sorted(q for q, n in Counter(v.question for v in self.verdicts).items() if n > 1):
             raise ValueError(f"the answer to item {self.item!r} answers {twice} more than once")
         return self
+
+
+def claim_skip_answers_nothing(item: str, *, skipped: bool, answered: bool) -> None:
+    """Refuse a skip of a claim read's item that carries a verdict: a skip is an answer of its own, of nothing.
+
+    :param item: The item answered.
+    :param skipped: Whether the rater passed on it.
+    :param answered: Whether the answer gives a verdict.
+    :raises ValueError: ``skipped`` with ``answered``.
+    """
+    if skipped and answered:
+        raise ValueError(f"the answer to item {item!r} is skipped, so it carries no verdict")
 
 
 class ClaimItemRepeat(EvalDocumentModel, CoreShapeModel):

@@ -24,11 +24,13 @@ from threetears.evals.analysis.analyst.analyses import (
     SliceBy,
     breakdown,
     dominance,
+    refuse_a_sweep_range,
+    refuse_an_aspect_off_strata,
     sensitivity,
 )
 from threetears.evals.analysis.analyst.compare import COMPARE_PAGE, ArmsComparison
 from threetears.evals.analysis.analyst.compare import arms_compare as compared
-from threetears.evals.analysis.analyst.settle import SETTLE_PAGE, Assumed, Settle
+from threetears.evals.analysis.analyst.settle import SETTLE_PAGE, Assumed, Settle, refuse_lines_the_arms_cannot_take
 from threetears.evals.analysis.analyst.settle import settle_cases as settled
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.errors import RefusedInput, ValidationFailedError
@@ -297,5 +299,8 @@ __all__ = [
     "decision_sensitivity",
     "measure_breakdown",
     "options_dominance",
+    "refuse_a_sweep_range",
+    "refuse_an_aspect_off_strata",
+    "refuse_lines_the_arms_cannot_take",
     "settle_cases",
 ]

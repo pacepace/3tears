@@ -31,6 +31,8 @@ from threetears.evals.analysis.campaigns import (
     add_runs_to_campaign,
     create_campaign,
     list_campaigns,
+    refuse_a_campaign_of_no_aspect,
+    refuse_an_update_said_wrong,
     remove_runs_from_campaign,
     update_campaign,
 )
@@ -64,6 +66,7 @@ from threetears.evals.analysis.service import (
     record_campaign_call,
     record_arm_disposition,
     record_written_generation,
+    refuse_a_misnamed_maker,
     report_doc_report,
     running_analysis_attempt,
 )
@@ -1173,6 +1176,15 @@ def campaigns_list(
     )
 
 
+def refuse_a_definition_of_no_aspect(aspects: Sequence[object], aspects_from: Sequence[object]) -> None:
+    """Refuse a definition naming no aspect and adopting none: :func:`campaign_create`'s rule over its arguments
+    (:func:`~threetears.evals.analysis.create_campaign`), which ``campaign_create``'s parameters hold too.
+
+    :raises ValidationFailedError: Both are empty.
+    """
+    refuse_a_campaign_of_no_aspect(named=bool(aspects), adopted=bool(aspects_from))
+
+
 def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: str, *, created_by: str) -> CampaignLine:
     """Create a campaign over runs already in the scope, declared as it is created when the definition says so.
 
@@ -1198,6 +1210,29 @@ def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: st
         aspects_from=definition.aspects_from,
     )
     return _listed(host, campaign)
+
+
+def campaign_update_writes(changes: CampaignChanges) -> tuple[dict[str, Any], bool]:
+    """What an update of a campaign writes: each field the caller set but the exploratory flag and the control, a
+    null one left as stored; and whether it clears the control (``control_from_run_id`` set to null).
+
+    :param changes: The update.
+    :return: The fields, as :func:`~threetears.evals.analysis.update_campaign` takes them, and whether it clears.
+    """
+    written = changes.model_fields_set - {"exploratory", "control_from_run_id"}
+    updates = {name: value for name, value in changes.model_dump(include=written).items() if value is not None}
+    return updates, "control_from_run_id" in changes.model_fields_set and changes.control_from_run_id is None
+
+
+def refuse_an_unsayable_change(changes: CampaignChanges) -> None:
+    """Refuse an update its arguments alone show cannot be made: :func:`campaign_update`'s rule over them, which
+    ``campaign_update``'s parameters hold too.
+
+    :raises ValidationFailedError: Nothing to change; or two changes that exclude each other
+        (:func:`~threetears.evals.analysis.update_campaign`).
+    """
+    updates, clear_control = campaign_update_writes(changes)
+    refuse_an_update_said_wrong(updates, control_from_run_id=changes.control_from_run_id, clear_control=clear_control)
 
 
 def campaign_update(
@@ -1227,17 +1262,17 @@ def campaign_update(
     """
     if changes.name is not None:
         _refuse_long_name(changes.name)
-    written = changes.model_fields_set - {"exploratory", "control_from_run_id"}
+    updates, clear_control = campaign_update_writes(changes)
     campaign = update_campaign(
         host.storage,
         campaign_id,
         scope_id,
-        {name: value for name, value in changes.model_dump(include=written).items() if value is not None},
+        updates,
         updated_by=updated_by,
         profile=host.profile,
         exploratory=changes.exploratory,
         control_from_run_id=changes.control_from_run_id,
-        clear_control="control_from_run_id" in changes.model_fields_set and changes.control_from_run_id is None,
+        clear_control=clear_control,
     )
     return _listed(host, campaign)
 
@@ -1302,6 +1337,33 @@ class CampaignCallLine(EvalBaseModel):
     call: CampaignCall
 
 
+def refuse_a_misnamed_decider(
+    made_by: Maker | None,
+    person: str | None,
+    model: str | None,
+    on_behalf_of: str | None,
+    *,
+    what: Literal["call", "disposition"],
+) -> None:
+    """Refuse a decision that names someone it does not say made it: :func:`campaign_record`'s and
+    :func:`campaign_disposition`'s rule, which their actions' parameters hold too.
+
+    :param made_by: A person or a model; None says neither.
+    :param person: The person named.
+    :param model: The model named.
+    :param on_behalf_of: Whom a model is named as deciding for.
+    :param what: The decision, as the refusal words it.
+    :raises ValidationFailedError: ``person`` is named exactly when ``made_by`` is not ``person``; ``model`` exactly
+        when it is not ``model``; or ``on_behalf_of`` on what no model made.
+    """
+    if (made_by == "person") != (person is not None):
+        raise ValidationFailedError(
+            f"a person's {what} names the person, and only a person's {what} names one",
+            remedy=f"record a person's {what} with person=<who decided>, or a model's with model=<its id>",
+        )
+    refuse_a_misnamed_maker(made_by, model, on_behalf_of, what=what)
+
+
 def campaign_record(
     host: EvalHost,
     campaign_id: str,
@@ -1352,11 +1414,7 @@ def campaign_record(
     :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_campaign_call`.
     :raises ConflictError: The campaign changed while its readings were read.
     """
-    if (made_by == "person") != (person is not None):
-        raise ValidationFailedError(
-            "a person's call names the person, and only a person's call names one",
-            remedy="record a person's call with person=<who decided>, or a model's with model=<its id>",
-        )
+    refuse_a_misnamed_decider(made_by, person, model, on_behalf_of, what="call")
     if made_by == "person":
         assert person is not None
         called_by = attested_person(
@@ -1442,11 +1500,7 @@ def campaign_disposition(
     :raises ValidationFailedError: See :func:`~threetears.evals.analysis.service.record_arm_disposition`.
     :raises ConflictError: The campaign changed while its readings were read.
     """
-    if (made_by == "person") != (person is not None):
-        raise ValidationFailedError(
-            "a person's disposition names the person, and only a person's disposition names one",
-            remedy="record a person's disposition with person=<who decided>, or a model's with model=<its id>",
-        )
+    refuse_a_misnamed_decider(made_by, person, model, on_behalf_of, what="disposition")
     if made_by == "person":
         assert person is not None
         decided_by = attested_person(
@@ -2611,6 +2665,21 @@ def _claim_generation_slot(host: EvalHost, campaign_id: str, scope_id: str, atte
     )
 
 
+def refuse_sessions_on_a_page(format: ReportFormat, include_sessions: bool) -> None:
+    """Refuse transcripts asked of a form a person reads: :func:`report_read`'s rule, which ``report_read``'s parameters
+    hold too.
+
+    :raises ValidationFailedError: ``include_sessions`` with a form other than ``json``.
+    """
+    if include_sessions and format != "json":
+        raise ValidationFailedError(
+            f"include_sessions adds a report document's transcripts, which only the json form carries; a {format} "
+            "page is read by a person, and never holds a transcript",
+            remedy="ask for format='json' with include_sessions, or leave include_sessions off for the page",
+            parameters=("include_sessions", "format"),
+        )
+
+
 def report_read(
     host: EvalHost,
     campaign_id: str,
@@ -2682,12 +2751,7 @@ def report_read(
     :raises ValidationFailedError: ``include_sessions`` with a form other than ``json``; or the page refuses what it is
         laid out over, which no regeneration line stands in for.
     """
-    if include_sessions and format != "json":
-        raise ValidationFailedError(
-            f"include_sessions adds a report document's transcripts, which only the json form carries; a {format} "
-            "page is read by a person, and never holds a transcript",
-            remedy="ask for format='json' with include_sessions, or leave include_sessions off for the page",
-        )
+    refuse_sessions_on_a_page(format, include_sessions)
     with phase_logged("report_read", scope_id=scope_id, campaign_id=campaign_id):
         try:
             if report_doc_id is None:
@@ -2772,6 +2836,21 @@ class BarProposals(EvalBaseModel):
     window_size: int = 0
 
 
+def refuse_a_baseline_not_named_once(campaign_id: str | None, schedule: str | None) -> None:
+    """Refuse a proposal naming no baseline, or two: :func:`bars_propose`'s rule, which ``bars_propose``'s parameters
+    hold too.
+
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``schedule`` are named.
+    """
+    if (campaign_id is None) == (schedule is None):
+        raise ValidationFailedError(
+            "bars are proposed from a baseline campaign or from a schedule's window, and "
+            + ("neither was named" if campaign_id is None else "both were named"),
+            remedy="name exactly one of campaign_id and schedule",
+            parameters=("campaign_id", "schedule"),
+        )
+
+
 def bars_propose(
     host: EvalHost, campaign_id: str | None, scope_id: str, *, schedule: str | None = None
 ) -> BarProposals:
@@ -2797,17 +2876,13 @@ def bars_propose(
         measured no cell or more than one, or the schedule's window holds more than one arm (a baseline is one
         configuration under one rig); or the schedule names no behaviour for its bars or has no completed run.
     """
+    refuse_a_baseline_not_named_once(campaign_id, schedule)
     proposed: BaselineBarProposals
-    if campaign_id is not None and schedule is None:
+    if campaign_id is not None:
         proposed = propose_bars(host, campaign_id, scope_id=scope_id)
-    elif schedule is not None and campaign_id is None:
-        proposed = schedule_window_proposals(host, schedule, scope_id)
     else:
-        raise ValidationFailedError(
-            "bars are proposed from a baseline campaign or from a schedule's window, and "
-            + ("neither was named" if campaign_id is None else "both were named"),
-            remedy="name exactly one of campaign_id and schedule",
-        )
+        assert schedule is not None  # refuse_a_baseline_not_named_once: exactly one is named
+        proposed = schedule_window_proposals(host, schedule, scope_id)
     return BarProposals(
         campaign_id=proposed.campaign_id,
         behavior=proposed.behavior,
