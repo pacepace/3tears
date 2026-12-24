@@ -167,7 +167,7 @@ class TestEnvVarIdentityProvider:
         non-admin identity, not a total RBAC bypass. admin authority is
         granted only when the wirer passes is_admin=True explicitly."""
         target = uuid4()
-        monkeypatch.setenv("MCP_ADMIN_USER_ID", str(target))
+        monkeypatch.setenv("THREETEARS_MCP_ADMIN_USER_ID", str(target))
         assert (await EnvVarIdentityProvider().identify()).is_admin is False
         assert (await EnvVarIdentityProvider(principal_id=target).identify()).is_admin is False
 
@@ -182,7 +182,7 @@ class TestEnvVarIdentityProvider:
     async def test_env_var_provides_principal_id(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """env var carrying a UUID populates principal_id."""
         target = uuid4()
-        monkeypatch.setenv("MCP_ADMIN_USER_ID", str(target))
+        monkeypatch.setenv("THREETEARS_MCP_ADMIN_USER_ID", str(target))
         provider = EnvVarIdentityProvider()
         identity = await provider.identify()
         assert identity.principal_id == target
@@ -190,15 +190,15 @@ class TestEnvVarIdentityProvider:
     @pytest.mark.asyncio
     async def test_missing_env_var_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """no env var + no explicit principal_id raises a clear error."""
-        monkeypatch.delenv("MCP_ADMIN_USER_ID", raising=False)
+        monkeypatch.delenv("THREETEARS_MCP_ADMIN_USER_ID", raising=False)
         provider = EnvVarIdentityProvider()
-        with pytest.raises(RuntimeError, match="MCP_ADMIN_USER_ID"):
+        with pytest.raises(RuntimeError, match="THREETEARS_MCP_ADMIN_USER_ID"):
             await provider.identify()
 
     @pytest.mark.asyncio
     async def test_invalid_env_var_raises(self, monkeypatch: pytest.MonkeyPatch) -> None:
         """malformed env var value raises a UUID-parse error."""
-        monkeypatch.setenv("MCP_ADMIN_USER_ID", "not-a-uuid")
+        monkeypatch.setenv("THREETEARS_MCP_ADMIN_USER_ID", "not-a-uuid")
         provider = EnvVarIdentityProvider()
         with pytest.raises(RuntimeError, match="valid UUID"):
             await provider.identify()

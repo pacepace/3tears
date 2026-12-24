@@ -28,7 +28,7 @@ class InvalidationListenerConfig:
         ``_invalidation_listener_exemptions.txt``; ``None`` means "no
         exemptions file".
     :ivar mode_env_var: environment variable controlling strict vs report
-        mode. defaults to ``INVALIDATION_LISTENER_ENFORCEMENT_MODE``.
+        mode. defaults to ``THREETEARS_INVALIDATION_LISTENER_ENFORCEMENT_MODE``.
     :ivar minimum_live_registries: floor on how many L2-live registries the
         scan must find. **The most important knob here.** A reader that
         silently stopped matching -- a renamed constructor, a moved src root,
@@ -48,5 +48,5 @@ class InvalidationListenerConfig:
     minimum_live_registries: int
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "INVALIDATION_LISTENER_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_INVALIDATION_LISTENER_ENFORCEMENT_MODE"
     skip_basenames: frozenset[str] = field(default_factory=frozenset)

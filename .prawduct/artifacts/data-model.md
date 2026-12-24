@@ -236,7 +236,7 @@ The walker in `packages/core/src/threetears/core/data/migrations/enforcement.py`
 | M-4 | High | A multi-column primary key with no `UNIQUE` on the preserved id |
 | M-5 | High | `TRUNCATE TABLE` |
 
-Exemptions live in `packages/core/tests/enforcement/_migration_exemptions.txt`, each with a rationale. `MIGRATION_ENFORCEMENT_MODE` selects `report` or `strict` (`enforcement.py`).
+Exemptions live in `packages/core/tests/enforcement/_migration_exemptions.txt`, each with a rationale. `THREETEARS_MIGRATION_ENFORCEMENT_MODE` selects `report` or `strict` (`enforcement.py`).
 
 ## Access paths
 
@@ -328,7 +328,7 @@ memory-only rule is homed in `architecture.md` § Direction, the lockstep bound 
 1. The core README says writes "flow down (L1 -> L2 -> L3)" and also "L3 -> L1 -> L2". `save_entity`'s docstring supports L3 first. Is the first phrasing a stale description?
 2. Which migration scope owns `conversations` against the platform's `namespaces`? `conversations` registers as AGENT scope, while `namespaces` (ACL) is PLATFORM, and tools alter `namespaces` from an AGENT-scope-adjacent package. The cross-scope foreign key story is not written down in the files read.
 3. `docs/how-to-add-a-migration.md` cites `14-eng-ai-bot` hub files and `migrations-task-01-canonical-runner.md`, which now lives at `docs/done/migrations-task-01-canonical-runner.md`. Is the hub's runner builder the only place packages are wired?
-4. Several enforcement tests default to `report` mode (`MIGRATION_ENFORCEMENT_MODE`, `PARTITION_ENFORCEMENT_MODE`). Which mode CI runs is not stated in the files read.
+4. Several enforcement tests default to `report` mode (`THREETEARS_MIGRATION_ENFORCEMENT_MODE`, `THREETEARS_PARTITION_ENFORCEMENT_MODE`). Which mode CI runs is not stated in the files read.
 5. Expected row volumes and retention periods are not stated for any table except what `prune_audit_events` takes as a parameter.
 6. State-transition rules for wake fires, intentions and identity versions (who may move a row from which state) are in package code not read here. Only the state lists are cited.
 7. `docs/epoch-task-06-collection-generations-by-default.md` says stage 4 (flip the default so every collection carries a write generation) waits on a measurement. Which tables outside the access tables, knowledge and datasources are switched on is not confirmed.

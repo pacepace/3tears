@@ -12,9 +12,9 @@ set -euo pipefail
 # there is no filesystem equivalent to poll. Different question, different
 # mechanism; this one deliberately stays dependency-free.
 
-DISPLAY_NUM="${DISPLAY_NUM:-99}"
-SCREEN_GEOM="${SCREEN_GEOM:-1920x1080x24}"
-PORT="${PORT:-8088}"
+DISPLAY_NUM="${THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM:-99}"
+SCREEN_GEOM="${THREETEARS_SCRAPE_SIDECAR_SCREEN_GEOM:-1920x1080x24}"
+PORT="${THREETEARS_SCRAPE_SIDECAR_PORT:-8088}"
 
 export DISPLAY=":${DISPLAY_NUM}"
 
@@ -49,7 +49,7 @@ done
 # that already exist -- openbox adopts what is mapped when it starts, but Chromium has already
 # chosen its geometry by then.
 # `openbox-session` rather than `openbox`, because it runs the autostart file and plain openbox
-# does not. Everything the desktop needs -- the DPI that UI_SCALE turns into Xft.dpi, and the
+# does not. Everything the desktop needs -- the DPI that THREETEARS_SCRAPE_SIDECAR_UI_SCALE turns into Xft.dpi, and the
 # taskbar -- lives there instead of here.
 #
 # That placement is the fix, not a preference. Doing it in this script means racing Xvfb: the
@@ -91,7 +91,7 @@ wm_running || {
     exit 1
 }
 
-# BIND_HOST decides who can reach 8088, and it defaults to LOOPBACK.
+# THREETEARS_SCRAPE_SIDECAR_BIND_HOST decides who can reach 8088, and it defaults to LOOPBACK.
 #
 # This port mints session tokens and returns raw cookie jars from a human's solved
 # session, and it authenticates nobody by design -- deciding who should hold a token
@@ -107,7 +107,7 @@ wm_running || {
 # port unreachable even through a published port. A compose deployment must therefore
 # widen this deliberately, which is the point: the assumption becomes stated rather than
 # inherited. See `docker-compose.yml`, which sets it and says why.
-BIND_HOST="${BIND_HOST:-127.0.0.1}"
+BIND_HOST="${THREETEARS_SCRAPE_SIDECAR_BIND_HOST:-127.0.0.1}"
 
 echo "[entrypoint] starting nodriver sidecar on ${BIND_HOST}:${PORT}"
 exec uvicorn main:app --host "${BIND_HOST}" --port "${PORT}"

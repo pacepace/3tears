@@ -144,6 +144,12 @@ class InMemoryDocumentStore:
         self._layers: tuple[_Layer, ...] = ()
         self._fresh: _Layer = MappingProxyType({})
         self._count = 0
+        # An index of the live documents by (scope, doc_type): each bucket maps a key to the place it took in the
+        # store's insertion order, and lists its keys in that order. Kept by _put alone, the one door every write and
+        # delete goes through, so a typed read walks its own bucket and never every document.
+        self._by_type: dict[tuple[str, Any], dict[_Key, int]] = {}
+        self._place: dict[_Key, int] = {}
+        self._places = itertools.count(1)
         # The documents as one read-only view, built on the first read after a write.
         self._view: _DocumentsView | None = None
         self._etag_counter = itertools.count(1)
@@ -181,7 +187,8 @@ class InMemoryDocumentStore:
 
         :raises RuntimeError: The write would hold more than :data:`_MAX_DOCUMENTS`.
         """
-        live = self._entry(key) is not None
+        held = self._entry(key)
+        live = held is not None
         if document is not None and not live and self._count >= _MAX_DOCUMENTS:
             raise RuntimeError(
                 f"an in-memory store holds at most {_MAX_DOCUMENTS} documents, and this write would hold more: "
@@ -191,6 +198,7 @@ class InMemoryDocumentStore:
             entry = _Entry(None, None, placed=True)
         else:
             entry = _Entry(document, f"etag-{next(self._etag_counter)}", placed=not live)
+        self._reindex(key, held.document if held is not None else None, document)
         self._fresh = _merged(self._fresh, MappingProxyType({key: entry}), bottom=False)
         self._count += (1 if document is not None else -1) if live != (document is not None) else 0
         self._view = None
@@ -200,15 +208,38 @@ class InMemoryDocumentStore:
                 layers = (*layers[:-2], _merged(layers[-2], layers[-1], bottom=len(layers) == 2))
             self._layers, self._fresh = layers, MappingProxyType({})
 
+    def _reindex(self, key: _Key, before: dict[str, Any] | None, after: dict[str, Any] | None) -> None:
+        """Move ``key`` in the type index from the bucket of its ``before`` document to that of its ``after`` one
+        (``None``: no such document), keeping each bucket in insertion order: a document replaced keeps its place, one
+        written anew (or after a deletion) takes the last."""
+        scope = key[0]
+        old = (scope, before.get("doc_type")) if before is not None else None
+        new = (scope, after.get("doc_type")) if after is not None else None
+        if old == new:
+            return
+        if old is not None:
+            bucket = self._by_type[old]
+            del bucket[key]
+            if not bucket:
+                del self._by_type[old]
+        if new is None:
+            del self._place[key]
+            return
+        kept = key in self._place
+        placed = self._place.setdefault(key, next(self._places))
+        bucket = self._by_type.setdefault(new, {})
+        bucket[key] = placed
+        if kept and len(bucket) > 1:
+            # A document that kept its place while changing type: rare, and the bucket is put back in order. A new
+            # place is always the last, so every other write appends in order without a look at the bucket.
+            self._by_type[new] = dict(sorted(bucket.items(), key=lambda item: item[1]))
+
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
         """Return one document by id within a scope, or ``None`` if absent.
 
         :param doc_id: The document's own id.
-        :ptype doc_id: str
         :param scope_id: The scope it lives in.
-        :ptype scope_id: str
         :return: A copy of the stored document, or ``None``.
-        :rtype: dict[str, Any] | None
         """
         with self._lock:
             entry = self._entry((scope_id, doc_id))
@@ -218,11 +249,8 @@ class InMemoryDocumentStore:
         """Return one document plus the token a conditional write must present.
 
         :param doc_id: The document's own id.
-        :ptype doc_id: str
         :param scope_id: The scope it lives in.
-        :ptype scope_id: str
         :return: ``(document, etag)``, or ``(None, None)`` when there is no such document.
-        :rtype: tuple[dict[str, Any] | None, str | None]
         """
         key = (scope_id, doc_id)
         with self._lock:
@@ -243,17 +271,11 @@ class InMemoryDocumentStore:
         """Return the documents of one type whose ids are in ``doc_ids``, within a scope.
 
         :param doc_type: The discriminator every returned document carries.
-        :ptype doc_type: str
         :param doc_ids: The ids to fetch; an absent one is skipped, and one named twice is returned once.
-        :ptype doc_ids: Sequence[str]
         :param scope_id: The scope to read.
-        :ptype scope_id: str
         :param exclude: Dotted paths left out of every returned document.
-        :ptype exclude: Sequence[str]
         :param keep: When given, the only top-level fields each returned document carries.
-        :ptype keep: Sequence[str]
         :return: The matching documents, projected as asked.
-        :rtype: list[dict[str, Any]]
         :raises ValueError: Both ``exclude`` and ``keep`` were given.
         """
         if exclude and keep:
@@ -291,26 +313,16 @@ class InMemoryDocumentStore:
         that order (:func:`~threetears.evals.schema.store_port.order_and_page`).
 
         :param doc_type: The discriminator to select on.
-        :ptype doc_type: str
         :param scope_id: The scope to read.
-        :ptype scope_id: str
         :param order_by: The field to sort by, or ``None`` for insertion order.
-        :ptype order_by: str | None
         :param descending: Sort direction when ``order_by`` is given.
-        :ptype descending: bool
         :param limit: Maximum documents to return; ``None`` is unbounded.
-        :ptype limit: int | None
         :param after: The last document of the page before, as ``(its order_by value, its id)``; ``None`` reads from
             the start. Only with ``order_by``.
-        :ptype after: tuple[Any, str] | None
         :param exclude: Dotted paths left out of every returned document.
-        :ptype exclude: Sequence[str]
         :param field_in: Field-membership predicates: field → the values it may equal.
-        :ptype field_in: Mapping[str, Sequence[Any]] | None
         :param **field_eq: Field-equality predicates.
-        :ptype field_eq: Any
         :return: The matching documents.
-        :rtype: list[dict[str, Any]]
         :raises ValueError: A field is named in both ``field_in`` and ``field_eq``, or ``after`` is given without
             ``order_by``.
         :raises TypeError: A ``field_in`` entry is a string rather than a sequence of values, or holds a value that is
@@ -328,7 +340,8 @@ class InMemoryDocumentStore:
     def _matching(
         self, doc_type: str, scope_id: str, field_in: Mapping[str, Sequence[Any]] | None, field_eq: Mapping[str, Any]
     ) -> list[dict[str, Any]]:
-        """The documents a typed read selects, in insertion order: one pass over the stored documents.
+        """The documents a typed read selects, in insertion order: one pass over the ``(scope, doc_type)`` bucket of the
+        type index, never over every stored document.
 
         Each is a shallow copy taken under the lock, so a caller changing a row never reaches the stored document; a
         write stores a new document rather than changing one, and nested values are never changed in place, so sharing
@@ -341,12 +354,12 @@ class InMemoryDocumentStore:
         if any(not values for values in members.values()):
             return []
         with self._lock:
+            held = (self._entry((scope_id, doc_id)) for doc_id in self.iter_by_doc_type(doc_type, scope_id))
             return [
                 dict(document)
-                for (scope, _), document in self.documents.items()
-                if scope == scope_id
-                and document.get("doc_type") == doc_type
-                and all(_stored_equal(document.get(field), value) for field, value in field_eq.items())
+                for entry in held
+                if entry is not None and (document := entry.document) is not None
+                if all(_stored_equal(document.get(field), value) for field, value in field_eq.items())
                 and all(
                     any(_stored_equal(document.get(field), value) for value in values)
                     for field, values in members.items()
@@ -369,19 +382,12 @@ class InMemoryDocumentStore:
         and copied as it is yielded. See :meth:`~threetears.evals.schema.ResultReadings.iter_narrowed`.
 
         :param doc_type: The discriminator to select on.
-        :ptype doc_type: str
         :param scope_id: The scope to read.
-        :ptype scope_id: str
         :param exclude: Dotted paths left out of every row.
-        :ptype exclude: Sequence[str]
         :param exclude_in_items: List-field path → dotted paths left out of each object item of that list.
-        :ptype exclude_in_items: Mapping[str, Sequence[str]]
         :param field_in: Field-membership predicates: field → the values it may equal.
-        :ptype field_in: Mapping[str, Sequence[Any]] | None
         :param **field_eq: Field-equality predicates.
-        :ptype field_eq: Any
         :return: The narrowed rows, in insertion order.
-        :rtype: Iterator[dict[str, Any]]
         :raises ValueError: A field is named in both ``field_in`` and ``field_eq``.
         :raises TypeError: A ``field_in`` entry is a string rather than a sequence of values, or holds a value that is
             not a scalar.
@@ -407,22 +413,14 @@ class InMemoryDocumentStore:
         :meth:`~threetears.evals.schema.ResultReadings.grouped` for the measures and their refusals.
 
         :param doc_type: The discriminator to select on.
-        :ptype doc_type: str
         :param scope_id: The scope to read.
-        :ptype scope_id: str
         :param by: Dotted paths to group by.
-        :ptype by: Sequence[str]
         :param measures: Measure name → the measure.
-        :ptype measures: Mapping[str, GroupMeasure]
         :param exclude_in_items: List-field path → dotted paths left out of each object item of that list, in every
             row before it is folded.
-        :ptype exclude_in_items: Mapping[str, Sequence[str]]
         :param field_in: Field-membership predicates: field → the values it may equal.
-        :ptype field_in: Mapping[str, Sequence[Any]] | None
         :param **field_eq: Field-equality predicates.
-        :ptype field_eq: Any
         :return: One dict per group, in the order each group was first seen.
-        :rtype: list[dict[str, Any]]
         :raises ValueError: The grouping is refused, or a field is named in both ``field_in`` and ``field_eq``.
         :raises TypeError: A measure met a value its kind refuses, a ``by`` value is an object or a list, or a
             predicate is refused.
@@ -439,31 +437,21 @@ class InMemoryDocumentStore:
         """Yield the id of every document of one type within a scope.
 
         :param doc_type: The discriminator to sweep.
-        :ptype doc_type: str
         :param scope_id: The scope to sweep.
-        :ptype scope_id: str
         :yield: Document ids, from a snapshot taken when iteration starts, so deleting each as it is
             yielded is safe.
-        :rtype: Iterator[str]
         """
         with self._lock:
-            ids = [
-                doc_id
-                for (scope, doc_id), document in self.documents.items()
-                if scope == scope_id and document.get("doc_type") == doc_type
-            ]
+            ids = [doc_id for _, doc_id in self._by_type.get((scope_id, doc_type), ())]
         yield from ids
 
     def upsert(self, document: dict[str, Any], *, if_match: str | None = None, create_only: bool = False) -> None:
         """Write a document under the scope and id it carries, creating or replacing it.
 
         :param document: The document to store; it supplies its own ``scope_id`` and ``id``.
-        :ptype document: dict[str, Any]
         :param if_match: A token from :meth:`get_with_etag`; when given, the write lands only if the
             stored document still carries it.
-        :ptype if_match: str | None
         :param create_only: When True, the write lands only if nothing is stored under its scope and id.
-        :ptype create_only: bool
         :raises StoreConflict: ``if_match`` was given and the stored document no longer carries it,
             or is gone; or ``create_only`` was set and a document is stored there.
         :raises ValueError: Both ``if_match`` and ``create_only`` were given.
@@ -487,13 +475,9 @@ class InMemoryDocumentStore:
         """Set top-level fields on one stored document, leaving every other field as stored.
 
         :param doc_id: The document's own id.
-        :ptype doc_id: str
         :param scope_id: The scope it lives in.
-        :ptype scope_id: str
         :param fields: Top-level fields and their new values.
-        :ptype fields: dict[str, Any]
         :return: ``True`` when the document was written; ``False`` when there is no such document.
-        :rtype: bool
         :raises ValueError: ``fields`` is empty or names a field that locates the document.
         """
         if not fields:
@@ -513,11 +497,8 @@ class InMemoryDocumentStore:
         """Delete one document by id within a scope.
 
         :param doc_id: The document's own id.
-        :ptype doc_id: str
         :param scope_id: The scope it lives in.
-        :ptype scope_id: str
         :return: ``True`` when a document was deleted, ``False`` when there was none.
-        :rtype: bool
         """
         key = (scope_id, doc_id)
         with self._lock:

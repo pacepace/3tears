@@ -1,0 +1,43 @@
+{
+  "collected_by": "agent:test",
+  "criterion_fingerprint": "f655f5488d89ca1e1db2c58427f73fe476c19f43207ffdf25ac7f6f0b769cb04",
+  "doc_type": "unit_rating",
+  "id": "unit-rating:0d6cb7bcc86cfcebe91018719edcc2eb0ba8b458638d76c9860960935d3ff5e8",
+  "output_fingerprint": "6ff13292101796f201ae963f52ee498ef5393ef925dd398264e44787db14f549",
+  "rated": {
+    "criterion": {
+      "axis": "capability",
+      "description": "The answer says when the ferry asked about leaves.",
+      "judge": null,
+      "name": "ferry.answers_the_question",
+      "scale": "pass_fail",
+      "scoring_guide": {}
+    },
+    "dim": "ferry.answers_the_question",
+    "evidence": {
+      "artifact": "[question=When is the last ferry?]\nThe last ferry leaves at 22:10.",
+      "case_material": "the summer timetable: first 06:40, last 22:10\n\nResearch: the 22:10 is a night boat.",
+      "subject": null
+    },
+    "goal_outcomes": [],
+    "intent": "Answer timetable questions.",
+    "judged_artifact": "document",
+    "scale": "pass_fail",
+    "variation": {}
+  },
+  "rated_at": "2026-07-20T00:00:00.000001+00:00",
+  "rated_withheld": null,
+  "rater": "host",
+  "rater_kind": "person",
+  "reason": "it says when",
+  "result_id": "r-1",
+  "rubric_dim": "ferry.answers_the_question",
+  "run_id": "run-1",
+  "scale": "pass_fail",
+  "schema_minor": 19,
+  "schema_version": 17,
+  "scope_id": "uni-1",
+  "score": 1,
+  "source": "label_queue:c-1",
+  "unit": 2
+}

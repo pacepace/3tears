@@ -67,7 +67,7 @@ class UnderscoreAccessConfig:
     :ivar exemptions_path: path to ``_underscore_exemptions.txt``;
         ``None`` means "no exemptions file" (used by tests).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``UNDERSCORE_AUDIT_MODE`` to match
+        report mode. defaults to ``THREETEARS_UNDERSCORE_AUDIT_MODE`` to match
         the canonical convention.
     :ivar skip_basenames: file basenames where shape C (missing
         ``__all__``) does not apply. defaults to the canonical set
@@ -88,7 +88,7 @@ class UnderscoreAccessConfig:
     scan_roots: tuple[Path, ...] | None = None
     inheritance_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "UNDERSCORE_AUDIT_MODE"
+    mode_env_var: str = "THREETEARS_UNDERSCORE_AUDIT_MODE"
     skip_basenames: frozenset[str] = field(default_factory=lambda: _DEFAULT_SKIP_BASENAMES)
     enable_shape_b_ruff: bool = True
     test_roots: tuple[Path, ...] | None = None

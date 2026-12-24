@@ -23,7 +23,7 @@ direction shows up as a test failure anywhere else, which is why they are enforc
     walker covers the way around that: constructing :class:`JsResource` directly, or reintroducing a
     default. A new bucket must be a decision about both, not an inheritance of somebody else's.
 
-Mode via ``KV_GRANT_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling guards.
+Mode via ``THREETEARS_KV_GRANT_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling guards.
 Exemptions live in ``_kv_grant_exemptions.txt`` and require a specific ``# rationale:`` line.
 Each file's bucket declarations are kept in the gitignored scan cache by its bytes (``file_facts``).
 """
@@ -53,7 +53,7 @@ from threetears.enforcement.common.scan_cache import facts_root, file_facts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EXEMPTIONS_PATH = _REPO_ROOT / "tests" / "enforcement" / "_kv_grant_exemptions.txt"
-_MODE_ENV_VAR = "KV_GRANT_ENFORCEMENT_MODE"
+_MODE_ENV_VAR = "THREETEARS_KV_GRANT_ENFORCEMENT_MODE"
 
 _DECLARE_CATEGORY = "kv_grant.declare_outside_the_declarer"
 _UNSCOPED_SHARED_CATEGORY = "kv_grant.shared_bucket_granted_unscoped"

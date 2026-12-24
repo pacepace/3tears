@@ -4,9 +4,12 @@
 dict, and takes no middleware, transport or HTTP client from its caller. The SDK's client does
 take ``middleware=`` (public: ``anthropic.Middleware``), which is the hook a model needs to see each
 HTTP attempt's response inside the SDK's retry loop -- the key pool's unretried mode, which stops
-the SDK retrying a response that is the key's (``providers/_key_errors_unretried.py``). This module is the only place in ``threetears.models``
-that names a ``langchain-anthropic`` member with a leading underscore: it overrides
-``_client_params`` to add the model's ``sdk_middleware``, and nothing else.
+the SDK retrying a response that is the key's (``providers/_key_errors_unretried.py``), and the request negotiation's
+middleware (``providers/_request_negotiation.py``). This module is the only place in ``threetears.models`` that names a
+``langchain-anthropic`` member with a leading underscore: it overrides ``_client_params`` to add the model's
+``sdk_middleware``, and ``_get_request_payload`` to send the model's own output cap when its caller named none (the
+one place a request's own ``max_tokens``, bound or passed per call, is told from the one ``ChatAnthropic`` defaulted),
+and nothing else.
 
 **Verified against langchain-anthropic 1.7.5 and anthropic 1.12.1** (``chat_models.py``:
 ``_client_params``, ``_client`` and ``_async_client``, which spread ``_client_params`` into
@@ -21,6 +24,7 @@ that overrides or ``super()``-reads a third-party private member, which ruff's S
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from functools import cached_property
 from typing import Any
 
@@ -37,9 +41,12 @@ class SdkMiddlewareChatAnthropic(ChatAnthropic):
         run on every HTTP attempt, in order; each must implement both ``handle`` and ``handle_async``,
         since one list reaches both clients. Empty, the clients are built exactly as
         ``ChatAnthropic`` builds them.
+    :ivar output_cap: For a model built with no ``max_tokens``: what the model's own cap is now, read at each request
+        a caller named none for; ``None`` leaves ``ChatAnthropic``'s value.
     """
 
     sdk_middleware: list[Any] = Field(default_factory=list, exclude=True)
+    output_cap: Callable[[], int | None] | None = Field(default=None, exclude=True)
 
     @cached_property
     def _client_params(self) -> dict[str, Any]:
@@ -52,3 +59,26 @@ class SdkMiddlewareChatAnthropic(ChatAnthropic):
         if self.sdk_middleware:
             params["middleware"] = list(self.sdk_middleware)
         return params
+
+    def _get_request_payload(self, input_: Any, *, stop: list[str] | None = None, **kwargs: Any) -> dict[str, Any]:
+        """``ChatAnthropic``'s request body, its ``max_tokens`` the model's own cap when nobody named one.
+
+        A ``max_tokens`` the model was built with, bound, or passed with the call is the caller's and is kept;
+        :attr:`output_cap` is set only on a model built with none, which ``ChatAnthropic`` defaulted (4,096 for a
+        model it has no profile of).
+
+        :param input_: the request's input
+        :ptype input_: Any
+        :param stop: passthrough
+        :ptype stop: list[str] | None
+        :param kwargs: passthrough, a per-call ``max_tokens`` included
+        :ptype kwargs: Any
+        :return: the request body
+        :rtype: dict[str, Any]
+        """
+        payload: dict[str, Any] = super()._get_request_payload(input_, stop=stop, **kwargs)
+        if self.output_cap is not None and kwargs.get("max_tokens") is None:
+            cap = self.output_cap()
+            if cap is not None:
+                payload["max_tokens"] = cap
+        return payload

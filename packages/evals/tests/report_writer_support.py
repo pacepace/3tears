@@ -68,7 +68,7 @@ DOC: Final[dict[str, Any]] = converted_doc("prototype3/kairo")
 
 #: The rubric's items as ``editor.md`` names them, in order.
 RUBRIC: Final = (
-    "First screen",
+    "Most important takeaway",
     "Coherent story",
     "Honest emphasis",
     "Sound elision",
@@ -248,13 +248,18 @@ def submitted(doc: Mapping[str, Any] = DOC) -> TurnText:
 
 
 def answer(
-    scores: Sequence[int] = (2, 2, 2, 2, 2, 1, 2), findings: Sequence[Mapping[str, str]] = (), **extra: Any
+    scores: Sequence[int] = (2, 2, 2, 2, 2, 1, 2),
+    findings: Sequence[Mapping[str, str]] = (),
+    *,
+    names: Sequence[str] = RUBRIC,
+    **extra: Any,
 ) -> dict[str, Any]:
-    """An editor's review as JSON: the seven items scored, and the findings."""
+    """An editor's review as JSON: the seven items scored, each named as ``names`` (the editor text's own rubric; the
+    shipped one by default), and the findings."""
     return {
         "items": [
             {"n": n, "name": name, "score": score, "reason": f"item {n} reads so"}
-            for n, (name, score) in enumerate(zip(RUBRIC, scores, strict=True), start=1)
+            for n, (name, score) in enumerate(zip(names, scores, strict=True), start=1)
         ],
         "findings": list(findings),
         **extra,
@@ -262,10 +267,15 @@ def answer(
 
 
 def review(
-    scores: Sequence[int] = (2, 2, 2, 2, 2, 1, 2), findings: Sequence[Mapping[str, str]] = (), **extra: Any
+    scores: Sequence[int] = (2, 2, 2, 2, 2, 1, 2),
+    findings: Sequence[Mapping[str, str]] = (),
+    *,
+    names: Sequence[str] = RUBRIC,
+    **extra: Any,
 ) -> TurnText:
-    """An editor's final message: a line of prose, then its review as one fenced JSON object."""
-    return TurnText(f"My review.\n```json\n{json.dumps(answer(scores, findings, **extra))}\n```")
+    """An editor's final message: a line of prose, then its review as one fenced JSON object, its items named as
+    ``names``."""
+    return TurnText(f"My review.\n```json\n{json.dumps(answer(scores, findings, names=names, **extra))}\n```")
 
 
 async def written(

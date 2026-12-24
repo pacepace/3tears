@@ -33,8 +33,8 @@ check (c) DELEGATES to the shared, already-proven ``find_wrapper_classes`` walke
 guard enforces). checks (a) and (b) are small AST walkers local to this module, scoped
 to STORED fields (a long-lived bespoke buffer / client), not one-shot ephemeral usage.
 
-mode via ``REUSE_ENFORCEMENT_MODE`` (default ``strict``), mirroring
-``CACHE_ENFORCEMENT_MODE``. exemptions live in ``_no_bespoke_reuse_exemptions.txt`` and
+mode via ``THREETEARS_REUSE_ENFORCEMENT_MODE`` (default ``strict``), mirroring
+``THREETEARS_CACHE_ENFORCEMENT_MODE``. exemptions live in ``_no_bespoke_reuse_exemptions.txt`` and
 require a specific ``# rationale:`` line. the sanctioned reuse targets are allowlisted in
 the walkers themselves — they are the components bespoke code should reuse.
 
@@ -69,7 +69,7 @@ from threetears.enforcement.common.scan_cache import file_facts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EXEMPTIONS_PATH = _REPO_ROOT / "tests" / "enforcement" / "_no_bespoke_reuse_exemptions.txt"
-_MODE_ENV_VAR = "REUSE_ENFORCEMENT_MODE"
+_MODE_ENV_VAR = "THREETEARS_REUSE_ENFORCEMENT_MODE"
 
 _FLUSH_LOOP_CATEGORY = "reuse.bespoke_flush_loop"
 _HTTPX_CLIENT_CATEGORY = "reuse.bespoke_httpx_client"

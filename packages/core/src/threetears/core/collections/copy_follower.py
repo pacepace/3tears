@@ -1120,11 +1120,14 @@ class _WaitedReach:
     :ivar prefixes: the key prefixes it clears, as text
     :ivar keys: one row a key, its key columns' values as text (``key_text``), named as the key
     :ivar heard: the keys as the batch heard at the wait's epoch (:func:`_heard_batch`), built in the worker process
+    :ivar scopes: the states the heard keys name, found in the worker process for a file of :data:`INLINE_KEYS` keys or
+        more of a table named by file (:meth:`_named_by_file`); None when not found ahead (:meth:`_hear` finds them)
     """
 
     prefixes: tuple[dict[str, str], ...]
     keys: Any
     heard: Any
+    scopes: tuple[str, ...] | None = None
 
 
 def _waited_reach(path: Any, table: str) -> tuple[tuple[dict[str, str], ...], Any]:
@@ -9670,7 +9673,16 @@ class CopyFollower:
         # the keys spelled as the batch heard in the worker process: on the loop a 200,000-key file held one turn
         # 11.1 ms (the pool host brooks-14th-mbp, 2026-11-25)
         [heard] = await self._heard_batches(self._tables[table], [(keys, wait.epoch)])
-        return _WaitedReach(prefixes=prefixes, keys=keys, heard=heard), wait.why
+        # the states those keys name, found in the worker process as a keys message's are (:meth:`_named_ahead`): on
+        # the loop the states of a 200,000-key file held one turn 9.5 ms of the 10 ms bar (the pool host brooks-nas,
+        # 2026-12-24)
+        scopes: tuple[str, ...] | None = None
+        if heard.num_rows >= INLINE_KEYS and self._named_by_file(table):
+            followed = self._tables[table]
+            assert followed.scope is not None and followed.scope_in_key is not None  # noqa: S101 -- _named_by_file's
+            blob = await asyncio.to_thread(_column_ipc, [heard], followed.key[followed.scope_in_key])
+            scopes = tuple(await self._workers.run(heard_scopes_job, followed.scope[1], blob))
+        return _WaitedReach(prefixes=prefixes, keys=keys, heard=heard, scopes=scopes), wait.why
 
     async def _ask(self, table: str, wait: _FileWait) -> str:
         """ask the writer once to recreate a waited-for file; counted by outcome.
@@ -9723,7 +9735,14 @@ class CopyFollower:
         if reach.prefixes:
             self._clear_heard(table, wait.epoch, reach.prefixes)
         # the file's own keys: what the wait was for, never counted as held past it; the file's version kept with them
-        self._hear(table, reach.heard, held=False, epoch=wait.epoch, version=delta_file_version(wait.file))
+        self._hear(
+            table,
+            reach.heard,
+            held=False,
+            epoch=wait.epoch,
+            scopes=reach.scopes,
+            version=delta_file_version(wait.file),
+        )
 
     def _file_read(self, table: str, name: str, *, why: str) -> None:
         """a waited-for file reads (its reach heard first, :meth:`_hear_file`), or a full now holds its epoch: it is no

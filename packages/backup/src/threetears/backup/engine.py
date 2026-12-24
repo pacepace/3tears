@@ -10,18 +10,18 @@ gated on ``config.allow_delete``.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from datetime import UTC, datetime
 from uuid import uuid7
 
 from threetears.interfaces.media import ObjectStore
-from threetears.object_store import EncryptedObjectStore
 from threetears.observe import get_logger
 
 from threetears.backup.config import BackupConfig
 from threetears.backup.drivers import DbDumpDriver
 from threetears.backup.gzip import gunzip_stream, gzip_stream
 from threetears.backup.retention import BackupRecord, GfsRetention, RetentionDecision
+from threetears.backup.store import EngineStore
 
 __all__ = ["BackupEngine", "DeleteNotAllowedError"]
 
@@ -57,6 +57,8 @@ class BackupEngine:
     :param store: the backend :class:`ObjectStore` (S3, filesystem, …); wrapped in encryption here.
     :param driver: the :class:`DbDumpDriver` for the target database.
     :param env: environment for the dump/restore subprocess (e.g. ``PGPASSWORD``).
+    :param owns_store: whether :meth:`aclose` closes ``store``. ``False`` (the default) leaves it to the caller that
+        made it, as every resource handed to a 3tears class is; ``True`` hands it to the engine, which closes it once.
     """
 
     def __init__(
@@ -66,14 +68,24 @@ class BackupEngine:
         driver: DbDumpDriver,
         *,
         env: Mapping[str, str] | None = None,
+        owns_store: bool = False,
     ) -> None:
         self._config = config
         self._driver = driver
         self._env = env
         # encrypt by construction: everything written/read goes through the AEAD wrapper.
-        self._store: ObjectStore = EncryptedObjectStore(
-            store, config.passphrase, scrypt_n=config.encryption_work_factor
-        )
+        self._store = EngineStore(store, config, owns_store=owns_store, engine="BackupEngine")
+
+    async def aclose(self) -> None:
+        """Close the engine: every later call raises :class:`~threetears.backup.store.EngineClosedError`.
+
+        The store is closed too when the engine owns it (``owns_store=True``), once; a second call closes nothing.
+        Closing an ``S3ObjectStore`` closes its aiobotocore client and the aiohttp session under it.
+
+        :return: nothing
+        :rtype: None
+        """
+        await self._store.aclose()
 
     def _key_for(self, when: datetime) -> str:
         """The object key a new backup taken at ``when`` is written under.
@@ -135,23 +147,50 @@ class BackupEngine:
         records.sort(key=lambda r: r.created_at, reverse=True)
         return records
 
-    async def plan_retention(self) -> RetentionDecision:
-        """Compute (without deleting) which backups GFS retention would keep vs prune."""
+    async def plan_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Compute (without deleting) which backups GFS retention would keep vs prune.
+
+        :param eligible: the keys of the backups retention may judge -- the ones that passed restore
+            verification -- or ``None`` to judge every listed backup. A listed backup not named here
+            holds no slot and is reported in ``not_judged``, never in ``delete``; a key naming no
+            listed backup is ignored. The listing cannot tell a backup that restores from one that
+            does not, so without this a run of failed nights can push the restorable ones out.
+        :ptype eligible: Collection[str] | None
+        :return: the decision: ``keep`` and ``delete`` over the judged backups, ``not_judged`` the rest
+        :rtype: RetentionDecision
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
+        """
         records = await self.list_backups()
-        return GfsRetention.from_config(self._config).select(records)
+        return GfsRetention.from_config(self._config).select(records, eligible=eligible)
 
-    async def apply_retention(self) -> RetentionDecision:
-        """Prune backups outside the GFS policy. Requires ``allow_delete``.
+    async def apply_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Prune the judged backups outside the GFS policy. Requires ``allow_delete``.
 
+        Only ``decision.delete`` is deleted. A backup in ``not_judged`` (listed, not in ``eligible``)
+        is never deleted here: removing a backup that failed verification is the caller's own
+        :meth:`delete_backup`.
+
+        :param eligible: as :meth:`plan_retention` takes it; ``None`` judges every listed backup
+        :ptype eligible: Collection[str] | None
+        :return: the decision that was applied
+        :rtype: RetentionDecision
         :raises DeleteNotAllowedError: when ``config.allow_delete`` is False.
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
         """
         if not self._config.allow_delete:
             raise DeleteNotAllowedError("retention prune requires config.allow_delete=True")
-        decision = await self.plan_retention()
+        decision = await self.plan_retention(eligible=eligible)
         if decision.delete:
             await self._store.delete_many([r.key for r in decision.delete])
         log.info(
-            "retention pruned", extra={"extra_data": {"deleted": len(decision.delete), "kept": len(decision.keep)}}
+            "retention pruned",
+            extra={
+                "extra_data": {
+                    "deleted": len(decision.delete),
+                    "kept": len(decision.keep),
+                    "not_judged": len(decision.not_judged),
+                }
+            },
         )
         return decision
 

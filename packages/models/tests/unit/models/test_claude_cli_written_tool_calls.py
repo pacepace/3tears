@@ -89,7 +89,8 @@ async def test_astream_holds_the_markup_and_hands_the_call_back_on_the_last_chun
 
     _assert_promoted(total)
     texts = [chunk.content for chunk in chunks if chunk.content]
-    assert texts == ["Let me work that out.\n\n"]
+    # the prose as the finished reply has it: the blank line before the cut markup was the markup's
+    assert texts == ["Let me work that out."]
     # the call rides the last chunk, as a call the model made does
     assert chunks[-1].chunk_position == "last"
     assert [fragment["name"] for fragment in chunks[-1].tool_call_chunks] == ["threetears.calculator"]
@@ -129,4 +130,4 @@ async def test_astream_holds_a_bracketed_call_copied_from_the_history_and_hands_
     for chunk in chunks[1:]:
         total = total + chunk
     _assert_promoted(total)
-    assert [chunk.content for chunk in chunks if chunk.content] == ["Let me work that out.\n\n"]
+    assert [chunk.content for chunk in chunks if chunk.content] == ["Let me work that out."]

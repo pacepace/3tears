@@ -4,10 +4,13 @@ answer."""
 
 from __future__ import annotations
 
+import gc
 import json
 import threading
 import time
 import uuid
+import warnings
+import weakref
 from datetime import datetime
 from pathlib import Path
 from typing import Any, ClassVar
@@ -304,3 +307,25 @@ class TestAnEvictionIsAMiss:
         assert wrong == []
         assert _held(backend, "lru_cached", keys[:100]) == []
         backend.reset()
+
+
+class TestTheThreadHoldsNoStore:
+    def test_a_dropped_store_is_freed_without_a_later_hand_off(self, tmp_path: Path) -> None:
+        """Flips if the ledger's thread keeps the last hand-off it settled (and the store it names) alive while it
+        waits for the next one: a store its owner dropped would stay open until some other store wrote, or until
+        the next measure (pacepace/3tears#1640)."""
+        ledger = L1Ledger(1 << 20)
+        backend = SQLiteBackend(db_name=f"lru_{uuid.uuid4().hex[:8]}", directory=tmp_path, budget=ledger)
+        backend.initialize(_metadata())
+        _fill(backend, "lru_cached", ["a"])
+        dropped = weakref.ref(backend)
+        deadline = time.monotonic() + 5.0
+        with warnings.catch_warnings():
+            # a dropped, unreset store's connection closes when it is freed: at the del itself once nothing else holds it
+            warnings.simplefilter("ignore", ResourceWarning)
+            del backend
+            while dropped() is not None and time.monotonic() < deadline:
+                time.sleep(0.05)
+                gc.collect()
+
+        assert dropped() is None, "the ledger's thread still holds the dropped store"

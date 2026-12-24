@@ -61,7 +61,9 @@ _INBOX = "_INBOX_refusal_live"
 _POD = "pod-a"
 _GENERATION = "g-7"
 _QUERY_SUBJECT = "svc.query"
-_TTL_SECONDS = 100
+#: what the responder mints. The test renews by hand, never at the TTL, so only the responder's floor bounds it:
+#: a day, the platform default.
+_TTL_SECONDS = 86_400
 #: the server's wait for a callout answer: short, so an unreachable callout refuses promptly.
 _CALLOUT_TIMEOUT_SECONDS = 2
 #: the bound on opening a renewal's successor where a renewal is EXPECTED to run out of it, in place of the

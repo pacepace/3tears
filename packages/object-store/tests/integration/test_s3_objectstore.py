@@ -16,6 +16,7 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 
+import httpx
 import pytest
 
 from threetears.object_store.s3 import S3ObjectStore
@@ -142,4 +143,49 @@ async def test_put_get_roundtrip_multipart_large(
     got = await _collect(store.open_read(key))
     assert got == payload
 
+    await store.delete(key)
+
+
+# --- presigned uploads: a client's PUT lands and reads back ---
+#
+# Refusal (another size or type, a missing tag, an expired URL) is the backend checking the signature, and the S3 server
+# this suite runs accepts any of them, so it is not asserted here. What makes a backend refuse is proved in
+# tests/unit/test_s3_presign.py: size, type and tag are signed headers, and the URL carries its expiry.
+
+_UPLOAD = b"id,name\n1,a\n2,b\n"
+
+
+async def _put(url: str, body: bytes, headers: dict[str, str]) -> httpx.Response:
+    """PUT ``body`` to a presigned URL with exactly ``headers`` (test helper only).
+
+    :param url: presigned PUT URL
+    :ptype url: str
+    :param body: bytes to send
+    :ptype body: bytes
+    :param headers: headers to send, Content-Length included as given
+    :ptype headers: dict[str, str]
+    :return: the store's response
+    :rtype: httpx.Response
+    """
+    async with httpx.AsyncClient() as client:
+        return await client.put(url, content=body, headers=headers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tagging", [None, "kind=upload"])
+async def test_presigned_upload_accepts_the_exact_upload_and_reads_back(
+    s3_container: tuple[str, str],
+    s3_credentials: tuple[str, str],
+    tagging: str | None,
+) -> None:
+    """An upload sending exactly the headers the store returned lands, and streams back byte for byte."""
+    endpoint, bucket = s3_container
+    store = _store(endpoint, bucket, s3_credentials)
+    key = "itest/upload/exact.csv"
+
+    signed = await store.presigned_put_url(key, content_type="text/csv", size_bytes=len(_UPLOAD), tagging=tagging)
+    response = await _put(signed.url, _UPLOAD, dict(signed.headers))
+
+    assert response.status_code == 200, response.text
+    assert await _collect(store.open_read(key)) == _UPLOAD
     await store.delete(key)

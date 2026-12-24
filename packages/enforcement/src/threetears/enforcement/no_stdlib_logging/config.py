@@ -47,7 +47,7 @@ class NoStdlibLoggingConfig:
         :attr:`exempt_files` instead, but the path-based exemption
         machinery is retained for symmetry with sibling domains).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``STDLIB_LOGGING_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE``.
     :ivar exempt_files: relative-posix-path -> rationale mapping. a
         file in this dict is skipped entirely (its imports are not
         scanned). the path key is the file's path relative to the
@@ -65,6 +65,6 @@ class NoStdlibLoggingConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "STDLIB_LOGGING_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_STDLIB_LOGGING_ENFORCEMENT_MODE"
     exempt_files: dict[str, str] = field(default_factory=dict)
     line_marker: str = "# stdlib-logging: ok"

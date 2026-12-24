@@ -13,7 +13,7 @@ from pathlib import Path
 import pytest
 from pydantic import SecretStr
 
-from threetears.interfaces.media import ObjectStore
+from threetears.interfaces.media import ObjectStore, PresignedUploadStore
 from threetears.object_store.encrypted import EncryptedObjectStore
 from threetears.object_store.filesystem import FilesystemObjectStore
 
@@ -22,6 +22,11 @@ def test_conforms_to_object_store_protocol(tmp_path: Path) -> None:
     # mypy verifies the signatures structurally; runtime_checkable verifies the method set.
     store: ObjectStore = FilesystemObjectStore(tmp_path)
     assert isinstance(store, ObjectStore)
+
+
+def test_does_not_sign_uploads(tmp_path: Path) -> None:
+    # a filesystem has no server to sign an upload for, so it must not satisfy the upload-signing protocol.
+    assert not isinstance(FilesystemObjectStore(tmp_path), PresignedUploadStore)
 
 
 async def _emit(data: bytes, *, chunk: int = 8) -> AsyncIterator[bytes]:

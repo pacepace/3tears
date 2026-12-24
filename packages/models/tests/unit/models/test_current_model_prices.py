@@ -1,8 +1,9 @@
-"""the current models are registered on the package's import path, priced, and sent no temperature.
+"""the current models are registered on the package's import path, priced, and state no request fact.
 
 A host prices each call from ``get_capabilities(<id>)`` (``cost_per_input_token`` / ``cost_per_output_token``);
 an id with no price records no cost at all. The prices are OpenRouter's catalogue of 2026-11-20, per 1M tokens;
-every one of these models refused a temperature on the live API that day.
+every one of these models refused a temperature on the live API that day. No row records that: a request fact comes
+from the provider itself (``threetears.models.request_facts``).
 """
 
 from __future__ import annotations
@@ -27,10 +28,10 @@ _PRICES: dict[str, tuple[str, str]] = {
 
 
 @pytest.mark.parametrize("model_id", sorted(_PRICES))
-def test_each_current_model_resolves_with_its_prices_and_no_temperature(model_id: str) -> None:
+def test_each_current_model_resolves_with_its_prices_and_no_request_fact(model_id: str) -> None:
     caps = get_capabilities(model_id)
     assert caps is not None, f"{model_id} is not registered on threetears.models' import path"
     per_input, per_output = _PRICES[model_id]
     assert caps.cost_per_input_token == Decimal(per_input) / Decimal(1_000_000)
     assert caps.cost_per_output_token == Decimal(per_output) / Decimal(1_000_000)
-    assert caps.accepts_temperature is False
+    assert caps.accepts_temperature is None

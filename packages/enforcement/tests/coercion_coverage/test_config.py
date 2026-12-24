@@ -14,7 +14,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "COERCE_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_COERCE_ENFORCEMENT_MODE"
         assert config.base_class_suffixes == frozenset({"Tool"})
 
     def test_is_frozen(self, tmp_path: Path) -> None:

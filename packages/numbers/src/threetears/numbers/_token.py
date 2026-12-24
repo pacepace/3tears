@@ -59,7 +59,7 @@ def resolve_caller_token(reference: str) -> str:
     else:
         path = reference.removeprefix("file://")
         try:
-            raw = Path(path).read_text(encoding="utf-8")
+            raw = Path(path).read_bytes().decode("utf-8")
         except (OSError, UnicodeDecodeError) as exc:
             raise TokenReferenceError(reference, f"the file cannot be read ({type(exc).__name__})") from None
     value = raw.strip()

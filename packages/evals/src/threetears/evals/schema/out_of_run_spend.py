@@ -39,8 +39,10 @@ _SHARE_REL_TOL: Final = 1e-9
 #: (:func:`~threetears.evals.run.judge_repeat_work`), or at two temperatures to measure what temperature does to it
 #: (:func:`~threetears.evals.run.judge_temperature_work`), ``second_judge`` asks a judge other than the run's to score
 #: a finished run's evidence (:func:`~threetears.evals.run.second_judge_work`) — measurement cost on its own line, never
-#: the candidate's. Each but ``second_judge`` is the :data:`~threetears.evals.kernel.host.CompletionRole` the host
-#: built the client in; a second judge's client is built in the ``judge`` role.
+#: the candidate's, ``reviewer`` has a model answer a blind read's sheet, one call per item
+#: (:meth:`~threetears.evals.quick.contract.Result.reviewed_by`): what it cost to check the judge against that model,
+#: never a candidate's cost and never the judge's. Each but ``second_judge`` and ``reviewer`` is the :data:`~threetears.evals.kernel.host.CompletionRole` the host
+#: built the client in; a second judge's client is built in the ``judge`` role, and a reviewer's is the caller's own.
 #:
 #: An open vocabulary, its values this build knows registered in :data:`OUT_OF_RUN_PURPOSES`: a value a newer minor
 #: added is read from a document that minor wrote, and every reader that branches on it names it rather than folding it
@@ -50,7 +52,7 @@ OutOfRunPurpose = str
 #: A value of :data:`OutOfRunPurpose` this build knows, as a type: what a caller names (an action's argument, a
 #: filter) and what this build writes, refused outside the set as any ``Literal`` is. A stored field reads
 #: the open :data:`OutOfRunPurpose` instead.
-KnownOutOfRunPurpose = Literal["variation", "proposer", "analysis", "judge", "second_judge"]
+KnownOutOfRunPurpose = Literal["variation", "proposer", "analysis", "judge", "second_judge", "reviewer"]
 
 #: The values of :data:`OutOfRunPurpose` this build knows, in the order its readers list them.
 OUT_OF_RUN_PURPOSES: Final[tuple[str, ...]] = get_args(KnownOutOfRunPurpose)
@@ -188,6 +190,16 @@ class OutOfRunSpend(CoreDocumentModel):
             "each call was admitted on `priced_ceiling_usd` under `cap_usd`."
         ),
     )
+    provider_unit: str | None = Field(
+        default=None,
+        min_length=1,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The unit the row's provider bills, when it is no model call: ``query`` for a search a claims re-check "
+            "sent to the host's web search port, whose identity `model` then names. A row with one carries no tokens. "
+            "None = a model call. Left out of the document when unset."
+        ),
+    )
     created_at: str = Field(default_factory=utc_now_iso)
 
     @field_validator("doc_type")
@@ -222,6 +234,16 @@ class OutOfRunSpend(CoreDocumentModel):
                 raise ValueError("a raised call names the exception's class in failure")
         elif self.failure is not None:
             raise ValueError("a completed call carries no failure")
+        if self.provider_unit is not None:
+            tokens = [
+                name
+                for name in ("prompt_tokens", "completion_tokens", "reasoning_tokens")
+                if getattr(self, name) is not None
+            ]
+            if tokens:
+                raise ValueError(
+                    f"a row of a provider's {self.provider_unit!r} unit carries no tokens, and has {tokens}"
+                )
         return self
 
     @model_validator(mode="after")

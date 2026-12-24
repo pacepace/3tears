@@ -62,9 +62,9 @@ _CATEGORY = "reports"
 #: default registered name; a consuming pod overrides it for its namespace.
 _DEFAULT_NAME = "threetears.report"
 
-#: presigned delivery-URL validity; override with REPORT_PRESIGN_TTL_SECONDS.
+#: presigned delivery-URL validity; override with THREETEARS_REPORT_PRESIGN_TTL_SECONDS.
 _DEFAULT_PRESIGN_TTL = 3600
-_PRESIGN_TTL_ENV = "REPORT_PRESIGN_TTL_SECONDS"
+_PRESIGN_TTL_ENV = "THREETEARS_REPORT_PRESIGN_TTL_SECONDS"
 
 #: byte chunk size for streaming the rendered report to the store.
 _STREAM_CHUNK = 65536

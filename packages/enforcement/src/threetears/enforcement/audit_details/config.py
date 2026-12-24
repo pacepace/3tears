@@ -87,4 +87,4 @@ class AuditDetailsConfig:
     is_classified: DetailKeyClassifier
     constructors: frozenset[str] = DEFAULT_AUDIT_CONSTRUCTORS
     forwarders: frozenset[str] = frozenset()
-    mode_env_var: str = "AUDIT_DETAILS_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_AUDIT_DETAILS_ENFORCEMENT_MODE"

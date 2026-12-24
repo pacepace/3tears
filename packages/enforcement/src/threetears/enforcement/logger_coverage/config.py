@@ -55,7 +55,7 @@ class LoggerCoverageConfig:
         instead, but the path-based exemption machinery is retained
         for symmetry with sibling domains).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``LOGGER_COVERAGE_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE``.
     :ivar exempt_files: relative-posix-path -> rationale mapping. a
         file in this dict is skipped entirely (the walker does not
         check it). the path key is the module's path relative to the
@@ -79,7 +79,7 @@ class LoggerCoverageConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "LOGGER_COVERAGE_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE"
     exempt_files: dict[str, str] = field(default_factory=dict)
     logger_factory_names: frozenset[str] = field(
         default_factory=lambda: frozenset({"get_logger"}),

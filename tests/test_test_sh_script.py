@@ -204,7 +204,7 @@ class TestNamedTestPathsRunAlone:
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, [_EVALS_FILE], env={"RECORD": "1"})
+        run = _run(repo, [_EVALS_FILE], env={"THREETEARS_EVALS_RECORD": "1"})
         assert run.argv == ["uv", "run", "pytest", _EVALS_FILE]
         assert "running locally, not via testament: an environment gate is set" in run.stderr
 
@@ -298,7 +298,7 @@ class TestAnotherSuite:
         ("env", "testament"),
         [
             pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off-with-reason"),
-            pytest.param({"RECORD": "1"}, True, id="env-gate"),
+            pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param({"CI": "true"}, True, id="ci"),
             pytest.param({}, False, id="no-testament"),
         ],
@@ -334,7 +334,7 @@ class TestAnotherSuite:
         """
         run = _run(repo, ["core", "--suite", "default"], testament=False)
         assert run.returncode == 0, run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
 
     def test_a_local_flag_with_a_suite_is_refused(self, repo: Path) -> None:
         """named files with ``-x`` would run here, outside the suite named, so the pair is refused.
@@ -763,7 +763,16 @@ class TestAnOptionsValueIsNotATestPath:
         :rtype: None
         """
         run = _run(repo, ["core", "--cov", "packages/core/src"], testament=False)
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "--cov", "packages/core/src"]
+        assert run.argv == [
+            "uv",
+            "run",
+            "pytest",
+            "packages/core/tests/",
+            "-m",
+            "not long_simulation",
+            "--cov",
+            "packages/core/src",
+        ]
 
     def test_an_option_after_cov_is_not_its_value(self, repo: Path) -> None:
         """``--cov``'s value is optional: ``--cov -q <file>`` still names the file.
@@ -856,12 +865,12 @@ class TestTestamentOffNeedsAReason:
         run = _run(repo, ["core"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging under pdb"})
         assert run.returncode == 0, run.stderr
         assert "test.sh: running locally, not via testament: debugging under pdb" in run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
 
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
         [
-            pytest.param(["core"], {"RECORD": "1"}, True, id="env-gate"),
+            pytest.param(["core"], {"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param(["core"], {"CI": "true"}, True, id="ci"),
             pytest.param(["core"], {}, False, id="no-testament"),
         ],
@@ -970,7 +979,7 @@ class TestAreasGoToTestament:
         [
             pytest.param(["--not-area", "evals"], {}, False, id="no-testament"),
             pytest.param(["--not-area", "evals"], {"CI": "true"}, True, id="ci"),
-            pytest.param(["--not-area", "evals"], {"RECORD": "1"}, True, id="env-gate"),
+            pytest.param(["--not-area", "evals"], {"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param(
                 ["--not-area", "evals"], {"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off"
             ),
@@ -1032,6 +1041,8 @@ class TestDashMGoesToThePool:
         :return: nothing
         :rtype: None
         """
+        one = _run(repo, ["core", "-m", "slow"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"})
+        assert one.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "slow"]
         run = _run(repo, ["-m", "slow"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"})
         assert run.returncode == 0, run.stderr
         assert run.argv[:4] == ["uv", "run", "pytest", "packages/"]
@@ -1158,7 +1169,7 @@ class TestFlagsThatNeedOneLocalProcess:
         ("env", "testament"),
         [
             pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "debugging"}, True, id="off-with-reason"),
-            pytest.param({"RECORD": "1"}, True, id="env-gate"),
+            pytest.param({"THREETEARS_EVALS_RECORD": "1"}, True, id="env-gate"),
             pytest.param({"CI": "true"}, True, id="ci"),
             pytest.param({}, False, id="no-testament"),
         ],
@@ -1177,7 +1188,7 @@ class TestFlagsThatNeedOneLocalProcess:
         """
         run = _run(repo, ["core", "-x"], testament=testament, env=env)
         assert run.returncode == 0, run.stderr
-        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-x"]
+        assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation", "-x"]
 
 
 class TestTheManifest:

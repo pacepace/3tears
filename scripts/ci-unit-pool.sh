@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# CI's suites on the testament pool: ci.yml's `route`, `unit (testament pool)`, `loop_timing (testament pool)` and
-# `yugabyte` jobs, release.yml's `unit` job, and yugabyte-nightly.yml.
+# CI's suites on the testament pool: ci.yml's `route`, `unit (testament pool)` and `loop_timing (testament pool)`
+# jobs, release.yml's `unit` job, yugabyte-on-merge.yml and yugabyte-nightly.yml.
 #
 #   ./scripts/ci-unit-pool.sh route              choose the route: the pool if it answers a probe, else the GitHub shards
 #   ./scripts/ci-unit-pool.sh run                run the unit suite (`default`), then the `release` suite, on the
@@ -11,9 +11,9 @@
 #
 # The same tests `./scripts/ci-unit-tests.sh` runs on GitHub's runners: .testament.toml's unit suite
 # (`default`) selects packages/ and tests/ with -m "not integration and not loop_timing and not docker
-# and not secrets and not release_tags", and the pool spreads them over its runners, so GitHub's job only
-# waits. The loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN,
-# below), and the release_tags tests in its `release` suite (THE RELEASE RUN, below).
+# and not secrets and not long_simulation and not release_tags", and the pool spreads them over its runners, so GitHub's
+# job only waits. The loop_timing tests run apart, in the manifest's `loop_timing` suite (THE LOOP_TIMING RUN, below),
+# and the release_tags tests in its `release` suite (THE RELEASE RUN, below).
 # docs/testing.md, "CI on the testament pool", lists every difference.
 #
 # THE ROUTE (`route`, writes pool=true|false and why=<text> to $GITHUB_OUTPUT). The shards run,
@@ -92,10 +92,10 @@
 # THE YUGABYTEDB RUNS (`run integration_yugabyte`, `run integration_yugabyte_timing`; the same outputs and
 # classification):
 #   testament run --suite <suite> --fresh --no-cache --no-fallback --json=summary
-# The manifest's integration suite and its speed tests again on YugabyteDB, the boundary's suites: ci.yml's `yugabyte`
-# job on a pull request into develop or main, and yugabyte-nightly.yml over develop and evals/main. No selection: the
-# suites' own expressions over their default_selection (packages/ and tests/) are what test-integration.sh's paths
-# select, since every plain integration test lies under one of those paths
+# The manifest's integration suite and its speed tests again on YugabyteDB, the boundary's suites:
+# yugabyte-on-merge.yml on a merge into develop or main, and yugabyte-nightly.yml over develop and evals/main. No
+# selection: the suites' own expressions over their default_selection (packages/ and tests/) are what
+# test-integration.sh's paths select, since every plain integration test lies under one of those paths
 # (tests/enforcement/test_integration_suite_selection.py). No --changed-since either: the boundary runs every area of
 # the suites, where the per-merge gate (scripts/test-integration.sh) runs only those a change reaches. The timing
 # suite is `exclusive`, so no quiet runner ends it

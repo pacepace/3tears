@@ -20,7 +20,7 @@ Two rules, each pinning a decision whose violation is invisible at runtime.
     and the misconfigured bucket is never mentioned. It is the one specific way
     this fix gets undone without anyone noticing.
 
-Mode via ``KV_OPEN_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling
+Mode via ``THREETEARS_KV_OPEN_ENFORCEMENT_MODE`` (default ``strict``), mirroring the sibling
 guards. Exemptions live in ``_kv_open_exemptions.txt`` and require a specific
 ``# rationale:`` line. Each file's findings are kept in the gitignored scan cache by its bytes
 (``file_facts``).
@@ -50,7 +50,7 @@ from threetears.enforcement.common.scan_cache import facts_root, file_facts
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _EXEMPTIONS_PATH = _REPO_ROOT / "tests" / "enforcement" / "_kv_open_exemptions.txt"
-_MODE_ENV_VAR = "KV_OPEN_ENFORCEMENT_MODE"
+_MODE_ENV_VAR = "THREETEARS_KV_OPEN_ENFORCEMENT_MODE"
 
 _UNSANCTIONED_OPEN_CATEGORY = "kv_open.outside_the_reconcile_primitive"
 _MISMATCH_SWALLOW_CATEGORY = "kv_open.mismatch_caught_with_kv_error"

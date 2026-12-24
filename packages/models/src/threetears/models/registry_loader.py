@@ -179,7 +179,10 @@ def register_model_capabilities_bulk(
         words; ``[]`` = no effort parameter), ``reasoning_budget``,
         ``adaptive_reasoning``, ``reasoning_disable``, ``structured_output``
         -- the request settings the model accepts, tri-state like the
-        other flags (absent or NULL = not declared). see
+        other flags (absent or NULL = not declared), recorded as metadata: a
+        row registered here is a static entry, and no request reads a static
+        entry's request fields (``threetears.models.request_facts``); to change
+        what a request sends, register them as a capability override. see
         :class:`~threetears.models.capabilities.ModelCapabilities` for each
       - ``model_type`` (defaults to CHAT)
       - ``model_tier`` (defaults to STANDARD)

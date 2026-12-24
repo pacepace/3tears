@@ -13,12 +13,12 @@ from pydantic import ValidationError
 from threetears.evals.analysis import (
     AnalysisContextBundle,
     CampaignReport,
-    build_campaign_report,
     build_code_only_report,
     campaign_report_html,
-    campaign_report_markdown,
-    report_markdown,
 )
+from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.bundle.schema import CellCoordinate, CriterionKind, LateCriterion
 from threetears.evals.analysis.style import lint_prose
 from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CAVEAT
@@ -223,7 +223,7 @@ async def test_the_page_json_carries_each_aspect_s_late_criteria_beside_its_read
     page = await page_of("billing", "tone", bundle=_set_late(("margin", None, _SET)))
     aspects = page.json_document()["aspects"]
     assert isinstance(aspects, list)
-    assert CAMPAIGN_JSON_SHAPE == 6
+    assert CAMPAIGN_JSON_SHAPE == 7
     assert [aspect["late_criteria"] for aspect in aspects] == [
         [{"criterion": "margin", "name": None, "set_at": _SET}],
         [],

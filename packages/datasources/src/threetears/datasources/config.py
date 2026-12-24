@@ -150,7 +150,9 @@ _VALID_ACCESS_MODES = frozenset(mode.value for mode in DataSourceAccessMode)
 #: from ``executor_max_workers`` on read, a different value whenever the
 #: worker count is not its own default. a value a validator derives counts as
 #: set and is stored.
-_CONNECTION_CONFIG = ConfigDict(populate_by_name=True, extra="forbid")
+# hide_input_in_errors: a ``*_ref`` field refused as no reference may hold the secret itself, pasted where its
+# reference belongs, and pydantic's ValidationError would print it as ``input_value``
+_CONNECTION_CONFIG = ConfigDict(populate_by_name=True, extra="forbid", hide_input_in_errors=True)
 
 
 class PostgresConnectionConfig(BaseModel):
@@ -766,7 +768,8 @@ class DatasourceConfig(BaseModel):
 
     # reject extra keys so a typo in the reference shape ("acccess_mode")
     # surfaces at load time instead of silently shipping the default.
-    model_config = ConfigDict(extra="forbid")
+    # a nested connection config's refused ref is shown by this model's error too (see _CONNECTION_CONFIG)
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
 
     @field_validator("access_mode")
     @classmethod

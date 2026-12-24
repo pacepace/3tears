@@ -25,6 +25,7 @@ import functools
 from typing import TYPE_CHECKING, Any, cast
 
 from langchain_core.runnables import Runnable, RunnableBinding
+from threetears.interfaces.negotiation import endpoint_provider
 from threetears.observe import get_logger
 
 from threetears.models.capabilities import ModelCapabilities, get_capabilities
@@ -34,7 +35,7 @@ from threetears.models.pooled import PooledChatModel
 from threetears.models.pricing import UnpricedModelError
 from threetears.models.providers.anthropic import create_anthropic_chat
 from threetears.models.providers.openai import create_openai_chat, create_openai_embedding
-from threetears.models.providers.openrouter import create_openrouter_chat
+from threetears.models.providers.openrouter import OPENROUTER_PROVIDER_NAME, create_openrouter_chat
 from threetears.models.providers.voyageai import create_voyageai_embedding
 from threetears.models.tracking import LlmPurpose, UsageTracker, default_usage_tracker
 
@@ -220,6 +221,7 @@ def create_chat_model(
     breaker_registry: CircuitBreakerRegistry | None = None,
     extra_callbacks: list[BaseCallbackHandler] | None = None,
     recover_written_tool_calls: bool = False,
+    drop_unpromoted_written_calls: bool = False,
     **provider_kwargs: Any,
 ) -> BaseChatModel:
     """builds a configured ``BaseChatModel`` with instrumentation pre-wired.
@@ -268,6 +270,14 @@ def create_chat_model(
         Claude subscription route included. Off by default: it turns text into an action, which a
         caller opts into (see :mod:`threetears.models.written_tool_calls`)
     :ptype recover_written_tool_calls: bool
+    :param drop_unpromoted_written_calls: with ``recover_written_tool_calls``, cut written-call markup that is
+        not promoted (a call to a tool that was not bound, markup beside a call the model made) from the stream
+        and the finished reply, rather than release it as written. For a host whose reader must never see call
+        syntax. A reply that made no call of its own names the cut calls in
+        ``response_metadata["written_calls_dropped"]``
+        (:data:`~threetears.models.written_tool_calls.WRITTEN_CALLS_DROPPED`), prose left or not, which
+        ``WrittenToolCallMiddleware`` reads. Off by default
+    :ptype drop_unpromoted_written_calls: bool
     :param provider_kwargs: additional keyword arguments forwarded to the provider factory. On the
         anthropic provider with a Claude subscription token (``sk-ant-oat…``, the Claude CLI route)
         only these are kept, and the rest are dropped (see
@@ -320,7 +330,11 @@ def create_chat_model(
             breaker=breaker,
             breaker_registry=breaker_registry,
             extra_callbacks=extra_callbacks,
-            provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
+            provider_kwargs={
+                **provider_kwargs,
+                "recover_written_tool_calls": recover_written_tool_calls,
+                "drop_unpromoted_written_calls": drop_unpromoted_written_calls,
+            },
         )
     # exactly one of the two was given, so with no pool there is a key
     api_key = cast("str", api_key)
@@ -329,7 +343,11 @@ def create_chat_model(
         provider_name=provider_name,
         model_name=model_id,
         api_key=api_key,
-        provider_kwargs={**provider_kwargs, "recover_written_tool_calls": recover_written_tool_calls},
+        provider_kwargs={
+            **provider_kwargs,
+            "recover_written_tool_calls": recover_written_tool_calls,
+            "drop_unpromoted_written_calls": drop_unpromoted_written_calls,
+        },
     )
 
     callbacks = _build_callbacks(
@@ -450,10 +468,23 @@ def _pooled_chat_model(
         capabilities,
         {spec.label: key_model(spec) for spec in key_pool.keys},
         max_tokens=provider_kwargs.get("max_tokens"),
+        facts_key=_request_facts_key(provider_name, provider_kwargs.get("base_url")),
     )
     # erased to BaseChatModel for the reason the api_key= model is: every chat-model method a
     # caller uses is reached through the pooled model, re-bound on each key's model
     return cast("BaseChatModel", pooled)
+
+
+def _request_facts_key(provider_name: str, base_url: object) -> str:  # object: a caller's provider setting
+    """The key a model's requests read their facts under, as its route keys them: OpenRouter's calls under its name
+    wherever they go, any other provider's under the endpoint (``base_url``, else the provider's own API).
+
+    A base URL set only in the SDK's environment is not seen here: a pooled call to it reserves at what the
+    provider's own API is known to take.
+    """
+    if provider_name == OPENROUTER_PROVIDER_NAME:
+        return provider_name
+    return endpoint_provider(provider_name, base_url if isinstance(base_url, str) else None)
 
 
 def create_embedding_model(

@@ -30,7 +30,7 @@ gate is per-module and the property is per-process; the sibling
 ``packages/nats/tests/enforcement/test_l2_scope_wiring.py`` is the walker that covers every wiring
 shape, and it exists because a narrower reader hid four processes from an early sweep of this work.
 
-Mode via ``EAGER_BUCKET_OPEN_ENFORCEMENT_MODE`` (default ``strict``). Exemptions live in
+Mode via ``THREETEARS_EAGER_BUCKET_OPEN_ENFORCEMENT_MODE`` (default ``strict``). Exemptions live in
 ``_eager_bucket_open_exemptions.txt`` and require a specific ``# rationale:`` line. Each file's
 wiring is kept in the gitignored scan cache by its bytes (``file_facts``).
 """
@@ -59,7 +59,7 @@ from threetears.enforcement.common.scan_cache import facts_root, file_facts
 
 _REPO_ROOT: Final[Path] = Path(__file__).resolve().parents[2]
 _EXEMPTIONS_PATH: Final[Path] = _REPO_ROOT / "tests" / "enforcement" / "_eager_bucket_open_exemptions.txt"
-_MODE_ENV_VAR: Final[str] = "EAGER_BUCKET_OPEN_ENFORCEMENT_MODE"
+_MODE_ENV_VAR: Final[str] = "THREETEARS_EAGER_BUCKET_OPEN_ENFORCEMENT_MODE"
 
 _CATEGORY: Final[str] = "eager_bucket_open.l2_wiring_without_an_eager_bind"
 

@@ -139,7 +139,7 @@ Retention periods and regulatory scope (GDPR and similar) are not set by the lib
 - `robots.txt` handling is on by default for both halves. `Crawl-delay` slows requests; `Disallow` escalates to a human instead of fetching (`packages/scrape/src/threetears/scrape/robots.py`).
 - An egress driver describes an exit for both httpx and a browser. `health()` fetches an address-reporting endpoint through the exit, so a proxy that forwards directly is detected (`packages/core/src/threetears/core/egress.py`).
 - Outbound upstream HTTP goes through one traced, retried, circuit-broken client (`packages/core/src/threetears/core/http_client.py`).
-- The sidecar binds `127.0.0.1` by default (`BIND_HOST`). Compose sets `0.0.0.0` explicitly and annotates what that admits. Sensitive routes keep the session-token check (`docs/sidecar-http-contract.md`, section 4).
+- The sidecar binds `127.0.0.1` by default (`THREETEARS_SCRAPE_SIDECAR_BIND_HOST`). Compose sets `0.0.0.0` explicitly and annotates what that admits. Sensitive routes keep the session-token check (`docs/sidecar-http-contract.md`, section 4).
 - The sidecar is AGPL and isolated in its own container; it imports nothing from `threetears` (`packages/scrape/src/threetears/scrape/operator.py`).
 
 ### Filesystem sandbox

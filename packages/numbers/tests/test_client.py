@@ -464,6 +464,27 @@ class TestTheCallerToken:
             await client.renew("enr", 77)
         assert copies.requests[0].headers["Authorization"] == f"Bearer {_TOKEN}"
 
+    async def test_a_file_token_is_its_exact_bytes_as_its_env_twin_is(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """an interior ``\\r`` is part of the token: read from a file it is sent as the same token the environment gives,
+        never rewritten to ``\\n`` as text mode's universal newlines would."""
+        token = "caller-token-0123456789\rabcdefghijklmnop"
+        token_file = tmp_path / "caller-token"
+        token_file.write_bytes(token.encode("utf-8"))
+        monkeypatch.setenv("NUMBERS_TEST_CALLER_TOKEN", token)
+        copies = _Copies(_answer(200, result="renewed"), _answer(200, result="renewed"))
+        async with NumbersClient(
+            _ENDPOINTS, caller_token_ref=f"file://{token_file}", transport=httpx.MockTransport(copies)
+        ) as from_file:
+            await from_file.renew("enr", 77)
+        async with NumbersClient(
+            _ENDPOINTS, caller_token_ref="env://NUMBERS_TEST_CALLER_TOKEN", transport=httpx.MockTransport(copies)
+        ) as from_env:
+            await from_env.renew("enr", 77)
+        sent = [request.headers["Authorization"] for request in copies.requests]
+        assert sent == [f"Bearer {token}", f"Bearer {token}"]
+
     def test_a_value_given_in_place_of_a_reference_is_refused_and_never_shown(self) -> None:
         with pytest.raises(TokenReferenceError) as caught:
             NumbersClient(_ENDPOINTS, caller_token_ref=_TOKEN)

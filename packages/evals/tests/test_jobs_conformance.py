@@ -20,6 +20,7 @@ from threetears.evals.ops import JobsStarted, OpsHost, await_job, job_poll, star
 from pydantic import Field
 
 from threetears.evals.kernel import ValidationFailedError
+from threetears.evals.schema import WebSearchResult
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.storage import DocTypeRoute, InMemoryDocumentStore, RoutedDocumentStore
 from threetears.evals.testing import (
@@ -116,7 +117,48 @@ def _cases(handler: Any, *, call_return_timeout_s: float = 10.0) -> dict[str, Jo
     "case", jobs_conformance_cases(eval_catalogue(), job_timeout_s=30.0), ids=lambda case: case.name
 )
 async def test_every_engine_action_keeps_the_job_rule(case: JobsConformanceCase) -> None:
-    await case.check(conformance_host)
+    if (not_applicable := await case.check(conformance_host)) is not None:
+        pytest.skip(not_applicable)
+
+
+def _recheck_happy_path() -> JobsConformanceCase:
+    (case,) = [
+        case
+        for case in jobs_conformance_cases(eval_catalogue(), job_timeout_s=30.0)
+        if case.name == "claim_recheck.happy_path"
+    ]
+    return case
+
+
+async def test_the_recheck_happy_path_is_not_applicable_on_a_host_with_no_search_port() -> None:
+    def portless(guard: CompletionGuard) -> JobsConformanceHost:
+        return conformance_host(guard, web_search=None)
+
+    reason = await _recheck_happy_path().check(portless)
+
+    assert reason is not None and "host has no web_search port" in reason, reason
+
+
+# parity-with: threetears.evals.schema.web_search.WebSearch
+@dataclasses.dataclass
+class _UnpricedSearch:
+    """A search port that cannot say what a search costs."""
+
+    identity: str = "unpriced-search"
+
+    async def search(self, query: str) -> WebSearchResult:
+        raise AssertionError(f"an unpriced port is never searched: {query}")
+
+    def price_ceiling(self) -> float | None:
+        return None
+
+
+async def test_the_recheck_happy_path_fails_when_the_host_wires_a_port_the_recheck_refuses() -> None:
+    def unpriced(guard: CompletionGuard) -> JobsConformanceHost:
+        return conformance_host(guard, web_search=_UnpricedSearch)
+
+    with pytest.raises(JobsConformanceFailure, match="cannot be priced"):
+        await _recheck_happy_path().check(unpriced)
 
 
 def _placing(families: Mapping[str, str]) -> Any:
@@ -166,9 +208,14 @@ def test_every_engine_spend_action_has_a_happy_path_case() -> None:
         "job_resume",
         "analysis_generate",
         "judge_second",
+        "judge_repeat",
         "judge_drift_check",
         "judge_temperature",
         "writer_pairwise",
+        "blind_read_review",
+        "claim_read_repeat",
+        "result_regrade_claims",
+        "claim_recheck",
     }
     assert {f"{name}.happy_path" for name in spend} <= names
     assert all(action.long_running for action in eval_catalogue().actions if action.permission == "spend")

@@ -6,7 +6,7 @@ rate and bar counts them against the arm — but their round trip and their empt
 the cell's latency and cost as if each were a turn.
 
 **One predicate decides what a turn's time and spend are averaged over**:
-:func:`~threetears.evals.kernel.delivered_a_turn`. It leaves out the harness's faults and the failures
+:func:`~threetears.evals.kernel.result_condition.delivered_a_turn`. It leaves out the harness's faults and the failures
 that took no turn — the candidate's model refused or errored straight away. A failure that DID take a turn
 — the host's turn budget ended it, the output cap cut it, the cell's deadline struck a pending call —
 stays in, because that time and spend are what failing cost the arm: leaving them out read a contestant
@@ -23,8 +23,8 @@ Pinned here, through a real store, the bundle, both reports, the frontier and a 
   both reports' scoreboards with no per-reply cost, reads ``no successful results`` in the strata table, is
   named in the bundle, reads ``no data`` on a latency bar, dominates nothing on the frontier, and is compared on
   latency as "every result failed", not "too few cases".
-- **A classifier's refusal is a miss**: an all-refusing arm reads accuracy 0 and is tested against the
-  control, and a half-refusing arm does not read more accurate than the control for refusing.
+- **A classifier's refusal is a miss**: an all-refusing arm reads accuracy 0, and it answered nothing, so it is not
+  tested against the control; a half-refusing arm is, and does not read more accurate than the control for refusing.
 - **Unmeasured cost is read over the turns taken**, so a billed refusal does not make a cell whose turns
   reported no spend look measured.
 - **A run's summary** reads a cost or latency measure the same way and names what it left out.
@@ -59,7 +59,8 @@ from threetears.evals.analysis.arms import short_digest
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.schema import CellCoordinate
 from threetears.evals.analysis.report.figures import NO_SUCCESSFUL_RESULTS
-from threetears.evals.kernel import CellFacts, EvalStorage, StratumFacts, delivered_a_turn
+from threetears.evals.kernel import CellFacts, EvalStorage, StratumFacts
+from threetears.evals.kernel.result_condition import delivered_a_turn
 from threetears.evals.schema import EvalResult, EvalTestCase, GoalStateOutcome, LatencyMetrics, RoleUsage
 from threetears.evals.kernel.analysis_measures import MeasureSummary
 from threetears.evals.kernel.covariates import TRUNCATED_ROUNDS_KEY, TURN_BUDGET_ENDED_KEY, count_delivered_turns
@@ -68,6 +69,7 @@ from threetears.evals.kernel.host import SHARED_CORE, HostProfile, MeasureRegist
 from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
 from threetears.evals import Eval, Result
 from threetears.evals.analysis import summarize_run
+from threetears.evals.quick import EXIT_RUN_DID_NOT_COMPLETE
 from threetears.evals.quick.graders import UNUSABLE_ANSWER
 from threetears.evals.quick.one_call import callable_host
 from threetears.evals.run import list_results
@@ -643,13 +645,18 @@ def _classifier_campaign(*, half: bool) -> AnalysisContextBundle:
 
 
 class TestAClassifiersRefusalIsAMiss:
-    def test_an_all_refusing_arm_reads_accuracy_zero_and_is_tested_against_the_control(self) -> None:
+    def test_an_all_refusing_arm_reads_accuracy_zero_and_is_not_tested_against_the_control(self) -> None:
         bundle = _classifier_campaign(half=False)
         accuracy = _summaries(_cell(bundle, _REFUSING))["accuracy"]
         assert (accuracy.mean, accuracy.n) == (0.0, 24)
+        # Every trial it had graded was a refusal, so it answered nothing: its misses count in its own cell, and a test
+        # against the control would read the refusals as a drop (#1239). Not tested, saying why, with no figure.
         comparison = _comparison(bundle, "accuracy", _REFUSING)
-        assert comparison.p_adjusted is not None
-        assert comparison.verdict == "regressed"
+        assert comparison.verdict == "untested"
+        assert comparison.untested_reason == (
+            "the arm failed on every case without answering, so no answer of its was graded"
+        )
+        assert (comparison.delta, comparison.p_adjusted, comparison.contrast.mean) == (None, None, None)
 
     def test_a_half_refusing_arm_does_not_read_more_accurate_for_refusing(self) -> None:
         bundle = _classifier_campaign(half=True)
@@ -728,14 +735,14 @@ class TestAQuickClassifierLandsItsRefusalAsAMiss:
             f"plant → {UNUSABLE_ANSWER}": 4,
         }
 
-    async def test_its_accuracy_contrast_is_tested_not_untested(self) -> None:
+    async def test_its_accuracy_contrast_is_not_tested_and_the_run_exits_1(self) -> None:
         comparison = await self._comparison()
         (verdict,) = comparison.verdicts("Accuracy", kind="contrast")
-        assert verdict.p_adjusted is not None and verdict.delta == -0.5
-        assert verdict.outcome != "untested"
-        # Four cases is under the floor a rate is read on, so the page states no difference for it.
-        (row,) = [row for row in comparison.contrasts() if row["reading"] == "Accuracy"]
-        assert row["verdict"] == "not tested (n=4)" and row["delta"] is None
+        # Its misses are refusals, not answers graded wrong: no answer of its was graded, so there is no drop to test,
+        # and the contrast fails no gate; an arm that measured nothing leaves the run undone, so it exits 1.
+        assert (verdict.outcome, verdict.reason) == ("untested", "untestable")
+        assert (verdict.delta, verdict.p_adjusted) == (None, None)
+        assert comparison.exit_code() == EXIT_RUN_DID_NOT_COMPLETE
 
 
 # =============================================================================
@@ -786,6 +793,23 @@ class TestARunSummaryReadsCostAndLatencyTheSameWay:
         (cost,) = [measure for measure in summary.measures if measure.name == _TURN_COST]
         assert (cost.n, cost.mean, cost.n_no_turn) == (2, 0.002, 2)
         assert "left out: 2 refused or errored with no turn taken" in summary.render()
+
+    def test_a_run_that_did_not_complete_says_its_readings_cover_only_the_results_recorded_before_it_stopped(
+        self,
+    ) -> None:
+        summary = self._summary(_FLAKY)
+        finished = summary.render()
+        assert "readings below cover" not in finished, "a completed run's readings cover the whole run"
+        for status, when in (
+            ("failed", "recorded before it failed"),
+            ("cancelled", "recorded before it stopped"),
+            ("budget_stopped", "recorded before it stopped"),
+        ):
+            lines = summary.model_copy(update={"status": status}).render().splitlines()
+            said = f"  The readings below cover only the {summary.n_results} result(s) {when}"
+            assert said in lines
+            # The line sits above every reading it covers.
+            assert lines.index(said) < next(i for i, line in enumerate(lines) if f"{_TURN_COST}:" in line)
 
     def test_a_run_whose_every_result_was_faulted_says_so_not_that_it_failed(self) -> None:
         faulted = [_result("rigged", case, ms=10.0, cost=None, infra_error="cassette miss") for case in _CASES]

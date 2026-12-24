@@ -21,20 +21,20 @@ from typing import Any
 import pytest
 from threetears.evals.analysis import JudgeKey, judge_kind_readings
 from threetears.evals.kernel import (
-    JUDGE_CASE_KEY,
-    JUDGE_KIND,
-    JUDGE_LABEL_AGREEMENT_MEASURE,
-    JUDGE_PARSE_VALID_MEASURE,
     AuthoredJudgeCase,
     AuthoredVerdict,
+    JUDGE_KIND,
     JudgeKindOverlays,
     ValidationFailedError,
     VariantConfig,
     judge_case_of,
-    judge_trial_of,
-    production_replicating_cost,
     withhold_failure_detail,
 )
+from threetears.evals.kernel.judge_cases import JUDGE_CASE_KEY
+from threetears.evals.kernel.judge_cases import JUDGE_LABEL_AGREEMENT_MEASURE
+from threetears.evals.kernel.judge_cases import JUDGE_PARSE_VALID_MEASURE
+from threetears.evals.kernel.judge_cases import judge_trial_of
+from threetears.evals.kernel.usage_capture import production_replicating_cost
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.providers import Provider, ProviderError, describe_failure
 from threetears.evals.providers.failures import error_from_response
@@ -709,7 +709,7 @@ def test_a_config_pinning_another_model_than_the_arm_is_refused() -> None:
 
 
 async def test_the_freeze_operation_loads_the_template_in_scope_and_renders_its_receipt() -> None:
-    from threetears.evals.actions import engine_actions
+    from packages.evals.tests.catalogue_support import engine_actions_in_catalogue
     from threetears.evals.ops import JudgeCasesFreeze, judge_cases_freeze
 
     host = toyhost_host()
@@ -726,7 +726,7 @@ async def test_the_freeze_operation_loads_the_template_in_scope_and_renders_its_
     report = off_loop(judge_cases_freeze, host, freeze, TOYHOST_SCOPE)
 
     assert report.case_set is not None and report.case_set.version == 1 and len(report.cases) == len(source)
-    action = next(action for action in engine_actions() if action.name == "judge_cases_freeze")
+    action = next(action for action in engine_actions_in_catalogue() if action.name == "judge_cases_freeze")
     assert action.permission == "write"
     text = action.render(report)
     lines = text.splitlines()
@@ -850,7 +850,7 @@ async def test_a_label_outlives_its_evidence_and_still_calibrates_a_judge_after_
     a reset the freeze reads no run, result or trace, and the judge campaign over its cases still measures the
     judge against what people said, on the very evidence they read.
     """
-    from threetears.evals.analysis import judge_profiles_of
+    from threetears.evals.analysis.judge_profiles import judge_profiles_of
     from threetears.evals.run import delete_run
 
     judge = _ServedJudge()
@@ -1021,7 +1021,7 @@ def _hard_cases() -> list[AuthoredJudgeCase]:
 
 
 async def test_authored_cases_are_judged_and_read_out_as_labelled_cases_whose_label_is_the_verdict() -> None:
-    from threetears.evals.analysis import judge_profiles_of
+    from threetears.evals.analysis.judge_profiles import judge_profiles_of
 
     judge = _ServedJudge()
     host = toyhost_host(clients=lambda role, model, *, temperature=None: judge)
@@ -1078,6 +1078,88 @@ async def test_authored_cases_are_judged_and_read_out_as_labelled_cases_whose_la
     assert reading.label_agreement is not None and reading.label_agreement.results == 3
     (profile,) = judge_profiles_of(readings, scope_id=TOYHOST_SCOPE).profiles
     assert profile.label_agreement is not None and profile.label_agreement.results == 3
+
+
+async def test_an_operators_freeze_into_a_template_that_holds_cases_writes_its_next_revision() -> None:
+    """Runs before and after the freeze never share a revision whose cases differ: the freeze's cases, and the case
+    set it mints, are the next revision's, which carries the case the template held."""
+    from threetears.evals.ops import JudgeCaseAuthor, JudgeCasesFreeze, judge_case_author, judge_cases_freeze
+    from threetears.evals.run import mint_case_set
+
+    host = dataclasses.replace(toyhost_host(), attests_person=_vouches_for_itself)
+    source = await _judged_source(host)
+    template = _judge_template()
+    off_loop(host.storage.save_template, template)
+    held = off_loop(
+        judge_case_author,
+        host,
+        JudgeCaseAuthor(
+            template_id=template.id,
+            criterion_template_id=toyhost_judged_template().id,
+            criterion=FAITHFULNESS_DIM,
+            output=json.dumps({"invoice_number": "INV-0042"}),
+            case_material=_AUTHORED_INVOICE,
+            expected=1,
+            note="three of four fields missing is not faithful",
+        ),
+        TOYHOST_SCOPE,
+        collected_by=_AUTHOR,
+    )
+    assert (held.template_id, held.revision) == (template.id, None), "a template's first case is written in place"
+    (first,) = held.cases
+    for name in ("faithfulness", "left behind"):
+        off_loop(
+            mint_case_set,
+            host.storage,
+            scope_id=TOYHOST_SCOPE,
+            name=name,
+            template_id=template.id,
+            test_case_ids=[first.test_case_id],
+        )
+    freeze = JudgeCasesFreeze(
+        template_id=template.id,
+        judged_run_ids=sorted({result.eval_run_id for result in source}),
+        criteria=[FAITHFULNESS_DIM],
+        into_case_set="faithfulness",
+    )
+
+    def revisions() -> list[tuple[int, bool]]:
+        records = host.storage.query_templates(TOYHOST_SCOPE, archived=None)
+        return sorted((t.revision, t.archived) for t in records if t.name == template.name)
+
+    # A freeze that will be refused writes no revision: every check runs before one is written.
+    with pytest.raises(ValidationFailedError, match="not results of the named runs"):
+        off_loop(
+            judge_cases_freeze,
+            host,
+            freeze.model_copy(update={"judged_result_ids": ["no-such-result"]}),
+            TOYHOST_SCOPE,
+        )
+    assert off_loop(revisions) == [(1, False)]
+
+    report = off_loop(judge_cases_freeze, host, freeze, TOYHOST_SCOPE)
+
+    assert off_loop(revisions) == [(1, True), (2, False)]
+    assert (report.revision, report.superseded_template_id) == (2, template.id)
+    assert report.template_id != template.id and len(report.cases) == len(source)
+    assert list(report.carried) == [first.test_case_id]
+    old = off_loop(host.storage.query_test_cases, TOYHOST_SCOPE, template_id=template.id)
+    assert [case.id for case in old] == [first.test_case_id], "the superseded revision keeps exactly what it held"
+    new = {case.id for case in off_loop(host.storage.query_test_cases, TOYHOST_SCOPE, template_id=report.template_id)}
+    assert new == {report.carried[first.test_case_id], *(case.test_case_id for case in report.cases)}
+    # The set the freeze was asked for lists the new revision's cases; the other still lists the superseded one's.
+    assert report.case_set is not None and (report.case_set.name, report.case_set.version) == ("faithfulness", 2)
+    minted = off_loop(host.storage.query_case_sets, TOYHOST_SCOPE, name="faithfulness")
+    newest = max(minted, key=lambda case_set: case_set.version)
+    assert newest.template_id == report.template_id
+    assert newest.test_case_ids == [case.test_case_id for case in report.cases]
+    assert len(report.stranded_case_sets) == 1 and "left behind" in report.stranded_case_sets[0]
+    # The same freeze into the new revision adds nothing, so it writes no third.
+    again = off_loop(
+        judge_cases_freeze, host, freeze.model_copy(update={"template_id": report.template_id}), TOYHOST_SCOPE
+    )
+    assert (again.revision, again.case_set) == (None, report.case_set)
+    assert off_loop(revisions) == [(1, True), (2, False)]
 
 
 async def test_authored_cases_freeze_beside_stored_ones_into_one_case_set() -> None:
@@ -1143,13 +1225,13 @@ def test_a_freeze_naming_no_run_no_labels_and_no_authored_case_is_refused() -> N
         freeze_judge_cases(host.storage, template=_judge_template(), scope_id=TOYHOST_SCOPE)
 
 
-def _vouches_for_itself(*, scope_id: str, caller: str, person: str) -> str | None:
-    """A host's check that attests each caller authoring as itself, and for no one else."""
-    return person if person == caller else None
+def _vouches_for_itself(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+    """A host's check that attests each caller authoring a judge case as itself, and for no one else."""
+    return person if person == caller and operation == "judge_case_author" else None
 
 
 async def test_the_author_operation_writes_a_case_on_a_template_s_dimension_as_the_caller() -> None:
-    from threetears.evals.actions import engine_actions
+    from packages.evals.tests.catalogue_support import engine_actions_in_catalogue
     from threetears.evals.ops import JudgeCaseAuthor, judge_case_author
 
     # The operation writes only what the host attests: here, each caller authoring as itself.
@@ -1176,7 +1258,7 @@ async def test_the_author_operation_writes_a_case_on_a_template_s_dimension_as_t
     case = judge_case_of(stored)
     assert case is not None and case.criterion == subject.rubric[0] and case.intent == subject.intent
     assert case.labels[0].rater == _AUTHOR and frozen.authored_by == _AUTHOR
-    action = next(action for action in engine_actions() if action.name == "judge_case_author")
+    action = next(action for action in engine_actions_in_catalogue() if action.name == "judge_case_author")
     assert action.permission == "write"
     (line,) = [line for line in action.render(report).splitlines() if line.startswith("- test_case_id=")]
     assert f"dim={FAITHFULNESS_DIM}" in line and f"authored_by={_AUTHOR}" in line

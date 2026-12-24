@@ -31,10 +31,11 @@ dependencies = [
     # answers successfully with a degenerate shape.
     "jsonschema>=4.26",
     "langchain-anthropic>=1.4",
-    "langchain-openai>=1.1",
+    # 1.6.7: the release the request negotiation's builds of ChatOpenAI's default HTTP clients are verified against
+    # (providers/_langchain_openai_internals.py calls its private client builders, recorded with that version).
+    "langchain-openai>=1.6.7",
     # imported directly, not just transitive-via-langchain-openai: the key pool's classifier reads the
-    # SDK's error types, and the unretried-key-errors rule builds its default HTTP clients
-    # (`openai.DefaultHttpxClient`). 3.26 is the release both are verified against.
+    # SDK's error types. 3.26 is the release that is verified against.
     "openai>=3.26",
     # imported directly on the base install path: the key pool's classifier reads httpx's transport errors and
     # response headers (key_pool/classify.py). Declared rather than trusted to arrive through openrouter.
@@ -60,15 +61,17 @@ dependencies = [
 # awareness and shouldn't gain one just for this.
 # claude-agent-sdk is bounded directly, not left to langchain-claude-code's open range: the session
 # pool drives private SDK internals (the query's control requests and in-process server table),
-# verified against 0.2.116-0.2.118, and live on 0.2.163 (2026-10-04: pooled CLIs started, none turned
-# off, a claude-sonnet-5-5 call answered). The agent switch (apply_flag_settings) and the rewind reset
+# verified against 0.2.116-0.2.118, 0.2.163 and 0.2.201, and live on 0.2.163 (2026-10-04: pooled CLIs
+# started, none turned off, a claude-sonnet-5-5 call answered). The floor is 0.2.201, the first release
+# whose bundled CLI (2.1.354) knows claude-sonnet-5-6; 0.2.200's CLI 2.1.353 logs every call on it as
+# unrecognized_model. The agent switch (apply_flag_settings) and the rewind reset
 # (rewind_conversation) are proven on SDK 0.2.116 with its bundled CLI 2.1.207, and the switch also
 # on SDK 0.2.118 / CLI 2.1.209; the rewind to a first message further needs the CLI's server-side
 # flag tengu_rewind_first_message. A CLI that refuses either, or a surface that moved, turns the
 # pool off after three calls in a row and every call runs on a CLI of its own.
 claude-cli = [
     "langchain-claude-code>=0.1.0",
-    "claude-agent-sdk>=0.2.163,<0.3",
+    "claude-agent-sdk>=0.2.201,<0.3",
     "3tears-langgraph>=0.101.0,<0.102.0",
     "mcp>=2.0,<3",  # the in-process tool server's handler table (models.claude_cli_pool); claude-agent-sdk brings it; scripts/test-mcp-floor.sh tests the floor
     "anyio>=4.0",  # the CLI's process and pipes as the SDK's transport takes them (models._claude_cli_spawn)

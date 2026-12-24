@@ -14,7 +14,7 @@ every migration directory shipped by the 3tears repo.
 - ``packages/langgraph/src/threetears/langgraph/migrations/``
   (only if present)
 
-mode is controlled by ``MIGRATION_ENFORCEMENT_MODE``. defaults to
+mode is controlled by ``THREETEARS_MIGRATION_ENFORCEMENT_MODE``. defaults to
 ``report`` during the retro-rewrite window; flips to ``strict`` once
 every migration has been reshaped onto helpers or carries a
 rationale-tagged exemption (sub-task 7).
@@ -72,7 +72,7 @@ def test_migration_yugabyte_safety_enforcement_3tears() -> None:
 
     :return: nothing
     :rtype: None
-    :raises AssertionError: when ``MIGRATION_ENFORCEMENT_MODE`` is
+    :raises AssertionError: when ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` is
         ``strict`` and at least one violation is not exempted
     """
     exemptions, missing = load_exemptions(_EXEMPTION_FILE)
@@ -131,19 +131,19 @@ def test_migration_dirs_resolved() -> None:
 
 def test_enforcement_mode_env_var_recognized() -> None:
     """
-    setting ``MIGRATION_ENFORCEMENT_MODE`` flips ``get_enforcement_mode``.
+    setting ``THREETEARS_MIGRATION_ENFORCEMENT_MODE`` flips ``get_enforcement_mode``.
 
     :return: nothing
     :rtype: None
     """
-    prior = os.environ.get("MIGRATION_ENFORCEMENT_MODE")
+    prior = os.environ.get("THREETEARS_MIGRATION_ENFORCEMENT_MODE")
     try:
-        os.environ["MIGRATION_ENFORCEMENT_MODE"] = "strict"
+        os.environ["THREETEARS_MIGRATION_ENFORCEMENT_MODE"] = "strict"
         assert get_enforcement_mode() == "strict"
-        os.environ["MIGRATION_ENFORCEMENT_MODE"] = "report"
+        os.environ["THREETEARS_MIGRATION_ENFORCEMENT_MODE"] = "report"
         assert get_enforcement_mode() == "report"
     finally:
         if prior is None:
-            os.environ.pop("MIGRATION_ENFORCEMENT_MODE", None)
+            os.environ.pop("THREETEARS_MIGRATION_ENFORCEMENT_MODE", None)
         else:
-            os.environ["MIGRATION_ENFORCEMENT_MODE"] = prior
+            os.environ["THREETEARS_MIGRATION_ENFORCEMENT_MODE"] = prior

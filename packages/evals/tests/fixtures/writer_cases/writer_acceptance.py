@@ -59,7 +59,7 @@ of its prompt. Nothing is sent and the verdict carries no signal. A live run is 
 candidate, with the stopping rule on, under the monthly envelope recorded in ``PROMOTIONS.toml``. It reads
 ``ANTHROPIC_API_KEY`` (the writer) and ``OPENROUTER_API_KEY`` (a ``vendor/model`` judge) from the environment, and
 records every writer turn and judge call under ``--out``. Each key fails over, when its credit is spent, to the keys
-its ``<variable>_FALLBACKS`` names (``ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS``); a name there the
+its ``THREETEARS_EVALS_<variable>_FALLBACKS`` names (``THREETEARS_EVALS_ANTHROPIC_API_KEY_FALLBACKS=ANTHROPIC_API_KEY_LUMENS``); a name there the
 environment does not set is refused before launch, and the launch line counts each key's fallbacks. A run over fewer
 than 10 held-out cases (design §4), the default seven included, runs, and its floor line says it is under them: a
 floor is a disclosure, never a refusal.
@@ -109,11 +109,14 @@ from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.analysis.report.blocks import Verdict
 from threetears.evals.analysis.style import CANNOT_TELL_APART
 from threetears.evals.kernel.numbers import spell_count
-from threetears.evals.harness import Writer, WriterCaseFile, WriterEval, WriterResult, read_writer_cases
+from threetears.evals.harness import Writer, WriterEval, WriterResult
+from threetears.evals.harness.writer_cases import WriterCaseFile
+from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.harness.writer_host import WriterJudge
 from threetears.evals.harness.writer_turns import writer_turns
 from threetears.evals.ops import OpsHost, job_poll
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS
+from threetears.evals.ops.report_writer.rubric import editor_rubric
 from threetears.evals.ops.report_writer.tally import ReportBudget
 from threetears.evals.ops.report_writer.writer_bank import writer_group_side
 from threetears.evals.ops.report_writer.writer_contract import (
@@ -442,15 +445,21 @@ def accepted_documents() -> dict[str, dict[str, Any]]:
 
 
 def dry_sessions(
-    document: Mapping[str, Any] | None, *, model: str, editor_model: str | None = None
+    document: Mapping[str, Any] | None,
+    *,
+    model: str,
+    editor_model: str | None = None,
+    skill: AnalystSkill | None = None,
 ) -> dict[str, list[TurnReply]]:
     """One dry report's sessions: the analyst submits ``document`` and the editor (on ``editor_model``, else
-    ``model``) clears it, or, with no document, the analyst writes none and the loop gives up on it."""
+    ``model``) clears it, naming each item as ``skill``'s editor text does (the shipped skill's by default), or,
+    with no document, the analyst writes none and the loop gives up on it."""
     if document is None:
         return {"analyst": [reply(TurnText("I have no report yet."), model=model) for _ in range(_SILENT_TURNS)]}
+    rubric = editor_rubric((skill if skill is not None else load_skill()).editor().text)
     return {
         "analyst": [reply(submitted(document), model=model)],
-        "editor-1": [reply(review(), model=editor_model or model)],
+        "editor-1": [reply(review(names=[item.name for item in rubric.items]), model=editor_model or model)],
     }
 
 
@@ -480,7 +489,12 @@ def lay_dry_recordings(
         )
         effort = next((word for word in get_args(EffortWord) if word == writer.effort), None)
         for snapshot in named:
-            sessions = dry_sessions(documents.get(snapshot), model=writer.model_id, editor_model=writer.editor_model)
+            sessions = dry_sessions(
+                documents.get(snapshot),
+                model=writer.model_id,
+                editor_model=writer.editor_model,
+                skill=writer.analyst_skill,
+            )
             if writer.editor_model is None:
                 lay_recording(routed.path(writer.model_id, effort, snapshot), sessions)
                 continue
@@ -1007,7 +1021,7 @@ def judge_provider(model: str) -> Provider:
 
 def refuse_missing_keys(judge: str) -> str:
     """Refuse a live run, by variable, when the writer's key or the judge's is not in the environment, or when its
-    ``<variable>_FALLBACKS`` is a list the client refuses (a variable the environment does not set, the key's own, or
+    ``THREETEARS_EVALS_<variable>_FALLBACKS`` is a list the client refuses (a variable the environment does not set, the key's own, or
     one named twice); else the launch line, counting each key's fallbacks and naming no key.
 
     The list is read by the client's own reader, :func:`~threetears.evals.providers.wire.fallback_key_variables`, so

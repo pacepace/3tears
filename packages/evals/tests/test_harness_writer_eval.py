@@ -45,7 +45,9 @@ from threetears.evals.actions import Caller, eval_catalogue, read_only_tools
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.analysis import gate_verdicts
-from threetears.evals.harness import Writer, WriterCaseFile, WriterEval, WriterResult, read_writer_cases
+from threetears.evals.harness import Writer, WriterEval, WriterResult
+from threetears.evals.harness.writer_cases import WriterCaseFile
+from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.harness.analyse import Filed
 from threetears.evals.ops import OpsHost, job_poll
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS
@@ -64,6 +66,7 @@ from threetears.evals.kernel.report_snapshot import report_snapshot_id
 from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.providers import Catalogue, Model, ProviderError
 from threetears.evals.providers.model import DEFAULT_MAX_TOKENS
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.run.judge import JUDGE_CALL_ATTEMPTS
 from threetears.evals.quick.files import RunResult, Runnable, runnable
 from threetears.evals.harness.writer_cases import writer_case_freeze
@@ -592,6 +595,25 @@ async def test_a_failed_promotion_gate_exits_4_naming_it_and_an_unfinished_arm_e
     # An arm whose run did not complete exits 1, whatever its gates read.
     unfinished = {**result.arms, "variant": result.arms["variant"].model_copy(update={"status": "failed"})}
     assert replace(failing, arms=unfinished).exit_code() == 1
+
+    # Its print opens on what stopped the arm's run, whatever stopped it, saying there is no verdict (#1173).
+    assert "no verdict" not in result.render()
+    for status, how in (
+        ("failed", "failed"),
+        ("exhausted", "stopped when its provider refused the account or the model"),
+        ("cancelled", "was cancelled"),
+        ("budget_stopped", "was stopped by its budget"),
+        ("running", "has not finished"),
+    ):
+        # A designed stop gives its reason; a failure's is the error the run recorded last.
+        why = {
+            "stopped_because": "the on-call said so",
+            "errors": [*result.arms["variant"].errors, "the on-call said so"],
+        }
+        ended = result.arms["variant"].model_copy(update={"status": status, **why})
+        first, second = replace(result, arms={**result.arms, "variant": ended}).render().splitlines()[:2]
+        assert first == f"{result.name}: variant {how}, so there is no verdict: the on-call said so", first
+        assert second.startswith("the readings below cover only the "), second
     assert_no_connects(offline)
 
 
@@ -745,7 +767,7 @@ async def test_a_judge_recorded_over_stored_pages_replays_in_a_fresh_store_with_
 ) -> None:
     arms = _kairo_arms(tmp_path)
     recording = tmp_path / "recordings" / "judge.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
     recorder = Model(
         JUDGE,

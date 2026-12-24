@@ -11,7 +11,7 @@ the partition column name in its WHERE / SET / VALUES context.
 
 design points:
 
-- mode is controlled by ``PARTITION_ENFORCEMENT_MODE`` env var --
+- mode is controlled by ``THREETEARS_PARTITION_ENFORCEMENT_MODE`` env var --
   ``strict`` raises on any violation; ``report`` (default during
   collections-task-02 cleanup) logs and passes so the test can be
   introduced and have its discoveries reviewed before flipping
@@ -60,7 +60,7 @@ __all__: list[str] = []
 def test_partition_column_enforcement_across_packages() -> None:
     """walk every package source root and verify partition-column compliance.
 
-    mode is controlled by ``PARTITION_ENFORCEMENT_MODE``: ``strict``
+    mode is controlled by ``THREETEARS_PARTITION_ENFORCEMENT_MODE``: ``strict``
     (default after collections-task-02) fails on any non-deferred
     violation; ``report`` logs every violation and passes so the test
     can be re-flipped during follow-up cleanup windows.
@@ -75,7 +75,7 @@ def test_partition_column_enforcement_across_packages() -> None:
     :raises AssertionError: when one or more strict-eligible violations
         surface in strict mode
     """
-    mode = os.environ.get("PARTITION_ENFORCEMENT_MODE", "strict").lower()
+    mode = os.environ.get("THREETEARS_PARTITION_ENFORCEMENT_MODE", "strict").lower()
     strict_violations: list[str] = []
     deferred_violations: list[str] = []
     for src_root in PACKAGE_SRC_ROOTS:

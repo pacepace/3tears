@@ -104,6 +104,11 @@ Pool medians: `packages/core/tests/unit/collections/test_copy_follower_reset_fro
 
 **Acceptance:** as chunk 01: at least half off each, measured on the pool, same proof.
 
+**Where it landed:** on the evals line only (2026-12-15, owner ruling "#1461's two parts"): develop has no held-files
+take or held-cap tests until the evals merge brings them. Measured on the pool there, two runs each: the slowest test of
+`test_copy_follower_reset_from_volume.py` took 29-31 s (from 265 s) and of `test_copy_follower_delta_files.py`
+16-19 s (from 199 s).
+
 ## Review
 
 Critic mode: cumulative-final (one review over both chunks at the boundary).

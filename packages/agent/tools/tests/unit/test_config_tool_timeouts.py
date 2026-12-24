@@ -21,8 +21,8 @@ from threetears.agent.tools.config import (
 from threetears.agent.tools.namespace_discovery_client import NamespaceDiscoveryClient
 
 _POSITIVE_GETTERS = [
-    pytest.param(get_deliver_timeout, "DELIVER_TIMEOUT_SECONDS", 30.0, id="deliver"),
-    pytest.param(get_report_timeout, "REPORT_TIMEOUT_SECONDS", 120.0, id="report"),
+    pytest.param(get_deliver_timeout, "THREETEARS_DELIVER_TIMEOUT_SECONDS", 30.0, id="deliver"),
+    pytest.param(get_report_timeout, "THREETEARS_REPORT_TIMEOUT_SECONDS", 120.0, id="report"),
 ]
 
 

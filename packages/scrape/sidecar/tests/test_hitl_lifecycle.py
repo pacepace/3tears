@@ -154,11 +154,11 @@ async def test_the_display_number_is_a_parameter_not_a_constant(monkeypatch: pyt
     One Xvfb means one operator at a time. Concurrency needs :100, :101 and so on, each with
     its own Chromium and x11vnc, and the seam for that is the number never being hardcoded.
     """
-    monkeypatch.setenv("DISPLAY_NUM", "101")
+    monkeypatch.setenv("THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM", "101")
     assert VncLifecycle().display == ":101"
     assert VncLifecycle(display_num=7).display == ":7"
 
-    monkeypatch.delenv("DISPLAY_NUM", raising=False)
+    monkeypatch.delenv("THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM", raising=False)
     assert VncLifecycle().display == ":99", "the default stopped matching entrypoint.sh's Xvfb"
 
 

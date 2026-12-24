@@ -309,7 +309,7 @@ def test_module_level_containers_changed_in_place_are_refused_and_constants_pass
 def test_module_level_state_is_widened_only_and_honours_non_serving_roots(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo, root = _repo(tmp_path, {"mod.py": _MODULE_STATE})
     assert find_mutated_state_violations((root,), repo, widened=False) == []
     with pytest.raises(pytest.fail.Exception, match=r"\(module\)\._SEEN"):
@@ -359,7 +359,7 @@ KEEP = make()
 def test_the_init_walker_lets_a_call_scoped_object_start_with_a_dict(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     source = """\
 class Wall:
     def __init__(self, rows):
@@ -468,7 +468,7 @@ def test_call_scope_is_decided_across_every_root_not_root_by_root(
 ) -> None:
     """A class built in one source root and kept by another is no call-scoped class: the walk is not separable by root,
     and a walk of the class's own root alone would excuse it."""
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo = tmp_path / "repo"
     home, other = repo / "packages" / "home" / "src", repo / "packages" / "other" / "src"
     (home / "pkg").mkdir(parents=True)
@@ -489,7 +489,7 @@ def test_the_two_walks_over_other_roots_each_decide_call_scope_over_their_own(
 ) -> None:
     """When the ``__init__`` walk and the changed-in-place walk are given different roots, each still decides call
     scope across its own roots (the runner shares one parse only when the roots are the same)."""
-    monkeypatch.setenv("DICT_STATE_ENFORCEMENT_MODE", "strict")
+    monkeypatch.setenv("THREETEARS_DICT_STATE_ENFORCEMENT_MODE", "strict")
     repo, root = _repo(tmp_path, {"mod.py": _WALL})
     other = repo / "other"
     (other / "keeping").mkdir(parents=True)

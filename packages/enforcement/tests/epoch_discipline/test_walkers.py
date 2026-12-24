@@ -8,10 +8,15 @@ its site was fixed, a waiver without a reason, a primitive that names nothing.
 
 from __future__ import annotations
 
+import inspect
 from pathlib import Path
 
 import pytest
 
+from threetears.core.backends.git.repos import RoutedGitStore
+from threetears.core.backends.git.store import GitDurableStore
+from threetears.core.backends.protocol import BulkDeletingStore
+from threetears.core.backends.sql import SqlL3Backend
 from threetears.enforcement.epoch_discipline import (
     RULE_EPOCH_BYPASS,
     RULE_L2_SWALLOW,
@@ -142,6 +147,13 @@ _VIOLATIONS: dict[str, list[str]] = {
         "class WidgetCollection:\n    async def purge(self, conn):\n        await self.delete_prefixes([{'a': 1}], conn=conn)\n",
         "class PrefixStore:\n    async def delete_prefixes(self, table, prefixes, *, conn):\n        return 0\n\n"
         "    async def purge(self, conn):\n        await self.delete_prefixes('t', [{'a': 1}], conn=conn)\n",
+        # an L3 backend's bulk delete names its table and max_rows, whatever its receiver is called
+        "async def purge(backend, keys):\n    await backend.delete_many('t', keys, max_rows=500)\n",
+        "async def purge(store, keys, conn):\n    await store.delete_many('t', keys, max_rows=500, conn=conn)\n",
+        "async def purge(store, keys):\n    await store.delete_many(keys, max_rows=500)\n",
+        "async def purge(store, args):\n    await store.delete_many(*args)\n",
+        # delete_many returning the rows it deleted is the same row write
+        "async def purge(store, keys, conn):\n    await store.delete_many_returning('t', keys, max_rows=500, conn=conn)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def all_roles(pool):\n    return await pool.fetch('SELECT id, name FROM roles')\n",
@@ -197,6 +209,9 @@ _COMPLIANT: dict[str, list[str]] = {
         # the collection calling its own delete_prefixes is the epoch-advancing primitive the advice names
         "class WidgetCollection:\n    async def delete_prefixes(self, prefixes, *, conn):\n        return 0\n\n"
         "    async def _delete_replaced(self, replaces, conn):\n        await self.delete_prefixes(replaces, conn=conn)\n",
+        # an object store's delete_many(keys) removes objects, not rows: no collection caches them
+        "async def prune(store, keys):\n    await store.delete_many(keys)\n",
+        "class EncryptedObjectStore:\n    async def delete_many(self, keys):\n        await self._inner.delete_many(keys)\n",
     ],
     RULE_WHOLE_REREAD: [
         "async def one(pool, key):\n    return await pool.fetchrow('SELECT * FROM roles WHERE id = $1', key)\n",
@@ -538,3 +553,21 @@ def test_a_block_declaration_lets_its_body_through_and_nothing_after_it(tmp_path
     assert "with whole_read_block(" in source and "SELECT * FROM others" in source, source
     findings = _declared_findings(tmp_path, source)
     assert len(findings) == 1 and "in fill: SELECT others" in findings[0], findings
+
+
+#: the protocol and the L3 backends whose row ``delete_many`` the object-store exemption tells apart by its shape
+_ROW_DELETE_MANY_OWNERS: list[type] = [BulkDeletingStore, SqlL3Backend, GitDurableStore, RoutedGitStore]
+
+
+@pytest.mark.parametrize("owner", _ROW_DELETE_MANY_OWNERS, ids=lambda owner: owner.__name__)
+def test_a_row_delete_many_names_its_table_first_and_requires_max_rows(owner: type) -> None:
+    """Flips if an L3 ``delete_many`` stops naming its table first or lets ``max_rows`` default: the epoch-bypass gate
+    exempts ``delete_many(<one argument>)`` with no keyword as an object store's (``_object_store_delete``), which is
+    sound only while every row delete needs a table and a ``max_rows`` keyword, so a default added later would hide a
+    row delete from the gate."""
+    # the class's own definition: each one writes its delete_many itself, so an inherited one would be a new shape
+    parameters = list(inspect.signature(vars(owner)["delete_many"]).parameters.values())
+    assert [each.name for each in parameters[:3]] == ["self", "table", "keys"], parameters
+    max_rows = next(each for each in parameters if each.name == "max_rows")
+    assert max_rows.kind is inspect.Parameter.KEYWORD_ONLY, max_rows
+    assert max_rows.default is inspect.Parameter.empty, max_rows

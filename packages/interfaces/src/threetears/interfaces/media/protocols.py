@@ -7,8 +7,8 @@ any specific infrastructure (S3, specific vision APIs, etc.).
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from collections.abc import AsyncIterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
@@ -26,6 +26,7 @@ __all__ = [
     "GENERATION_SIZE",
     "GENERATION_SOURCE_USED",
     "OBJECT_HANDLE_METADATA_KEY",
+    "ClosableObjectStore",
     "GeneratedImage",
     "ImageGenerationBackend",
     "MediaInfo",
@@ -35,6 +36,8 @@ __all__ = [
     "ObjectHandle",
     "ObjectListing",
     "ObjectStore",
+    "PresignedUpload",
+    "PresignedUploadStore",
     "TextProvider",
     "TranscriptionProvider",
     "VisionProvider",
@@ -615,5 +618,90 @@ class ObjectStore(Protocol):
         :ptype expires_in: int
         :return: presigned URL
         :rtype: str
+        """
+        ...
+
+
+@dataclass(frozen=True)
+class PresignedUpload:
+    """A signed upload: the URL and the headers its signature binds.
+
+    Only the store knows which headers its backend's signature covers, so the store builds both and every caller
+    hands them to the client unchanged: a caller that rebuilds the headers sends one backend's set to another.
+
+    :param url: the presigned PUT URL (a credential until it expires: do not log it; left out of the repr)
+    :ptype url: str
+    :param headers: the headers the client must send with the upload, exactly as named here; the backend refuses an
+        upload that leaves one out or sends another value
+    :ptype headers: Mapping[str, str]
+    """
+
+    url: str = field(repr=False)
+    headers: Mapping[str, str]
+
+
+@runtime_checkable
+class PresignedUploadStore(Protocol):
+    """An object store that can sign a time-limited URL a client uploads to directly.
+
+    Separate from :class:`ObjectStore` on purpose: adding a method there would break every existing implementer and
+    test fake. A store signs an upload only when the bytes a client sends straight to the backend are the bytes it
+    would have written itself, so a store that transforms on write (client-side encryption) or has no server to sign
+    for (a filesystem) does not implement this, and a caller checks ``isinstance(store, PresignedUploadStore)``
+    before relying on it.
+    """
+
+    async def presigned_put_url(
+        self,
+        key: str,
+        *,
+        content_type: str,
+        size_bytes: int,
+        expires_in: int = 300,
+        tagging: str | None = None,
+    ) -> PresignedUpload:
+        """Presigned PUT URL that accepts only this size, this type and (when given) this tag.
+
+        The size, type and tag are part of the signature, so the backend refuses an upload that sends any other. The
+        store returns the headers its signature binds, named as its backend names them, and the client sends exactly
+        those: header names differ between backends, so only the store that signed can say which.
+
+        The URL works until it expires, not once: whoever holds it can send another body of the same size and type and
+        replace the object, and an upload begun before it expires can land after. So nothing checked about the object
+        holds until it is copied to a key no URL signs.
+
+        :param key: object key to write
+        :ptype key: str
+        :param content_type: the one MIME type the upload may carry
+        :ptype content_type: str
+        :param size_bytes: the exact byte length the upload must have; at least 1, and no more than the backend takes
+            in one PUT
+        :ptype size_bytes: int
+        :param expires_in: URL validity in seconds; at least 1, and no more than the backend signs for
+        :ptype expires_in: int
+        :param tagging: URL-encoded object tags the upload must send (``a=b&c=d``), or ``None`` for none
+        :ptype tagging: str | None
+        :return: the presigned URL and the headers the client must send
+        :rtype: PresignedUpload
+        :raises ValueError: when ``size_bytes`` or ``expires_in`` is outside what the backend accepts
+        """
+        ...
+
+
+@runtime_checkable
+class ClosableObjectStore(Protocol):
+    """An object store that holds a connection open between requests, which :meth:`aclose` lets go of.
+
+    Separate from :class:`ObjectStore` for the reason :class:`PresignedUploadStore` is: a method added there would
+    break every implementer and test fake, and most hold nothing to close (a filesystem store opens a file per
+    request). A wrapper over another store, or a class handed one, checks ``isinstance(store, ClosableObjectStore)``
+    before closing it.
+    """
+
+    async def aclose(self) -> None:
+        """Close what the store holds open; harmless when nothing is open.
+
+        :return: nothing
+        :rtype: None
         """
         ...

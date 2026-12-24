@@ -24,7 +24,7 @@ class TestDefaults:
 
     def test_default_mode_env_var(self, tmp_path: Path) -> None:
         config = CacheEnforcementConfig(repo_root=tmp_path)
-        assert config.mode_env_var == "CACHE_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_CACHE_ENFORCEMENT_MODE"
 
     def test_default_allowed_sites_empty(self, tmp_path: Path) -> None:
         config = CacheEnforcementConfig(repo_root=tmp_path)

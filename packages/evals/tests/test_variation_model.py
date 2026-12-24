@@ -80,6 +80,7 @@ from packages.evals.tests.fixtures.toyhost.launch import TOYHOST_LAUNCH_SETTINGS
 from packages.evals.tests.fixtures.toyhost.run import RUN_DOCUMENTS, RUN_MODELS, toyhost_template
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, ops_fixture
+from packages.evals.tests.read_path_support import CountingStore
 
 #: The model the launches name to write their cases.
 WRITER = "writer-a"
@@ -1143,6 +1144,33 @@ def test_a_new_revision_judged_by_another_model_than_the_revision_before_it_read
     assert f"nor of revision 1 of {first.name!r}" in price.basis
     assert "revision 1's priced runs differ in judge (" in price.basis and "'judge-dear'" in price.basis, price.basis
     assert "candidate model (" not in price.basis, "only what differs is named"
+
+
+def test_an_earlier_revision_s_closest_priced_run_is_found_in_one_bounded_count_however_long_its_history() -> None:
+    """Naming the closest priced run of a revision the arm cannot price from counted every run of it in one grouped
+    read, which a host's store answers by reading every result of every run named. The closest is asked about first,
+    a bounded batch at a time, so a revision with a long history costs the arm the one count that finds it."""
+    named: dict[int, list[list[str] | None]] = {}
+    for n_far in (5, 50):
+        counting = CountingStore()
+        storage = EvalStorage(counting)
+        host, _client = toyhost_launch_host(storage=storage)
+        first, second = _revisions(storage, {"description": "a reset's new wording"})
+        _history(storage, template_id=first.id, model="m-other", costs=[0.10, 0.20, 0.30])
+        for _far in range(n_far):
+            _history(storage, template_id=first.id, model="m-other", costs=[0.10, 0.20], cassette_mode="replay")
+            _history(storage, template_id=first.id, model="m-other", costs=[None, None], cassette_mode="replay")
+        counting.grouped_runs.clear()
+
+        price = history_launch_pricer(host.eval_host)(_quote(template_id=second.id))
+
+        named[n_far] = list(counting.grouped_runs)
+        assert price.predicted_usd is None
+        assert "; revision 1's priced runs differ in candidate model ('m-other' there, 'm-priced' here);" in (
+            price.basis
+        ), price.basis
+        assert "cassette mode ('replay'" not in price.basis, "only the closest priced run is named"
+    assert [len(runs or []) for runs in named[5]] == [len(runs or []) for runs in named[50]] == [8], named
 
 
 def test_a_step_changing_a_dimension_s_judge_pin_stops_the_walk_naming_it() -> None:

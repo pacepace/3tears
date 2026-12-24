@@ -1,6 +1,6 @@
 """A judge campaign's readout: per judge and criterion, agreement with the labels, with itself, and parse validity (#628).
 
-A judge campaign's cells are judge trials (:class:`~threetears.evals.kernel.JudgeTrial`, on each result's
+A judge campaign's cells are judge trials (:class:`~threetears.evals.kernel.judge_cases.JudgeTrial`, on each result's
 ``kind_payload``): one judge configuration asked one frozen case's criterion. This module pools them into the three
 measures a judge is held to, **per (judge, criterion)** — the judge as :class:`~threetears.evals.analysis.JudgeKey`
 keys one (the criterion's dim and scale, the served model, the config that asked, the temperature the call was sent
@@ -47,7 +47,7 @@ from threetears.evals.analysis.agreement import (
     sent_settings_key,
 )
 from threetears.evals.kernel.run_pages import without_payloads
-from threetears.evals.kernel.judge_cases import JudgeTrial, judge_trial_of
+from threetears.evals.kernel.judge_cases import JudgeTrial, asked_per_unit, judge_trial_of
 from threetears.evals.schema.base import EvalDocumentModel
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.models import (
@@ -146,6 +146,7 @@ class JudgeKindReading(EvalDocumentModel):
             self.judge_config_id,
             self.judge_temperature,
             sent_settings_key(self.judge_sent_settings),
+            per_unit=asked_per_unit(self.criterion_digest),
         )
 
 
@@ -196,6 +197,7 @@ def _key_of(trial: JudgeTrial) -> JudgeKey:
         trial.judge_config_id,
         trial.judge_temperature,
         sent_settings_key(trial.judge_sent_settings),
+        per_unit=asked_per_unit(trial.criterion_digest),
     )
 
 
@@ -226,7 +228,6 @@ def _reading_of_case(
     """One case's trials as the shape the agreement reads take: a result holding the first score, the rest as repeats.
 
     :return: The restated result and its labels as person ratings of it, or ``None`` when no trial of the case scored.
-    :rtype: tuple[EvalResult, list[CalibrationRating]] | None
     """
     first_index = next((i for i, (_, trial) in enumerate(entries) if trial.outcome == "scored"), None)
     if first_index is None:
@@ -306,9 +307,7 @@ def judge_kind_readings(results: Iterable[EvalResult]) -> JudgeKindReadings:
     :param results: The judge campaign's results — every result of its runs, walked once, so they can be read a page
         at a time; each is kept without its verbatim fields once its trial is read. A result carrying no judge trial is
         listed as unread, never guessed at.
-    :ptype results: Iterable[EvalResult]
     :return: The readings, and every result left out with why.
-    :rtype: JudgeKindReadings
     """
     groups: dict[_GroupKey, list[tuple[EvalResult, JudgeTrial]]] = {}
     unread: list[UnreadJudgeTrial] = []
@@ -348,8 +347,13 @@ def judge_kind_readings(results: Iterable[EvalResult]) -> JudgeKindReadings:
         scored = sum(1 for trial in trials if trial.outcome == "scored")
         cannot_tell = sum(1 for trial in trials if trial.outcome == "cannot_tell")
         invalid = sum(1 for trial in trials if trial.outcome == "invalid")
-        label = _matching(judge_agreement(ratings, restated).dimensions, key)
-        repeat = _matching(judge_self_agreement(restated).dimensions, key)
+        # A case is one whole judge call, so its answers are restated as a whole output's scores whatever it asked of;
+        # the label agreement says which it was, as the reading does.
+        restated_as = key._replace(per_unit=False)
+        label = _matching(judge_agreement(ratings, restated).dimensions, restated_as)
+        repeat = _matching(judge_self_agreement(restated).dimensions, restated_as)
+        if label is not None:
+            label = label.model_copy(update={"per_unit": key.per_unit})
         readings.append(
             JudgeKindReading(
                 rubric_dim=key.rubric_dim,

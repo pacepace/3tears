@@ -325,6 +325,9 @@ def _receivers() -> dict[str, str | dict[Principal, tuple[str, ...]]]:
         "packages/nats/src/threetears/nats/cross_worker_cancel.py::CrossWorkerCanceller.bind": _NOT_WIRED,
         "packages/nats/src/threetears/nats/forward.py::serve_owner": _PRIMITIVE,
         "packages/nats/src/threetears/nats/kv.py::_KeyWatchConsumer.open": _ON_THE_INBOX,
+        # a credential renewal subscribing a key watch's inbox on its successor connection: the same inbox
+        "packages/nats/src/threetears/nats/kv.py::_KeyWatchConsumer.subscribe_on": _ON_THE_INBOX,
+        "packages/nats/src/threetears/nats/kv.py::ReconnectSignal.move_watches_onto": _ON_THE_INBOX,
         "packages/nats/src/threetears/nats/oplog.py::OpLog.replay": _ON_THE_INBOX,
         "packages/nats/src/threetears/nats/pipe.py::PipeStream.open": _PRIMITIVE,
         "packages/nats/src/threetears/nats/pipe.py::serve_pipe": _PRIMITIVE,
