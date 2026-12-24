@@ -581,7 +581,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: gains ``cursor`` and ``limit``, a paging line and ``next`` in what it returns; and when analyses_undescribable's
 #: detail stopped saying it reads each analysis's variant index on every call (#1385). Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "06a245f073ed34e3d850c277d91850fec8249245cfc6aa9be8fde297b3701177"
+#: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
+#: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "9aa423473e3c1dddd58c119cf73c34233e900d1cd2047adfe53c39e3e05c9570"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

@@ -115,7 +115,9 @@ async def test_a_report_is_stored_after_a_tool_breaks_once_and_every_record_name
     assert "TypeError" not in broke["content"], "the model is told what to do, never handed a traceback"
     (record,) = [record for record in caplog.records if record.name == SESSION_LOGGER]
     assert record.levelno == logging.ERROR and ", in _price_fails" in _formatted(record)
-    assert result.stored.generation["tally"]["tool_failures"] == [
+    tally = result.stored.generation["tally"]
+    assert isinstance(tally, dict)
+    assert tally["tool_failures"] == [
         {
             "session": "analyst",
             "role": "analyst",

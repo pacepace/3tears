@@ -560,6 +560,7 @@ async def test_a_margin_with_no_control_is_answered_with_arms_that_work() -> Non
         caller=CALLER,
     )
     assert not created.is_error, created.text
+    assert created.structured is not None
     assert created.structured["title"].startswith("current vs new")
     assert [(arm["label"], arm["role"]) for arm in created.structured["arms"]] == [
         ("current", "control"),
