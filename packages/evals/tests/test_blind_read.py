@@ -1851,7 +1851,6 @@ def test_the_pure_core_imports_no_page_form_or_quick_path_module() -> None:
     assert engine == {
         "threetears.evals.analysis.agreement",
         "threetears.evals.analysis.stats",
-        "threetears.evals.kernel.evidence_tiers",
         # The one place what a unit's judge read is made, which a read over units shows.
         "threetears.evals.kernel.unit_rubric",
         "threetears.evals.schema.blind_read",

@@ -368,8 +368,8 @@ async def test_a_claims_eval_with_a_judged_dimension_keeps_its_pass_rate() -> No
     # left unsaid reads as calibrated.
     printed = result.render()
     assert (
-        f"Judge {MODEL} is uncalibrated on answer clear: no human labels are stored with its runs (labels read from a "
-        "file are not), so its scores are directional. Rate about 20 of its outputs to calibrate it."
+        f"Judge {MODEL} is uncalibrated on answer clear: no human labels are stored with its runs, so its scores are "
+        "directional. Labels read from a file are not stored. Rate about 20 of its outputs to calibrate it."
     ) in printed
     assert UNCALIBRATED in printed
 

@@ -444,7 +444,8 @@ def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
         more = f"Rate about {criterion.results_needed or criterion.min_results} of its outputs to calibrate it."
         if criterion.n == 0:
             state = "is uncalibrated"
-            why = "no human labels are stored with its runs (labels read from a file are not)"
+            why = "no human labels are stored with its runs"
+            more = f"Labels read from a file are not stored. {more}"
         else:
             state = "is not yet calibrated"
             agreed = "" if criterion.agreed is None else f" (the judge agreed on {criterion.agreed} of {criterion.n})"

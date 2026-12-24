@@ -526,7 +526,7 @@ def test_criteria_set_late_are_one_sentence_naming_each_with_its_aspects() -> No
 
 def test_a_condition_reads_as_one_sentence_with_its_fact_in_every_form() -> None:
     page = _page(_conditions(("judge_uncalibrated", "Only if it favours one arm.")))
-    said = "o person has checked the judge's scoring yet, which matters if it favours one arm."
+    said = "o person's check of the judge's scoring is on record, which matters if it favours one arm."
 
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
     # In a column of its own beside its label on the page, so it opens as a sentence; run in after its bold lead-in in
