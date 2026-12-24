@@ -238,8 +238,8 @@ class TestTheCheckpointerEnds:
                     self.armed = False
                     before = self.puts
                     resetting = threading.Thread(target=backend.reset, daemon=True)
+                    resetting.start()  # started before it is seen: the test's thread joins whatever it finds here
                     resets.append(resetting)
-                    resetting.start()
                     _until(lambda: self.puts > before, "the reset's stop and wake landed")
                 return super().get_nowait()
 
