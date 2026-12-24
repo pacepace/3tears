@@ -685,7 +685,7 @@ def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_th
     assert (merged["decided_by"].text, merged["none"].text, merged["observed"].text) == (
         "Pass rate",
         "75 cases, $0.53",
-        "233 cases, $1.6",
+        "233 cases, $1.63",
     )
     (fold,) = [fold for fold in page.aspects if fold.aspect == "billing"]
     projected = next(

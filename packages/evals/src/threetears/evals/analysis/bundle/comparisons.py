@@ -91,7 +91,7 @@ from threetears.evals.kernel.metrics import (
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView, rejudge_records
-from threetears.evals.kernel.scoring import capability_scores
+from threetears.evals.kernel.scoring import PassStandard, capability_scores
 from threetears.evals.schema.models import RubricScale
 from threetears.evals.kernel.surface import (
     GuardrailCell,
@@ -512,9 +512,7 @@ def reading_range(
     return next((judged.value_range for judged in measures_judged if judged.name == name), None)
 
 
-def _trial_pass_counts(
-    members: list[ResultView], *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]
-) -> dict[str, tuple[int, int]]:
+def _trial_pass_counts(members: list[ResultView], standard: PassStandard) -> dict[str, tuple[int, int]]:
     """One cell's overall pass rate per case, as counts: each case's usable trials passed and its usable trials, the
     case's share passed being the one over the other.
 
@@ -526,14 +524,13 @@ def _trial_pass_counts(
     of its trials passed only because nothing could fail it.
 
     :param members: One cell's results.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach to pass.
-    :param catalog: The bundle's measure catalog, which says which checks a trial is graded on.
+    :param standard: What the aspect holds a trial to, as the scoreboard is given it.
     :return: ``{test_case_id: (passed, usable)}`` over the cases with a usable trial.
     """
     by_case: dict[str, list[bool]] = defaultdict(list)
     graded = False
     for result in members:
-        reading = read_trial(result, rubric_threshold=rubric_threshold, catalog=catalog)
+        reading = read_trial(result, standard)
         if reading.state != "lost":
             by_case[result.test_case_id].append(reading.state == "passed")
             graded = graded or not reading.no_criterion
@@ -805,17 +802,11 @@ def _answered_nothing_reason(silent: Sequence[str]) -> str:
 _NO_ANSWER: frozenset[str] = frozenset({"model_failed", "code_raised"})
 
 
-def _answered_none(
-    members: Sequence[ResultView], *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]
-) -> bool:
+def _answered_none(members: Sequence[ResultView], standard: PassStandard) -> bool:
     """Whether a cell answered nothing: it has a graded trial, and on every one the candidate failed without answering
     (:func:`~threetears.evals.analysis.bundle.trials.read_trial`, the reading the scoreboard counts), so its readings
     are its raises stored as misses. ``PassCount.none_answered`` is the same rule over an arm's census."""
-    graded = [
-        reading
-        for result in members
-        if (reading := read_trial(result, rubric_threshold=rubric_threshold, catalog=catalog)).state != "lost"
-    ]
+    graded = [reading for result in members if (reading := read_trial(result, standard)).state != "lost"]
     return bool(graded) and all(reading.state == "failed" and reading.cause in _NO_ANSWER for reading in graded)
 
 
@@ -1789,13 +1780,14 @@ def _question_lean(
     declared: AspectDeclaration | None, first_result_at: str | None
 ) -> Literal["better", "worse"] | None:
     """The side an asked question leans its bet toward: ``worse`` for one with a margin (a gate: is the arm no worse),
-    ``better`` otherwise; None, the even hedge, where no question is asked or the question, its control or its margin
-    was set after the aspect's first result (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`): a lean
-    chosen once the readings were visible could point at whichever arm leads."""
+    ``better`` otherwise; None, the even hedge, where no question is asked or the question, its control, its margin or
+    what its pass is made of was set after the aspect's first result
+    (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`): a lean chosen once the readings were visible could
+    point at whichever arm leads."""
     if declared is None or not asks_a_question(declared):
         return None
     late = {criterion.criterion for criterion in late_criteria(declared, first_result_at)}
-    if late & {"aspect", "control", "margin"}:
+    if late & {"aspect", "control", "margin", "pass_rule"}:
         return None
     return "worse" if declared.margin is not None else "better"
 
@@ -1816,16 +1808,27 @@ def _question_advice(declared: AspectDeclaration | None) -> _AdviceRule:
     return _AdviceRule(reading=reading, undo=undo, ignored=declared.undo_ignored is not None, points=points)
 
 
-def _one_check(members: Iterable[ResultView], catalog: Mapping[str, MetricDescriptor]) -> str | None:
-    """The one check every trial of ``members`` is graded on, by the measure its pass rate is read under (a classifier's
-    label by its accuracy, which reads the label's matches one for one); None where any trial is graded on anything
-    beside or instead of it (another check, a judged dimension or a judge), or on nothing at all.
+def _one_check(members: Iterable[ResultView], standard: PassStandard) -> tuple[ComparisonReading, str] | None:
+    """The one check a trial's pass is made of, as the family reads it (a classifier's label by its accuracy, which reads
+    the label's matches one for one); None where a pass is made of more, or of nothing.
 
-    Read off what each trial is graded on, as :func:`~threetears.evals.kernel.scoring.failed_checks` and
-    :func:`~threetears.evals.kernel.scoring.has_pass_criterion` read it, never off how any trial came out: whether the
-    overall pass rate is that check is settled before an outcome is seen, so reading the two once never picks a family
-    by the data it then tests.
+    Where the aspect declares its pass checks, the declaration answers: its one name, whatever else the trials are graded
+    on. Where it declares none, the pass is every check, so ``members`` answer: the one check each of them is graded on,
+    and None where any is graded on anything beside or instead of it (another check, a judged dimension or a judge).
+
+    Read off what each trial is graded on, as :func:`~threetears.evals.kernel.scoring.trial_verdict` reads it, never off
+    how any trial came out: whether the overall pass rate is that check is settled before an outcome is seen, so reading
+    the two once never picks a family by the data it then tests.
     """
+    if standard.pass_checks:
+        if len(standard.pass_checks) > 1:
+            return None
+        (declared,) = standard.pass_checks
+        if declared == MATCH_MEASURE:
+            return "measure", ACCURACY_MEASURE
+        if goal_check_measure(declared) in standard.catalog:
+            return "measure", goal_check_measure(declared)
+        return ("measure" if declared in standard.catalog else "judged"), declared
     names: set[str] = set()
     for result in members:
         if (
@@ -1838,18 +1841,18 @@ def _one_check(members: Iterable[ResultView], catalog: Mapping[str, MetricDescri
         names.update(
             name
             for name in result.host_measures
-            if name == MATCH_MEASURE or ((descriptor := catalog.get(name)) is not None and descriptor.is_check)
+            if name == MATCH_MEASURE or ((descriptor := standard.catalog.get(name)) is not None and descriptor.is_check)
         )
         if len(names) > 1:
             return None
     if not names:
         return None
     (name,) = names
-    return ACCURACY_MEASURE if name == MATCH_MEASURE else name
+    return "measure", ACCURACY_MEASURE if name == MATCH_MEASURE else name
 
 
 def _repeats_a_reading(
-    check: str | None,
+    check: tuple[ComparisonReading, str] | None,
     readings: Mapping[tuple[ComparisonReading, str], bool],
     pair: tuple[Mapping[tuple[ComparisonReading, str], Mapping[str, float]], ...],
     sides: tuple[Mapping[str, float], Mapping[str, float]],
@@ -1857,12 +1860,12 @@ def _repeats_a_reading(
 ) -> bool:
     """Whether the overall pass rate of a pair is a reading the family already tests: the pair's one ``check``
     (:func:`_one_check`), in the family, higher better, on the pass rate's range, and holding exactly the pass rate's
-    per-case values on both sides. An eval of one check passes a trial exactly where the check holds, so its pass rate
+    per-case values on both sides. A pass of one check holds a trial exactly where the check does, so its pass rate
     is that check case for case: tested again it would be one hypothesis counted twice, which halves the level of each
-    under Holm. Where a trial is graded on anything else, or a trial was lost or failed with no check recorded, the
+    under Holm. Where a pass is made of anything else, or a trial was lost or failed with no check recorded, the
     two differ and both are read.
 
-    :param check: The one check both cells' trials are graded on, or None.
+    :param check: The one check both cells' passes are made of, as the family reads it, or None.
     :param readings: The family's readings, each with its better direction.
     :param pair: The control's and the contrast's per-case values, by reading.
     :param sides: The pass rate's per-case values, the control's and the contrast's.
@@ -1870,11 +1873,10 @@ def _repeats_a_reading(
     """
     if check is None:
         return False
-    reading: tuple[ComparisonReading, str] = ("measure", check)
     return (
-        readings.get(reading) is True
-        and range_of(reading) == _TRIAL_PASS_RANGE
-        and all(by_reading.get(reading) == side for by_reading, side in zip(pair, sides, strict=True))
+        readings.get(check) is True
+        and range_of(check) == _TRIAL_PASS_RANGE
+        and all(by_reading.get(check) == side for by_reading, side in zip(pair, sides, strict=True))
     )
 
 
@@ -1893,7 +1895,7 @@ def multiple_comparisons(
     run_margins: Mapping[str, float] | None = None,
     contended: Collection[CellKey] = frozenset(),
     rigs: Mapping[str, str] | None = None,
-    rubric_threshold: int,
+    standard: PassStandard,
     planned_looks: int | None = None,
     reread_order: Mapping[str, int] | None = None,
     redrawn: RedrawnCells = RedrawnCells(),
@@ -1924,8 +1926,8 @@ def multiple_comparisons(
     **The overall pass rate joins the question's family whenever a question is asked**, with a margin (how far the
     pass rate may fall) or with none (a superiority question, its drop read against zero): either way the pass rate is
     a hypothesis the question asks and its family grows by one, every adjusted p in it moving with it, so a gate and a
-    campaign's verdicts read the question's pass rate as its page does. Where every trial of a pair is graded on one
-    check alone, and that check is in the family, the pass rate is that check case for case: the two are one
+    campaign's verdicts read the question's pass rate as its page does. Where a pass is made of one check alone
+    (the one a design declares, or the one every trial of a pair is graded on), and that check is in the family, the pass rate is that check case for case: the two are one
     hypothesis, the check carries it, and the pass rate is not tested again on that pair (:func:`_repeats_a_reading`). It never joins the family of an aspect
     asked no question, whose size it would move over unchanged runs; beside declared primary readings that do not name
     it, it is one of the question's leads (``MultipleComparisons.exploratory``). Each case's value is the share of its usable trials that passed
@@ -1956,8 +1958,8 @@ def multiple_comparisons(
         reason a comparison or a guardrail on elapsed time could not be read, where it could not.
     :param rigs: Apparatus class id → the class of its rig alone, for each class split on the answering model
         (:func:`~threetears.evals.analysis.cells.rig_of`); a class absent here is its own rig.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach for a trial to pass, which the overall pass
-        rate's per-case shares read (:func:`_trial_pass_counts`), as the scoreboard does.
+    :param standard: What the aspect holds a trial to, which the overall pass rate's per-case shares read
+        (:func:`_trial_pass_counts`), as the scoreboard does.
     :param planned_looks: The looks the plan in force allows (:func:`aspect_looks`' ``planned``): each verdict is then
         read at α/L (:func:`~threetears.evals.analysis.significance.looks_alpha`) and a guardrail's ``held`` on the
         interval at :func:`~threetears.evals.analysis.significance.looks_confidence`. None reads every look at α.
@@ -1987,7 +1989,7 @@ def multiple_comparisons(
                     measures_judged=measures_judged,
                     guardrails=guardrail_readings,
                     contended=contended,
-                    rubric_threshold=rubric_threshold,
+                    standard=standard,
                     profile=profile,
                 ),
             ),
@@ -1996,7 +1998,7 @@ def multiple_comparisons(
                 [],
                 withheld=_NO_CONTROL_TO_HOLD_AGAINST if guardrail_readings else None,
             ),
-            _choice_contrasts(results_by_cell, rubric_threshold=rubric_threshold, catalog=catalog, rigs=rigs or {}),
+            _choice_contrasts(results_by_cell, standard=standard, rigs=rigs or {}),
         )
     axes_asked = question_axes(declared)
     # An aspect that asked nothing is not thereby licensed to report chance differences: its family is every
@@ -2020,17 +2022,13 @@ def multiple_comparisons(
     for key, members in results_by_cell.items():
         by_reading, counted = _per_case(members, judged_rows, profile=profile)
         values[key], observed[key] = dict(by_reading.items()), dict(counted.items())
-        counts = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
+        counts = _trial_pass_counts(members, standard)
         values[key][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
         observed[key][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
         trials[key] = counts
     # The cells that answered nothing: no comparison or guardrail reads one against another, since its readings are its
     # raises stored as misses (:func:`_answered_none`).
-    silent_cells = {
-        key
-        for key, members in results_by_cell.items()
-        if _answered_none(members, rubric_threshold=rubric_threshold, catalog=catalog)
-    }
+    silent_cells = {key for key, members in results_by_cell.items() if _answered_none(members, standard)}
     pairs = [
         (control_key, contrast_key)
         for control_key in sorted(values)
@@ -2068,13 +2066,13 @@ def multiple_comparisons(
                     # A side with no usable graded trial has no pass rate; the scoreboard says why, not a contrast.
                     continue
                 if reading[0] == "trial" and _repeats_a_reading(
-                    _one_check([*results_by_cell[control_key], *results_by_cell[contrast_key]], catalog),
+                    _one_check([*results_by_cell[control_key], *results_by_cell[contrast_key]], standard),
                     readings,
                     (values[control_key], values[contrast_key]),
                     (control_values, contrast_values),
                     range_of,
                 ):
-                    # The pass rate of an eval with one check is that check, case for case: one hypothesis, read once,
+                    # Where a pass is one check, its rate is that check, case for case: one hypothesis, read once,
                     # on the quick path and the engine alike.
                     continue
                 threshold, margin_source = _margin_of(reading, catalog, run_margins or {})
@@ -2239,7 +2237,7 @@ def identical_arms_readings(
     measures_judged: list[JudgedMeasure],
     profile: HostProfile,
     run_margins: Mapping[str, float] | None = None,
-    rubric_threshold: int,
+    standard: PassStandard,
 ) -> IdenticalArmsReadings:
     """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
     read, through the functions they are read by, each test uncorrected until :func:`identical_arms_family` corrects
@@ -2258,7 +2256,7 @@ def identical_arms_readings(
     :param measures_judged: The bundle's judged measures.
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach for a trial to pass.
+    :param standard: What the aspect holds a trial to.
     :return: The pair's tests, the first set-up as control and the second as contrast.
     """
     axes = question_axes(declared)
@@ -2274,7 +2272,7 @@ def identical_arms_readings(
         by_reading, counted = _per_case(list(members), judged_rows, profile=profile)
         values.append(dict(by_reading.items()))
         observed.append(dict(counted.items()))
-        counts = _trial_pass_counts(list(members), rubric_threshold=rubric_threshold, catalog=catalog)
+        counts = _trial_pass_counts(list(members), standard)
         values[-1][("trial", TRIAL_PASS_NAME)] = {case: passed / usable for case, (passed, usable) in counts.items()}
         observed[-1][("trial", TRIAL_PASS_NAME)] = {case: usable for case, (_passed, usable) in counts.items()}
     judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
@@ -2290,7 +2288,7 @@ def identical_arms_readings(
         if reading[0] == "trial" and not (first_values and again_values):
             continue
         if reading[0] == "trial" and _repeats_a_reading(
-            _one_check([*first[1], *again[1]], catalog),
+            _one_check([*first[1], *again[1]], standard),
             readings,
             (values[0], values[1]),
             (first_values, again_values),
@@ -2352,7 +2350,7 @@ def _arm_cases(
     measures_judged: list[JudgedMeasure],
     guardrails: Collection[tuple[ComparisonReading, str]],
     contended: Collection[CellKey],
-    rubric_threshold: int,
+    standard: PassStandard,
     profile: HostProfile,
 ) -> list[ArmCases]:
     """With no control, each cell's figures case by case on the readings a comparison with one would read: the pass rate,
@@ -2373,10 +2371,10 @@ def _arm_cases(
     judged_rows = _by_result(records)
     held: list[ArmCases] = []
     for key, members in sorted(results_by_cell.items()):
-        if _answered_none(members, rubric_threshold=rubric_threshold, catalog=catalog):
+        if _answered_none(members, standard):
             continue
         by_reading, counted = _per_case(members, judged_rows, profile=profile)
-        passes = _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
+        passes = _trial_pass_counts(members, standard)
         found: dict[tuple[ComparisonReading, str], dict[str, tuple[float, int]]] = {
             ("trial", TRIAL_PASS_NAME): {case: (passed / usable, usable) for case, (passed, usable) in passes.items()}
         }
@@ -2396,8 +2394,7 @@ def _arm_cases(
 def _choice_contrasts(
     results_by_cell: dict[CellKey, list[ResultView]],
     *,
-    rubric_threshold: int,
-    catalog: dict[str, MetricDescriptor],
+    standard: PassStandard,
     rigs: Mapping[str, str],
 ) -> list[FloorContrast]:
     """With no control, every pair of arms under one rig on the overall pass rate, per case: what a choice's pairwise
@@ -2406,10 +2403,7 @@ def _choice_contrasts(
 
     :return: One contrast per pair of cells under one rig with two cases a side, in variant-key order.
     """
-    counts = {
-        key: _trial_pass_counts(members, rubric_threshold=rubric_threshold, catalog=catalog)
-        for key, members in results_by_cell.items()
-    }
+    counts = {key: _trial_pass_counts(members, standard) for key, members in results_by_cell.items()}
     values = {
         key: {case: passed / usable for case, (passed, usable) in by_case.items()} for key, by_case in counts.items()
     }

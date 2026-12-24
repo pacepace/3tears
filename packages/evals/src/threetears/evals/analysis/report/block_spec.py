@@ -87,7 +87,7 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.charts import KIT_CHARTS
 from threetears.evals.analysis.report.keys.figure import DIRECTION_WORDS
 from threetears.evals.analysis.report.keys.names import reader_names
-from threetears.evals.analysis.report.keys.prices import price_frontier
+from threetears.evals.analysis.report.keys.prices import price_frontier, priced_by_month
 from threetears.evals.analysis.report.keys.resolve import figure_unit, format_figure, parse_key, resolve
 from threetears.evals.analysis.report.keys.vocabulary import on_lead_aspect
 from threetears.evals.analysis.analyst.compare import ComparisonRow, arms_compare
@@ -693,7 +693,7 @@ def _unit(chart: PlannedChart, report_input: ReportInput, path: str, faults: lis
     if source == "cost_sources":
         return "usd_per_1k"
     if source == "prices":
-        return "dollars" if report_input.meta.volume_per_month is not None else "usd_per_1k"
+        return "dollars" if priced_by_month(report_input) else "usd_per_1k"
     if source in ("compare", "levers"):
         return _only(contrast_unit_of(report_input, key) for key in query.measures)
     if source == "settle":

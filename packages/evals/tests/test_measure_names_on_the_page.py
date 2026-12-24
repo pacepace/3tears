@@ -24,7 +24,6 @@ import pytest
 
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.serialize import ReportFormat
-from threetears.evals.kernel.numbers import MoneyForm
 from threetears.evals.analysis import build_code_only_report, campaign_report, campaign_report_html, report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -379,7 +378,7 @@ def test_no_glossary_term_is_linked_inside_a_measure_s_name_wherever_a_line_prin
             {
                 "aspect": TableCell(value="Research quality"),
                 "budget": PageForms.off_page().unit_cell(0.0, "", (0.0, 0.0)),
-                "spend": PageForms.off_page().money_cell(MoneyForm(decimals=1), 2.7, (2.5, 3.0)),
+                "spend": PageForms.off_page().money_cell(2.7, (2.5, 3.0)),
             }
         ],
         order="aspect by aspect",

@@ -28,7 +28,6 @@ from threetears.evals.analysis.report.keys.figure import (
     _SCALE_COUNTS,
     _SPELLINGS,
     _UNIT_PHRASES,
-    _WHOLE_DOLLARS_FROM,
     _count,
     _listed,
 )
@@ -38,7 +37,6 @@ from threetears.evals.analysis.report.keys.reads import (
     _SLICE_DERIVED,
     _input_unit_phrases,
     _money_per,
-    cost_basis,
     held_means,
 )
 from threetears.evals.analysis.report.keys.separation import _arms
@@ -366,8 +364,6 @@ def _resolved(key: str, report_input: ReportInput) -> Figure:
         figure = replace(
             figure,
             amounts=_money_amounts(reading, figure, report_input),
-            spread=_change_spread(reading, figure, report_input),
-            reconciles=_beside_its_month(reading, figure, report_input),
         )
     if figure.kind in ("number", "interval") and (
         figure.scale in PER_THOUSAND_FACTORS or _family_word(reading) in _COST_RATIOS
@@ -528,14 +524,6 @@ def is_rubric_score(report_input: ReportInput, key: str, *, kind: str | None = N
     )
 
 
-def _beside_its_month(reading: _Reading, figure: Figure, report_input: ReportInput) -> bool:
-    """Whether a money figure is the page's cost per 1,000 (``cost_per_1k.<arm>``, or the cost basis measure it is read
-    from) where a monthly volume is declared, so its month (``cost_per_month.<arm>``) is printed from it."""
-    if report_input.meta.volume_per_month is None or figure.change or figure.total:
-        return False
-    return _family_word(reading) == "cost_per_1k" or cost_basis(report_input).source in reading.values
-
-
 #: The families whose figure is a ratio of two arms' costs, not money, which a partly priced cost leaves a ratio to a
 #: smaller total.
 _COST_RATIOS = frozenset({"cost.uplift", "cost.gap", "cost.uplift_range"})
@@ -674,30 +662,6 @@ def _money_amounts(reading: _Reading, figure: Figure, report_input: ReportInput)
         found = tuple(amounts or _numbers_of(siblings))
     cached[key] = found
     return found
-
-
-def _change_spread(reading: _Reading, figure: Figure, report_input: ReportInput) -> float | None:
-    """The width of the interval a money change is read with: its own, for an interval; for a number, its family's
-    interval at the same arms (a contrast's delta beside its ``interval``), where it states one."""
-    if not figure.change:
-        return None
-    if isinstance(figure.value, tuple):
-        return abs(figure.value[1] - figure.value[0])
-    statistic = reading.family.statistic()
-    if statistic is None:
-        return None
-    at = [slot for slot in reading.family.slots if not isinstance(slot, _Word)].index(statistic)
-    for option in ("interval", "ci", "gain_interval"):
-        if option in statistic.options:
-            values = list(reading.values)
-            values[at] = option
-            try:
-                held = reading.family.resolve(report_input, tuple(values), ".".join(values))
-            except UnresolvableReference:
-                # NOSILENT: a change whose family states no interval at these arms reads its set's own decimals.
-                return None
-            return abs(held.value[1] - held.value[0]) if isinstance(held.value, tuple) else None
-    return None
 
 
 def _one_reading(key: str, report_input: ReportInput) -> _Reading:
@@ -916,9 +880,7 @@ def _spelling_for(figure: Figure, filters: tuple[str, ...]) -> str:
     return defaults.get(figure.scale, "plain")
 
 
-def _spell(
-    value: float, figure: Figure, spelling: str, absolute: bool, forms: PageForms, *, finer: bool = False
-) -> _Spelled:
+def _spell(value: float, figure: Figure, spelling: str, absolute: bool, forms: PageForms) -> _Spelled:
     """A figure's number by the spelling its filters chose, or the filter refused: which spelling suits which scale is
     the grammar's, and every number's text is the page's forms' (each ``PageForms.key_*``)."""
     if absolute:
@@ -936,14 +898,14 @@ def _spell(
             raise _refuse(figure.path, f"cannot read in points: it is on the {figure.scale} scale")
         text = forms.key_points(figure, hundred)
         return _Spelled(plus_signed(text, hundred) if spelling == "pts" and not absolute else text)
-    if spelling in ("usd", "usd_per_1k"):
+    if spelling in ("usd", "usd_per_1k", "usd_whole"):
         if figure.scale not in PER_THOUSAND_FACTORS:
             raise _refuse(figure.path, f"cannot read as dollars: it is on the {figure.scale} scale")
-        if spelling == "usd" and not _counted_under_a_cent(figure):
-            return _Spelled(forms.key_money(figure, value, per=0, finer=finer, signed=signed)[0])
+        if spelling != "usd_per_1k" and not _counted_under_a_cent(figure):
+            return _Spelled(forms.key_money(figure, value, per=0, signed=signed)[0])
         counts = _SCALE_COUNTS[figure.scale]
-        amount, words = forms.key_money(figure, value, per=counts, start=1_000, finer=finer, signed=signed)
-        if spelling == "usd":
+        amount, words = forms.key_money(figure, value, per=counts, start=1_000, signed=signed)
+        if spelling != "usd_per_1k":
             # The count said once after an interval's two ends (``+$0.17 to +$0.81 per 1,000 replies``).
             return _Spelled(amount, f" {words}")
         # Per 1,000 of what the cost counts (a reply's cost under a cent reads ``$0.49 per 1,000 replies``, never a
@@ -951,20 +913,8 @@ def _spell(
         # ruler moves (the one owner's rule), and the count is said with the amount, since an amount whose count is
         # left unsaid reads as one per reply, a thousand or a million times what it is.
         return _Spelled(f"{amount} {words}")
-    if spelling == "usd_whole":
-        if figure.scale not in PER_THOUSAND_FACTORS:
-            raise _refuse(figure.path, f"cannot read as dollars: it is on the {figure.scale} scale")
-        if abs(value) < _WHOLE_DOLLARS_FROM:
-            amount, floor = forms.key_refused_whole(figure, value, _WHOLE_DOLLARS_FROM, finer=finer, signed=signed)
-            raise _refuse(
-                figure.path, f"is {amount}, under ${floor}, which whole dollars would round away: write it with `usd`"
-            )
-        dollars = "$" + forms.key_whole(figure, abs(value))
-        return _Spelled(f"-{dollars}" if value < 0 else plus_signed(dollars, value) if signed else dollars)
     if spelling == _PER_MILLION:
-        # In its family's one form, as every other money key: a price per million of anything is whole dollars or near
-        # it, so the form's cents are its precision.
-        amount, words = forms.key_money(figure, value, per=1_000_000, finer=finer, signed=signed)
+        amount, words = forms.key_money(figure, value, per=1_000_000, signed=signed)
         return _Spelled(f"{amount} {words}")
     if spelling == "words":
         whole = forms.key_whole_count(value)
@@ -1073,8 +1023,8 @@ def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms
     if absolute:
         low, high = sorted((abs(low), abs(high)))
 
-    def one_end(end: float, finer: bool) -> tuple[str, str]:
-        one = _spell(end, figure, spelling, absolute, forms, finer=finer)
+    def one_end(end: float) -> tuple[str, str]:
+        one = _spell(end, figure, spelling, absolute, forms)
         return one.number, one.suffix
 
     # How the two ends read together, and are joined, is the page's forms' (:meth:`PageForms.key_interval`).

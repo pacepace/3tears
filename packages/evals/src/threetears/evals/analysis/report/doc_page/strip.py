@@ -22,6 +22,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    COST_ABOUT,
     COST_ACROSS,
     COST_AGAINST,
     COST_EACH,
@@ -55,7 +56,7 @@ from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
 
-__all__ = ["SPENT", "from_the_document", "how_sure", "switching_costs", "what_to_do"]
+__all__ = ["SPENT", "from_the_document", "how_sure", "month_words", "switching_costs", "what_to_do"]
 
 #: The slot a strip part takes its words from, the first of them the document writes with no lead-in of its own.
 _DO_SLOTS = ("recommendation",)
@@ -187,7 +188,7 @@ def _gap(low: float, high: float, ruler: MoneyRuler, forms: PageForms) -> str:
     """A gap's range in words, its direction said: ``$26 to $135 more``, ``$2.00 less to $30 more``."""
 
     def spelled(amount: float) -> str:
-        return forms.money_in(ruler.form, abs(amount) * ruler.scale).text
+        return forms.money_in(abs(amount) * ruler.scale).text
 
     if low < 0 < high:
         return COST_GAP["mixed"].format(low=spelled(low), high=spelled(high))
@@ -209,8 +210,8 @@ def switching_costs(
     forms: PageForms,
 ) -> str:
     """What moving off the arm the others are read against costs, as a range over the tests, on the ruler the table's own
-    cost column takes, so each end is a gap a reader finds between two of its figures; then a month of it, labelled an
-    estimate, where the campaign sets a volume, else that none is set.
+    cost column takes, so each end is a gap a reader finds between two of its figures; then a month of it, said as about
+    and with what it multiplies, where the campaign sets a volume, else that none is set.
 
     :param report_input: The report input.
     :param base: The arm the others are read against, by id.
@@ -232,6 +233,9 @@ def switching_costs(
     for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
         if contrast.arm not in arms or contrast.measure != source or (contrast.arm, contrast.aspect) in seen:
             continue
+        # A stored document may name an arm its input no longer holds, which has no name to print a cost beside.
+        if contrast.arm not in look.arms:
+            continue
         seen.add((contrast.arm, contrast.aspect))
         change = printed_change(report_input, contrast)
         if change is not None:
@@ -239,10 +243,9 @@ def switching_costs(
     if not gaps:
         return ""
     volume, noun = report_input.meta.volume_per_month, per_noun(measure)
-    every = [gap for held in gaps.values() for gap in held]
     # The table's own scale, so a small gap between large costs is never per another count than they are.
     levels = [level * factor for level in held_means(report_input, source)]
-    ruler, monthly = forms.money_ruler_of(levels, per=1000).for_changes(every), None
+    ruler, monthly = forms.money_ruler_of(levels, per=1000), None
     if volume is not None:
         thousands = float(volume) / 1000.0
         months = {arm: [gap * thousands for gap in held] for arm, held in gaps.items()}
@@ -253,6 +256,8 @@ def switching_costs(
         said = f"**{_gap(min(gaps[arm]), max(gaps[arm]), ruler, forms)}**"
         if monthly is not None:
             month = _gap(min(months[arm]), max(months[arm]), monthly, forms)
+            if any(months[arm]):
+                month = COST_ABOUT.format(gap=month)
         if several:
             lines.append(f"{look.arm(arm).name}: {said}{COST_MONTH_OF.format(gap=month) if month else ''}.")
         else:
@@ -261,13 +266,20 @@ def switching_costs(
     across = COST_ACROSS if any(len(held) > 1 for held in gaps.values()) else ""
     per = f"{than} {ruler.words(noun)}{across}."
     if volume is not None:
-        counted = {"volume": forms.count(round(volume)).text, "noun": noun or "calls"}
+        counted = month_words(volume, noun, forms)
         said = COST_MONTHS.format(**counted) if several else COST_MONTH.format(gap=label_case(month), **counted)
     else:
         said = COST_NO_VOLUME.format(one=per_one(noun).removeprefix("per ") if noun else "monthly")
     if several:
         return "\n".join([*lines, label_case(per.strip()), said])
     return f"{lines[0]}{per}\n{said}"
+
+
+def month_words(volume: float, noun: str, forms: PageForms) -> dict[str, str]:
+    """What a month's figure multiplies, in the words the strip and Method say it with: the volume, what it counts, and
+    the cost of one."""
+    noun = noun or "calls"
+    return {"volume": forms.count_cell(volume).value_text or "", "noun": noun, "one": per_one(noun)}
 
 
 # --- what the document says -----------------------------------------------------------------------------------------

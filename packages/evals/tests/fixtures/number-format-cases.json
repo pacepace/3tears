@@ -238,43 +238,73 @@
     ]
   },
   "kit_money": {
-    "$comment": "The chart kit's money format beside the package's one money form (#993), as cases: each case's `fmt` is a kit format (`analysis/report/charts.py` `Fmt`, `kit.js` `K_FMTS`) and `value` an amount in dollars as stored; `expected` is what the kit draws on a tick and what the package writes in the chart's notes and values table (`MoneyForm.spell`). A chart of totals under a cent reads plain dollars (`usd`) to its amounts' two significant figures: a total counts nothing, so its ruler cannot move. The per-1,000 mark (`usdpk`, `$8.00/1000`) is removed (2026-11-11), and a chart naming it is refused. Readers: tests/test_money_forms.py, tests/test_report_kit_charts.py in headless Chromium, and tests/test_report_chart_svg.py for the static page's server-drawn charts.",
+    "$comment": "The one money rule (owner ruling, 2026-12-24), as cases: cents under $100, whole dollars from it. Each case's `fmt` is a kit format (`analysis/report/charts.py` `Fmt`, `kit.js` `K_FMTS`) and `value` an amount in dollars as drawn; `expected` is what the kit draws on a tick and what the package writes in the chart's notes and values table (`kernel/numbers.py` `spell_dollars`). Readers: tests/test_money_forms.py, tests/test_report_kit_charts.py in headless Chromium, and tests/test_report_chart_svg.py for the static page's server-drawn charts.",
     "cases": [
       {
-        "fmt": "usd:4",
-        "value": 0.008,
-        "expected": "$0.0080",
-        "why": "a total under a cent, to its two significant figures"
+        "fmt": "usd",
+        "value": 16.23,
+        "expected": "$16.23",
+        "why": "cents under $100"
       },
       {
-        "fmt": "usd:5",
-        "value": 0.00048,
-        "expected": "$0.00048",
-        "why": "two figures of a smaller total"
+        "fmt": "usd",
+        "value": 15.525,
+        "expected": "$15.53",
+        "why": "half a cent rounds up, as the package writes it"
       },
       {
-        "fmt": "+usd:5",
-        "value": 0.0004,
-        "expected": "+$0.00040",
-        "why": "a signed change between totals"
+        "fmt": "usd",
+        "value": 4576.23,
+        "expected": "$4,576",
+        "why": "whole dollars from $100, grouped"
       },
       {
-        "fmt": "usd:4",
-        "value": -0.003,
-        "expected": "-$0.0030",
+        "fmt": "usd",
+        "value": 99.996,
+        "expected": "$100",
+        "why": "decided on what it reads once rounded"
+      },
+      {
+        "fmt": "usd",
+        "value": 5,
+        "expected": "$5.00",
+        "why": "a round amount keeps its cents"
+      },
+      {
+        "fmt": "usd:0",
+        "value": 1.5,
+        "expected": "$1.50",
+        "why": "a stored document's digits are ignored: money has one rule"
+      },
+      {
+        "fmt": "+usd",
+        "value": 0.4924,
+        "expected": "+$0.49",
+        "why": "a change with its sign"
+      },
+      {
+        "fmt": "usd",
+        "value": -3,
+        "expected": "-$3.00",
         "why": "the sign before the dollar sign"
       },
       {
-        "fmt": "usd:2",
-        "value": 1239.1,
-        "expected": "$1,239.10",
-        "why": "a larger total in the set, grouped"
+        "fmt": "usd",
+        "value": 0.0041,
+        "expected": "under $0.01",
+        "why": "an amount cents would write as nothing"
       },
       {
-        "fmt": "usd:2",
-        "value": 0.5,
-        "expected": "$0.50",
-        "why": "a set of totals of a cent or more reads in dollars"
+        "fmt": "+usd",
+        "value": -0.0041,
+        "expected": "-under $0.01",
+        "why": "a change too small to state keeps its side of zero"
+      },
+      {
+        "fmt": "usd",
+        "value": 0,
+        "expected": "$0",
+        "why": "an exact zero"
       }
     ]
   }

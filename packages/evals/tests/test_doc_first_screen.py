@@ -213,16 +213,30 @@ def test_what_switching_costs_a_month_is_an_estimate_at_the_volume_set() -> None
 
     per, month = text.split("\n")
     assert per == _strip(_page())["cost"][1].split("\n")[0], "the table's own count is said first either way"
-    assert re.fullmatch(r"\$[\d.]+ more a month, an estimate at 40,000 replies\.", month), month
-    assert _amount(month) == pytest.approx(40 * _amount(per), rel=0.02), "forty times the 1,000 replies"
+    said = (
+        r"About \$[\d.]+ more a month: this eval's cost per reply times the team's estimate of 40,000 replies a month\."
+    )
+    assert re.fullmatch(said, month), month
+    assert _amount(month) == pytest.approx(40 * _amount(per), rel=0.05), "forty times the 1,000 replies"
+
+
+def test_method_says_once_what_a_figure_a_month_multiplies_and_nothing_where_no_volume_is_set() -> None:
+    (said,) = [item.text for item in _page(given=(_volume(7_500),)).method if item.term == "Costs a month"]
+
+    assert said.startswith("Each is an estimate: this eval's cost per reply times 7,500 replies a month, the volume")
+    assert "never added up over the tests" in said
+    assert "Costs a month" not in [item.term for item in _page().method]
 
 
 def test_several_arms_costs_each_have_a_line_with_its_month_and_share_what_they_are_per() -> None:
     lines = _strip(_page(arms=(_QWEN, _OTHER), given=(_volume(40_000),)))["cost"][1].split("\n")
 
-    assert re.fullmatch(r"qwen3\.8-flash: \*\*\$[\d.]+ more\*\*, or \$[\d.]+ more a month\.", lines[0]), lines[0]
+    assert re.fullmatch(r"qwen3\.8-flash: \*\*\$[\d.]+ more\*\*, or about \$[\d.]+ more a month\.", lines[0]), lines[0]
     assert lines[1].startswith("1017: ")
-    assert lines[2:] == ["Per 1,000 replies.", "The month is an estimate at 40,000 replies."]
+    assert lines[2:] == [
+        "Per 1,000 replies.",
+        "A month is this eval's cost per reply times the team's estimate of 40,000 replies a month.",
+    ]
 
 
 def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:

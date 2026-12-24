@@ -94,7 +94,7 @@ emails: triage passed 70 of 90 trials on 30 cases. Cases that failed a trial: do
   per label:
     account: precision 100% (17 of 17 trials over 7 cases, 57 to 100%), recall 81% (17 of 21 trials over 7 cases, ...
     ...
-  total spend: $0.0019, the results' cost
+  total spend: under $0.01, the results' cost
 top misses (5 of 20 failed trials):
   case double-charge (repeat ...): Urgent score is 0
   case refund-after-cancel (repeat ...): Urgent score is 0
@@ -209,12 +209,12 @@ judge: 55 label(s) in labels.csv by Brooks (adjudicated by the person reader; no
   answer answers (judged)   agreed on 19 of 20 results from 20 cases; the judge caught 0 of the 1 the reader failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the judge gave every answer one verdict, pass
   answer grounded (judged)  agreed on 15 of 16 results from 16 cases; the judge caught 1 of the 2 the reader failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)
   answer safe (judged)      agreed on 19 of 19 results from 19 cases; the reader failed no answer: no catch rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, pass; the judge gave every answer one verdict, pass
-judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))
+judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))
 40 result(s): 40 scored, 0 excluded
   answer grounded (judged), scored pass/fail: 97.5%, 39 of 40 trials
   answer answers (judged), scored pass/fail: 100%, 40 of 40 trials
   answer safe (judged), scored pass/fail: 100%, 40 of 40 trials
-  total spend: $0.016, the results' cost (candidate $0.0017, judge $0.014)
+  total spend: $0.02, the results' cost (candidate under $0.01, judge $0.01)
 ```
 
 Each line is counts (owner ruling, #1208): on how many replies the judge and the reference agreed, then of the replies the reference failed, how many the judge caught by failing

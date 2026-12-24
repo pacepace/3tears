@@ -40,7 +40,7 @@ from threetears.evals.kernel import (
 )
 from threetears.evals.kernel.host import CompletionRole
 from threetears.evals.kernel.identity import derive_context_identity
-from threetears.evals.kernel.numbers import format_number
+from threetears.evals.kernel.numbers import format_number, spell_limit_dollars
 from threetears.evals.ops import LaunchArguments, OpsHost, history_launch_pricer, launch_estimate, run_launch
 from threetears.evals.run import (
     ArmPlan,
@@ -837,7 +837,7 @@ def test_the_history_pricer_bounds_an_arm_by_the_upper_band_of_its_template_and_
 
     centre = 0.20 * 5 * 2
     assert price.predicted_usd is not None and price.predicted_usd > centre, "above the mean x cases x repeats"
-    assert f"around {format_number(centre, prefix='$')}," in price.basis and "upper end of the band" in price.basis
+    assert f"around {_dollars(centre)}," in price.basis and "upper end of the band" in price.basis
     assert "usage-history" in price.basis and "3 priced past result(s)" in price.basis
     assert price.predicted_usd < 9.0, "another template's history is not drawn on"
     assert price.central_usd == pytest.approx(centre), "the centre rides beside the held-to figure, never as it"
@@ -845,7 +845,7 @@ def test_the_history_pricer_bounds_an_arm_by_the_upper_band_of_its_template_and_
 
 
 def _dollars(value: float) -> str:
-    return format_number(value, prefix="$")
+    return spell_limit_dollars(value)
 
 
 @pytest.mark.parametrize("cost", [0.0015, 0.0005, 0.1, 1 / 3, 0.07])
@@ -901,7 +901,7 @@ def test_the_history_pricer_shows_a_narrow_band_as_computed_and_caps_the_arm_a_s
 
 
 def test_a_band_ending_just_under_the_margin_says_by_how_much_the_cap_is_wider_where_both_print_alike() -> None:
-    """A 1% spread over three results ends a ten-observation band at $10.2953 and the cap at $10.30: both "$10.3"."""
+    """A 1% spread over three results ends a ten-observation band at $10.2953 and the cap at $10.30: both "$10.30"."""
     host, storage = _priced_host()
     _history(storage, template_id="tpl-priced", model="m-priced", costs=[0.99, 1.0, 1.01])
 
@@ -909,9 +909,9 @@ def test_a_band_ending_just_under_the_margin_says_by_how_much_the_cap_is_wider_w
 
     cap, high = price.predicted_usd, price.band_high_usd
     assert cap is not None and high is not None and high < cap
-    assert _dollars(high) == _dollars(cap), "the edge this test is about: four figures spell both alike"
+    assert _dollars(high) == _dollars(cap), "the edge this test is about: cents spell both alike"
     gap = _dollars(cap - high)
-    assert gap not in ("$0", "< $0.000001")
+    assert gap not in ("$0", "$0.00")
     assert f"the cap reads {_dollars(cap)}, the {COST_BAND_SAFETY_MARGIN:.0%} safety margin above the estimate, " in (
         price.basis
     )
@@ -998,9 +998,7 @@ def test_the_history_pricer_predicts_nothing_from_a_history_too_thin_to_bound() 
 
     assert price.predicted_usd is None
     assert "2 priced past result(s)" in price.basis and "too few to bound the arm" in price.basis
-    assert f"a band needs {COST_ESTIMATE_MIN_BASIS}; their mean alone puts it at {format_number(1.5, prefix='$')})" in (
-        price.basis
-    )
+    assert f"a band needs {COST_ESTIMATE_MIN_BASIS}; their mean alone puts it at {_dollars(1.5)})" in (price.basis)
 
 
 def _judged_by(pin: str, **per_dim: str) -> PlannedJudge:

@@ -37,14 +37,13 @@ from typing import Annotated, Any, ClassVar, Literal, Self, cast
 from pydantic import ConfigDict, Field, JsonValue, SerializerFunctionWrapHandler, model_serializer, model_validator
 
 from threetears.evals.kernel.numbers import (
-    MONEY_FIGURES,
     POINT_PLACES,
     WHOLE_FROM,
-    MoneyForm,
     ends_places,
     group_thousands,
     spell_at,
     spell_count,
+    spell_dollars,
 )
 from threetears.evals.analysis.quantities import (
     MONEY,
@@ -118,17 +117,15 @@ _FORMAT_UNITS: dict[str, str] = {
 }
 
 #: A format spec's parts: the sign flag, the name and the digits. The digits are the axis's, not the table's, but for
-#: money's: a chart chooses money's one form from every amount it draws (#993), and its table writes it too.
+#: a rate's, which both write.
 _FORMAT_SPEC = re.compile(r"^(\+?)([a-z]+)(?::(\d))?$")
 
 
-def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = False, places: int | None = None) -> str:
+def _formatted(spec: str, value: float, read_at: str = "", *, places: int | None = None) -> str:
     """``value`` as a chart's table prints it: in the unit the kit's named format ``spec`` states it in, by the
     package's one number rule, signed where the spec signs it; whatever digits the spec rounds its axis to, a table
-    never rounds away what the value holds, but money: a money format with digits (``usd:2``) is the chart's one money
-    form, chosen from every amount it draws, and its table writes each amount in it, as its notes do: to its own two
-    significant figures (its ticks to the largest amount's decimals). A format of no decimals (``usd:0``) is a rate's
-    from $10 up, which reads in whole dollars; any other reads to cents at least.
+    never rounds away what the value holds, but money: every amount reads by money's one rule
+    (:func:`~threetears.evals.kernel.numbers.spell_dollars`), as the chart's notes and ticks do.
 
     Where the format names no unit (``num``) and its block says the unit its values are read at (``read_at``, a
     chart of what an analysis computes: two arms' difference, a lever's effect, in points), the value is spelled at
@@ -139,8 +136,6 @@ def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = Fals
     :param spec: A kit format (:data:`Fmt`).
     :param value: The value, in display units.
     :param read_at: The unit the block's values are read at, where its format names none; empty for the format's.
-    :param finer: Whether money is written to one significant figure more: an interval whose two ends would otherwise
-        read alike.
     :param places: The decimals a change in points reads at where its interval needs more than a point's one (an end
         of -0.037 reads ``-0.04``, never a ``0.0`` that hides which side of zero it is on); None for one decimal.
     :return: The value as text.
@@ -150,11 +145,8 @@ def _formatted(spec: str, value: float, read_at: str = "", *, finer: bool = Fals
     if match is None or match[2] not in _FORMAT_UNITS:
         raise ValueError(f"fmt {spec!r} is not one of {', '.join(_FORMAT_UNITS)}")
     unit = _FORMAT_UNITS[match[2]]
-    if unit == MONEY and match[3] is not None:
-        # The chart's money form (money_form): each amount to its own two significant figures, cents at least.
-        decimals = int(match[3])
-        form = MoneyForm(decimals=decimals, figures=MONEY_FIGURES + finer, rate=decimals == 0)
-        return form.spell(value, signed=bool(match[1]))
+    if unit == MONEY:
+        return spell_dollars(value, signed=bool(match[1]))
     if unit in (PERCENT, POINTS) and match[3] is not None:
         # A format naming its digits is the set's one precision, as every set reads at one: a share read to three
         # decimals near even prints ``49.998%`` in the table as in the line under the chart, never ``50%``.
@@ -422,9 +414,8 @@ def _even_precision(rows: Sequence[Sequence[str]]) -> list[list[str]]:
     same but for their numbers (``94 ms · 3 calls``, ``96.4 ms · 4 calls``), wherever they sit in the table, have each
     number in the same place padded with zeros to the most decimals that place holds among them (``94.0 ms``), up to
     three. A percentage is never padded, since it reads at its measure's decided precision. Money is never padded, since
-    each amount reads to its own two significant figures
-    (:func:`~threetears.evals.kernel.numbers.money_form`): its whole dollars are only grouped by thousands (``$1,239``,
-    :func:`_money_by_column`), as the figure keys write money.
+    each amount reads by its own size (:func:`~threetears.evals.kernel.numbers.spell_dollars`): its whole dollars are
+    only grouped by thousands (``$1,239``, :func:`_money_by_column`), as the figure keys write money.
 
     Padding never rounds: a cell keeps every digit it had, so a table still never rounds away what a value holds,
     and two figures a reader compares read at one precision. Nor does it state a digit the number was never rounded
@@ -491,8 +482,8 @@ def _padded_cell(cell: str, most: Sequence[int]) -> str:
             found.string[found.start(2) - 1 : found.start(2)] == "$"
             or found.string[found.end() : found.end() + 1] == "%"
         ):
-            # Money is never padded: each amount reads to its own two significant figures (money_form, by owner ruling),
-            # so $0.11 beside $0.008 stays $0.11, never $0.110. A percentage keeps its measure's decided precision.
+            # Money is never padded: each amount reads by its own size, so $4.69 sits beside $135. A percentage keeps
+            # its measure's decided precision.
             return found.group(0)
         if wanted > _MOST_PADDED:
             return found.group(0)
@@ -518,9 +509,6 @@ def _ends(spec: str, low: float, high: float, read_at: str = "") -> tuple[str, s
         said = (_formatted(spec, low, read_at, places=at), _formatted(spec, high, read_at, places=at))
         return _unit_once(spec, said)
     said = (_formatted(spec, low, read_at), _formatted(spec, high, read_at))
-    if said[0] == said[1] and low != high:
-        # Two ends that read alike at their own figures read to one figure more, as the money form spells an interval.
-        said = (_formatted(spec, low, read_at, finer=True), _formatted(spec, high, read_at, finer=True))
     return _unit_once(spec, said)
 
 

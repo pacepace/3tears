@@ -106,6 +106,8 @@ __all__ = [
     "RUNS_ENDED",
     "RUNS_LISTED",
     "RUNS_REMEDY",
+    "MONTH_SAID",
+    "MONTH_TERM",
     "RUNS_TERM",
     "RUN_ENDED",
     "SCALE_ON",
@@ -244,7 +246,12 @@ NO_SIGN_ON: Final = "No sign of a difference on {places}: the full results give 
 
 #: Over the pass rate's columns: what a pass is, where the campaign's rules say, and what each rate is over: the cases
 #: and how often each was tried, never their product, which reads as that many separate cases.
-PASS_HEAD: Final[dict[bool, str]] = {True: "Passed every check", False: "Pass rate"}
+#: A pass an aspect declares the checks of is headed as that, since other checks were graded and count for nothing in it.
+PASS_HEAD: Final[dict[str, str]] = {
+    "every": "Passed every check",
+    "declared": "Passed the checks that count",
+    "unstated": "Pass rate",
+}
 TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
 TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
@@ -315,6 +322,14 @@ NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothin
 #: Method's entry on the same runs: its term, each run by id, and what to do.
 RUNS_TERM: Final = "Runs that stopped"
 
+#: Method's entry on every figure a month: what it multiplies, and what it is not.
+MONTH_TERM: Final = "Costs a month"
+MONTH_SAID: Final = (
+    "Each is an estimate: this eval's cost {one} times {volume} {noun} a month, the volume the team gave for all its "
+    "traffic together, so it is never added up over the tests. This eval's cost can count calls production does not "
+    "make, or leave out some it does."
+)
+
 #: What page one's table is read with and had no line for.
 TABLE_TERM: Final = "Page one's table"
 RUNS_LISTED: Final = "By id: {runs}."
@@ -384,7 +399,7 @@ SURE_FELL: Final[dict[str, str]] = {
 SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
 
 #: What switching costs: the gap over the tests, a range and never a sum, per what the table's cost is per; then a month
-#: of it, where a volume is set.
+#: of it, where a volume is set, saying what it multiplies.
 COST_GAP: Final[dict[str, str]] = {
     "more": "{amount} more",
     "less": "{amount} less",
@@ -395,10 +410,11 @@ COST_AGAINST: Final = " than {arm}"
 #: The same under several arms' lines, which share it.
 COST_EACH: Final = "each against {arm},"
 COST_ACROSS: Final = ", depending on the test"
-COST_MONTH: Final = "{gap} a month, an estimate at {volume} {noun}."
-#: The same where several arms are compared: each arm's on its own line, then what every one is an estimate at.
+COST_ABOUT: Final = "about {gap}"
+COST_MONTH: Final = "{gap} a month: this eval's cost {one} times the team's estimate of {volume} {noun} a month."
+#: The same where several arms are compared: each arm's on its own line, then what every one multiplies.
 COST_MONTH_OF: Final = ", or {gap} a month"
-COST_MONTHS: Final = "The month is an estimate at {volume} {noun}."
+COST_MONTHS: Final = "A month is this eval's cost {one} times the team's estimate of {volume} {noun} a month."
 COST_NO_VOLUME: Final = "Per month: not known, no {one} volume is set."
 
 #: How sure the call is, by its form, where no luck figure in the table says how sure each gap is.

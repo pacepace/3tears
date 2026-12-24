@@ -158,10 +158,9 @@ VOLUMED = [name for name in sorted(INPUTS) if INPUTS[name].meta.volume_per_month
 
 @pytest.mark.parametrize("name", VOLUMED)
 def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(name: str) -> None:
-    """r2's page printed "$0.30 per 1,000 calls" beside "$1,208 a month" at 4,000,000 calls: $0.30 x 4,000 is
-    $1,200. A price reads to two significant figures, and to a third where two would leave the product more than half a
-    percent off the month printed beside it (owner ruling: one more figure only where needed), so the product is
-    within half a percent of the month."""
+    """A price reads to the cent (owner ruling, 2026-12-24), so a reader who multiplies it by the volume lands within
+    half a cent per 1,000 of the month beside it, itself an estimate to two figures: r2's "$0.30 per 1,000 calls" at
+    4,000,000 calls is the "$1,200 a month" it prints."""
     held = INPUTS[name]
     volume = held.meta.volume_per_month
     assert volume is not None
@@ -171,23 +170,11 @@ def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(
         price = _price(render(f"{{cost_per_1k.{arm}|usd_per_1k}}", {}, forms=PageForms.of(held)))
         month = resolve(f"cost_per_month.{arm}", held).value
         assert isinstance(month, float)
-        assert price * float(volume) / 1000 == pytest.approx(month, rel=0.005), arm
+        assert price * float(volume) / 1000 == pytest.approx(month, abs=0.005 * float(volume) / 1000 + 0.05 * month), (
+            arm
+        )
         checked += 1
     assert checked, "the control: a declared volume and a cost"
-
-
-def test_the_third_figure_is_the_price_s_own_and_only_where_a_month_is_printed_beside_it() -> None:
-    """The input that trips the rule: r2's brisk-s.low.r1 costs $0.302 per 1,000 calls; two figures ($0.30) would
-    leave its month 0.7% off, so it reads "$0.302", while brisk-s.high.r1's $0.633 (0.5% off at $0.63) keeps two. With
-    no monthly volume declared, no month is printed beside it, and it reads two figures."""
-    held = INPUTS["r2"]
-    assert render("{cost_per_1k.brisk-s.low.r1|usd_per_1k}", {}, forms=PageForms.of(held)) == "$0.302 per 1,000 calls"
-    assert render("{cost_per_1k.brisk-s.high.r1|usd_per_1k}", {}, forms=PageForms.of(held)) == "$0.63 per 1,000 calls"
-    assert render("{cost_per_month.brisk-s.low.r1}", {}, forms=PageForms.of(held)) == "$1,208.00"
-    unvolumed = held.model_copy(update={"meta": held.meta.model_copy(update={"volume_per_month": None})})
-    assert (
-        render("{cost_per_1k.brisk-s.low.r1|usd_per_1k}", {}, forms=PageForms.of(unvolumed)) == "$0.30 per 1,000 calls"
-    )
 
 
 #: Every input a cost some trials did not report is read on: the fixtures and Kairo round 2, whose arms each leave

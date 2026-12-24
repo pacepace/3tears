@@ -34,7 +34,7 @@ import re
 from collections.abc import Iterable
 from dataclasses import dataclass
 
-from threetears.evals.kernel.numbers import CENT, MoneyForm, format_number, group_thousands, money_form
+from threetears.evals.kernel.numbers import CENT, format_number, group_thousands, spell_dollars
 from threetears.evals.analysis.costs import COUNT_SPELLINGS, REPLIES, per_noun
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -114,18 +114,16 @@ _MOST_COUNTED = 1_000_000
 
 @dataclass(frozen=True)
 class MoneyRuler:
-    """How a set of money amounts is stated (#993), from :func:`money_ruler`, the one owner of money's scale: the form
-    every amount is spelled in, what an amount is multiplied by to be drawn, and how many of what it counts each drawn
-    amount is per.
+    """How a set of money amounts is stated (#993), from :func:`money_ruler`, the one owner of money's scale: what an
+    amount is multiplied by to be drawn, and how many of what it counts each drawn amount is per. How an amount is then
+    written is one rule for all money (:func:`~threetears.evals.kernel.numbers.spell_dollars`).
 
-    :ivar form: The drawn amounts' one form (:func:`~threetears.evals.kernel.numbers.money_form`).
     :ivar scale: What an amount as stored is multiplied by to be drawn (1000 for money per reply drawn per 1,000
         replies; 1 for a total, which is never scaled).
     :ivar counted: How many of what the money counts each drawn amount is per; 0 for a total (a run's cost, a month's),
         which counts nothing.
     """
 
-    form: MoneyForm
     scale: float
     counted: int
 
@@ -134,13 +132,8 @@ class MoneyRuler:
         return value * self.scale
 
     def spell(self, value: float, *, signed: bool = False) -> str:
-        """An amount as stored, spelled as drawn, in the set's form."""
-        return self.form.spell(value * self.scale, signed=signed)
-
-    def spell_ends(self, low: float, high: float, *, signed: bool = False) -> tuple[str, str]:
-        """An interval's two ends as stored, spelled as drawn, in the set's form, one figure finer where they would
-        read alike (:meth:`~threetears.evals.kernel.numbers.MoneyForm.spell_ends`)."""
-        return self.form.spell_ends(low * self.scale, high * self.scale, signed=signed)
+        """An amount as stored, spelled as drawn."""
+        return spell_dollars(value * self.scale, signed=signed)
 
     def words(self, noun: str) -> str:
         """The words a drawn amount is per (``per 1,000,000 calls``); empty for a total."""
@@ -179,68 +172,32 @@ class MoneyRuler:
             return label
         return f"{label}, {self.words(noun)}"
 
-    def for_changes(self, changes: Iterable[float | None], widths: Iterable[float | None] = ()) -> MoneyRuler:
-        """The ruler changes between the set's amounts are stated on: the set's own scale and count, so a change
-        chart scales as the amounts it compares do, in the changes' form (their own precision, capped by their
-        widest interval: :meth:`~threetears.evals.kernel.numbers.MoneyForm.for_changes`).
 
-        :param changes: The changes, as stored.
-        :param widths: The widths of their intervals, as stored.
-        :return: The changes' ruler.
-        """
-        form = self.form.for_changes(
-            (change * self.scale if change is not None else None for change in changes),
-            (width * self.scale if width is not None else None for width in widths),
-        )
-        return MoneyRuler(form=form, scale=self.scale, counted=self.counted)
-
-
-def money_ruler(
-    amounts: Iterable[float | None],
-    *,
-    per: int,
-    start: int = 0,
-    rate: bool | None = None,
-    reconciles: bool = False,
-) -> MoneyRuler:
-    """The one owner of how a set of money amounts is stated (:class:`MoneyRuler`): every chart, table and figure key
-    reads its scale, its form and its count from here, so no surface chooses its own.
+def money_ruler(amounts: Iterable[float | None], *, per: int, start: int = 0) -> MoneyRuler:
+    """The one owner of how a set of money amounts is scaled (:class:`MoneyRuler`): every chart, table and figure key
+    reads its scale and its count from here, so no surface chooses its own.
 
     An amount that counts something (money per reply, per 1,000 or per 1,000,000 of what it counts) is drawn per
     ``start`` of it, and, where some amount is under a cent there, per a thousand times more, up to 1,000,000: the
     ruler moves, and the count is said in the header or the axis that carries it ("Cost per 1,000 replies"), never as a
-    mark on the amount. A set still under a cent per 1,000,000 moves no further: it reads at that count, in dollars, each
-    amount to two significant figures (``$0.0030 per 1,000,000 replies``). A total (``per`` 0: a run's cost, a month's)
-    counts nothing and is never scaled: it reads in plain dollars, to two significant figures under a dollar
-    (``$0.0041``) and to cents from a dollar up, whatever its size (``$1,208.00``, owner ruling); a rate reads in
-    whole dollars from $10 (``$75``). Either way an interval never reads its two ends alike where its stored ends
-    differ: the interval takes one figure more where it is spelled
-    (:meth:`~threetears.evals.kernel.numbers.MoneyForm.spell_ends`).
+    mark on the amount. A set still under a cent per 1,000,000 moves no further, and such an amount reads ``under
+    $0.01``. A total (``per`` 0: a run's cost, a month's) counts nothing and is never scaled. A change between amounts
+    of the set is stated on the set's own ruler.
 
     :param amounts: Every amount the set holds, as stored.
     :param per: How many of what it counts one stored amount is per: 1 for money per reply, 1,000 or 1,000,000 for a
         price per that many; 0 for a total.
     :param start: The least count to state it per (a chart states money per reply per 1,000 replies); ``per`` where
         unset.
-    :param rate: Whether the set is money per something, which reads in whole dollars from $10; a total, to cents
-        whatever its size. Where unset, a set that counts something (``per`` above 0) is a rate. A figure key spelled
-        as a bare amount (``per`` 0) says which it is.
-    :param reconciles: Whether a total computed from each amount is printed beside it (a cost per 1,000 beside its
-        month at a declared volume), so an amount two figures round too far takes a third
-        (:class:`~threetears.evals.kernel.numbers.MoneyForm`).
     :return: The ruler.
     """
-    held = [amount for amount in amounts if amount is not None]
-    counts = per > 0 if rate is None else rate
     if per == 0:
-        return MoneyRuler(form=money_form(held, rate=counts, reconciles=reconciles), scale=1.0, counted=0)
-    stated = [abs(amount) for amount in held if math.isfinite(amount) and amount != 0]
+        return MoneyRuler(scale=1.0, counted=0)
+    stated = [abs(amount) for amount in amounts if amount is not None and math.isfinite(amount) and amount != 0]
     count = max(start, per)
     while stated and min(stated) * count / per < CENT and count < _MOST_COUNTED:
         count *= 1000
-    scale = count / per
-    form = money_form((amount * scale for amount in held), rate=counts, reconciles=reconciles)
-    return MoneyRuler(form=form, scale=scale, counted=count)
+    return MoneyRuler(scale=count / per, counted=count)
 
 
 def per_one(noun: str) -> str:

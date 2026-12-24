@@ -50,7 +50,7 @@ from threetears.evals.analysis.bundle.observations import measure_definition_lev
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.separation import reading_detectable_gap
-from threetears.evals.kernel.scoring import measure_catalog_of
+from threetears.evals.kernel.scoring import PassStandard, measure_catalog_of
 
 from threetears.evals.analysis.stats import (
     DETECTABLE_POWER,
@@ -993,7 +993,8 @@ def _passing(
     """
     threshold = profile.bars.pass_threshold(None)
     for reading in readings:
-        trial = read_trial(reading, rubric_threshold=threshold, catalog=measure_catalog_of([reading], profile.measures))
+        catalog = measure_catalog_of([reading], profile.measures)
+        trial = read_trial(reading, PassStandard(threshold=threshold, catalog=catalog))
         if trial.state != "lost":
             run = passes.setdefault(reading.eval_run_id, {})
             run.setdefault(reading.test_case_id, []).append(1.0 if trial.state == "passed" else 0.0)
@@ -1040,15 +1041,15 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> s
         return None
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
     line = (
-        f"{n_cases} cases, {tries}: gaps in the pass rate under about {round(100 * effect.delta)} points would usually "
-        "be missed"
+        f"{n_cases} cases, {tries}: a gap in the pass rate of about {round(100 * effect.delta)} points would be found "
+        "about 4 times in 5, and smaller ones could be missed"
     )
     if effect.strict_delta is None:
-        return f"{line}, and the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
+        return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
     if round(100 * effect.strict_delta) > round(100 * effect.delta):
         return (
-            f"{line}, and the stricter test that decides a pass rate would usually not call one under about "
-            f"{round(100 * effect.strict_delta)}"
+            f"{line}; the stricter test that decides a pass rate would call a gap of about "
+            f"{round(100 * effect.strict_delta)} points about 4 times in 5"
         )
     return line
 
@@ -1217,14 +1218,14 @@ def _band_from_history(forms: PageForms, low: float, centre: float, high: float)
     :return: The words, after "the band from history".
     """
     if low == high:
-        return f"has no width, at {forms.lone(centre, money=True).text}"
+        return f"has no width, at {forms.money_limit(centre).text}"
 
     def share(gap: float) -> str:
         return f"{forms.lone(100 * gap / centre).text}%"
 
     return (
-        f"is {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} ({share(centre - low)} below to "
-        f"{share(high - centre)} above {forms.lone(centre, money=True).text})"
+        f"is {forms.money_limit(low).text}-{forms.money_limit(high).text} ({share(centre - low)} below to "
+        f"{share(high - centre)} above {forms.money_limit(centre).text})"
     )
 
 
@@ -1324,7 +1325,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 basis=(
                     f"{drawn_on}{cell.n_historical} priced past result(s) of {condition} are too few to bound the arm "
                     f"(a band needs {COST_ESTIMATE_MIN_BASIS}; their mean alone puts it at "
-                    f"{forms.lone(predicted.value, money=True).text})"
+                    f"{forms.money_limit(predicted.value).text})"
                 ),
             )
         low, centre, high = predicted.interval_low or 0.0, predicted.value, predicted.interval_high
@@ -1332,15 +1333,15 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         if floor > high:
             held = (
                 f"the band from history {_band_from_history(forms, low, centre, high)}; the cap reads "
-                f"{forms.lone(floor, money=True).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
+                f"{forms.money_limit(floor).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
                 "margin above the "
-                f"estimate, wider than the band by {forms.lone(floor - high, money=True).text}"
+                f"estimate, wider than the band by {forms.money_limit(floor - high).text}"
             )
         else:
             held = (
-                f"the upper end of the band {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} "
+                f"the upper end of the band {forms.money_limit(low).text}-{forms.money_limit(high).text} "
                 "around "
-                f"{forms.lone(centre, money=True).text}"
+                f"{forms.money_limit(centre).text}"
             )
         return ArmPrice(
             predicted_usd=max(high, floor),
@@ -1453,7 +1454,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 f"the {borrowing.n_historical} priced result(s) of sibling templates ({sources}) cover "
                 f"{borrowing.n_cases} case(s), too few to bound an arm whose cases are new (a borrowed band needs "
                 f"{COST_ESTIMATE_MIN_BASIS} cases and {COST_ESTIMATE_MIN_BASIS} results; their mean alone puts it at "
-                f"{forms.lone(predicted.value, money=True).text})"
+                f"{forms.money_limit(predicted.value).text})"
             )
         cell = CostEstimateCell(
             model=quote.candidate_model,
@@ -1952,7 +1953,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
         else (f"{estimate.n_variations} generated case(s)" if estimate.n_variations else "its stored cases")
     )
     cap = (
-        f"each arm capped at {forms.lone(estimate.cap_usd, money=True).text} ({estimate.cap_origin})"
+        f"each arm capped at {forms.money_limit(estimate.cap_usd).text} ({estimate.cap_origin})"
         if estimate.cap_usd is not None
         else "no cap in force"
     )
@@ -1965,8 +1966,8 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     lines += [f"note: {notice}" for notice in estimate.notices if notice not in under_arms]
     for arm in estimate.arms:
         figure = (
-            f"cap figure {forms.lone(arm.predicted_usd, money=True).text}"
-            + (f" (central {forms.lone(arm.central_usd, money=True).text})" if arm.central_usd is not None else "")
+            f"cap figure {forms.money_limit(arm.predicted_usd).text}"
+            + (f" (central {forms.money_limit(arm.central_usd).text})" if arm.central_usd is not None else "")
             if arm.predicted_usd is not None
             else "unpriced"
         )
@@ -1987,7 +1988,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     if estimate.total_predicted_usd is None:
         lines.append("total cap figure: none — an arm has no prediction, so no total is the launch's")
     else:
-        lines.append(f"total cap figure: {forms.lone(estimate.total_predicted_usd, money=True).text}")
+        lines.append(f"total cap figure: {forms.money_limit(estimate.total_predicted_usd).text}")
     lines.append("would launch" if estimate.would_launch else "would be refused")
     if estimate.detectable_effect is not None:
         lines += detectable_effect_lines(estimate.detectable_effect)

@@ -154,11 +154,12 @@ from threetears.evals.analysis.separation import (
     difference_spread,
     level_share,
     reading_cases_to_settle,
+    reading_rerun_level,
     stat_spread,
 )
 from threetears.evals.analysis.checks import Check, Looks
 from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR, lost_trials_could_flip
+from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR, lost_trials_could_flip
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
@@ -1645,31 +1646,34 @@ def _criteria_plan(
 
 
 def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
-    """The plan that settles a candidate's reading against its margin's line (no margin: against no change) on its
-    nominal interval, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`: what an unsettled reading
-    is lifted by, and what one candidate against its control reads a gain on. That interval is the strict test's, so
-    the size is the cases at which that test calls the change in four reruns of five
+    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
+    two-sided at the level a rerun of it is judged at
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: the nominal interval's against a margin, which
+    is what lifts an unsettled reading, and the reading's own family level against no change), the level its
+    ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
+    the cases at which the rule that decides a reading calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
     the reading states and never from its interval's width; a reading that states none (an input built before
-    readings carried one) reads no size."""
+    readings carried one) reads no size. A step that adds cases plans the size less the cases the reading holds."""
     if reading.within_interval is None and reading.gain_interval is None:
         return Plan(unsized="no_interval")
     counts = tuple(float(count) for count in reading.cases)
     case_spread = None if reading.precision is None else reading.precision.case_spread
+    margin = reading.margin if reading.margin is not None else aspect.margin
+    line = 0.0 if margin is None else -float(margin)
+    level = reading_rerun_level(level_share(reading.gain_confidence), against_margin=margin is not None)
     try:
         spread = difference_spread(
-            float(reading.change), None if case_spread is None else float(case_spread), INTERVAL_LEVEL, counts
+            float(reading.change), None if case_spread is None else float(case_spread), level, counts
         )
     except NoSpread:
         return Plan(unsized="no_interval")
-    margin = reading.margin if reading.margin is not None else aspect.margin
-    line = 0.0 if margin is None else -float(margin)
     if spread.per_case is None:
         return Plan(unsized="no_count")
     if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
         return Plan(unsized="on_the_line")
     try:
-        needed = reading_cases_to_settle(spread.per_case, spread.mean, line, INTERVAL_LEVEL, sided=2, power=POWER)
+        needed = reading_cases_to_settle(spread.per_case, spread.mean, line, level, sided=2, power=POWER)
     except NoSpread:
         return Plan(unsized="no_spread")
     return Plan(needed) if fresh else Plan(max(needed - math.ceil(spread.n or 0), 1))

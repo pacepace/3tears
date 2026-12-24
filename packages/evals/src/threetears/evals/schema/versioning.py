@@ -791,7 +791,13 @@ CORE_SCHEMA_VERSION: int = 15
 #:   identity, key or digest. A v15.41 build that takes such a run up again, or deletes a result of it, keeps what the
 #:   run said, so until this build runs it again those reasons may name another run, or none.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-CORE_SCHEMA_MINOR: int = 42
+#: - **v15.43** — a cell's claims say whether anything could check them for truth (#1303): ``ClaimGrade.truth_sourced``
+#:   and ``ClaimTally.truth_sourced`` (default None, left out while None). False where the cell had no key fact, case
+#:   document or web search: it then carries no false-claims reading, never 0. None is not recorded, on every grade
+#:   stored before it and on a silent cell. A v15.42 build keeps the field opaquely and reads such a cell's false-claims
+#:   figure as it did before. In no identity, key or digest.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+CORE_SCHEMA_MINOR: int = 43
 """The core minor this build writes; a read of this build's major at a newer minor keeps what it does not know."""
 
 #: The sentence every minor's ledger entry ends with, verbatim: what makes trusting a newer minor legitimate. When
@@ -1430,7 +1436,18 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   upgrades every process before it runs another model review of a blind read, and does not roll back past this build
 #:   once one has run.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.
-DURABLE_SCHEMA_MINOR: int = 23
+#: - **v17.24** — a campaign declares its arms before any run, and an aspect the checks its pass is made of:
+#:   ``EvalCampaign.planned_arms`` (default empty, written only when one is declared) holds each arm declared by its
+#:   coordinates (#1517). ``AspectDesign.pass_checks`` (default empty, written only when stated) names the checks a
+#:   trial must hold to pass, and ``Aspect.pass_checks_declared_at`` (default None, written only when set) dates checks
+#:   set on an aspect a create adopts; None reads as declared with the aspect (``asked_at``). ``MembershipChange.empty``
+#:   (default false, written only when true) says a run that left held no result, so it is no look (#1218). None is in a
+#:   variant key or a measurement context, and a campaign stating none is stored as v17.23 stored it. A v17.23 build
+#:   reading a campaign at this minor keeps all four opaquely and writes them back: it lists no arm that has not run,
+#:   counts an empty run's departure as a look, and reads the aspect's pass as every check a trial was graded on, as it
+#:   did before the field, so its pass rate can be lower than this build's until it is upgraded.
+#:   An older build that ignores this field reads the document correctly, and its writes leave it true.
+DURABLE_SCHEMA_MINOR: int = 24
 """The durable minor this build writes; a read of its durable major at a newer minor keeps what it does not know."""
 
 

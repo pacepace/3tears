@@ -35,7 +35,7 @@ from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.figure_keys import key_subjects, passed_aspects, resolve
 from threetears.evals.analysis.report_input import ReportInput, ScoreboardRow
-from threetears.evals.analysis.separation import bounded_cases_to_separate, level_share
+from threetears.evals.analysis.separation import level_share, reading_cases_to_settle
 from threetears.evals.kernel.errors import RefusedInput
 
 _NORMAL = NormalDist()
@@ -97,8 +97,8 @@ def test_a_candidate_against_the_control_is_settled_on_the_aspects_own_paired_re
             assert row.distance is not None and row.distance.value == pytest.approx(difference)
             assert row.cases_needed is not None and row.cases_needed_80 is not None
             for figure, power in ((row.cases_needed, 0.5), (row.cases_needed_80, 0.8)):
-                assert figure.value == bounded_cases_to_separate(
-                    _CASE_SPREAD, difference, 0.0, level, value_range=(-100.0, 100.0), sided=2, power=power
+                assert figure.value == reading_cases_to_settle(
+                    _CASE_SPREAD, difference, 0.0, level, sided=2, power=power
                 )
             assert row.wrong_side is not None
             assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(difference) / se))

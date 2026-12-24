@@ -643,6 +643,7 @@ def _whose_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[EditorFa
     several = len(_compared(doc)[0]) > 1
     for index, entry in enumerate(doc.decision):
         cited: dict[str, None] = {}
+        # prose-canary: allow — reads the typed figure keys an entry holds; the editor, told of it, judges the words
         for match in _KEY.finditer(entry.text):
             if _resolves(match.group(1), report_input):
                 cited.update(dict.fromkeys(key_subjects(match.group(1), report_input).arms))

@@ -218,7 +218,6 @@ def contrast_evidence(
             return None
         ruler = rulers.of(comparison.name, comparison.reading)
         # The figures as the contrasts table prints them: each reading's one set, whichever surface states it.
-        form = page.change_money(comparison.name, comparison.reading)
         places = page.contrast_places(comparison.name, comparison.reading)
         sides = [
             (verdict.control, *_side_reading(bundle, surface, comparison, comparison.control, ruler, page, places)),
@@ -234,7 +233,6 @@ def contrast_evidence(
             verdict.arm,
             ruler,
             likely or comparison.interval,
-            form=form,
             places=places,
             higher_is_better=comparison.higher_is_better,
             measure=comparison.name,
@@ -249,7 +247,7 @@ def contrast_evidence(
             # each side it is graded on, and the counts it rests on last.
             side = standing_side(comparison.delta, higher_is_better=comparison.higher_is_better)
             size = page.ruled_change_size(
-                ruler, comparison.delta, form=form, places=places, measure=comparison.name, kind=comparison.reading
+                ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
             )
             unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
             # A decision says when it was made, in its words; the estimate after it is where the arm stands now.
@@ -277,7 +275,7 @@ def contrast_evidence(
             said.insert(0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
         if paired and luck is not None and comparison.verdict == "not_separated":
             size = page.ruled_change_size(
-                ruler, comparison.delta, form=form, places=places, measure=comparison.name, kind=comparison.reading
+                ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
             )
             unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
             side = standing_side(comparison.delta, higher_is_better=comparison.higher_is_better)
@@ -328,11 +326,8 @@ def contrast_advice(
 
     def size(comparison: FamilyComparison, change: float) -> str:
         ruler = rulers.of(comparison.name, comparison.reading)
-        form = page.change_money(comparison.name, comparison.reading)
         places = page.contrast_places(comparison.name, comparison.reading)
-        said = page.ruled_change_size(
-            ruler, change, form=form, places=places, measure=comparison.name, kind=comparison.reading
-        )
+        said = page.ruled_change_size(ruler, change, places=places, measure=comparison.name, kind=comparison.reading)
         return f"{said}{'' if ruler.unit != PERCENT else ' point' if said == '1' else ' points'}"
 
     def advise(led: Sequence[Verdict]) -> str | None:
@@ -1157,7 +1152,6 @@ def _contrast_table_rows(
                 under.append(small)
                 continue
             heading = ruler.scaled(verdict.heading)
-            form = forms.change_money(comparison.name, comparison.reading)
             places = forms.contrast_places(comparison.name, comparison.reading)
             # Where neither arm varied, an interval on their change says nothing, and the cell says so instead.
             unvaried = _no_variation(surface, comparison, ruler, forms, places)
@@ -1165,7 +1159,6 @@ def _contrast_table_rows(
                 comparison.interval,
                 ruler,
                 forms,
-                form=form,
                 places=places,
                 said_level=None if len(levels) == 1 else _family_guarantee(bundle, family, forms),
                 measure=comparison.name,
@@ -1212,7 +1205,6 @@ def _contrast_table_rows(
                         comparison.delta,
                         interval=drawn if arm_ok and control_ok and unvaried is None else None,
                         margin=margin,
-                        form=form,
                         places=places.change if places is not None else None,
                         measure=comparison.name,
                         kind=comparison.reading,
@@ -1227,7 +1219,6 @@ def _contrast_table_rows(
                                 likely,
                                 ruler,
                                 forms,
-                                form=form,
                                 places=places,
                                 measure=comparison.name,
                                 kind=comparison.reading,
@@ -1706,7 +1697,6 @@ def contrast_rows(
             # A contrast with no change states no figure of a test, as one under the case floor states none: nothing
             # was compared (against an arm that answered nothing, say), and its verdict says why.
             untold = comparison.delta is None or forms.small_n(comparison) is not None
-            form = forms.change_money(comparison.name, comparison.reading)
             places = forms.contrast_places(comparison.name, comparison.reading)
             # A program's row has no header to carry the interval's level, so the cell says it; where neither arm
             # varied, it says so, as the page's row does. A contrast under the case floor states neither.
@@ -1720,7 +1710,6 @@ def contrast_rows(
                     ruler,
                     forms,
                     level,
-                    form=form,
                     places=places,
                     measure=comparison.name,
                     kind=comparison.reading,
@@ -1745,7 +1734,6 @@ def contrast_rows(
                     else forms.ruled_change_cell(
                         ruler,
                         comparison.delta,
-                        form=form,
                         places=places.change if places is not None else None,
                         measure=comparison.name,
                         kind=comparison.reading,

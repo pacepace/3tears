@@ -188,8 +188,7 @@ def _guardrail_blocks(
     rows: list[dict[str, TableCell]] = []
     for check, verdict in zip(guardrails.checks, verdicts, strict=True):
         ruler = rulers.of(check.name, check.reading)
-        form = forms.change_money(check.name, check.reading)
-        interval = _interval_on_delta(check.interval, ruler, forms, form=form, measure=check.name, kind=check.reading)
+        interval = _interval_on_delta(check.interval, ruler, forms, measure=check.name, kind=check.reading)
         rows.append(
             {
                 "guardrail": TableCell(value=ruler.scaled(verdict.heading)),
@@ -217,7 +216,7 @@ def _guardrail_blocks(
                         else f"{check.contrast.n_cases} vs {check.control.n_cases}"
                     )
                 ),
-                "delta": forms.ruled_change_cell(ruler, check.delta, form=form, measure=check.name, kind=check.reading),
+                "delta": forms.ruled_change_cell(ruler, check.delta, measure=check.name, kind=check.reading),
                 "interval": TableCell(
                     value=None
                     if interval is None
