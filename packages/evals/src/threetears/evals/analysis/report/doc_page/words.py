@@ -13,6 +13,7 @@ from __future__ import annotations
 
 from typing import Final
 
+from threetears.evals.analysis.report.luck_words import UNDECIDED
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
@@ -47,11 +48,14 @@ __all__ = [
     "COST_EACH",
     "COST_GAP",
     "COST_MONTH",
+    "COST_MONTHS",
+    "COST_MONTH_OF",
     "COST_NO_VOLUME",
     "DEGRADED_BLOCK",
     "DEGRADED_PAGE",
     "DEGRADED_TABLE",
     "DIFFERED",
+    "DIFFERED_WHY",
     "DO_EITHER",
     "DO_KEEP",
     "DO_NOTHING",
@@ -66,7 +70,6 @@ __all__ = [
     "FOR_AND_AGAINST",
     "LATE_CHOICES",
     "LATE_SENTENCE",
-    "LEAD_SAID",
     "LEVEL_WORDS",
     "LINE_COLOURS",
     "LUCK_WITHHELD_ON",
@@ -79,6 +82,7 @@ __all__ = [
     "NOT_READ_ON",
     "NO_RANGE",
     "NO_SIGN_ON",
+    "OBSERVED_NAMES",
     "OMITTED_TITLE",
     "ONE_VERSION",
     "ONLY_ON",
@@ -102,6 +106,8 @@ __all__ = [
     "RUNS_ENDED",
     "RUNS_LISTED",
     "RUNS_REMEDY",
+    "MONTH_SAID",
+    "MONTH_TERM",
     "RUNS_TERM",
     "RUN_ENDED",
     "SCALE_ON",
@@ -119,6 +125,9 @@ __all__ = [
     "SURE_FELL",
     "SURE_HEAD",
     "SURE_LEADS",
+    "SURE_ON",
+    "SURE_ON_MORE",
+    "SURE_ON_SHORT",
     "SURE_QUALITY",
     "SURE_SAID",
     "SWITCH_FROM",
@@ -214,9 +223,6 @@ NO_RANGE: Final[dict[str, str]] = {
     "unheld": "no range held",
 }
 
-#: A verdict where there is no control: a lead, whatever its luck.
-LEAD_SAID: Final = "reads {verdict}"
-
 #: The table's head over the range or its reason, where a table is laid out in pipes.
 RANGE_HEADER: Final = "Likely change"
 
@@ -231,7 +237,7 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
     "improved": "{arm} better",
     "regressed": "{arm} worse",
     "equivalent": "within the margin",
-    "not_separated": "undecided",
+    "not_separated": UNDECIDED,
     "untested": NOT_TESTED_LABEL,
 }
 
@@ -240,11 +246,29 @@ NO_SIGN_ON: Final = "No sign of a difference on {places}: the full results give 
 
 #: Over the pass rate's columns: what a pass is, where the campaign's rules say, and what each rate is over: the cases
 #: and how often each was tried, never their product, which reads as that many separate cases.
-PASS_HEAD: Final[dict[bool, str]] = {True: "Passed every check", False: "Pass rate"}
+#: A pass an aspect declares the checks of is headed as that, since other checks were graded and count for nothing in it.
+PASS_HEAD: Final[dict[str, str]] = {
+    "every": "Passed every check",
+    "declared": "Passed the checks that count",
+    "unstated": "Pass rate",
+}
 TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
 TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
 CASES_SAID: Final = "{cases} cases tried {tries} each."
+#: How big a gap the page's own words can miss on this many cases, first under the table, whose head already counts them:
+#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ.
+MISSED_GAP: Final = (
+    "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
+    "likely or clear."
+)
+#: The same of the test that decides, in Method: it asks for more than the page's words do.
+STRICT_REACH: Final = (
+    "The stricter test, the one behind “proven”, would usually call a gap in pass rate{on} only from about {points} points "
+    "up{varies} on this many cases."
+)
+MISSED_ON: Final = " on {places}"
+SIZE_VARIES: Final = " (depending on the test)"
 TRIED_ONCE: Final = "once"
 TRIED_TIMES: Final = "{count} times"
 #: The same where a case or two was tried fewer times.
@@ -267,8 +291,8 @@ ONE_VERSION: Final = "One version"
 LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
-#: Under the table of a campaign with no control, where nothing corrects for how many versions were tried.
-BEST_OF: Final = "{others} versions were compared with {base}, so the best is partly the luckiest."
+#: Under the table of a campaign with no control, where nothing corrects for how many versions a best is picked from.
+BEST_OF: Final = "The best of several versions usually looks a little better than it is."
 
 #: Under the table: what the versions it leaves out came to on its first measure, then one of them or a count of them.
 OTHERS_SAID: Final = "{measure} of the others against {base}: {others}."
@@ -297,6 +321,14 @@ NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothin
 
 #: Method's entry on the same runs: its term, each run by id, and what to do.
 RUNS_TERM: Final = "Runs that stopped"
+
+#: Method's entry on every figure a month: what it multiplies, and what it is not.
+MONTH_TERM: Final = "Costs a month"
+MONTH_SAID: Final = (
+    "Each is an estimate: this eval's cost {one} times {volume} {noun} a month, the volume the team gave for all its "
+    "traffic together, so it is never added up over the tests. This eval's cost can count calls production does not "
+    "make, or leave out some it does."
+)
 
 #: What page one's table is read with and had no line for.
 TABLE_TERM: Final = "Page one's table"
@@ -348,21 +380,26 @@ SURE_QUALITY: Final = "Quality"
 SURE_HEAD: Final[dict[str, str]] = {
     "some": "partly {clear}",
     "within": "within the margin",
-    "open": "open",
+    "open": UNDECIDED,
     "few": "too few cases to tell",
     "none": "no luck figure",
 }
 SURE_ALL: Final = "in all {count} tests"
 SURE_BOTH: Final = "in both tests"
-#: How the tests fell that no band speaks for, for one and for several.
-SURE_FELL: Final[dict[str, tuple[str, str]]] = {
-    "within": ("is within the margin", "are within the margin"),
-    "few": ("has too few cases to tell", "have too few cases to tell"),
-    "none": ("has no luck figure", "have no luck figure"),
+SURE_ON: Final = "on {count} of {tests} tests"
+SURE_ON_SHORT: Final = "on {count} of {tests}"
+SURE_ON_MORE: Final = "on {count}"
+#: How a test fell that no band speaks for.
+SURE_FELL: Final[dict[str, str]] = {
+    "within": "within the margin",
+    "few": "too few cases to tell",
+    "none": "no luck figure",
 }
-SURE_LEADS: Final = "**Leads only**, to confirm in a rerun."
+#: With no control: page one's one statement of what that leaves open, so no verdict in the table hedges for it.
+SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
 
-#: What switching costs: the gap over the tests, a range and never a sum; then a month of it, where a volume is set.
+#: What switching costs: the gap over the tests, a range and never a sum, per what the table's cost is per; then a month
+#: of it, where a volume is set, saying what it multiplies.
 COST_GAP: Final[dict[str, str]] = {
     "more": "{amount} more",
     "less": "{amount} less",
@@ -371,9 +408,13 @@ COST_GAP: Final[dict[str, str]] = {
 }
 COST_AGAINST: Final = " than {arm}"
 #: The same under several arms' lines, which share it.
-COST_EACH: Final = "Each against {arm},"
+COST_EACH: Final = "each against {arm},"
 COST_ACROSS: Final = ", depending on the test"
-COST_MONTH: Final = " a month{across}: an estimate at {volume} {noun} a month."
+COST_ABOUT: Final = "about {gap}"
+COST_MONTH: Final = "{gap} a month: this eval's cost {one} times the team's estimate of {volume} {noun} a month."
+#: The same where several arms are compared: each arm's on its own line, then what every one multiplies.
+COST_MONTH_OF: Final = ", or {gap} a month"
+COST_MONTHS: Final = "A month is this eval's cost {one} times the team's estimate of {volume} {noun} a month."
 COST_NO_VOLUME: Final = "Per month: not known, no {one} volume is set."
 
 #: How sure the call is, by its form, where no luck figure in the table says how sure each gap is.
@@ -397,7 +438,7 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 #: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
     "aa_check": "One version run twice did not come out even",
-    "judge_uncalibrated": "No person's check of the judge's scoring is on record",
+    "judge_uncalibrated": "We have no record of a person checking the judge's scoring",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
     "short_run": "a run{arms} lost part of its measurements",
@@ -405,7 +446,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
-    "judge_partly_uncalibrated": "No person's check of some of the judges' scoring is on record",
+    "judge_partly_uncalibrated": "We have no record of a person checking some of the judges' scoring",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
     "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",
@@ -423,6 +464,16 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "claims_web_replayed": "Some {name} web checks read a recording",
     "claims_maps_dropped": "Some {name} cells were stored without their text maps, which did not fit",
 }
+
+#: What the engine saw differ while the arms ran, which no declared setting names, as a reader would say it: by its
+#: confound's dimension.
+OBSERVED_NAMES: Final[dict[str, str]] = {
+    "observed:reasoning_ratio": "the share of output spent reasoning",
+    "served_model:candidate": "the model that answered",
+}
+
+#: Why something else that differed matters, after its sentence, where the document says when it does.
+DIFFERED_WHY: Final = ", so part of any difference may come from that"
 
 #: Several runs that fell short, as one sentence.
 SHORT_RUNS: Final = "{count} runs{arms} lost part of their measurements"

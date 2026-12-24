@@ -691,6 +691,17 @@ def _shards() -> list[Shard]:
                     },
                 )
             )
+    # Identical arms under a declared pass of one check of two, read through the engine's bundle.
+    for block in _blocks(engine.PASS_REPLICATES, 200):
+        shards.append(
+            Shard(
+                f"engine-declared-pass-{block.start}",
+                "engine-declared-pass",
+                "product",
+                "engine-declared-pass",
+                {"start": block.start, "count": len(block)},
+            )
+        )
     # The claim-loss test across arms, read through the bundle's judged measures: each row its draws, in shards of a
     # hundred (draws claim-loss-<row>-<index>).
     for row, held in claim_loss.ROWS.items():
@@ -899,6 +910,14 @@ async def run_product(shard: Shard) -> dict[str, int]:
             tally["hits"] += outcome.separated
             tally["held"] += 1
         return tally
+    if shard.job == "engine-declared-pass":
+        separated_arms = await asyncio.to_thread(
+            lambda: [
+                engine.declared_pass_separates(f"engine-declared-pass-{index}")
+                for index in range(args["start"], args["start"] + args["count"])
+            ]
+        )
+        return _counts(len(separated_arms), sum(separated_arms))
     if shard.job == "claim-loss":
         withheld = await asyncio.to_thread(
             lambda: [
@@ -1349,6 +1368,18 @@ def _claims() -> list[Claim]:
                 f"engine-unpaired-{looks}-{control}-{contrast}-{rate}-<index>, 0-3999, restated over the product's p",
             )
         )
+    claims.append(
+        Claim(
+            "engine.declared-pass.separates",
+            f"Under the null, two identical arms of {engine.FIXED_CASES} cases whose aspect declares a pass of one check, "
+            "of the two each trial is graded on, and is decided on that pass alone, separate at most α.",
+            "engine-declared-pass",
+            "hits",
+            "at_most",
+            alpha,
+            f"engine-declared-pass-<index>, 0-{engine.PASS_REPLICATES - 1}, through the bundle",
+        )
+    )
     for reading, law, grader, stop in sorted(engine.SHOWN):
         read = "at a fixed count of 40 at α" if reading == "fixed" else "over a plan of three looks, each at α/3"
         group = (

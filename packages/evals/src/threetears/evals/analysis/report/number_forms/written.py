@@ -37,7 +37,7 @@ from threetears.evals.analysis.report.number_forms.sets import (
 )
 from threetears.evals.analysis.report.parts.look import Quantity, figure_text, in_change_form, quantity, quantity_of
 from threetears.evals.analysis.report.unit_once import unit_spaced
-from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, Stat
+from threetears.evals.analysis.report_input import Reading, ReportInput, Stat
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.kernel.numbers import format_number
 
@@ -59,31 +59,19 @@ def _level_quantity(report_input: ReportInput, key: str, *, kind: str | None = N
     return quantity_of(unit, held_means(report_input, key)) if kind != "judged" else quantity(unit)
 
 
-def _change_quantity(
-    report_input: ReportInput, measure: str, kind: str | None, contrasts: Sequence[Contrast]
-) -> Quantity:
+def _change_quantity(report_input: ReportInput, measure: str, kind: str | None) -> Quantity:
     """How a measure's changes are drawn on a written page: on its levels' own ruler (:func:`_level_quantity`), so a
-    change is drawn per the count its measure's name says, in the changes' own form capped by their widest interval
-    (#993); any other unit's change quantity as it is.
+    change is drawn per the count its measure's name says (#993); any other unit's change quantity as it is.
 
     :param report_input: The report input.
     :param measure: The measure's key.
     :param kind: The comparisons' kind.
-    :param contrasts: Every comparison on the measure the page states.
     :return: The quantity its changes are drawn as.
     """
     amounts = _level_quantity(report_input, measure, kind=kind)
     if amounts.unit != MONEY:
         return quantity(figure_unit(report_input, measure, kind=kind), change=True)
-    return in_change_form(
-        amounts,
-        [float(c.delta) * amounts.factor for c in contrasts if c.delta is not None],
-        [
-            abs(float(c.interval[1]) - float(c.interval[0])) * amounts.factor
-            for c in contrasts
-            if c.interval is not None
-        ],
-    )
+    return in_change_form(amounts)
 
 
 def _written_stated(
@@ -226,8 +214,7 @@ def _written_form(
     its ruler chooses."""
     stated: str | None = None if kind == "measure" else kind
     levels = _level_quantity(report_input, key, kind=stated)
-    held = [c for c in report_input.contrasts if (c.measure, _measure_kind(c.kind)) == (key, kind)]
-    changes = _change_quantity(report_input, key, kind, held)
+    changes = _change_quantity(report_input, key, kind)
     reads_as: _ReadsAs = (
         "money"
         if levels.unit == MONEY
@@ -252,8 +239,6 @@ def _written_form(
         change_unit=changes.unit,
         factor=levels.factor,
         change_factor=changes.factor,
-        money=levels.money,
-        change_money=changes.money,
         span=_change_span(report_input, key, kind, changes),
         levels=levels,
         changes=changes,

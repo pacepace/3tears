@@ -40,12 +40,12 @@ async def test_a_spend_under_five_cases_keeps_its_row_and_says_why_no_interval_i
     )
     # One arm's matrix is turned: a row per measure, its interval in a column of its own.
     (row,) = [line for line in _table(result.page, "scorecard").rows if line["measure"].text == _SPEND]
-    assert row["value"].text == "$0.022"
+    assert row["value"].text == "$0.02"
     assert row["interval"].text == SKEWED_INTERVAL_WITHHELD
     assert row["cases"].text == str(SMALL_N_BAND_FLOOR - 1)
     (folded,) = [line for line in _table(result.page, "measures").rows if line["measure"].text == _SPEND]
-    assert (folded["value"].text, folded["interval"].text) == ("$0.022", SKEWED_INTERVAL_WITHHELD)
-    assert f"| {_SPEND} | $0.022 | {SKEWED_INTERVAL_WITHHELD} | 4 |" in campaign_report_markdown(result.page)
+    assert (folded["value"].text, folded["interval"].text) == ("$0.02", SKEWED_INTERVAL_WITHHELD)
+    assert f"| {_SPEND} | $0.02 | {SKEWED_INTERVAL_WITHHELD} | 4 |" in campaign_report_markdown(result.page)
 
 
 async def test_at_five_cases_the_row_states_its_interval_and_no_reason() -> None:

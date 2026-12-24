@@ -323,6 +323,16 @@ class Pricing(_Part):
     )
 
 
+class EveryCheck(_Part):
+    """How many of an arm's trials held every check, beside the count its aspect's declared pass gives."""
+
+    passed: int = Field(description="Trials that held every check they were graded on.")
+    usable: int = Field(
+        description="Trials every check decided: fewer than the pass's own where a judge could not "
+        "tell on a check it leaves out."
+    )
+
+
 class ScoreboardRow(_Part):
     """How one arm's trials came out."""
 
@@ -340,6 +350,13 @@ class ScoreboardRow(_Part):
         exclude_if=lambda value: value is None,
         description="The arm's unanswered calls by usage role, for each role that counted them; none where no role "
         "did (not counted, never none).",
+    )
+    # Left out of the document when unset, so an input whose aspects declare no pass checks digests as it did.
+    every_check: EveryCheck | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The count with every check held, where the aspect declares the checks its pass is made of; none "
+        "where it declares none, and `passed` is that count.",
     )
     # Left out of the document when unset, so an input built before arms carried their pricing digests as it did.
     pricing: Pricing | None = Field(
@@ -389,7 +406,9 @@ class PairRead(_Part):
 class PassRule(_Part):
     """How code decides whether one trial on an aspect passed, read off the bundle it was decided in.
 
-    A trial passes when its candidate did not fail, every check in ``checks`` passed (each that is no goal check named
+    ``declared`` says whether the aspect names the checks its pass is made of; where it does, ``checks`` and
+    ``dimensions`` hold those alone, and ``outside`` the rest it was graded on, which fail no trial. A trial passes when
+    its candidate did not fail, every check in ``checks`` passed (each that is no goal check named
     in ``named_checks`` with the value it must hold), and every judged dimension in ``dimensions`` scored at least
     ``threshold`` (a pass/fail dimension's bar is its pass). A boundary dimension is a guardrail, decided apart, so it
     never fails a trial. A trial with nothing to fail passes, and ``no_criterion`` counts those.
@@ -421,6 +440,24 @@ class PassRule(_Part):
         "Goal checks are named on the page's glossary, so the rule sums them up as every goal check.",
     )
     no_criterion: int = Field(description="Trials that passed with nothing to fail them, across every arm.")
+    # The three left out of the document when unset, so a rule nobody declared digests as it did.
+    declared: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the aspect's design declares the checks a pass is made of; else a pass holds every check.",
+    )
+    outside: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The checks and judged dimensions graded too that the declared pass leaves out, by key: they fail "
+        "no trial, and `also_graded` reads each.",
+    )
+    guardrail_checks: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The check measures declared guardrails, by key, where the pass is declared: decided apart, so "
+        "they fail no trial.",
+    )
 
 
 class Aspect(_Part):
@@ -1740,6 +1777,32 @@ class FirstScreen(_Part):
     )
 
 
+class AlsoGradedArm(_Part):
+    """How often one arm held one check no pass is made of."""
+
+    passed: int = Field(description="Trials that held it, over the check's aspects.")
+    graded: int = Field(description="Trials it graded there.")
+    rate: Number | None = Field(
+        default=None, description="The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing`."
+    )
+    missing: list[str] = Field(
+        default_factory=list, description="The aspects it graded another arm on and not this one, by id."
+    )
+
+
+class AlsoGraded(_Part):
+    """One check graded on some aspects that is no part of a pass there."""
+
+    check: str = Field(description="The check's measure key, or the judged dimension's.")
+    held_as: str | None = Field(
+        default=None,
+        description="A check that is no goal check at the value that holds it (`Never topped up is false`); none on a "
+        "goal check or a judged dimension, which its name says.",
+    )
+    aspects: list[str] = Field(description="The aspects it was graded on outside the pass, by id.")
+    arms: dict[str, AlsoGradedArm] = Field(description="Each arm it graded, by id.")
+
+
 class ReportInput(_Part):
     """One campaign's results as the report planner reads them (``report-input/1``)."""
 
@@ -1775,6 +1838,13 @@ class ReportInput(_Part):
         "(how often it called a tool), "
         "aspect by aspect, the least likely by luck first: what may explain a result, never one itself. No test ran on "
         "any, so each reads untested, and its reason says so.",
+    )
+    # Left out of the document when empty, so an input whose aspects declare no pass checks digests as it did.
+    also_graded: list[AlsoGraded] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Each check an aspect's declared pass leaves out, pooled over the aspects that do, each weighed "
+        "alike. Nothing is tested on it here, and it decides nothing.",
     )
     cost_sources: dict[str, dict[str, CostSources]] = Field(
         default_factory=dict,

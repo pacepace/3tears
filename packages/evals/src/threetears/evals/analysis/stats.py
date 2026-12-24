@@ -794,26 +794,26 @@ def _floored_mean_interval(
 
 
 #: Why a measure whose every case read zero states no interval: the sentence every surface that meets one says.
-ALL_ZERO_INTERVAL_WITHHELD: Final = "no interval: every case read zero, so nothing shows how far above it a case can be"
+_ALL_ZERO_INTERVAL_WITHHELD: Final = (
+    "no interval: every case read zero, so nothing shows how far above it a case can be"
+)
 
 
 def interval_withheld(sem: float) -> str:
     """Why a mean that has a standard error states no interval, in the one sentence every surface prints.
 
     Two readings withhold one, and the standard error says which. It is exactly zero only where every case read zero
-    (:data:`ALL_ZERO_INTERVAL_WITHHELD`): equal values above zero keep an interval of no width, so no spread and no
+    (:data:`_ALL_ZERO_INTERVAL_WITHHELD`): equal values above zero keep an interval of no width, so no spread and no
     interval together mean every case sat at the floor. Any other is a spend or a time with under five cases above
     zero (:data:`SKEWED_INTERVAL_WITHHELD`), the only reading with a spread that states none.
 
     :param sem: The mean's standard error over its cases (:func:`clustered_standard_error`).
     :return: The reason, with no closing stop.
     """
-    return ALL_ZERO_INTERVAL_WITHHELD if sem == 0.0 else SKEWED_INTERVAL_WITHHELD
+    return _ALL_ZERO_INTERVAL_WITHHELD if sem == 0.0 else SKEWED_INTERVAL_WITHHELD
 
 
-def _count_mean_interval(
-    values: Sequence[float], *, cases: Sequence[Hashable], floor: float = 0.0
-) -> tuple[float, float] | None:
+def _count_mean_interval(mean: float, sem: float, n_cases: int, *, floor: float) -> tuple[float, float] | None:
     """The interval at :data:`INTERVAL_LEVEL` on the mean of a count: bounded below only, its spread growing with its
     mean (#1183).
 
@@ -836,7 +836,7 @@ def _count_mean_interval(
     varies little keeps an interval near the t interval's and repeats of a case are not counted as draws. The upper
     end is never below the t interval's.
 
-    **Every case at the floor states no interval** (:data:`ALL_ZERO_INTERVAL_WITHHELD`), as a spend's does. A run of
+    **Every case at the floor states no interval** (:data:`_ALL_ZERO_INTERVAL_WITHHELD`), as a spend's does. A run of
     zeros bounds how often a case is above zero and says nothing of how far above: an upper end would need to know
     that the measure counts whole events one at a time, which a measure does not declare.
 
@@ -855,30 +855,127 @@ def _count_mean_interval(
     contain. Equal counts above zero keep an interval of no width, as any equal values do
     (``docs/open-problems.md``).
 
-    A value below the floor is a host's defect (the bundle names it), and the clipped t interval stands alone there.
+    A value below the floor is a host's defect (the bundle names it), and the clipped t interval stands alone there
+    (:func:`observed_mean_interval`).
 
-    :param values: The observations.
-    :param cases: Each observation's case, aligned with ``values``.
+    :param mean: The point estimate.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
     :param floor: The lowest value the measure can take (``MetricDescriptor.interval_floor``).
-    :return: ``(low, high)`` containing the mean of ``values``; ``None`` below two cases, and where every
-        observation is at the floor.
-    :raises ValueError: ``values`` and ``cases`` differ in length.
+    :return: ``(low, high)`` containing ``mean``; ``None`` below two cases, and where the mean is at the floor, which
+        every observation then is.
     """
-    _require_aligned(values, cases)
-    sem = clustered_standard_error(values, cases)
-    if sem is None:
+    symmetric = mean_interval(mean, sem, n_cases, floor=floor)
+    if symmetric is None:
         return None
-    mean = sum(values) / len(values)
-    groups = len(set(cases))
-    symmetric = mean_interval(mean, sem, groups, floor=floor)
-    if symmetric is None or any(value < floor for value in values):
-        return symmetric
     above = mean - floor
     if above <= 0.0:
         return None
-    half = _t_multiplier(groups - 1) * sem
+    half = _t_multiplier(n_cases - 1) * sem
     reach = half * (half / above)
     return symmetric[0], max(symmetric[1], mean + 0.5 * reach + math.hypot(half, 0.5 * reach))
+
+
+def _ranged_mean_interval(
+    mean: float, sem: float, n_cases: int, *, value_range: tuple[float, float], n_observations: int | None = None
+) -> tuple[float, float] | None:
+    """The interval at :data:`INTERVAL_LEVEL` on a mean on a declared range that is no yes/no rate: a 1-to-5 score,
+    a share of a reply.
+
+    Such a mean is lopsided wherever it sits near an end of its range, which is where a good arm's score sits. The
+    symmetric t interval, clipped to the range, puts its error on the flattering side: a sample that happens to hold
+    no bad case has a high mean and a small standard error together. On a score that is 5 unless a trial slips (8%
+    of trials, to 1 to 4) it covered 71% at 5 cases of 6 tries, 86% at 20 and 92% at 50, where it states 95%, the
+    truth below its lower end every time it missed; and an arm that scored 5 on every trial stated ``[5, 5]``.
+
+    **It is Wilson's interval on the mean's place in its range, at the sample size its own spread implies**, united
+    with the clipped t interval. With the mean at share ``m`` of the way up the range and the standard error ``s``
+    in the same units, a yes/no rate at ``m`` would have that standard error over ``m (1 − m) / s²`` trials; the
+    interval is :func:`wilson_interval`'s shape at that many, on the t multiplier at the cases less one. Its
+    variance falls toward either end as a bounded mean's must, so the end away from the nearer bound reaches
+    further, and a mean in the middle of its range reads as the t interval does.
+
+    **Near an end the size is capped.** A mean near an end of its range is made of rare departures from the bound,
+    and a sample that holds few of them shows less spread than there is. There the size is held to
+    ``observations / (2m − 1)²``: the observations themselves at an end, where no observation says more than one
+    yes/no trial does, rising to no cap at the middle of the range, where tight values are simply tight. With the
+    cap the truth lay past the flattering end at most 3.6% of the time in the simulation below (stated 2.5%);
+    without it, up to 5.3%.
+
+    **Values with no spread read as a rate over the cases.** Cases that all scored alike say how often a case
+    differs, at most, and nothing of how far: the size is then the cases themselves, so twenty cases at 5 of 5 read
+    ``[4.3, 5]`` and five read ``[2.6, 5]``, never ``[5, 5]``. One case that differs brings the spread back; near an end
+    the cap below keeps the two readings close (nineteen cases at 5 and one at 4 read ``[4.2, 5]``).
+
+    **What it holds, by seeded simulation** (``tests/test_simulated_ranged_mean.py``), at 5 to 50 cases of 1 and 6
+    tries: at least 95%, less the simulation's error, on scores near their ceiling (slipping on 8% or 20% of
+    trials, fours among fives, one case in twenty scoring 1 to 3 among perfect ones), mid-scale, two-humped half
+    and half, and on shares that are zero on most trials. Its width is the t interval's mid-scale; near the ceiling
+    it is 1.1 to 1.4 times the t interval's at 20 cases of 6 tries, up to 2.5 times at 20 cases of one try, and
+    several times at 5 cases, where the t interval's narrowness was the error.
+
+    **What it does not.** Where a fifth of the cases are of another kind (a low hump) and each case ran several
+    tries, it covers about 89% at 10 cases and 94% at 20: a tenth of 10-case samples hold no such case, and nothing
+    in them says one exists. No interval read off a sample's own spread covers a kind of case the sample does not
+    contain (``docs/open-problems.md``).
+
+    :param mean: The point estimate, inside ``value_range``.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
+    :param value_range: The measure's declared inclusive bounds.
+    :param n_observations: The observations behind the mean, which cap the size near an end; None where a caller
+        holds none, and no cap is applied.
+    :return: ``(low, high)`` inside the range and containing ``mean``; ``None`` below two cases.
+    """
+    symmetric = mean_interval(mean, sem, n_cases, value_range=value_range)
+    bottom, top = value_range
+    span = top - bottom
+    if symmetric is None or span <= 0.0 or not bottom <= mean <= top:
+        return symmetric
+    share = (mean - bottom) / span
+    spread = sem / span
+    if spread <= 0.0 or share <= 0.0 or share >= 1.0:
+        size = float(n_cases)
+    else:
+        size = share * (1.0 - share) / (spread * spread)
+        if n_observations is not None and share != 0.5:
+            size = min(size, n_observations / (2.0 * share - 1.0) ** 2)
+    low, high = _wilson_bounds(share, size, _t_multiplier(n_cases - 1))
+    return min(symmetric[0], max(bottom, bottom + low * span)), max(symmetric[1], min(top, bottom + high * span))
+
+
+def reading_mean_interval(
+    mean: float,
+    sem: float,
+    n_cases: int,
+    *,
+    n_observations: int | None = None,
+    value_range: tuple[float, float] | None = None,
+    floor: float | None = None,
+) -> tuple[float, float] | None:
+    """The interval a reading states from its mean and its standard error, by what bounds the measure: the rule
+    :func:`observed_mean_interval` applies to observations, for a surface that holds only the summary (a judged
+    reading's mean, standard error and cases).
+
+    A measure on a declared range takes :func:`_ranged_mean_interval`; one bounded below only, a count, takes
+    :func:`_count_mean_interval`; one with no bound takes the t interval (:func:`mean_interval`). A spend or a time
+    is not read here: its interval needs the cases' values (:func:`observed_mean_interval`, ``skewed``).
+
+    :param mean: The point estimate.
+    :param sem: Its standard error over the cases (:func:`clustered_standard_error`).
+    :param n_cases: The independent cases behind it.
+    :param n_observations: The observations behind it, read only on a declared range, where they cap the size near
+        an end (:func:`_ranged_mean_interval`); None where a caller holds none.
+    :param value_range: The measure's declared inclusive bounds, or None.
+    :param floor: The measure's lower bound where it declares no range, or None.
+    :return: ``(low, high)``; ``None`` below two cases, and for a count whose mean is at its floor
+        (:func:`interval_withheld` is the reason a surface gives).
+    """
+    if value_range is not None:
+        return _ranged_mean_interval(mean, sem, n_cases, value_range=value_range, n_observations=n_observations)
+    if floor is not None:
+        return _count_mean_interval(mean, sem, n_cases, floor=floor)
+    return mean_interval(mean, sem, n_cases)
 
 
 def observed_mean_interval(
@@ -897,10 +994,12 @@ def observed_mean_interval(
     and ``match`` over the same observations state one interval rather than two different ones — and
     a perfect score keeps a width instead of the t interval's zero-width point. A spend or a time
     (``skewed``) is bounded below only and right-skewed, and takes :func:`_floored_mean_interval`, which holds
-    its level there. Any other measure bounded below only is a count (turns, calls, findings, tokens) and takes
-    :func:`_count_mean_interval`, whose upper end allows for a spread that grows with the mean. Every other numeric
-    measure takes :func:`mean_interval` on the :func:`clustered_standard_error` over its cases, clipped to its
-    declared scale.
+    its level there. Every other measure is read from its mean and its :func:`clustered_standard_error` over its
+    cases by :func:`reading_mean_interval`: any other measure bounded below only is a count (turns, calls, findings,
+    tokens), whose upper end allows for a spread that grows with the mean (:func:`_count_mean_interval`); any other
+    on a declared range (a 1-to-5 score, a share) takes Wilson's shape at the size its spread implies
+    (:func:`_ranged_mean_interval`), so an arm at the top of its scale keeps a width; a measure with no bound
+    takes the t interval (:func:`mean_interval`).
 
     :param values: The observations.
     :param cases: Each observation's case, aligned with ``values`` — required, because whether fifteen
@@ -926,14 +1025,88 @@ def observed_mean_interval(
         return None
     if value_range == (0.0, 1.0) and all(value in (0.0, 1.0) for value in values):
         return proportion_interval([value == 1.0 for value in values], cases)
-    if value_range is None and floor is not None:
-        if skewed:
-            return _floored_mean_interval(values, cases=cases, floor=floor)
-        return _count_mean_interval(values, cases=cases, floor=floor)
+    if skewed and value_range is None and floor is not None:
+        return _floored_mean_interval(values, cases=cases, floor=floor)
     sem = clustered_standard_error(values, cases)
     if sem is None:
         return None
-    return mean_interval(sum(values) / n, sem, len(set(cases)), value_range=value_range, floor=floor)
+    mean, groups = sum(values) / n, len(set(cases))
+    lowest = value_range[0] if value_range is not None else floor
+    highest = value_range[1] if value_range is not None else None
+    if any((lowest is not None and value < lowest) or (highest is not None and value > highest) for value in values):
+        # A value outside what the measure declares is a host's defect (the bundle names it): no rule that reads the
+        # bound applies, and the clipped t interval stands alone.
+        return mean_interval(mean, sem, groups, value_range=value_range, floor=floor)
+    return reading_mean_interval(mean, sem, groups, n_observations=n, value_range=value_range, floor=floor)
+
+
+#: The share of an arm's trials whose loss could change a claim that no count bounds (a mean cost, a score, a
+#: pass^k): one trial in twenty. Fewer lost trials move a mean by under a twentieth of the range its values span,
+#: which no claim read on an interval turns on; from there a reader is told first. A stated share, used only where
+#: the lost trials cannot be given their best and worst outcomes (:func:`lost_trials_could_flip`).
+_LOST_SHARE_THAT_COULD_FLIP: Final = 0.05
+
+
+def lost_trials_could_flip(
+    lost: int,
+    ran: int,
+    *,
+    passed: int | None = None,
+    against: tuple[int, int, int] | None = None,
+    line: float | None = None,
+) -> bool:
+    """Whether the trials an arm lost to the test setup could change the side a claim about it is on (#1180): the
+    one rule every surface that weighs lost trials asks.
+
+    **Where the claim is about a pass rate, the lost trials are given both outcomes.** Every lost trial is counted
+    as failed, then every one as passed, and the claim's side is read at each end, as a floor reads its drop
+    (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`):
+
+    - against another arm (``against``: what it passed, ran and lost), the difference between the two rates, each
+      arm's lost trials taken the way that hurts the claim and then the way that helps it. The side can change
+      where the difference is not on one side of zero at both ends;
+    - against a line (``line``: a bar's threshold as a share), the arm's rate at both ends. The side can change
+      where the line lies between them.
+
+    **Where no count bounds it** (``passed`` is None: the claim is about a mean cost, a score, a pass^k), a stated
+    share stands in: the side could change where the arm lost more than :data:`_LOST_SHARE_THAT_COULD_FLIP` of the
+    trials it ran. The same holds for the other arm of a contrast, which a caller asks about apart.
+
+    A claim on an interval can also fail to hold for want of cases; that is the interval's to say. This rule is
+    about the side of the point estimate alone, so one lost trial in nine hundred does not lead a page and a third
+    of an arm's trials does.
+
+    :param lost: The trials the arm lost.
+    :param ran: The trials it ran, the lost ones among them.
+    :param passed: The usable trials it passed, where the claim is about its pass rate; None otherwise.
+    :param against: For a contrast of pass rates, the other arm's ``(passed, ran, lost)``.
+    :param line: For a bar on a pass rate, the line as a share from 0 to 1.
+    :return: True where the claim's side could change; False where neither arm lost a trial.
+    :raises ValueError: A count is negative, an arm lost or passed more than it ran, or both ``against`` and ``line``
+        are given.
+    """
+    theirs = against if against is not None else (0, 0, 0)
+    for held_passed, held_ran, held_lost in ((passed or 0, ran, lost), theirs):
+        if min(held_passed, held_ran, held_lost) < 0 or held_passed + held_lost > held_ran:
+            raise ValueError(f"an arm passed {held_passed} and lost {held_lost} of the {held_ran} trials it ran")
+    if against is not None and line is not None:
+        raise ValueError("a claim is read against another arm or against a line, not both")
+    if lost + theirs[2] == 0:
+        return False
+    if passed is None or (against is None and line is None):
+        return ran == 0 or lost / ran > _LOST_SHARE_THAT_COULD_FLIP
+    if ran == 0 or lost == ran:
+        return True
+    low, high = passed / ran, (passed + lost) / ran
+    if against is None:
+        assert line is not None, "a pass rate's claim names what it is read against"
+        return (low >= line) != (high >= line)
+    their_passed, their_ran, their_lost = against
+    if their_ran == 0 or their_lost == their_ran:
+        return True
+    worst = low - (their_passed + their_lost) / their_ran
+    best = high - their_passed / their_ran
+    return not (worst > 0.0 and best > 0.0) and not (worst < 0.0 and best < 0.0)
 
 
 #: The fewest human-labelled results a prediction-powered estimate is stated from (#598); below it the estimate
@@ -3717,7 +3890,6 @@ __all__ = [
     "PPI_MIN_LABELLED_RESULTS",
     "SIGNIFICANCE_ALPHA",
     "SKEWED_INTERVAL_WITHHELD",
-    "ALL_ZERO_INTERVAL_WITHHELD",
     "interval_withheld",
     "SMALL_N_BAND_FLOOR",
     "UNPAIRED_TEST_NAME",
@@ -3756,6 +3928,7 @@ __all__ = [
     "interval_clears",
     "kappa_moments",
     "level_difference",
+    "lost_trials_could_flip",
     "lognormal_sum_prediction_band",
     "mean_interval",
     "no_spread_p",
@@ -3769,6 +3942,7 @@ __all__ = [
     "PredictionPoweredMean",
     "prediction_powered_mean",
     "pooled_rate_interval",
+    "reading_mean_interval",
     "proportion_interval",
     "separation_p",
     "separation_test",

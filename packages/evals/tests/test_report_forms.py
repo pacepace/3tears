@@ -78,7 +78,6 @@ from threetears.evals.kernel.chart_query import PlannedChart
 from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.kernel.numbers import (
     ABSENT,
-    MoneyForm,
     format_number,
     format_signed,
     spell_count,
@@ -814,8 +813,8 @@ def test_a_pass_k_and_a_share_are_held_as_a_table_s_cell_holds_them() -> None:
     assert (share.held, share.text) == (37, "37%") and isinstance(share.held, int)
 
 
-def test_a_money_level_bracketed_by_its_interval_reads_both_in_one_form() -> None:
-    """Money drawn with its interval beside it takes the decimals its level and both ends need, as one cell."""
+def test_a_money_level_bracketed_by_its_interval_reads_by_the_one_rule() -> None:
+    """Money drawn with its interval beside it: the level and both ends on the measure's one ruler, each by its size."""
     shape = s3_measurement()
     forms = PageForms.of_campaign(shape.readings, shape.reports)
     reading = next(reading for reading in shape.readings.measures if forms.measure(reading.measure).reads_as == "money")
@@ -823,12 +822,9 @@ def test_a_money_level_bracketed_by_its_interval_reads_both_in_one_form() -> Non
     level, interval = forms.bracketed(reading.measure, reading.value, *reading.interval)
     form = forms.measure(reading.measure)
     assert form.ruler is not None
-    # One form for all three: the level's decimals write both ends.
-    found = re.search(r"\.(\d+)$", level.text)
-    money = MoneyForm(decimals=len(found.group(1)) if found is not None else 0)
-    assert level.text == money.spell(level.held) and level.held == form.ruler.drawn(reading.value)
+    assert level.text == spell_dollars(level.held) and level.held == form.ruler.drawn(reading.value)
     low, high = (form.ruler.drawn(end) for end in reading.interval)
-    assert interval.text == f"{money.spell(low)} to {money.spell(high)}"
+    assert interval.text == f"{spell_dollars(low)} to {spell_dollars(high)}"
     assert "$" not in interval.digits
 
 
@@ -1423,14 +1419,14 @@ def test_a_cell_recorded_under_another_measure_fails_the_aspect_page_s_check() -
 
 def test_a_column_rule_records_a_cell_under_the_measure_its_builder_named_and_the_cell_carries_the_text() -> None:
     """A cell its builder named a figure of a measure is recorded by the money columns under that measure, with what
-    the rule prints (``$0.0080`` of ``0.008``), and carries that text as its decided text; a cell named of none is
+    the rule prints (``$0.01`` of ``0.008``), and carries that text as its decided text; a cell named of none is
     recorded under none, as before, and carries its text too."""
     forms = PageForms.off_page()
     named = ColumnMoney(value=0.008, measure="cost_usd", kind="measure")
     laid = forms.money_columns([{"cost": named}, {"cost": ColumnMoney(value=0.11)}])
-    assert [row["cost"].value_text for row in laid] == ["$0.0080", "$0.11"]
+    assert [row["cost"].value_text for row in laid] == ["$0.01", "$0.11"]
     assert [(entry.measure, entry.kind, entry.role, entry.text) for entry in forms.ledger] == [
-        ("cost_usd", "measure", "column", "$0.0080"),
+        ("cost_usd", "measure", "column", "$0.01"),
         ("", "", "column", "$0.11"),
     ]
 
@@ -1461,7 +1457,7 @@ def test_a_chart_of_one_measure_records_each_value_it_draws_under_that_measure()
 
 
 def test_the_money_columns_record_each_amount_as_its_column_s_form_prints_it() -> None:
-    """A column holding $0.008 and $0.11 reads ``$0.0080`` and ``$0.11``; the ledger holds exactly those, each by its
+    """A column holding $0.008 and $0.11 reads ``$0.01`` and ``$0.11``; the ledger holds exactly those, each by its
     amount, and nothing for the cell of words beside them."""
     forms = PageForms.off_page()
     laid = forms.money_columns(
@@ -1470,9 +1466,9 @@ def test_the_money_columns_record_each_amount_as_its_column_s_form_prints_it() -
             {"arm": TableCell(value="B"), "cost": ColumnMoney(value=0.11)},
         ]
     )
-    assert [row["cost"].figure for row in laid] == ["$0.0080", "$0.11"]
+    assert [row["cost"].figure for row in laid] == ["$0.01", "$0.11"]
     assert [(entry.measure, entry.kind, entry.role, entry.value, entry.text) for entry in forms.ledger] == [
-        ("", "", "column", 0.008, "$0.0080"),
+        ("", "", "column", 0.008, "$0.01"),
         ("", "", "column", 0.11, "$0.11"),
     ]
 
@@ -1973,6 +1969,7 @@ def test_a_printed_figure_lays_out_its_digits_and_unit_apart() -> None:
         (lambda forms: forms.multiple(21.05), spell_multiple(21.05)),
         (lambda forms: forms.money_total(1208.0), spell_dollars(1208.0)),
         (lambda forms: forms.money_total(-1.2), spell_dollars(-1.2)),
+        (lambda forms: forms.money_limit(0.0123), "$0.012"),
         (lambda forms: forms.confidence("99.69%"), "99.69%"),
     ],
 )
@@ -1992,7 +1989,6 @@ def test_a_figure_that_is_no_measurement_takes_its_fixed_form(
     [
         (lambda forms: forms.lone(2.737), format_number(2.737)),
         (lambda forms: forms.lone(-0.3, signed=True), format_signed(-0.3)),
-        (lambda forms: forms.lone(0.0016, money=True), format_number(0.0016, prefix="$")),
         (lambda forms: forms.reading(0.7349), "0.73"),
         (lambda forms: forms.echoed(1e-07), "1e-07"),
         (lambda forms: forms.hits(0.8333, 90), "75"),
@@ -2013,11 +2009,6 @@ def test_an_off_page_figure_of_a_measure_is_held_under_that_measure_and_kind() -
     assert [entry.role for entry in forms.issued("clarity", kind="judged")] == ["lone"]
     # A measure named with no kind is a measure's own, as every page's form reads it.
     assert [entry.text for entry in forms.issued("exact_match")] == ["5"]
-
-
-def test_the_lone_figure_rule_spells_no_signed_money() -> None:
-    with pytest.raises(ValueError, match="no signed money"):
-        PageForms.off_page().lone(-1.2, signed=True, money=True)
 
 
 def test_a_written_page_s_forms_carry_the_input_they_were_built_from() -> None:

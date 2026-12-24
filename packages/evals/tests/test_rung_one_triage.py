@@ -115,7 +115,7 @@ def test_the_program_runs_offline_prints_its_readings_and_writes_its_report(
     assert "Urgent score: 83%, 75 of 90 trials" in printed
     assert "Escalates score: 99%, 89 of 90 trials" in printed
     assert "top misses (5 of 20 failed trials):" in printed
-    assert "total spend: $0.0019, the results' cost" in printed
+    assert "total spend: under $0.01, the results' cost" in printed
     assert "stored in .evals/evals.sqlite, scope 'emails'" in printed
     assert (triage_dir / ".evals" / "reports" / "emails" / "report.html").is_file()
     page = (triage_dir / ".evals" / "reports" / "emails" / "report.md").read_text(encoding="utf-8")
@@ -163,7 +163,7 @@ def test_the_toml_file_runs_from_another_directory_and_its_symmetric_field_misse
     printed = capsys.readouterr().out
     assert "90 result(s): 90 scored" in printed and "excluded" not in printed
     assert "Needs human score: 81%, 73 of 90 trials" in printed
-    assert "total spend: $0.0020, the results' cost" in printed
+    assert "total spend: under $0.01, the results' cost" in printed
     assert (triage_dir.parent / ".evals" / "reports" / "triage" / "report.html").is_file()
 
 

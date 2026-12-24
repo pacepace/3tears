@@ -36,6 +36,7 @@ from threetears.evals.analysis.report.doc_page.caveats import caveat_label, page
 from threetears.evals.analysis.report.doc_page.checks import check_report_doc
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.facts import editor_facts
+from threetears.evals.analysis.report.doc_page.model import DocCompare
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import arm_settings, lever_of, resolve
 from threetears.evals.analysis.report.forms import PageForms
@@ -304,15 +305,21 @@ def test_a_resolved_setting_and_the_one_written_into_it_are_one_caveat(held: Rep
     assert [caveat.ids for caveat in (*leads, *rest)] == [("confound:speaker.rules", f"confound:{folded}")]
 
 
-def test_the_small_print_is_three_lines_and_says_once_what_the_reference_is(held: ReportInput) -> None:
-    look, forms = block_look(held, fact_arms(held)), PageForms.of(held)
+def test_a_reference_nothing_changed_for_gets_no_line_and_a_described_one_is_said_once(held: ReportInput) -> None:
     compare = PageCompare.model_validate({"arms": ["plain"], "measures": ["passed"]})
-    alone = compare_table(held, compare, look, forms=forms)
-    beside = compare_table(held, compare, look, forms=forms, also=True)
-    assert alone is not None and beside is not None
+
+    def tables(read: ReportInput) -> list[DocCompare]:
+        look, forms = block_look(read, fact_arms(read)), PageForms.of(read)
+        found = [compare_table(read, compare, look, forms=forms, also=also) for also in (False, True)]
+        return [table for table in found if table is not None]
+
+    untouched, _ = tables(held)
+    assert "own is" not in " ".join([*untouched.notes, untouched.aside]), "that nothing changed says nothing"
+    described = [arm.model_copy(update={"description": "Today's."}) if arm.id == "own" else arm for arm in held.arms]
+    alone, beside = tables(held.model_copy(update={"arms": described}))
     assert len(alone.notes) == 3 and not alone.aside
     assert len(beside.notes) == 2 and beside.aside == alone.notes[2]
-    assert sum("own is the reference: nothing changed" in note for note in beside.notes) == 1
+    assert sum("own is the reference: Today's." in note for note in beside.notes) == 1
 
 
 def test_what_would_settle_it_rests_on_no_aspect_too_small_to_read(held: ReportInput) -> None:

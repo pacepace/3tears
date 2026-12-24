@@ -46,7 +46,7 @@ control (control) vs candidate · kept · 1 Nov 2026 · 40 cases × 1 repeat
 
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
-| Field accuracy | 58.2% (56.1 to 60.3) | 66.7% (63.9 to 69.4) | +8.5 pts | under 0.1% of the time | clearly better | +6.7 to +10.3 pts | 40 paired |
+| Field accuracy | 58.2% (55.6 to 60.7) | 66.7% (61.5 to 71.5) | +8.5 pts | under 0.1% of the time | clearly better | +6.7 to +10.3 pts | 40 paired |
 | Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
 | Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no sign of a difference | -18 to +12 pts | 40 paired |
 

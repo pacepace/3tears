@@ -336,8 +336,8 @@ def _figure_refusals(settings: LaunchSettings, schedule: ScheduleDeclaration, ca
         refusals.append(f"the host declares no monitoring cost figure ({cost_name}), so nothing launches unattended")
     elif launch.max_cost_usd > settings.monitoring_max_cost_usd:
         refusals.append(
-            f"its runs' cost cap {forms.money_total(launch.max_cost_usd).text} is above the monitoring figure "
-            f"{forms.money_total(settings.monitoring_max_cost_usd).text} ({cost_name})"
+            f"its runs' cost cap {forms.money_limit(launch.max_cost_usd).text} is above the monitoring figure "
+            f"{forms.money_limit(settings.monitoring_max_cost_usd).text} ({cost_name})"
         )
     if settings.monitoring_day_cap_usd is None:
         refusals.append(
@@ -1154,7 +1154,7 @@ class ScheduleTicker:
             forms = PageForms.off_page()
             return (
                 f"the day's monitoring spend would reach {forms.money_ledger(held).text} with this launch's runs at "
-                f"their full caps, past the day cap of {forms.money_total(cap).text} "
+                f"their full caps, past the day cap of {forms.money_limit(cap).text} "
                 f"({settings.name_of('monitoring_day_cap_usd')}) for {now_day} (UTC): the day's "
                 "recorded spend, every unfinished scheduled run at its full cap, and this launch"
             )

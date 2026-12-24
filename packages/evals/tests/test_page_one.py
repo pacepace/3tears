@@ -354,12 +354,12 @@ def test_the_unchecked_judge_leads_where_a_compared_measure_is_judged_and_sinks_
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(judged))
     late = "One choice was made after the results were in: which aspects to test"
-    assert [line.label for line in leads] == ["No person's check of the judge's scoring is on record"]
+    assert [line.label for line in leads] == ["We have no record of a person checking the judge's scoring"]
     assert [line.label for line in rest] == [late]
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(read_by_code))
     assert [line.label for line in leads] == [late], "nothing could reverse the call"
-    assert [line.label for line in rest] == ["No person's check of the judge's scoring is on record"]
+    assert [line.label for line in rest] == ["We have no record of a person checking the judge's scoring"]
 
 
 def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_line_that_sinks() -> None:
@@ -385,6 +385,17 @@ def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_li
     (lead,) = page.confidence.leads
     assert lead.label == "Model and routing changed together on qwen3.8-flash"
     assert (page.strip[-1].text, lead.text) == ("If it is weighed.", ""), "said once, as what would change the call"
+
+
+def test_what_differed_unasked_is_said_in_plain_words_with_why_it_matters() -> None:
+    """The input names it ``observed:reasoning_ratio``; a reader is told what that is and what it could do."""
+    landed = _conditions(("confound:observed:reasoning_ratio", "1017 comes back into the choice"))
+
+    held = _page(landed).confidence
+
+    assert [line.label for line in (*held.leads, *held.rest)] == [
+        "The share of output spent reasoning also differed on 1017, so part of any difference may come from that"
+    ]
 
 
 def test_an_analyst_s_caveat_is_ranked_by_the_claim_it_is_named_beside() -> None:
@@ -463,7 +474,7 @@ def test_a_gate_cleared_on_its_line_leads_before_the_judge_and_is_said_as_a_pers
 
     assert [line.label for line in leads] == [
         "September, qwen3.8-flash and 1017 clear the line for “Budget”, but nothing measured how firmly",
-        "No person's check of the judge's scoring is on record",
+        "We have no record of a person checking the judge's scoring",
     ]
 
 
@@ -481,7 +492,7 @@ def test_a_caveat_landed_only_on_a_claim_is_ranked_and_a_claim_repeats_none_page
     (lead,) = page.confidence.leads
 
     assert (lead.label, lead.text) == (
-        "No person's check of the judge's scoring is on record",
+        "We have no record of a person checking the judge's scoring",
         "the judge favours one arm",
     )
     late = "One choice was made after the results were in: which aspects to test"
@@ -519,14 +530,14 @@ def test_a_condition_reads_as_one_sentence_with_its_fact_in_every_form() -> None
         _entries("where_it_flips")(doc)
 
     page = _page(said_apart)
-    said = "o person's check of the judge's scoring is on record, which matters if it favours one arm."
+    said = "e have no record of a person checking the judge's scoring, which matters if it favours one arm."
 
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
     # In a column of its own beside its label on the page, so it opens as a sentence; run in after its bold lead-in in
     # Markdown, where its first word no longer opens one.
-    assert f"Before relying on this:N{said}" in plain
-    assert f"**Before relying on this:** n{said}" in doc_page_markdown(page)
-    assert f"- N{said}" in above_appendix_text(page)
+    assert f"Before relying on this:W{said}" in plain
+    assert f"**Before relying on this:** w{said}" in doc_page_markdown(page)
+    assert f"- W{said}" in above_appendix_text(page)
 
 
 def test_low_confidence_is_said_under_the_headline_and_the_other_forms_with_the_caveats() -> None:

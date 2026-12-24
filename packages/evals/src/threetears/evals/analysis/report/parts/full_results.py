@@ -95,7 +95,7 @@ from threetears.evals.analysis.report.parts.appendix_words import counted, liste
 from threetears.evals.analysis.report.parts.charting import measure_words, money_words, stat_value
 from threetears.evals.analysis.report.parts.look import GATE_STATUS, PageLook, Quantity
 from threetears.evals.analysis.report.parts.model import WRITER_SECTION, PageArmsKey
-from threetears.evals.analysis.report.parts.tables import pass_rate_cell
+from threetears.evals.analysis.report.parts.tables import also_graded_cell, pass_rate_cell
 from threetears.evals.analysis.report.words import given_name, label_case
 from threetears.evals.analysis.report.parts.words import (
     ASPECTS_TABLE_ORDER,
@@ -156,16 +156,11 @@ def _table(
     rows: Sequence[Mapping[str, TableCell | ColumnMoney]],
     order: str,
     forms: PageForms,
-    *,
-    by_row: Sequence[str | None] | None = None,
-    reconciles: Collection[str] = (),
 ) -> TableBlock:
-    """A Full results table, each figure type's money in one form chosen from its own values (#993): a column's, or,
-    where ``by_row`` names each row's measure (a slice table, each row one measure across the arms), every row's on
-    that measure, across the table. Every column's head or row names the count its money is drawn per, so it never
-    carries the per-1,000 mark beside it. Every other figure prints its measure's decided text, which no column
-    respells; the page's forms record what each rate's cell prints, and hold the money column rule."""
-    money = forms.money_columns(rows, by_row=by_row, reconciles=reconciles)
+    """A Full results table, its money written by the page's forms. Every column's head or row names the count its money
+    is drawn per, so no amount carries a mark. Every other figure prints its measure's decided text, which no column
+    respells; the page's forms record what each rate's and money cell prints."""
+    money = forms.money_columns(rows)
     laid = forms.as_printed(money, bare=bare_columns(list(columns)), keep=(_LEVEL, "luck"))
     return TableBlock(
         section=WRITER_SECTION,
@@ -185,8 +180,15 @@ _EXPLORATORY = "exploratory"
 #: The table stating each aspect's pass rule in words, which the page draws at the head of Method.
 PASS_RULES = "pass_rules"
 
+#: The table of the checks no pass is made of, each once over the campaign.
+ALSO_GRADED = "also_graded"
+
 #: The titles of the tables only a written page's appendix has.
-_TITLES = {_EXPLORATORY: words.EXPLORATORY_TITLE, PASS_RULES: words.PASS_RULE_TITLE}
+_TITLES = {
+    _EXPLORATORY: words.EXPLORATORY_TITLE,
+    PASS_RULES: words.PASS_RULE_TITLE,
+    ALSO_GRADED: words.ALSO_GRADED_TITLE,
+}
 
 
 def _column(key: str, header: str | None = None, *, higher: bool | None = None) -> TableColumn:
@@ -495,7 +497,6 @@ def _arms_by_measure(report_input: ReportInput, look: PageLook, forms: PageForms
         rows,
         "in the campaign's arm order",
         forms,
-        reconciles=_beside_a_month(report_input),
     )
     lead = {None, *(aspect.id for aspect in (_measured_aspects(report_input) or report_input.aspects)[:1])}
     return [_with_luck(table, report_input, [(lead, arm) for arm in arms])]
@@ -536,7 +537,6 @@ def _arms_by_aspect_and_measure(
         [cost for held_costs in costs.values() for cost in held_costs.values()],
         per=1000,
         start=1000,
-        reconciles=report_input.meta.volume_per_month is not None,
     )
     costed = not any(forms.measure(key).reads_as == "money" for key in measures) and any(
         arm in costs[aspect.id] for aspect, arm in places
@@ -601,19 +601,9 @@ def _arms_by_aspect_and_measure(
             )
         rows.append(cells)
     table = _table(
-        "arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms, reconciles=_beside_a_month(report_input)
+        "arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms
     )
     return [_with_luck(table, report_input, [({aspect.id}, arm) for aspect, arm in places])]
-
-
-def _beside_a_month(report_input: ReportInput) -> frozenset[str]:
-    """The columns holding the page's cost per 1,000 (its own, and the measure it is read from) where a monthly volume
-    is declared, so each cost reads as the month printed from it does (``reconciles``,
-    :class:`~threetears.evals.kernel.numbers.MoneyForm`); none without a volume."""
-    if report_input.meta.volume_per_month is None:
-        return frozenset()
-    source = cost_basis(report_input).source
-    return frozenset({"cost_per_1k", f"measure:{source}"})
 
 
 # --- the corrected comparisons ---------------------------------------------------------------------------------------
@@ -817,7 +807,6 @@ def _slices_table(
     ]
     arms = [column.key.removeprefix("arm:") for column in columns if column.key.startswith("arm:")]
     rows = []
-    kinds: list[str | None] = []
     for label, cases, per_arm in slices:
         for key in measures:
             if not any(key in per_arm.get(arm, {}) for arm in arms):
@@ -829,9 +818,8 @@ def _slices_table(
             for arm in arms:
                 cells[f"arm:{arm}"] = _stated(report_input, forms, key, per_arm.get(arm, {}).get(key), kind=kind)
             rows.append(cells)
-            kinds.append(key)
     order = "in the input's order, each slice's measures in the order it holds them"
-    return _table(name, columns, rows, order, forms, by_row=kinds)
+    return _table(name, columns, rows, order, forms)
 
 
 def _strata(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
@@ -956,23 +944,87 @@ def _pass_said(report_input: ReportInput, rule: PassRule) -> str:
     def scored(key: str) -> bool:
         return key not in report_input.judged or report_input.judged[key].scale != "pass_fail"
 
-    parts = [
-        (words.PASS_CHECKED, checks),
-        (words.PASS_MUST, must),
-        (words.PASS_NOT, never),
-        (words.PASS_JUDGED, [judged[key] for key in rule.dimensions if not scored(key)]),
-        (words.PASS_SCORED, [judged[key] for key in rule.dimensions if scored(key)]),
+    return words.pass_said(
+        threshold=rule.threshold,
+        checks=checks,
+        must=must,
+        never=never,
+        judged=[judged[key] for key in rule.dimensions if not scored(key)],
+        scored=[judged[key] for key in rule.dimensions if scored(key)],
+        outside=[_check_said(report_input, key) for key in rule.outside],
+        boundary=[judged[key] for key in rule.boundary],
+        guardrails=[_check_said(report_input, key) for key in rule.guardrail_checks],
+    )
+
+
+def _check_said(report_input: ReportInput, key: str) -> str:
+    """What the page's tables call a check or a judged dimension."""
+    kind = "judged" if key in report_input.judged else None
+    return input_check_name(key, report_input) or measure_words(report_input, key, kind=kind)
+
+
+def _every_check_said(report_input: ReportInput, aspect: Aspect, look: PageLook, forms: PageForms) -> str:
+    """What each arm's trials came to with every check counted, beside a pass its aspect declares, and whether that pass
+    was chosen after the results; empty where none is declared."""
+    if aspect.pass_rule is None or not aspect.pass_rule.declared:
+        return ""
+    late = any(
+        one.criterion == "pass_rule" and aspect.id in one.aspects for one in report_input.caveats.late_criteria
+    )
+    counts = [
+        (
+            look.arm(arm).name,
+            forms.count(row.every_check.passed).text,
+            forms.count(row.every_check.usable).text,
+        )
+        for arm, row in aspect_board(report_input, aspect.id).items()
+        if row.every_check is not None and arm in look.arms
     ]
-    held = [part.format(names="; ".join(names), threshold=rule.threshold) for part, names in parts if names]
-    apart = [words.PASS_APART.format(names="; ".join(judged[key] for key in rule.boundary))] if rule.boundary else []
-    return " ".join([words.PASS_FINISHED if held else words.PASS_NOTHING, *held, *apart])
+    return words.every_check_said(counts, late=late)
+
+
+def _also_graded(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
+    """Each check no pass is made of, a row a check over every aspect it was graded on (``ReportInput.also_graded``)."""
+    names = {aspect.id: label_case(given_name(aspect.id, aspect.name)) for aspect in report_input.aspects}
+    rows = []
+    for check in report_input.also_graded:
+        row = {
+            "check": TableCell(value=label_case(check.held_as or _check_said(report_input, check.check))),
+            "aspects": TableCell(value=listed([names[aspect] for aspect in check.aspects])),
+        }
+        for arm, held in check.arms.items():
+            row[f"arm:{arm}"] = also_graded_cell(
+                held.passed, held.graded, held.rate, [names[aspect] for aspect in held.missing], forms=forms
+            )
+        rows.append(row)
+    arms = [column for column in _arm_columns(report_input, look) if any(column.key in row for row in rows)]
+    rows = [{column.key: TableCell(value=None) for column in arms} | row for row in rows]
+    columns = [
+        _column("check", words.ALSO_GRADED_CHECK),
+        *arms,
+        *([_column("aspects", words.ALSO_GRADED_ON)] if len(names) > 1 else []),
+    ]
+    shown = {column.key for column in columns}
+    rows = [{key: cell for key, cell in row.items() if key in shown} for row in rows]
+    rows.sort(key=lambda row: row["check"].text)
+    return [_table(ALSO_GRADED, columns, rows, "by the check's name", forms)] if rows else []
 
 
 def _pass_rules(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:
     rows = [
         {
             "aspect": TableCell(value=label_case(given_name(aspect.id, aspect.name))),
-            "rule": TableCell(value=_pass_said(report_input, aspect.pass_rule)),
+            "rule": TableCell(
+                value=" ".join(
+                    filter(
+                        None,
+                        (
+                            _pass_said(report_input, aspect.pass_rule),
+                            _every_check_said(report_input, aspect, look, forms),
+                        ),
+                    )
+                )
+            ),
         }
         for aspect in report_input.aspects
         if aspect.pass_rule is not None
@@ -984,6 +1036,7 @@ def _pass_rules(report_input: ReportInput, look: PageLook, forms: PageForms) -> 
 #: Each table, to its builder, in the order the appendix lays them out.
 _TABLES: dict[str, _TableBuilder] = {
     "arms_by_measure": _arms_by_measure,
+    ALSO_GRADED: _also_graded,
     "contrasts": _contrasts,
     _EXPLORATORY: _exploratory,
     "strata": _strata,
@@ -1463,6 +1516,10 @@ def laid_out(table: TableBlock, *, first: str = "") -> LaidTable:
         return _arms_laid(table)
     if any(column.key == "luck" for column in table.columns):
         return _comparisons_laid(table, first)
+    if table.name == ALSO_GRADED:
+        said = words.ALSO_GRADED_SAID.format(checks=counted(table.total_rows, "check"))
+        alike = [words.ALSO_GRADED_ALIKE] if any(column.key == "aspects" for column in table.columns) else []
+        return LaidTable(table.name, table.title, said, (LaidPart("", table),), (words.ALSO_GRADED_LEAD, *alike))
     return LaidTable(
         table.name, table.title, words.ROWS_SAID.format(rows=counted(table.total_rows, "row")), (LaidPart("", table),)
     )

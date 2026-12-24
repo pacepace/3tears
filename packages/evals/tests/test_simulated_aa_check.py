@@ -28,6 +28,7 @@ import random
 
 import pytest
 
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from packages.evals.tests.factories import make_eval_result
@@ -193,7 +194,7 @@ class TestTheRuleIsTheEngines:
                     catalog=bundle.measure_catalog,
                     measures_judged=[],
                     profile=toyhost_profile(),
-                    rubric_threshold=4,
+                    standard=PassStandard(threshold=4, catalog=bundle.measure_catalog),
                 )
             )
 

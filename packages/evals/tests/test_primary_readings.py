@@ -305,15 +305,13 @@ class TestThePage:
         assert not [block for block in report.blocks if isinstance(block, TableBlock) and "exploratory" in block.name]
 
     def test_a_lead_is_stated_in_the_page_s_forms_as_a_decision_contrast_is(self) -> None:
-        """The page's forms are built over the leads too: a lead's cost change has the money measure's one change form,
-        and field accuracy's change its places set from its interval, where a reading the forms never met would fall
+        """The page's forms are built over the leads too: field accuracy's change has its places set from its interval, where a reading the forms never met would fall
         back to bare places."""
         bundle = _bundle([], primary=["passed"], merit_axes=["quality", "cost"], graded=True)
         exploratory = bundle.multiple_comparisons.exploratory
         assert exploratory is not None and "cost_per_document_usd" in _readings(exploratory)
 
         forms = PageForms.of_bundle(bundle)
-        assert forms.change_money("cost_per_document_usd", "measure") is not None
         places = forms.contrast_places("field_accuracy", "measure")
         assert places is not None and places.change is not None
 

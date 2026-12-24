@@ -678,13 +678,38 @@ _V2_READINGS_MOVED: Final = ("scaled", "scaled_two_aspects")
 _V2_UNMOVED: Final = tuple(name for name in WITH_BUNDLES if name != "courierhost" and name not in _V2_READINGS_MOVED)
 
 
+#: Each end of ``toyhost``'s intervals on a mean on a declared range, to nine places, against the end the build that
+#: stored its ``v2:`` fingerprint gave it: the t interval, before such a mean took Wilson's shape (#1183).
+_V2_RANGED_ENDS: Final = {
+    0.852786087: 0.804682218511245,
+    0.684539037: 0.7553177814887548,
+    0.965159581: 0.934682218511245,
+    0.786801874: 0.8853177814887548,
+    0.898944420: 0.8696822185112452,
+    0.769638742: 0.820317781488755,
+}
+
+
+def _with_v2_ranged_ends(node: Any) -> Any:
+    """A bundle's document with each interval end of :data:`_V2_RANGED_ENDS` as its ``v2:`` fingerprint was taken."""
+    if isinstance(node, dict):
+        return {
+            key: _V2_RANGED_ENDS.get(round(value, 9), value)
+            if key in {"ci_low", "ci_high"} and isinstance(value, float)
+            else _with_v2_ranged_ends(value)
+            for key, value in node.items()
+        }
+    return [_with_v2_ranged_ends(value) for value in node] if isinstance(node, list) else node
+
+
 @pytest.mark.parametrize("name", _V2_UNMOVED)
 def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: str) -> None:
     """Each hot-path campaign's ``v2:`` fingerprints, as the build before version 3 recorded them, are what this
     build answers when asked in their version: across the manifest joining the bundle and the exact small-sample
     factor replacing the earlier one. ``scaled_two_aspects``' ``tpl-support`` holds two, the pool's and the aarch64
     dev container's on glibc 2.39: a version 2 fingerprint reads the platform's ``lgamma`` there, which is why it was
-    replaced, and what a platform stored is what that platform reproduces."""
+    replaced, and what a platform stored is what that platform reproduces. A mean on a declared range has since taken
+    another interval, so its ends are put back first: they are all that moved."""
     read = subject(name)
     pinned = _pinned_v2()[name]
 
@@ -693,7 +718,9 @@ def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: s
     assert sorted(aspect.aspect for aspect in aspects) == sorted(pinned)
     for aspect in aspects:
         stored = pinned[aspect.aspect]
-        assert aspect.fingerprint(like=stored[0]) in stored, (name, aspect.aspect)
+        document = _with_v2_ranged_ends(aspect.to_dict())
+        assert evidence_digest(document, like=stored[0]) in stored, (name, aspect.aspect)
+        assert aspect.fingerprint(like=stored[0]) not in stored, "the control: the ends moved"
         assert aspect.fingerprint(like=stored[0]).startswith("v2:")
         assert aspect.fingerprint().startswith("v3:")
 

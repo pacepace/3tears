@@ -36,6 +36,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from dataclasses import dataclass
 
+from threetears.evals.analysis.quantities import MONEY
 from threetears.evals.analysis.report.charts import (
     ChartColumn,
     ChartReference,
@@ -470,7 +471,7 @@ def _diff_heatmap(context: ChartContext) -> Drawn:
     if not keys or not places:
         raise context.refuse("it selects no figure to draw")
     # Each measure at its own scale, the measures drawn alike sharing one format (the one-unit rule has refused any
-    # other), which follows their magnitude, as every other chart's does (dollars past ten drop their cents).
+    # other), which follows their magnitude, as every other chart's does (dollars from a hundred drop their cents).
     figures: dict[str, list[float]] = {key: [] for key in keys}
     for _, line in places:
         for key, theirs, ours, _ in line:
@@ -492,13 +493,14 @@ def _diff_heatmap(context: ChartContext) -> Drawn:
                 raise context.refuse(f"{base_name} or {compared_name} holds no figure at {row_name} · {column}")
             factor = levels[key].factor
             pairs[row_name, column] = (pair[0] * factor, pair[1] * factor)
-    # The differences on the amounts' own ruler, in the changes' form (#993): never the amounts' decimals alone, which
-    # would read a $0.004 difference between $0.30 and $0.304 as $0.00.
+    # The differences on the amounts' own ruler (#993).
     forms = context.forms
     lead, lead_kind = keys[0], figure_kind(context, keys[0])
-    change = forms.chart_changes(level, [mine - other for mine, other in pairs.values()], measure=lead, kind=lead_kind)
-    if level.money is None:
-        change = forms.chart_quantity(figure_unit(report_input, lead), change=True, measure=lead, kind=lead_kind)
+    change = (
+        forms.chart_changes(level)
+        if level.unit == MONEY
+        else forms.chart_quantity(figure_unit(report_input, lead), change=True, measure=lead, kind=lead_kind)
+    )
     rows: list[DiffHeatmapRow] = []
     for row_name, line in places:
         drawn_cells = []

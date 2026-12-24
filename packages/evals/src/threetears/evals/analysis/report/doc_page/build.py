@@ -70,7 +70,8 @@ from threetears.evals.analysis.report.doc_page.caveats import (
 )
 from threetears.evals.analysis.report.doc_page.compare import compare_table, compared_with
 from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
-from threetears.evals.analysis.report.doc_page.strip import from_the_document, switching_costs, what_to_do
+from threetears.evals.analysis.report.keys.reads import cost_basis
+from threetears.evals.analysis.report.doc_page.strip import from_the_document, month_words, switching_costs, what_to_do
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
@@ -88,6 +89,8 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTest,
 )
 from threetears.evals.analysis.report.doc_page.words import (
+    MONTH_SAID,
+    MONTH_TERM,
     RUNS_TERM,
     TABLE_TERM,
     CHANGE_IF,
@@ -382,10 +385,12 @@ def _caveat(
     stated = {caveat.id: (f"confidence.caveats[{at}]", caveat) for at, caveat in enumerate(doc.confidence.caveats)}
     said = [labels.label(one, f"{stated[one][0]}.id" if one in stated else "claims") for one in ranked.ids]
     assigned = [labels.code[one] for one in ranked.ids if one in labels.code]
-    # Only code's caveats are said together, so a line of several is one code words whole.
-    whole = len(assigned) > 1 or bool(ranked.only)
-    label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only) if whole else said[0]
     held = [stated[one] for one in ranked.ids if one in stated]
+    landed = any(caveat.material_if is not None for _, caveat in held)
+    # Only code's caveats are said together, so a line of several is one code words whole.
+    label = said[0]
+    if assigned:
+        label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only, why=landed)
     if held and held[0][1].checked is not None:
         lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
         return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
@@ -489,6 +494,17 @@ def _slot_titles(report_input: ReportInput) -> Mapping[str, str]:
     """The title each slot prints where the analyst wrote none: with no control, the words for options that differ."""
     base = report_input.base_arm
     return SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+
+
+def _month_method(report_input: ReportInput, forms: PageForms) -> list[DocTerm]:
+    """What every figure a month on the page multiplies, said once in Method; nothing where the campaign states no
+    volume or the input no cost, which leaves the page no such figure."""
+    volume, basis = report_input.meta.volume_per_month, cost_basis(report_input)
+    if volume is None or not basis.source:
+        return []
+    return [
+        DocTerm(term=MONTH_TERM, text=MONTH_SAID.format(**month_words(volume, basis.noun, forms)), caveats=[]),
+    ]
 
 
 def _strip_titles(doc: ReportDoc, report_input: ReportInput) -> dict[int, str]:
@@ -729,6 +745,12 @@ _STATISTIC_WORDS = {
     "cases_needed_80": "the cases that settle it four times in five",
     "cases_needed_two_sided": "the cases a two-sided interval needs half the time",
     "cases_needed_two_sided_80": "the cases a two-sided interval needs four times in five",
+    "cost_needed": "what a rerun that settles it half the time costs",
+    "cost_needed_80": "what a rerun that settles it four times in five costs",
+    "cost_needed_two_sided": "what a rerun a two-sided interval needs half the time costs",
+    "cost_needed_two_sided_80": "what a rerun a two-sided interval needs four times in five costs",
+    "detectable_gap": "the smallest gap a run of this size usually finds",
+    "detectable_gap_strict": "the smallest gap the stricter test usually calls at this size",
     "trials_needed": "the trials that settle it half the time",
     "trials_needed_80": "the trials that settle it four times in five",
     "n": "the count",
@@ -959,6 +981,7 @@ def build(
             if compared is not None and compared.aside
             else []
         )
+        + _month_method(report_input, forms)
         + ([DocTerm(term=RUNS_TERM, text=method, caveats=[])] if method else []),
         findings=_findings(findings, {claim.id: claim.place for claim in claims}, reader),
         made=made,

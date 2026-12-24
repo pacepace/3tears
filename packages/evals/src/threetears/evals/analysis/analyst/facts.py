@@ -425,13 +425,14 @@ class AspectRow(_Fact):
         "written from.",
     )
     graded_by: str | None = Field(description="judged (a judge, with any checks beside it) or checked (checks alone).")
-    # The five below are left out where the input states no pass rule, so an older snapshot's overview reads as it did;
+    # The six below are left out where the input states no pass rule, so an older snapshot's overview reads as it did;
     # the rule's sentence is `aspects.<aspect>.description` and its level `.pass_threshold`, cited where written.
     pass_rule: CitedFigure | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="How a trial on it passes, as the pages label it (`aspects.<aspect>.pass_rule`): the depth, every "
-        "goal check, each other check in `checks`, and the level each counted judged dimension must reach.",
+        "goal check, each other check in `checks`, and the level each counted judged dimension must reach; where the "
+        "aspect declares its pass, how many checks it is made of.",
     )
     checks: list[str] = Field(
         default_factory=list,
@@ -449,6 +450,12 @@ class AspectRow(_Fact):
         default_factory=list,
         exclude_if=lambda value: not value,
         description="The judged dimensions a pass counts, by key.",
+    )
+    outside: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="Where the aspect declares what a pass is made of, the checks and judged dimensions graded too that "
+        "it leaves out, by key: they fail no trial, and each has readings of its own.",
     )
     guardrails: list[str] = Field(
         default_factory=list,
@@ -939,6 +946,7 @@ def campaign_overview(
             no_criterion=cite_if(f"aspects.{aspect.id}.no_criterion", report_input),
             checks=aspect.pass_rule.named_checks if aspect.pass_rule is not None else [],
             counted=aspect.pass_rule.dimensions if aspect.pass_rule is not None else [],
+            outside=aspect.pass_rule.outside if aspect.pass_rule is not None else [],
             guardrails=aspect.pass_rule.boundary if aspect.pass_rule is not None else [],
             margin=cite_if(f"aspects.{aspect.id}.margin", report_input),
             cases=cite_if(f"aspects.{aspect.id}.cases", report_input),

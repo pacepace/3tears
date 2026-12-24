@@ -83,8 +83,43 @@ union of the clipped t interval and a log-scale interval
   that five cases above zero give one.
 
 **Two intervals beside it are still t intervals, and neither is checked on skewed values.** A difference between
-two arms on a spend or a time: it is paired, so most of the skew cancels within a case. And the launch estimate's
-fallback band for a history holding a zero cost, which says on the band that it assumes symmetric costs.
+two arms on a spend or a time, and the launch estimate's fallback band for a history holding a zero cost, which says
+on the band that it assumes symmetric costs.
+
+### "Costs less" cannot rule out a rare, very dear reply (accepted limit)
+
+A cost floor reads `held` (the candidate costs less) on the paired t interval over the cases' costs. Pairing cancels
+the skew two arms share. It cancels nothing where the tail is one arm's own: a candidate 10% cheaper on every reply
+but one in a hundred, which costs eleven times the rest, has the control's mean cost, and over 20 cases of 6 tries the
+floor read held 20% of the time where the interval states 2.5%. All of the excess is in the samples that hold no dear
+reply (31% of them, of which 64% read held; with one in the sample, 1%). Nothing in such a sample says a dear reply
+exists, so no interval on it can know. A bounded test over a declared cap on a reply's cost would hold its level, and
+at a cap twenty times the mean reply it read nothing held at 20 cases, a candidate three times cheaper on every case
+included. So the claim stands and a page says once what it rests on: `v2 costs less per reply, from 20 cases; a rare,
+very dear reply could be missed`. A floor read broken says nothing of the kind: a rare dear reply of the candidate's
+would only strengthen it. Open: a declared cap as an opt-in for hosts that run with one, and each arm's dearest reply
+printed beside the claim.
+
+### An interval on a score holds its level on the spread it sees (accepted limit)
+
+A mean on a declared range that is no yes/no rate (a 1-to-5 score, a share of a reply) takes Wilson's interval on its
+place in the range, at the sample size its own standard error implies, united with the t interval
+([measuring soundly](measuring-soundly.md#variance-k-and-how-many-cases)). Four limits come with it.
+
+- **It does not cover a kind of case the sample lacks.** A two-humped score with a fifth of its cases low, each run
+  six times, was covered 89% at 10 cases and 94% at 20: a tenth of 10-case samples hold no low case
+  (`tests/test_simulated_ranged_mean.py` pins it). It holds there from 50 cases.
+- **Near an end it runs wide on few cases.** The size is capped at the observations near an end of the range, so
+  five cases near the ceiling read several times the t interval's width, and 20 cases of one try up to 2.5 times.
+  The t interval's narrowness there was the error (it covered 34% to 93%), but a score of fours among fives is
+  covered 97% to 100% where 95% is stated.
+- **Cases that all scored alike read as a rate over the cases.** Twenty cases at 5 of 5 read `[4.3, 5]`: at most
+  that share of cases could differ, and one that did is taken to fall anywhere in the range. Twenty cases all at 4
+  read `[3.1, 4.6]` by the same rule, wider than nineteen at 4 and one at 5.
+- **The difference between two arms is still the paired t interval.** Arms alike near the ceiling are called apart
+  at most 5.7% of the time, and a true gain is overstated (the truth below the lower end) at most 1.3% of the time.
+  Its far end is short: the true gain lay past the upper end often enough that it covered 87% to 94%. No verdict
+  reads that end on a t interval (a claim that a change is small reads the bounded test), so it is left.
 
 ### An interval on a mean count holds its level on count-like spreads only (accepted limit)
 
@@ -117,6 +152,18 @@ moved by one amount. With a true difference on a heavily dispersed count (a shar
 differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
+
+### A count of looks misses two kinds of look (accepted limit)
+
+A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+
+- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
+  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+- **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
+  control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
+  5% was stated.
+
+Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

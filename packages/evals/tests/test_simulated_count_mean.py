@@ -59,7 +59,6 @@ from typing import NamedTuple
 import pytest
 
 from threetears.evals.analysis.stats import (
-    ALL_ZERO_INTERVAL_WITHHELD,
     INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     SKEWED_INTERVAL_WITHHELD,
@@ -315,8 +314,7 @@ def test_a_count_that_varies_little_keeps_an_interval_near_the_t_intervals() -> 
 def test_every_case_at_zero_states_no_interval_and_says_why() -> None:
     """A ``[0, 0]`` at 95% says no case is ever above zero, which six zeros cannot show."""
     assert _engine([0.0] * 6, list(range(6))) is None
-    assert interval_withheld(0.0) == ALL_ZERO_INTERVAL_WITHHELD
-    assert ALL_ZERO_INTERVAL_WITHHELD == (
+    assert interval_withheld(0.0) == (
         "no interval: every case read zero, so nothing shows how far above it a case can be"
     )
     assert interval_withheld(0.25) == SKEWED_INTERVAL_WITHHELD

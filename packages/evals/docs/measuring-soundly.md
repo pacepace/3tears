@@ -230,6 +230,8 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 | `aspects[].design.merit_axes` | Which axes the question asks about on this aspect: they set the aspect's Holm family. Omitted, the question asks about every axis. | a scoped question |
 | `aspects[].design.primary_readings` | The readings the question is decided on, declared before the results: each a measure key, a goal-state check's verbatim text, a judged dimension, or `passed` for the pass rate, on an asked merit axis. The decision family (`bundle.multiple_comparisons.families`) is then those alone, Holm-corrected together; every other reading on the asked axes is reported as exploratory in `bundle.multiple_comparisons.exploratory`, corrected by Holm as a family of its own, and decides nothing. A name no family on those axes could hold, or one on a campaign asking no question, is refused, listing the names offered. Omitted, every reading on the asked axes and the pass rate is the decision family. To set them on a campaign whose runs have finished, create one that adopts its aspects and names them in `primary_readings` (below). | a question resting on a few readings |
 | `primary_readings` (beside `aspects_from`) | An adopted aspect's label to its primary readings, as a design names them: set on the adopted aspect's design and dated now, as a `margins` entry is. The adopted aspect keeps its own times, so where its results were already stored only the primary readings are named as set after their readings; the decision family narrows to them all the same. The source campaign is left as it was. | deciding a finished round on the readings that matter |
+| `aspects[].design.pass_checks` | The checks a pass is made of on this aspect, declared before the results: a goal-state check's verbatim text, a check measure's key, or a judged dimension that is no guardrail. A trial then passes when the arm answered and each of these it was graded on held. Every other check is still graded and reported, in the scoreboard's line and once a campaign under Also graded, and fails no trial; the count with every check held is printed beside the pass count. A guardrail or a number is refused, listing the names offered. Omitted, a pass holds every check. To set them on a campaign whose runs have finished, create one that adopts its aspects and names them in `pass_checks` (below): the stored trials are read again, with no rerun. | a pass rate about the thing the aspect tests |
+| `pass_checks` (beside `aspects_from`) | An adopted aspect's label to the checks its pass is made of, dated now: where its results were already stored, every page names the pass as chosen after them. The source campaign is left as it was. | re-reading a finished round |
 | `aspects[].design.intended_repetitions` | The repeats per case you meant each cell to get. A cell that falls short is named in `bundle.short_cells`. | the frontier, and any cell you want checked |
 | `aspects[].design.bars`, `merit_priority` | Thresholds tighter than the host's, and the tie-break order between merit axes. | a bar verdict, a tie-break |
 | `aspects[].design.crossing`, `skipped_cells` | Which combinations of levels (cells) you meant to run: `full`, or `star` (each axis's first level is the centre; cells moving more than one axis from it are skipped), less any `skipped_cells`. `bundle.declared_crossing` then reads a skipped cell as `skipped_by_design`, never a gap, and an unrun cell you meant to run as `not_run`. With neither, no cell is read either way. | a partial grid |
@@ -238,7 +240,7 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 **A criterion set after its readings is said, not demoted; data age is never a defect.** What pre-registration
 guards against is criterion selection: a margin, floor, bar, control or aspect chosen once the readings it judges
 could be seen. Each is dated where it is stored (the aspect's `asked_at`, which also dates its bars and a margin or
-floor declared with it, and its primary readings; `margin_declared_at`; `primary_readings_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
+floor declared with it, and its primary readings; `margin_declared_at`; `primary_readings_declared_at`; `pass_checks_declared_at`; `Floor.declared_at`; the control's `named_at`) and read against the
 first stored result of its aspect. One set later reads as one set before, since the operator is trusted to have
 fixed it in good faith, and every page saying the aspect's readings names it once with its time
 (`reading_scope.late_criteria`); one stored by an older build with no time says its time is not recorded. When the
@@ -427,6 +429,22 @@ rest as skew too, so one near-free case widens the upper end; it errs wide
 ([open problems](open-problems.md#an-interval-on-a-mean-cost-is-wide-and-holds-only-up-to-the-skew-tested-accepted-limit)).
 An interval on a difference between two arms' costs is still the paired t interval.
 
+**A score's interval reaches further from the nearer end of its scale.** A 1-to-5 score near 5, or a share near 0,
+is lopsided: a sample with no bad case has a high mean and a small standard error together, so the t interval's
+flattering end stops short. A mean on a declared range that is no yes/no rate takes Wilson's interval on its place in
+the range, at the sample size its own standard error implies (the trials a yes/no rate would need for that standard
+error), capped near an end at the observations, and never inside the t interval. Mid-scale it is the t interval.
+Nineteen cases at 5 and one at 3 read `[4.2, 5]` where the t interval read `[4.7, 5]`; twenty cases all at 5 read
+`[4.3, 5]`, never `[5, 5]`.
+*Evidence:* in simulation (2026-12), on a score that is 5 unless a trial slips to 1 to 4 (8% of trials), the clipped
+t interval covered 70% at 5 cases of 6 tries, 86% at 20 and 91% at 50, every miss flattering; the engine's covered at
+least 93.8% at 5 to 50 cases of 1 and 6 tries on that score, on one slipping 20% of trials, on fours among fives, on
+perfect cases with one in twenty low, mid-scale, two-humped half and half, and on shares zero on most trials, the
+truth past its flattering end at most 3.6% of the time (`tests/test_simulated_ranged_mean.py`, 1,000 replicates each,
+pooled 98%). Near the ceiling it is 1.1 to 1.4 times the t interval's width at 20 cases of 6 tries. It does not cover
+a kind of case the sample lacks
+([open problems](open-problems.md#an-interval-on-a-score-holds-its-level-on-the-spread-it-sees-accepted-limit)).
+
 **A count's interval reaches further up than the t interval's.** Turns, calls, findings and tokens are skewed too,
 the more so the fewer there are: a sample that happens to hold few events has a small mean and a small standard error
 together, so the t interval's upper end stops short. A count keeps the t interval's lower end, and its upper end is
@@ -530,7 +548,8 @@ label matches, every check the host declares holds (a guardrail check too) and e
 reaches the pass threshold (`compute_pass_hat_k`): 3 of 5 unless the host declares another for the behavior
 (`PassThreshold`, registered with its `BarRegistry`), and every pass^k records the threshold it was computed at (`rubric_threshold`). So pass^k collapses to its weakest member, and
 judge noise counts as candidate unreliability. Conjoin checks a competent candidate clears and dimensions
-whose retest agreement you have measured. Ranking and diagnosis are two jobs.
+whose retest agreement you have measured. Ranking and diagnosis are two jobs: where an aspect's checks are not all
+about what it tests, declare the ones a pass is made of (`design.pass_checks`), and the rest are read on their own.
 *Evidence:* agent with tools, 2 campaigns, 2026-07 and 2026-08, one never-clearing dimension held pass^k to 0.0 or 0.2 for every arm, and a strict check set pinned it at 0 for every arm; in simulation (2026-09) a perfect candidate with five dimensions, each falsely failing 5% of the time, shows pass^3 ≈ 0.46.
 
 **Pair quality with coverage and latency with a delivery rate, and read the floor.** An arm delivering

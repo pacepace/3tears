@@ -6,6 +6,68 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a report says what is true, and a reader can act on it
+
+What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave
+fixes each, and rebuilds a written report's first screen around the decision.
+
+**Added.**
+
+- **A pass is made of the checks that decide it.** An aspect can declare them (`pass_checks`, set with its question or
+  when it is adopted). Every other check a trial was graded on is still reported, once, under "Also graded", and fails no
+  trial. The pass rate, contrasts, advice, floors, A/A checks and rerun sizes all count the same trials. Set on results
+  already stored, it re-reads them with no rerun, and the page says the pass was chosen after the results. The report
+  names the checks and gives each arm's count with every check held.
+- **A campaign can declare its arms and margins before any run** (`coordinates` on an arm). Each run joins the arm at its
+  levels, a planned comparison no longer reads as set late (#1517), and a declared arm that never ran is named.
+- **A written report opens on the decision**: what to do, how sure, what switching costs, what would change it. One table
+  below draws how big each change could be, with one unit and one word for each result wherever it is said, and says how
+  big a real gap might not show on this many cases. Each candidate has its own line.
+- **What a choice costs a month.** `campaign_create` and `campaign_update` take `volume_per_month`, and a report then says
+  about what the choice costs at that volume, naming what it multiplied. Over several tests it is a range, never a sum
+  (#1126).
+- A claims cell nothing could check for truth (no key fact, case document or web search) carries no false-claims figure and
+  raises `claims_unchecked`; dropped claims raise `claims_dropped` (#1303, #1510).
+- `trials_lost`: a caveat for lost trials. It leads a page only where they could change what it claims (#1180, in part).
+- A comparison run again says what changed since the last one (`Result.changed_since`).
+
+**Changed.**
+
+- **Ranges hold their level near the end of a scale.** A mean on a declared range (a 1 to 5 score, a share) and a count
+  reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
+  the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was
+  zero on every case states none (#1183, #1185).
+- **A rerun has one size and a price.** It is read from the spread of one case's change, for the test that decides the
+  reading, so it asks for fewer cases than before. The launch estimate plans the pass rate and says about how big a gap it
+  would find four times in five.
+- Money prints one way: cents under $100, whole dollars from $100, `under $0.01` below a cent. One cost gap reads one size
+  everywhere.
+- "Costs less" adds, once a page, that a rare, very dear reply could be missed at this many cases.
+- Judge agreement is stated as counts of verdicts, never a kappa, and a page says "We have no record of a person checking
+  the judge's scoring" where that is all that is known (#1254, #1208, #1231).
+- Advice reads a question's margin on the first grader's own scale, and an undecided claim share says about how many cases
+  would decide it. The default gate of a build also fails on strong evidence that a candidate is worse where the advice is
+  to keep the control.
+- Every pass count over graded trials says how many were not graded (#1211). Trials are listed by their case's place in
+  the run's list, so a host campaign's T numbers may change (#1243).
+- The instructions a report's writer and editor follow say all of this; their digests move, unmeasured.
+
+**Fixed.**
+
+- Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide
+  every regression. Every per-case reading counts all trials, and the page says how many it lists. A larger campaign frozen
+  before this build does not hold what each case came to, so its page says so: analyze it again to see its cases (#1226).
+- A comparison read more than once states no confidence level that repeated reading has spent. A look is a decision to
+  collect evidence: runs launched together are one, and so are runs removed and put back (#1218, #1244 to #1247).
+- Listing analyses and campaigns no longer reads their evidence, and `analyses_list`, `insights_list` and
+  `claim_reads_list` page (#1385, #1171 item 1, #1654, #1660 in part).
+- A comparison run again after a `Model.prompt` arm, a `Log`'s outputs or a judge's settings were edited starts a new
+  comparison naming what changed, where it repeated the old version's advice.
+- A report goes on when one read tool breaks: the model is told, and the log, a gap and the page's foot name the tool. The
+  same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
+  refuses a paid report (#1632).
+- A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+
 ### evals: a report is not made a draft by its editor's change of mind (#1675)
 
 **Changed.**

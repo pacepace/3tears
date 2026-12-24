@@ -204,10 +204,13 @@ class DocCompare(EvalDocumentModel):
     )
     missed: str = Field(
         default="",
-        description="How big a gap this many cases would usually miss, first under the table; empty where nothing "
+        description="How big a real gap may not show on it as likely or clear, first under the table; empty where nothing "
         "supplies it.",
     )
-    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+    aside: str = Field(
+        description="What those lines had no room for, and how big a gap the stricter test would usually call, which Method "
+        "says; empty for none."
+    )
 
 
 class DocStripPart(EvalDocumentModel):
@@ -360,6 +363,17 @@ class DocPage(EvalDocumentModel):
             "storing, and where nothing moved."
         ),
     )
+    # Left out of the document while empty, so a page of a campaign every declared arm of which ran is the page it was.
+    awaited: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line naming each arm the campaign declared ahead and holds no run of "
+            "(threetears.evals.analysis.planned_arms.awaited_arms_words), after what moved, before a draft's line: an "
+            "arm that never ran is otherwise nowhere on the page. Set only on a page read for a campaign; empty on one "
+            "built or checked for storing."
+        ),
+    )
     degraded: str = Field(
         default="", description="Code's one note where part of a stored document no longer reads; empty where all does."
     )
@@ -433,7 +447,7 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
 #: The words a caveat may open on that are no name, so that after a colon they read in lower case.
 _OPENERS = frozenset(
     "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
-    "six seven eight".split()
+    "six seven eight we".split()
 )
 
 

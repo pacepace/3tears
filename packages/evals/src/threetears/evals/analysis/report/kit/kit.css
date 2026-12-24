@@ -131,6 +131,8 @@ code,.mono{font-family:var(--f-mono)}
 .strip dt{font-size:var(--t-sm);font-weight:600;color:var(--muted)}
 .strip dd{margin:.1rem 0 0;line-height:1.42;min-width:0;overflow-wrap:anywhere;text-wrap:pretty}
 .strip strong{font-weight:600}
+.strip dd p{margin:0}
+.strip dd p+p{margin-top:.3rem}
 /* the table: a row per test, its measures side by side, a rule before each measure after the first. What a row could be
    is drawn where it is said, on one scale down its column, against an upright line at no change */
 .versus{display:grid;gap:.5rem;min-width:0}

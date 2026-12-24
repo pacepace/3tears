@@ -22,12 +22,15 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
+from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import ReportDoc
 
 _KAIRO = "prototype3/kairo"
@@ -46,16 +49,20 @@ def _raw_input() -> str:
     return ReportInput.model_validate(snapshot_of(_KAIRO).report_input).model_dump_json(by_alias=True)
 
 
+def _input(*changes: _Change) -> ReportInput:
+    held = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
+    for change in changes:
+        change(held)
+    return ReportInput.model_validate(held)
+
+
 def _page(*changes: _Change, arms: tuple[str, ...] = (_OTHER,), given: tuple[_Change, ...] = ()) -> DocPage:
     """Kairo's page comparing these arms on pass rate and cost, its document and its input changed."""
-    held = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
     doc = converted_doc(_KAIRO)
     doc.update(compare={"arms": list(arms), "measures": ["passed", _COST]}, decision=[_WATCH])
-    for change in given:
-        change(held)
     for change in changes:
         change(doc)
-    return build(ReportDoc.model_validate(doc), ReportInput.model_validate(held), strict=False)
+    return build(ReportDoc.model_validate(doc), _input(*given), strict=False)
 
 
 def _strip(page: DocPage) -> dict[str, tuple[str, str]]:
@@ -103,30 +110,57 @@ def _no_control(held: dict[str, Any]) -> None:
 @pytest.mark.parametrize(
     ("lucks", "said"),
     [
-        ([(0.05, -0.1), (0.9, 0.01), (0.2, 0.07)], "**Quality: open.** 1 of 3 leans against 1017; 2 could be chance."),
-        ([(0.001, -0.1), (0.002, -0.2), (0.003, -0.1)], "**Quality: clear.** 1017 is clearly worse in all 3 tests."),
-        ([(0.05, -0.1), (0.04, -0.2)], "**Quality: likely.** It leans against 1017 in both tests."),
-        ([(0.001, -0.1), (0.04, 0.2)], "**Quality: partly clear.** 1 of 2 is clearly worse; 1 leans towards 1017."),
-        ([(0.6, 0.0), (0.4, 0.1)], "**Quality: open.** Every gap could be chance."),
-        ([(0.05, -0.1)], "**Quality: likely.** It leans against 1017."),
+        (
+            [(0.05, -0.1), (0.9, 0.01), (0.2, 0.07)],
+            "**Quality: undecided.** Likely worse on 1 of 3 tests, maybe better on 1, no sign of a difference on 1.",
+        ),
+        ([(0.001, -0.1), (0.002, -0.2), (0.003, -0.1)], "**Quality: clear.** Clearly worse in all 3 tests."),
+        ([(0.05, -0.1), (0.04, -0.2)], "**Quality: likely.** Likely worse in both tests."),
+        (
+            [(0.001, -0.1), (0.04, 0.2)],
+            "**Quality: partly clear.** Clearly worse on 1 of 2 tests, likely better on 1.",
+        ),
+        ([(0.6, 0.0), (0.7, 0.1)], "**Quality: undecided.** No sign of a difference in both tests."),
+        ([(0.05, -0.1)], "**Quality: likely.** Likely worse."),
     ],
 )
-def test_how_sure_counts_the_tests_by_the_bands_their_rows_print(lucks: list[tuple[float, float]], said: str) -> None:
-    title, text = _strip(_page(given=(_tests(*lucks),)))["sure"]
+def test_how_sure_counts_the_tests_in_the_words_their_rows_print(lucks: list[tuple[float, float]], said: str) -> None:
+    page = _page(given=(_tests(*lucks),))
+    title, text = _strip(page)["sure"]
 
     assert title == "How sure"
     # Cost has a clear loss on every test, whose size the next part says.
     every = {1: "**Cost: clear.**", 2: "**Cost: clear** in both tests.", 3: "**Cost: clear** in all 3 tests."}
     assert text == f"{every[len(lucks)]} {said}"
+    assert page.compare is not None
+    for row in page.compare.groups[0].rows:
+        assert row.so.removeprefix("1017 ") in said.lower(), "one result has one wording on the page"
 
 
 def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:
     _, text = _strip(_page(arms=(_QWEN, _OTHER)))["sure"]
 
     assert text.split("\n") == [
-        "qwen3.8-flash: **Cost clear.** **Quality clear.** It is clearly worse.",
-        "1017: **Cost clear.** **Quality likely.** It is likely worse.",
+        "qwen3.8-flash: **clearly costs more**, **quality clearly worse**.",
+        "1017: **clearly costs more**, **quality likely worse**.",
     ]
+
+
+def test_a_line_of_several_arms_keeps_what_is_clear_or_likely() -> None:
+    page = _page(arms=(_QWEN, _OTHER), given=(_tests((0.05, -0.1), (0.9, 0.01), (0.2, 0.07)),))
+
+    assert _strip(page)["sure"][1].split("\n")[1] == (
+        "1017: **clearly costs more** in all 3 tests, **quality undecided** (likely worse on 1 of 3)."
+    )
+
+
+def test_each_of_several_arms_keeps_its_own_line_in_every_form() -> None:
+    page = _page(arms=(_QWEN, _OTHER))
+
+    assert "- **How sure:**\n  - qwen3.8-flash: " in doc_page_markdown(page)
+    assert "\nHow sure:\nqwen3.8-flash: " in above_appendix_text(page)
+    drawn = doc_page_html(page).split('data-strip="sure"')[1].split("</dd>")[0]
+    assert drawn.count("<p>") == 2
 
 
 def test_a_test_with_no_luck_figure_is_counted_as_one() -> None:
@@ -137,7 +171,7 @@ def test_a_test_with_no_luck_figure_is_counted_as_one() -> None:
         last = [c for c in held["contrasts"] if (c["arm"], c["measure"]) == (_OTHER, "passed")][-1]
         last.update(luck=None, luck_range=None)
 
-    assert "1 of 2 is clearly worse; 1 has no luck figure." in _strip(_page(given=(unpaired,)))["sure"][1]
+    assert "Clearly worse on 1 of 2 tests, no luck figure on 1." in _strip(_page(given=(unpaired,)))["sure"][1]
 
 
 def test_where_no_row_holds_a_luck_figure_the_strip_says_the_document_s_confidence() -> None:
@@ -161,20 +195,48 @@ def _amount(said: str) -> float:
     return float(found[1])
 
 
-def test_what_switching_costs_is_per_a_round_number_where_no_volume_is_set_and_says_so() -> None:
-    title, text = _strip(_page())["cost"]
+def test_what_switching_costs_is_per_what_the_table_s_cost_is_per() -> None:
+    """A reader finds the figure between the row's two: the strip and the table count alike."""
+    page = _page()
+    title, text = _strip(page)["cost"]
+    assert page.compare is not None
+    ((row,), head) = page.compare.groups[1].rows, page.compare.groups[1].head
 
     assert title == "What switching costs"
-    said = r"\*\*\$[\d.]+ more\*\* per 10,000 replies\. Per month: not known, no reply volume is set\."
-    assert re.fullmatch(said, text)
+    said = r"\*\*\$[\d.]+ more\*\* per 1,000 replies\.\nPer month: not known, no reply volume is set\."
+    assert re.fullmatch(said, text) and head.endswith("per 1,000 replies")
+    assert row.change.startswith(f"+${_amount(text)}")
 
 
 def test_what_switching_costs_a_month_is_an_estimate_at_the_volume_set() -> None:
     _, text = _strip(_page(given=(_volume(40_000),)))["cost"]
 
-    assert re.fullmatch(r"\*\*\$[\d.]+ more\*\* a month: an estimate at 40,000 replies a month\.", text), text
-    ten, month = _amount(_strip(_page())["cost"][1]), _amount(text)
-    assert month == pytest.approx(4 * ten, rel=0.01), "four times the 10,000 replies the other page states"
+    per, month = text.split("\n")
+    assert per == _strip(_page())["cost"][1].split("\n")[0], "the table's own count is said first either way"
+    said = (
+        r"About \$[\d.]+ more a month: this eval's cost per reply times the team's estimate of 40,000 replies a month\."
+    )
+    assert re.fullmatch(said, month), month
+    assert _amount(month) == pytest.approx(40 * _amount(per), rel=0.05), "forty times the 1,000 replies"
+
+
+def test_method_says_once_what_a_figure_a_month_multiplies_and_nothing_where_no_volume_is_set() -> None:
+    (said,) = [item.text for item in _page(given=(_volume(7_500),)).method if item.term == "Costs a month"]
+
+    assert said.startswith("Each is an estimate: this eval's cost per reply times 7,500 replies a month, the volume")
+    assert "never added up over the tests" in said
+    assert "Costs a month" not in [item.term for item in _page().method]
+
+
+def test_several_arms_costs_each_have_a_line_with_its_month_and_share_what_they_are_per() -> None:
+    lines = _strip(_page(arms=(_QWEN, _OTHER), given=(_volume(40_000),)))["cost"][1].split("\n")
+
+    assert re.fullmatch(r"qwen3\.8-flash: \*\*\$[\d.]+ more\*\*, or about \$[\d.]+ more a month\.", lines[0]), lines[0]
+    assert lines[1].startswith("1017: ")
+    assert lines[2:] == [
+        "Per 1,000 replies.",
+        "A month is this eval's cost per reply times the team's estimate of 40,000 replies a month.",
+    ]
 
 
 def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:
@@ -186,7 +248,7 @@ def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:
     one = _amount(_strip(_page())["cost"][1])
     several = _strip(_page(given=(dearer_on_one,)))["cost"][1]
 
-    found = re.match(r"\*\*\$([\d.]+) to \$([\d.]+) more\*\* per 10,000 replies, depending on the test\.", several)
+    found = re.match(r"\*\*\$([\d.]+) to \$([\d.]+) more\*\* per 1,000 replies, depending on the test\.", several)
     assert found is not None, several
     assert float(found[1]) == pytest.approx(one, rel=0.02)
     assert float(found[2]) == pytest.approx(2 * one, rel=0.05)
@@ -287,6 +349,15 @@ def test_two_amounts_of_money_are_drawn_as_two_bars_that_say_themselves() -> Non
     assert "(clear)" not in drawn, "the luck under a cost's verdict says its band once"
 
 
+def test_a_row_with_no_sign_of_a_difference_prints_no_luck_figure_and_the_full_results_hold_it() -> None:
+    page = _page(given=(_tests((0.97, 0.01)),))
+
+    drawn = _drawn(page)
+    assert "No sign of a difference" in drawn and "almost always" not in drawn
+    assert "luck: under 0.1% of the time" in drawn, "its cost, which is clear, keeps its own"
+    assert "97% of the time" in doc_page_html(page) or "almost always" in doc_page_html(page)
+
+
 def test_every_figure_says_whose_it_is_where_a_phone_stacks_the_row() -> None:
     assert re.findall(r'data-of="([^"]+)"', _drawn(_page())) == [
         "September passes",
@@ -297,30 +368,91 @@ def test_every_figure_says_whose_it_is_where_a_phone_stacks_the_row() -> None:
     assert re.findall(r'data-of="([^"]+)"', _drawn(_page(arms=(_QWEN, _OTHER)))) == ["Passes", "Extra"] * 2
 
 
-def test_how_big_a_gap_would_be_missed_has_a_line_first_under_the_table_and_none_where_nothing_supplies_it() -> None:
-    page = _page()
-    assert page.compare is not None and page.compare.missed == ""
-    said = "Gaps under about 9 points would usually be missed."
-    told = page.model_copy(update={"compare": page.compare.model_copy(update={"missed": said})})
+def _spreads(*spreads: float | None) -> _Change:
+    """How far one case's change spreads on each test, in points; None for a test whose readings state none."""
 
+    def change(held: dict[str, Any]) -> None:
+        for aspect, spread in zip(held["aspects"], spreads, strict=True):
+            aspect["readings"] = [
+                {**reading, "precision": {**(reading.get("precision") or {}), "case_spread": spread}}
+                for reading in aspect["readings"]
+            ]
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("spreads", "said"),
+    [
+        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        (
+            (20.0, 60.0),
+            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here as "
+            "likely or clear.",
+        ),
+        (
+            (60.0, None),
+            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here as "
+            "likely or clear.",
+        ),
+    ],
+)
+def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_page_s_words(
+    spreads: tuple[float | None, ...], said: str
+) -> None:
+    """Of the page's own words: a plain paired test at the edge of "likely", never the test that decides, whose size is
+    in Method under its own name."""
+    given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
+    held = _input(*given)
+    stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
+    prefixes = [f"settle.passed.{aspect}.{_OTHER}.{_CONTROL}" for aspect in stated]
+    cases = int(float(str(resolve(f"{prefixes[0]}.cases", held).value)))
+    gaps = [round(paired_detectable_difference(cases, spread, alpha=LUCK_EDGE)) for spread in spreads if spread]
+    strict = [round(float(str(resolve(f"{prefix}.detectable_gap_strict", held).value))) for prefix in prefixes]
+    line = f"With this many cases, {said.format(*gaps)}"
+
+    page = _page(given=given)
+
+    assert page.compare is not None and page.compare.missed == line
     for form in (doc_page_html, doc_page_markdown, above_appendix_text):
-        assert said not in form(page)
-        assert form(told).index(said) < form(told).index("true change likely lies")
+        assert form(page).count(line) == 1
+        assert form(page).index(line) < form(page).index("true change likely lies")
+    (method,) = [term.text for term in page.method if term.term == "Page one's table"]
+    assert "the one behind “proven”, would usually call a gap in pass rate" in method and max(strict) > max(gaps)
+    assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
+
+
+def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated_or_no_control_was_named() -> None:
+    """The size is read on a candidate's paired change from the control, one case at a time."""
+    for given in ((), (_spreads(20.0), _no_control)):
+        page = _page(given=given)
+        assert page.compare is not None and page.compare.missed == ""
+
+
+def test_a_next_step_prints_what_its_rerun_costs() -> None:
+    key = f"settle.passed.{_LEAD}.{_OTHER}.{_CONTROL}"
+    text = f"Rerun {{{key}.cases_needed_80}} cases per arm, up from {{{key}.cases}}: about {{{key}.cost_needed_80}}."
+
+    (step,) = _page(_set(next=[{"text": text, "settles": "Whether it holds."}]), given=(_spreads(20.0),)).next
+
+    assert re.fullmatch(r"Rerun \d+ cases per arm, up from 299: about \$\d+\.\d\d\.", step.text)
 
 
 # --- no control ----------------------------------------------------------------------------------------------------
 
 
-def test_with_no_control_nothing_is_switched_to_and_every_reading_is_a_lead() -> None:
-    page = _page(_set(recommends=[], headline="No winner is shown"), arms=(_QWEN, _OTHER), given=(_no_control,))
+def test_with_no_control_nothing_is_switched_to_and_one_line_says_a_rerun_has_to_confirm_it() -> None:
+    page = _page(_set(recommends=[], headline="September costs less"), arms=(_QWEN, _OTHER), given=(_no_control,))
     strip = _strip(page)
 
     settles = page.next[0].settles
     assert strip["do"] == ("What a rerun should settle", settles)
-    assert strip["sure"][1].startswith("**Leads only**, to confirm in a rerun.\n")
-    assert strip["cost"][0] == "What the choice costs" and "Each against September, per 10,000" in strip["cost"][1]
+    leads = "No version was named the control before the run, so a rerun has to confirm any difference."
+    assert strip["sure"][1].startswith(f"{leads}\n") and above_appendix_text(page).count(leads) == 1
+    assert strip["cost"][0] == "What the choice costs" and "Each against September, per 1,000" in strip["cost"][1]
     drawn = _drawn(page)
-    assert "How it differs" in drawn and ">Option</th>" in drawn and "Reads clearly worse" in drawn
+    assert "How it differs" in drawn and ">Option</th>" in drawn and "Clearly worse" in drawn
     code_s = [strip["do"][0], *strip["sure"], *strip["cost"], strip["change"][0], re.sub("<[^>]+>", " ", drawn)]
     first = " ".join(code_s)
     assert not re.search(r"\b(switch\w*|keep|candidate)\b", first, re.I), first

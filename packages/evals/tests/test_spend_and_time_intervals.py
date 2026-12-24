@@ -20,7 +20,7 @@ import pytest
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle, build_code_only_report
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.stats import (
-    ALL_ZERO_INTERVAL_WITHHELD,
+    interval_withheld,
     SKEWED_INTERVAL_WITHHELD,
     SMALL_N_BAND_FLOOR,
     observed_mean_interval,
@@ -219,7 +219,7 @@ def test_a_count_that_read_zero_on_every_case_states_no_interval_never_a_zero_wi
 
 def test_its_cell_says_every_case_read_zero_never_the_spend_s_reason(no_refusals: AnalysisContextBundle) -> None:
     page = report_markdown(build_code_only_report(no_refusals, assembled_at="2026-11-14T00:00:00+00:00"))
-    withheld = [line for line in page.splitlines() if ALL_ZERO_INTERVAL_WITHHELD in line]
+    withheld = [line for line in page.splitlines() if interval_withheld(0.0) in line]
     assert len(withheld) == 1, "exactly the count's row gives the reason"
     assert withheld[0].startswith("| Refusals | 0 count (no interval: every case read zero")
     assert SKEWED_INTERVAL_WITHHELD not in page

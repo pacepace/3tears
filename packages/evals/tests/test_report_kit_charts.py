@@ -377,7 +377,7 @@ _NUMBER_CASES = Path(__file__).resolve().parent / "fixtures" / "number-format-ca
 @pytest.mark.browser
 def test_the_kit_draws_each_kit_money_case_as_the_package_spells_it(tmp_path: Path) -> None:
     """The kit's own formats (``namedFmt``), read in the browser, write each ``kit_money`` case as the package's
-    money form does (test_money_forms reads the same cases): ``usd:4`` draws a total of $0.008 as ``$0.0080``."""
+    one money rule does (test_money_forms reads the same cases): ``usd`` draws $4,576.23 as ``$4,576``."""
     reason = chromium_unavailable()
     if reason is not None:
         pytest.skip(f"headless Chromium cannot launch: {reason}")

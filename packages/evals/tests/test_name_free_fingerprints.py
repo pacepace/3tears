@@ -43,6 +43,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import evidence_digest
 from threetears.evals.analysis.bundle.trials import read_trial
@@ -501,7 +502,7 @@ def test_a_trial_holds_its_failed_check_by_its_measure_key_whatever_the_measure_
     failing = make_eval_result(host_measures={check.name: True})
 
     held = [
-        read_trial(failing, rubric_threshold=3, catalog={check.name: described}).failed_checks
+        read_trial(failing, PassStandard(threshold=3, catalog={check.name: described})).failed_checks
         for described in (check, check.model_copy(update={"reader_name": "Left the balance alone"}))
     ]
 

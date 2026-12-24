@@ -42,6 +42,7 @@ if TYPE_CHECKING:
         strict_response_format,
     )
     from threetears.evals.kernel.campaign import (
+        PlannedArm,
         AspectAnalysis,
         CampaignDeclaration,
         AttemptOutcome,
@@ -587,6 +588,7 @@ __all__ = [
     "OutOfRunBudget",
     "PassHatPoint",
     "CompositeBasis",
+    "PlannedArm",
     "PlannedCall",
     "DEFAULT_TEMPERATURE_REPEATS",
     "MIN_TEMPERATURE_REPEATS",
@@ -916,6 +918,7 @@ _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
         "OutOfRunBudget": "threetears.evals.kernel.out_of_run",
         "PassHatPoint": "threetears.evals.kernel.scoring",
         "CompositeBasis": "threetears.evals.kernel.scoring",
+        "PlannedArm": "threetears.evals.kernel.campaign",
         "PlannedCall": "threetears.evals.kernel.out_of_run",
         "DEFAULT_TEMPERATURE_REPEATS": "threetears.evals.kernel.judge_temperature",
         "MIN_TEMPERATURE_REPEATS": "threetears.evals.kernel.judge_temperature",

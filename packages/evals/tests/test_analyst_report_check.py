@@ -585,7 +585,8 @@ def _served(tool: MountedTool) -> list[str]:
 #: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
 #: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "6b27dfd7ca93d57112c6d01f915f5afd4a84eb5e9e6609b612f3e6afe356a5d0"
+#: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
+_EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -617,7 +618,10 @@ _EVALS_BYTES = "6b27dfd7ca93d57112c6d01f915f5afd4a84eb5e9e6609b612f3e6afe356a5d0
 #: ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same and list ``cases``, the
 #: ``cost_needed`` fields and the detectable gaps, and ``cost.unreported.``'s says a missing cost is not counted, never
 #: "reported none". Diffed against the text served before: those five lines in the editor's, the one in the analyst's.
-_EDITOR_BYTES = "8a1e7d41441cf812268d79574f72a825a22b70bf3ab6d4dbe1fd4819dcb5c220"
+#: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
+#: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
+#: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
+_EDITOR_BYTES = "68832403079398bd3c6d60afbc36e99ff473d908e54f74bcc3b1538018183291"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -647,9 +651,9 @@ _ANALYST_ACTIONS_BEFORE = [
 #: "the examples kept and the trials the pass rule failed".
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
-#: (see _EDITOR_BYTES).
+#: (see _EDITOR_BYTES), and again for money's one rule (see there too).
 #: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
-_ANALYST_BYTES = "cc4fa73d9a198ac9d47837225feb7df2de70d448dc3dff10b3ce82147c1d4fb7"
+_ANALYST_BYTES = "8fb911bd883837c91c5658dcf7d9059a660d20ddc23db6cb6af8d8a2e392f112"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

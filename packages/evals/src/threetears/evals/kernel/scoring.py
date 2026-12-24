@@ -61,7 +61,9 @@ from threetears.evals.kernel.result_condition import (
     ResultOutcome,
     candidate_failure_cause,
     classify_result,
+    counted_goal_verdicts,
     counted_rubric_scores,
+    counted_score,
     delivered_a_turn,
     trial_exclusion,
 )
@@ -511,6 +513,35 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
         graded_on=graded_on,
         asked=asked,
     )
+
+
+def outside_checks(result: ResultView, standard: PassStandard) -> dict[str, bool]:
+    """Whether a trial held each check that graded it and that the declared pass leaves out, by the name it is read under.
+
+    Each reads as every rate of it does: a trial the setup broke says nothing of any, and one its candidate failed to
+    answer holds none of its goal checks and scores each judged dimension at its floor
+    (:func:`~threetears.evals.kernel.result_condition.counted_goal_verdicts`,
+    :func:`~threetears.evals.kernel.result_condition.counted_score`). A guardrail is left out: it is held or breached
+    on its own, against the control.
+
+    :param result: The trial.
+    :param standard: What a pass is made of.
+    :return: Each such check and whether the trial held it; empty where no pass checks are declared, which leave none out.
+    """
+    goals = counted_goal_verdicts(result) if standard.pass_checks else None
+    if goals is None:
+        return {}
+    held = {goal_check_measure(check.expression): passed for check, passed in goals}
+    missed = {check.measure for check in failed_checks(result, standard.catalog)}
+    for name in _graded_on(result, PassStandard(threshold=standard.threshold, catalog=standard.catalog)):
+        descriptor = standard.catalog.get(name)
+        if name in result.host_measures and not (descriptor is not None and descriptor.guardrail):
+            held[name] = name not in missed
+    for score in capability_scores(result):
+        counted = counted_score(result, score)
+        if counted is not None:
+            held[score.dim] = counted == score.score and score.clears(standard.threshold)
+    return {name: passed for name, passed in held.items() if not standard.holds(name)}
 
 
 def _graded_on(result: ResultView, standard: PassStandard) -> tuple[str, ...]:
@@ -2010,6 +2041,7 @@ __all__ = [
     "pool_composite_bases",
     "pool_pass_hat_k",
     "pool_pass_hat_k_attempts",
+    "outside_checks",
     "trial_verdict",
     "reconstruct_completeness",
     "result_composite",
