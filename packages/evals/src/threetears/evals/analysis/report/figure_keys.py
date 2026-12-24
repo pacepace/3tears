@@ -70,7 +70,7 @@ derived, and refused, as unstated with why, wherever the figure does not qualify
 many trials the snapshot froze as examples and how many trials the run failed, for any cause;
 ``overlap.<aspect>.<aspect>.`` whether two aspects ran the same cases; ``confusion.<axis>.<arm>.<expected>.<predicted>``
 one cell of a classifier's confusion; ``cost.gap.<arm>.<arm>.`` two arms' costs apart, per 1,000, per month and as a
-multiple. A count the input
+multiple, each from the least to the most over the aspects that hold a cost. A count the input
 does not hold (an uncounted input counts no failures, a bare one holds no case ids) is refused as unstated, never read
 as none.
 

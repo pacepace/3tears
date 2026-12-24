@@ -105,3 +105,77 @@ async def test_the_page_says_the_size_its_headline_cites_and_over_which_cases() 
     # The arms' table prints each arm's own cost, so the uplift beside it says which cases it is over.
     cells = [cell.flag for line in arms_key(held, look, forms=forms).table.rows for cell in line.values() if cell.flag]
     assert any(cell.startswith("+30% over the 20 cases both ran") for cell in cells)
+
+
+#: What v2 costs as a multiple of base on each of three aspects, the lead first.
+RATIOS = {"arrival": 2.6, "requests": 3.4, "long talks": 3.9}
+
+
+def _over_three_aspects(held: ReportInput) -> ReportInput:
+    """``held`` as a campaign of three aspects: base costs $10, $20 and $30 per 1,000 on them, v2 :data:`RATIOS` times
+    that, each with its own contrast."""
+    (lead,) = held.aspects
+    measure = held.measures[COST]
+    base = {name: 0.010 * place for place, name in enumerate(RATIOS, start=1)}
+    by_aspect = {
+        name: {
+            arm: stat.model_copy(update={"mean": base[name] * (ratio if arm == "v2" else 1)})
+            for arm, stat in measure.per_arm.items()
+        }
+        for name, ratio in RATIOS.items()
+    }
+    contrast = cost_contrast(held, "v2", "base")
+    assert contrast is not None
+    contrasts = [
+        contrast.model_copy(update={"aspect": name, "baseline": base[name], "delta": base[name] * (ratio - 1)})
+        for name, ratio in RATIOS.items()
+    ]
+    rest = [
+        one.model_copy(update={"aspect": "arrival"})
+        for one in held.contrasts
+        if (one.arm, one.measure) != (contrast.arm, contrast.measure)
+    ]
+    per_arm = by_aspect["arrival"]
+    return held.model_copy(
+        update={
+            "aspects": [lead.model_copy(update={"id": name, "name": name}) for name in RATIOS],
+            "measures": {
+                **held.measures,
+                COST: measure.model_copy(update={"per_arm": per_arm, "by_aspect": by_aspect}),
+            },
+            "contrasts": [*contrasts, *rest],
+        }
+    )
+
+
+async def test_over_three_aspects_a_gap_is_read_from_the_least_to_the_most() -> None:
+    """The lead aspect's 2.6 times is no figure of a campaign whose others read 3.4 and 3.9."""
+    held = _over_three_aspects(await _measured(()))
+    forms = PageForms.of(held)
+
+    def said(key: str) -> str:
+        return format_figure(resolve(key, held), forms=forms)
+
+    assert said("cost.gap.v2.base.multiple") == said(f"multiples.v2.{COST}") == "2.6 to 3.9 times"
+    for name, ratio in RATIOS.items():
+        assert resolve(f"aspects.{name}.contrast.v2.{COST}.multiple", held).value == pytest.approx(ratio)
+    assert resolve("cost.gap.base.v2.multiple", held).value == pytest.approx((1 / 3.9, 1 / 2.6))
+    assert resolve("cost.gap.v2.base.per_1k", held).value == pytest.approx((16, 87))
+    assert said("cost.gap.v2.base.per_1k") == "+$16.00 to +$87.00"
+
+
+async def test_over_three_aspects_a_price_says_the_one_it_is_read_on() -> None:
+    """A price sets one aspect's cost beside its gain, so it cannot be a range: it names the aspect."""
+    held = _over_three_aspects(await _measured(()))
+    forms = PageForms.of(held)
+    gap = resolve("price.base.v2.match.cost_gap", held)
+    assert gap.value == pytest.approx(16)
+    assert format_figure(gap, forms=forms) == "+$16.00 (on arrival alone)"
+    for field in ("per_point", "per_point_low_unpaired"):
+        assert format_figure(resolve(f"price.base.v2.match.{field}", held), forms=forms).endswith("(on arrival alone)")
+    trade = price_tradeoff(held, "match")
+    assert [step.cost_gap.reads for step in trade.steps] == ["+$16.00 (on arrival alone)"]
+    assert any("read on arrival alone" in note and "cost.gap.<arm>.<arm>.per_1k" in note for note in trade.notes)
+    one = await _measured(())
+    assert "alone" not in format_figure(resolve("price.base.v2.match.cost_gap", one), forms=PageForms.of(one))
+    assert not any("alone" in note for note in price_tradeoff(one, "match").notes)

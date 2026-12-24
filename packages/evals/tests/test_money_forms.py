@@ -494,8 +494,7 @@ def test_a_cost_per_1000_times_the_volume_reaches_the_monthly_figure_within_the_
         price, month = _AMOUNT.search(price_text), _AMOUNT.search(month_text)
         assert price is not None and month is not None
         a_month = volume / 1000 / per
-        # A month's figure is an estimate: two significant figures from $100.
-        rounding = 10.0 ** -_written_places(price) / 2 * a_month + 0.05 * _amount(month_text) + 0.005
+        rounding = sum(10.0 ** -_written_places(one) / 2 * by for one, by in ((price, a_month), (month, 1.0))) + 1e-9
         assert abs(_amount(price_text) * a_month - _amount(month_text)) <= rounding, arm
         checked += 1
     assert checked

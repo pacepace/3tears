@@ -7,7 +7,7 @@ a month. Held here, on campaigns built from a store and never on an input writte
 - the create and the update take it, at any time, and it freezes with no declaration, carries no time and is never
   listed as a criterion set late;
 - a campaign adopting another's aspects keeps the volume they all state;
-- a month's figure is an estimate, two significant figures from $100, and the page says about and what it multiplies;
+- a month's figure is an estimate, so the page says about and what it multiplies;
 - the input, the keys and the price facts read one volume and agree; over several aspects a month's cost is a range,
   never a sum, and no price per point is stated a month;
 - a campaign stating none reads as it did.

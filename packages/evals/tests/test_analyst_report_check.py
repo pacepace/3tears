@@ -627,7 +627,10 @@ _EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa
 #: commit's own text had already left its pin by two money lines, which this pin takes with it and which are the money
 #: rule's to answer for: ``usd_whole``'s example reads "$1,892" (was "$1,900"), in the analyst's too, and
 #: ``cost_per_month.``'s line no longer says "two significant figures from $100".
-_EDITOR_BYTES = "afb084659ee866cc35c076250579381af927fc6430bdbb7212620e8e6703d411"
+#: Moved again when a cost gap over several aspects came to read from the least to the most, and a price to name the
+#: aspect it is read on (#1126): the `cost.gap.` and `price.` lines; and when the cost page came to say
+#: "a substituted delivery", the engine's own term, for a host's.
+_EDITOR_BYTES = "1fedaf77ead42cb71055dad3e042a7cae43b791bf69e5a46d312b1411ab6cf1b"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -661,7 +664,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
 #: Moved again by ``usd_whole``'s example alone, "$1,892" for "$1,900" (see _EDITOR_BYTES): the text served at
 #: 7f95a5103 had left the pin by that line.
-_ANALYST_BYTES = "5bb622fcaaf4d507e331c229d5e9ad17f5687950f3679333555f2dcf032220e2"
+#: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
+_ANALYST_BYTES = "61743920ed5bfd783913f317e9b510e2a30f673c65e554521002819f5a73dba7"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:
