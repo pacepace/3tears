@@ -35,7 +35,7 @@ A comparison with the control (or, in a campaign with none, with its reference a
 
 - **Say which way it would move the claim** where the figures show it, in a clause; a direction that favours the call is part of why the call holds.
 - **Don't call a finding immune** to a caveat attached to its own evidence. A setting that differed between arms changes what cost and latency measure too.
-- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials whose cost is not counted. Say that, never that they "reported no cost": a trial's cost is withheld when part of its work was seeded or replayed and never paid for (a research delivery), as well as when none was reported. `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
+- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials whose cost is not counted. Say that, never that they "reported no cost": a trial's cost is withheld when part of its work was seeded or replayed and never paid for (a substituted delivery), as well as when none was reported. `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
 
 ## Margins and flip margins
 

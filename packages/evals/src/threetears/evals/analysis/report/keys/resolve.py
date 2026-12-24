@@ -982,7 +982,8 @@ def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageFor
         size = _formatted_figure(_count(figure.path, figure.joint[1]), (), forms)
         after = after.replace(_COMPARISONS_SLOT, size)
     text = before + _formatted_figure(figure, tuple(filters), forms) + after
-    return f"{text} ({figure.priced_in_part})" if figure.priced_in_part else text
+    beside = "; ".join(filter(None, (figure.read_on, figure.priced_in_part)))
+    return f"{text} ({beside})" if beside else text
 
 
 def _formatted_figure(figure: Figure, filters: tuple[str, ...], forms: PageForms) -> str:

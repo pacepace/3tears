@@ -11,6 +11,10 @@ packages (bumped in lock-step).
 What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave
 fixes each, and rebuilds a written report's first screen around the decision.
 
+**Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
+report, an earlier build can no longer list campaigns or read reports there, so a rollback needs the store as it was
+(`packages/evals/MIGRATIONS.toml`).
+
 **Added.**
 
 - **A pass is made of the checks that decide it.** An aspect can declare them (`pass_checks`, set with its question or
@@ -67,6 +71,10 @@ fixes each, and rebuilds a written report's first screen around the decision.
   same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
   refuses a paid report (#1632).
 - A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+- Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
+  it is read on (#1126).
+- Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
+  were shared and asked for far more (1,173 where 376 would do).
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
   a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
   another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends

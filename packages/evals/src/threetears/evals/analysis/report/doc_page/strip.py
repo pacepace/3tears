@@ -52,6 +52,7 @@ from threetears.evals.analysis.report.keys.luck import printed_change, read_from
 from threetears.evals.analysis.report.keys.reads import cost_basis, held_means
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_spent
 from threetears.evals.analysis.report.parts.look import PageLook
+from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
@@ -194,8 +195,8 @@ def _gap(low: float, high: float, ruler: MoneyRuler, forms: PageForms) -> str:
         return COST_GAP["mixed"].format(low=spelled(low), high=spelled(high))
     if low == high == 0:
         return COST_GAP["none"]
-    ends = [spelled(end) for end in sorted((low, high), key=abs)]
-    amount = " to ".join(dict.fromkeys(ends))
+    least, most = (spelled(end) for end in sorted((low, high), key=abs))
+    amount = least if least == most else interval_beside(least, most)
     return COST_GAP["more" if high > 0 else "less"].format(amount=amount)
 
 

@@ -31,7 +31,7 @@ over them and the second are refused, since the volume is the whole campaign's. 
 
 **A cost some trials do not count.** ``cost.unreported.<arm>.<field>`` reads the page's cost
 (``cost_per_1k.<arm>``) where some of the arm's trials have no cost counted: one is withheld where part of the trial's
-work was seeded or replayed and never paid for (a research delivery;
+work was seeded or replayed and never paid for (a substituted delivery;
 :func:`~threetears.evals.kernel.usage_capture.production_replicating_cost`), as well as where none was reported, so a
 page says "no cost counted", never "reported no cost". ``missing`` counts them (the trials the arm's
 scoreboard says ran, less the cost measure's observations), ``free`` is the cost per 1,000 had each of them cost
@@ -70,7 +70,7 @@ derived, and refused, as unstated with why, wherever the figure does not qualify
 many trials the snapshot froze as examples and how many trials the run failed, for any cause;
 ``overlap.<aspect>.<aspect>.`` whether two aspects ran the same cases; ``confusion.<axis>.<arm>.<expected>.<predicted>``
 one cell of a classifier's confusion; ``cost.gap.<arm>.<arm>.`` two arms' costs apart, per 1,000, per month and as a
-multiple. A count the input
+multiple, each from the least to the most over the aspects that hold a cost. A count the input
 does not hold (an uncounted input counts no failures, a bare one holds no case ids) is refused as unstated, never read
 as none.
 

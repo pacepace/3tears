@@ -332,6 +332,7 @@ def test_a_functions_code_is_read_as_far_as_it_was_built() -> None:
 
 
 def test_what_a_model_was_asked_never_records_a_credential_its_address_carries() -> None:
+    # prawduct:allow prawduct/credential-shape -- made-up credentials on a reserved example host; the test asserts none is recorded
     held = Model("a-model", base_url="https://user:hunter2@llm.example:8443/v1?api_key=hunter3", api_key="hunter4")
     recorded = json.dumps(record_of(held))
     assert "https://llm.example:8443/v1" in recorded

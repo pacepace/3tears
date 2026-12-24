@@ -22,6 +22,7 @@ cost some trials did not report).
 from __future__ import annotations
 
 import math
+from collections.abc import Callable
 from itertools import permutations
 
 import pytest
@@ -43,6 +44,7 @@ from threetears.evals.analysis.report.figure_keys import (
     resolve,
 )
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
+from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousand
 from threetears.evals.analysis.report_input import ReportInput
 
 
@@ -84,6 +86,16 @@ def _costs(held: ReportInput) -> dict[str, float]:
     return costs
 
 
+def _over_the_aspects(
+    held: ReportInput, first: str, second: str, read: Callable[[float, float], float]
+) -> float | tuple[float, float]:
+    """What two arms' costs come to on every aspect that holds both, least to most; one figure where one aspect does."""
+    by_aspect = [aspect_costs_per_thousand(held, aspect.id) for aspect in held.aspects]
+    both = [(costs[first], costs[second]) for costs in by_aspect if first in costs and second in costs]
+    read_ = [read(one, other) for one, other in both or [(_costs(held)[first], _costs(held)[second])]]
+    return read_[0] if len(read_) == 1 else (min(read_), max(read_))
+
+
 @pytest.mark.parametrize("name", sorted(INPUTS))
 def test_two_arms_costs_apart_read_the_pages_own_costs(name: str) -> None:
     held = INPUTS[name]
@@ -92,7 +104,7 @@ def test_two_arms_costs_apart_read_the_pages_own_costs(name: str) -> None:
     for first, second in list(permutations(costs, 2))[:12]:
         key = f"cost.gap.{first}.{second}"
         gap = resolve(f"{key}.per_1k", held)
-        assert gap.value == pytest.approx(costs[first] - costs[second])
+        assert gap.value == pytest.approx(_over_the_aspects(held, first, second, lambda one, other: one - other))
         assert gap.derived and gap.scale == "usd_per_1k"
         if volume is None:
             with pytest.raises(UnstatedFigure):
@@ -101,7 +113,8 @@ def test_two_arms_costs_apart_read_the_pages_own_costs(name: str) -> None:
             monthly = resolve(f"{key}.monthly", held)
             assert monthly.value == pytest.approx((costs[first] - costs[second]) * float(volume) / 1000)
         if costs[second]:
-            assert resolve(f"{key}.multiple", held).value == pytest.approx(costs[first] / costs[second])
+            ratio = _over_the_aspects(held, first, second, lambda one, other: one / other)
+            assert resolve(f"{key}.multiple", held).value == pytest.approx(ratio)
         else:
             with pytest.raises(UnstatedFigure):
                 resolve(f"{key}.multiple", held)
@@ -114,6 +127,11 @@ def test_a_multiple_keeps_its_unit_under_every_filter_and_rounds_to_what_a_ratio
     held = INPUTS[name]
     costs = _costs(held)
     pairs = [(first, second) for first, second in permutations(costs, 2) if costs[second]][:12]
+    if sum(bool(aspect_costs_per_thousand(held, aspect.id)) for aspect in held.aspects) > 1:
+        # Read over several aspects it is a range, its unit once after the high end.
+        texts = [format_figure(resolve(f"cost.gap.{a}.{b}.multiple", held), forms=PageForms.of(held)) for a, b in pairs]
+        assert all(text.endswith(f" {MULTIPLE_UNIT}") for text in texts)
+        return
     for first, second in pairs:
         key = f"cost.gap.{first}.{second}.multiple"
         figure = resolve(key, held)
@@ -159,8 +177,8 @@ VOLUMED = [name for name in sorted(INPUTS) if INPUTS[name].meta.volume_per_month
 @pytest.mark.parametrize("name", VOLUMED)
 def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(name: str) -> None:
     """A price reads to the cent (owner ruling, 2026-12-24), so a reader who multiplies it by the volume lands within
-    half a cent per 1,000 of the month beside it, itself an estimate to two figures: r2's "$0.30 per 1,000 calls" at
-    4,000,000 calls is the "$1,200 a month" it prints."""
+    half a cent per 1,000 of the month beside it: r2's "$0.30 per 1,000 calls" at 4,000,000 calls is within $20 of the
+    "$1,208 a month" it prints."""
     held = INPUTS[name]
     volume = held.meta.volume_per_month
     assert volume is not None
@@ -170,9 +188,7 @@ def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(
         price = _price(render(f"{{cost_per_1k.{arm}|usd_per_1k}}", {}, forms=PageForms.of(held)))
         month = resolve(f"cost_per_month.{arm}", held).value
         assert isinstance(month, float)
-        assert price * float(volume) / 1000 == pytest.approx(month, abs=0.005 * float(volume) / 1000 + 0.05 * month), (
-            arm
-        )
+        assert price * float(volume) / 1000 == pytest.approx(month, abs=0.005 * float(volume) / 1000), arm
         checked += 1
     assert checked, "the control: a declared volume and a cost"
 
