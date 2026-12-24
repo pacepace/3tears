@@ -194,7 +194,9 @@ async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_
     ) in page
     # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
     assert any(
-        line.startswith("| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 |")
+        line.startswith(
+            "| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 |"
+        )
         for line in page
     )
     assert not result.gate().failed and result.exit_code() == 0
@@ -333,7 +335,9 @@ def test_3d_a_run_that_did_not_finish_fails_the_step_though_its_gate_read_nothin
     shared = (copy / "invoice.py").read_text(encoding="utf-8")
     (copy / "invoice.py").write_text(shared.replace("never add up", "never sum"), encoding="utf-8")
     step = (copy / "ci.py").read_text(encoding="utf-8")
-    (copy / "ci.py").write_text(step.replace("from guardrail import invoices", "from compare import compare as invoices"))
+    (copy / "ci.py").write_text(
+        step.replace("from guardrail import invoices", "from compare import compare as invoices")
+    )
     with pytest.raises(SystemExit) as exited:
         runpy.run_path(str(copy / "ci.py"), run_name="__main__")
 
