@@ -262,6 +262,8 @@ from threetears.evals.analysis.report import (
     DocNext,
     DocOmitted,
     DocPage,
+    DocRange,
+    DocStripPart,
     DocTerm,
     PageArmsKey,
     PageSettingText,
@@ -475,6 +477,8 @@ __all__ = [
     "DocOmitted",
     "DocCheck",
     "DocPage",
+    "DocRange",
+    "DocStripPart",
     "DocTerm",
     # The cases an unclear reading would need to settle, which a campaign's readings carry per row.
     "CasesNeeded",

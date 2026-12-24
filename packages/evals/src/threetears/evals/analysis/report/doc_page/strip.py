@@ -232,6 +232,9 @@ def switching_costs(
     for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
         if contrast.arm not in arms or contrast.measure != source or (contrast.arm, contrast.aspect) in seen:
             continue
+        # A stored document may name an arm its input no longer holds, which has no name to print a cost beside.
+        if contrast.arm not in look.arms:
+            continue
         seen.add((contrast.arm, contrast.aspect))
         change = printed_change(report_input, contrast)
         if change is not None:
