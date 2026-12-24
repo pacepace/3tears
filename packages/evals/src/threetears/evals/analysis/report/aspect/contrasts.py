@@ -16,6 +16,7 @@ from threetears.evals.analysis.bundle.schema import (
     ComparisonFamily,
     FamilyComparison,
     JudgedArm,
+    TRIAL_PASS_NAME,
 )
 from threetears.evals.analysis.bundle.comparisons import question_margin, read_by_bet, reading_range
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
@@ -121,7 +122,8 @@ from threetears.evals.analysis.stats import (
 )
 from threetears.evals.analysis.style import evidence_grade, unread_trials_said
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
+from threetears.evals.kernel.declaration import PASS_RATE_READING
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS, goal_check_measure
 from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.surface import DecisionSurface
 
@@ -780,11 +782,29 @@ def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPl
     return plan_unshown(bundle.reading_scope.looks, tests)
 
 
-def _disclosed(bundle: AnalysisContextBundle, family: ComparisonFamily) -> str:
-    """A family's disclosure in the page's words, what its intervals hold together at said of each look where they are
-    not shown to over the looks taken (:func:`_unkept`)."""
+def _disclosed(bundle: AnalysisContextBundle, surface: DecisionSurface, family: ComparisonFamily) -> str:
+    """A family's disclosure in the page's words: each primary reading it names as the page heads it, and what its
+    intervals hold together at said of each look where they are not shown to over the looks taken (:func:`_unkept`)."""
+    said = family.disclosure
+    named = {reading: _primary_heading(bundle, surface, reading) for reading in family.primary_readings}
+    said = said.replace(f"({', '.join(named)})", f"({', '.join(named.values())})")
+    # One no contrast carried is named again on its own, where a check's expression is no name either.
+    for reading, heading in named.items():
+        if goal_check_measure(reading) in bundle.measure_catalog:
+            said = said.replace(reading, heading)
     unkept = _unkept(bundle, family) is not None
-    return disclosure_words(disclosure_at_each_look(family.disclosure) if unkept else family.disclosure)
+    return disclosure_words(disclosure_at_each_look(said) if unkept else said)
+
+
+def _primary_heading(bundle: AnalysisContextBundle, surface: DecisionSurface, reading: str) -> str:
+    """A primary reading, as the design names it, as the page heads it: the pass rate, a goal check by its name, a judged
+    dimension or a measure by its own."""
+    if reading == PASS_RATE_READING:
+        return reading_heading(surface, TRIAL_PASS_NAME, "trial")
+    if any(judged.name == reading for judged in bundle.judged_measures):
+        return reading_heading(surface, reading, "judged", declared=bundle.judged_label(reading))
+    measure = reading if reading in bundle.measure_catalog else goal_check_measure(reading)
+    return reading_heading(surface, measure, declared=bundle.check_name(measure))
 
 
 def _plan_lines(
@@ -1420,7 +1440,7 @@ def _comparison_blocks(
             ):
                 blocks.append(_note(MARGIN_DRAWN))
     blocks += _nothing_compared_note(bundle, arm)
-    blocks.extend(_note(_disclosed(bundle, family)) for family in comparisons.families)
+    blocks.extend(_note(_disclosed(bundle, surface, family)) for family in comparisons.families)
     # The decision's plan sentence follows its own table's notes, before the leads' table and theirs.
     if shown:
         blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, comparisons.families))
@@ -1446,7 +1466,7 @@ def _comparison_blocks(
                     term="case floor",
                 )
             )
-        blocks.append(_note(_disclosed(bundle, comparisons.exploratory)))
+        blocks.append(_note(_disclosed(bundle, surface, comparisons.exploratory)))
     if bracketed:
         blocks.append(_note(BRACKET_NOTE))
     unranged = sorted(

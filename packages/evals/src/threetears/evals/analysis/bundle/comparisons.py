@@ -2579,8 +2579,7 @@ def multiple_comparisons(
             held = (one.comparison.reading, one.comparison.name)
             decides = deciding.holds(held, catalog, whole_pass=one.comparison.whole_pass)
             (decided if decides else leads).append(one)
-            if (named := deciding.primary(held, whole_pass=one.comparison.whole_pass)) is not None:
-                carried.add(named)
+            carried |= deciding.primary(held, whole_pass=one.comparison.whole_pass)
         family = _corrected_family(
             family_aspect,
             axes,

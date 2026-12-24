@@ -48,19 +48,19 @@ class Deciding(NamedTuple):
     primaries: tuple[str, ...] = ()
     axes: tuple[MeritAxis, ...] = ()
 
-    def primary(self, reading: tuple[ComparisonReading, str], *, whole_pass: bool) -> str | None:
-        """The declared primary reading ``reading`` is, as the design names it, or None: the overall pass rate, or the
-        one check a pass is made of (``whole_pass``), by :data:`~threetears.evals.kernel.declaration.PASS_RATE_READING`;
-        a goal-state check by its verbatim text or the name the bundle reads its rate under; any other by its name."""
+    def primary(self, reading: tuple[ComparisonReading, str], *, whole_pass: bool) -> set[str]:
+        """The declared primary readings ``reading`` is, as the design names them, empty where it is none: the overall pass
+        rate, or the one check a pass is made of (``whole_pass``), by
+        :data:`~threetears.evals.kernel.declaration.PASS_RATE_READING`; a goal-state check by its verbatim text or the name
+        the bundle reads its rate under; any other by its name. One contrast is two of them where a design names both the
+        pass rate and the one check it is."""
         kind, name = reading
-        if (kind == "trial" or whole_pass) and PASS_RATE_READING in self.primaries:
-            return PASS_RATE_READING
-        if kind == "trial":
-            return None
-        if name in self.primaries:
-            return name
-        check = goal_check_of(name) if kind == "measure" else None
-        return check if check is not None and check in self.primaries else None
+        named = {PASS_RATE_READING} if kind == "trial" or whole_pass else set()
+        if kind != "trial":
+            named.add(name)
+        if kind == "measure" and (check := goal_check_of(name)) is not None:
+            named.add(check)
+        return named & set(self.primaries)
 
     def holds(
         self,
@@ -76,7 +76,7 @@ class Deciding(NamedTuple):
         if self.by == "nothing":
             return False
         if self.by == "declared":
-            return self.primary(reading, whole_pass=whole_pass) is not None
+            return bool(self.primary(reading, whole_pass=whole_pass))
         kind, name = reading
         if kind == "trial" or whole_pass:
             return True

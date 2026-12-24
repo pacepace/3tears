@@ -91,7 +91,9 @@ V0701_BLOCKS = [
     ("header", "disclosure", 2),
     ("scoreboard", "table", 1),
     ("scoreboard", "chart", 1),
-    ("contrasts", "table", 3),
+    # The pass rate the aspect is decided on and its statistics, then every other reading as a lead and theirs (owner ruling,
+    # 2026-12-24): one table of each before.
+    ("contrasts", "table", 5),
     ("cases", "table", 1),
     ("trials", "disclosure", 1),
     ("trials", "table", 1),

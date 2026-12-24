@@ -589,7 +589,8 @@ def test_a_floor_whose_unclear_rate_has_nothing_to_project_names_no_rate_and_no_
     shape = s1_change()
     key = shape.key("v4")
     bundle = shape.bundles["billing"]
-    families = [
+    # The check is a lead here: a floor reads its values wherever the bundle holds the contrast.
+    family, leads = (
         family.model_copy(
             update={
                 "comparisons": [
@@ -600,11 +601,10 @@ def test_a_floor_whose_unclear_rate_has_nothing_to_project_names_no_rate_and_no_
                 ]
             }
         )
-        for family in bundle.multiple_comparisons.families
-    ]
-    changed = bundle.model_copy(
-        update={"multiple_comparisons": bundle.multiple_comparisons.model_copy(update={"families": families})}
+        for family in bundle.multiple_comparisons.stated_families()
     )
+    stripped = bundle.multiple_comparisons.model_copy(update={"families": [family], "exploratory": leads})
+    changed = bundle.model_copy(update={"multiple_comparisons": stripped})
     reports = {**shape.reports, "billing": shape.reports["billing"].model_copy(update={"bundle": changed})}
     page = build_campaign_report(shape.campaign, shape.readings, reports)
     rows = {(row["aspect"].text, row["arm"].text, row["shows"].text): row for row in _table(page, "to_settle").rows}

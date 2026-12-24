@@ -331,7 +331,7 @@ class TestTheDecisionFamily:
         assert {comparison.p_adjusted for comparison in leads.comparisons} == {None}
         assert leads.family_size == 0, "corrected with nothing"
         assert leads.interval_level == 0.95, "each read on its own"
-        assert leads.disclosure.startswith("Exploratory:")
+        assert leads.disclosure.startswith("These readings are leads")
         assert leads.aspect == "b"
         assert leads.primary_readings == []
         # Every reader of the decision reads `families` (or the rows built from it): no lead is there.
@@ -393,7 +393,7 @@ class TestThePage:
         assert len(leads.rows) == 10
         assert {row["question"].value for row in tables["exploratory_comparison_statistics"].rows} == {"exploratory"}
         notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
-        assert any(text.startswith("Exploratory:") for text in notes)
+        assert any(text.startswith("These readings are leads") for text in notes)
 
     def test_with_none_declared_the_leads_are_the_same_table(self) -> None:
         report = build_code_only_report(_bundle(_TEN), assembled_at="2026-12-15T00:00:00Z")

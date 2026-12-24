@@ -33,7 +33,7 @@ import pytest
 
 from packages.evals.tests.fixtures.report_inputs.dataset import KAIRO_BUNDLE, kairo_bundle
 from packages.evals.tests.report_kit_support import KIT
-from packages.evals.tests.report_shapes_support import SHAPES, Shape
+from packages.evals.tests.report_shapes_support import SHAPES, ArmTrials, AspectTrials, Shape, shape_of
 from threetears.evals.analysis.bundle.schema import LateCriterion as BundleLateCriterion
 from threetears.evals.analysis.report_input import report_input_digest
 from threetears.evals.analysis.campaign_bundle import (
@@ -150,9 +150,12 @@ def test_every_contrast_reaches_the_input_an_untested_one_with_its_reason(
         assert contrast.level == family.level
 
 
-def test_a_contrast_with_no_interval_is_carried(bundles: dict[str, CampaignBundle]) -> None:
-    held = report_input(bundles["s4"])
-    unbounded = [c for c in [*held.contrasts, *held.exploratory] if c.interval is None]
+def test_a_contrast_with_no_interval_is_carried() -> None:
+    """The cost decides, declared primary: v2 costs what production does on every case."""
+    arms = [ArmTrials("production", passing=12), ArmTrials("v2", passing=14)]
+    decides = AspectTrials("billing", arms, margin=None, primary=("production_replicating_cost",))
+    held = report_input(_bundle(shape_of("cost decides", [decides], control=True)))
+    unbounded = [c for c in held.contrasts if c.interval is None]
     assert [(c.measure, c.verdict, c.delta) for c in unbounded] == [
         ("production_replicating_cost", "not_separated", 0.0)
     ]

@@ -169,19 +169,19 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
 @pytest.mark.parametrize(
     ("cases", "dearer", "said"),
     [
-        (20, 13, "No clear difference between fast and base on any reading that decides it."),
+        (20, 13, "No clear difference between fast and base on any reading the question asks."),
         (
             20,
             14,
-            "No clear difference between fast and base on the pass rate; Production cost: fast costs 18% more than base "
-            "(luck alone would do this 7% of the time).",
+            "No clear difference between fast and base on every reading but cost; Production cost: fast costs 18% more "
+            "than base (luck alone would do this 7% of the time).",
         ),
-        (5, 4, "Only 5 cases, too few to tell fast from base on any reading that decides it."),
+        (5, 4, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
         (
             5,
             5,
-            "Only 5 cases, too few to tell fast from base on the pass rate; Production cost: fast costs 45% more than "
-            "base (luck alone would do this 6% of the time).",
+            "Only 5 cases, too few to tell fast from base on every reading but cost; Production cost: fast costs 45% "
+            "more than base (luck alone would do this 6% of the time).",
         ),
     ],
     ids=[
@@ -192,9 +192,7 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
     ],
 )
 def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, dearer: int, said: str) -> None:
-    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest. The
-    question asks about cost, so cost decides beside the pass rate; the line speaks for those two alone, since every
-    other reading is a lead (owner ruling, 2026-12-24)."""
+    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest."""
     trials = []
     for arm in ("base", "fast"):
         run, results = run_of(arm), []
@@ -203,7 +201,7 @@ def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, 
             usage = [RoleUsage(role="candidate", model=arm, cost_usd=cost, call_count=1)]
             results.append(result_of(run, index, cost_usd=cost, usage=usage))
         trials.append((run, results))
-    _, bundle, _ = aspect_bundle(trials, merit_axes=["quality", "cost"])
+    _, bundle, _ = aspect_bundle(trials)
     labels = dict(zip([board.variant_key for board in bundle.scoreboard], ("base", "fast"), strict=True))
     assert aspect_verdict(bundle, arm_labels=labels).text.startswith(said)
 

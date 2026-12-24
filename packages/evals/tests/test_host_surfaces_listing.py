@@ -533,8 +533,7 @@ def test_an_arm_a_person_labelled_is_listed_by_its_label() -> None:
     for printed in _lines(line):
         assert ELISION not in printed, printed
     assert line.report.headline == (
-        "No clear difference from plain for Changed extractor instructions or read twice on "
-        "any reading the question asks."
+        "No clear difference from plain for Changed extractor instructions or read twice on the pass rate."
     )
     assert "Adopting Changed extractor instructions overrides the bar it misses on extract_invoice_fields." in (
         line.report.caveats
