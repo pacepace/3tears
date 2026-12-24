@@ -119,6 +119,7 @@ from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Literal
 
+from threetears.evals.analysis.significance import looks_confidence
 from threetears.evals.kernel.numbers import round_half_even, spell_count
 
 __all__ = [
@@ -581,19 +582,31 @@ def reading_cases_to_settle(
     )
 
 
-def reading_rerun_level(stated: float | None, *, against_margin: bool) -> float:
-    """The level a rerun of a reading is judged at, two-sided: the one rule for every size a page prints for it.
+def reading_rerun_level(
+    stated: float | None, *, change: float, line: float | None, planned_looks: int | None = None
+) -> float:
+    """What test, at what level, will read a rerun of a reading: the one rule for every size a page prints for it,
+    two-sided.
 
-    Against no change, a reading is shown better or worse at the level its family reads it at (the level its interval
-    states, a correction over the candidate's aspects in it). Against a margin, "no worse than the margin" is read on
-    the nominal interval with no correction (:data:`DEFAULT_LEVEL`), as a floor is. Where the reading states no level
-    the nominal one is read.
+    A rerun is read as the reading was (:mod:`~threetears.evals.analysis.campaign_readings`), by the bounded test:
+
+    - **Inside a margin** (the change above the margin's or floor's line): the claim is "no worse than the margin", a
+      claim of safety read on the nominal interval with no correction over aspects (:data:`DEFAULT_LEVEL`), and under
+      a plan of looks at the tighter level every look's claim of safety is read at
+      (:func:`~threetears.evals.analysis.significance.looks_confidence`).
+    - **Past a margin, or against no change**: the claim is shown worse (or better), read at the level the reading's
+      family read it at, a correction over the candidate's aspects: the level its interval states, the one family
+      level a reading states. Where it states none the nominal one is read.
 
     :param stated: The level the reading's interval states, as a share; None where it states none.
-    :param against_margin: Whether the rerun is read against a margin's line (or a floor's), not against no change.
+    :param change: Today's change, in points.
+    :param line: The margin's or floor's line the rerun is read against, in points; None against no change.
+    :param planned_looks: The looks the aspect's design declares; None where it declares none.
     :return: The level, as a share.
     """
-    return DEFAULT_LEVEL if against_margin or stated is None else stated
+    if line is not None and change > line:
+        return looks_confidence(DEFAULT_LEVEL, planned_looks)
+    return DEFAULT_LEVEL if stated is None else stated
 
 
 def reading_detectable_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:

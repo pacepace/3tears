@@ -23,6 +23,8 @@ keys of ``analysis.report.figure_keys``):
 - **before the money is spent**: a launch estimate plans the trial pass rate too, as the one comparison a question is
   decided on, and leads with that line;
 - **one rerun, one size**: the step code plans for an unsettled aspect and the settle keys read one rule at one level;
+- **what reads the rerun**: a size is at the level of the claim the rerun would be read as (no worse than the margin,
+  tighter under a plan of looks; shown worse or better, at the family's), held by simulating the product's own test;
 - **with a control or without, one size**: two arms over the same cases are paired by a reading against the control
   or by their pair reading, and are sized as independent only where they share too few cases to pair.
 """
@@ -66,6 +68,7 @@ from threetears.evals.analysis.separation import (
     difference_spread,
     reading_cases_to_settle,
     reading_detectable_gap,
+    reading_rerun_level,
 )
 
 _NORMAL = NormalDist()
@@ -595,3 +598,51 @@ def test_two_arms_that_share_too_few_cases_to_pair_are_sized_as_independent_and_
     assert basis.startswith("independent:") and "share too few cases to pair" in basis
     paired, unpaired = resolve(f"{key}.cases_needed_80", choice).value, resolve(f"{key}.cases_needed_80", apart).value
     assert isinstance(paired, float) and isinstance(unpaired, float) and unpaired > paired
+
+
+# --- what test, at what level, reads the rerun -----------------------------------------------------------------------
+
+
+def test_a_rerun_is_levelled_by_the_claim_it_would_be_read_as() -> None:
+    """Inside a margin the claim is no worse than the margin: the nominal level, tighter under a plan of looks. Past
+    it, and against no change, the claim is shown worse or better: the reading's family level."""
+    family = 1 - 0.05 / 3
+    assert reading_rerun_level(family, change=-2.0, line=-10.0) == 0.95
+    assert reading_rerun_level(family, change=-2.0, line=-10.0, planned_looks=2) == pytest.approx(0.975)
+    assert reading_rerun_level(family, change=-15.0, line=-10.0, planned_looks=2) == family
+    assert reading_rerun_level(family, change=-15.0, line=None, planned_looks=2) == family
+    assert reading_rerun_level(None, change=-15.0, line=-10.0) == 0.95
+
+
+@pytest.mark.parametrize(
+    ("rates", "repeats", "aspects", "looks"),
+    [
+        ((0.60, 0.45), 3, 3, None),  # past a 10-point margin, three aspects: shown worse at the family's level
+        ((0.70, 0.68), 1, 3, 2),  # inside it, a plan of two looks: no worse than the margin at 97.5%
+        ((0.70, 0.68), 1, 3, None),  # inside it, no plan: at 95%
+    ],
+)
+def test_a_margined_rerun_of_the_printed_size_is_read_as_claimed_about_four_times_in_five(
+    rates: tuple[float, float], repeats: int, aspects: int, looks: int | None
+) -> None:
+    """Seeded simulation of the product's own test, 300 reruns: the interval at the level the rerun is judged at sits
+    wholly past the margin's line (shown worse) or wholly inside it (no worse than the margin) in at least 76% of
+    reruns of the four-in-five size. Sized at 95% whatever the claim, a drop past the margin was called in 61 to 66%
+    of reruns over three to five aspects, and a plan of looks in 68%."""
+    margin, family = 10.0, 1 - 0.05 / aspects
+    change, line = 100 * (rates[1] - rates[0]), -margin
+    spread = 100 * math.sqrt(sum(rate * (1 - rate) for rate in rates) / repeats)
+    level = reading_rerun_level(family, change=change, line=line, planned_looks=looks)
+    cases = reading_cases_to_settle(spread, change, line, level, sided=2, power=0.8)
+    draws = SeededDraws(20261225)
+    reruns, read = 300, 0
+    for _ in range(reruns):
+        shares = [
+            [sum(draws.random() < rate for _ in range(repeats)) / repeats for _ in range(cases)] for rate in rates
+        ]
+        interval = stats.bounded_difference_interval(
+            shares[0], shares[1], paired=True, value_range=(0.0, 1.0), confidence=level
+        )
+        assert interval is not None
+        read += interval[1] < line / 100 if change < line else interval[0] > line / 100
+    assert 0.76 <= read / reruns <= 0.90, read / reruns

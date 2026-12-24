@@ -1648,8 +1648,9 @@ def _criteria_plan(
 def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
     two-sided at the level a rerun of it is judged at
-    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: the nominal interval's against a margin, which
-    is what lifts an unsettled reading, and the reading's own family level against no change), the level its
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: inside a margin the nominal interval's, which
+    is what lifts an unsettled reading, tightened under a plan of looks; past a margin or against no change the
+    reading's own family level), the level its
     ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
     the cases at which the rule that decides a reading calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
@@ -1661,7 +1662,12 @@ def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     case_spread = None if reading.precision is None else reading.precision.case_spread
     margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
-    level = reading_rerun_level(level_share(reading.gain_confidence), against_margin=margin is not None)
+    level = reading_rerun_level(
+        level_share(reading.gain_confidence),
+        change=float(reading.change),
+        line=None if margin is None else line,
+        planned_looks=None if aspect.looks is None else aspect.looks.planned,
+    )
     try:
         spread = difference_spread(
             float(reading.change), None if case_spread is None else float(case_spread), level, counts

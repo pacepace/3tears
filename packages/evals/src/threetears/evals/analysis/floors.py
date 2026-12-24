@@ -1565,7 +1565,10 @@ def floor_projection(verdict: FloorVerdict, *, per_case_usd: float | None = None
     if isinstance(clause, CostLower):
         if readings.cost_interval is None:
             return None
-        low, high = readings.cost_interval
+        # The interval the floor is held on: under a plan of looks the tighter one, so the cases projected are the
+        # ones that lift the claim at the level it is read at, as a rate's are (project_rate).
+        held = readings.cost_held_interval if readings.cost_held_interval is not None else readings.cost_interval
+        low, high = held
         return project_sample(
             half_width=(high - low) / 2, cases=fewest, margin=0.0, observed=(low + high) / 2, per_case_usd=per_case_usd
         )
