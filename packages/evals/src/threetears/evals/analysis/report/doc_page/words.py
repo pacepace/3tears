@@ -51,6 +51,7 @@ __all__ = [
     "COST_MONTHS",
     "COST_MONTH_OF",
     "COST_NO_VOLUME",
+    "COST_UNCLEAR",
     "DEGRADED_BLOCK",
     "DEGRADED_PAGE",
     "DEGRADED_TABLE",
@@ -101,6 +102,8 @@ __all__ = [
     "RANGE_LIKELY",
     "RANGE_SAID",
     "RANGE_TITLE",
+    "REMARKS_JOIN",
+    "REMARK_SAID",
     "RESULTS_MISSING",
     "RESULTS_UNKNOWN",
     "RUNS_ENDED",
@@ -306,8 +309,8 @@ ALL_ALIKE: Final = " ({value} on each version compared)"
 ALL_PASSED: Final = " (every version passed {passed} of {usable})"
 
 #: Under the table: the arm and aspect whose figures leave out the one case the two did not both run.
-OVER_SHARED: Final = "On {places} the two are compared over the {cases} cases both ran."
-OVER_SHARED_ARM: Final = "On {places}, {arm} and {base} are compared over the {cases} cases both ran."
+OVER_SHARED: Final = "On {places} the two are compared over the {cases} both ran."
+OVER_SHARED_ARM: Final = "On {places}, {arm} and {base} are compared over the {cases} both ran."
 
 #: What stopped, and what is missing because of it, by its count.
 RUN_ENDED: Final = "{count} {on}run {how}"
@@ -345,6 +348,10 @@ CONDITION_TEMPLATE: Final = ", which matters if {condition}"
 
 #: What joins the conditions of caveats of one cause that differ.
 CONDITIONS_JOIN: Final = ", or if "
+
+#: What a stored caveat says in place of a condition, after its sentence, as a sentence of its own.
+REMARK_SAID: Final = " {remark}."
+REMARKS_JOIN: Final = ". "
 
 #: The fold's summary, over the caveats page one does not say in full: how many, and "more", never "smaller", where one
 #: of them could reverse the call.
@@ -410,6 +417,14 @@ COST_AGAINST: Final = " than {arm}"
 #: The same under several arms' lines, which share it.
 COST_EACH: Final = "each against {arm},"
 COST_ACROSS: Final = ", depending on the test"
+#: Which tests a saving or an extra cost is not shown on, beside it: the one a campaign has, the one or two by name, how
+#: many of several, or every one.
+COST_UNCLEAR: Final[dict[str, str]] = {
+    "one": " (not clear)",
+    "named": " (not clear on {places})",
+    "some": " (not clear on {count} of {tests} tests)",
+    "all": " (not clear on any test)",
+}
 COST_ABOUT: Final = "about {gap}"
 COST_MONTH: Final = "{gap} a month: this eval's cost {one} times the team's estimate of {volume} {noun} a month."
 #: The same where several arms are compared: each arm's on its own line, then what every one multiplies.

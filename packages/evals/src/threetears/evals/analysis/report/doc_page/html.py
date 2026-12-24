@@ -223,7 +223,9 @@ def _cells(row: DocCompareRow | None, group: DocCompareGroup, compare: DocCompar
         extra = _said(row.change or row.value)
         return f'<td class="r first" data-of="{escape(COMPARE_EXTRA)}">{extra}{likely}</td>{_verdict(row, headed=True)}'
     if compare.several:
-        figures = _figure(row.value, label_case(_own(group, "").strip()), first=True)
+        # The candidate heads its own block, so what a figure is of is the measure: the pass rate's word, else its name.
+        named = label_case(_own(group, "").strip()) if group.passes else group.measure
+        figures = _figure(row.value, named, first=True)
     else:
         figures = _figure(row.control_value, _own(group, compare.control), first=True)
         figures += _figure(row.value, _own(group, row.arm))

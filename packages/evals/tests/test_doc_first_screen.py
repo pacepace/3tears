@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, snapshot_of
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
@@ -29,6 +29,7 @@ from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
 from threetears.evals.analysis.report.keys.resolve import resolve
+from threetears.evals.analysis.report.parts.words import SHARED_CASES, cases_counted
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import ReportDoc
@@ -163,6 +164,18 @@ def test_each_of_several_arms_keeps_its_own_line_in_every_form() -> None:
     assert drawn.count("<p>") == 2
 
 
+def test_an_arm_no_luck_figure_speaks_for_says_so_after_a_colon() -> None:
+    """Beside "cost clearly…" on one arm's line, "quality no luck figure" is no clause."""
+
+    def unpaired(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            if contrast["measure"] == "passed":
+                contrast.update(luck=None, luck_range=None)
+
+    lines = _strip(_page(arms=(_QWEN, _OTHER), given=(unpaired,)))["sure"][1].split("\n")
+    assert len(lines) == 2 and all("**quality: no luck figure**" in line for line in lines)
+
+
 def test_a_test_with_no_luck_figure_is_counted_as_one() -> None:
     """Leaving it out of the count would say every test is clear of the ones that are."""
 
@@ -254,6 +267,75 @@ def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:
     assert float(found[2]) == pytest.approx(2 * one, rel=0.05)
 
 
+def _costs(*read: tuple[float | None, float], arm: str = _OTHER) -> _Change:
+    """One arm's cost on as many tests as given, each its luck and how much of the first gap it is."""
+
+    def change(held: dict[str, Any]) -> None:
+        _tests(*[(0.05, -0.1)] * len(read))(held)
+        for aspect in held["aspects"][1:]:
+            aspect["name"] = None
+        found = [c for c in held["contrasts"] if (c["arm"], c["measure"]) == (arm, _COST)]
+        gap = found[0]["delta"]
+        for contrast, (luck, part) in zip(found, read, strict=True):
+            contrast.update(luck=luck, delta=gap * part, **({} if luck is not None else {"luck_range": None}))
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("read", "said"),
+    [
+        ([(0.001, 1.0), (0.04, 2.0)], ""),
+        ([(0.001, 1.0), (0.14, 2.0)], " (not clear on place 1)"),
+        ([(0.14, 1.0), (0.3, 2.0)], " (not clear on any test)"),
+        ([(0.14, 1.0)], " (not clear)"),
+        ([(0.001, 1.0), (0.2, 2.0), (0.2, 1.5), (0.2, 1.2)], " (not clear on 3 of 4 tests)"),
+    ],
+)
+def test_what_switching_costs_says_which_test_does_not_show_it(
+    read: list[tuple[float | None, float]], said: str
+) -> None:
+    """In the table's own bands: a saving set in bold beside a row that reads "no clear difference" is no fact yet."""
+    page = _page(given=(_costs(*read),))
+    first = _strip(page)["cost"][1].split("\n")[0]
+    across = ", depending on the test" if len(read) > 1 else ""
+
+    assert first.endswith(f" per 1,000 replies{across}{said}."), first
+    assert page.compare is not None
+    unclear = [row for row in page.compare.groups[1].rows if row.so == "no clear difference"]
+    assert bool(unclear) == bool(said)
+
+
+def test_each_of_several_arms_says_on_its_own_line_which_test_does_not_show_its_cost() -> None:
+    lines = _strip(_page(arms=(_QWEN, _OTHER), given=(_costs((0.001, 1.0), (0.14, 2.0)), _volume(40_000))))["cost"][1]
+
+    qwen, other, *_ = lines.split("\n")
+    assert "not clear" not in qwen
+    assert re.search(r"\*\* \(not clear on place 1\), or about \$", other), other
+
+
+def test_gaps_that_print_alike_depend_on_no_test() -> None:
+    same = _strip(_page(given=(_costs((0.001, 1.0), (0.001, 1.0)),)))["cost"][1]
+    assert " per 1,000 replies.\n" in same
+
+    none = _strip(_page(given=(_costs((1.0, 0.0), (1.0, 0.0)),)))["cost"][1]
+    assert none.startswith("**Nothing more** per 1,000 replies.\n")
+
+
+def test_a_month_of_one_reply_is_said_as_one_and_a_bound_is_not_about() -> None:
+    page = _page(given=(_volume(1),))
+    month = _strip(page)["cost"][1].split("\n")[1]
+
+    assert month.startswith("Under $0.01 more a month: ") and month.endswith("estimate of 1 reply a month.")
+    (method,) = [item.text for item in page.method if item.term == "Costs a month"]
+    assert " times 1 reply a month" in method
+
+
+def test_one_case_both_arms_ran_is_a_case() -> None:
+    assert SHARED_CASES.format(cases=cases_counted(1, "1")) == "over the 1 case both ran"
+    assert SHARED_CASES.format(cases=cases_counted(20, "20")) == "over the 20 cases both ran"
+
+
 # --- what to do, and what would change this ------------------------------------------------------------------------
 
 
@@ -279,6 +361,69 @@ def test_the_document_s_own_plain_entries_are_the_strip_s_and_are_not_said_twice
     assert _strip(page)["do"] == ("What to do", "Keep September and price it again in March.")
     assert _strip(page)["change"] == ("What would change this", "A price below September's.")
     assert [entry.key for entry in page.decision] == ["watch"]
+
+
+def _weighed(*conditions: str) -> _Change:
+    """The two caveats on this page that could reverse the call, first the judge's, each with its condition."""
+    ids = ("judge_uncalibrated", "confound:observed:reasoning_ratio")
+
+    def change(doc: dict[str, Any]) -> None:
+        doc["confidence"]["caveats"] = [
+            {"id": one, "material_if": condition} for one, condition in zip(ids, conditions, strict=True)
+        ]
+
+    return change
+
+
+@pytest.mark.parametrize(
+    "remark",
+    [
+        "Only for the lean, whose range reaches the gate.",
+        "only on the same condition as cost",
+        "Material to any call: nothing was declared",
+        "Material only for claims that one arm beats another",
+        "Every gate but latency is judged",
+        "Where the lean leads by little",
+        "the high applies to the cost reading",
+    ],
+)
+def test_a_condition_that_finishes_no_if_stays_beside_its_caveat_and_the_next_one_is_read(remark: str) -> None:
+    """Stored documents hold remarks there. After an "if" one says nothing: "If Only for the lean"."""
+    page = _page(_weighed(remark, "1017 spends its limit on reasoning"))
+
+    assert _strip(page)["change"][1] == "If 1017 spends its limit on reasoning."
+    judge = page.confidence.leads[0]
+    assert (judge.text, judge.remark) == ("", remark[:1].upper() + remark[1:].rstrip("."))
+    for form in (doc_page_markdown, above_appendix_text):
+        assert f"a person checking the judge's scoring. {judge.remark}." in form(page)
+    assert "matters if" not in doc_page_markdown(page).split("Before relying on this")[1].split("\n")[0]
+    # With none that finishes one, nothing is said in its place.
+    assert "change" not in _strip(_page(_weighed(remark, remark)))
+
+
+@pytest.mark.parametrize(
+    ("written", "said"),
+    [
+        ("Material if the judge is lenient.", "If the judge is lenient."),
+        ("Only if, on new cases, the judge is lenient", "If on new cases, the judge is lenient."),
+        ("Material only if the judge is lenient", "If the judge is lenient."),
+        ("The judge is lenient", "If the judge is lenient."),
+        ("no person would score the replies alike", "If no person would score the replies alike."),
+        ("1017 is judged apart", "If 1017 is judged apart."),
+    ],
+)
+def test_a_condition_reads_as_the_clause_after_if_however_it_opens(written: str, said: str) -> None:
+    page = _page(_weighed(written, "only for cost"))
+    assert _strip(page)["change"][1] == said
+
+
+@pytest.mark.parametrize("name", [*PROTOTYPE1_DOCS, *LATER_DOCS])
+def test_no_stored_document_s_strip_holds_an_if_its_words_do_not_finish(name: str) -> None:
+    held = ReportInput.model_validate(snapshot_of(name).report_input)
+    page = build(ReportDoc.model_validate(converted_doc(name)), held, strict=False)
+
+    said = " ".join(part.text for part in page.strip)
+    assert not re.search(r"\bIf (?:only|material|every|where|when|high|the high|if)\b", said, re.IGNORECASE), said
 
 
 def test_an_entry_with_a_lead_in_of_its_own_stays_among_the_entries() -> None:
@@ -358,14 +503,26 @@ def test_a_row_with_no_sign_of_a_difference_prints_no_luck_figure_and_the_full_r
     assert "97% of the time" in doc_page_html(page) or "almost always" in doc_page_html(page)
 
 
+def test_a_measure_that_is_neither_the_pass_rate_nor_money_is_named_beside_its_figure() -> None:
+    """A phone hides the column heads, so a judge's score with nothing before it is a bare number."""
+
+    def judged(doc: dict[str, Any]) -> None:
+        doc["compare"]["measures"] = ["__outcome__", _COST]
+
+    page = _page(judged, arms=(_QWEN, _OTHER))
+    assert page.compare is not None
+    score = page.compare.groups[0].measure
+    assert score and re.findall(r'data-of="([^"]*)"', _drawn(page)) == [score, "Extra"] * 2
+
+
 def test_every_figure_says_whose_it_is_where_a_phone_stacks_the_row() -> None:
-    assert re.findall(r'data-of="([^"]+)"', _drawn(_page())) == [
+    assert re.findall(r'data-of="([^"]*)"', _drawn(_page())) == [
         "September passes",
         "1017 passes",
         "September costs",
         "1017 costs",
     ]
-    assert re.findall(r'data-of="([^"]+)"', _drawn(_page(arms=(_QWEN, _OTHER)))) == ["Passes", "Extra"] * 2
+    assert re.findall(r'data-of="([^"]*)"', _drawn(_page(arms=(_QWEN, _OTHER)))) == ["Passes", "Extra"] * 2
 
 
 def _spreads(*spreads: float | None) -> _Change:
