@@ -554,9 +554,10 @@ arm from any reading.
 #### Control
 The arm every other arm in a campaign is tested against: usually what runs today. It is a variant, not a run,
 so any run of that configuration counts toward it. An `Eval` comparison sets it from its runner mapping's first
-key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`), addressed from a run: an arm's
-`from_run_ids` at creation, or `set_campaign_control` (`control_from_run_id` on the `campaign_update` action)
-afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
+key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`). Declare it before any run by its
+`coordinates`, a level of each axis the campaign declares (`PlannedArm`): the first run at those levels fixes its
+stack. Or address it from a run: an arm's `from_run_ids` at creation, or `set_campaign_control`
+(`control_from_run_id` on the `campaign_update` action) afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
 its own; nobody types those. A control named after an aspect's first result is named on that aspect's pages as a
 criterion set after its readings were visible.
 Every read resolves it through `resolve_control_arm` to the

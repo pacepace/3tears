@@ -2096,6 +2096,11 @@ candidate's standing in code's dominance read); and nothing on the page decides 
 definition = {
     "name": "support v2", "subject_id": "support", "behavior": "support",
     "question": "Should v2 replace v1 for support?",
+    # Each arm is one level of every axis the two designs declare; here both sweep `candidate`.
+    "arms": [
+        {"label": "v1", "role": "control", "coordinates": {"candidate": "v1"}},
+        {"label": "v2", "coordinates": {"candidate": "v2"}},
+    ],
     "aspects": [
         {"label": "routing", "template_id": "routing", "margin": 5.0, "design": routing_design},
         {"label": "replies", "template_id": "replies", "margin": 2.0, "design": replies_design},
@@ -2107,10 +2112,11 @@ definition = {
 }
 ```
 
-- **The arms are variants, addressed from runs.** An arm names one or more member runs it ran (`arms[].from_run_ids`
-  at creation, over runs its aspects already hold; or `set_campaign_control` once the control's run has joined), and
-  the server reads its variant key and lever map from the first; runs of one arm carrying two keys are refused,
-  naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
+- **The arms are variants.** Before any run, an arm is declared by its levels (`arms[].coordinates`), and the first
+  run to join at those levels fixes its variant key and lever map; a run at no arm's levels, or of another stack, is
+  refused. Over runs already made, an arm names one or more it ran (`arms[].from_run_ids` at creation, or
+  `set_campaign_control` once the control's run has joined), and the server reads its key and lever map from the
+  first; runs of one arm carrying two keys are refused, naming each. The control comes first. A candidate nobody names is read off the runs, one per other variant. A
   control named after an aspect's first result is named on that aspect's pages as set after its readings were
   visible.
 - **Each aspect holds its own runs.** A run joins one aspect of a campaign, by its template, or by the aspect
