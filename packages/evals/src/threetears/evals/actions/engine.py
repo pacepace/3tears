@@ -11,6 +11,7 @@ storage round-trip never stalls the loop a transport serves calls on.
 
 from __future__ import annotations
 
+import re
 import uuid
 from functools import partial
 from hashlib import sha256
@@ -41,14 +42,20 @@ from threetears.evals.schema import KnownOutOfRunPurpose
 from threetears.evals.schema.reading_states import AttestableCoordinate
 from threetears.evals.ops.analysis import CAMPAIGN_DISPOSITION_ACTION, CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
 from threetears.evals.ops.analysis import (
+    campaigns_list_after,
     refuse_a_baseline_not_named_once,
     refuse_a_definition_of_no_aspect,
     refuse_a_misnamed_decider,
     refuse_an_unsayable_change,
     refuse_sessions_on_a_page,
 )
-from threetears.evals.ops.campaign_closure import refuse_an_unreadable_cursor
-from threetears.evals.ops.lenses import refuse_an_export_start_no_page_has, refuse_launched_runs_without_an_estimate
+from threetears.evals.ops.campaign_closure import BUILT_BY_FORM, checked_built_by, refuse_an_unreadable_cursor
+from threetears.evals.ops.lenses import (
+    read_predicted_cost,
+    refuse_an_export_start_no_page_has,
+    refuse_launched_runs_without_an_estimate,
+)
+from threetears.evals.ops.runs import runs_list_after, runs_list_filters
 from threetears.evals.run.launch import refuse_a_case_set_beside_variations, refuse_monitoring_without_a_schedule
 from threetears.evals.ops import (
     EXPORT_PAGE_RESULTS,
@@ -249,7 +256,11 @@ JobId = Annotated[
 RunStatus = Annotated[EvalRunStatus | None, Field(description="List only runs with this stored status.")]
 IncludeArchived = Annotated[bool, Field(description="List archived records too; they are left out by default.")]
 PageCursor = Annotated[
-    str | None, Field(description="The next of the page before, to read the page after it; unset reads the first page.")
+    str | None,
+    Field(
+        description="The next of the page before, to read the page after it, with the filters that page was read "
+        "with; unset reads the first page."
+    ),
 ]
 Archived = Annotated[bool, Field(description="The state to set: true retires the record, false restores it.")]
 Reason = Annotated[str | None, Field(description="Why, recorded on a cancelled run.")]
@@ -433,6 +444,26 @@ class RunsListParams(EvalBaseModel):
     cursor: PageCursor = None
     limit: Limit = LIST_PAGE_SIZE
 
+    @model_validator(mode="after")
+    def _a_cursor_of_this_walk(self) -> RunsListParams:
+        """Refuse a cursor no page of this listing under these filters returned, as the listing does: it reads nothing.
+
+        :raises RefusedInput: The cursor does not decode, is another listing's, or was read with other filters.
+        """
+        refused_as_input(
+            lambda: runs_list_after(
+                runs_list_filters(
+                    status=self.status,
+                    include_archived=self.include_archived,
+                    label=self.label,
+                    spend_mode=self.spend_mode_filter,
+                ),
+                self.cursor,
+            ),
+            parameters=("cursor",),
+        )
+        return self
+
 
 class RunsUnreadableParams(EvalBaseModel):
     """``runs_unreadable`` — the caller's scope is the whole question, so it takes nothing."""
@@ -597,6 +628,19 @@ class CampaignsListParams(EvalBaseModel):
     cursor: PageCursor = None
     limit: Limit = LIST_PAGE_SIZE
 
+    def archived(self) -> bool | None:
+        """The listing's archive filter: every campaign with ``include_archived``, else only the active ones."""
+        return None if self.include_archived else False
+
+    @model_validator(mode="after")
+    def _a_cursor_of_this_walk(self) -> CampaignsListParams:
+        """Refuse a cursor no page of this listing under this filter returned, as the listing does: it reads nothing.
+
+        :raises RefusedInput: The cursor does not decode, is another listing's, or was read with another filter.
+        """
+        refused_as_input(lambda: campaigns_list_after(self.archived(), self.cursor), parameters=("cursor",))
+        return self
+
 
 class CampaignCreateParams(EvalBaseModel):
     """``campaign_create`` — the operation's own definition: question, arms, aspects, floors and adoption."""
@@ -727,6 +771,11 @@ DecidedFor = Annotated[
 ]
 
 
+#: An overridden bar as a call names it: ``<aspect>/<measure>``, the aspect's label holding no slash. A pattern, so
+#: ``campaign_record``'s parameter states it in its schema too.
+_OVERRIDDEN_BAR = re.compile(r"[^/]+/[\s\S]+")
+
+
 class CampaignRecordParams(EvalBaseModel):
     """``campaign_record``."""
 
@@ -738,7 +787,7 @@ class CampaignRecordParams(EvalBaseModel):
         Field(description="The key of each broken floor of the decided arm the call overrides, as the page names it."),
     ] = []
     bars_overridden: Annotated[
-        list[str],
+        list[Annotated[str, Field(json_schema_extra={"pattern": f"^{_OVERRIDDEN_BAR.pattern}$"})]],
         Field(
             description=(
                 "Each absolute bar the decided arm missed that the call overrides, as `<aspect>/<measure>` (an aspect "
@@ -755,6 +804,34 @@ class CampaignRecordParams(EvalBaseModel):
     person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
     call_model: DecisionModel = None
     on_behalf_of: DecidedFor = None
+
+    def bars(self) -> list[OverriddenBar]:
+        """Each overridden bar, read off its ``<aspect>/<measure>``.
+
+        :return: The bars, in the order named.
+        :raises RefusedInput: One is not of that form; never for parameters that validated, whose validator reads
+            them.
+        """
+        bars = []
+        for named in self.bars_overridden:
+            if not _OVERRIDDEN_BAR.fullmatch(named):
+                raise RefusedInput(
+                    f"bars_overridden names {named!r}, which is not `<aspect>/<measure>`",
+                    remedy="name each overridden bar by its aspect's label and its measure, joined by one slash",
+                    parameters=("bars_overridden",),
+                )
+            aspect, _slash, measure = named.partition("/")
+            bars.append(OverriddenBar(aspect=aspect, measure=measure))
+        return bars
+
+    @model_validator(mode="after")
+    def _each_bar_names_its_aspect_and_measure(self) -> CampaignRecordParams:
+        """Refuse an overridden bar that is not ``<aspect>/<measure>``.
+
+        :raises RefusedInput: Naming it.
+        """
+        self.bars()
+        return self
 
     @model_validator(mode="after")
     def _the_decider_named_as_said(self) -> CampaignRecordParams:
@@ -1096,6 +1173,17 @@ class ScopePivotParams(EvalBaseModel):
     ] = None
 
     @model_validator(mode="after")
+    def _an_estimate_the_pivot_reads(self) -> ScopePivotParams:
+        """Refuse a predicted_cost that is neither estimate, as the pivot does.
+
+        :raises RefusedInput: It reads as neither a launch estimate nor a cost estimate.
+        """
+        if self.predicted_cost is not None:
+            predicted = self.predicted_cost
+            refused_as_input(lambda: read_predicted_cost(predicted), parameters=("predicted_cost",))
+        return self
+
+    @model_validator(mode="after")
     def _launched_runs_beside_their_estimate(self) -> ScopePivotParams:
         """Refuse launched runs named with no estimate to set them against, as the operation does.
 
@@ -1178,9 +1266,8 @@ class CampaignExportParams(EvalBaseModel):
 
     campaign_id: CampaignId
     built_by: Annotated[
-        str | None,
+        Annotated[str, Field(min_length=1, json_schema_extra={"pattern": f"^{BUILT_BY_FORM.pattern}$"})] | None,
         Field(
-            min_length=1,
             description="Provenance: the module:callable this host's profile comes from, recorded in the profile as "
             "built_by. The mint never imports it; its operator names the factory (--host). Omitted, the profile names "
             "none.",
@@ -1197,6 +1284,15 @@ class CampaignExportParams(EvalBaseModel):
             description="The previous page's next_after_document_id, named with export_after_doc_type.",
         ),
     ] = None
+
+    @model_validator(mode="after")
+    def _built_by_names_a_factory(self) -> CampaignExportParams:
+        """Refuse a built_by that names no factory, as the export does.
+
+        :raises RefusedInput: It is not ``module:callable``.
+        """
+        refused_as_input(lambda: checked_built_by(self.built_by), parameters=("built_by",))
+        return self
 
     @model_validator(mode="after")
     def _a_whole_cursor(self) -> CampaignExportParams:
@@ -1406,8 +1502,9 @@ SecondJudgeModel = Annotated[
 SecondJudgeConfigIds = Annotated[
     dict[str, str] | None,
     Field(
-        description="dim -> the versioned judge config whose prompt asks the second judge for that dim; omitted for "
-        "the prompts the run recorded. A dim absent from a map given is asked with the built-in prompt."
+        description="dim -> the versioned judge config whose prompt asks the second judge for that dim, each dim "
+        "named <context>.<dim> as the run's scores spell it; omitted for the prompts the run recorded. A dim absent "
+        "from a map given is asked with the built-in prompt."
     ),
 ]
 SecondJudgeTemperature = Annotated[
@@ -1443,9 +1540,9 @@ class JudgeDriftParams(EvalBaseModel):
     def judge(self) -> SecondJudge:
         """The second judge these parameters name.
 
-        :raises ValidationFailedError: The judge does not validate — a dimension in ``second_judge_config_ids`` not
-            named as ``<context>.<dim>``, say. Raised as a refusal: a model's own error would leave the handler as a
-            defect, which the call is not.
+        :raises RefusedInput: The judge does not validate — a dimension in ``second_judge_config_ids`` not named as
+            ``<context>.<dim>`` (:class:`~threetears.evals.schema.models.SecondJudge`), say; never for parameters
+            that validated, whose validator builds it.
         """
         try:
             return SecondJudge(
@@ -1454,10 +1551,20 @@ class JudgeDriftParams(EvalBaseModel):
                 temperature=self.second_judge_temperature,
             )
         except ValidationError as e:
-            raise ValidationFailedError(
+            raise RefusedInput(
                 "invalid second judge: " + "; ".join(f"{error['msg']} ({error['loc']})" for error in e.errors()),
                 remedy=f"name each dimension as the run's scores spell it ({FIND_JUDGE_CONFIG})",
+                parameters=("second_judge_config_ids",),
             ) from e
+
+    @model_validator(mode="after")
+    def _a_judge_the_run_reads(self) -> JudgeDriftParams:
+        """Refuse a second judge that does not validate, as the judge itself does.
+
+        :raises RefusedInput: Naming why.
+        """
+        self.judge()
+        return self
 
 
 class JudgeSecondParams(JudgeDriftParams):
@@ -1639,13 +1746,12 @@ async def _case_sets_list(host: OpsHost, caller: Caller, params: CaseSetsListPar
 
 async def _campaigns_list(host: OpsHost, caller: Caller, params: CampaignsListParams) -> CampaignListing:
     eval_host = host.eval_host
-    archived = None if params.include_archived else False
     return await run_blocking(
         eval_host.blocking_executor,
         campaigns_list,
         eval_host,
         caller.scope_id,
-        archived=archived,
+        archived=params.archived(),
         cursor=params.cursor,
         limit=params.limit,
     )
@@ -1708,15 +1814,7 @@ async def _campaign_runs_remove(host: OpsHost, caller: Caller, params: CampaignR
 
 async def _campaign_record(host: OpsHost, caller: Caller, params: CampaignRecordParams) -> CampaignCallLine:
     eval_host = host.eval_host
-    bars = []
-    for named in params.bars_overridden:
-        aspect, slash, measure = named.partition("/")
-        if not (aspect and slash and measure):
-            raise ValidationFailedError(
-                f"bars_overridden names {named!r}, which is not `<aspect>/<measure>`",
-                remedy="name each overridden bar by its aspect's label and its measure, joined by one slash",
-            )
-        bars.append(OverriddenBar(aspect=aspect, measure=measure))
+    bars = params.bars()
     return await run_blocking(
         eval_host.blocking_executor,
         partial(

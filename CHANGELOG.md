@@ -66,11 +66,30 @@ store, so a call breaking one and naming something unknown hears the rule first.
 `definition_drift_actions`, is called with its required parameters alone and with its example on a host that trips on
 first use, and fails when its handler refuses such a call as invalid before using the host.
 
+The single values a schema admitted and the operation refused on the value alone are held the same way:
+
+- `runs_list`, `campaigns_list`: a cursor that decodes, is the listing's own, and was read with the call's filters
+  (`runs_list_filters`, `runs_list_after` in `ops.runs`; `campaigns_list_after` in `ops.analysis`, both over
+  `decode_list_cursor`, which reads nothing). The schema cannot state it: the cursor is opaque.
+- `campaign_record`: each bars_overridden entry `<aspect>/<measure>`, its items' schema stating the pattern the
+  validator holds (`CampaignRecordParams.bars`, which the handler now reads the bars through).
+- `judge_second`, `judge_second_estimate`, `judge_drift_check`: the second judge validates, so each dimension of
+  second_judge_config_ids is `<context>.<dim>` (`SecondJudge`'s own rule); the description says so.
+- `campaign_export`: built_by is `module:callable`, the schema stating the pattern `checked_built_by` holds
+  (`BUILT_BY_FORM`, `ops.campaign_closure`).
+- `scope_pivot`: predicted_cost reads as a launch estimate or a cost estimate (`read_predicted_cost`, `ops.lenses`).
+  The schema cannot state it: a flat parameter list holds no nested model.
+- `arms_compare` (two), `settle_cases` (one or two): arm_ids name that many arms, none twice once each is read to its
+  id (`refuse_an_arm_count`, `analysis.analyst.compare`, which `refuse_arms` calls with the snapshot's arms for the
+  remedy). The tool's shared arm_ids schema already bounds it to one or two.
+
+A pattern is put in the schema with `json_schema_extra` from the same compiled expression the rule matches with, so
+the refusal is the rule's own (`validation_failed`, its remedy), not pydantic's pattern error.
+
 **Consumers:** nothing to change. A call that breaks one of these rules is refused before its handler runs, with the
-text it was refused with before. Not changed, each a single value the schema admits and the body refuses: a page
-cursor's form (`runs_list`, `campaigns_list`), bars_overridden's `<aspect>/<measure>` form (`campaign_record`), a
-second judge's rubric dimension names (`judge_second`), built_by's `module:callable` form (`campaign_export`),
-predicted_cost's shape (`scope_pivot`), and arm_ids' count and distinctness (`arms_compare`, `settle_cases`).
+text it was refused with before; a wrong arm count is refused before the snapshot is read, its remedy pointing to
+campaign_overview for the arms, where it listed them. Not changed: a writer_promotion pairwise_job naming no job,
+which only the job store can answer.
 
 ### search: content decoding refuses only what it cannot decode, and its failures stay typed
 

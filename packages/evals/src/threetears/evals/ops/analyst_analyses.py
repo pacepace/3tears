@@ -28,7 +28,7 @@ from threetears.evals.analysis.analyst.analyses import (
     refuse_an_aspect_off_strata,
     sensitivity,
 )
-from threetears.evals.analysis.analyst.compare import COMPARE_PAGE, ArmsComparison
+from threetears.evals.analysis.analyst.compare import COMPARE_PAGE, ArmsComparison, refuse_an_arm_count
 from threetears.evals.analysis.analyst.compare import arms_compare as compared
 from threetears.evals.analysis.analyst.settle import SETTLE_PAGE, Assumed, Settle, refuse_lines_the_arms_cannot_take
 from threetears.evals.analysis.analyst.settle import settle_cases as settled
@@ -300,6 +300,7 @@ __all__ = [
     "measure_breakdown",
     "options_dominance",
     "refuse_a_sweep_range",
+    "refuse_an_arm_count",
     "refuse_an_aspect_off_strata",
     "refuse_lines_the_arms_cannot_take",
     "settle_cases",
