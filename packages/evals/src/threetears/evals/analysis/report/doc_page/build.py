@@ -17,6 +17,8 @@ the page has or their order.
   appendix; the caller says which a page is (``draft``), from the stored document's
   :attr:`~threetears.evals.kernel.report_doc.EvalReportDoc.draft`. *Headline*, *lede*, *flag*, *also tested*: the document's prose, every figure key written out
   (:func:`~threetears.evals.analysis.report.figure_keys.render`).
+- *Strip*: what to do, how sure, what switching costs and what would change this, in a line or two each: code's, or the
+  entry or caveat of the document that says it (:mod:`~threetears.evals.analysis.report.doc_page.strip`).
 - *Comparison*: page one's table of what the document's ``compare`` names, every value code's
   (:mod:`~threetears.evals.analysis.report.doc_page.compare`).
 - *Tests*: what each aspect tests, in the document's order, with code's count of the checks a pass takes.
@@ -66,12 +68,14 @@ from threetears.evals.analysis.report.doc_page.caveats import (
     code_condition,
     page_order,
 )
-from threetears.evals.analysis.report.doc_page.compare import compare_table
+from threetears.evals.analysis.report.doc_page.compare import compare_table, compared_with
 from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
+from threetears.evals.analysis.report.doc_page.strip import from_the_document, switching_costs, what_to_do
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
     DocClaim,
+    DocCompare,
     DocConfidence,
     DocEntry,
     DocEvidence,
@@ -79,12 +83,14 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocNext,
     DocOmitted,
     DocPage,
+    DocStripPart,
     DocTerm,
     DocTest,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     RUNS_TERM,
     TABLE_TERM,
+    CHANGE_IF,
     CLAIM_WORD,
     CONFIDENCE_SAID,
     DEGRADED_BLOCK,
@@ -98,6 +104,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     SEVERITY_WORDS,
     SLOT_TITLES,
     SLOT_TITLES_NO_CONTROL,
+    STRIP_TITLES,
     SURE_SAID,
     SWITCH_FROM,
     SWITCH_TO,
@@ -399,7 +406,7 @@ def _confidence(
     luck: bool,
 ) -> DocConfidence:
     """How sure the call is and its caveats in code's order. Where the page's table states a luck figure it says how sure
-    each gap is, so the form is said lightly, with the fold; where none does, the form is a line of its own."""
+    each gap is, so the form is said lightly, with the fold; where none does, the strip says the form."""
     materiality = caveat_materiality(reader.report_input)
     leads, rest = order
     form = doc.confidence.form
@@ -424,8 +431,9 @@ def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat
     return left
 
 
-def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms) -> str:
-    """How many tests, and on how many cases, where every arm ran as many of each; empty where the document says none."""
+def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms, *, table: bool) -> str:
+    """How many tests, and on how many cases, where every arm ran as many of each and no table says it; empty where the
+    document says none."""
     if not doc.tests:
         return ""
     form = "one" if len(doc.tests) == 1 else "many"
@@ -434,7 +442,7 @@ def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms) ->
     # Said for every test or for none: one whose cases the input does not count could have run any number.
     ran = {depth.cases for by_arm in depths for depth in by_arm.values()} if all(depths) else set()
     title = TESTS_SAID[form].format(count=forms.count(len(doc.tests)).text)
-    return title + (TESTS_CASES[form].format(cases=forms.count(ran.pop()).text) if len(ran) == 1 else "")
+    return title + (TESTS_CASES[form].format(cases=forms.count(ran.pop()).text) if len(ran) == 1 and not table else "")
 
 
 def _tests(doc: ReportDoc, report_input: ReportInput, reader: _Reader, forms: PageForms) -> list[DocTest]:
@@ -483,6 +491,74 @@ def _slot_titles(report_input: ReportInput) -> Mapping[str, str]:
     return SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
 
 
+def _strip_titles(doc: ReportDoc, report_input: ReportInput) -> dict[int, str]:
+    """The entries the strip under the headline prints, by index, each with the title it prints there."""
+    rerun, first, change = from_the_document(doc, controlled=_controlled(report_input))
+    titles = {first: STRIP_TITLES["rerun" if rerun else "do"], change: STRIP_TITLES["change"]}
+    return {index: title for index, title in titles.items() if index is not None}
+
+
+def _controlled(report_input: ReportInput) -> bool:
+    base = report_input.base_arm
+    return base is not None and base.role == "control"
+
+
+def _strip(
+    doc: ReportDoc,
+    reader: _Reader,
+    look: PageLook,
+    compared: DocCompare | None,
+    sure: str,
+    condition: str,
+) -> list[DocStripPart]:
+    """The four answers under the headline, each only where something supplies it (:mod:`~threetears.evals.analysis.
+    report.doc_page.strip`)."""
+    report_input, controlled = reader.report_input, _controlled(reader.report_input)
+    rerun, first, change = from_the_document(doc, controlled=controlled)
+    base = compared_with(report_input, doc.compare)
+
+    def entry(index: int) -> str:
+        return reader.written(doc.decision[index].text, f"decision[{index}].text")
+
+    if first is not None:
+        do = entry(first)
+    elif rerun:
+        do = reader.written(doc.next[0].settles, "next[0].settles") if doc.next else ""
+    else:
+        do = what_to_do(doc, look, base if controlled else None)
+    cost = ""
+    if doc.compare is not None and compared is not None and base is not None:
+        arms = [arm for arm in doc.compare.arms if arm != base]
+        measures = doc.compare.measures
+        cost = switching_costs(report_input, base, arms, measures, look, controlled=controlled, forms=reader.forms)
+    if change is not None:
+        flips = entry(change)
+    else:
+        flips = CHANGE_IF.format(condition=condition) if condition else ""
+    parts = [
+        ("do", STRIP_TITLES["rerun" if rerun else "do"], do),
+        ("sure", STRIP_TITLES["sure"], sure),
+        ("cost", STRIP_TITLES["cost" if controlled else "cost_choice"], cost),
+        ("change", STRIP_TITLES["change"], flips),
+    ]
+    return [
+        DocStripPart.model_validate({"key": key, "title": title, "text": text}) for key, title, text in parts if text
+    ]
+
+
+def _condition(doc: ReportDoc, confidence: DocConfidence, leads: Sequence[RankedCaveat]) -> tuple[str, DocConfidence]:
+    """What would make the first caveat that could reverse the call do so, in the document's words, and the confidence
+    with it said there and not again beside the caveat. Empty where the document gives none, since code's own condition says
+    what a kind of caveat is, never what would move this call."""
+    stated = {caveat.id for caveat in doc.confidence.caveats if caveat.material_if is not None}
+    for place, (ranked, line) in enumerate(zip(leads, confidence.leads, strict=True)):
+        if ranked.could_reverse and stated & set(ranked.ids) and line.text and not line.checked:
+            said = [*confidence.leads]
+            said[place] = line.model_copy(update={"text": ""})
+            return line.text, confidence.model_copy(update={"leads": said})
+    return "", confidence
+
+
 #: How much of an entry's text tells it from another entry printed under the same title.
 _OPENING_CHARS = 40
 
@@ -505,8 +581,8 @@ def entry_names(doc: ReportDoc, report_input: ReportInput) -> list[str]:
         strict=False,
         forms=PageForms.of(report_input),
     )
-    slots = _slot_titles(report_input)
-    titles = [_lead_in(entry, index, reader, slots) for index, entry in enumerate(doc.decision)]
+    slots, strip = _slot_titles(report_input), _strip_titles(doc, report_input)
+    titles = [strip.get(index) or _lead_in(entry, index, reader, slots) for index, entry in enumerate(doc.decision)]
     names = []
     for index, (entry, title) in enumerate(zip(doc.decision, titles, strict=True)):
         name = f'"{title}"'
@@ -518,8 +594,9 @@ def entry_names(doc: ReportDoc, report_input: ReportInput) -> list[str]:
 
 
 def _entries(doc: ReportDoc, report_input: ReportInput, reader: _Reader) -> list[DocEntry]:
-    """Page one's entries, what is gained and what is lost first: the headline's own reasons, straight under it."""
-    titles = _slot_titles(report_input)
+    """Page one's entries but the ones the strip says, what is gained and what is lost first: the headline's own
+    reasons, straight under it."""
+    titles, strip = _slot_titles(report_input), _strip_titles(doc, report_input)
     said = [
         DocEntry(
             key=entry.slot,
@@ -527,6 +604,7 @@ def _entries(doc: ReportDoc, report_input: ReportInput, reader: _Reader) -> list
             text=reader.written(entry.text, f"decision[{index}].text"),
         )
         for index, entry in enumerate(doc.decision)
+        if index not in strip
     ]
     return sorted(
         said,
@@ -829,6 +907,12 @@ def build(
         for place, claim in enumerate(doc.claims, start=1)
     ]
     method = stopped_method(report_input, look, forms)
+    confidence = _confidence(doc, reader, labels, order, luck=compared is not None and compared.luck)
+    condition = ""
+    if from_the_document(doc, controlled=_controlled(report_input))[2] is None:
+        condition, confidence = _condition(doc, confidence, order[0])
+    sure = compared.sure if compared is not None and compared.sure else confidence.sure
+    strip = _strip(doc, reader, look, compared, sure, condition)
     page = DocPage(
         # The page's name is the campaign's: what it compares is the masthead's, so the name never stacks.
         title=report_input.meta.campaign,
@@ -836,11 +920,12 @@ def build(
         headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
-        tests_title=_tests_title(doc, report_input, forms),
+        strip=strip,
+        tests_title=_tests_title(doc, report_input, forms, table=compared is not None),
         tests=_tests(doc, report_input, reader, forms),
         compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
-        confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),
+        confidence=confidence,
         decision_title=_entries_title(doc, report_input, look),
         decision=_entries(doc, report_input, reader),
         claims=_explained_once(claims),

@@ -116,7 +116,7 @@ production vs v2 · billing, tone
 
 **Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. The stricter test calls it; luck alone would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. The stricter test calls it; luck alone would do this 0.8% of the time.**
 
-How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
+“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
 **Adopting v2 overrides the 10-point floor it breaks on billing.**
 ```
@@ -180,7 +180,7 @@ its interval, the pass rate as a count (`45 of 60`).
 **What it comes to by luck.** Those readings are the stricter test's: gates, floors and margins use them, and at an
 eval's case counts it often calls nothing. So the page says a change first by its luck, how often two identical arms
 would differ this much: `1214 is 10 points lower than 1017, likely worse: luck alone would do this 5% of the time`.
-Under 1% is clear, 1–10% is likely, over 10% could easily be chance, and one line near the top says so. The matrix draws
+Under 1% is clear, 1–10% is likely, over 10% could be chance, and one line near the top says so. The matrix draws
 each change's **likely range**, which holds zero exactly where its luck is over 10%; where a margin is declared it draws
 the stricter interval, the one the margin is read on. `By aspect, arm by arm` holds both, the stricter test's interval
 and call beside the margin. A written report reads the same figures, so the two pages say one gap one way. A change
@@ -238,7 +238,7 @@ v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
 
 **Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
-How to read this: “luck” is how often two identical versions would differ this much. Under 1% is clear, 1–10% is likely, and over 10% could easily be chance.
+“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
 **Scoreboard**
 
@@ -521,9 +521,16 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   is a new comparison.
 - **An agent reads it typed.** `Result.contrasts()` rows carry `advice` (`switch` or `keep` on the first grader's
   reading, None elsewhere) beside `outcome`, and a stored analysis carries it on the family's comparison (`advice`)
-  with the bar it read (`advice_bar`). `gate()` reads the proof, never the advice.
+  with the bar it read (`advice_bar`). `gate()` reads the proof,
+  and by default also fails where the advice is to keep the control on strong evidence that the candidate is worse, so
+  a build never passes under it ([`gate`](serving.md#gate)).
+- **A margin is read on the reading's own scale.** 5 points are 0.05 of a pass rate and 0.2 of a 1 to 5 score, and the
+  line says so where the reading is no rate: `past the 0.20 you allow (5% of its 1 to 5 scale)`.
+- **A page of several aspects advises on each.** Each aspect's advice opens its sentence of the lead, at its own bar:
+  `Advice on billing: switch to v2.`
 - **An engine campaign gives no advice.** Its test is read once at a fixed count by a bet tuned to that count, which
-  keeps no running evidence an advice could keep its promise on; its first line says so and leads on the proof.
+  keeps no running evidence an advice could keep its promise on; its first line says to decide by what is proven, and
+  leads on the proof.
 
 **The proof comes second.** It leads on where the candidate stands on the question's reading, by how much, how far
 the interval lets it be either way, and how strong the evidence is, and it says "decided" only when the evidence

@@ -9,8 +9,8 @@ from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypedDict
 
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, TrialRow
-from threetears.evals.analysis.bundle.trials import holds_a_check
+from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CaseOutcomes, TrialRow, TrialState
+from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial, holds_a_check
 from threetears.evals.analysis.report.aspect.common import (
     case_namer,
     case_numbers,
@@ -58,34 +58,48 @@ _ANSWER_MARKS = {"passed": "●", "failed": "✗", "lost": "–"}
 _STATE_ORDER = {"failed": 0, "lost": 1, "passed": 2}
 
 
+#: What the Cases section says in place of its table where the evidence does not say how every trial ended: a case's
+#: state over the trials it happens to list would be false.
+_CASES_WITHHELD = (
+    "This page's evidence lists only some of the trials, so what each case came to is not shown: analyze the campaign "
+    "again to see it."
+)
+
+
 #: How many failed or lost records the page shows open, in the trials table's order. Twelve reads every failure of
 #: a small campaign without a click, and a campaign that failed hundreds still scrolls; the rest stay closed.
 _OPEN_TRIALS = 12
 
 
 def _case_blocks(bundle: AnalysisContextBundle, arm: Callable[[str], str], forms: PageForms) -> list[ReportBlock]:
-    """One row per case: each arm's trials as marks with their causes, regressions first, each linked to its trials."""
+    """One row per case: each arm's trials as marks with their causes, regressions first, each linked to the trials the
+    page lists. Every mark, flag and row is over all the case's trials
+    (:func:`~threetears.evals.analysis.bundle.trials.case_outcomes`), listed or not; where the evidence does not say
+    how each ended, the table is withheld and the section says so."""
     if not bundle.trials:
         return []
+    if not counts_every_trial(bundle):
+        return [DisclosureBlock(section="cases", source="runs", text=_CASES_WITHHELD)]
     control = _control_key(bundle)
     arms = [board.variant_key for board in bundle.scoreboard]
     numbers = case_numbers(bundle)
     case_name = case_namer(bundle)
-    by_case: dict[str, list[TrialRow]] = {}
+    cases = case_outcomes(bundle)
+    listed: dict[str, list[TrialRow]] = {}
     for trial in bundle.trials:
-        by_case.setdefault(trial.case_id, []).append(trial)
-    strata = any(trial.stratum for trial in bundle.trials)
+        listed.setdefault(trial.case_id, []).append(trial)
+    strata = any(case.stratum for case in cases)
     printed = _printed_strata(bundle) if strata else {}
     # Where nothing graded can fail a trial, a kept trial was answered or not: the marks and the flag say that.
     graded = holds_a_check(bundle)
     marks = _MARKS if graded else _ANSWER_MARKS
 
-    def counts(case: str, key: str) -> tuple[int, int]:
+    def counts(case: CaseOutcomes, key: str) -> tuple[int, int]:
         """How many of ``key``'s usable trials on ``case`` passed, of how many."""
-        usable = [t for t in by_case[case] if t.arm == key and t.state != "lost"]
-        return sum(t.state == "passed" for t in usable), len(usable)
+        usable = [state for state, _ in case.arms[arms.index(key)] if state != "lost"]
+        return usable.count("passed"), len(usable)
 
-    def group(case: str) -> int:
+    def group(case: CaseOutcomes) -> int:
         """0 a regression, 1 an arm with no usable trial, 2 the rest."""
         # A case-level flag: a candidate's share of its usable trials passed below the control's. A tie or a gain
         # never flags.
@@ -99,19 +113,21 @@ def _case_blocks(bundle: AnalysisContextBundle, arm: Callable[[str], str], forms
         return 2
 
     rows: list[dict[str, CellValue]] = []
-    for case in sorted(by_case, key=lambda case: (group(case), numbers[case])):
-        trials = by_case[case]
+    for case in sorted(cases, key=lambda case: (group(case), numbers[case.case_id])):
         row: dict[str, CellValue] = {
-            "case": case_name(case),
+            "case": case_name(case.case_id),
             "flag": {0: "regression", 1: "no usable trial", 2: None}[group(case)],
         }
         if strata:
-            row["stratum"] = _stratum_word(trials[0].stratum, printed) if trials[0].stratum else None
-        for index, key in enumerate(arms):
-            row[f"arm_{index}"] = _marks([trial for trial in trials if trial.arm == key], marks)
+            row["stratum"] = _stratum_word(case.stratum, printed) if case.stratum else None
+        for index, ended in enumerate(case.arms):
+            row[f"arm_{index}"] = _marks(ended, marks)
         # The ids are navigation, not information: in their own order, so a row reads T1 T2 T3 on every replay; which
         # failed is the marks' to say.
-        row["trials"] = " ".join(trial.trial_id for trial in sorted(trials, key=_trial_order))
+        trials = listed.get(case.case_id, [])
+        ids = " ".join(trial.trial_id for trial in sorted(trials, key=_trial_order))
+        unlisted = sum(map(len, case.arms)) - len(trials)
+        row["trials"] = "; ".join([*([ids] if ids else []), *([f"{unlisted} not listed"] if unlisted else [])])
         rows.append(row)
     blocks: list[ReportBlock] = [
         TableBlock(
@@ -141,30 +157,18 @@ def _case_blocks(bundle: AnalysisContextBundle, arm: Callable[[str], str], forms
     ]
     if (numbering := case_numbering_note(bundle)) is not None:
         blocks.append(DisclosureBlock(section="cases", source="runs", text=numbering))
-    if bundle.trials_omitted:
-        blocks.append(
-            DisclosureBlock(
-                section="cases",
-                source="runs",
-                text=(
-                    f"{forms.count(bundle.trials_omitted).text} more trials count on the scoreboard and are not listed "
-                    f"here, the {'passed' if graded else 'answered'} ones first."
-                ),
-            )
-        )
     return blocks
 
 
-def _marks(trials: Sequence[TrialRow], marks_of: Mapping[str, str] = _MARKS) -> str:
-    """One arm's trials of one case as marks, repeat by repeat (``marks_of``, by state), its losses and failures named
-    by cause."""
-    # Repeat by repeat, two trials of one repeat in their ids' order, so a replay of one recording marks alike.
-    ordered = sorted(trials, key=lambda trial: (trial.repeat, _trial_order(trial)))
-    marks = " ".join(marks_of[trial.state] for trial in ordered) or "not run"
+def _marks(trials: Sequence[tuple[TrialState, str | None]], marks_of: Mapping[str, str] = _MARKS) -> str:
+    """One arm's trials of one case, each its state and cause, as marks (``marks_of``, by state), its losses and
+    failures named by cause. They come repeat by repeat, two trials of one repeat in their ids' order, so a replay of
+    one recording marks alike."""
+    marks = " ".join(marks_of[state] for state, _ in trials) or "not run"
     named = Counter(
-        f"{'lost' if trial.state == 'lost' else 'failed'}: {cause_short(trial.cause or 'unknown')}"
-        for trial in ordered
-        if trial.state != "passed"
+        f"{'lost' if state == 'lost' else 'failed'}: {cause_short(cause or 'unknown')}"
+        for state, cause in trials
+        if state != "passed"
     )
     if named:
         marks += " (" + ", ".join(f"{words} ×{count}" for words, count in sorted(named.items())) + ")"
@@ -269,6 +273,24 @@ def _census_line(bundle: AnalysisContextBundle, forms: PageForms) -> str:
     return f"{opened} Of them {', '.join(counts[:-1])} and {counts[-1]}."
 
 
+def _listed_line(bundle: AnalysisContextBundle, forms: PageForms) -> str:
+    """How many of the trials the page lists, and how they were chosen, where it leaves some out: ``This page lists 500
+    of them, kept in this order: the lost, the failed, then the passed, each in case order.``; empty where it lists
+    every one."""
+    if not bundle.trials_omitted:
+        return ""
+    boards = bundle.scoreboard
+    kept = [
+        *(["the lost"] if any(board.lost for board in boards) else []),
+        *(["the failed"] if any(board.failed for board in boards) else []),
+        "the passed" if holds_a_check(bundle) else "the answered",
+    ]
+    listed = f" This page lists {forms.count(len(bundle.trials)).text} of them"
+    if len(kept) == 1:
+        return f"{listed}, the first in case order."
+    return f"{listed}, kept in this order: {', '.join(kept[:-1])}, then {kept[-1]}, each in case order."
+
+
 def _trial_blocks(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], forms: PageForms, *, records: bool
 ) -> list[ReportBlock]:
@@ -284,7 +306,8 @@ def _trial_blocks(
     """
     if not bundle.trials:
         return []
-    blocks: list[ReportBlock] = [DisclosureBlock(section="trials", source="runs", text=_census_line(bundle, forms))]
+    census = f"{_census_line(bundle, forms)}{_listed_line(bundle, forms)}"
+    blocks: list[ReportBlock] = [DisclosureBlock(section="trials", source="runs", text=census)]
     arms = len(bundle.scoreboard)
     exclusions = arm_exclusions(bundle)
     statuses = arm_run_statuses(bundle)
@@ -401,7 +424,10 @@ def _trial_blocks(
                 columns=columns,
                 rows=rows,
                 order="the failed first, then the lost, each by trial id",
-                total_rows=len(rows),
+                # Fewer rows than trials where the bundle's cap left some out: the table then says how many of how many.
+                total_rows=sum(sum(board.failed.values()) + sum(board.lost.values()) for board in bundle.scoreboard)
+                if bundle.trials_omitted
+                else len(rows),
             )
         )
     blocks += held
@@ -429,7 +455,7 @@ def _trial_blocks(
                 ],
                 rows=[table_row(row) for row in passed],
                 order="as the bundle numbers them",
-                total_rows=len(passed),
+                total_rows=sum(board.passed for board in bundle.scoreboard) if bundle.trials_omitted else len(passed),
                 details=True,
             )
         )

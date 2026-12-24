@@ -14,20 +14,25 @@ the measure was not read on has no row and is named under the table. What a gap 
 words (:mod:`~threetears.evals.analysis.report.keys.luck`), so the table, a chart and the appendix never say one gap two
 ways.
 
-**A long table gathers its quiet rows.** Past :data:`_MANY_ROWS`, the gaps luck gives at least half the time are named in
-one line per measure rather than given a row each, so what differs, the entries and the caveats stay near the first
-screen; the appendix holds every one.
+**How big, beside how sure.** A row holds the range its change likely lies in (``ChangeLuck.range``), which the page draws
+against no change and prints in words, so "no sign of a difference" is never read as "the same": a gap of eleven points
+could still be there. A row with none says why. Money holds the two amounts, which the page draws as bars. How sure the
+call is, all told, is counted from these same rows (:func:`~threetears.evals.analysis.report.doc_page.strip.how_sure`).
+
+**A long table gathers its quiet rows.** Past :data:`_MANY_ROWS`, the aspects on which luck gives every measure's gap at
+least half the time are named in one line rather than given a row each, so what differs, the entries and the caveats
+stay near the first screen; the appendix holds every one.
 
 **A row that compares nothing is a line under the table.** An aspect with too few cases to say anything, and a measure
 every arm reads at 0% or 100% on one, would open the page on a gap of nothing: each is said once, small, wherever the
 table still has a row without it.
 
 **Under the table, at most** :data:`_LINES` **small lines**, the document's own line on the arms the table leaves out
-among them: how to read luck; then what the arm the others are read against is, where the campaign says or nothing
-corrects for the reader taking it for something else, with what was too small to read or was not read; then how far one
-version run twice read apart on the first measure, the scale a reader weighs the gaps above by, with how many trials each
-pass rate is over and what one has to do to pass, and what the arms left out came to. A line past the last goes to Method,
-whole (:attr:`~threetears.evals.analysis.report.doc_page.model.DocCompare.aside`): small print longer than the table it
+among them: what the drawn line and luck are, with how far one version run twice read apart on the first measure, the
+scale a reader weighs the gaps above by; then what the arm the others are read against is, where the campaign says or
+nothing corrects for the reader taking it for something else, with what was too small to read or was not read; then what
+the arms left out came to. What a pass is and how many cases were tried how often heads the pass rate's own columns, and
+is a line only where the table holds no pass rate. A line past the last goes to Method, whole (:attr:`~threetears.evals.analysis.report.doc_page.model.DocCompare.aside`): small print longer than the table it
 explains is read by nobody. Each is said only where the input holds it.
 
 Each value is the arm's own figure on the aspect, as every other table of the page states and spells it, so a reader never
@@ -39,16 +44,21 @@ from __future__ import annotations
 
 import dataclasses
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, cast
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
-from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow
+from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow, DocRange
+from threetears.evals.analysis.report.doc_page.strip import SPENT, how_sure
 from threetears.evals.analysis.report.doc_page.words import (
     ALL_ALIKE,
     ALL_ALIKE_ON,
     ALL_PASSED,
+    ANY_COLOUR,
     BEST_OF,
+    CASES_SAID,
+    LEAD_SAID,
+    LINE_COLOURS,
     OTHERS_ALIKE,
     OTHERS_SAID,
     OVER_SHARED,
@@ -56,19 +66,33 @@ from threetears.evals.analysis.report.doc_page.words import (
     TOO_FEW_ON,
     ENGINE_VERDICTS,
     LUCK_WITHHELD_ON,
+    NO_RANGE,
     NO_SIGN_ON,
     NOT_COMPARED,
     NOT_READ,
     NOT_READ_ON,
     ONE_VERSION,
+    PASS_HEAD,
     PASS_RATE_NAME,
-    PASS_SAID,
+    RANGE_SAID,
+    RANGE_TITLE,
     SCALE_ON,
     SCALE_SAID,
-    TRIALS_SAID,
+    TRIED_ONCE,
+    TRIED_TIMES,
+    TRIED_UP_TO,
+    TRIES_SAID,
+    TRIES_UNKNOWN,
 )
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import contrast_levels, contrast_luck, read_from
+from threetears.evals.analysis.report.keys.luck import (
+    ChangeLuck,
+    contrast_levels,
+    contrast_luck,
+    printed_change,
+    read_from,
+)
+from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.luck_words import (
@@ -152,9 +176,7 @@ def _value(
             return forms.level(TRIAL_PASS_NAME, level, kind="trial").text
         cell = pass_rate_cell(report_input, arm, aspect, forms=forms)
         return str(cell.value) if cell.value is not None else None
-    family = "judged" if measure in report_input.judged else "measure"
-    where = f"aspects.{aspect}." if aspect is not None else ""
-    figure = held_figure(f"{where}{family}.{measure}.{arm}.mean", report_input)
+    figure = _mean(report_input, aspect, arm, measure)
     if figure is None:
         return None
     if level is not None:
@@ -164,16 +186,78 @@ def _value(
     return format_figure(figure, ("usd_per_1k",) if per_thousand else (), forms=forms)
 
 
+def _mean(report_input: ReportInput, aspect: str | None, arm: str, measure: str) -> Figure | None:
+    """One arm's mean on a measure on one aspect, as the input holds it."""
+    family = "judged" if measure in report_input.judged else "measure"
+    where = f"aspects.{aspect}." if aspect is not None else ""
+    return held_figure(f"{where}{family}.{measure}.{arm}.mean", report_input)
+
+
+def _is_spend(report_input: ReportInput, measure: str) -> bool:
+    """Whether a compared measure is money spent, whose rows draw two amounts and say how much more."""
+    held = report_input.measures.get(measure)
+    return held is not None and held.unit in SPENT and held.higher_is_better is not True
+
+
+def _amounts(
+    report_input: ReportInput,
+    aspect: str | None,
+    arms: tuple[str, str],
+    measure: str,
+    shared: tuple[float, float] | None,
+) -> tuple[float, float] | None:
+    """What the two arms spent, for the row to draw: the levels it prints. None where either is not held."""
+    if shared is not None:
+        return shared
+    held = [_mean(report_input, aspect, arm, measure) for arm in arms]
+    values = [one.value for one in held if one is not None and isinstance(one.value, (int, float))]
+    return (float(values[0]), float(values[1])) if len(values) == 2 else None
+
+
+def _kind(contrast: Contrast) -> Literal["trial", "measure", "judged"]:
+    return cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
+
+
+def _range(
+    contrast: Contrast, read: ChangeLuck | None, change: float | None, said: str, forms: PageForms
+) -> DocRange | None:
+    """How big a row's change could be, by the reading its luck takes; None where the input holds none."""
+    if read is None or read.range is None or change is None:
+        return None
+    low, high = read.range
+    text = forms.interval(contrast.measure, low, high, kind=_kind(contrast), change=True).text
+    return DocRange(low=low, high=high, change=change, text=text, title=RANGE_TITLE.format(change=said, range=text))
+
+
+#: The fewest paired cases a range is read over (:func:`~threetears.evals.analysis.luck.luck_range`).
+_RANGE_CASES = 5
+
+
+def _no_range(contrast: Contrast | None, read: ChangeLuck | None) -> str:
+    """Why a compared row draws no range, in few words."""
+    if contrast is None:
+        return ""
+    if read is None:
+        return NO_RANGE["withheld" if contrast.luck_withheld is not None else "unpaired"]
+    return NO_RANGE["few" if read.cases is not None and read.cases < _RANGE_CASES else "unheld"]
+
+
+def _way(read: ChangeLuck) -> Literal["better", "worse", "higher", "lower"]:
+    if read.better is None:
+        return "higher" if read.up else "lower"
+    return "better" if read.better else "worse"
+
+
 def _by_the_engine(report_input: ReportInput, contrast: Contrast, arm: str, forms: PageForms) -> str:
     """What the engine's own test came to on a gap no luck figure is held for, with its range: ``1017 worse (-13 to -2
     pts)``, ``undecided (-7 to +3 pts)``."""
-    kind = cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
     words = ENGINE_VERDICTS.get(contrast.verdict, ENGINE_VERDICTS["untested"])
     said = words.format(arm=arm).lstrip()
     if contrast.interval is None:
         return said
     low, high = contrast.interval
-    return f"{said} ({forms.interval(contrast.measure, float(low), float(high), kind=kind, change=True).text})"
+    ends = forms.interval(contrast.measure, float(low), float(high), kind=_kind(contrast), change=True)
+    return f"{said} ({ends.text})"
 
 
 def _ran(report_input: ReportInput, aspect: str | None, arm: str) -> bool:
@@ -198,6 +282,7 @@ def _row(
     forms: PageForms,
     *,
     several: bool,
+    lead: bool,
 ) -> DocCompareRow | None:
     place, place_name = aspect
     contrast = _contrast(compared, place, arm, measure)
@@ -217,7 +302,8 @@ def _row(
     said_arm = "" if several or len(name) > NAME_CHARS else name
     luck, so = "", NOT_COMPARED
     strength: Literal["clear", "likely", "chance", "none"] = "none"
-    read = None
+    read, drawn, change, no_range = None, None, "", ""
+    spend = _is_spend(report_input, measure)
     if None not in values.values():
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
@@ -225,17 +311,33 @@ def _row(
             read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
+            if lead and not spend and not read.too_few and read.luck < NO_SIGN_FROM:
+                so = LEAD_SAID.format(verdict=read.verdict())
+                so = f"{said_arm} {so}" if said_arm else so
         elif contrast is not None:
             so = _by_the_engine(report_input, contrast, said_arm, forms)
+        if contrast is not None:
+            size = printed_change(report_input, contrast)
+            change = forms.change(measure, size, kind=_kind(contrast)).text if size is not None else ""
+            drawn = _range(contrast, read, size, change, forms)
+        no_range = _no_range(contrast, read) if drawn is None else ""
     return DocCompareRow(
         aspect=label_case(place_name),
         arm=name,
         over=_shared_said(contrast, forms) if shared is not None and contrast is not None else "",
         control_value=said[control],
+        control_own=(_value(report_input, place, control, measure, forms, None) or "") if shared else said[control],
         value=said[arm],
         luck=luck,
         so=so,
         strength=strength,
+        way=_way(read) if read is not None else "",
+        within=read is not None and read.within,
+        change=change,
+        range=drawn,
+        no_range=no_range,
+        amounts=_amounts(report_input, place, (control, arm), measure, shared) if spend else None,
+        token=look.arm(arm).token,
         too_few=read is not None and read.too_few,
         quiet=read is not None and read.luck >= NO_SIGN_FROM and not read.too_few,
     )
@@ -250,10 +352,22 @@ def _unit_once(rows: Sequence[DocCompareRow]) -> tuple[list[DocCompareRow], str]
         return list(rows), ""
     return [
         row.model_copy(
-            update={"control_value": row.control_value.removesuffix(unit), "value": row.value.removesuffix(unit)}
+            update={
+                "control_value": row.control_value.removesuffix(unit),
+                "control_own": row.control_own.removesuffix(unit),
+                "value": row.value.removesuffix(unit),
+                "change": row.change.removesuffix(unit),
+                "range": _without(row.range, unit),
+            }
         )
         for row in rows
     ], unit.strip()
+
+
+def _without(drawn: DocRange | None, unit: str) -> DocRange | None:
+    if drawn is None:
+        return None
+    return drawn.model_copy(update={"text": drawn.text.removesuffix(unit)})
 
 
 #: An aspect: its id, None for a table over every case, and its reader name.
@@ -399,32 +513,61 @@ def _reader_name(report_input: ReportInput, measure: str, look: PageLook) -> str
     return look.reader("judged" if measure in report_input.judged else "measure", measure)
 
 
-def _gathered(group: DocCompareGroup, *, several: bool) -> DocCompareGroup:
+def _quiet_everywhere(groups: Sequence[DocCompareGroup]) -> set[tuple[str, str]]:
+    """The aspects and arms every measure compared shows no sign of a difference on: a page sets one row of them side by
+    side, so a gap clear on one measure keeps its row on the others."""
+    rows = [((row.aspect, row.arm), row.quiet) for group in groups for row in group.rows]
+    return {key for key, _ in rows} - {key for key, quiet in rows if not quiet}
+
+
+def _gathered(group: DocCompareGroup, gone: Collection[tuple[str, str]], *, several: bool) -> DocCompareGroup:
     """A measure's rows with the ones showing no sign of a difference named in one line."""
-    quiet = [row for row in group.rows if row.quiet]
+    quiet = [row for row in group.rows if (row.aspect, row.arm) in gone]
     if len(quiet) < 2:
         return group
     arms: dict[str, list[str]] = {}
     for row in quiet:
         arms.setdefault(row.aspect, []).append(row.arm)
     named = listed([f"{aspect} ({listed(those)})" if several else aspect for aspect, those in arms.items()])
-    rows = [row for row in group.rows if not row.quiet]
+    rows = [row for row in group.rows if (row.aspect, row.arm) not in gone]
     return group.model_copy(update={"rows": rows, "quiet": NO_SIGN_ON.format(places=named)})
 
 
-def _pass_said(report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms) -> str:
-    """What a trial has to do to pass, and how many each version ran: the pass rule in a sentence, and the counts the
-    rates are over, a range where they differ."""
+def _pass_head(report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms) -> str:
+    """What heads the pass rate's columns: what a pass is, where every aspect's rule says, and how many tries each rate is
+    over, a range where they differ."""
     rules = [aspect.pass_rule for aspect in report_input.aspects if aspect.pass_rule is not None]
-    ruled = bool(rules) and all(rule.checks or rule.dimensions for rule in rules)
+    head = PASS_HEAD[bool(rules) and all(rule.checks or rule.dimensions for rule in rules)]
     boards = [aspect_board(report_input, aspect) for aspect in aspects]
     counts = [row.usable for board in boards for arm, row in board.items() if arm in arms and row.usable]
-    if not counts:
-        return PASS_SAID if ruled else ""
+    depth = _depth(report_input, arms, aspects, forms)
+    if depth is not None:
+        return TRIES_SAID.format(head=head, **depth)
+    return TRIES_UNKNOWN.format(head=head, count=_least_to_most(counts, forms)) if counts else head
+
+
+def _least_to_most(counts: Sequence[int], forms: PageForms) -> str:
     low, high = min(counts), max(counts)
     least, most = forms.count(low).text, forms.count(high).text
-    count = least if low == high else interval_beside(least, most)
-    return TRIALS_SAID["ruled" if ruled else "counted"].format(count=count)
+    return least if low == high else interval_beside(least, most)
+
+
+def _depth(
+    report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms
+) -> dict[str, str] | None:
+    """How many cases stand behind each figure and how often each was tried, a range where the arms or the aspects
+    differ; None where the input does not count them for every aspect."""
+    held = {aspect.id: aspect.depth or {} for aspect in report_input.aspects}
+    ran = [{arm: depth for arm, depth in held.get(aspect or "", {}).items() if arm in arms} for aspect in aspects]
+    if not ran or not all(ran):
+        return None
+    depths = [depth for by_arm in ran for depth in by_arm.values() if depth.cases and depth.repeats_per_case]
+    if not depths:
+        return None
+    times = {round(float(end)) for depth in depths for end in (depth.repeats_per_case[0], depth.repeats_per_case[-1])}
+    tried = TRIED_ONCE if times == {1} else TRIED_TIMES if len(times) == 1 else TRIED_UP_TO
+    tries = tried.format(count=forms.count(max(times)).text)
+    return {"cases": _least_to_most([depth.cases for depth in depths], forms), "tries": tries}
 
 
 def _spread(sizes: Sequence[str]) -> str:
@@ -469,8 +612,7 @@ def _scale_said(
         return ""
     sizes = []
     for contrast, check in held:
-        kind = cast(Literal["trial", "measure", "judged"], contrast.kind or "measure")
-        change = forms.change(measure, float(check.delta or 0.0), kind=kind)
+        change = forms.change(measure, float(check.delta or 0.0), kind=_kind(contrast))
         sizes.append(change.text.lstrip("+-\N{MINUS SIGN}"))
     control = look.control
     several = any(len(check.covers_arms) > 1 for _, check in held)
@@ -517,7 +659,16 @@ def compare_table(
     arms_said = len(arms) > 1
     read = {
         (measure, place, arm): _row(
-            report_input, compared, place, arm, measure, look, control.id, forms, several=arms_said
+            report_input,
+            compared,
+            place,
+            arm,
+            measure,
+            look,
+            control.id,
+            forms,
+            several=arms_said,
+            lead=look.control is None,
         )
         for measure in compare.measures
         for place in places
@@ -527,6 +678,17 @@ def compare_table(
     ended = _at_one_end(compared, read, places, silent)
     few = [_too_few_said(report_input, place, read, look, forms) for place in places if place in silent]
     few += [_too_few_said(report_input, place, read, look, forms, measure) for measure, place in ended]
+    fell: dict[tuple[str, str], list[DocCompareRow]] = {}
+    for (measure, _, arm), row in read.items():
+        if row is not None and (row.luck or row.no_range):
+            fell.setdefault((look.arm(arm).name, measure), []).append(row)
+    sure = how_sure(
+        fell,
+        {measure: _reader_name(report_input, measure, look) for measure in compare.measures},
+        [measure for measure in compare.measures if _is_spend(report_input, measure)],
+        controlled=look.control is not None,
+        forms=forms,
+    )
     shared = _shared_notes(report_input, compared, read, control.name, look, forms, several=arms_said)
     groups: list[DocCompareGroup] = []
     unread: list[str] = []
@@ -536,7 +698,11 @@ def compare_table(
         rows, unit = _unit_once([row for _, _, row in held if row is not None])
         name = label_case(_reader_name(report_input, measure, look))
         if rows:
-            groups.append(DocCompareGroup(measure=f"{name}, {unit}" if unit else name, rows=rows))
+            titled, passes = f"{name}, {unit}" if unit else name, measure == TRIAL_PASS_NAME
+            on = [place for place, _ in shown]
+            head = _pass_head(report_input, [control.id, *arms], on, forms) if passes else titled
+            spend = _is_spend(report_input, measure)
+            groups.append(DocCompareGroup(measure=titled, head=head, spend=spend, passes=passes, rows=rows))
             if missing := list(dict.fromkeys(place for place, _, row in held if row is None)):
                 named = listed([label_case(place_name) for _, place_name in missing])
                 unread.append(NOT_READ_ON.format(measure=name, places=named))
@@ -571,22 +737,32 @@ def compare_table(
         left = _others_said(report_input, compared, shown, sorted(others - set(arms)), first, control.name, look, forms)
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
     scale = _scale_said(report_input, compared, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
-    passed = _pass_said(report_input, [control.id, *arms], aspects, forms) if TRIAL_PASS_NAME in drawn else ""
+    line = ""
+    if any(row.range is not None for group in groups if not group.spend for row in group.rows):
+        colour = LINE_COLOURS.get(look.arm(arms[0]).token, ANY_COLOUR) if not arms_said else ANY_COLOUR
+        line = RANGE_SAID.format(colour=colour)
+    # Page one says what its figures stand on: over the pass rate's columns, else in a line.
+    depth = _depth(report_input, [control.id, *arms], aspects, forms)
+    cases = CASES_SAID.format(**depth) if depth is not None and not any(group.passes for group in groups) else ""
     notes = [
-        HOW_TO_READ_LUCK if figured else "",
-        " ".join(said for said in (_base_said(report_input, base, look), *few, *unread) if said),
-        " ".join(said for said in (scale, passed, *shared, left, tried) if said),
+        " ".join(said for said in (line, HOW_TO_READ_LUCK if figured else "", scale) if said),
+        " ".join(said for said in (_base_said(report_input, base, look), cases, *few, *unread) if said),
+        " ".join(said for said in (*shared, left, tried) if said),
     ]
     lines = [note for note in notes if note]
     room = _LINES - also
-    if sum(len(group.rows) for group in groups) > _MANY_ROWS:
-        groups = [_gathered(group, several=arms_said) for group in groups]
+    if len({(row.aspect, row.arm) for group in groups for row in group.rows}) > _MANY_ROWS:
+        gone = _quiet_everywhere(groups)
+        groups = [_gathered(group, gone, several=arms_said) for group in groups]
     return DocCompare(
         control=control.name,
         arm=look.arm(arms[0]).name if len(arms) == 1 else "",
         several=arms_said,
+        controlled=look.control is not None,
+        token=control.token,
         groups=groups,
         luck=figured,
+        sure=sure,
         notes=lines[:room],
         aside=" ".join(lines[room:]),
     )

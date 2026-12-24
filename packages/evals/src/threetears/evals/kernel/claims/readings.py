@@ -106,7 +106,8 @@ _TRUTH = (
     "a claim is false when the case's own evidence (its key facts and case documents, the same for every arm) "
     f"contradicts it, or, for a claim {_NOMINATED}, when a quote from a web page does; "
     "the candidate's own documents never decide truth; an item the extraction dropped has no verdict, so with drops "
-    "the reading is over the claims kept (the dropped reading counts them)"
+    "the reading is over the claims kept (the dropped reading counts them); a cell with no key fact, case document or "
+    "web search to check its claims carries no such reading, never 0"
 )
 _TALLIED = "every cell the criterion graded, not lost"
 _WITH_UNITS = "cells with at least one unit, not lost; a claim in a segment outside every unit counts in no unit"
@@ -473,6 +474,25 @@ _GROUNDED: Final[frozenset[str]] = frozenset(
 )
 
 
+#: The readings that count what the truth step found, which a cell nothing could check has none of: its claims all read
+#: unverifiable whatever they say, so each of these would read 0 there by construction. How many claims it left
+#: unverifiable or undetermined, and why, are true of it and stay.
+_FOUND_BY_TRUTH: Final[frozenset[str]] = frozenset(
+    {
+        "false_per_unit",
+        "false_unit_share",
+        "false",
+        "false_hedged",
+        "false_attributed",
+        "false_share",
+        "true",
+        "false_decided_share",
+        "true_ungrounded",
+        "evidence_conflicts",
+    }
+)
+
+
 def claim_reading_names(criterion: str, *, grounded: bool) -> tuple[str, ...]:
     """Every reading name a criterion's tally can give, ranked first, in one order.
 
@@ -481,6 +501,46 @@ def claim_reading_names(criterion: str, *, grounded: bool) -> tuple[str, ...]:
     :return: ``<criterion>_<suffix>`` for each of its readings.
     """
     return tuple(f"{criterion}_{suffix}" for suffix in _READINGS if grounded or suffix not in _GROUNDED)
+
+
+def claims_checked(tally: ClaimTally) -> bool | None:
+    """Whether anything could check a cell's claims for truth: what its tally records, or, for one stored before the
+    record, what its counts show.
+
+    :param tally: The cell's tally under a criterion.
+    :return: The tally's own record (:attr:`ClaimTally.truth_sourced`) where it has one. Else True where a claim was
+        found true or false, had case evidence on both sides, or was nominated for a web check, each of which only a
+        source gives; and None where no count shows one, which is not recorded: a source that settled none of the
+        cell's claims reads the same.
+    """
+    if tally.truth_sourced is not None:
+        return tally.truth_sourced
+    settled = any(
+        entry.unverifiable < entry.claims or entry.evidence_conflicts or entry.web_checked or entry.web_skipped
+        for entry in tally.by_judge
+    )
+    return True if settled or tally.web_loss is not None else None
+
+
+def criteria_never_checked(tallies: Iterable[tuple[str, ClaimTally]]) -> frozenset[str]:
+    """The criteria of which cells hold claims, some stored before a tally recorded whether anything could check them,
+    and no cell shows that anything did.
+
+    One such cell alone says nothing, since a source may settle none of a cell's claims. Where not one cell read
+    together shows a source, nothing says the claims were ever checked, so their 0 false claims is not known to be one.
+
+    :param tallies: Every ``(criterion, tally)`` of the cells read together.
+    :return: The criteria.
+    """
+    unrecorded: set[str] = set()
+    checked: set[str] = set()
+    for criterion, tally in tallies:
+        held = claims_checked(tally)
+        if held:
+            checked.add(criterion)
+        elif held is None and tally.by_judge:
+            unrecorded.add(criterion)
+    return frozenset(unrecorded - checked)
 
 
 def claim_readings(
@@ -492,7 +552,8 @@ def claim_readings(
     one with no asserted specific claim, or whose ground step was lost (:attr:`ClaimTally.ground_loss`), no grounded
     share. A cell whose documents were declared and are none (the
     candidate was given or fetched nothing) reads a grounded share of 0 when it asserts a specific claim: it stated
-    specifics with no source, which is what the reading ranks.
+    specifics with no source, which is what the reading ranks. A cell nothing could check for truth
+    (:attr:`ClaimTally.truth_sourced` False) carries no reading of what the truth step found, false claims above all.
 
     :param criterion: The criterion's name, which every reading name starts with.
     :param outcome: The cell's tally under it (:attr:`EvalResult.claim_tallies`), or why the cell lost it
@@ -568,7 +629,12 @@ def claim_readings(
         "ground_lost": (0.0 if tally.ground_loss is None else 1.0) if grounded else None,
         "lost": 0.0,
     }
-    readings = {f"{criterion}_{suffix}": float(value) for suffix, value in values.items() if value is not None}
+    unchecked = _FOUND_BY_TRUTH if tally.truth_sourced is False else frozenset[str]()
+    readings = {
+        f"{criterion}_{suffix}": float(value)
+        for suffix, value in values.items()
+        if value is not None and suffix not in unchecked
+    }
     return {**readings, **{name: value for name, value in tally.derived.items() if name not in readings}}
 
 
@@ -677,6 +743,11 @@ CLAIM_SILENT_OUTCOME: Final = "claim_silent"
 #: without a word.
 CLAIM_UNREAD_OUTCOME: Final = "claim_unread"
 
+#: The ``outcome`` a projected row of a ranked truth reading carries where nothing is on record as able to check the
+#: cell's claims (:func:`claims_checked`): no value and no loss, counted apart so 0 false claims is never read where
+#: none was looked for.
+CLAIM_UNCHECKED_OUTCOME: Final = "claim_unchecked"
+
 #: What each reading's claims rest on, as a calibration question names it (``<criterion>.<question>``): the
 #: groundedness readings on whether the documents shown support a claim, the counts of claims on whether the judge's
 #: claim is one, every other on whether a claim is true.
@@ -710,7 +781,12 @@ def ranked_claim_reading_names(criterion: str, *, grounded: bool) -> tuple[str, 
 
 
 def projected_claim_readings(
-    criterion: str, outcome: ClaimTally | ClaimLoss, *, grounded: bool, derived_ranked: Collection[str] = ()
+    criterion: str,
+    outcome: ClaimTally | ClaimLoss,
+    *,
+    grounded: bool,
+    derived_ranked: Collection[str] = (),
+    never_checked: bool = False,
 ) -> list[tuple[str, float | None, str | None]]:
     """One cell's rows under one criterion, as the score projection emits them: ``(reading, value, outcome)``, the
     outcome None where the row takes the cell's own.
@@ -719,7 +795,8 @@ def projected_claim_readings(
     lost is a null row whose outcome says so, so each arm counts what it lost: every ranked reading where the criterion
     lost the cell (:data:`CLAIM_LOST_OUTCOME`), the ranked groundedness readings alone where only its ground step was, and every ranked
     reading, under :data:`CLAIM_PENDING_OUTCOME`, while the tally waits on its trace, which is no loss; and every ranked
-    reading, under :data:`CLAIM_SILENT_OUTCOME`, where the candidate said nothing, which is no loss either.
+    reading, under :data:`CLAIM_SILENT_OUTCOME`, where the candidate said nothing, which is no loss either; and the
+    ranked truth readings, under :data:`CLAIM_UNCHECKED_OUTCOME`, where nothing could check the cell's claims.
 
     :param criterion: The criterion's name.
     :param outcome: The cell's tally under it, or why it lost it.
@@ -728,6 +805,8 @@ def projected_claim_readings(
     :param derived_ranked: The readings the host derives from the criterion that rank, which a lost or pending cell
         counts as the criterion's own ranked readings are counted, and a cell its reader could not read counts under
         :data:`CLAIM_UNREAD_OUTCOME`; a ground or web step's loss never touches them.
+    :param never_checked: Whether nothing in the cells read with this one shows its criterion's claims were ever checked
+        (:func:`criteria_never_checked`): a cell that does not record it reads as one nothing could check.
     :return: The rows, valued ones first.
     """
     rows: list[tuple[str, float | None, str | None]] = [
@@ -745,6 +824,14 @@ def projected_claim_readings(
             for name in (*ranked_claim_reading_names(criterion, grounded=outcome.grounded), *sorted(derived_ranked))
         ]
     else:
+        if outcome.truth_sourced is False or (never_checked and claims_checked(outcome) is None):
+            found = {f"{criterion}_{suffix}" for suffix in _FOUND_BY_TRUTH}
+            rows = [row for row in rows if row[0] not in found]
+            rows += [
+                (f"{criterion}_{suffix}", None, CLAIM_UNCHECKED_OUTCOME)
+                for suffix in _READINGS
+                if suffix in _RANKED and suffix in _FOUND_BY_TRUTH
+            ]
         if outcome.grounded and outcome.ground_loss is not None:
             rows += [
                 (f"{criterion}_{suffix}", None, CLAIM_LOST_OUTCOME)
@@ -974,6 +1061,8 @@ def claim_tally(
     - **Replayed web checks**: the tally carries the grade's ``web_replayed``, so a page can say its web verdicts read
       a recording, never a live search; and its ``web_stored``, so a re-grade's web readings over the checks its cell
       stored pool apart from a live search's (:func:`~threetears.evals.kernel.scoring.claim_definitions`).
+    - **Whether anything could check the claims for truth**: the tally carries the grade's ``truth_sourced``, so a cell
+      nothing could check has no false-claims reading (:func:`claim_readings`).
     - **The web budget's reach per unit** (``web_units``): for each unit holding a claim the judge nominated for the
       web step, its nominated claims that restate nothing and how many were checked, read off each claim's unit as the
       cut places it, the claims outside every unit under None. A cell that nominated nothing, or whose criterion has no
@@ -1092,6 +1181,7 @@ def claim_tally(
         web_loss=grade.web_loss,
         web_replayed=grade.web_replayed,
         web_stored=grade.web_stored,
+        truth_sourced=grade.truth_sourced,
         # Provenance: whether the engine dropped the cell's text maps at the trace's cap. No count reads it.
         maps_dropped=evidence.maps_dropped,
         asserted_true=true,

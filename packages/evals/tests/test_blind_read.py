@@ -551,13 +551,8 @@ def test_closing_gives_person_ratings_that_name_the_read_agreement_with_a_tier_a
     assert (standing.sample, standing.answered) == ("random", 24)
     (stored,) = report.agreement
     (reading,) = closed.agreement
-    assert reading.counts == stored, "the close's reading is the stored counts, with what the print reads beside them"
-    assert (reading.dim, reading.anchor, reading.decides, reading.anchor_names) == (
-        GROUNDED.name,
-        "person",
-        True,
-        ["owner"],
-    )
+    assert reading.counts == stored, "the close's reading is the stored counts"
+    assert (reading.dim, reading.anchor, reading.anchor_names) == (GROUNDED.name, "person", ["owner"])
     assert (reading.pairs, reading.results, reading.cases, reading.blind_pairs, reading.random_pairs) == (
         48,
         48,
@@ -565,8 +560,6 @@ def test_closing_gives_person_ratings_that_name_the_read_agreement_with_a_tier_a
         48,
         48,
     )
-    assert reading.kappa == pytest.approx(1.0) and reading.exact_agreement == 1.0
-    assert (reading.tier_before, reading.tier, reading.calibration) == ("undetermined", "calibrated", "met")
     table = reading.table
     assert (table.scores, table.counts) == ([0, 1], [[8, 0], [0, 40]]), (
         "fail and pass, the reader down, the judge across"
@@ -604,8 +597,7 @@ def test_a_judge_that_passes_everything_is_shown_by_the_table_where_kappa_says_n
     answers = [_answer(read, n, scores={"v1": int(n not in (2, 9, 20))}) for n in range(30)]
     closed = close_blind_read(_with(read, answers), results)
     (reading,) = closed.agreement
-    assert reading.exact_agreement == pytest.approx(27 / 30) and reading.kappa == pytest.approx(0.0)
-    assert reading.tier != "calibrated"
+    assert core.agreed_pairs(reading.table) == 27
     cells = core.pass_fail_counts(reading.table)
     assert cells is not None and (cells.reader_fail_judge_pass, cells.both_fail) == (3, 0), "caught 0 of 3"
     assert core.single_verdicts(reading.table) == (None, 1), "the judge gave every answer one verdict: pass"
@@ -613,7 +605,7 @@ def test_a_judge_that_passes_everything_is_shown_by_the_table_where_kappa_says_n
     assert lines[0] == "judge: 30 of 30 cases read blind by owner, in the drawn order (a random sample)"
     # #1208: counts, the catch rate and the false-fail rate with exact intervals, and the one verdict the judge gave.
     assert lines[1].endswith(
-        "30 results from 30 cases: the judge caught 0 of the 3 the reader failed (exact 95% interval 0 to "
+        "agreed on 27 of 30 results from 30 cases; the judge caught 0 of the 3 the reader failed (exact 95% interval 0 to "
         "71%); the judge failed 0 of the 27 the reader passed (exact 95% interval 0 to 13%); the judge gave every "
         "answer one verdict, pass"
     )
@@ -998,8 +990,8 @@ def test_a_1_5_criterion_stores_its_full_rating_cross_table() -> None:
     # The console's 1-5 line: why neither rate exists, in the owner's words, then the agreed count and the cross-table.
     lines = judge_lines(closed, labels_name="labels.csv", labels_there=True)
     assert lines[1] == (
-        "  answer tone (judged)  10 results from 10 cases: a 1-5 criterion has no fixed pass, so no catch rate: the "
-        "table counts every pair; the same score on 2 of 10; by the reader's score, the judge's 1 to 5: 1: 0 0 0 0 0; "
+        "  answer tone (judged)  agreed on 2 of 10 results from 10 cases; a 1-5 criterion has no fixed pass, so no catch rate: the "
+        "table counts every pair; by the reader's score, the judge's 1 to 5: 1: 0 0 0 0 0; "
         "2: 2 0 0 0 0; 3: 0 2 0 0 0; 4: 0 0 2 0 0; 5: 0 0 0 2 2"
     )
 
@@ -1073,12 +1065,7 @@ def test_a_reference_reviewer_is_read_apart_and_its_ratings_are_never_a_person_s
     (stored,) = report.agreement
     assert stored.served_model == f"{reviewer}-0613", "a model's reading names the model that served it"
     (reading,) = closed.agreement
-    assert (reading.anchor, reading.anchor_names, reading.decides, reading.tier) == (
-        "model",
-        [reviewer],
-        True,
-        "calibrated",
-    )
+    assert (reading.anchor, reading.anchor_names) == ("model", [reviewer])
     assert not reading.shares_family and report.reviewer_checks == [] and report.not_checked == {}
     (preference,) = report.preferences
     assert (preference.anchor, preference.anchor_names) == ("model", [reviewer])
@@ -1092,7 +1079,7 @@ def test_a_reference_reviewer_is_read_apart_and_its_ratings_are_never_a_person_s
     assert lines[1] == f"  checked against a model ({reviewer}), not yet against people:"
     # A pair read: two results of each case, so the exact intervals' independence is said not to hold.
     assert lines[2].endswith(
-        "48 results from 24 cases: the judge caught 8 of the 8 the model failed (exact 95% interval 63 to "
+        "agreed on 48 of 48 results from 24 cases; the judge caught 8 of the 8 the model failed (exact 95% interval 63 to "
         "100%); the judge failed 0 of the 40 the model passed (exact 95% interval 0 to 9%); the intervals count "
         "each answer as independent, which answers on one case are not"
     )
@@ -1168,7 +1155,7 @@ def test_a_model_whose_served_model_is_not_recorded_on_every_answer_is_not_a_che
     assert blank.not_checked == {"other/reviewer-9": [core.REFUSED_UNRECORDED.format(side="the judge's scores")]}
 
 
-def test_a_person_s_reading_decides_once_it_is_decided_and_the_anchor_is_measured_against_people() -> None:
+def test_a_person_s_reading_and_a_model_s_are_never_pooled_and_the_model_is_measured_against_people() -> None:
     fails = frozenset({0, 3, 5, 8, 11, 14, 17, 20})
     results, evidence = _campaign(24, judge_fails=fails)
     read = _draw(results, evidence)
@@ -1178,12 +1165,10 @@ def test_a_person_s_reading_decides_once_it_is_decided_and_the_anchor_is_measure
         return {"v1": int(int(read.items[n].case_id[-3:]) not in fails)}
 
     reference = [_reference(read, n, reviewer, scores=scores(n)) for n in range(24)]
-    # Three person labels decide nothing: the reference tier stands, the person reading beside it.
+    # A few person labels beside a whole model read: two readings, side by side, and neither decides over the other.
     few = close_blind_read(_with(read, [*reference, *(_answer(read, n, scores=scores(n)) for n in range(3))]), results)
     assert few.read.report is not None
     by_anchor = {reading.anchor: reading for reading in few.agreement}
-    assert (by_anchor["person"].calibration, by_anchor["person"].decides) == ("insufficient", False)
-    assert (by_anchor["model"].tier, by_anchor["model"].decides) == ("calibrated", True)
     # The two are never pooled: each reading counts its own rater's pairs alone.
     assert (by_anchor["person"].pairs, by_anchor["model"].pairs) == (6, 48)
     (check,) = few.read.report.reviewer_checks
@@ -1197,15 +1182,14 @@ def test_a_person_s_reading_decides_once_it_is_decided_and_the_anchor_is_measure
     lines = judge_lines(few, labels_name="labels.csv", labels_there=True)
     assert f"  beside it, checked against a model ({reviewer}):" in lines
     assert any(
-        line.startswith(f"    {reviewer} against people on answer grounded (judged): 6 outputs") for line in lines
+        line.startswith(f"    {reviewer} against people on answer grounded (judged): agreed on 6 of 6 outputs; ")
+        for line in lines
     )
-    # A whole person read decides it, whatever the reference says.
     full = close_blind_read(
         _with(read, [*reference, *(_answer(read, n, scores=scores(n)) for n in range(24))]), results
     )
     assert full.read.report is not None
-    decided = {reading.anchor: reading.decides for reading in full.agreement}
-    assert decided == {"person": True, "model": False}
+    assert [(reading.anchor, reading.pairs) for reading in full.agreement] == [("person", 48), ("model", 48)]
     assert {p.anchor for p in full.read.report.preferences} == {"person", "model"}
 
 
@@ -1247,8 +1231,9 @@ def test_a_reviewer_s_answers_two_served_models_gave_are_read_apart_and_never_po
     ]
     for heading, cases in zip(headings, ("0 to 11", "12 to 23"), strict=True):
         block = lines[lines.index(heading) + 1 : lines.index(heading) + 3]
-        assert block[0].startswith("    answer grounded (judged)  24 results from 12 cases: "), cases
-        assert block[1].startswith(f"    {reviewer} against people on answer grounded (judged): 24 outputs: "), cases
+        assert " of 24 results from 12 cases; " in block[0], cases
+        assert block[1].startswith(f"    {reviewer} against people on answer grounded (judged): agreed on "), cases
+        assert " of 24 outputs; " in block[1], cases
     served = [line for line in lines if line.startswith("    answer grounded (judged)")]
     assert len(served) == len(set(served)) == 2, "the two served models' readings differ and each is printed once"
 
@@ -1866,7 +1851,6 @@ def test_the_pure_core_imports_no_page_form_or_quick_path_module() -> None:
     assert engine == {
         "threetears.evals.analysis.agreement",
         "threetears.evals.analysis.stats",
-        "threetears.evals.kernel.evidence_tiers",
         # The one place what a unit's judge read is made, which a read over units shows.
         "threetears.evals.kernel.unit_rubric",
         "threetears.evals.schema.blind_read",

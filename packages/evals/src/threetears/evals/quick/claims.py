@@ -91,8 +91,8 @@ settings it was built with.
 
 **Nothing to check against is refused.** With no ``case_documents``, no ``search`` and no ``grounded_in``, every
 reading would read 0 whatever the answers say. With ``grounded_in="run"`` alone (a retrieval answer graded on its
-own sources), the grounded share reads what the answers say and nothing decides truth: the result says its false
-claims were not checked.
+own sources), the grounded share reads what the answers say and nothing decides truth: the result carries no figure for
+its false claims, and says they were not checked.
 """
 
 from __future__ import annotations
@@ -320,9 +320,6 @@ class Claims:
             )
         self.unit = unit
         self.search = search
-        #: Whether anything decides a claim's truth: the case's documents or the web. Without either, only the
-        #: grounded share reads what the answers say.
-        self.checks_truth = case_documents is not None or search is not None
         self._segments = segments
         self._case_documents = case_documents
         self._session = session
@@ -603,18 +600,6 @@ def claim_cell(arm: str, case: str, result: EvalResult, trace: EvalTrace | None,
     )
 
 
-def unchecked_truth(criterion: str) -> str:
-    """What a result says of a criterion that nothing decided the truth of: its false claims were not checked.
-
-    :param criterion: The criterion's stored name.
-    :return: The sentence.
-    """
-    return (
-        f"False claims on {criterion} were not checked: no case evidence or web search decides a claim's truth, so "
-        "they read 0 whatever the answers say; its grounded share reads what the answers say."
-    )
-
-
 def _derived(criterion: str, key: object, given: object) -> tuple[MetricDescriptor, ClaimReading]:
     """One reading of your own as the measure the host declares, beside its declaration.
 
@@ -805,4 +790,4 @@ def _cut_bytes(text: str, room: int) -> str:
     return kept if kept.strip() else text[:1]
 
 
-__all__ = ["ClaimCell", "ClaimReading", "Claims", "claim_cell", "unchecked_truth"]
+__all__ = ["ClaimCell", "ClaimReading", "Claims", "claim_cell"]

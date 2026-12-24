@@ -21,8 +21,8 @@ slice's failed trials (aspect, arm and stratum: every trial its pass rule failed
 ``failed`` counts them), so a page can say how many trials failed beside the examples it shows; each example's case
 input and every judged dimension's reason (``Example.reasons``), where an example's ``reason`` is the primary
 dimension's alone; and, for each two aspects, the cases both ran and those only one ran, by stored case id. A tally is
-left out where the bundle's trials cannot give it whole: an aspect the bundle capped before every failure was kept, a
-pair of aspects either of which left trials out. Left out reads as not counted, never as none. Each aspect also states
+read over every trial of every case, whether the bundle holds its row or not, and left out where the bundle does not say
+how each ended. Left out reads as not counted, never as none. Each aspect also states
 how a trial on it passes (``Aspect.pass_rule``, with ``graded_by`` and ``description`` read from it), and each contrast
 what its test counted, copied off its comparison: the cases each side read, whether it paired them and the arms'
 correlation across them, so an analyst can say "paired over 60 cases". An uncounted input (the retired report planner's)
@@ -79,6 +79,7 @@ from threetears.evals.analysis.bundle.schema import (
     TrialRow,
 )
 from threetears.evals.analysis.bundle.measures import JUDGED_HOST_DROP
+from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial, holds_every_failure
 from threetears.evals.analysis.campaign_bundle import KIND_MEANS, CampaignBundle
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.aa_check import check_reading
@@ -1317,16 +1318,19 @@ class _Builder:
 
     def failed_trials(self) -> list[FailedTrials]:
         """Each slice's failed trials, every trial its pass rule failed for any cause, as the scoreboard's ``failed``
-        counts them, on every aspect whose trials the bundle holds every failure of (:func:`_holds_every_failure`); a
-        slice of an aspect it does not is left out, so it reads as not counted."""
+        counts them, over every trial of every case
+        (:func:`~threetears.evals.analysis.bundle.trials.case_outcomes`); a slice of an aspect whose bundle does not
+        say how each ended is left out, so it reads as not counted."""
         arms = {arm.id: index for index, arm in enumerate(self.arms())}
         counts: dict[tuple[str, str, str | None], int] = {}
         for aspect in self.ordered:
-            if not _holds_every_failure(aspect):
+            if not (counts_every_trial(aspect) or holds_every_failure(aspect)):
                 continue
-            for trial in aspect.trials:
-                key = (aspect.aspect, self.arm(trial.arm), trial.stratum)
-                counts[key] = counts.get(key, 0) + int(trial.state == "failed")
+            for case in case_outcomes(aspect):
+                for board, ended in zip(aspect.scoreboard, case.arms, strict=True):
+                    if ended:
+                        key = (aspect.aspect, self.arm(board.variant_key), case.stratum)
+                        counts[key] = counts.get(key, 0) + sum(state == "failed" for state, _ in ended)
         place = {aspect.aspect: index for index, aspect in enumerate(self.ordered)}
         ordered = sorted(counts, key=lambda key: (place[key[0]], arms.get(key[1], len(arms)), key[1], key[2] or ""))
         return [
@@ -1336,11 +1340,11 @@ class _Builder:
 
     def case_overlap(self) -> list[CaseOverlap]:
         """For each two aspects, in the input's aspect order, the distinct cases both ran and those only one ran, by
-        stored case id; a pair either of whose aspects left trials out of the bundle is left out, since a case all
-        of whose trials were left out is missing from its set."""
+        stored case id; a pair either of whose aspects does not say how every trial ended is left out, since a case
+        all of whose trials its bundle left out is missing from its set."""
         aspects = self.bundle.aspects
-        cases = {aspect.aspect: {trial.case_id for trial in aspect.trials} for aspect in aspects}
-        whole = [aspect.aspect for aspect in aspects if aspect.trials_omitted == 0]
+        cases = {aspect.aspect: {case.case_id for case in case_outcomes(aspect)} for aspect in aspects}
+        whole = [aspect.aspect for aspect in aspects if counts_every_trial(aspect)]
         return [
             CaseOverlap(
                 aspects=(first, second),
@@ -1675,8 +1679,8 @@ def _of_units(aspect: AnalysisContextBundle, tier: JudgeEvidenceTier) -> bool:
 
 
 def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str, Any]:
-    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, past the
-    web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
+    """A claim reading's criterion and its arms' cells lost, pending, unread by the host's reader, silent, with
+    nothing able to check their claims, past the web budget, lost to a failed web step and read from a recorded web, by arm label, each where any arm has one; and
     on a grounded share each arm's bracket, where it has one."""
 
     def by_arm(count: Callable[[JudgedArm], int]) -> dict[str, int]:
@@ -1692,6 +1696,8 @@ def _claim_counts(measure: JudgedMeasure, arm: Callable[[str], str]) -> dict[str
         "pending": by_arm(lambda held: held.n_claim_pending),
         "unread": by_arm(lambda held: held.n_claim_unread),
         "silent": by_arm(lambda held: held.n_claim_silent),
+        "unchecked": by_arm(lambda held: held.n_claim_unchecked),
+        "dropped": by_arm(lambda held: held.n_claims_dropped),
         "web_skipped": by_arm(lambda held: held.n_web_skipped),
         "web_unstored": by_arm(lambda held: held.n_web_unstored),
         "web_lost": by_arm(lambda held: held.n_web_lost),
@@ -1855,13 +1861,6 @@ def _in_example_pool(trial: TrialRow, primary: str | None) -> bool:
     if primary is not None:
         return trial.judged.get(primary) == 0
     return trial.state == "failed"
-
-
-def _holds_every_failure(aspect: AnalysisContextBundle) -> bool:
-    """Whether an aspect's trials hold every trial its run failed. None was left out of the bundle; or the cap, which
-    keeps every failed and lost trial before any that passed, kept one that passed, so only passed trials were left
-    out."""
-    return aspect.trials_omitted == 0 or any(trial.state == "passed" for trial in aspect.trials)
 
 
 def _started(text: str, chars: int) -> str:

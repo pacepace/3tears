@@ -109,18 +109,91 @@ print(design.shape, [arm.moved for arm in design.contrasts])  # one_factor_at_a_
 measures it on one or more **aspects**: an aspect is one template, the runs gathered on it, the margin a candidate
 may fall below the control by there, and the design those runs were gathered under. A decision that rests on two
 behaviours (routing and the replies, say) is one campaign of two aspects, not two campaigns. Call `create_campaign`
-(the `campaign_create` action takes the same fields) with the `question`, the `arms` (name the control by one of
-its runs with `from_run_ids`, so you never type a digest; a candidate nobody names is read off the runs) and the
-`aspects`, each with its runs, a `margin` and a `design`. A campaign you create without a design is one you say is
+(the `campaign_create` action takes the same fields, the arms as `campaign_arms`) with the `question`, the `arms`
+and the `aspects`, each with a `margin` and a `design`. A campaign you create without a design is one you say is
 exploratory (`exploratory=True`); creating one that says neither is refused, so no campaign is exploratory by
 accident. A design that names an axis your host cannot vary, or a bar looser than the registered one, is refused
-when the campaign is created. Create it before you launch, with no runs, then add each run to its aspect with
-`add_runs_to_campaign` (the `campaign_runs_add` action; a run goes to the aspect of the template it ran, or the one
-you name). This declares the runs above by hand:
+when the campaign is created.
+
+**Declare it before any run exists: declare, launch, join.** A control and a margin you name before the first result
+are a planned test; named after it, they are reported as set late. An arm with no run yet is named by its
+`coordinates`: one declared level of every axis your designs declare. Here a ferry company asks whether a reworded
+assistant answers timetable questions as well as today's:
 
 ```python
-from threetears.evals.analysis import create_campaign
+from threetears.evals.analysis import add_runs_to_campaign, create_campaign
 
+SAILINGS = [
+    {"asked": "First boat on Sunday?", "sails": "09:15"},
+    {"asked": "Last boat on Sunday?", "sails": "18:40"},
+    {"asked": "First boat on Monday?", "sails": "06:30"},
+    {"asked": "Last boat on Monday?", "sails": "21:10"},
+]
+
+def assistant(wording):  # an offline stand-in for a model call under each wording
+    async def answer(case):
+        return "09:15" if wording == "today" and case["asked"] == "First boat on Monday?" else case["sails"]
+    return answer
+
+ferries = Eval(SAILINGS, {"today": assistant("today"), "reworded": assistant("reworded")}, ["sails"], k=3, name="ferries")
+ferry_host = ferries.host(":memory:")
+
+# 1. Declare: the question, both arms by their levels, and the margin. No run exists.
+planned = await run_blocking(
+    ferry_host.blocking_executor,
+    create_campaign,
+    ferry_host.storage,
+    {
+        "name": "sailing times", "subject_id": "ferries", "behavior": "timetable",
+        "question": "Does the reworded assistant give sailing times as well as today's?",
+        "arms": [
+            {"label": "today's wording", "role": "control", "coordinates": {"candidate": "today"}},
+            {"label": "reworded", "coordinates": {"candidate": "reworded"}},
+        ],
+        "aspects": [
+            {
+                "label": "times", "margin": 5.0,
+                "design": {
+                    "axes": [{"axis_id": "candidate", "values": [
+                        {"content": "today", "display": "today"}, {"content": "reworded", "display": "reworded"},
+                    ]}],
+                    "held_fixed": {"stimulus": "controlled", "apparatus": "commissioned"},
+                },
+            }
+        ],
+    },
+    scope_id="ferries", created_by="you", profile=ferry_host.profile,
+)
+# 2. Launch the arms.
+sailed = await ferries.run(host=ferry_host, scope="ferries")
+# 3. Join each run: it goes to the arm at its levels.
+planned = await run_blocking(
+    ferry_host.blocking_executor,
+    add_runs_to_campaign,
+    ferry_host.storage, planned.id, "ferries", [arm.run_id for arm in sailed.arms.values()],
+    profile=ferry_host.profile,
+)
+print([(arm.label, arm.role) for arm in planned.arms])  # [("today's wording", 'control'), ('reworded', 'candidate')]
+```
+
+- **The first run fixes the arm's stack.** Every lever it ran with is then the arm's, prompts and settings you did
+  not declare included. A later run at the same levels that differs in any of them is refused, naming the lever, since
+  pooling the two would read two contestants as one.
+- **A run at no declared arm is refused**, naming the arms you declared. Nothing in that call is attached.
+- **A run launched wrong** can be taken out (the `campaign_runs_remove` action) before it
+  holds a result, and the next run fixes the stack instead. Once a result could be seen, the stack stays.
+- **An arm no run joins** is named on the page as declared and not measured. If it is the control, its margin and
+  floors wait, and the page says so.
+- **An A/A check** (one arm set up twice, to test the rig) is declared the same way: add an arm at the control's levels
+  with `"replicate": 2` in its `coordinates`, and launch it with `replicate: 2`.
+- **While no run has joined you can still change your mind**: `update_campaign` replaces the `arms` whole, dated then.
+
+**Over runs you already have, name an arm by one of them** with `from_run_ids`: the server reads its stack, so you
+never type a digest, and a candidate nobody names is read off the runs. The control and margin are then dated after
+those runs' results, and the page says so. A run joins the aspect of the template it ran, or the one you name. This
+declares the triage runs above by hand:
+
+```python
 runs = {arm: summary.run_id for arm, summary in comparison.arms.items()}
 levels = [{"content": arm, "display": arm} for arm in runs]
 campaign = await run_blocking(  # a store write, so it runs off the event loop too
@@ -150,7 +223,7 @@ campaign = await run_blocking(  # a store write, so it runs off the event loop t
 | Field | What it does | Needed for |
 |---|---|---|
 | `question` | The one thing the campaign asks of its arms, in your words: what would make a candidate the one to adopt. Empty, it asks nothing, and every reading is [exploratory](reading-reports.md#readings-no-question-asked-about-exploratory) though a design is declared. | a confirmatory answer |
-| `arms` | `{label, role, from_run_ids, short_name?, reference?}` each, the control (or an exploratory campaign's reference) first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys, naming each. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
+| `arms` | `{label, role, short_name?, reference?}` each, with `coordinates` (one level of every declared axis, before any run) or `from_run_ids` (runs it already ran), the control (or an exploratory campaign's reference) first. The server reads each arm's variant key from its runs and refuses runs of one arm that carry two keys. The arms decide the [kind](concepts.md#campaign-kind): one arm is a measurement, several with no control a choice (every pair read both ways), a control and candidates a change. | A/B, single changes, grid |
 | `aspects[].margin` | How far, in points of the pass rate, a candidate may fall below the control on this aspect before it is shown worse. Optional, and never assumed: a question with one is a non-inferiority question, and a question with none a superiority question, its drop read against zero; with no control a margin is refused, and the remedy is an absolute bar. | a change |
 | `aspects[].design.axes` (required) | The levers and levels you meant to compare. Each declared axis gets a row in `bundle.coverage`, `unswept` if it held one level; compare the row's `levels` with yours. | every declared aspect |
 | `aspects[].design.held_fixed` (required) | Whether the cases held the stimulus fixed, and whether the rig was commissioned or found. | every declared aspect |
@@ -172,7 +245,7 @@ fixed it in good faith, and every page saying the aspect's readings names it onc
 runs ran, or when the campaign holding them was declared, never counts: a run whose measurement context is unchanged
 reads exactly like a fresh one, and rerunning it to make it count only buys the same reading again. The declaration
 is frozen once any aspect holds a run: `update_campaign` (the `campaign_update` action) refuses `question`,
-`aspects` and `floors` in any form from then on, and names a control only while none is. To amend a question after
+`aspects`, `arms` and `floors` in any form from then on, and names a control only while none is. To amend a question after
 the runs, create a new campaign that adopts the aspects it keeps (`aspects_from`): each adopted aspect keeps its
 times, so it reads as the campaign declared before the runs did, and whatever the new campaign adds (a margin, a
 floor, an arm) is dated now and named on the page where it came after its readings. A host that adopts the quick

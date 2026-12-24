@@ -29,7 +29,7 @@ module holds the entry points, lays the screens out in order, and names what hos
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
-from typing import Literal, NamedTuple
+from typing import Any, Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, refuse_a_bundle_of_another_shape
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
@@ -235,14 +235,33 @@ def analysis_campaign_bundle(analysis: EvalAnalysis) -> CampaignBundle:
     :raises RefusedInput: The analysis was written over a bundle of another shape, refused before any aspect's bundle
         is read.
     """
-    what = f"analysis {analysis.id}"
-    remedy = "generate the analysis again (analysis_generate), which assembles the campaign's evidence as it stands"
-    # Every aspect's stored shape is checked before any is read: reading one is the costly half, and an analysis
-    # whose later aspect no longer reads is refused without paying for the earlier ones.
-    for held in analysis.aspects:
-        refuse_a_bundle_of_another_shape(held.bundle, what=what, remedy=remedy)
+    # Every stored shape is checked before any bundle is read: reading one is the costly half, and an analysis whose
+    # later aspect no longer reads is refused without paying for the earlier ones.
+    refuse_an_analysis_of_another_shape(
+        analysis.id, bundles=[held.bundle for held in analysis.aspects], frame=analysis.campaign_bundle
+    )
     bundles = [AnalysisContextBundle.from_dict(dict(held.bundle)) for held in analysis.aspects]
-    return CampaignBundle.from_frame(analysis.campaign_bundle, bundles, what=what)
+    return CampaignBundle.from_frame(analysis.campaign_bundle, bundles, what=f"analysis {analysis.id}")
+
+
+def refuse_an_analysis_of_another_shape(
+    analysis_id: str, *, bundles: Sequence[Mapping[str, Any]], frame: Mapping[str, Any]
+) -> None:
+    """Refuse an analysis whose frozen evidence is of a shape this build does not read, in the reader's words.
+
+    Only each stored bundle's ``schema_version``, and whether the frame holds ``readings``, are read, so a listing that
+    keeps those alone is refused as the whole evidence would be.
+
+    :param analysis_id: The analysis, as the refusal names it.
+    :param bundles: Each aspect's stored bundle, in order.
+    :param frame: The stored campaign bundle's frame.
+    :raises RefusedInput: One of them is of another shape; the remedy is to generate the analysis again.
+    """
+    what = f"analysis {analysis_id}"
+    remedy = "generate the analysis again (analysis_generate), which assembles the campaign's evidence as it stands"
+    for bundle in bundles:
+        refuse_a_bundle_of_another_shape(bundle, what=what, remedy=remedy)
+    CampaignBundle.refuse_another_shape(frame, what=what, remedy="generate the analysis again (analysis_generate)")
 
 
 class AnalysisLead(NamedTuple):

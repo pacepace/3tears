@@ -113,8 +113,8 @@ from threetears.evals.analysis.report.verdict import (
     not_graded_words,
     passed_clause,
 )
-from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
-from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition
+from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
@@ -325,6 +325,8 @@ def row_figures(
     words: RateWords = PASS_WORDS,
     luck: ChangeLuck | None = None,
     brief: bool = False,
+    bundle: AnalysisContextBundle | None = None,
+    control_key: str | None = None,
 ) -> str:
     """The figures a row's reading rests on, as sentences the lead says after its decision, each arm the subject and
     each figure as the matrix's fold prints it: what each arm passed of its trials, then what the interval the row was
@@ -340,19 +342,25 @@ def row_figures(
         interval; None where it holds none.
     :param brief: Whether the counts and the interval are left to the matrix under the lead, as on a page of several
         aspects, whose lead already says a sentence a row.
+    :param bundle: The aspect's evidence: a count over an arm's graded trials names them so where some were not
+        graded, and the lead says how many in a sentence after these
+        (:func:`~threetears.evals.analysis.report.verdict.ungraded_sentences`).
+    :param control_key: The control's variant key in it.
     :return: The sentences.
     """
     unit = "trials" if row.control_trials != row.control_cases or row.arm_trials != row.arm_cases else "cases"
     verb = words.verb
+    control_lost = control_key is not None and bool(_ungraded(bundle, control_key))
+    arm_lost = bool(_ungraded(bundle, row.arm))
     if row.control_trials == row.arm_trials:
         said = [
-            f"Of {row.control_trials} {unit} each, {control} {verb} {row.control_passed} and {row.arm_label} "
-            f"{row.arm_passed}."
+            f"Of {row.control_trials} {'graded ' if control_lost or arm_lost else ''}{unit} each, {control} {verb} "
+            f"{row.control_passed} and {row.arm_label} {row.arm_passed}."
         ]
     else:
         said = [
-            f"Of {row.control_trials} {unit}, {control} {verb} {row.control_passed}.",
-            f"Of {row.arm_trials}, {row.arm_label} {verb} {row.arm_passed}.",
+            f"Of {row.control_trials} {'graded ' if control_lost else ''}{unit}, {control} {verb} {row.control_passed}.",
+            f"Of {row.arm_trials}{' graded' if arm_lost else ''}, {row.arm_label} {verb} {row.arm_passed}.",
         ]
     likely = luck.range if luck is not None and row.margin is None else None
     interval = likely or _shown_interval(row)[0]
@@ -452,21 +460,43 @@ def _reading_words(row: AspectReading, words: str) -> str:
     return words if row.confirmatory else f"{words}, a lead"
 
 
-def _counted(passed: int, trials: int, cases: int) -> str:
+def _ungraded(bundle: AnalysisContextBundle | None, arm: str, *, measured: int | None = None) -> str:
+    """The words for an arm's trials nothing graded on an aspect, which every count over its graded trials carries
+    beside it (:func:`~threetears.evals.analysis.report.verdict.not_graded_words`, off its one
+    :class:`~threetears.evals.analysis.bundle.trials.PassCount`); empty where every one was graded, or the arm's cells
+    are kept apart, so it has no one count.
+
+    :param bundle: The aspect's evidence.
+    :param arm: The arm's variant key.
+    :param measured: For a rate other than the pass rate, how many trials carry it: a trial lost to one grader can
+        carry another's reading, so no more than the trials without it are said not graded.
+    :return: The words, or empty.
+    """
+    board = next((board for board in bundle.scoreboard if board.variant_key == arm), None) if bundle else None
+    if bundle is None or board is None or unread_arms(bundle.cells, arm):
+        return ""
+    count = pass_count(bundle, board)
+    return not_graded_words(count, count.ungraded if measured is None else min(count.ungraded, count.ran - measured))
+
+
+def _counted(bundle: AnalysisContextBundle | None, arm: str, passed: int, trials: int, cases: int) -> str:
     """An arm's passes as a table states them: of its trials, which are named as trials where they are not its cases,
-    so a count over repeats never reads as one over cases."""
-    return f"{passed} of {trials}" if trials == cases else f"{passed} of {trials} trials"
+    so a count over repeats never reads as one over cases; where nothing graded some, of its graded ones, with those
+    beside it (:func:`_ungraded`: ``7 of 7 graded, 3 not graded``)."""
+    ungraded = _ungraded(bundle, arm)
+    count = f"{passed} of {trials}{' graded' if ungraded else ''}{'' if trials == cases else ' trials'}"
+    return f"{count}, {ungraded}" if ungraded else count
 
 
 def _rate_count(passed: int, trials: int, cases: int, *, ungraded: str = "") -> str:
     """The count a matrix's rate is computed over, beside it: ``40 of 40 trials, 20 cases``, or ``20 of 20 cases``
     where each case ran once. Where ``ungraded`` words trials nothing graded, the count names its population as the
-    graded ones (``7 of 7 graded, 3 not graded``, ``40 of 40 trials graded, 20 cases, 6 trials not graded``)."""
+    graded ones (``7 of 7 graded, 3 not graded``, ``40 of 40 graded trials, 20 cases, 6 trials not graded``)."""
     if not ungraded:
         return f"{passed} of {trials} cases" if trials == cases else f"{passed} of {trials} trials, {cases} cases"
     if trials == cases:
         return f"{passed} of {trials} graded, {ungraded}"
-    return f"{passed} of {trials} trials graded, {cases} cases, {ungraded}"
+    return f"{passed} of {trials} graded trials, {cases} cases, {ungraded}"
 
 
 def _marks(*marks: str | None) -> str | None:
@@ -681,7 +711,8 @@ def table_blocks(
                 names,
                 forms,
                 lucks,
-                rate_words(reports[row.aspect].bundle for row in readings.readings if row.aspect in reports),
+                reports,
+                readings.control,
             ),
         ]
     else:
@@ -932,7 +963,7 @@ def _glyph_key(
     drops = Counter(row.arm for row in readings.readings if row.drop_interval is not None)
     sizes = {max(gains[arm], drops[arm]) for arm in {row.arm for row in readings.readings}}
     guarantee = joint_guarantee(readings.alpha, max(sizes, default=0), corrected=corrected)
-    if not levels or (unkept and guarantee is not None):
+    if not levels or unkept:
         interval_said = "its interval"
     elif guarantee is None:
         interval_said = f"its {_level_text(forms, min(levels))} interval"
@@ -985,7 +1016,8 @@ def _control_cell(
         trials=row.control_trials,
     )
     marks = [f"cannot show a {bound}" for bound in bounds]
-    count = _rate_count(row.control_passed, row.control_trials, row.control_cases)
+    ungraded = _ungraded(bundle, control)
+    count = _rate_count(row.control_passed, row.control_trials, row.control_cases, ungraded=ungraded)
     # The baselines are compared at the precision they read at; only the level the cell prints is issued.
     level = pooled
     held = {(_rate_held(forms, figure), cases): figure for figure, cases in baselines.values()}
@@ -1078,11 +1110,13 @@ def _change_rows(
     names: AspectNames,
     forms: PageForms,
     lucks: Mapping[tuple[str, str], ChangeLuck | None],
-    words: RateWords = PASS_WORDS,
+    reports: Mapping[str, Report],
+    control: str,
 ) -> TableBlock:
     """The matrix's readings one row per aspect × candidate, folded: the cases, each arm's passes (or trials answered,
-    by ``words``), the change and the interval it was read on, the margin and the reading."""
-    control = readings.control_label
+    where nothing graded can fail one) with those nothing graded beside them, the change and the interval it was read
+    on, the margin and the reading. ``control`` is the control's variant key."""
+    words = rate_words(reports[row.aspect].bundle for row in readings.readings if row.aspect in reports)
     lucky = any(luck is not None for luck in lucks.values())
     by_luck = [
         TableColumn(key="luck", header=LUCK_HEADER, term="luck"),
@@ -1093,7 +1127,7 @@ def _change_rows(
         TableColumn(key="aspect", header="Aspect", term="aspect"),
         TableColumn(key="arm", header="Arm"),
         TableColumn(key="cases", header="Cases", term="cases"),
-        TableColumn(key="control", header=f"▸ {control}", term="control"),
+        TableColumn(key="control", header=f"▸ {readings.control_label}", term="control"),
         TableColumn(key="passed", header=f"Arm {words.verb}", term=words.term),
         TableColumn(key="change", header="Change", term="change"),
         *(by_luck if lucky else []),
@@ -1113,6 +1147,7 @@ def _change_rows(
     for row in readings.readings:
         interval, _ = _shown_interval(row)
         luck = lucks[row.aspect, row.arm]
+        bundle = reports[row.aspect].bundle if row.aspect in reports else None
         change = _rate_change(forms, row.change)
         rows.append(
             table_row(
@@ -1120,8 +1155,8 @@ def _change_rows(
                     "aspect": names.cell(row.aspect),
                     "arm": row.arm_label,
                     "cases": forms.count_cell(min(row.control_cases, row.arm_cases)),
-                    "control": _counted(row.control_passed, row.control_trials, row.control_cases),
-                    "passed": _counted(row.arm_passed, row.arm_trials, row.arm_cases),
+                    "control": _counted(bundle, control, row.control_passed, row.control_trials, row.control_cases),
+                    "passed": _counted(bundle, row.arm, row.arm_passed, row.arm_trials, row.arm_cases),
                     # Signed and in points, as the matrix cell reads it.
                     "change": forms.of_measure(
                         TableCell(value=change.held, unit=change.unit, value_text=change.text),
@@ -1243,15 +1278,14 @@ def _level_lines(
 
 
 def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[tuple[str, UnkeptPlan]]:
-    """Each aspect on which the campaign's plan (``planned_looks``) is not shown held on the bounded test every pass
-    rate here is read by (:func:`~threetears.evals.analysis.caveats.unkept_plan`), with why. A candidate's family runs
+    """Each aspect on which the campaign's level is not shown to hold over the looks taken, under its plan
+    (``planned_looks``) or with none, on the bounded test every pass rate here is read by
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`), with why. A candidate's family runs
     across its aspects, so one aspect not shown is its family's level not shown."""
-    if readings.planned_looks is None:
-        return []
     found = []
     for aspect in readings.aspects:
         looks = reports[aspect].bundle.reading_scope.looks if aspect in reports else None
-        if looks is not None and (unkept := unkept_plan(looks, ("bounded",), planned=readings.planned_looks)):
+        if (unkept := plan_unshown(looks, ("bounded",), planned=readings.planned_looks)) is not None:
             found.append((aspect, unkept))
     return found
 
@@ -1265,10 +1299,10 @@ def _plan_lines(
 ) -> list[str]:
     """The plan's ``level`` with its condition (``plan_condition``), one per reason and count, naming each aspect's
     rate as its page names it (:func:`rate_words`)."""
-    grouped: dict[tuple[str, int | None], tuple[UnkeptPlan, list[str]]] = {}
+    grouped: dict[tuple[str, int | None, bool], tuple[UnkeptPlan, list[str]]] = {}
     for aspect, plan in unkept:
         noun = rate_words([reports[aspect].bundle]).noun if aspect in reports else PASS_WORDS.noun
-        grouped.setdefault((plan.why, plan.taken), (plan, []))[1].append(f"{noun} on {names(aspect)}")
+        grouped.setdefault((plan.why, plan.taken, plan.at_least), (plan, []))[1].append(f"{noun} on {names(aspect)}")
     return [plan_condition(level, plan, named, per_arm=per_arm) for plan, named in grouped.values()]
 
 
@@ -1935,14 +1969,17 @@ def pair_blocks(
             levels.append(pair.confidence)
         change = _rate_change(forms, pair.change)
         ahead = pair.ahead_label or "no separation"
+        bundle = reports[pair.aspect].bundle if pair.aspect in reports else None
         cells = table_row(
             {
                 "aspect": names.cell(pair.aspect),
                 "first": pair.first_label,
                 "second": pair.second_label,
                 "cases": forms.count_cell(min(pair.first_cases, pair.second_cases)),
-                "first_passed": _counted(pair.first_passed, pair.first_trials, pair.first_cases),
-                "second_passed": _counted(pair.second_passed, pair.second_trials, pair.second_cases),
+                "first_passed": _counted(bundle, pair.first, pair.first_passed, pair.first_trials, pair.first_cases),
+                "second_passed": _counted(
+                    bundle, pair.second, pair.second_passed, pair.second_trials, pair.second_cases
+                ),
                 "change": None,
                 "interval": None
                 if pair.interval is None
@@ -1988,12 +2025,12 @@ def pair_blocks(
         )
     )
     notes = [CHOICE_NOTE]
+    unkept = _unkept(readings, reports)
     if (guarantee := joint_guarantee(readings.alpha, len(levels))) is not None:
         # The package's own words state what the pairs' intervals guarantee together (owner ruling, level in
-        # headings): each pair's own step-down level is the Method's, never this line's. Where the plan of looks they
-        # are read under is not shown to hold it, the level is stated with its condition.
+        # headings): each pair's own step-down level is the Method's, never this line's. Where they are not shown to
+        # hold it over the looks taken, the level is stated with its condition.
         joint = FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
-        unkept = _unkept(readings, reports)
         notes += (
             _plan_lines(joint, unkept, names, False, reports)
             if unkept
@@ -2001,6 +2038,7 @@ def pair_blocks(
         )
     elif levels:
         notes.append(f"Each interval is read at {_level_text(forms, levels[0])}.")
+        notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names, False, reports)
     notes += [
         _rig_line(names(pair.aspect), f"the difference between {pair.first_label} and {pair.second_label}", pair.rig)
         for pair in readings.pairs
@@ -2053,7 +2091,12 @@ def _choice_matrix(
             if board is None or not board.usable:
                 cells[_arm_column(arm)] = TableCell(value=None, flag=_ahead_marks(arm, pairs))
                 continue
-            count = _rate_count(board.passed, board.usable, board.usable_cases)
+            count = _rate_count(
+                board.passed,
+                board.usable,
+                board.usable_cases,
+                ungraded=not_graded_words(pass_count(reports[aspect.label].bundle, board)),
+            )
             # Bare under the column's ``(%)``.
             level = _rate_level(forms, 100 * board.passed / board.usable)
             cells[_arm_column(arm)] = TableCell(
@@ -2192,7 +2235,7 @@ def measure_blocks(
             "measure": _measure_words(reading, reports) + (_money_label(ruler) if ruler is not None else ""),
             "value": NOTHING_GRADED
             if nothing
-            else _measured(reading, forms, rate=rate)
+            else _measured(reading, forms, rate=rate, bundle=reports[reading.aspect].bundle)
             if ruler is None
             else _money_cell(forms, reading.measure, reading.value, None),
             # A mean whose interval the engine withheld says why where the interval would stand (#1185).
@@ -2440,25 +2483,12 @@ def _measure_cell(
         return TableCell(value=None)
     figure = forms.level(reading.measure, reading.value)
     count = (
-        _rate_count(reading.passed, reading.trials, reading.cases)
+        # The pass rate is over the graded trials; the trials nothing graded are counted beside it, from the one owner
+        # the lead's count is said by, so the cell and the lead are one fact. Nothing beside a fully graded count.
+        _rate_count(reading.passed, reading.trials, reading.cases, ungraded=_ungraded(bundle, reading.arm))
         if reading.passed is not None and reading.trials is not None
         else (counts or {}).get((reading.aspect, reading.arm, reading.measure))
     ) or withheld
-    if (
-        reading.passed is not None
-        and bundle is not None
-        and count is not None
-        and not unread_arms(bundle.cells, reading.arm)
-    ):
-        # The pass rate is over the graded trials; the trials nothing graded are counted beside it, from the one owner
-        # the lead's count is said by, so the cell and the lead are one fact. Nothing beside a fully graded count.
-        board = next((board for board in bundle.scoreboard if board.variant_key == reading.arm), None)
-        if board is not None and (ungraded := not_graded_words(pass_count(bundle, board))):
-            count = (
-                _rate_count(reading.passed, reading.trials, reading.cases, ungraded=ungraded)
-                if reading.trials is not None
-                else f"{count}, {ungraded}"
-            )
     # Bare: a rate's head names its percent, and any other measure's head its name.
     if reading.interval is None:
         cell = TableCell(value=figure.held, value_text=figure.digits, flag=count)
@@ -2519,7 +2549,10 @@ def _rate_counts(
         if summary is None or share is None or not summary.n:
             continue
         counted[reading.aspect, reading.arm, reading.measure] = _rate_count(
-            round(share * summary.n), summary.n, summary.n_independent
+            round(share * summary.n),
+            summary.n,
+            summary.n_independent,
+            ungraded=_ungraded(reports[reading.aspect].bundle, reading.arm, measured=summary.n),
         )
     return counted
 
@@ -2569,11 +2602,14 @@ def _money_interval(forms: PageForms, key: str, interval: tuple[float, float] | 
     return forms.interval(key, *interval).text
 
 
-def _measured(reading: MeasureReading, forms: PageForms, *, rate: bool) -> CellValue | TableCell:
-    """A measure's value as the fold's table states it: a pass rate as its count, any other rate in percent, any other
-    value at its measure's one precision, as the matrix above states it (``0.10`` in both, never ``0.1`` here)."""
+def _measured(
+    reading: MeasureReading, forms: PageForms, *, rate: bool, bundle: AnalysisContextBundle
+) -> CellValue | TableCell:
+    """A measure's value as the fold's table states it: a pass rate as its count with the trials nothing graded beside
+    it, any other rate in percent, any other value at its measure's one precision, as the matrix above states it
+    (``0.10`` in both, never ``0.1`` here)."""
     if reading.passed is not None and reading.trials is not None:
-        return _counted(reading.passed, reading.trials, reading.cases)
+        return _counted(bundle, reading.arm, reading.passed, reading.trials, reading.cases)
     if reading.value is None:
         return None
     figure = forms.level(reading.measure, reading.value)

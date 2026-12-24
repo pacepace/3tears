@@ -583,7 +583,8 @@ def test_every_call_a_step_makes_is_one_its_catalogue_action_accepts(remedied: R
             if rule.new_campaign:
                 assert actions[0] == "campaign_create" and join.after["campaign_id"] == "created_campaign"
                 assert "floors" in step.needs, "a floor a late criterion names is declared in the new campaign"
-                assert {"this_report_stays_flagged", "control_may_read_late"} <= set(step.limits)
+                assert "campaign_arms" in step.needs, "its control and candidates are declared before their runs"
+                assert "this_report_stays_flagged" in step.limits
             else:
                 assert "campaign_id" in join.needs, "the report holds its campaign by name"
             if rule.replaces:
@@ -900,14 +901,14 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
         "name",
         "behavior",
         "question",
+        "campaign_arms",
         "aspects",
         "floors",
     ]
-    assert planned.limits == ["this_report_stays_flagged", "control_may_read_late", "axis_may_not_generate"], (
-        "the caveat is read off this report's results, which nothing lifts; the control is named from a run that "
-        "exists only once the launch starts; and the reading holds no template's axes"
+    assert planned.limits == ["this_report_stays_flagged", "axis_may_not_generate"], (
+        "the caveat is read off this report's results, which nothing lifts, and the reading holds no template's axes"
     )
-    launch, join, control = planned.then
+    launch, join = planned.then
     assert (launch.action, launch.calls) == (
         "run_launch",
         [
@@ -923,10 +924,6 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
     assert (join.action, join.after) == (
         "campaign_runs_add",
         {"campaign_id": "created_campaign", "run_ids": "launched_runs"},
-    )
-    assert (control.action, control.after) == (
-        "campaign_update",
-        {"campaign_id": "created_campaign", "control_from_run_id": "launched_control_run"},
     )
     assert planned.spends and planned.priced_by == "launch_estimate"
     sweep = _CATALOGUE["sweep_launch"].params.model_fields

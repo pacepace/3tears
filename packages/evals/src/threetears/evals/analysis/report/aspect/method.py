@@ -18,6 +18,7 @@ from threetears.evals.analysis.bundle.schema import (
     GoalCheckProofReading,
     UnexercisedFactor,
 )
+from threetears.evals.analysis.bundle.trials import case_outcomes, counts_every_trial
 from threetears.evals.analysis.lenses.frontier import (
     DEFINITIONS_APART_READING,
     PASS_HAT_K_CELL_READING,
@@ -111,15 +112,15 @@ def _not_tested_blocks(
         elif row.status == "thin":
             said.append(f"Each {lever} ran too few repeats to read what changing the {lever} does.")
     said += [_unexercised_sentence(factor, bundle, arm) for factor in bundle.unexercised_factors]
-    usable = {(trial.arm, trial.case_id) for trial in bundle.trials if trial.state != "lost"}
     case_name = case_namer(bundle)
-    for board in bundle.scoreboard:
+    for index, board in enumerate(bundle.scoreboard):
+        # Over every trial of the case: one whose usable trials the bundle holds no row for is no case without one.
         unusable = sorted(
-            {
-                trial.case_id
-                for trial in bundle.trials
-                if trial.arm == board.variant_key and (trial.arm, trial.case_id) not in usable
-            },
+            (
+                case.case_id
+                for case in (case_outcomes(bundle) if counts_every_trial(bundle) else ())
+                if case.arms[index] and all(state == "lost" for state, _ in case.arms[index])
+            ),
             key=case_name,
         )
         if unusable:

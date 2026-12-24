@@ -554,9 +554,10 @@ arm from any reading.
 #### Control
 The arm every other arm in a campaign is tested against: usually what runs today. It is a variant, not a run,
 so any run of that configuration counts toward it. An `Eval` comparison sets it from its runner mapping's first
-key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`), addressed from a run: an arm's
-`from_run_ids` at creation, or `set_campaign_control` (`control_from_run_id` on the `campaign_update` action)
-afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
+key; elsewhere it is the campaign's first arm, with role `control` (`CampaignArm`). Declare it before any run by its
+`coordinates`, a level of each axis the campaign declares (`PlannedArm`): the first run at those levels fixes its
+stack. Or address it from a run: an arm's `from_run_ids` at creation, or `set_campaign_control`
+(`control_from_run_id` on the `campaign_update` action) afterwards. The server records the run's variant key beside its lever map and identity version, as a run records
 its own; nobody types those. A control named after an aspect's first result is named on that aspect's pages as a
 criterion set after its readings were visible.
 Every read resolves it through `resolve_control_arm` to the
@@ -587,9 +588,10 @@ What to do on a comparison, said above its verdict on the first grader's reading
 evidence that it is better reaches moderate (strong where the switch was declared hard to undo, `Eval(undo="hard")`),
 while it is still ahead, and whenever the verdict has decided it better; `keep` the control otherwise. However often
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
-margin), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
+margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads
-it as `Result.contrasts()`'s `advice`; the gate reads the verdict, never the advice. See
+it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and fails too on advice to
+keep the control that rests on strong evidence the candidate is worse. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
