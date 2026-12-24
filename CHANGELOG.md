@@ -11,6 +11,10 @@ packages (bumped in lock-step).
 What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave
 fixes each, and rebuilds a written report's first screen around the decision.
 
+**Upgrade every process that shares a store together.** Once this build has listed or edited a campaign or written a
+report, an earlier build can no longer list campaigns or read reports there, so a rollback needs the store as it was
+(`packages/evals/MIGRATIONS.toml`).
+
 **Added.**
 
 - **A pass is made of the checks that decide it.** An aspect can declare them (`pass_checks`, set with its question or
