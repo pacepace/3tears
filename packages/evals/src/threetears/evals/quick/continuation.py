@@ -13,7 +13,9 @@ campaign holds every arm's runs of both. Whether it is the same comparison is re
 (:class:`EarlierComparison`):
 
 - the eval's name and scope, which find the comparison (the newest campaign the quick path filed under that name);
-- each arm, by the name, model and levers its run was launched under, and by the variant key and measurement context
+- each arm, by the name, model and levers its run was launched under; by everything it sends where it is a
+  ``Model.prompt`` runner, and the outputs graded where it is a log (:mod:`threetears.evals.quick.ran`), so an arm
+  edited is another arm; and by the variant key and measurement context
   its new run is stamped with (:func:`~threetears.evals.analysis.bundle.observations.variant_key_of_run`,
   ``EvalRun.context_key``), which hold the graders' and the judge's definitions;
 - the repeats per case, the graders in their order, the guardrails' margins, the question and its margin;
@@ -50,9 +52,20 @@ examples are graded, ends that grading and files the comparison too.
 
 Anything else starts a NEW comparison, which runs every case and says so in one sentence naming what changed
 (:func:`new_comparison_sentence`). A comparison continued says so too (:func:`continued_sentence`), and says how to start
-afresh: a new name, or another scope or store. An arm is known by its name, model and levers, and a grader by its name
-and declaration (a judge by its model and its criteria), never by its code, so a runner or a grader whose code changed
-under the same name continues the comparison, pooled with the cases run before; the sentence says that as well.
+afresh: a new name, or another scope or store.
+
+**An edited arm runs every case again, on every arm**, the control's too, though its answers are stored and its content
+is unchanged. The edit was made by someone who has read them. Where every version is equally good and the first edit
+looked better by luck, a second read against the same stored control "won" again about 30 times as often as one read
+against a control run afresh (2.8% against 0.09%, 24 cases at three repeats), because the luck that flattered the first
+is still in it. And the bet's error is stated over an order fixed before any answer of either side was seen.
+
+**What cannot be known is said, never assumed.** A plain function's code is not all it depends on, so a change to it
+does not start a new comparison by itself: the comparison continues, and :func:`changed_since_sentence` opens its print
+and its page with what changed, how many cases ran before, and how to run it afresh. A record that is missing is neither
+"changed" nor "the same". A run stored before runs recorded their arms never joins a ``Model.prompt`` arm or a log, whose
+content is now known and was not then (:func:`unrecorded_sentence`), as a run that froze no template digest joins no
+cell; for a function, whose code is only ever partly known, the comparison continues and opens by saying it is not known.
 """
 
 from __future__ import annotations
@@ -70,6 +83,7 @@ from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import runs_again
+from threetears.evals.quick.ran import ITSELF, RAN_KEY, listed, pieces_moved, what_moved
 from threetears.evals.run.reads import list_results
 from threetears.evals.schema import EvalRun
 
@@ -85,6 +99,9 @@ class EarlierArm:
     :ivar context_key: Its first run's measurement context key.
     :ivar declared: What its first run froze of the graders' declarations (``EvalRun.declared_measures`` and
         ``declared_margins``), as JSON.
+    :ivar ran: What each of its runs recorded of the runner that answered it and the functions that graded it
+        (:mod:`threetears.evals.quick.ran`), run for run; ``None`` for a run stored before runs recorded it.
+    :ivar cases: The cases each of its runs held, run for run.
     """
 
     launched_as: tuple[str | None, str, str]
@@ -92,6 +109,8 @@ class EarlierArm:
     variant_key: str | None
     context_key: str | None
     declared: str
+    ran: tuple[Mapping[str, Any] | None, ...] = ()
+    cases: tuple[tuple[str, ...], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -256,6 +275,8 @@ def earlier_comparison(
                     "margins": first.declared_margins,
                 }
             ),
+            ran=tuple((run.host_payload or {}).get(RAN_KEY) for run in held),
+            cases=tuple(tuple(run.test_case_ids) for run in held),
         )
         # Each case once, where it was first launched: a later launch holds the cases an earlier one left short.
         case_lists.append(tuple(dict.fromkeys(case_id for run in held for case_id in run.test_case_ids)))
@@ -318,8 +339,8 @@ def continued_sentence(
     on some arms or repeats only, whose missing cells alone ran), how many of its cells recorded no answer and run again
     (``redrawn``, a running total over every run of it, this launch's included, and the cut ones among it, counted by
     :func:`~threetears.evals.analysis.bundle.trials.redrawn_cells` as the page counts them and said by
-    :func:`~threetears.evals.analysis.bundle.comparisons.redrawn_sentence`), what a runner or a grader is known by, and
-    how to start a new comparison instead. The one owner of the sentence."""
+    :func:`~threetears.evals.analysis.bundle.comparisons.redrawn_sentence`), what of an edit is noticed, and how to
+    start a new comparison instead. The one owner of the sentence."""
     if not added:
         ran = "no case was added, so nothing ran"
     elif unreached or incomplete:
@@ -335,10 +356,11 @@ def continued_sentence(
     again = f" {redrawn_sentence(*redrawn)}" if redrawn.any else ""
     return (
         f"Continues the comparison run before under this name: its {already} case{'s' if already != 1 else ''} already "
-        f"run {'are' if already != 1 else 'is'} read as {'they' if already != 1 else 'it'} ran, and {ran}.{again} An arm "
-        "is known by its name, model and levers, and a grader by its name and declaration (a judge by its model and "
-        "criteria), never by its code, so a runner or a grader edited under the same name is pooled with the cases run "
-        "before: to compare an edit, or to start afresh, give the eval a new name, or run it in another scope or store."
+        f"run {'are' if already != 1 else 'is'} read as {'they' if already != 1 else 'it'} ran, and {ran}.{again} An edit to "
+        "what a Model.prompt arm sends starts a new comparison. An edit to a function, a runner's or a grader's, does "
+        "not: the first line says so where it is in the function or in what the function uses from its own file, and an "
+        "edit to another module's code, or to a file it opens, is not noticed. To start afresh, give the eval a new "
+        "name, or run it in another scope or store."
     )
 
 
@@ -354,15 +376,123 @@ def new_comparison_sentence(changed: str) -> str:
     )
 
 
+def unrecorded_sentence(arms: Sequence[str]) -> str:
+    """What a comparison's print says when the one run before under its name recorded nothing of what these arms sent
+    or were graded on, so nothing shows they are the same: every case ran. The one owner of the sentence."""
+    return (
+        f"A new comparison: the one run before under this name did not record the content of {listed(arms)}, so nothing "
+        "shows it is unchanged; every case ran and the earlier readings are not continued."
+    )
+
+
+def runners_changed(
+    earlier: EarlierComparison,
+    now: Mapping[tuple[str | None, str, str], tuple[str, Sequence[Mapping[str, Any]]]],
+    graded_by: Mapping[str, Mapping[str, Any]],
+) -> str | None:
+    """Why ``earlier`` is not continued where the package holds what an arm is: an arm that sends something else now, or
+    whose logged outputs moved, a judge whose model or settings did, or one of them whose earlier runs recorded nothing;
+    ``None`` where each is the one that ran, and for a function's code, which :func:`changed_since_sentence` says.
+
+    :param earlier: The comparison.
+    :param now: Each arm, by how it was launched: its name for a reader, and what it is now, as each of its earlier runs
+        would record it (:func:`~threetears.evals.quick.ran.record_of`).
+    :param graded_by: What else the answers come through now, by what a reader calls it.
+    :return: The sentence a new comparison prints, or ``None``.
+    """
+    unrecorded: list[str] = []
+    moved: list[str] = []
+    ran = [
+        (name, None if stored is None else stored["runner"], record)
+        for key, (name, records) in now.items()
+        for stored, record in zip(earlier.arms[key].ran, records, strict=True)
+    ] + [
+        (name, None if stored is None else stored["graded_by"].get(name), record)
+        for name, record in graded_by.items()
+        for stored in earlier.arms[earlier.control].ran
+    ]
+    for name, then, record in ran:
+        if then is None:
+            if "code" not in record:
+                unrecorded.append(name)
+        elif (what := what_moved(then, record)) is not None:
+            moved.append(f"{name}'s {what}")
+    if moved:
+        return new_comparison_sentence(f"{listed(list(dict.fromkeys(moved)))} changed")
+    return unrecorded_sentence(list(dict.fromkeys(unrecorded))) if unrecorded else None
+
+
+def changed_since_sentence(
+    earlier: EarlierComparison,
+    runners: Mapping[tuple[str | None, str, str], tuple[str, Mapping[str, Any]]],
+    graded_by: Mapping[str, Mapping[str, Any]],
+    n_cases: int,
+) -> str | None:
+    """What opens a continued comparison's print and page where a function's code is not the code its earlier cases ran
+    on, or that is not known; ``None`` where every piece the package can read is as it was. The one owner of the sentence.
+
+    :param earlier: The comparison continued.
+    :param runners: Each arm, by how it was launched: its name for a reader, and its record now.
+    :param graded_by: What else the answers come through now, by what a reader calls it (``the grader right``).
+    :param n_cases: How many cases the comparison holds now.
+    :return: The sentence, or ``None``.
+    """
+    unrun = set(earlier.unrun)
+    moved: dict[str, dict[str, None]] = {}
+    unknown: dict[str, None] = {}
+    before: set[str] = set()
+    # Each arm's runner, then what graded them all, which every arm's run of a launch records alike.
+    held = [(key, "runner", {name: record}) for key, (name, record) in runners.items()]
+    for key, part, functions in [*held, (earlier.control, "graded_by", graded_by)]:
+        arm = earlier.arms[key]
+        for stored, cases in zip(arm.ran, arm.cases, strict=True):
+            if not (ran := set(cases) - unrun):
+                continue
+            for whose, record in functions.items():
+                if "code" not in record:
+                    continue
+                code = record["code"]
+                then = {} if stored is None else stored[part] if part == "runner" else stored[part].get(whose, {})
+                was = then.get("code")
+                if was is None or code is None:
+                    unknown[whose] = None
+                elif pieces := pieces_moved(was, code):
+                    moved.setdefault(whose, {}).update(dict.fromkeys(pieces))
+                    before |= ran
+    if moved:
+        said = listed(
+            [
+                f"{whose}'s code" + (f" ({', '.join(named)})" if (named := [p for p in pieces if p != ITSELF]) else "")
+                for whose, pieces in moved.items()
+            ]
+        )
+        which = f"these {len(before)} cases" if len(before) == n_cases else f"{len(before)} of these {n_cases} cases"
+        as_it_was = "as it was" if len(before) == n_cases else "as it was and as it is now, together"
+        return (
+            f"{said} changed after {which} ran, and they were not run or graded again: the advice and every figure below "
+            f"are about the code {as_it_was}. To test it as it is now, give the eval a new name (name=)."
+        )
+    if unknown:
+        return (
+            f"Whether the code of {listed(list(unknown))} changed since these cases ran is not known: it was not recorded "
+            "then, or cannot be read now. If you edited it, the advice and figures below are about the code as it was: to "
+            "test it as it is now, give the eval a new name (name=)."
+        )
+    return None
+
+
 __all__ = [
     "MEMORY_WHERE",
     "UNKEPT_SENTENCE",
     "EarlierComparison",
     "canonical_json",
+    "changed_since_sentence",
     "continued_sentence",
     "design_facts",
     "earlier_comparison",
     "launched_as",
     "new_comparison_sentence",
+    "runners_changed",
     "same_margin",
+    "unrecorded_sentence",
 ]

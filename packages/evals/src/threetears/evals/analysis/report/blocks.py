@@ -160,9 +160,12 @@ FOLD_SECTION_TITLES: dict[str, str] = {"methods": "Aspect methods"}
 #: The sections the first screen is made of: a campaign's answer and warnings are on it too.
 FIRST_SCREEN: frozenset[str] = frozenset({"header", "answer", "warnings", "scoreboard"})
 
-#: The report-wide caveat a page sets apart as its one flag, by the id it carries: criteria set after their results
-#: existed, which changes how every reading is read. Every other report-wide caveat is a plain line under it.
-FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late"})
+#: The id of the line an eval's page opens with where a runner's or a grader's code changed after its cases ran.
+CHANGED_SINCE_ANCHOR = "changed-since"
+
+#: The report-wide caveats a page sets apart as a flag, by the id each carries: criteria set after their results
+#: existed, and code changed since the cases ran, each of which changes how every reading is read. Every other report-wide caveat is a plain line under it.
+FLAGGED_CAVEATS: frozenset[str] = frozenset({"caveat-late", CHANGED_SINCE_ANCHOR})
 
 
 #: Who a disclosure speaks for. ``arms``: the first screen's arms line, each arm named in full once by the version
@@ -1565,6 +1568,7 @@ ReportBlock = Annotated[TableBlock | ChartBlock | TrialBlock | DisclosureBlock, 
 
 
 __all__ = [
+    "CHANGED_SINCE_ANCHOR",
     "FIRST_SCREEN",
     "FLAGGED_CAVEATS",
     "FOLD_SECTION_TITLES",

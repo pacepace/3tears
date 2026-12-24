@@ -77,6 +77,7 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
+from threetears.evals.quick.ran import asked_of
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -87,7 +88,9 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
+    with_changed_since,
     with_judge_examples,
+    with_prompts,
     with_said,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
@@ -792,6 +795,12 @@ class Eval:
             if claims is not None and not claims.checks_truth:
                 # Nothing decided a claim's truth, so its false claims read 0 whatever the answers say: said beside them.
                 said_result = with_said(said_result, unchecked_truth(claims.name), anchor="claims-unchecked")
+            asked = {
+                name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
+            }
+            said_result = with_prompts(said_result, asked)
+            if launched.changed_since is not None:
+                said_result = with_changed_since(said_result, launched.changed_since)
             return said_result
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.

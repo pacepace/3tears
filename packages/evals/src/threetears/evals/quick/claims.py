@@ -389,6 +389,13 @@ class Claims:
         """Whether its grounded share reads the candidate's own documents, which each answer must then declare."""
         return self.criterion.grounded_in is not None and "run" in self.criterion.grounded_in
 
+    @property
+    def functions(self) -> dict[str, Callable[..., Any]]:
+        """The functions its claims come through, by what a reader calls each: what cuts an answer, what renders a
+        case's documents, and what renders the run's own record; a field named in place of one is none."""
+        given = {"segments": self._segments, "case_documents": self._case_documents, "session": self._session}
+        return {f"the claims grader's {name}": held for name, held in given.items() if callable(held)}
+
     def clients(self) -> CompletionClients:
         """The host client factory a run graded by it is built with: its client, lent, for the judge role alone.
 
