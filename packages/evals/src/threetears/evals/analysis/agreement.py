@@ -101,6 +101,7 @@ from threetears.evals.kernel.evidence_tiers import (
     tier_of,
     weakest_judged_tier,
 )
+from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.schema.models import (
     SCALES,
     ClientRequestSettings,
@@ -1603,7 +1604,7 @@ def judge_evidence_tiers(
             people.results if people else 0,
             agreement_statistic(key.scale, people.kappa, people.weighted_kappa) if people else None,
             people.agreement_interval if people else None,
-            agreed=round(people.n * people.exact_agreement) if people else None,
+            agreed=int(round_half_even(people.n * people.exact_agreement, 0)) if people else None,
             one_verdict=people is not None and people.one_verdict,
         )
         separation = separation_criterion(
@@ -1611,7 +1612,7 @@ def judge_evidence_tiers(
             itself.results if itself else 0,
             agreement_statistic(key.scale, itself.kappa, itself.weighted_kappa) if itself else None,
             itself.agreement_interval if itself else None,
-            agreed=round(itself.n * itself.exact_agreement) if itself else None,
+            agreed=int(round_half_even(itself.n * itself.exact_agreement, 0)) if itself else None,
             one_verdict=itself is not None and itself.one_verdict,
         )
         tiers.append(

@@ -631,7 +631,7 @@ def _reach_said(
     for place in places:
         held = [points for arm in arms if (points := size(place[0], arm)) is not None]
         if held:
-            gaps[place] = min(round(max(held)), 100)
+            gaps[place] = min(int(forms.whole_points(max(held)).digits), 100)
     if not gaps:
         return ""
     on = MISSED_ON.format(places=listed([label_case(name) for _, name in gaps])) if len(gaps) < len(places) else ""
@@ -651,7 +651,7 @@ def _depth(
     depths = [depth for by_arm in ran for depth in by_arm.values() if depth.cases and depth.repeats_per_case]
     if not depths:
         return None
-    times = {round(float(end)) for depth in depths for end in (depth.repeats_per_case[0], depth.repeats_per_case[-1])}
+    times = {int(end) for depth in depths for end in (depth.repeats_per_case[0], depth.repeats_per_case[-1])}
     tried = TRIED_ONCE if times == {1} else TRIED_TIMES if len(times) == 1 else TRIED_UP_TO
     tries = tried.format(count=forms.count(max(times)).text)
     return {"cases": _least_to_most([depth.cases for depth in depths], forms), "tries": tries}

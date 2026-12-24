@@ -2583,7 +2583,7 @@ def aspect_looks(
     spells = {run_id: _spells(run_id, membership) for run_id in by_id}
     launches, short = _launches(by_id)
     lower = unread or short or any(_orderable(change.at) is None for change in membership)
-    arrivals: dict[str, list[_Arrival]] = {}
+    held_by_arm: dict[str, list[_HeldResult]] = {}
     scored_first: dict[str, datetime] = {}
     rejudges: dict[str, list[list[datetime]]] = {}
     arm_runs: dict[str, set[str]] = {}
@@ -2599,8 +2599,8 @@ def aspect_looks(
             if scored is None:
                 continue
             scored_first[variant] = min(scored, scored_first.get(variant, scored))
-            arrivals.setdefault(variant, []).append(
-                _Arrival(
+            held_by_arm.setdefault(variant, []).append(
+                _HeldResult(
                     run_id=run.id,
                     arm=variant,
                     case=result.test_case_id,
@@ -2634,10 +2634,10 @@ def aspect_looks(
             departed.append((rejoined[-1], ("membership", rejoined[-1])))
         else:
             departed.append((reached, ("launch", change.launch or change.run_id)))
-    arms = sorted(arrivals)
+    arms = sorted(held_by_arm)
     pairs = (
         [(control, arm) for arm in arms if arm != control]
-        if control in arrivals
+        if control in held_by_arm
         else [(first, second) for index, first in enumerate(arms) for second in arms[index + 1 :]]
     )
     remeasured: dict[str, list[tuple[datetime, Hashable]]] = {}
@@ -2654,7 +2654,7 @@ def aspect_looks(
     sizes: list[tuple[int, int]] = []
     for pair in pairs:
         pair_runs = sorted(arm_runs[pair[0]] | arm_runs[pair[1]])
-        held = [*arrivals[pair[0]], *arrivals[pair[1]]]
+        held = [*held_by_arm[pair[0]], *held_by_arm[pair[1]]]
         decided = _decisions(held, launches, [at for change in gone if (at := _first_result(change)) is not None])
         pair_deliveries = _deliveries(held, decided)
         pair_changes = [
@@ -2731,7 +2731,7 @@ class _Launches(NamedTuple):
         return self.keys[bisect_right(self.taken_up, scored)]
 
 
-class _Arrival(NamedTuple):
+class _HeldResult(NamedTuple):
     """One result reaching a contrast: its run, arm and case, when it was scored, when it reached the aspect (scored,
     or first held there after that), and the launch that brought it."""
 
@@ -2779,7 +2779,7 @@ def _launches(runs: Mapping[str, EvalRun]) -> tuple[dict[str, _Launches], bool]:
 
 
 def _decisions(
-    held: Sequence[_Arrival], launches: Mapping[str, _Launches], departed: Sequence[datetime]
+    held: Sequence[_HeldResult], launches: Mapping[str, _Launches], departed: Sequence[datetime]
 ) -> dict[Hashable, Hashable]:
     """The decision to collect each launch belongs to, named by its first launch: one look's worth of evidence.
 
@@ -2828,7 +2828,7 @@ def _decisions(
 
 
 def _deliveries(
-    held: Sequence[_Arrival], decided: Mapping[Hashable, Hashable]
+    held: Sequence[_HeldResult], decided: Mapping[Hashable, Hashable]
 ) -> list[tuple[datetime, str, str, Hashable]]:
     """Each result as :func:`~threetears.evals.analysis.significance.looks_taken` takes it: when it reached the
     contrast, its arm, its case, and its occasion.
@@ -2879,7 +2879,7 @@ def _spells(run_id: str, membership: Sequence[MembershipChange]) -> list[tuple[d
 
 
 def _recompositions(
-    held: Sequence[_Arrival],
+    held: Sequence[_HeldResult],
     pair: tuple[str, str],
     gone: Sequence[MembershipChange],
     membership: Sequence[MembershipChange],

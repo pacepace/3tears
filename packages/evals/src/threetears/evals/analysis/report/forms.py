@@ -1370,6 +1370,17 @@ class PageForms(FixedForms):
         digits = f"{seconds:.0f}"
         return self._issue(*_keyed(measure, kind), "lone", seconds, digits + "s", digits, "s")
 
+    def whole_points(self, points: float) -> Printed:
+        """The size of a gap a sentence states in whole points, rounded half to even, its unit the sentence's own
+        (``about 12 points``): how big a gap a number of cases could show or miss, an approximation where a tenth would
+        claim more than it holds. It is a design's reach and no measured change, so it belongs to no measure.
+
+        :param points: The gap's size, in points.
+        :return: The size.
+        """
+        digits = round_half_even(points, 0)
+        return self._issue("", "", "lone", points, digits, digits, "")
+
     def score_readings(
         self, reads: Mapping[str, tuple[float, int]], *, measure: str, kind: _MeasureKind
     ) -> dict[str, Printed]:

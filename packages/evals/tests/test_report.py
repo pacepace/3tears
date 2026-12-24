@@ -424,6 +424,7 @@ def test_a_contrast_states_its_figures_on_the_measure_s_one_ruler() -> None:
     # figures of the chance it misses (owner ruling, 2026-11-14: a text level rounds as a value does by its interval).
     (row,) = [row for row in contrast_rows(report.bundle) if row["reading"] == "Turn time"]
     assert row["change"] == "+0.50 s (+0.45 to +0.55 s at 99.17%)"
-    # A share on 0–1 is stated as a percent, its cell restated onto that ruler, at the tenth its interval sets.
+    # A share on 0–1 is stated as a percent, its cell restated onto that ruler, in the whole percents its interval sets:
+    # that of a mean on a declared range (stats.reading_mean_interval).
     (accuracy,) = [row for row in statistics.rows if row["reading"].value == "Field accuracy"]
-    assert (accuracy["arm_mean"].text, accuracy["arm_mean"].unit) == ("91.0%", "%")
+    assert (accuracy["arm_mean"].text, accuracy["arm_mean"].unit) == ("91%", "%")
