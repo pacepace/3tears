@@ -579,6 +579,28 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
 
 
+def _in_common(shared: int, *, of: int) -> _Change:
+    """Every test's change read on the ``shared`` cases both arms ran, of the ``of`` each ran."""
+
+    def change(held: dict[str, Any]) -> None:
+        for aspect in held["aspects"]:
+            aspect["readings"] = [
+                {**reading, "cases": [of, of], "paired_cases": shared} for reading in aspect["readings"]
+            ]
+
+    return change
+
+
+def test_the_gap_a_page_can_miss_is_read_on_the_cases_both_arms_ran() -> None:
+    """Two arms of 40 cases with 20 in common are read on those 20 alone, so that is the run the sizes are for, in the
+    page's own words and for the test that decides: 40 cases would tell 12 points, or 18."""
+    page = _page(given=(_spreads(30.0), _in_common(20, of=40)))
+    assert page.compare is not None and "smaller than about 17 points" in page.compare.missed
+    (method,) = [term.text for term in page.method if term.term == "Page one's table"]
+    assert "31 points" in method
+    assert [round(paired_detectable_difference(cases, 30.0, alpha=LUCK_EDGE)) for cases in (20, 40)] == [17, 12]
+
+
 def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated() -> None:
     page = _page()
     assert page.compare is not None and page.compare.missed == ""
