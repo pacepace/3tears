@@ -7,10 +7,9 @@ own payload, what its arm was (:func:`record_of`):
 - **a** :meth:`Model.prompt <threetears.evals.providers.Model.prompt>` **runner**: everything it sends, whole, since the
   package holds it (the template, the system message, the answer's schema, the model and its settings);
 - **a** :class:`~threetears.evals.quick.logged.Log`: a digest of the outputs its cases were graded on;
-- **a plain function**: a digest of each piece of its code (:mod:`threetears.evals.quick.source`): the function, each
-  name it uses of its own file, and what it was built with, each as written; a piece whose source is not to be found is
-  recorded as not read. That is less than all a function depends on, so a change found is a fact and none found is no
-  promise.
+- **a plain function**: what its code is (:mod:`threetears.evals.quick.source`): a digest of its definition and of each
+  statement of its own file that it reaches by name, an edit to which is one to it, and of each of the caller's files it
+  may depend on past those, an edit to which may be. One whose source is not to be found is recorded as not known.
 
 What grades it is recorded alike: a judge's model by what it asks, and a function, or a tool the runner acts through, by
 its code. A function that writes what a judge is shown is recorded apart (:func:`shown_record`), since an edit to it is
@@ -22,11 +21,13 @@ id or the hour a file was imported is neither an edit nor in the store.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Iterable, Mapping, Sequence
+from tokenize import TokenError
 from typing import Any
 
 from threetears.evals.quick.answer import Answer
-from threetears.evals.quick.source import Loaded, asked_of, pieces_moved, pieces_of
+from threetears.evals.quick.source import Reading
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import EvalRun
@@ -37,23 +38,30 @@ log = get_logger(__name__)
 RAN_KEY = "ran"
 
 #: How this version reads code, stated on what a run records. A record stating another, or none, was read by other rules,
-#: so its pieces are held to nothing: it is not known whether that code changed (:func:`ran_of`).
-_READ_AS = 2
+#: so its code is held to nothing: it is not known whether that code changed (:func:`ran_of`).
+_READ_AS = 3
 
 
-def record_of(answerer: object, loaded: Loaded | None = None) -> dict[str, Any]:
+def asked_of(value: object) -> dict[str, Any] | None:
+    """What a ``Model.prompt`` runner or a ``Model`` states it sends (its ``asked``); ``None`` for anything else, a
+    function wrapped around such a runner (``functools.wraps`` copies its attributes) among them."""
+    asked = inspect.getattr_static(value, "asked", None)
+    return asked if type(asked) is dict and inspect.getattr_static(value, "__wrapped__", None) is None else None
+
+
+def record_of(answerer: object, reading: Reading) -> dict[str, Any]:
     """What a run records of what answered or graded it: ``{"asked": ...}`` for a ``Model.prompt`` runner or a judge's
-    ``Model``, else ``{"code": ...}``, ``None`` where its source cannot be read. ``loaded`` is what the process has loaded,
-    where one run records several."""
+    ``Model``, else ``{"code": ...}``, ``None`` where its source cannot be read. ``reading`` is the run's one look at
+    the caller's files."""
     asked = asked_of(answerer)
-    return {"code": _code_digests(answerer, loaded)} if asked is None else {"asked": asked}
+    return {"code": _code_of(answerer, reading)} if asked is None else {"asked": asked}
 
 
-def shown_record(function: object, loaded: Loaded | None = None) -> dict[str, Any]:
+def shown_record(function: object, reading: Reading) -> dict[str, Any]:
     """What a run records of a function that writes what a judge is shown (its ``case_material``): ``{"shown": ...}``, its
     code as :func:`record_of` reads a function's, ``None`` where its source cannot be read. Apart from a grader's code,
     since what a judge is shown decides its verdicts as its rubric does: an edit to it is another judge."""
-    return {"shown": _code_digests(function, loaded)}
+    return {"shown": _code_of(function, reading)}
 
 
 def log_record(outputs: Mapping[str, Sequence[Answer]], cases: Iterable[str], k: int) -> dict[str, Any]:
@@ -99,11 +107,14 @@ def names_known(ran: Mapping[str, Any]) -> bool:
     return ran.get("read_as") == _READ_AS
 
 
-def _code_digests(function: object, loaded: Loaded | None) -> dict[str, str] | None:
-    """A digest of each piece of ``function``'s code (:func:`~threetears.evals.quick.source.pieces_of`); ``None`` where its
-    own source cannot be read, which is never a reason not to run it."""
+def _code_of(function: object, reading: Reading) -> dict[str, dict[str, Any]] | None:
+    """What ``function``'s code is (:meth:`~threetears.evals.quick.source.Reading.of`); ``None`` where its source cannot
+    be read, which is never a reason not to run it."""
     try:
-        return pieces_of(function, loaded)
+        return reading.of(function)
+    except OSError, SyntaxError, TokenError:
+        # NOSILENT: recorded as not known, which the next run says; it was typed at a prompt, or no longer parses.
+        return None
     except Exception as exc:
         contain(exc, log=log, what="reading a runner's or a grader's code failed; it is recorded as not known")
         return None
@@ -119,15 +130,21 @@ _ASKED_WORDS = {
 }
 
 
+def moved(then: Mapping[str, Any], now: Mapping[str, Any]) -> list[str]:
+    """The names whose digest is not the same in two records, or is in one of them alone."""
+    return [name for name in dict.fromkeys([*now, *then]) if then.get(name) != now.get(name)]
+
+
 def what_moved(then: Mapping[str, Any], now: Mapping[str, Any]) -> str | None:
     """What of a runner, or of a judge's model, moved between two records of it, in words, where the package holds what it
-    is; ``None`` where nothing did, or where both are a function's code (:func:`pieces_moved`). What a judge is shown moved where the code
-    that writes it did."""
+    is; ``None`` where nothing did, or where both are a function's code, which
+    :func:`~threetears.evals.quick.continuation.code_since` says. What a judge is shown moved where the code that writes
+    it is known to have."""
     if then == now or ("code" in then and "code" in now):
         return None
     if "shown" in then and "shown" in now:
         known = then["shown"] is not None and now["shown"] is not None
-        return "code" if known and pieces_moved(then["shown"], now["shown"]) else None
+        return "code" if known and moved(then["shown"]["pieces"], now["shown"]["pieces"]) else None
     if "asked" in then and "asked" in now:
         was, is_now = then["asked"], now["asked"]
         return listed([word for part, word in _ASKED_WORDS.items() if was.get(part) != is_now.get(part)] or ["prompt"])
@@ -140,8 +157,10 @@ def listed(words: Sequence[str]) -> str:
 
 
 __all__ = [
+    "asked_of",
     "listed",
     "log_record",
+    "moved",
     "names_known",
     "ran_of",
     "ran_payload",
