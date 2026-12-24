@@ -496,7 +496,9 @@ keeps the drop within the margin, as a guardrail's `held` does. A t interval ove
 rate's few coarse per-case shares: a candidate that breaks one case in ten leaves most small samples agreeing with the
 control. So the Contrasts table draws a rate on the bounded interval too, at its family's corrected level, and
 separates it only where that interval excludes zero. The price is honest: on seven cases nothing short of a sweep shows a 10-point
-floor held, and an unclear floor's `To show the floors hold` table says how many cases would.
+floor held, and an unclear floor's `To show the floors hold` table says about how many cases would. That count is sized
+for the bounded test too, so that about four simulated reruns in five of it show the floor held
+(`tests/test_rerun_sizes_deliver.py`).
 *Evidence:* simulated at a true drop of exactly the 10-point margin, 3 repeats per case, 20,000 replicates per row,
 2026-10; how often the t interval read held, against the one tail it states (`tests/test_simulated_switch.py`
 checks the 12-case row at 1,000 replicates: about 14% on the t interval, none on the bounded):

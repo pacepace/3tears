@@ -428,7 +428,10 @@ figure plans the paired t-test, and a rate is separated only where its bounded i
 ([why](measuring-soundly.md#a-floor-is-held-only-on-the-bounded-interval)); that interval needs more cases. At the
 stated Δ, 20 to 80 planned cases separated a pass rate 37–62% of the time in simulation, against the 80% stated, and
 the bounded interval reached 80% at one and a half to two times the cases. Each rate's line says so
-(`DetectableEffect.rate`); plan a rate with that margin until the estimate plans the bounded test itself. The block
+(`DetectableEffect.rate`); plan a rate with that margin. The trial pass rate alone is planned on the bounded test too:
+the block's `lead` says the gap a plain test would find four times in five and the larger one the bounded test calls as
+often, where one comparison is read alone. Several read together are each read at a tighter level, and need a larger
+gap still. The block
 reads every earlier run's results, a page at a time, keeping of each result only its per-case values, so its memory
 holds a page of results and those values (a few of them per reading), never the results themselves. Its read time still grows with the history, so for a template whose earlier runs
 (archived ones left out) hold more than `PLANNING_READ_BUDGET` results by their matrices, or by their stored keys, it
