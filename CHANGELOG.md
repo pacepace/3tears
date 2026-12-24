@@ -53,8 +53,10 @@ serialization conflict or a deadlock, six times at most, with 3.1 s of waits. An
 event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
 millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
 
-**Fixed:** a keyed read driven by `run_inline` does all its work where it stands, whatever its size. From 10,000 Arrow
-keys on it raised "no running event loop", its distinct keys being found in a worker process.
+**Fixed:** a keyed read driven by `run_inline` does its work where it stands, whatever its size or its answer's form. It
+raised "no running event loop" from 10,000 Arrow keys on, whose distinct keys were found in a worker process, and for
+`read_changed(types=...)` with a changed row, whose table was made on a thread. (`ThreadedDuckDB` and `ThreadedSQLite`
+send each statement to a thread by design; `run_inline` takes `InlineDuckDB` and `InlineSQLite`.)
 
 **Consumers:** nothing to change.
 
