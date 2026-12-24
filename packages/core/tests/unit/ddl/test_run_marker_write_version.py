@@ -7,11 +7,13 @@ writer, or a table the expand has not reached), and a stamped one binds the vers
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 
 from threetears.core.backends.sql import SqlL3Backend
@@ -197,6 +199,37 @@ async def test_a_load_s_replaced_prefixes_are_stamped_with_the_load_s_write_vers
     stamped, plain = _bodies(hub)
     assert stamped["prefixes"] == [{"office_key": "sn_NC1"}] and stamped["source_version"] == 17
     assert plain["prefixes"] == [{"office_key": "sn_NC1"}] and "source_version" not in plain and "epoch" not in plain
+
+
+async def test_a_load_s_replaced_prefixes_delete_refused_with_a_conflict_is_run_again_whole(
+    root: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Flips if the delete of the prefixes a load replaces raises the conflict YugabyteDB asks its client to retry
+    (40001, a scope every writer stamps at once) rather than run its transaction again: the load stopped before its
+    first row. One transaction commits, naming the prefix once."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    hub = RecordingHub(write_arrow=True)
+    collection = collection_of(_STAMPED)
+    collection.l3_pool = hub.proxy()
+    delete_prefixes = collection.delete_prefixes
+    runs: list[int] = []
+
+    async def refused_once(*args: Any, **named: Any) -> int:
+        runs.append(1)
+        if len(runs) == 1:
+            raise asyncpg.SerializationError("could not serialize access due to concurrent update")
+        return int(await delete_prefixes(*args, **named))
+
+    monkeypatch.setattr(collection, "delete_prefixes", refused_once)
+    await collection.load_files(
+        [],
+        columns=["office_key", "geo_id", "votes"],
+        delta=LoadDelta(rows=[], replaces=[{"office_key": "sn_NC1"}]),
+        write_version=17,
+    )
+    assert len(runs) == 2, runs
+    [sent] = _bodies(hub)
+    assert sent["prefixes"] == [{"office_key": "sn_NC1"}] and sent["source_version"] == 17
 
 
 #: a table with no row epoch, opting in to delta files: a load's replaced prefixes are deleted, no run marker written
