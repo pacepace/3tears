@@ -2692,9 +2692,9 @@ class MultipleComparisons(EvalDocumentModel):
 
 #: What a criterion is: ``aspect``, the aspect put to the campaign's question; ``control``, the arm every other arm is
 #: read against; ``margin``; ``bar``, one of the aspect's absolute bars; ``primary_reading``, one of the readings its
-#: question is declared to be decided on; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
+#: question is declared to be decided on; ``pass_rule``, the checks its pass is declared to be made of; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
 #: its floors.
-CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"]
+CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"]
 
 
 class LateCriterion(EvalDocumentModel):
@@ -2709,18 +2709,21 @@ class LateCriterion(EvalDocumentModel):
     """
 
     # Spelled out rather than through `CriterionKind`, which is this module's shorthand and no public name.
-    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "guardrail", "floor"] = Field(
-        description=(
-            "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
-            "`bar`, `primary_reading` (a reading the question is declared to be decided on), `guardrail` (a judged "
-            "guardrail's margin) or `floor`."
+    criterion: Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"] = (
+        Field(
+            description=(
+                "Which kind of criterion: `aspect` (the aspect put to the campaign's question), `control`, `margin`, "
+                "`bar`, `primary_reading` (a reading the question is declared to be decided on), "
+                "`pass_rule` (the checks a pass is declared to be made of), `guardrail` (a judged "
+                "guardrail's margin) or `floor`."
+            )
         )
     )
     name: str | None = Field(
         default=None,
         description=(
             "Which one: a bar's measure, a primary reading as the design names it, a guardrail's dimension, a floor's "
-            "key (`Floor.key`). None for the aspect, the control and the margin."
+            "key (`Floor.key`). None for the aspect, the control, the margin and the pass rule."
         ),
     )
     # The two below are left out of the document when unset, so a criterion that is no floor serializes as before.
@@ -2921,7 +2924,7 @@ def asks_a_question(declared: AspectDeclaration | None) -> bool:
 def late_criteria(declared: AspectDeclaration | None, first_result_at: str | None) -> list[LateCriterion]:
     """Each criterion ``declared`` judges the aspect's readings by that was set after the first of them was stored,
     or carries no time, in the order a page names them: the aspect and its control (where a question asks it), its
-    margin, its bars, its primary readings (where a question asks it), its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
+    margin, its bars, its primary readings (where a question asks it), what its pass is made of, its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
     its line names), its floors.
 
     **Disclosed, never enforced** (owner, 2026-10-21 and 2026-10-23): a criterion set once its readings were visible
@@ -2968,6 +2971,9 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
     if asked_aspect:
         primaries_at = declared.primary_readings_declared_at or asked
         timed += [("primary_reading", reading, primaries_at) for reading in declared.design.primary_readings]
+    # What a pass is decides every pass rate the aspect states, asked or not, so it is timed always, once for the rule.
+    if declared.design.pass_checks:
+        timed.append(("pass_rule", None, declared.pass_checks_declared_at or asked))
     if not asked_aspect:
         timed += [("guardrail", guard.dimension, asked) for guard in declared.design.guardrail_margins]
     timed += [("floor", floor.key, floor.declared_at or asked) for floor in declared.floors]
@@ -3202,7 +3208,18 @@ class TrialRow(EvalDocumentModel):
         default=None,
         description="Why it failed (`FailCause`) or was lost (`LossCause`); None for a passed trial.",
     )
-    failed_checks: list[TrialCheck] = Field(default_factory=list, description="Each check it failed.")
+    failed_checks: list[TrialCheck] = Field(
+        default_factory=list, description="Each check it failed, of those the aspect's pass holds."
+    )
+    # Left out while empty, so a row of an aspect declaring no pass checks is the row it was.
+    outside_checks: list[TrialCheck] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check it failed that the aspect's declared pass leaves out (`AspectDesign.pass_checks`): none of "
+            "them failed the trial."
+        ),
+    )
     judged: dict[str, int] = Field(
         default_factory=dict, description="Each judged dimension's score, by its id (`RubricDim.name`, `__outcome__`)."
     )
@@ -3427,6 +3444,19 @@ class ArmCostSources(EvalDocumentModel):
         return math.fsum(part.usd or 0.0 for part in (self.candidate, self.inner_agent, self.external))
 
 
+class EveryCheckCount(EvalDocumentModel):
+    """An arm's pass count with every check held, beside the count its aspect's declared pass gives."""
+
+    passed: int = Field(ge=0, description="Trials that held every check they were graded on.")
+    usable: int = Field(
+        ge=0,
+        description=(
+            "Trials every check decided. It can be under `ArmScoreboard.usable`: a judge that could not tell on a "
+            "check the declared pass leaves out decides nothing here."
+        ),
+    )
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3436,6 +3466,15 @@ class ArmScoreboard(EvalDocumentModel):
     usable: int = Field(ge=0, description="Trials not lost: `ran` less every lost one.")
     passed: int = Field(ge=0, description="Usable trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Usable trials that failed, by cause.")
+    # Left out while unset, so an arm of an aspect declaring no pass checks is the document, and the evidence, it was.
+    held_every_check: EveryCheckCount | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The count with every check held, where the aspect declares the checks its pass is made of "
+            "(`AspectDesign.pass_checks`). None = none declared, and `passed` is that count."
+        ),
+    )
     cases: int = Field(ge=0, description="Distinct cases run.")
     usable_cases: int = Field(ge=0, description="Distinct cases with at least one usable trial.")
     no_criterion: int = Field(
@@ -3695,6 +3734,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by primary readings: `multiple_comparisons.exploratory`, a family's `primary_readings` and a late
     # criterion of kind `primary_reading` are written only where the aspect's design declares primary readings, so a
     # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
+    # Unmoved by a declared pass: an arm's `held_every_check`, a trial's `outside_checks` and a late criterion of kind
+    # `pass_rule` are written only where the aspect's design declares its pass checks.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )

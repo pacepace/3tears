@@ -1001,7 +1001,7 @@ class CaseOverlap(_Part):
 class LateCriterion(_Part):
     """A criterion set after the results were visible."""
 
-    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate.")
+    criterion: str = Field(description="What was set: aspect, control, margin, floor, gate, pass_rule.")
     name: str | None = Field(default=None, description="Which one, where several could be.")
     set_at: str = Field(description="When it was set.")
     # The two below are left out of the document when unset, so an input built before they existed digests as it did.

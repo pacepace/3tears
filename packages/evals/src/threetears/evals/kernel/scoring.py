@@ -66,7 +66,6 @@ from threetears.evals.kernel.result_condition import (
     trial_exclusion,
 )
 from threetears.evals.kernel.result_reading import LatencyView, ResultView, ScoreView
-from threetears.evals.kernel.host.bars import DEFAULT_PASS_THRESHOLD
 from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.metrics import (
     MATCH_MEASURE,
@@ -465,7 +464,7 @@ class TrialVerdict:
 
 
 def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
-    """Whether one trial passed, and why: the rule pass^k reads, which a report's census states alike
+    """Whether one trial passed, and why: the rule pass^k and a report's census both read
     (``analysis.bundle.trials.read_trial``).
 
     A trial passes when its candidate answered and it failed nothing the standard holds: no check
@@ -632,28 +631,6 @@ _NO_PASS_CHECK_READ_REASON = (
 )
 
 
-def has_pass_criterion(result: ResultView, *, catalog: Mapping[str, MetricDescriptor]) -> bool:
-    """Whether pass^k has anything to conjoin on this result: a goal-state check, a label, a check a host declares, a
-    capability criterion, or a judge.
-
-    The one answer pass^k and the census both read, so an attempt pass^k leaves out for having no criterion is a trial
-    the census counts apart (``no_criterion``). A label (:data:`~threetears.evals.kernel.metrics.MATCH_MEASURE`) is a
-    criterion, so a classifier scored only against its expected label has a measured pass^k: the share of its cases it
-    labelled right on every repeat. So is a measure the result carries that its descriptor calls a check
-    (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.is_check`), so an arm held by such a check alone has one
-    too. A result with no criterion is not a failed attempt: pass^k cannot ask it anything, so it is left out (#688)
-    rather than read as failing every criterion it never had, which read 0.0. A result whose run pinned a judge
-    (``judge_model``) is in, scored or not: its criteria were asked, so a judged arm whose candidate failed before
-    the judge ran still fails.
-
-    :param result: The eval result.
-    :param catalog: Each measure the result carries, described as the host declares it (:func:`measure_catalog_of`).
-    :return: True when pass^k can decide the attempt.
-    """
-    # The threshold says which side of the bar a score falls, never whether it was graded, so any reads the same here.
-    return not trial_verdict(result, PassStandard(threshold=DEFAULT_PASS_THRESHOLD, catalog=catalog)).no_criterion
-
-
 def _trial_pass(result: ResultView, standard: PassStandard) -> tuple[bool | None, bool]:
     """Whether one attempt passed (:func:`trial_verdict`), ``None`` when pass^k leaves it out, and whether it left
     because a judge could not tell.
@@ -756,7 +733,7 @@ def compute_pass_hat_k(
         "pass_hat_k_unmeasured_reason": str | None}}``.
 
         An attempt with nothing to conjoin — no goal-state check, no label, no declared check and no judge
-        (:func:`has_pass_criterion`) — is left out and counted in ``n_no_criterion_excluded``, never read as a fail
+        (:attr:`TrialVerdict.no_criterion`) — is left out and counted in ``n_no_criterion_excluded``, never read as a fail
         (#688); where no attempt had one, ``pass_hat_k`` is None and ``pass_hat_k_unmeasured_reason`` says why.
 
         ``pass_hat_k`` is the curve's value at ``k`` and ``n_cases_at_k`` the cases it averages:
@@ -1994,6 +1971,8 @@ __all__ = [
     "NO_PASS_CRITERION_REASON",
     "CellSummary",
     "CompositeBasis",
+    "PassStandard",
+    "TrialVerdict",
     "capability_scores",
     "composite_basis",
     "compute_async_delivery_summary",
@@ -2016,7 +1995,6 @@ __all__ = [
     "compute_pass_hat_k",
     "compute_per_case_composites",
     "failed_checks",
-    "has_pass_criterion",
     "measure_catalog_of",
     "case_pass_hat_k",
     "median_unbiased_quantile",
@@ -2032,6 +2010,7 @@ __all__ = [
     "pool_composite_bases",
     "pool_pass_hat_k",
     "pool_pass_hat_k_attempts",
+    "trial_verdict",
     "reconstruct_completeness",
     "result_composite",
     "summarize_completeness",

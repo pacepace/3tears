@@ -1247,6 +1247,17 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
             "None = declared with the aspect (`asked_at`)."
         ),
     )
+    pass_checks_declared_at: str | None = Field(
+        default=None,
+        # Written only when set, so an aspect whose pass checks were declared with it is stored as it was.
+        exclude_if=lambda value: value is None,
+        description=(
+            "When the design's `pass_checks` were declared (ISO-8601), where that was after `asked_at`: pass checks "
+            "set on an aspect when it was adopted (a create's `pass_checks`) are dated then, and named as set after "
+            "the results were in where that is later than the aspect's first stored result. None = declared with the "
+            "aspect (`asked_at`)."
+        ),
+    )
     undo: Literal["hard"] | None = Field(
         default=None,
         # Written only when declared, so an aspect declaring none is stored as it was before the field.
