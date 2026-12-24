@@ -56,6 +56,7 @@ from threetears.evals.schema.models import (
     RunCompleteness,
 )
 from threetears.evals.kernel.result_condition import (
+    CandidateFailureCause,
     ExclusionCause,
     ResultOutcome,
     candidate_failure_cause,
@@ -71,6 +72,7 @@ from threetears.evals.kernel.metrics import (
     MetricDescriptor,
     describe_reported_measure,
     goal_check_measure,
+    goal_check_of,
 )
 from threetears.evals.kernel.identity import StateCoordinateError, resolve_context_identity
 from threetears.evals.kernel.usage_capture import (
@@ -406,49 +408,150 @@ def measure_catalog_of(results: Iterable[ResultView], measures: MeasureRegistry 
     return {name: describe_reported_measure(name, registry) for name in names}
 
 
-def _result_passes(result: ResultView, *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]) -> bool:
-    """A result passes iff it failed no check (:func:`failed_checks`) and every capability rubric dim cleared the bar.
+@dataclass(frozen=True, slots=True)
+class PassStandard:
+    """What a trial is held to: the one statement of it every reader of "did this trial pass" is given.
 
-    A boundary dim is a guardrail, decided on its own, and takes no part (:func:`capability_scores`).
-
-    Only decides pass/fail for a result that is not infra-excluded — callers
-    (:func:`compute_pass_hat_k`) drop ``INFRA_EXCLUDE`` before calling this, so a
-    judge/timeout/factory infra failure never reaches here to be floored (that
-    would score infra as candidate quality).
-
-    Two fail guards remain: a **candidate failure** is a hard fail, whatever its cause — read
-    from :func:`~threetears.evals.kernel.result_condition.candidate_failure_cause`, the one place
-    that names why a result is one, so a cause added there is a fail here without a second edit.
-    Today that is a model the candidate's configuration runs failing (its own turn model or an
-    inner agent's model; a refusal of the calling account is infra, not this) — otherwise the judge
-    scores a failed transcript as a clean pass — or a turn the output cap cut off, which
-    leaves a clean transcript and no ``candidate_error`` at all, so reading that field alone would
-    pass it. And a result with zero scoreable outcomes is not a vacuous pass — otherwise an
-    empty-score slot would inflate pass^k to 100%.
+    :ivar threshold: The 1-5 level a judged dimension must reach (a pass/fail dimension's bar is its own pass).
+    :ivar catalog: Each measure the trials carry, described as the host declares it (:func:`measure_catalog_of`, or a
+        report's own catalog), which says which measures are checks.
+    :ivar pass_checks: The checks a pass is made of, named as the aspect's design declares them
+        (:attr:`~threetears.evals.kernel.declaration.AspectDesign.pass_checks`): a goal check by its verbatim text, a
+        check measure by its key, a judged dimension by its name. Every other check is read on its own and decides no
+        trial. Empty = none declared, and a pass holds every check a trial was graded on, a check measure declared a
+        guardrail with them.
     """
-    if candidate_failure_cause(result) is not None:
-        return False
-    scores = capability_scores(result)
-    if not result.goal_state_outcomes and not scores and not _carries_a_check(result, catalog):
-        return False
-    if failed_checks(result, catalog):
-        return False
-    if any(not s.clears(rubric_threshold) for s in scores):
-        return False
-    return True
+
+    threshold: int
+    catalog: Mapping[str, MetricDescriptor]
+    pass_checks: frozenset[str] = frozenset()
+
+    def holds(self, name: str) -> bool:
+        """Whether a check can fail a trial under this standard, by the name it is read under.
+
+        :param name: A check's measure key (a goal check's is
+            :func:`~threetears.evals.kernel.metrics.goal_check_measure`), or a judged dimension's name.
+        :return: True where no pass checks are declared, or ``name`` is one of them.
+        """
+        return not self.pass_checks or (goal_check_of(name) or name) in self.pass_checks
 
 
-def _already_failed(result: ResultView, *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]) -> bool:
-    """Whether what the trial has already shown decides it as a fail, whatever its unscored dims say.
+@dataclass(frozen=True, slots=True)
+class TrialVerdict:
+    """How one trial ended under a :class:`PassStandard`, and what decided it.
 
-    A failed check (:func:`failed_checks`) or a scored rubric dim under the bar fails the trial on its own, so
-    a judge answering it could not tell on another dim leaves nothing undecided. Without this the
-    exclusion meant for an undecidable trial also swallowed decided failures — a hold or act
-    template lost exactly the trials it failed, and pass^k rose.
+    :ivar state: ``passed``, ``failed`` (counted against the candidate) or ``lost`` (undecided, counted nowhere).
+    :ivar cause: Why it failed (the candidate's own failure, else ``check``, else ``judged``) or was lost (its
+        :data:`~threetears.evals.kernel.result_condition.ExclusionCause`); None where it passed.
+    :ivar failed_checks: The checks of the standard it failed. Empty on a lost trial, which nothing decided.
+    :ivar below_bar: The judged dimensions of the standard it scored under the bar, by name. Empty on a lost trial.
+    :ivar graded_on: What of the standard graded it, by the name each is read under, whatever each read.
+    :ivar asked: Whether nothing of the standard graded it though it was held to something: a judge was asked and
+        scored nothing, or, under declared pass checks, its candidate failed before any could be read.
     """
-    if failed_checks(result, catalog):
+
+    state: Literal["passed", "failed", "lost"]
+    cause: CandidateFailureCause | ExclusionCause | Literal["check", "judged"] | None
+    failed_checks: tuple[FailedCheck, ...]
+    below_bar: tuple[str, ...]
+    graded_on: tuple[str, ...]
+    asked: bool
+
+    @property
+    def no_criterion(self) -> bool:
+        """Whether the trial had nothing to pass: nothing of the standard graded it, and it was asked nothing."""
+        return not self.graded_on and not self.asked
+
+
+def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
+    """Whether one trial passed, and why: the rule pass^k and a report's census both read
+    (``analysis.bundle.trials.read_trial``).
+
+    A trial passes when its candidate answered and it failed nothing the standard holds: no check
+    (:func:`failed_checks`), no capability dimension under the bar. A boundary dimension is a guardrail, decided on its
+    own, and takes no part (:func:`capability_scores`).
+
+    - **A candidate failure fails**, whatever its cause and whatever the standard names
+      (:func:`~threetears.evals.kernel.result_condition.candidate_failure_cause`, the one place that names why a result
+      is one). A judge otherwise scores a failed transcript as a clean pass.
+    - **A fault of the setup loses the trial**, a judge that broke included, whatever its scores say
+      (:func:`~threetears.evals.kernel.result_condition.trial_exclusion`).
+    - **Judging the standard needs and lacks loses it too** (the judge could not tell, or the cost cap kept it from
+      being asked), unless a failed check or a dimension under the bar has already decided it: no answer could rescue
+      it, and dropping it would raise the pass rate by exactly the trials it failed. Judging outside the declared pass
+      checks is not needed, so its absence loses nothing.
+
+    :param result: The trial.
+    :param standard: What it is held to.
+    :return: How it ended.
+    """
+    graded_on = _graded_on(result, standard)
+    failure = candidate_failure_cause(result)
+    asked = not graded_on and (failure is not None if standard.pass_checks else _judge_was_asked(result))
+    failed = tuple(check for check in failed_checks(result, standard.catalog) if standard.holds(check.measure))
+    below = tuple(
+        score.dim
+        for score in capability_scores(result)
+        if standard.holds(score.dim) and not score.clears(standard.threshold)
+    )
+    decided: Literal["check", "judged"] | None = "check" if failed else "judged" if below else None
+    exclusion = trial_exclusion(result)
+    if exclusion in _JUDGING_ONLY and (
+        decided is not None or not _judging_is_missed(result, exclusion, graded_on, standard)
+    ):
+        exclusion = None
+    if exclusion is not None:
+        return TrialVerdict("lost", exclusion, failed_checks=(), below_bar=(), graded_on=graded_on, asked=asked)
+    cause = failure or decided
+    return TrialVerdict(
+        "passed" if cause is None else "failed",
+        cause,
+        failed_checks=failed,
+        below_bar=below,
+        graded_on=graded_on,
+        asked=asked,
+    )
+
+
+def _graded_on(result: ResultView, standard: PassStandard) -> tuple[str, ...]:
+    """What of ``standard`` graded the trial, by the name each is read under: its goal checks, then its label and check
+    measures by name, then its scored capability dimensions."""
+    goals = [goal_check_measure(check.expression) for check in result.goal_state_outcomes]
+    measures = [
+        name
+        for name in sorted(result.host_measures)
+        if name == MATCH_MEASURE or ((descriptor := standard.catalog.get(name)) is not None and descriptor.is_check)
+    ]
+    dims = [score.dim for score in capability_scores(result)]
+    return tuple(name for name in (*goals, *measures, *dims) if standard.holds(name))
+
+
+def _capability_cannot_tell(result: ResultView) -> set[str]:
+    """The judged dimensions the judge answered it could not tell on, the guardrails left out."""
+    return set(result.judge_cannot_tell) - set(result.judge_cannot_tell_boundary)
+
+
+def _judge_was_asked(result: ResultView) -> bool:
+    """Whether the trial was held to a judge, scored or not: its run pinned one, or one answered it could not tell."""
+    return bool(_capability_cannot_tell(result)) or result.judge_model is not None
+
+
+def _judging_is_missed(
+    result: ResultView, exclusion: ExclusionCause | None, graded_on: Sequence[str], standard: PassStandard
+) -> bool:
+    """Whether the judging a trial lacks (``exclusion``, one of :data:`_JUDGING_ONLY`) is judging its pass reads: any of
+    it where no pass checks are declared; under declared ones, a dimension among them the judge could not tell on, or,
+    where the cost cap kept the judge from being asked, any of them the trial carries no reading of."""
+    if not standard.pass_checks:
         return True
-    return any(not s.clears(rubric_threshold) for s in capability_scores(result))
+    if exclusion == "cost_cap":
+        return not standard.pass_checks <= {goal_check_of(name) or name for name in graded_on}
+    return bool(standard.pass_checks & _capability_cannot_tell(result))
+
+
+#: The exclusions that leave only a trial's judging unread — the judge could not tell, or the cost cap kept it from
+#: being asked — so a failed check or a sub-bar dim still decides the trial.
+_JUDGING_ONLY: frozenset[ExclusionCause | None] = frozenset({"judge_cannot_tell", "cost_cap"})
 
 
 class PassHatPoint(TypedDict):
@@ -521,87 +624,47 @@ NO_PASS_CRITERION_REASON = (
     "nothing for pass^k to conjoin: it is unmeasured, not 0; read the arm's own measures instead"
 )
 
+#: The same where the aspect declares its pass checks: its attempts may hold other checks, which are no part of a pass.
+_NO_PASS_CHECK_READ_REASON = (
+    "no attempt carried a reading of any check the aspect's pass is made of, so there is nothing for pass^k to "
+    "conjoin: it is unmeasured, not 0; read the arm's own measures instead"
+)
 
-def has_pass_criterion(result: ResultView, *, catalog: Mapping[str, MetricDescriptor]) -> bool:
-    """Whether pass^k has anything to conjoin on this result: a goal-state check, a label, a check a host declares, a
-    capability criterion, or a judge.
 
-    The one answer pass^k and the census both read, so an attempt pass^k leaves out for having no criterion is a trial
-    the census counts apart (``no_criterion``). A label (:data:`~threetears.evals.kernel.metrics.MATCH_MEASURE`) is a
-    criterion, so a classifier scored only against its expected label has a measured pass^k: the share of its cases it
-    labelled right on every repeat. So is a measure the result carries that its descriptor calls a check
-    (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.is_check`), so an arm held by such a check alone has one
-    too. A result with no criterion is not a failed attempt: pass^k cannot ask it anything, so it is left out (#688)
-    rather than read as failing every criterion it never had, which read 0.0. A result whose run pinned a judge
-    (``judge_model``) is in, scored or not: its criteria were asked, so a judged arm whose candidate failed before
-    the judge ran still fails.
+def _trial_pass(result: ResultView, standard: PassStandard) -> tuple[bool | None, bool]:
+    """Whether one attempt passed (:func:`trial_verdict`), ``None`` when pass^k leaves it out, and whether it left
+    because a judge could not tell.
 
-    :param result: The eval result.
-    :param catalog: Each measure the result carries, described as the host declares it (:func:`measure_catalog_of`).
-    :return: True when pass^k can decide the attempt.
+    A lost attempt counts toward no case's depth, so a case whose every attempt is lost vanishes from the denominator.
+    An attempt with nothing to pass is left out too: unmeasured, never a fail (#688), counted by
+    :func:`_no_criterion_count`. One a judge was asked about and nothing graded is no pass: an empty slot read as one
+    would inflate pass^k to 100%.
     """
-    capability_cannot_tell = set(result.judge_cannot_tell) - set(result.judge_cannot_tell_boundary)
-    return bool(
-        result.goal_state_outcomes
-        or _carries_a_check(result, catalog)
-        or capability_scores(result)
-        or capability_cannot_tell
-        or result.judge_model is not None
-    )
-
-
-def _carries_a_check(result: ResultView, catalog: Mapping[str, MetricDescriptor]) -> bool:
-    """Whether the result carries a label or a measure its host declares as a check: what :func:`failed_checks` reads
-    beside goal checks."""
-    return any(
-        name == MATCH_MEASURE or ((descriptor := catalog.get(name)) is not None and descriptor.is_check)
-        for name in result.host_measures
-    )
-
-
-#: The exclusions that leave only a trial's judging unread — the judge could not tell, or the cost cap kept it from
-#: being asked — so a failed check or a sub-bar dim still decides the trial.
-_JUDGING_ONLY: frozenset[ExclusionCause | None] = frozenset({"judge_cannot_tell", "cost_cap"})
-
-
-def _trial_pass(
-    result: ResultView, *, rubric_threshold: int, catalog: Mapping[str, MetricDescriptor]
-) -> tuple[bool | None, bool]:
-    """Whether one attempt passed, ``None`` when it is left out — and whether it left as cannot-tell.
-
-    Infra-excluded attempts (judge_error, a cell timeout charged to the rig —
-    runner._DEADLINE_CHARGE —, factory/simulator/delivery infra) are left out, so they count
-    toward no case's depth; a case whose every attempt is excluded vanishes from the denominator.
-    A judge that could not tell on a dim the pass needs leaves the attempt out too, unless a failed
-    check or a sub-bar dim has already decided it — then it is the fail it is. Candidate failures
-    are attempts that failed.
-    """
-    exclusion = trial_exclusion(result)
-    if exclusion in _JUDGING_ONLY and _already_failed(result, rubric_threshold=rubric_threshold, catalog=catalog):
-        # The unscored dim cannot rescue a trial a failed check or a sub-bar dim has already
-        # decided, so it counts as the fail it is rather than vanishing from the denominator.
-        exclusion = None
-    if exclusion is not None:
-        return None, exclusion == "judge_cannot_tell"
-    if not has_pass_criterion(result, catalog=catalog):
-        # Nothing to conjoin: unmeasured for pass^k, never a fail (#688). Counted by the callers.
+    verdict = trial_verdict(result, standard)
+    if verdict.state == "lost":
+        return None, verdict.cause == "judge_cannot_tell"
+    if verdict.no_criterion:
         return None, False
-    return classify_result(result) is ResultOutcome.OK and _result_passes(
-        result, rubric_threshold=rubric_threshold, catalog=catalog
-    ), False
+    return verdict.state == "passed" and bool(verdict.graded_on), False
 
 
-def _no_criterion_count(results: Iterable[ResultView], catalog: Mapping[str, MetricDescriptor]) -> int:
-    """The attempts pass^k leaves out because they carry no pass criterion (:func:`has_pass_criterion`).
+def _no_criterion_count(results: Iterable[ResultView], standard: PassStandard) -> int:
+    """The attempts pass^k leaves out because they had nothing to pass (:attr:`TrialVerdict.no_criterion`).
 
     Only those it would otherwise have read: an attempt left out for a fault or a judge's can't-tell is counted
     there, not here.
     """
-    return sum(1 for r in results if trial_exclusion(r) is None and not has_pass_criterion(r, catalog=catalog))
+    verdicts = (trial_verdict(result, standard) for result in results)
+    return sum(1 for verdict in verdicts if verdict.state != "lost" and verdict.no_criterion)
 
 
 def _pass_hat_k_entry(
-    attempts_by_case: Mapping[Any, list[bool]], *, k: int, n_cannot_tell: int, n_no_criterion: int = 0
+    attempts_by_case: Mapping[Any, list[bool]],
+    *,
+    k: int,
+    n_cannot_tell: int,
+    n_no_criterion: int = 0,
+    no_criterion_reason: str = NO_PASS_CRITERION_REASON,
 ) -> dict[str, Any]:
     """The one row shape both pass^k producers return, so the two cannot describe a pool differently."""
     curve = _pass_hat_k_curve(attempts_by_case.values())
@@ -624,7 +687,7 @@ def _pass_hat_k_entry(
         # Attempts with nothing for pass^k to conjoin — no check, no label, no judge (#688): left out, never failed.
         "n_no_criterion_excluded": n_no_criterion,
         # Why pass^k has no value at all, where the reason is that nothing had a criterion; None otherwise.
-        "pass_hat_k_unmeasured_reason": NO_PASS_CRITERION_REASON if n_no_criterion and not scored else None,
+        "pass_hat_k_unmeasured_reason": no_criterion_reason if n_no_criterion and not scored else None,
     }
 
 
@@ -670,7 +733,7 @@ def compute_pass_hat_k(
         "pass_hat_k_unmeasured_reason": str | None}}``.
 
         An attempt with nothing to conjoin — no goal-state check, no label, no declared check and no judge
-        (:func:`has_pass_criterion`) — is left out and counted in ``n_no_criterion_excluded``, never read as a fail
+        (:attr:`TrialVerdict.no_criterion`) — is left out and counted in ``n_no_criterion_excluded``, never read as a fail
         (#688); where no attempt had one, ``pass_hat_k`` is None and ``pass_hat_k_unmeasured_reason`` says why.
 
         ``pass_hat_k`` is the curve's value at ``k`` and ``n_cases_at_k`` the cases it averages:
@@ -688,6 +751,7 @@ def compute_pass_hat_k(
     """
     if k is not None and k < 1:
         raise ValueError(f"pass^k needs k >= 1, got {k}")
+    standard = PassStandard(threshold=rubric_threshold, catalog=catalog)
     attempts: dict[tuple[str, str], dict[Hashable, list[bool]]] = {}
     cannot_tell: dict[tuple[str, str], int] = {}
     k_observed: dict[tuple[str, str], int] = {}
@@ -697,7 +761,7 @@ def compute_pass_hat_k(
         # reports — as nothing measured, not as absent.
         cases = attempts.setdefault(group, {})
         k_observed[group] = max(k_observed.get(group, 0), r.k_iteration)
-        passed, was_cannot_tell = _trial_pass(r, rubric_threshold=rubric_threshold, catalog=catalog)
+        passed, was_cannot_tell = _trial_pass(r, standard)
         if was_cannot_tell:
             cannot_tell[group] = cannot_tell.get(group, 0) + 1
         if passed is None:
@@ -707,7 +771,7 @@ def compute_pass_hat_k(
     no_criterion: dict[tuple[str, str], int] = {}
     for r in results:
         group = (r.model, r.eval_run_id)
-        no_criterion[group] = no_criterion.get(group, 0) + _no_criterion_count([r], catalog)
+        no_criterion[group] = no_criterion.get(group, 0) + _no_criterion_count([r], standard)
     return {
         group: _pass_hat_k_entry(
             cases,
@@ -1192,6 +1256,7 @@ def pool_pass_hat_k_attempts(
     cell_of_run: Mapping[str, Hashable],
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int = 3,
+    pass_checks: Collection[str] = (),
 ) -> tuple[dict[tuple[Hashable, str, str, str], list[bool]], int]:
     """Each case's scored attempts in one pool, keyed as :func:`pool_pass_hat_k` keys them.
 
@@ -1203,14 +1268,17 @@ def pool_pass_hat_k_attempts(
     :param cell_of_run: Run id → its cell, from :func:`pass_hat_k_cell`; a run absent from it is its own cell.
     :param catalog: Each measure the pool carries, described as the host declares it (:func:`measure_catalog_of`).
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
+    :param pass_checks: The checks a pass is made of, where the pool is read for an aspect that declares them
+        (:attr:`PassStandard.pass_checks`); empty holds every check.
     :return: ``(attempts, n_cannot_tell)``: each ``(cell, variant_key, model, test_case_id)`` unit's scored attempts
         in result order, and the attempts left out because a judge could not tell. A unit whose every attempt was
         left out is absent.
     """
+    standard = PassStandard(threshold=rubric_threshold, catalog=catalog, pass_checks=frozenset(pass_checks))
     cases: dict[tuple[Hashable, str, str, str], list[bool]] = {}
     n_cannot_tell = 0
     for r in results:
-        passed, was_cannot_tell = _trial_pass(r, rubric_threshold=rubric_threshold, catalog=catalog)
+        passed, was_cannot_tell = _trial_pass(r, standard)
         n_cannot_tell += was_cannot_tell
         if passed is None:
             continue
@@ -1245,6 +1313,7 @@ def pool_pass_hat_k(
     k: int,
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int = 3,
+    pass_checks: Collection[str] = (),
 ) -> dict[str, Any]:
     """Estimate pass^k over one pool of results, pooling a case's attempts across runs of one cell.
 
@@ -1265,6 +1334,7 @@ def pool_pass_hat_k(
         ``k_iteration`` counters restart, so no depth can be read off the attempts.
     :param catalog: Each measure the pool carries, described as the host declares it (:func:`measure_catalog_of`).
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
+    :param pass_checks: The checks a pass is made of, as :func:`pool_pass_hat_k_attempts` reads them.
     :return: One entry in :func:`compute_pass_hat_k`'s row shape, ``n_test_cases`` counting
         case-within-cell units.
     :raises ValueError: ``k`` is below 1.
@@ -1272,10 +1342,15 @@ def pool_pass_hat_k(
     if k < 1:
         raise ValueError(f"pass^k needs k >= 1, got {k}")
     cases, n_cannot_tell = pool_pass_hat_k_attempts(
-        results, cell_of_run=cell_of_run, catalog=catalog, rubric_threshold=rubric_threshold
+        results, cell_of_run=cell_of_run, catalog=catalog, rubric_threshold=rubric_threshold, pass_checks=pass_checks
     )
+    standard = PassStandard(threshold=rubric_threshold, catalog=catalog, pass_checks=frozenset(pass_checks))
     return _pass_hat_k_entry(
-        cases, k=k, n_cannot_tell=n_cannot_tell, n_no_criterion=_no_criterion_count(results, catalog)
+        cases,
+        k=k,
+        n_cannot_tell=n_cannot_tell,
+        n_no_criterion=_no_criterion_count(results, standard),
+        no_criterion_reason=_NO_PASS_CHECK_READ_REASON if pass_checks else NO_PASS_CRITERION_REASON,
     )
 
 
@@ -1896,6 +1971,8 @@ __all__ = [
     "NO_PASS_CRITERION_REASON",
     "CellSummary",
     "CompositeBasis",
+    "PassStandard",
+    "TrialVerdict",
     "capability_scores",
     "composite_basis",
     "compute_async_delivery_summary",
@@ -1918,7 +1995,6 @@ __all__ = [
     "compute_pass_hat_k",
     "compute_per_case_composites",
     "failed_checks",
-    "has_pass_criterion",
     "measure_catalog_of",
     "case_pass_hat_k",
     "median_unbiased_quantile",
@@ -1934,6 +2010,7 @@ __all__ = [
     "pool_composite_bases",
     "pool_pass_hat_k",
     "pool_pass_hat_k_attempts",
+    "trial_verdict",
     "reconstruct_completeness",
     "result_composite",
     "summarize_completeness",

@@ -440,6 +440,7 @@ LATE_CHOICES: Final[dict[str, str]] = {
     "aspect": "which aspects to test",
     "control": "what to compare against",
     "primary_reading": "what counts as winning",
+    "pass_rule": "what counts as a pass",
     "margin": "how much worse is still acceptable",
     "floor": "how low a result may go",
     "bar": "the level to reach",
