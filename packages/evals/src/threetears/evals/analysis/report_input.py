@@ -904,8 +904,9 @@ class UnknownTrials(_Part):
     opposed: bool = Field(
         default=False,
         exclude_if=lambda value: not value,
-        description="Whether the arm reads ahead with them counted one way and behind with them counted the other: then no "
-        "luck is given, since no direction is shown for luck to have given.",
+        description="Whether the arm reads ahead with them counted one way and behind with them counted the other, one of "
+        "the two a gap luck is unlikely to give: then no luck is given, since no direction is shown for luck to have "
+        "given, and the contrast is undecided.",
     )
     luck_without: Number | None = Field(
         default=None,

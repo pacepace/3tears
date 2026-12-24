@@ -46,11 +46,16 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 
 **Changed.**
 
+- **The evals onboarding is rewritten around the reader's own app.** The README starts from your own function. The ladder
+  teaches one habit a rung, and rung 3 asks about the whole invoice. A table says how many cases a comparison takes.
+  `examples/3-invoices/ci.py` now fails a build whose run did not finish: if you copied it, exit by `result.exit_code()`.
+  Rung 2's stronger judge moved to `2-replies/stronger.py`.
 - **A difference luck would give over 10% of the time reads "no clear difference"** (owner ruling, 2026-12-24). One phrase,
   with no direction and its luck figure beside it, replaces "maybe better", "maybe worse" and "no sign of a difference" on
   every page, chart, key, listing and cost row. It never says the two are the same. A page-one row luck gives at least half
-  the time prints its figure too, and a long table's last line says which rows it left out and why. Outcomes, gates, advice
-  and stored values are unchanged. The analyst's skill says the same (a new ledger entry, unmeasured).
+  the time prints its figure too, and a long table's last line says which rows it left out and why. Where trials that were
+  not read could turn a difference round, it reads "undecided" with how many. Outcomes, gates, advice and stored values
+  are unchanged. The analyst's skill says the same (a new ledger entry, unmeasured).
 - **Ranges hold their level near the end of a scale.** A mean on a declared range (a 1 to 5 score, a share) and a count
   reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
   the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was
@@ -89,7 +94,7 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - A floor on a lower-is-better check gets the status its opposite would: its unread trials were counted from the wrong end.
 - A measure with no declared range says how many trials it was read without, on its comparison, its bar and in a gate.
 - A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a
-  cost gap luck was unlikely to give. The line names that cost.
+  cost gap luck was unlikely to give. The line names that cost. Under 8 cases it says they are too few to tell.
 - Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide
   every regression. Every per-case reading counts all trials, and the page says how many it lists. A larger campaign frozen
   before this build does not hold what each case came to, so its page says so: analyze it again to see its cases (#1226).
@@ -107,12 +112,14 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   it is read on (#1126).
 - **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is
   known to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name.
-  Where that is only not known, the verdicts decide and the gate says so first, naming the file that was edited.
+  Where that is only not known, the verdicts decide and the gate says so under its outcome, naming the file that was
+  edited.
 - A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
   comparison, as editing its rubric does.
 - Whether a runner's or a grader's code changed is read from its files as written. It changed where its definition, or a
   statement of its own file that it reaches by name, was edited. Where another file of yours that it may depend on was
-  edited, or what an arm was built with (a factory's or an object's argument), the print, the page and the gate say it
+  edited, or a setting the eval's own file makes as it starts, or what an arm was built with (a factory's or an object's
+  argument), the print, the page and the gate say it
   is not known, naming the file, and the gate is decided by its verdicts. A case added beside a plain function says
   nothing.
 - A report its last review cleared is stored when the package's own code breaks in the optional revision after it.

@@ -23,7 +23,7 @@ from threetears.evals.analysis.bundle.schema import (
     FloorContrast,
     UnknownPasses,
 )
-from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, covering_interval
 
@@ -320,8 +320,10 @@ def luck_read(
 
     **Where some trial was not read on it**, both are read with every such trial of the arm at the reading's
     worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
-    two run opposite ways there is no luck to give (``opposed``): it is how often chance would give a gap that way, and
-    no way is shown. So no word a page chooses by them is stronger than the trials bear whatever the unread ones held.
+    two run opposite ways and luck is unlikely to give one of them, there is no luck to give (``opposed``): it is how
+    often chance would give a gap that way, and no way is shown. Where luck would give either, no gap is clear however
+    they are counted, and the larger luck says so. So no word a page chooses by them is stronger than the trials bear
+    whatever the unread ones held.
 
     :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
         values are not held.
@@ -340,9 +342,10 @@ def luck_read(
         both_ways = (unknown.at_worst, unknown.at_best)
         ways = {gap_way(*sides) for sides in both_ways}
         lucks = [luck for sides in both_ways if (luck := _luck(*sides)) is not None]
+        opposed = len(ways) > 1 and (len(lucks) < len(both_ways) or min(lucks) <= LUCK_EDGE)
         return {
             **base,
-            "luck": max(lucks) if lucks and len(ways) == 1 else None,
+            "luck": max(lucks) if lucks and not opposed else None,
             "luck_range": covering_interval([_range(*sides) for sides in both_ways]),
             "unknown_passes": {
                 "arm": unknown.contrast,
@@ -350,7 +353,7 @@ def luck_read(
                 "control": unknown.control,
                 "control_ran": unknown.control_ran,
                 "luck_without": _luck(control, arm),
-                "opposed": len(ways) > 1,
+                "opposed": opposed,
             },
         }
     if _withheld(observations):

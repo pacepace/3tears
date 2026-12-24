@@ -16,7 +16,7 @@ your app, never its end users. The terms are those of [Concepts](concepts.md).
   `asyncio.run` is needed in it ([the ladder](ladder.md)).
 
 Each eval runs into its default store (`.evals/evals.sqlite` under the directory you run from, in a scope named after
-the eval), prints its result quietly (`--verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
+the eval), prints its result quietly (`FILE --verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
 The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed or one
 arm missed a bar registered for it, so a CI step that runs an eval file fails on a regression, a breach, a guardrail
 not shown held, or a missed bar, or because the code changed since the cases it reads ran ([`gate`](#gate)). Any other
@@ -89,6 +89,50 @@ Run it twice. The second run reads the first run's results from the file, becaus
 - **Keep the file across releases.** Runs, results and cases are the evidence core: a later release reads them as
   stored. A comparison's campaign and analysis are not kept that way: when their format changes, a release refuses
   them, and you make them again over the kept runs ([what is kept](adopting-a-host.md#stored-data-what-is-kept)).
+
+## Run a comparison again
+
+Run a comparison again under its name, into the same store, and it continues: the cases it holds are read as they ran, and
+only what is missing runs. So when a reading is undecided, add cases to the end of the file and run it again, as often as
+you like, with nothing declared first. Each comparison of the arms on a pass rate, or on a score within its declared
+range, keeps its error rate however often you look: the order the cases are read in is fixed before any answer, and the
+bet that reads them needs no count declared ahead. The price is somewhat wider intervals than a test planned for one
+look. Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
+again is not covered.
+
+**After an edit, give the arm or the eval a new name** (`v2` becomes `v3`), and every case runs again. Two kinds of change
+need no renaming, because the package compares what they declare: every case runs again by itself, and the print says why
+(`A new comparison: v2's prompt changed ...`):
+
+- an arm built with `Model.prompt`: its prompt, system message, answer schema, model or settings;
+- the design: an arm's name or levers, the control, the question, its margin or `undo`, the repeats, a grader's name or
+  what it declares, a judge's model, settings, criteria or `case_material`, a `Log`'s outputs, or a case already run that
+  was edited, moved or removed. `cell_timeout_s=` is no part of it.
+
+The control runs again too: you edited v2 after seeing v1's answers, and against those same answers a lucky edit looks
+better than it is.
+
+**An edit to a plain function starts nothing**, a runner's or a grader's, because its code is not all it depends on. The
+first line says what the package can tell:
+
+| It says | When | The gate |
+|---|---|---|
+| `v2's code (PROMPT) changed after these 24 cases ran` | You edited the function, or a constant, helper or class of its own file that it uses; or a tool was added or removed. | Fails, exit 4: the figures are about the code as it was, or about both together once cases are added. |
+| `Not known whether v2 changed: prompts.py was edited after these 24 cases ran` | You edited another file of yours that it may depend on, or what its file or the eval's sets up as it starts (`lib.configure(...)`). For an arm built by a call (a factory, `functools.partial`, an object), any edit to its own file, the eval's or those they import, so an edited argument, and a case added beside it. | The verdicts decide, as they would have. |
+| nothing | A comment, or an edit that cannot reach the function: a case added beside a plain function, or another arm. | The verdicts decide. |
+
+**It cannot see** an edit to a file your code opens (a prompt read from `prompt.txt`), to an environment setting, to an
+installed package, to a module imported by a name worked out as the program runs or only for what importing it does, to a
+text under a credential's name (`api_key="..."`, and so a prompt filed under `"reset_password"`), or to a file the program
+had already imported. That is why the name is the habit and the notice is the backstop.
+
+- **A run that stopped** (its cost cap, a call its recording lacks, Ctrl+C) keeps every answer it recorded. Run it again
+  and it finishes what is missing. The first Ctrl+C lets the cases in flight finish; a second stops at once, and the ones
+  it cut run again. If the comparison could not be filed, stderr says so (`the comparison was not filed`), and the next
+  run may run cases you have already seen.
+- **`store=":memory:"`** keeps nothing, so each run there is a new comparison, and the print says so.
+- **A comparison an earlier version stored** recorded none of this, or read code by other rules. A `Model.prompt` arm, a
+  log or a judge that recorded nothing starts a new comparison once; a function's continues, and is not known.
 
 ## Serving the runs to the team
 
@@ -233,19 +277,17 @@ leave `strong-evidence-worse` out of `--fail-on`.
 A verdict left undecided that `--fail-on` does not name exits `0`, and the gate prints it as undecided, never as
 passed. To require every arm be shown improved or equivalent,
 add `not-separated,untested`. `--reading` gates only the readings it names. A campaign with no verdict at all
-(no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same.
+(no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same. They read
+verdicts, and a run that did not finish has none to fail, so a build of your own exits by `Result.exit_code()`, which
+fails that too ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)).
 
-**Results about code that has changed since never pass.** A comparison run again under its name reads the cases it ran
-as they ran ([what starts a new one](ladder.md#rung-3a-two-prompts-compared)). Where a runner's or a grader's code is
-known to have changed after those cases ran, the gate fails and exits `4`, whatever the verdicts are and whatever
-`--fail-on` names, and leads with what changed: the results are about the code as it was. Give the eval a new `name=` to
-test the code as it is; in CI, a store that starts empty on each build does the same. Every door agrees:
-`Result.gate()`, `Result.exit_code()`, an eval file's exit, and `gate` over the campaign that run filed. In code,
-`Result.code_since` says which it is (`state` is `changed` or `not_known`), and `gate_verdicts()` takes a stored
-campaign's as `code_since=campaign.code_since`. Where it is only not known (a file the code may depend on was edited, or
-a comparison was stored by an earlier version), the verdicts decide as they do otherwise, and the gate prints
-`Not known whether v2 changed:` and the file. An edit to a file the code opens, or to an installed package, is
-[not noticed](ladder.md#rung-3a-two-prompts-compared): name the eval by its version where that is a risk.
+**Results about code known to have changed never pass**, whatever the verdicts are and whatever `--fail-on` names: the
+gate exits `4` and leads with what changed. Every door agrees: `Result.gate()`, `Result.exit_code()`, an eval file's exit,
+and `gate` over the campaign that run filed. Where it is only not known, the verdicts decide and the gate prints `Not
+known whether v2 changed:` and the file. In code, `Result.code_since` says which it is (`state` is `changed` or
+`not_known`), and `gate_verdicts()` takes a stored campaign's as `code_since=campaign.code_since`.
+[Run a comparison again](#run-a-comparison-again) says which edit is which. In CI, a store that starts empty on each build
+always tests the code as it is.
 
 ## Exit codes
 

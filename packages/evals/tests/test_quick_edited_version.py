@@ -816,6 +816,15 @@ STARTED = {
     'question="Is v2 better?"\n    )\n\n\nev = start()\n',
 }
 
+#: A runner in its own file, that reads what the eval's file sets up.
+CONFIGURED = {
+    "lib.py": "SET = {}\n\n\ndef configure(**given):\n    SET.update(given)\n",
+    "agent.py": 'from lib import SET\n\nTONE = "x"\n\n\nasync def v2(case):\n    return SET.get("prompt", TONE)\n',
+}
+
+#: Two functions that one line holds.
+TWO_LAMBDAS = 'SAID = {"x": lambda case: "x", "v2": lambda case: "kind"}\nv2 = SAID["v2"]\n'
+
 
 class Edit(NamedTuple):
     """A program and one edit to it: what stands above its eval in ``ev.py``, the files beside it, the text edited."""
@@ -859,6 +868,7 @@ EDITS = {
         was="warm",
         now="cool",
     ),
+    "one-of-two-lambdas-on-a-line": Edit(TWO_LAMBDAS, _changed()),
     "given-to-its-decorator": Edit(
         "def told(prompt):\n    def wrap(function):\n        @functools.wraps(function)\n        async def run(case):\n"
         '            return prompt\n\n        return run\n\n    return wrap\n\n\nTOLD = told("kind")\n\n\n@TOLD\n'
@@ -935,6 +945,12 @@ EDITS = {
         _not_known("ev.py (os)"),
     ),
     "a-setting-made-by-what-starts-the-eval": Edit("", _not_known("ev.py (tone)"), STARTED),
+    "a-setting-the-evals-file-makes-for-another-files-function": Edit(
+        'import lib\nfrom agent import v2\n\nlib.configure(prompt="kind")\n', _not_known("ev.py"), CONFIGURED
+    ),
+    "a-value-the-evals-file-sets-on-another-files-module": Edit(
+        'import agent\nfrom agent import v2\n\nagent.TONE = "kind"\n', _not_known("ev.py (agent)"), CONFIGURED
+    ),
     "put-in-a-table-by-a-call": Edit(
         'SAID = {}\nSAID.update(v2="kind")\n\n\nasync def v2(case):\n    return SAID["v2"]\n', _not_known("ev.py")
     ),
@@ -949,6 +965,17 @@ EDITS = {
     ),
     # Silent: no edit to it, or none that can reach it.
     "a-case-added-to-what-starts-the-eval": Edit("", None, STARTED, was='{"id": "b"}', now='{"id": "b"}, {"id": "c"}'),
+    "a-case-added-beside-a-setting-for-another-files-function": Edit(
+        'import lib\nfrom agent import v2\n\nlib.configure(prompt="x")\n',
+        None,
+        CONFIGURED,
+        was='{"id": "b"}',
+        now='{"id": "b"}, {"id": "c"}',
+    ),
+    "two-lambdas-of-one-line-put-on-two": Edit(
+        TWO_LAMBDAS, None, was='"x": lambda case: "x", ', now='\n    "x": lambda case: "x",\n    '
+    ),
+    "the-other-lambda-of-its-line": Edit(TWO_LAMBDAS, None, was='lambda case: "x"', now='lambda case: "y"'),
     "a-setting-it-does-not-read": Edit(f'import os\n\nPROMPT = "x"\nos.environ["TONE"] = "kind"\n\n\n{ASK}', None),
     "a-comment": Edit(f'PROMPT = "x"  # kind\n\n\n{ASK}', None),
     "a-layout": Edit(f'PROMPT = "x"\n\n\n{ASK}', None, was='PROMPT = "x"', now="PROMPT = (\n    'x'\n)"),

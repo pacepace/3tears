@@ -131,15 +131,17 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 # --- one result, one sentence ----------------------------------------------------------------------------------------
 
 
-#: Rung 3's result as every surface says it: the decision, what Accuracy was on each arm, what the interval allows.
+#: Rung 3's result as every surface says it: the decision, what the interval allows, what the whole-invoice check was
+#: met on for each arm.
 _RUNG_3_LEAD = (
-    "Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be "
-    "as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy "
-    "was right on 90 for v1 and 89 for v2."
+    "Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The "
+    "interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); "
+    "proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was "
+    "met on 88 of 89 for v2."
 )
 
 #: What to do on rung 3's result, said above it on the print, the aspect's page and the campaign's.
-_RUNG_3_ADVICE = "Advice: keep v1. v2 is behind it."
+_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 1 point behind v1."
 
 #: What rung 3's undecided guardrail means for the decision, as its verdict line says it.
 _RUNG_3_GUARDRAIL = "v2 may do worse than v1 on the No invented total score guardrail."
@@ -163,8 +165,10 @@ def test_rung_3_s_four_surfaces_say_one_sentence_in_one_phrase_and_one_measure_n
         "than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is "
         "shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends)."
     )
-    # The print names each arm's measures as the page does: the classifier's match is the Accuracy the page leads on.
+    # The print names each arm's measures as the page does: the check by its name in words, the classifier's match as
+    # Accuracy, neither by its key.
     printed = str(rung.result)
+    assert "  Whole invoice score: 81%, 73 of 90 trials" in printed and "  whole_invoice:" not in printed
     assert "  Accuracy: 100%, 90 of 90 trials" in printed and "  currency:" not in printed
     assert "  No invented total score: 99%, 89 of 90 trials" in printed and "  no_invented_total:" not in printed
 
@@ -178,7 +182,7 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
 ) -> None:
     """Production, 0.94: the code page's three-line lead was bold throughout, then repeated its linked phrase as a
     bracketed "(undecided)". On the campaign page and the aspect page the decision alone is bold, the figures
-    it rests on (``Of 90 trials each``) and the guardrail are regular, and the line holds one glossary link: the graded
+    it rests on (``73 of 90 trials``) and the guardrail are regular, and the line holds one glossary link: the graded
     evidence the bet holds, where its sentence says it."""
     rung = rungs["rung3"]
     for name, page in (
@@ -189,9 +193,9 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
         assert found is not None, name
         line = found.group(1)
         bold = [re.sub(r"<[^>]+>", "", said) for said in re.findall(r"<strong>(.*?)</strong>", line, re.S)]
-        assert bold == ["Accuracy: v2 behind v1, proof pending"], (name, line)
+        assert bold == ["Whole invoice score: v2 ahead of v1, proof pending"], (name, line)
         regular = re.sub(r"<strong>.*?</strong>", "", line, flags=re.S)
-        assert "Of 90 trials each" in regular and "interval allows v2" in regular, (name, line)
+        assert "73 of 90 trials" in regular and "interval allows v2" in regular, (name, line)
         links = re.findall(r"<a\b[^>]*>(.*?)</a>", line)
         assert links == ["evidence"], (name, links)
 
@@ -201,23 +205,26 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
     and how far the interval lets the candidate fall or rise, in points, its ends the contrasts table's."""
     rung = rungs["rung3"]
     lead = rung.lead
-    # The figure is the measure's, in its own verb: the scoreboard's "passed" (73 and 88) is the pass rate's alone.
-    assert f"Of 90 trials each, Accuracy {reading_verb('Accuracy')} on 90 for v1 and 89 for v2." in lead
-    assert "as much as 14 points worse or 12 better" in lead
+    # The figure is the measure's, in its own verb: the scoreboard's "passed" is the pass rate's alone. v2's one reply
+    # that was no JSON was not read on it, so each arm's count names its own trials.
+    met = f"Whole invoice score {reading_verb('Whole invoice score')} on"
+    assert f"{met} 73 of 90 trials for v1. {met} 88 of 89 for v2." in lead
+    assert "as much as 1 point worse or 38 better" in lead
     # No level the first screen leaves unexplained, no subject but an arm, no count of cases to settle without a margin.
     assert "%" not in lead and " It " not in lead and "settle" not in lead
     (contrasts,) = [
         block for block in rung.result.report.blocks if isinstance(block, TableBlock) and block.name == "comparisons"
     ]
-    (row,) = [row for row in contrasts.rows if row["reading"].text == "Accuracy"]
+    (row,) = [row for row in contrasts.rows if row["reading"].text == "Whole invoice score"]
     (stats,) = [
         row
         for block in rung.result.report.blocks
         if isinstance(block, TableBlock) and block.name == "comparison_statistics"
         for row in block.rows
-        if row["reading"].text == "Accuracy"
+        if row["reading"].text == "Whole invoice score"
     ]
-    assert (stats["interval"].text, row["cases"].text) == ("-14 to +12 pts", "30 paired")
+    assert stats["interval"].text == "-1 to +38 pts"
+    assert row["cases"].text == "30 paired; 1 of the arm's 90 trials not read"
     assert lint_prose(lead) == []
     # The lead links the graded evidence's one definition at its first use, in the header, before any table says it.
     html = campaign_report_html(rung.result.page)
@@ -259,9 +266,9 @@ def test_a_measure_s_figure_takes_its_own_verb_and_only_the_pass_rate_passes(run
     assert reading_verb("No invented total score") != "passed"
     rung = rungs["rung3"]
     for said in (rung.lead, rung.verdict, rung.first_line, rung.exit_line or ""):
-        counts = re.search(r"Of 90 trials each, [^.]*\.", said)
-        assert counts is not None, said
-        assert "Accuracy was right on" in counts.group(0) and "passed" not in counts.group(0)
+        counts = re.findall(r"[^.]* on \d+ of \d+[^.]*\.", said)
+        assert len(counts) == 2, said
+        assert all("Whole invoice score was met on" in count and "passed" not in count for count in counts), counts
 
 
 def test_any_other_counted_reading_s_verb_is_neutral_never_a_decision_word_of_the_glossary() -> None:
@@ -368,7 +375,7 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     # The question's own reading, which its bet can still decide, says its proof is pending; every other reading is
     # secondary and undecided.
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
-    assert cells.pop("Accuracy").endswith("proof pending"), cells
+    assert cells.pop("Whole invoice score").endswith("proof pending"), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
     # The page says its changes by their luck, so that is the word it defines.
     assert LUCK_TERM in report.terms
