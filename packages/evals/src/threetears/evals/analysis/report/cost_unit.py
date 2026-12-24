@@ -53,7 +53,7 @@ __all__ = [
     "per_one",
     "priced_in_part",
     "typed_after",
-    "typed_within",
+    "typed_counts",
 ]
 
 #: What a count reads where the input does not say what a cost counts.
@@ -285,10 +285,17 @@ def per_count(noun: str, count: int = 1_000) -> str:
     return _PER_TEMPLATE.format(count=group_thousands(format_number(float(count))), noun=noun or _UNSTATED)
 
 
-#: A count as prose types it (``1k``, ``1,000``, ``thousand``), by the count it is, ending where the number does.
-_TYPED_COUNTS = "|".join(rf"(?P<c{count}>{spelled})" for count, spelled in COUNT_SPELLINGS.items())
-#: What opens a count a cost is per (``per 1k``, ``a thousand``, ``/1k``), with the count.
-_TYPED = rf"(?:(?:per|an?|every|each|for\s+every)\s+|/\s?)(?:one\s+|an?\s+)?(?:{_TYPED_COUNTS})(?!\w|[,.]\d)"
+#: One part of a quantity as prose types it: digits with any separators, or a number's word.
+_QUANTITY_PART = (
+    r"(?:\d(?:[,.'’\s]?\d)*(?:\s?[km](?!\w))?|(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|"
+    r"forty|fifty|sixty|seventy|eighty|ninety|half|dozen|hundred|thousand|million|billion)(?!\w))"
+)
+#: A whole quantity a cost may be per, behind what opens it (``per 1k``, ``a thousand``, ``/1k``, ``per ten thousand``).
+#: It is read whole or not at all (the group is atomic), so no part of a longer number passes for the number.
+_TYPED = (
+    rf"(?:(?:per|an?|every|each|for\s+every)\s+|/\s?)(?P<quantity>(?>{_QUANTITY_PART}(?:[\s-]+{_QUANTITY_PART})*"
+    r"(?:\s+and\s+a\s+half)?))(?!\w|[^\w\s]\d)"
+)
 #: What prose may write between an amount and its count: ``more per thousand``, ``a point per 1,000``.
 _BETWEEN = r"\s*(?:(?:more|less|a\s+point|per\s+point)\s+)*"
 
@@ -299,27 +306,28 @@ def typed_after(text: str, noun: str) -> int | None:
 
     :param text: The prose after the amount.
     :param noun: What the cost counts, as a plural noun (:func:`per_noun`).
-    :return: The count; None where the prose states none there.
+    :return: The count; None where the prose states none there, or one that is no count a cost is written on.
     """
     if (found := re.match(_BETWEEN + _TYPED, text, re.IGNORECASE)) is not None:
-        return _typed_count(found)
+        return _count_typed(found.group("quantity"))
     one = re.escape(per_one(noun).removeprefix("per "))
     return 1 if re.match(rf"{_BETWEEN}(?:per|an?|each|every)\s+{one}(?!\w)", text, re.IGNORECASE) else None
 
 
-def typed_within(sentence: str, noun: str) -> int | None:
-    """The one count a sentence states of what a cost counts, wherever it stands (``Their costs per thousand calls are``).
+def typed_counts(sentence: str, noun: str) -> frozenset[int | None]:
+    """Every count a sentence states of what a cost counts, wherever each stands (``Per thousand calls they cost``).
 
-    :param sentence: The sentence, its figure keys left out.
+    :param sentence: The sentence, a mark standing for each figure key.
     :param noun: What the cost counts, as a plural noun.
-    :return: The count; None where it states none, or two that differ.
+    :return: The counts, None among them for one that is no count a cost is written on (``per ten thousand calls``).
     """
-    counts = {
-        _typed_count(found)
-        for found in re.finditer(rf"(?<!\w){_TYPED}\s+{re.escape(noun)}(?!\w)", sentence, re.IGNORECASE)
-    }
-    return counts.pop() if len(counts) == 1 else None
+    stated = re.finditer(rf"(?<!\w){_TYPED}\s+{re.escape(noun)}(?!\w)", sentence, re.IGNORECASE)
+    return frozenset(_count_typed(found.group("quantity")) for found in stated)
 
 
-def _typed_count(found: re.Match[str]) -> int:
-    return next(count for count in COUNT_SPELLINGS if found.group(f"c{count}") is not None)
+def _count_typed(quantity: str) -> int | None:
+    """The count a whole typed quantity is, of those a cost is written on; None for any other."""
+    for count, spelled in COUNT_SPELLINGS.items():
+        if re.fullmatch(rf"(?:(?:one|an?)\s+)?(?:{spelled})", quantity, re.IGNORECASE):
+            return count
+    return None
