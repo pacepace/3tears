@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### langgraph: a written tool call's corrective round is marked, and `without_corrections` leaves it out
+
+**New:** `WrittenToolCallMiddleware` marks both messages of a corrective round, the model's rejected written reply
+(swapped in place by its id) and the `HumanMessage` asking it again, through `threetears.langgraph.mark_correction`.
+`threetears.langgraph.without_corrections(messages)` returns a thread's messages without them, for a host rendering
+the history to the person. The model reads both on later turns as before, and the mark (a key in `additional_kwargs`)
+is not sent to the provider.
+
+**Consumers:** a host that ran the middleware with `max_corrections=0` so its rendered history showed no re-ask can
+render `without_corrections(messages)` and keep the corrective rounds.
+
 ### models: a `UsageAccumulator` built without rates prices each call at its own model's prices
 
 **Changed:** `UsageAccumulator` built with no price at all prices each call, as it ends, at the prices
