@@ -216,6 +216,23 @@ def projected_readings(records: Iterable[ScoreRecord]) -> dict[str, frozenset[st
     return {case: frozenset(names) for case, names in cases.items()}
 
 
+def unanswered_cases(results: Iterable[ResultView]) -> frozenset[str]:
+    """The cases no arm answered: every trial of them that the setup did not lose, its candidate failed.
+
+    Nothing was read there, so nothing says what applies, and a bar takes its own measure to
+    (:func:`~threetears.evals.analysis.bundle.bars.bar_adjudications`). Told by the failure and not by what a trial
+    holds: a failed trial's goal checks are filled in as failed.
+
+    :param results: Every trial the caller reads, of every arm and set-up.
+    :return: Their ids.
+    """
+    outcomes: dict[str, set[ResultOutcome]] = {}
+    for result in results:
+        outcomes.setdefault(result.test_case_id, set()).add(classify_result(result))
+    failed, answered = ResultOutcome.CANDIDATE_FAIL, ResultOutcome.OK
+    return frozenset(case for case, came in outcomes.items() if failed in came and answered not in came)
+
+
 def unread_by_case(
     members: Iterable[ResultView],
     judged_rows: Mapping[str, list[ScoreRecord]],
@@ -1178,5 +1195,6 @@ __all__ = [
     "non_faulted",
     "took_no_turn",
     "projected_readings",
+    "unanswered_cases",
     "unread_by_case",
 ]

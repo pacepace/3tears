@@ -661,6 +661,23 @@ def test_a_document_the_model_refused_is_counted_at_both_ends_of_a_bar_and_left_
     assert stripped.reason.endswith(f"wholly on the bad side of -1 {left_out}")
 
 
+def test_the_documents_a_model_refuses_in_every_slot_are_counted_at_both_ends_of_a_bar() -> None:
+    """The same six of ten refused every time, so no run of the window read them: the bar cleared on the other four."""
+    _, outcomes = _settled([_Slot(passed=4, failed=6)] * 3, bars=_GATED, profile=_profile(_ACCURACY, _STRIPPED))
+
+    accuracy, *_ = outcomes[0].bars
+    assert (accuracy.n, accuracy.value, accuracy.decision) == (12, 1.0, "undecided")
+    assert accuracy.reason.endswith("straddles 0.7 (18 trials were not read on it, counted at both ends)")
+
+
+def test_documents_a_slot_answered_without_the_measure_are_not_counted_on_it_where_later_slots_refuse_them() -> None:
+    """The first slot answered six documents and read no accuracy of them, so the measure is not about them."""
+    slots = [_Slot(passed=4, unread=6), _Slot(passed=4, failed=6), _Slot(passed=4, failed=6)]
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY))
+
+    assert outcomes == [], "the bar cleared, and hands on nothing"
+
+
 def test_the_window_is_prepared_as_the_assembly_prepares_a_campaign_then_each_result_read_as_its_own_case() -> None:
     """A classifier's refusal on a classified case is a miss, latency read side by side is withheld, and every result
     and score row the bar reading counts a case by carries the result's own id."""

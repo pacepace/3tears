@@ -36,7 +36,12 @@ from typing import Any
 
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.agreement import claim_judge_keys
-from threetears.evals.analysis.bundle.cell_reads import judged_measures, judged_values, projected_readings
+from threetears.evals.analysis.bundle.cell_reads import (
+    judged_measures,
+    judged_values,
+    projected_readings,
+    unanswered_cases,
+)
 from threetears.evals.analysis.bundle.schema import ClaimCheckReading, ClaimQuestionCheck
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.caveats import caveat_step, uncalibrated_judges
@@ -942,6 +947,7 @@ def test_no_bar_is_read_on_a_claim_reading_ranked_diagnostic_or_withheld() -> No
         profile=toyhost_profile(),
         applying=case_readings(every),
         projected=projected_readings(records),
+        unanswered=unanswered_cases(every),
     )
     assert adjudication.state != "adjudicated" and not adjudication.verdicts, "a withheld claim reading clears no bar"
 

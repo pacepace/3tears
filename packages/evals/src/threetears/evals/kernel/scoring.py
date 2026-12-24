@@ -488,6 +488,10 @@ def case_readings(results: Iterable[ResultView]) -> dict[str, frozenset[CaseRead
     """What each case was read on by any trial of it, on any arm, as :func:`case_pass_checks` decides it for the checks a
     pass is made of: a reading applies to a case where some trial of the case holds it.
 
+    A case every try of which failed on every arm holds next to nothing here. Between two arms that is right, since such
+    a case favours neither. A bar reads one arm alone, so it adds its own reading to those cases
+    (:func:`~threetears.evals.analysis.bundle.bars.bar_adjudications`).
+
     :param results: Every trial the aspect reads, of every arm and set-up.
     :return: Each case's readings, by its id.
     """
@@ -513,7 +517,8 @@ def unread_readings(result: ResultView, applying: Mapping[str, frozenset[CaseRea
     its arm, so it is none.
 
     :param result: The trial.
-    :param applying: What each case was read on (:func:`case_readings`).
+    :param applying: What each case was read on (:func:`case_readings`), with a bar's own reading on the cases no arm
+        answered where a bar asks.
     :return: The readings, empty for a trial read on everything that applies.
     """
     if classify_result(result) is ResultOutcome.INFRA_EXCLUDE:

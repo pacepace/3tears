@@ -859,6 +859,10 @@ Which trials those are depends on the reading:
 - *A trial the arm failed*: it crashed, its model refused, or it ran out of time. It fails the pass. On anything else,
   what was read before it failed counts as it stands (a goal check nobody graded counts as failed), and what was not
   read is unread like any other. A turn's time or spend does not apply to one that took no turn.
+- *A case every try of which failed*, on every arm. Nothing was read there, so nothing shows which checks and scores it
+  has. A bar reads one arm alone, so it counts each of those failed trials as not read on its own measure: a version
+  that refuses the same cases every time clears no bar on the ones it answers. A schedule's bar does the same over its
+  window. A comparison leaves such a case out, since a case both versions failed favours neither.
 - *A claim reading or a unit dimension*, which reads what the arm said. An arm that answered and said nothing has been
   read, and has nothing to count. One that failed before it said anything has not.
 - *A measure the host records with no declared range*, such as a count, has no ends to count at. It is read on the

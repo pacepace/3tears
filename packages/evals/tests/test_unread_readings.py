@@ -16,6 +16,8 @@ Mutations that turn this file red (each run against a saved copy and restored fr
   comparisons, the primary dimension, a check's own row.
 - ``stats.guardrail_whichever_way`` keeping the graded decision, or reading one end alone.
 - ``bars._covering_the_unread`` widening nothing (a schedule's bars too, in ``test_schedule_bars.py``).
+- ``bars._applying_with`` adding a bar's reading to no case, to every case, or to one whose failed trials carry other
+  goal checks; ``cell_reads.unanswered_cases`` told by what a trial holds and not by its failure.
 - ``floors.project_rate`` counting cases where only unread trials hold a rate open; ``settle`` sizing one.
 - ``report_margins.measures_named`` looking a goal check's bar up by its text alone.
 - ``ChangeLuck.clause`` or the page's headline giving a figure to a gap that could run either way.
@@ -71,6 +73,7 @@ from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report_input import BarRead, Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.declaration import BarOverride, RateDrop
+from threetears.evals.kernel.analysis_measures import BarVerdict
 from threetears.evals.kernel.covariates import TURN_BUDGET_ENDED_KEY
 from threetears.evals.kernel.host import MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
@@ -520,10 +523,16 @@ def _measured(asked: Asked, *measures: MetricDescriptor) -> Asked:
 
 
 def _graded(
-    name: str, reader_name: str, data_type: Literal["boolean", "numeric"], *, higher_is_better: bool = True
+    name: str,
+    reader_name: str,
+    data_type: Literal["boolean", "numeric"],
+    *,
+    higher_is_better: bool = True,
+    value_range: tuple[float, float] | None = None,
 ) -> MetricDescriptor:
     return CITED_MEASURE.model_copy(
         update={
+            "value_range": value_range,
             "name": name,
             "reader_name": reader_name,
             "data_type": data_type,
@@ -578,6 +587,109 @@ def test_a_measure_with_no_range_is_read_on_the_trials_left_and_every_surface_sa
     gate = gate_verdicts([one.model_copy(update={"outcome": "regressed"}) for one in spoken if one.kind == "contrast"])
     assert gate.render().count(_LEFT_OUT) == 1
     assert {verdict.kind for verdict in spoken if _LEFT_OUT in verdict.words} == {"bar", "contrast"}
+
+
+#: A share of a reply's fields, which has two ends.
+_FIELDS = _graded("field_share", "Fields right", "numeric", value_range=(0.0, 1.0))
+#: The checks the runner fills in as failed on a trial whose model refused before any was read.
+_FILLED = {"goal_state_outcomes": [GoalStateOutcome(expression=FILED, passed=False)]}
+
+
+def _refusing(
+    refuses: Callable[[str, int, int], bool], *, tries: int = 1, held: Mapping[str, Any] = _FILLED, read_on: int = 60
+) -> Trials:
+    """Sixty cases, each answered trial of which files, resolves and, on the first ``read_on`` cases, gets every field
+    right; ``refuses`` says of an arm, a case and a try that its model refused, and ``held`` what such a trial holds."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        def one(case: int, k: int) -> EvalResult:
+            at = {"id": f"{run.candidate_model}-{case}-{k}", "k_iteration": k}
+            answered = {
+                "host_measures": {_FIELDS.name: 1.0, _DEPTH.name: 8.0 + case % 5 / 10} if case < read_on else {},
+                **_scored(True),
+            }
+            refused = {"goal_state_outcomes": [], **_ENDED["refused"], **held}
+            gone = refuses(BRISK if candidate else STEADY, case, k)
+            return _filed(run, case, True).model_copy(update=at | (refused if gone else answered))
+
+        return [one(case, k) for case in range(60) for k in range(1, tries + 1)]
+
+    return trials
+
+
+def _bars_of(asked: Asked, *arms: str) -> dict[tuple[str, str], BarVerdict]:
+    """Each of ``arms``' verdicts on a bar on every kind of reading, over the campaign those arms alone ran."""
+    bars = [
+        BarOverride(measure_id=measure, threshold=threshold, direction="higher_is_better")
+        for measure, threshold in ((RESOLVES, 4.0), (_FIELDS.name, 0.7), (_DEPTH.name, 6.0), (FILED, 0.5))
+    ]
+    campaign = redeclared(asked.campaign, design={"bars": bars})
+    ran = {f"run-b-{arm}": arm for arm in arms}
+    (aspect,) = campaign.aspects
+    only = campaign.model_copy(update={"aspects": [aspect.model_copy(update={"run_ids": list(ran)})]})
+    return {
+        (ran[run], bar.measure_id): verdict
+        for bar in replace(asked, campaign=only).bundle().bar_adjudications
+        for verdict in bar.verdicts
+        for run in verdict.run_ids
+    }
+
+
+@pytest.mark.parametrize("refused", [2, 3])
+def test_one_arm_clears_no_bar_on_the_cases_it_did_not_refuse(refused: int) -> None:
+    """A measurement of ``brisk`` alone, whose model refuses a third of the cases on two tries of three, or on every one:
+    refusing more read "cleared" where refusing less read "undecided"."""
+    trials = _refusing(lambda _arm, case, k: case < 20 and k <= refused, tries=3)
+    read = _bars_of(_measured(asked_campaign(trials=trials), _FIELDS, _DEPTH), BRISK)
+
+    for measure in (RESOLVES, _FIELDS.name):
+        bar = read[BRISK, measure]
+        assert (bar.n, bar.n_unread, bar.decision) == (180 - 20 * refused, 20 * refused, "undecided")
+    assert read[BRISK, _DEPTH.name].n_unread_left_out == 20 * refused, "no range to count them at the ends of"
+    assert (read[BRISK, FILED].n, read[BRISK, FILED].n_unread) == (180, 0), "a goal check already counts them as failed"
+
+
+def test_two_arms_that_refuse_the_same_cases_clear_no_bar_and_neither_is_favoured() -> None:
+    asked = _measured(
+        asked_campaign((FILED,), asked=True, trials=_refusing(lambda _arm, case, _k: case < 20)), _FIELDS, _DEPTH
+    )
+
+    read = _bars_of(asked, STEADY, BRISK)
+    for arm in (STEADY, BRISK):
+        assert {(read[arm, one].n_unread, read[arm, one].decision) for one in (RESOLVES, _FIELDS.name)} == {
+            (20, "undecided")
+        }
+        assert read[arm, _DEPTH.name].n_unread_left_out == 20
+    compared = _contrasts(report_input(campaign_of(asked)[1], counted=True))
+    for measure in (RESOLVES, _FIELDS.name, _DEPTH.name):
+        assert compared[measure].unknown_passes is None and compared[measure].unread_left_out is None
+        assert (compared[measure].n_cases, compared[measure].verdict) == (40, "not_separated")
+
+
+@pytest.mark.parametrize(
+    ("held", "unread"),
+    [
+        pytest.param(_FILLED, (0, 5), id="the_check_filled_in_as_failed"),
+        pytest.param(
+            {"goal_state_outcomes": [GoalStateOutcome(expression="ticket.closed", passed=False)]},
+            (0, 5),
+            id="held_to_another_check",
+        ),
+        pytest.param({"goal_state_outcomes": []}, (5, 5), id="no_check_recorded"),
+    ],
+)
+def test_a_reading_about_some_cases_only_is_not_widened_to_a_case_an_arm_answered_without_it(
+    held: Mapping[str, Any], unread: tuple[int, int]
+) -> None:
+    """Fields are read on the first forty cases. ``brisk`` refuses ten past them that ``steady`` answered, with no fields
+    to read, and five nobody answered, which alone could have had some. A goal check needs no such guess: a refused
+    trial carries the checks it was held to."""
+    trials = _refusing(lambda arm, case, _k: case >= (45 if arm == BRISK else 55), held=held, read_on=40)
+    read = _bars_of(_measured(asked_campaign(trials=trials), _FIELDS, _DEPTH), STEADY, BRISK)
+
+    assert {read[arm, _FIELDS.name].n_unread for arm in (STEADY, BRISK)} == {unread[1]}
+    assert read[BRISK, _DEPTH.name].n_unread_left_out == unread[1]
+    assert read[STEADY, FILED].n_unread == unread[0]
 
 
 def test_a_call_that_took_no_turn_is_not_unread_on_a_turn_s_time() -> None:

@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.bars import bar_adjudications
-from threetears.evals.analysis.bundle.cell_reads import CellKey, projected_readings
+from threetears.evals.analysis.bundle.cell_reads import CellKey, projected_readings, unanswered_cases
 from threetears.evals.analysis.bundle.measures import failures_as_misses
 from threetears.evals.analysis.contention import withhold_contended_latency
 from threetears.evals.analysis.reporting import ScoreRecord, project_score_records
@@ -66,12 +66,15 @@ class FrozenCaseReading:
         (:func:`~threetears.evals.kernel.scoring.case_readings`).
     :ivar projected: The same for the readings only the projection carries
         (:func:`~threetears.evals.analysis.bundle.cell_reads.projected_readings`).
+    :ivar unanswered: The relabelled cases whose true case no result of the window answered
+        (:func:`~threetears.evals.analysis.bundle.cell_reads.unanswered_cases`): one the model refuses in every slot.
     """
 
     results_by_cell: dict[CellKey, list[ResultView]]
     records: list[ScoreRecord]
     applying: Mapping[str, frozenset[CaseReading]]
     projected: Mapping[str, frozenset[str]]
+    unanswered: frozenset[str]
 
     def adjudications(
         self, behavior: str, *, tiers: list[JudgeEvidenceTier], profile: HostProfile
@@ -93,6 +96,7 @@ class FrozenCaseReading:
             profile=profile,
             applying=self.applying,
             projected=self.projected,
+            unanswered=self.unanswered,
         )
 
 
@@ -118,6 +122,7 @@ def frozen_case_reading(
     }
     every_result = [result for run in runs for result in results_by_run[run.id]]
     by_case = case_readings(every_result)
+    never = unanswered_cases(every_result)
     relabelled = [result.model_copy(update={"test_case_id": result.id}) for result in every_result]
     projection = project_score_records(list(runs), relabelled, archived_run_ids=None, profile=profile)
     own = projected_readings(projection.records)
@@ -135,6 +140,7 @@ def frozen_case_reading(
         records=list(projection.records),
         applying={result.id: by_case[result.test_case_id] for result in every_result},
         projected={result.id: frozenset(projected[result.test_case_id]) for result in every_result},
+        unanswered=frozenset(result.id for result in every_result if result.test_case_id in never),
     )
 
 

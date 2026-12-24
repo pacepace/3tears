@@ -8,7 +8,7 @@ frontier lens is handed.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, NamedTuple
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
@@ -45,6 +45,7 @@ from threetears.evals.kernel.metrics import (
     FRONTIER_RANKING_MEASURE,
     MeritAxis,
     goal_check_measure,
+    goal_check_of,
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView
@@ -248,6 +249,41 @@ def _bar_reading(
     return read if interval is None else _covering_the_unread(bar, values, cases, read, unread_on(("judged", bar.name)))
 
 
+def _applying_with(
+    bar: BarName,
+    applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    unanswered: Collection[str],
+) -> tuple[Mapping[str, frozenset[CaseReading]], Mapping[str, frozenset[str]]]:
+    """What each case was read on, with a bar's own reading added on the cases no arm answered.
+
+    A judged reading is added to the projected ones, since a bar on it reads the projected rows. Two bars are kept off
+    some of those cases:
+
+    - A measure the engine takes itself (a cost, a time) and no grader gives. It is read on every trial that holds it.
+    - A goal check, on a case whose failed trials carry other checks and not it. The runner fills in every check a
+      failed trial was held to, so that case never had this one.
+
+    :param bar: The resolved bar name.
+    :param applying: What each case was read on, over every arm.
+    :param projected: The same for the readings only the projection carries.
+    :param unanswered: The cases no arm answered.
+    :return: Both, as given but for those cases.
+    """
+    if bar.kind == "judged":
+        added = {case: projected.get(case, frozenset()) | {bar.name} for case in unanswered}
+        return applying, {**projected, **added}
+    reading: CaseReading = ("measure", bar.name if bar.kind == "measure" else goal_check_measure(bar.name))
+    if not any(reading in held for held in applying.values()):
+        return applying, projected
+    about = {
+        case: applying.get(case, frozenset())
+        for case in unanswered
+        if bar.kind == "measure" or not any(goal_check_of(name) for _, name in applying.get(case, ()))
+    }
+    return {**applying, **{case: held | {reading} for case, held in about.items()}}, projected
+
+
 def _covering_the_unread(
     bar: BarName,
     values: Sequence[float],
@@ -337,6 +373,7 @@ def bar_adjudications(
     profile: HostProfile,
     applying: Mapping[str, frozenset[CaseReading]],
     projected: Mapping[str, frozenset[str]],
+    unanswered: Collection[str],
 ) -> list[BarAdjudication]:
     """Adjudicate every applicable bar against every cell.
 
@@ -363,6 +400,9 @@ def bar_adjudications(
         (:func:`~threetears.evals.kernel.scoring.case_readings`), which says whose trials a bar's measure was not read on.
     :param projected: The same for the readings only the projection carries
         (:func:`~threetears.evals.analysis.bundle.cell_reads.projected_readings`).
+    :param unanswered: The cases no arm answered (:func:`~threetears.evals.analysis.bundle.cell_reads.unanswered_cases`).
+        Every trial there failed, so nothing was read to say what applies: each bar takes its own measure to
+        (:func:`_applying_with`), and a version that refuses a case on every try clears no bar on the cases left.
     :return: One adjudication per applicable bar, in :func:`_applicable_bars` order.
     """
     judged_rows: dict[str, list[ScoreRecord]] = {}
@@ -414,9 +454,10 @@ def bar_adjudications(
                     )
                 )
         else:
+            on_cases, on_projected = _applying_with(resolved, applying, projected, unanswered)
             readings = {
                 key: _bar_reading(
-                    resolved, members, judged_rows, profile=profile, applying=applying, projected=projected
+                    resolved, members, judged_rows, profile=profile, applying=on_cases, projected=on_projected
                 )
                 for key, members in results_by_cell.items()
             }
