@@ -1,4 +1,4 @@
-"""pytest plugin: a test that configures the process's logging leaves none of it to the tests after it.
+"""pytest plugin: a test that configures the process's logging leaves its levels and its root handler to no later test.
 
 ``threetears.observe.logging.configure_logging`` sets the root logger's level, the ``threetears`` logger's and the noisy
 libraries', and puts a handler on the root logger: a process's own choice at its start, and in a test process the
@@ -10,6 +10,10 @@ its first two passes' as well, ``[0, 4, 4]`` for ``[4]``. Which test ran before 
 Each logger's level is put back as the test found it, and a handler ``configure_logging`` added is taken off. The other
 handlers are left alone: pytest puts its own on the root logger and takes them off each phase. A choice made for a
 group of tests on purpose (a class- or module-scoped fixture) stands for each of them: it is made before the test begins.
+
+Nothing else is put back: not a handler of its own a test took off, not ``configure_logging``'s settings of a line's text
+(the process id, the path prefixes it strips), and not what ``configure_third_party_logging`` does to a logger it is
+named (its handler, its level, its ``propagate``). A test that changes one of those undoes it itself.
 """
 
 from __future__ import annotations
