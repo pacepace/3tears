@@ -32,7 +32,7 @@ reading carries no policy of its own: what it names either resolves here or is r
 
 **Every interval here is computed and labelled at one level.** A measure's arrives already computed
 on its summary, a judged dimension's is computed here from its cluster-robust sem, and both widths come from
-:func:`threetears.evals.analysis.stats.mean_interval` at :data:`threetears.evals.analysis.stats.INTERVAL_LEVEL` — the same
+:func:`threetears.evals.analysis.stats.reading_mean_interval` at :data:`threetears.evals.analysis.stats.INTERVAL_LEVEL` — the same
 constant the dispersion text and every interval the report draws state. The level is not a second decision this
 module makes; it reads the one the width was computed at.
 """
@@ -320,8 +320,13 @@ def _resolve_judged(surface: DecisionSurface, cell: CellFacts, ref: str, dimensi
     interval = (
         None
         if judged.sem is None
-        else stats.mean_interval(
-            judged.mean, judged.sem, judged.n_independent, value_range=facts.value_range, floor=facts.interval_floor
+        else stats.reading_mean_interval(
+            judged.mean,
+            judged.sem,
+            judged.n_independent,
+            n_observations=judged.n,
+            value_range=facts.value_range,
+            floor=facts.interval_floor,
         )
     )
     ci_low, ci_high = (None, None) if interval is None else interval

@@ -144,12 +144,16 @@ def test_an_unestimable_spread_counts_cases_never_observations() -> None:
     assert reading.dispersion == "unestimable at 2 cases"
 
 
-def test_a_judged_reading_takes_a_t_interval_and_the_quality_axis() -> None:
+def test_a_judged_reading_takes_the_interval_of_a_mean_on_its_scale_and_the_quality_axis() -> None:
+    """The one rule a mean on a declared range takes (``stats.reading_mean_interval``): toward the nearer end of the
+    scale it is the t interval's own, and away from it it reaches a little further."""
     reading = resolve_reading(_surface(), _REF, "reply.grounding", "judged")
 
     half = t_critical_two_sided(INTERVAL_LEVEL, 3) * 0.25
-    assert reading.ci_low == pytest.approx(4.0 - half)
+    stated = stats.reading_mean_interval(4.0, 0.25, 4, n_observations=4, value_range=(1.0, 5.0))
+    assert (reading.ci_low, reading.ci_high) == stated
     assert reading.ci_high == pytest.approx(4.0 + half)
+    assert reading.ci_low is not None and 1.0 < reading.ci_low < 4.0 - half
     assert (reading.merit_axis, reading.higher_is_better, reading.unit) == ("quality", True, None)
 
 
@@ -162,8 +166,9 @@ def test_a_judged_interval_stays_inside_the_dimensions_scale() -> None:
 
     half = t_critical_two_sided(INTERVAL_LEVEL, 3) * 0.2
     assert 4.8 + half > 5.0
-    assert reading.ci_low == pytest.approx(4.8 - half)
     assert reading.ci_high == 5.0
+    # Near the top the lower end reaches further than the t interval's, never past the bottom of the scale.
+    assert reading.ci_low is not None and 1.0 <= reading.ci_low < 4.8 - half
 
 
 def test_an_unresolvable_reference_is_a_repairable_refusal() -> None:
@@ -244,7 +249,11 @@ class TestOneLevelComputesAndLabelsEveryInterval:
         reading = resolve_reading(_surface(), _REF, "reply.grounding", "judged")
 
         half = t_critical_two_sided(0.8, 3) * 0.25
-        assert (reading.ci_low, reading.ci_high) == pytest.approx((4.0 - half, 4.0 + half))
+        stated = stats.reading_mean_interval(4.0, 0.25, 4, n_observations=4, value_range=(1.0, 5.0))
+        assert stated is not None and (reading.ci_low, reading.ci_high) == stated
+        # It holds the t interval at the moved level, and is narrower than its 95% self.
+        assert stated[0] < 4.0 - half and stated[1] >= 4.0 + half
+        assert stated[1] - stated[0] < 4.795 - 2.466
         assert "; 80% CI [" in reading.dispersion
 
     def test_a_measure_is_captioned_at_the_one_constant(self, monkeypatch: pytest.MonkeyPatch) -> None:

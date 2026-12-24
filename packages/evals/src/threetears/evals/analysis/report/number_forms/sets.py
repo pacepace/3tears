@@ -24,7 +24,7 @@ from threetears.evals.analysis.report.number_forms.kinds import Role, _MeasureKi
 from threetears.evals.analysis.report.unit_once import unit_spaced
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
-from threetears.evals.analysis.stats import mean_interval
+from threetears.evals.analysis.stats import reading_mean_interval
 from threetears.evals.kernel.numbers import POINT_PLACES, MoneyForm, ends_places, spell_at
 
 
@@ -439,8 +439,13 @@ def _bundle_stated(bundle: AnalysisContextBundle) -> list[_Width]:
             facts = surface.dimensions.get(judged.dimension)
             if judged.mean is None or judged.sem is None or facts is None:
                 continue
-            interval = mean_interval(
-                judged.mean, judged.sem, judged.n_independent, value_range=facts.value_range, floor=facts.interval_floor
+            interval = reading_mean_interval(
+                judged.mean,
+                judged.sem,
+                judged.n_independent,
+                n_observations=judged.n,
+                value_range=facts.value_range,
+                floor=facts.interval_floor,
             )
             found.append(((judged.dimension, "judged"), _half_width(interval), "judged_level"))
     if bundle.guardrails is not None:
