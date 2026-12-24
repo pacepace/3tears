@@ -192,7 +192,7 @@ BOUNCES_MEASURE: Final = f"{WRITER_KIND}.bounces"
 BOUNCE_MEASURES: Final[Mapping[BounceKind, str]] = {
     kind: f"{WRITER_KIND}.{kind}_bounces" for kind in get_args(BounceKind)
 }
-#: ``must_fix`` findings open on the stored document.
+#: ``must_fix`` findings open on the stored document, but for one that reverses the editor's own earlier finding.
 MUST_FIX_OPEN_MEASURE: Final = f"{WRITER_KIND}.must_fix_open"
 #: ``should_fix`` findings open on the stored document.
 SHOULD_FIX_OPEN_MEASURE: Final = f"{WRITER_KIND}.should_fix_open"

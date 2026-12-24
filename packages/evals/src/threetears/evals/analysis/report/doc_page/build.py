@@ -151,7 +151,7 @@ from threetears.evals.kernel.chart_query import ChartSpec, PlannedChart
 #: ``report_check`` and the loop alike; and the report writer (``actions/report_writing.py``, the page it stores).
 #: :func:`written_prose`, for a surface that prints one piece of a stored document's prose without its page: the
 #: campaign listing's headline (``analysis/report/doc_page/store.py``'s :func:`stored_headline`).
-__all__ = ["build", "written_prose"]
+__all__ = ["build", "entry_names", "written_prose"]
 
 #: A figure key in the document's prose, as the figure keys' grammar spells one: ``{path|filter}``.
 _KEY = re.compile(r"\{[^{}]*\}")
@@ -468,16 +468,58 @@ def _entries_title(doc: ReportDoc, report_input: ReportInput, look: PageLook) ->
     base = report_input.base_arm
     if base is None or base.role != "control":
         return OPTIONS_DIFFER
-    arms = doc.compare.arms if doc.compare is not None else [arm.id for arm in report_input.arms if arm.id != base.id]
+    others = [arm.id for arm in report_input.arms if arm.id != base.id]
+    # An arm the input does not hold, or the control itself, is the comparison's fault to report (its invariant names
+    # `compare.arms`), so the heading is read over the arms that are there, as the table is.
+    arms = [arm for arm in doc.compare.arms if arm in others] if doc.compare is not None else others
     if len(arms) == 1:
         return SWITCH_TO.format(arm=look.arm(arms[0]).name)
     return SWITCH_FROM.format(control=look.arm(base.id).name)
 
 
+def _slot_titles(report_input: ReportInput) -> Mapping[str, str]:
+    """The title each slot prints where the analyst wrote none: with no control, the words for options that differ."""
+    base = report_input.base_arm
+    return SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+
+
+#: How much of an entry's text tells it from another entry printed under the same title.
+_OPENING_CHARS = 40
+
+
+def entry_names(doc: ReportDoc, report_input: ReportInput) -> list[str]:
+    """What names each of page one's entries to someone reading the page, in the order the document writes them: its
+    printed title in quotes, and where two entries print one title, how each begins.
+
+    The page prints the entries in another order than the document writes them (what is gained and lost first), so
+    an index into ``decision`` names one entry to whoever holds the document and another to whoever reads the page.
+    A title is the same to both.
+
+    :param doc: The document.
+    :param report_input: The report input of the snapshot it was written from.
+    :return: One name per entry of ``doc.decision``, in its order. A key that does not resolve prints as the page
+        prints it reading a stored document.
+    """
+    reader = _Reader(
+        arm_names={arm.id: arm.name for arm in fact_arms(report_input)},
+        strict=False,
+        forms=PageForms.of(report_input),
+    )
+    slots = _slot_titles(report_input)
+    titles = [_lead_in(entry, index, reader, slots) for index, entry in enumerate(doc.decision)]
+    names = []
+    for index, (entry, title) in enumerate(zip(doc.decision, titles, strict=True)):
+        name = f'"{title}"'
+        if titles.count(title) > 1:
+            opening = reader.written(entry.text, f"decision[{index}].text")[:_OPENING_CHARS].rstrip()
+            name += f' (the one that begins "{opening}")'
+        names.append(name)
+    return names
+
+
 def _entries(doc: ReportDoc, report_input: ReportInput, reader: _Reader) -> list[DocEntry]:
     """Page one's entries, what is gained and what is lost first: the headline's own reasons, straight under it."""
-    base = report_input.base_arm
-    titles = SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+    titles = _slot_titles(report_input)
     said = [
         DocEntry(
             key=entry.slot,

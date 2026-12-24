@@ -6,6 +6,45 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a report is not made a draft by its editor's change of mind (#1675)
+
+**Changed.**
+
+- Every review after the first is now also sent the findings its earlier reviews resolved, with their words. A review
+  was sent the previous review's findings only, so by the third it could not see what the first had asked the analyst
+  to write, and raised a `must_fix` against its own prescribed wording as a new finding.
+- A finding may name the resolved finding it reverses (`reverses` in the editor's answer, `ReportFinding.reverses` in
+  the stored record and in each review of the generation record). Such a finding blocks nothing, at either severity:
+  it is sent back while a revision remains, the analyst told which finding it reverses, and after the last revision
+  the report is stored finished with the finding listed open. A report was stored as a draft
+  (`stored_with_findings`) on it. Any other `must_fix` still makes a draft. Code checks only that the id names one of
+  the editor's own findings, first raised in an earlier round and no longer open; an answer that names any other is
+  asked for again. Only the review that first raises a finding says what it reverses: a finding already open cannot
+  become a reversal, and one that continues a reversal keeps it.
+- The writer eval's "Must-fix findings open" leaves out a `must_fix` that names what it reverses, so a writer is not
+  marked down for doing what its editor asked.
+- A finished report (`ending` `stored`) may therefore carry a `must_fix` finding, where it names what it reverses.
+  A host that reads `EvalReportDoc.findings` to decide what to show keeps reading `draft`.
+- The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
+  to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
+  on what the question is decided on, over every measure of it, as well as the cost; with several candidates, of the
+  one the call picks or of all; with no control, a call its gates or targets decide stated as they read, and a
+  reading against the reference arm as a lead, never that one came out on top. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
+  "cost about the same" wording the editor then refused; both are corrected. The skill's digest moves; its
+  ledger entry is unmeasured.
+
+**Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
+before this one refuses that record on read, since a finding is a closed object: upgrade every reader before a writer.
+
+**Fixed, in the page one that reads at a glance (below).**
+
+- A draft whose `compare.arms` names an arm the snapshot does not hold, beside an entry on what is gained or lost, is
+  sent back with the `compare.arms` fault. The heading over page one's entries raised a `KeyError` on it, so
+  `report_check` and the writer's check raised.
+- The facts the editor is sent name one of page one's entries by its printed title (and, where two share a title,
+  by how each begins). They named it by its index in the document, which the page no longer prints in that order,
+  so a finding could send the analyst to another entry.
+
 ### evals: a written report says what each aspect tests
 
 **Added.**
@@ -62,8 +101,9 @@ is, a rollback past this build cannot read it.
   and could not be kept.
 - A `Model` given to `Clients` as a role's settings is never refused for the temperature it states or lacks: it sends
   nothing, and the models built from it are checked at the engine's temperature.
-- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client asks
-  for (`None`: it names none). A recorder told nothing holds its client to the file by what its answers report, as
+- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client's
+  requests carry (`None`: it names none; leave it unsaid where the client or its provider may send another than it
+  was set to). A string other than `"unstated"` that is no number is refused with a `ValueError`. A recorder told nothing holds its client to the file by what its answers report, as
   before; an attribute of the client's is never read. A `Model` built with `recording=` tells its own recorder; a
   `Model` you wrap in a recorder yourself is told nothing unless you pass it.
 - `RecordingRefused.paid` is the completion a call returned before the recording refused to keep it, or `None`.

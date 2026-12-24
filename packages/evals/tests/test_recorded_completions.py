@@ -202,6 +202,28 @@ async def test_a_recorder_told_its_client_s_temperature_refuses_another_before_i
     )
 
 
+async def test_a_temperature_given_as_text_is_read_as_its_number_or_refused_never_as_unstated(tmp_path: Path) -> None:
+    """Only the word "unstated" says nothing: a number typed as text is held to the file as that number, and a
+    misspelling is refused when the client is built, where reading either as untold would serve another
+    temperature's answers without a word."""
+    path = tmp_path / "rec.jsonl"
+    await _record(path, ("Held prompt.", _Reply(content="a", temperature=0.7)))
+
+    typed: Any = "0.2"  # Any: a caller's mistake the signature does not admit
+    client = RecordedCompletions.replay(path, settings=BUDGETED, temperature=typed)
+    with pytest.raises(RecordingRefused, match="a recording holds one model at one temperature"):
+        await client.generate(system=SYSTEM, user="Held prompt.")
+
+    misspelt: Any = "unstatd"
+    with pytest.raises(ValueError, match="unstatd"):
+        RecordedCompletions.replay(path, settings=BUDGETED, temperature=misspelt)
+
+    held = path.read_bytes()
+    with pytest.raises(ValueError, match="unstatd"):
+        RecordedCompletions.record(_FakeInner(), path, settings=BUDGETED, replace=True, temperature=misspelt)
+    assert path.read_bytes() == held, "a misspelt temperature is refused before the paid recording is removed"
+
+
 async def test_a_recorder_told_nothing_sends_and_the_refusal_carries_what_was_paid(tmp_path: Path) -> None:
     """A host's client the recorder is told nothing of is held to the file by what its answer reports, as it always
     was. Flips if the paid completion stops riding on the refusal, where whoever reports the client's spend reads it."""

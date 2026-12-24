@@ -29,6 +29,7 @@ from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow, DocPage
 from threetears.evals.analysis.report.doc_page.prose import split_sentences
+from threetears.evals.analysis.report.doc_page.store import doc_verdicts
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text, doc_page_text
 from threetears.evals.analysis.report.doc_page.words import APPENDIX_TITLE, SURE_SAID
 from threetears.evals.analysis.report.figure_keys import render
@@ -639,6 +640,32 @@ def test_the_entries_say_what_they_are_read_about_in_every_campaign_shape(
     assert [entry.title for entry in page.decision] == [better, worse, "Watch"], "gains, losses, then the rest"
     assert f"<h2>{heading}</h2><dl>" in re.sub(r'<span class="id">(.*?)</span>', r"\1", _body(page))
     assert f"## {heading}\n" in doc_page_markdown(page) and f"## {heading}\n" in above_appendix_text(page)
+
+
+@pytest.mark.parametrize(
+    ("arms", "heading"),
+    [
+        (["an arm nobody ran"], f"What switching from {_CONTROL} would change"),
+        ([_QWEN, "an arm nobody ran"], f"What switching to {_QWEN} would change"),
+    ],
+)
+def test_an_arm_the_snapshot_does_not_hold_leaves_the_heading_to_the_arms_that_are_there(
+    arms: list[str], heading: str
+) -> None:
+    """An unknown arm in ``compare.arms`` is the comparison's fault to report, so the heading over the entries is read
+    over the arms the snapshot holds, and the draft's check answers a verdict where it raised a KeyError."""
+
+    def said(doc: dict[str, Any]) -> None:
+        _comparing(arms, ["passed"])(doc)
+        _entries("in_its_favour")(doc)
+
+    assert _page(said).decision_title == heading
+
+    doc = converted_doc(_KAIRO)
+    said(doc)
+    held = ReportInput.model_validate_json(_raw_input())
+    verdicts = doc_verdicts(ReportDoc.model_validate(doc), held)
+    assert any(verdict.path.startswith("compare.arms[") for verdict in verdicts), [v.path for v in verdicts]
 
 
 def test_entries_that_name_no_gain_or_loss_promise_no_change() -> None:

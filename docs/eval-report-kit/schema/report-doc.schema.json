@@ -661,7 +661,7 @@
       "$ref": "#/$defs/DocConfidence"
     },
     "decision": {
-      "description": "Page one's entries, in page order: what explains the result, then what favours each side.",
+      "description": "Page one's entries. Code prints what favours each side first, under a heading that names what they are about, then the rest in the order given.",
       "items": {
         "$ref": "#/$defs/DecisionEntry"
       },

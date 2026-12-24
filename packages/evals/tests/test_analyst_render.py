@@ -473,8 +473,8 @@ def test_a_contrasts_block_keeps_each_aspects_contrast_and_names_the_aspect_wher
     the measure's words naming its aspect, then the control and that level (where every row shares one level, the
     chart's zero line says it and the heads keep their words)."""
     held = _aspect_contrasts()[name]
-    names = {aspect.id: aspect.name for aspect in held.aspects}
-    assert all(c.aspect is not None and names[c.aspect] for c in held.contrasts), "the control: every aspect is named"
+    names = {aspect.id: aspect.name for aspect in held.aspects if aspect.name}
+    assert all(c.aspect in names for c in held.contrasts), "the control: every aspect is named"
     on = {
         measure: {c.aspect for c in held.contrasts if c.measure == measure}
         for measure in dict.fromkeys(c.measure for c in held.contrasts)

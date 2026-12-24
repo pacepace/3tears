@@ -60,13 +60,16 @@ session. Both are derived and regenerable like the snapshot: writing the report 
 ``EvalStorage.drop_derived`` sweeps them, and a bump of their own version
 (:data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`) refuses them on read.
 
-**Reads are strict, so every change to the stored report's shape ships with a bump of its version.** A stored document
-is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole. That is safe only because a
-change to :class:`ReportDoc` (or to anything it holds), to the generation record or to a stored session always moves
+**Reads are strict, so a change this build could not read an older document through ships with a bump of its
+version.** A stored document is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole.
+That is safe only because a change that makes an older document unreadable (a field removed, renamed, required or
+given another meaning, in :class:`ReportDoc` or anything it holds, the generation record or a stored session) moves
 :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`, so a stale document is refused by its version
 first, before its body is read, with the remedy to drop it and write the report again; and a document at the current
-version always reads. A stored document that no longer validates therefore reaches a reader only as that version
-refusal, never as a page read in part.
+version always reads. A field added with a default, and left out of the stored document while unset
+(``ReportDoc.tests``, ``ReportFinding.raised_as`` and ``reverses``), moves no version: every older document still
+reads. The other direction is refused, since every object is closed: a build before the field refuses a document
+that carries it, which the release's migration note says, so readers are upgraded before writers.
 """
 
 from __future__ import annotations
@@ -481,7 +484,8 @@ class ReportDoc(_Doc):
     decision: list[DecisionEntry] = Field(
         min_length=1,
         max_length=_ENTRIES,
-        description="Page one's entries, in page order: what explains the result, then what favours each side.",
+        description="Page one's entries. Code prints what favours each side first, under a heading that names what "
+        "they are about, then the rest in the order given.",
     )
     claims: list[Claim] = Field(min_length=1, max_length=12, description="The story's claims, in page order.")
     explore: list[ExploreRow] = Field(max_length=3, description="What a reader could change; may be empty.")
@@ -590,13 +594,18 @@ def report_doc_json_schema() -> dict[str, Any]:
 class ReportFinding(_Doc):
     """One review finding the editor left unresolved, which the page prints in Method.
 
-    ``severity`` ``must_fix`` always blocks a review from clearing. A ``should_fix`` blocks only where it was first
-    raised in round 1 as a ``must_fix`` and is carried now at ``should_fix`` (owner rulings 2026-10-29, 2026-10-31 and
-    2026-11-09): downgraded is not resolved. Any other ``should_fix`` blocks nothing, whatever round raised it, though
+    ``severity`` ``must_fix`` blocks a review from clearing, but for a reversal (below). A ``should_fix`` blocks only
+    where it was first raised in round 1 as a ``must_fix`` and is carried now at ``should_fix`` (owner rulings
+    2026-10-29, 2026-10-31 and 2026-11-09): downgraded is not resolved. Any other ``should_fix`` blocks nothing, whatever round raised it, though
     it is sent back for revision while revisions remain. ``id``, ``since`` and ``raised_as`` say which: code gives each
     finding its id where it is first raised, and a later review that marks a finding as continuing an earlier one keeps
     that finding's id and round, and the severity it was first raised with where the review carries it at another. A
     finding stored before ids carries none of them (``""``, ``0`` and ``None``).
+
+    ``reverses`` names the editor's own earlier finding, since resolved, whose fix this one asks the analyst to undo:
+    the analyst did what that finding asked, and the editor now asks otherwise. Such a finding blocks nothing at
+    either severity, since no revision could have avoided it; it is sent back while a revision remains and then
+    listed open.
     """
 
     claim: str = Field(description="The claim it is about, by id; empty for the page as a whole.")
@@ -614,6 +623,14 @@ class ReportFinding(_Doc):
         default=None,
         description="The severity it was first raised with, where a later review carries it at another; None where it "
         "keeps the one it was raised with, or was stored before this was kept.",
+    )
+    # Left out of every dump while unset, so a finding that reverses none is stored and digested as it was before
+    # the field (the writer eval's evidence digest reads a finding's whole dump).
+    reverses: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The id of the editor's own earlier finding, since resolved, whose fix this one asks the analyst "
+        "to undo; None for a finding that reverses none.",
     )
 
 
@@ -717,7 +734,7 @@ class EvalReportDoc(EvalDocumentModel):
         Code decides it from how the loop ended and the review's structured findings, never from prose (owner rulings
         2026-10-29, 2026-10-31 and 2026-11-09): every ending but ``stored`` keeps a draft, since only a review with no
         blocking finding open ends the loop ``stored``. A ``stored`` document may carry ``should_fix`` findings that
-        block nothing and leave it finished; one carrying a finding with no id was stored by a build
+        block nothing, and findings that reverse an earlier one of the editor's own, and stay finished; one carrying a finding with no id was stored by a build
         before findings had ids, which stored its ``should_fix`` findings open, and is a draft.
 
         :return: True for a draft; False for a finished document.
@@ -759,16 +776,21 @@ class EvalReportDoc(EvalDocumentModel):
         :return: This document, unchanged.
         :rtype: EvalReportDoc
         :raises ValueError: A finding names a claim id the document does not hold; a ``stored`` document carries a
-            ``must_fix`` finding. A ``stored_with_findings`` one may carry none, since a review fails on its scores
-            alone too.
+            ``must_fix`` finding that reverses no earlier one (``ReportFinding.reverses``). A ``stored_with_findings``
+            one may carry none, since a review fails on its scores alone too.
         """
         claims = {claim.id for claim in ReportDoc.model_validate(self.doc).claims}
         findings = [ReportFinding.model_validate(finding) for finding in self.findings]
         for finding in findings:
             if finding.claim and finding.claim not in claims:
                 raise ValueError(f"a finding names claim {finding.claim!r}, which the document does not hold")
-        if self.ending == "stored" and any(finding.severity == "must_fix" for finding in findings):
-            raise ValueError("a report stored after a passing review carries no must_fix finding")
+        if self.ending == "stored" and any(
+            finding.severity == "must_fix" and finding.reverses is None for finding in findings
+        ):
+            raise ValueError(
+                "a report stored after a passing review carries no must_fix finding, but for one that reverses an "
+                "earlier finding of the editor's own"
+            )
         return self
 
 

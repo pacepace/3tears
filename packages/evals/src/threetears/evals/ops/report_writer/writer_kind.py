@@ -692,7 +692,11 @@ def _measures(outcome: WritingOutcome, tally: Tally) -> dict[str, bool | float |
         UNPRICED_TURNS_MEASURE: float(tally.unpriced_turns()),
     }
     if outcome.doc is not None:
-        measures[MUST_FIX_OPEN_MEASURE] = float(sum(1 for f in outcome.findings if f.severity == "must_fix"))
+        # A must_fix that reverses the editor's own earlier finding is its change of mind, not the writer's fault, and
+        # blocks nothing: counting it would mark a writer down for doing what its editor asked.
+        measures[MUST_FIX_OPEN_MEASURE] = float(
+            sum(1 for f in outcome.findings if f.severity == "must_fix" and f.reverses is None)
+        )
         measures[SHOULD_FIX_OPEN_MEASURE] = float(sum(1 for f in outcome.findings if f.severity == "should_fix"))
     return measures
 

@@ -889,22 +889,24 @@ branches on what kind of eval it is. The full design is [ANALYST.md](../../../do
    a call or a reading flips, where a difference is concentrated, which options dominate, the price of a point. A
    skill the package ships guides it: principles, story forms, charts, statistics, writing, and reasoning notes on
    worked campaigns.
-3. **Write.** It submits a report document: a headline of at most 90 characters; the arms and measures page one
-   compares; the arms it recommends; its confidence and caveats; at most four short entries; claims in reading order, each with one or two evidence blocks; what it
+3. **Write.** It submits a report document: a headline of at most 90 characters; a line on what each aspect tests; the arms and
+   measures page one compares; the arms it recommends; its confidence and caveats; at most four short entries; claims in reading order, each with one or two evidence blocks; what it
    left out and why; next steps, each with what it would settle; and method. Every number is a figure key, which code
    renders; a digit typed outside one is refused.
 4. **Check.** Code holds the draft to seven mechanical invariants: numbers through keys, every block resolves and
    draws, every caveat that bears on the call is shown, the confidence form fits the caveats left open, no internal
-   id above the appendix, the appendix and method are present, and page one is short and compares what was compared. A failing draft goes back with each fault and its
+   id above the appendix, the appendix and method are present, and page one is short, compares what was compared and says what each aspect tests. A failing draft goes back with each fault and its
    remedy, and costs no review.
 5. **Review.** An editor (the same model, in a fresh context that never sees the analyst's reasoning) reads the page
    as a reader will, with facts code computed for it to weigh, and scores seven items from 0 to 2: the first screen,
    a coherent story, honest emphasis, sound elision, confounds handled, actionable next steps, and evidence that fits
    its claims. Code adds the scores. A review passes with no 0 and at least 11 of 14. From the second review, each
    finding says which earlier finding it continues, or that it is new, and the review lists the earlier ones now
-   resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
+   resolved; from the third, it is also sent the findings its earlier reviews resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
    finding open clears the report: every must-fix blocks, and so does a finding first raised in the first review as a
-   must-fix and carried at should-fix. A should-fix first raised as a should-fix, in any review, never blocks: it is
+   must-fix and carried at should-fix. One exception: a finding that names an earlier finding of the editor's own,
+   since resolved, as the one it reverses blocks nothing, at either severity, since the analyst did what the editor
+   asked. So a finished report may carry a must-fix that names what it reverses. A should-fix first raised as a should-fix, in any review, never blocks: it is
    listed open on the page, and the report is finished.
 6. **Store.** The document is stored with its snapshot, how the writing ended, the editor's findings left open, the
    cost of each role, round and turn, and each session's transcript.
@@ -927,8 +929,9 @@ Top to bottom, simplest first:
 | Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
 | Headline | the analyst's | the call and its one reason, in at most 90 characters; "Low confidence" under it where the evidence is thin, and a lede or a flag of one sentence where one is needed |
+| What it tests | the analyst's, counted by code | one line for each aspect whose eval says what it tests: the situation and what is asked of it, after the aspect's name, then how many checks a pass takes |
 | Comparison | code's | each arm the call turns on against the control, aspect by aspect: what each scored, how often luck alone would give that gap, and what it comes to. One line says how to read luck; the analyst's line under it says what became of any other arm |
-| Entries | the analyst's | at most four lines, each opened by what it says: what explains the result, what favours each side, or for a tradeoff the trade and where it flips |
+| Entries | the analyst's | at most four lines, each opened by what it says: what favours each side first, under a heading that names what they are about, then what explains the result, or for a tradeoff the trade and where it flips |
 | Before relying on this | both | at most two caveats, those that could reverse the call, each with when it would matter; the rest folded under their count, most important first. Code ranks them; one it checked and proved harmless says so |
 | Claims | the analyst's words, code's blocks | the story in order, each with the evidence that shows it and the caveats that touch it |
 | Explore, next steps | the analyst's | what a reader could change and what it would do; each next step and what it would settle |

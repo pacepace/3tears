@@ -118,8 +118,8 @@ FILLED = frozenset({"caveat_list", "first_screen"})
 FILLED_LOOKS = "looks"
 
 
-#: What each aspect states since the move: what its eval says it tests, its template's own words, which no digest of the
-#: input reads. ``test_aspect_tests.py`` holds both.
+#: What each aspect states since the move: what its eval says it tests, its template's own words. The input's digest
+#: reads it where it is held, so it is set apart here as the looks are. ``test_aspect_tests.py`` holds both.
 DEFINITION = "definition"
 
 #: What an analyst's input states since the move and a page's own never does: how often luck alone would give each

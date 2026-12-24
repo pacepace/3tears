@@ -413,10 +413,12 @@ def test_every_headline_the_story_forms_show_fits_page_one() -> None:
 
 def test_the_round_b_note_reasons_to_the_shape_of_page_one_the_owner_approved() -> None:
     """The note for a control, one real candidate and an arm nobody would pick carries the approved page one's shape:
-    the headline with its multiple as the key prints it, the cost's cause and not its symptom, a point on each side
-    that can be looked up, and the traps of reading only the intervals and of a table of the one score it won."""
+    the headline the owner approved for this report on 2026-12-23 (what happened to quality beside the cost, where
+    the earlier one gave the cost alone), its multiple as the key prints it, the cost's cause and not its symptom, a
+    point on each side that can be looked up, and the traps of reading only the intervals and of a table of the one
+    score it won."""
     note = load_skill().files["exemplars/kairo-round-b.md"]
-    assert '- Headline: "Keep 1017: 1214 costs 2.6 to 3.9 times as much for no clear gain."' in note
+    assert '- Headline: "Keep 1017: 1214\'s quality is mixed and it costs 2.6 to 3.9 times as much."' in note
     assert "*Why it costs more:* paid searches and fact-checks:" in note and "is its symptom" in note
     for entry in ("*Why it costs more:*", "*In its favour:*", "*Against it:*", "- Also tested:"):
         assert entry in note, entry

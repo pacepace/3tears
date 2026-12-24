@@ -6,6 +6,10 @@ only while it was first raised as a ``must_fix``: one first raised there as a ``
 round carries it, and one first raised as a ``must_fix`` and carried at ``should_fix`` still blocks. A ``should_fix``
 first raised after round 1 blocks nothing (owner rulings 2026-10-29 and 2026-10-31, unchanged).
 
+A finding the editor names as reversing one of its own earlier findings, which the analyst answered, blocks nothing at
+either severity (``reverses``): the report did what its editor asked, so the editor's change of mind is listed open and
+never makes a draft.
+
 Held on :class:`~threetears.evals.ops.report_writer.editor.Review` itself, built as the editor's reading builds it: each
 finding with its id, the round it was first raised (``since``) and, where a later review carries it at another
 severity, the one it was first raised with (``raised_as``). The loop's tests hold the same rule through the editor's
@@ -33,9 +37,11 @@ def scored(*scores: int) -> tuple[RubricScore, ...]:
 PASSING = scored(2, 2, 2, 2, 2, 1, 2)
 
 
-def finding(severity: Severity, id: str, since: int, raised_as: Severity | None = None) -> ReportFinding:
-    """A finding as the editor's reading keeps it: its id, the round it was first raised, and what it was raised as
-    where that differs from its severity now."""
+def finding(
+    severity: Severity, id: str, since: int, raised_as: Severity | None = None, reverses: str | None = None
+) -> ReportFinding:
+    """A finding as the editor's reading keeps it: its id, the round it was first raised, what it was raised as
+    where that differs from its severity now, and the earlier finding it reverses where it names one."""
     return ReportFinding.model_validate(
         {
             "claim": "",
@@ -44,6 +50,7 @@ def finding(severity: Severity, id: str, since: int, raised_as: Severity | None 
             "id": id,
             "since": since,
             **({"raised_as": raised_as} if raised_as is not None else {}),
+            **({"reverses": reverses} if reverses is not None else {}),
         }
     )
 
@@ -123,3 +130,34 @@ def test_a_review_s_stored_record_names_what_a_finding_was_raised_as_only_where_
     assert [stored.get("raised_as") for stored in record["findings"]] == ["must_fix", None]
     assert "raised_as" not in record["findings"][1], "a finding at the severity it was raised with keeps its shape"
     assert record["blocking"] == ["f1.1"]
+
+
+@pytest.mark.parametrize("severity", ["must_fix", "should_fix"])
+def test_a_finding_that_reverses_an_earlier_one_blocks_nothing_and_is_still_sent_back(severity: Severity) -> None:
+    last = Review(round=3, items=PASSING, findings=(finding(severity, "f3.1", 3, reverses="f1.2"),))
+
+    assert last.blocking == () and last.clears, "the analyst did what f1.2 asked: no draft"
+    assert not last.settles, "it is open, so a revision is given while one remains"
+
+
+def test_a_reversal_beside_another_must_fix_leaves_that_one_blocking() -> None:
+    last = Review(
+        round=3,
+        items=PASSING,
+        findings=(finding("must_fix", "f3.1", 3, reverses="f1.2"), finding("must_fix", "f3.2", 3)),
+    )
+
+    assert [blocked.id for blocked in last.blocking] == ["f3.2"] and not last.clears
+
+
+def test_a_review_s_stored_record_names_what_a_finding_reverses_only_where_it_reverses_one() -> None:
+    review = Review(
+        round=3,
+        items=PASSING,
+        findings=(finding("must_fix", "f3.1", 3, reverses="f1.2"), finding("should_fix", "f3.2", 3)),
+    )
+
+    record = review.to_json()
+
+    assert record["findings"][0]["reverses"] == "f1.2" and "reverses" not in record["findings"][1]
+    assert record["must_fix"] and record["blocking"] == []
