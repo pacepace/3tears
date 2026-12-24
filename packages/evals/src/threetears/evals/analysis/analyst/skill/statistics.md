@@ -35,7 +35,7 @@ A comparison with the control (or, in a campaign with none, with its reference a
 
 - **Say which way it would move the claim** where the figures show it, in a clause; a direction that favours the call is part of why the call holds.
 - **Don't call a finding immune** to a caveat attached to its own evidence. A setting that differed between arms changes what cost and latency measure too.
-- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials with no cost, `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
+- **State the deciding measure's coverage** where trials are missing: `cost.unreported.<arm>.missing` counts the trials whose cost is not counted. Say that, never that they "reported no cost": a trial's cost is withheld when part of its work was seeded or replayed and never paid for (a research delivery), as well as when none was reported. `free` is the least the arm's cost could be had each cost nothing, `at_p95` a what-if at its own 95th percentile. If the order holds either way, one clause in Method says so; if it doesn't, the measure does not settle the call.
 
 ## Margins and flip margins
 
@@ -53,7 +53,9 @@ A point estimate on the right side of a gate whose interval crosses the line is 
 - **The interval crosses the line:** more cases can settle it. `settle_cases` sizes the run and says how often a run of today's size reads the other way. Its sizes against a line are one-sided; say whether a size counts cases or trials.
 - **The interval is clear of the line on the wrong side:** more cases won't help. The candidate has to change.
 
-**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two.
+**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two. A pass-rate size is for the stricter test, the one that will read the rerun, so it is more than a plain test would need.
+
+**Price a run.** A next step that asks for a run states today's cases, the cases it needs and about what it costs (`cases`, `cases_needed_80`, `cost_needed_80` on the same `settle.` row), and says so plainly when the run costs more than its answer is worth.
 
 **Name every thin leg.** When the call, or a combination the page suggests, rests on several borderline readings, Watch names each with how often it reads the wrong way, and a rerun sizes every leg.
 

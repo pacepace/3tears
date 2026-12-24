@@ -7,8 +7,9 @@ Contracts held here (``threetears.evals.analysis.analyst.settle`` and the ``sett
   trial's pass) are settled apart on each aspect whose scoreboard states both arms' trials passed over usable, one
   row per such aspect, where the W2 regression prototype's Kairo analyst was refused;
 - **paired where a reading pairs them**: a candidate against the control is read on the aspect's reading (its own
-  change, interval and level, over the cases each arm ran); the sizes and the wrong-side share are the arithmetic on
-  those numbers, computed here from the input;
+  change and level, the spread of one case's change it states, over the cases each arm ran); the sizes are the cases
+  the strict test that reads the rerun needs, and the wrong-side share the arithmetic on those numbers, never on the
+  reading's interval read as a standard error (``test_rerun_size.py`` holds what the sizes promise);
 - **independent otherwise**: two candidates are read on each arm's binomial spread from its own trials, on its
   distinct cases where its scoreboard states them;
 - **the count basis is stated**: each row cites each arm's usable trials and cases from the aspect's scoreboard and
@@ -28,13 +29,13 @@ from statistics import NormalDist
 
 import pytest
 
-from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
+from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots, with_case_spreads
 from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.figure_keys import key_subjects, passed_aspects, resolve
 from threetears.evals.analysis.report_input import ReportInput, ScoreboardRow
-from threetears.evals.analysis.separation import level_share
+from threetears.evals.analysis.separation import bounded_cases_to_separate, level_share
 from threetears.evals.kernel.errors import RefusedInput
 
 _NORMAL = NormalDist()
@@ -43,8 +44,13 @@ _NORMAL = NormalDist()
 PASSED = "passed"
 
 
+#: One case's spread of the change the Kairo readings are given, in points: its snapshot was frozen before readings
+#: carried one.
+_CASE_SPREAD = 25.0
+
+
 def _kairo() -> ReportInput:
-    return frozen_input(fixture_snapshots("s")[KAIRO])
+    return with_case_spreads(frozen_input(fixture_snapshots("s")[KAIRO]), _CASE_SPREAD)
 
 
 def _board(held: ReportInput, aspect: str) -> dict[str, ScoreboardRow]:
@@ -85,14 +91,15 @@ def test_a_candidate_against_the_control_is_settled_on_the_aspects_own_paired_re
             level = level_share(reading.gain_confidence)
             assert level is not None
             sign = 1.0 if arms[0] == candidate else -1.0
-            low, high = reading.gain_interval
-            se = (high - low) / 2 / _z(level)
             harmonic = len(reading.cases) / sum(1 / count for count in reading.cases)
-            per_case = se * math.sqrt(harmonic)
+            se = _CASE_SPREAD / math.sqrt(harmonic)
             difference = sign * float(reading.change)
             assert row.distance is not None and row.distance.value == pytest.approx(difference)
-            assert row.cases_needed is not None
-            assert row.cases_needed.value == math.ceil((_z(level) * per_case / abs(difference)) ** 2)
+            assert row.cases_needed is not None and row.cases_needed_80 is not None
+            for figure, power in ((row.cases_needed, 0.5), (row.cases_needed_80, 0.8)):
+                assert figure.value == bounded_cases_to_separate(
+                    _CASE_SPREAD, difference, 0.0, level, value_range=(-100.0, 100.0), sided=2, power=power
+                )
             assert row.wrong_side is not None
             assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(difference) / se))
             # The level is a number the page's forms print, said with its sidedness.

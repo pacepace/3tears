@@ -583,8 +583,10 @@ def _served(tool: MountedTool) -> list[str]:
 #: before: nothing else moved.
 #: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
 #: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
+#: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
-_EVALS_BYTES = "93d1a065848d9bbecb5c8653017161abd47520f3176745a276bebcf4cf1d7f1d"
+_EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -613,7 +615,7 @@ _EVALS_BYTES = "93d1a065848d9bbecb5c8653017161abd47520f3176745a276bebcf4cf1d7f1d
 #: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
 #: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
 #: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
-_EDITOR_BYTES = "15588cefaf84723713a28229b68f921d02955414312e83f03174a72f72f07126"
+_EDITOR_BYTES = "f2f579bd8834caed6e86831ca70376130b6562a868f8d69e40cb7b6b454b004a"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

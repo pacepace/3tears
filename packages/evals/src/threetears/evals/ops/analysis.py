@@ -392,10 +392,13 @@ ASPECTS_DESCRIPTION = (
     "name the host declares for it), held_fixed ({stimulus: controlled|uncontrolled, stimulus_reason "
     "(required when uncontrolled), apparatus: commissioned|witnessed}), and optionally merit_axes, bars "
     "([{measure_id, threshold, direction}], no looser than the registered ones), guardrail_margins, merit_priority, "
-    "intended_repetitions and primary_readings ([reading, ...]: the readings the question is decided on, declared "
+    "intended_repetitions, primary_readings ([reading, ...]: the readings the question is decided on, declared "
     "before the results, each a measure key, a goal-state check's verbatim text, a judged dimension or passed for the "
     "pass rate, on an asked merit axis; the decision family is then those alone, every other reading is reported as "
-    "exploratory under its own correction, and one declared after the first result is named as set late). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
+    "exploratory under its own correction, and one declared after the first result is named as set late), and "
+    "pass_checks ([check, ...]: what a pass is made of here, each a goal-state check's verbatim text, a judged "
+    "dimension or a check measure's key; a trial passes when each of these it was graded on holds, every other check "
+    "is reported on its own and fails no trial, and omitted, a pass holds every check). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
     "there before it is shown worse: optional and never assumed, it makes a question of a control a non-inferiority "
     "one, a question without it is a superiority question read against zero, and a campaign naming no control never "
     "states one (it holds its arms to bars). template_id "
@@ -426,6 +429,14 @@ PRIMARY_READINGS_DESCRIPTION = (
     "reported as exploratory, carrying the time they were set. Set after the aspect's first stored result, each is "
     "named as set late; the adopted aspect keeps its own times. A reading the aspect's asked axes cannot decide on is "
     "refused, listing the ones offered."
+)
+
+#: What pass checks given at adoption are, said once.
+PASS_CHECKS_DESCRIPTION = (
+    "An adopted aspect's label to the checks its pass is made of ([check, ...], as an aspect's design names them): set "
+    "on the aspect's design at adoption, so its stored results are read under them with nothing run again. Set after "
+    "the aspect's first stored result, they are named as set late; the adopted aspect keeps its own times. A name that "
+    "is no check a trial there passes or fails is refused, listing the ones offered."
 )
 
 #: What adopting another campaign's aspects means, said once.
@@ -510,6 +521,7 @@ class CampaignDefinition(EvalBaseModel):
     floors: list[dict[str, Any]] = Field(default_factory=list, description=FLOORS_DESCRIPTION)
     margins: dict[str, Margin] = Field(default_factory=dict, description=MARGINS_DESCRIPTION)
     primary_readings: dict[str, list[str]] = Field(default_factory=dict, description=PRIMARY_READINGS_DESCRIPTION)
+    pass_checks: dict[str, list[str]] = Field(default_factory=dict, description=PASS_CHECKS_DESCRIPTION)
     aspects_from: list[str | dict[str, str]] = Field(default_factory=list, description=ASPECTS_FROM_DESCRIPTION)
     volume_per_month: float | None = Field(default=None, ge=0, description=VOLUME_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)

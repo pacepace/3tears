@@ -13,7 +13,7 @@ from collections.abc import Mapping, Sequence
 
 from threetears.evals.analysis.arms import short_digest
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.bundle.trials import holds_every_failure
+from threetears.evals.analysis.bundle.trials import declared_pass_checks, holds_every_failure
 from threetears.evals.analysis.campaign_readings import AnswerSplit, BarStatus, CampaignReadings, FloorStatus
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
@@ -119,7 +119,7 @@ def _undecided_bound(
     failed any, too few to settle it``.
 
     The counts are read off the readings: a case an arm failed it on is one where a trial of that arm failed the
-    check (``TrialRow.failed_checks``), and an arm whose every value is the check's good end failed it on none. None
+    check (``TrialRow.failed_checks``, or ``outside_checks`` where the aspect's declared pass leaves it out), and an arm whose every value is the check's good end failed it on none. None
     where those cannot be read: a judged dimension or a measure that is no pass/fail check, no bounded interval (on a
     reading with no declared range a hold is never read, whatever the cases), no declared margin, or a failed trial
     the bundle holds no row for, since only its row names the checks it failed.
@@ -152,6 +152,9 @@ def _undecided_bound(
         return f"{head}, neither arm failed any, {tail}"
     if not holds_every_failure(bundle):
         return None
+    if bundle.trials_omitted and declared_pass_checks(bundle.declared):
+        # Under a declared pass a trial can pass and still fail this check, and the cap leaves passed trials' rows out.
+        return None
 
     def failed(key: str) -> int:
         # A trial holds each check it failed by its measure's key, never by the name a page prints for it.
@@ -159,7 +162,8 @@ def _undecided_bound(
             {
                 trial.case_id
                 for trial in bundle.trials
-                if trial.arm == key and any(failure.name == check.name for failure in trial.failed_checks)
+                if trial.arm == key
+                and any(failure.name == check.name for failure in (*trial.failed_checks, *trial.outside_checks))
             }
         )
 

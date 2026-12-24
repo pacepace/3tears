@@ -556,6 +556,9 @@ class CampaignCreateParams(EvalBaseModel):
     primary_readings: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["primary_readings"]] = Field(
         default_factory=dict
     )
+    pass_checks: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["pass_checks"]] = Field(
+        default_factory=dict
+    )
     aspects_from: Annotated[list[str | dict[str, str]], CampaignDefinition.model_fields["aspects_from"]] = Field(
         default_factory=list
     )

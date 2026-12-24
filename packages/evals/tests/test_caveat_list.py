@@ -73,10 +73,12 @@ from threetears.evals.analysis.report.call import (
     implied_caveats,
     report_caveats,
 )
+from threetears.evals.analysis.depth import precision
 from threetears.evals.analysis.report_input import (
     CaveatEntry,
     Gate,
     LateCriterion,
+    Precision,
     Remedy,
     RemedyStep,
     ReportInput,
@@ -1148,6 +1150,9 @@ def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
     assert bounded is not None
     interval = (bounded[0] * 100, bounded[1] * 100)
     change = (sum(candidate) - sum(control)) / len(pairs) * 100
+    # What limits the interval, as the pipeline states it: one case's spread of the change is what a rerun is sized by.
+    limits = precision((control, candidate), None, keys=("control", "candidate"), interval=bounded, paired=True)
+    assert limits is not None and limits.case_spread is not None
     update = {
         "change": change,
         "within_interval": interval,
@@ -1155,6 +1160,7 @@ def _paired_input(pairs: list[tuple[int, int]]) -> ReportInput:
         "gain_confidence": stats.INTERVAL_LEVEL,
         "margin": _MARGIN,
         "cases": [len(pairs), len(pairs)],
+        "precision": Precision(half_width=limits.half_width, case_spread=limits.case_spread),
     }
     aspects = [
         aspect.model_copy(
@@ -1177,18 +1183,14 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     10-point margin, its nominal (bounded) interval reaching past the margin's line: unsettled. Drawing the planned new
     cases from today's estimate, pooling them with today's and reading the interval with the pipeline's own bounded
     function, :func:`~threetears.evals.analysis.answer.unsettled_arms` (what raises the caveat) no longer raises it in
-    94.4% of designs, and a fresh design of the whole planned size in 89.9% (each held at least 77.5%). The size reads
-    its spread off today's bounded interval, which is wider than its cases' own spread at a small count, so it lifts
-    more often than four in five: a size, never a shortfall. The excess is bounded by the method: a spread read ``k``
-    times too wide asks for about ``k**2`` times the cases, which a closing interval as many times wider clears in
-    about ``Phi(z * k)`` of designs (``z`` the quantile of four in five). Today's interval is ``k = 1.40`` times the
-    normal one at the cases' own spread, so the fresh rate is held at most ``Phi(0.84 * 1.40) = 88.1%`` plus 2.5 points,
-    an approximate ceiling: the bounded interval's width is not exactly ``k`` times the normal one at the larger count,
-    and the part that shrinks with the count puts the true rate a little above ``Phi(z * k)``, which the 2.5 points
-    cover. A size a third too large passes, a doubled one (about 99%) does not. (The one-sided size this replaced reached
-    80.6% and 82.0% here; the borderline simulation above, on a t interval, is the one that refuses it.) The plan is
-    read from the nominal interval at its own level, never the gain interval at a corrected one, so a corrected gain
-    level changes nothing; the step names the control, whose new cases pair with the candidates'."""
+    at least four designs of five, pooled or as a fresh design of the whole planned size (each held at least 77.5%).
+    The size is the cases the bounded test itself needs, read from the spread of one case's change the reading states
+    (:func:`~threetears.evals.analysis.separation.bounded_cases_to_separate`), so it is a size and no more than one:
+    the fresh rate is held under 88%. The size this replaced read its spread off today's bounded interval as if that
+    were a standard error, which is 1.40 times too wide here and asked for about twice the cases (a fresh design then
+    lifted 89.9%); at 20 cases the same reading asked for 219 where about 100 do. The plan is read at the nominal
+    interval's level, never the gain interval's corrected one, so a corrected gain level changes nothing; the step
+    names the control, whose new cases pair with the candidates'."""
     today = [pair for pair, weight in _PAIRS for _ in range(weight)]
     held = _paired_input(today)
     caveat = next(entry for entry in raise_caveats(held) if entry.id == f"unsettled:{_UNSETTLED}")
@@ -1226,17 +1228,22 @@ def test_an_unsettled_reading_s_planned_cases_lift_it_at_least_four_times_in_fiv
     fresh = sum(lifted(_draw_pairs(rng, len(today) + plan.cases)) for _ in range(designs))
     assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
     assert fresh / designs >= 0.80 - _TOLERANCE, fresh / designs
-    # The method's upper bound: today's interval against a normal one at the truth's own per-case spread.
+    assert fresh / designs <= 0.88, fresh / designs
+    # What the size no longer reads: today's interval as a standard error, 1.40 times the cases' own spread here.
     weights = sum(weight for _pair, weight in _PAIRS)
     drift = sum((second - first) * weight for (first, second), weight in _PAIRS) / weights
     spread = math.sqrt(sum(((second - first) - drift) ** 2 * weight for (first, second), weight in _PAIRS) / weights)
     reading = next(reading for aspect in held.aspects if aspect.id == _UNSETTLED for reading in aspect.readings)
-    assert reading.within_interval is not None
+    assert reading.within_interval is not None and reading.precision is not None
+    assert reading.precision.case_spread == pytest.approx(100 * spread, rel=0.01)
     width = (reading.within_interval[1] - reading.within_interval[0]) / 2 / 100
     normal = statistics.NormalDist()
     wide = width / (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) * spread / math.sqrt(len(today)))
     assert 1.3 < wide < 1.5, wide
-    assert fresh / designs <= normal.cdf(normal.inv_cdf(0.80) * wide) + _TOLERANCE, fresh / designs
+    as_a_standard_error = (normal.inv_cdf(0.5 + stats.INTERVAL_LEVEL / 2) + normal.inv_cdf(0.80)) ** 2 * (
+        wide * 100 * spread / (drift * 100 + _MARGIN)
+    ) ** 2
+    assert len(today) + plan.cases < 0.8 * as_a_standard_error, (plan.cases, as_a_standard_error)
 
 
 def test_a_gate_cleared_on_a_point_estimate_is_sized_to_the_floor_or_says_no_case_gives_it_an_interval() -> None:

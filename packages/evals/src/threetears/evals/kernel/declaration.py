@@ -52,6 +52,7 @@ from threetears.evals.schema.values import Scale, SweepableValue
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
     FRONTIER_RANKING_MEASURE,
+    MATCH_MEASURE,
     METRIC_DESCRIPTORS,
     MeritAxis,
     MetricDescriptor,
@@ -773,6 +774,20 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
             "= none declared: every reading on the asked axes, and the pass rate, is in the decision family."
         ),
     )
+    pass_checks: list[str] = Field(
+        default_factory=list,
+        # Written only when stated, so a design stating none is stored as it was before the field.
+        exclude_if=lambda checks: not checks,
+        description=(
+            "The checks a trial must hold to pass on this aspect, declared before the results: each a goal-state check "
+            "by its verbatim text, a pass/fail measure by its key, or a judged dimension by its name. A trial passes "
+            "when its candidate answered and every one of them that graded it held; every other check it was graded on "
+            "keeps its own reading and never fails it. Name the checks that say whether this aspect's job was done, "
+            "and leave out those every aspect shares. Never a guardrail, which is held on its own, nor a number. It "
+            f"says what a pass is; `primary_readings` says what decides, where `{PASS_RATE_READING}` is this pass. "
+            "Empty = none declared, and a pass holds every check a trial was graded on."
+        ),
+    )
 
     @field_validator("merit_axes")
     @classmethod
@@ -799,6 +814,16 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         if duplicates := sorted({reading for reading in readings if readings.count(reading) > 1}):
             raise ValueError(f"primary_readings names {', '.join(duplicates)} more than once; name each reading once")
         return readings
+
+    @field_validator("pass_checks")
+    @classmethod
+    def _each_pass_check_once(cls, checks: list[str]) -> list[str]:
+        """Refuse a blank check, or one named twice: the list is the set of checks a pass is made of."""
+        if any(not check.strip() for check in checks):
+            raise ValueError("pass_checks names a blank check; name a goal check by its text, any other by its key")
+        if duplicates := sorted({check for check in checks if checks.count(check) > 1}):
+            raise ValueError(f"pass_checks names {', '.join(duplicates)} more than once; name each check once")
+        return checks
 
     @model_validator(mode="after")
     def _axes_and_bars_are_keyed_too(self) -> AspectDesign:
@@ -1228,6 +1253,17 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
             "readings set on an aspect when it was adopted (a create's `primary_readings`) are dated then, and named "
             "as set after their readings were visible where that is later than the aspect's first stored result. "
             "None = declared with the aspect (`asked_at`)."
+        ),
+    )
+    pass_checks_declared_at: str | None = Field(
+        default=None,
+        # Written only when set, so an aspect whose pass checks were declared with it is stored as it was.
+        exclude_if=lambda value: value is None,
+        description=(
+            "When the design's `pass_checks` were declared (ISO-8601), where that was after `asked_at`: pass checks "
+            "set on an aspect when it was adopted (a create's `pass_checks`) are dated then, and named as set after "
+            "the results were in where that is later than the aspect's first stored result. None = declared with the "
+            "aspect (`asked_at`)."
         ),
     )
     undo: Literal["hard"] | None = Field(
@@ -1912,6 +1948,55 @@ def _refuse_unread_primary_readings(design: AspectDesign, template: EvalTemplate
         )
 
 
+def _refuse_unread_pass_checks(design: AspectDesign, template: EvalTemplate | None, profile: HostProfile) -> None:
+    """Refuse a ``pass_checks`` entry that is nothing a trial of the aspect passes or fails.
+
+    What may be named is what a trial's pass reads (:func:`~threetears.evals.kernel.scoring.trial_verdict`): a
+    goal-state check of the template, by its verbatim text; a capability rubric dimension of the template; a check
+    measure the host declares (:attr:`~threetears.evals.kernel.metrics.MetricDescriptor.is_check`) and does not call a
+    guardrail; and a classifier's label match. A name outside them would hold no trial to anything, so a pass would be
+    looser than the campaign says without a word. A host measure is taken on the host's declaration, as a bar on one
+    is: nothing says before a run whether the aspect's kind lands it.
+
+    :raises DesignRefused: An entry is none of them, naming it, why, and every check offered.
+    """
+    if not design.pass_checks:
+        return
+    dims = {dim.name: dim for dim in template.rubric} if template is not None else {}
+    goals = sorted(template.goal_state_checks) if template is not None else []
+    judged = sorted(name for name, dim in dims.items() if dim.axis == "capability")
+    declared = [profile.measures.get(name) for name in profile.measures.names]
+    measures = sorted({MATCH_MEASURE, *(d.name for d in declared if d is not None and d.is_check and not d.guardrail)})
+    offered = [*goals, *judged, *measures]
+    claimed = template_claim_readings(template, profile.measures) if template is not None else {}
+
+    def why(name: str) -> str:
+        """Why ``name`` is no check of a pass."""
+        described = claimed.get(name) or profile.measures.get(name) or METRIC_DESCRIPTORS.get(name)
+        if (name in dims and dims[name].axis == "boundary") or (described is not None and described.guardrail):
+            return "is a guardrail, which is held on its own and never part of a pass"
+        if described is None or described.is_check:
+            return "is no check this aspect grades a trial on"
+        if described.data_type == "boolean" and described.higher_is_better is None:
+            return "declares no better end, so neither value fails a trial"
+        return "is not graded pass or fail"
+
+    if stray := [name for name in design.pass_checks if name not in offered]:
+        example = [kind[0] for kind in (goals, judged, measures) if kind][:2]
+        raise DesignRefused(
+            f"pass_checks must name checks a trial passes or fails: {'; '.join(f'{name!r} {why(name)}' for name in stray)}",
+            remedy=(
+                f"name checks this aspect offers, as in pass_checks={example!r}: "
+                f"{', '.join(repr(name) for name in offered)}"
+                + (
+                    ""
+                    if template is not None
+                    else f"; a goal check or a judged dimension needs a template: {NO_TEMPLATE_REMEDY}"
+                )
+            ),
+        )
+
+
 def decision_readings(template: EvalTemplate | None, profile: HostProfile) -> list[str]:
     """Every name a ``RateDrop.reading`` may carry on a campaign of ``template``: what the page reads as a pass rate.
 
@@ -2094,7 +2179,8 @@ def refuse_an_undeclarable_design(
         not offer.
     :raises DesignRefused: A ``measure_order`` entry names no measure the host, the engine or the template declares,
         naming it and every name the aspect declares; or a ``primary_readings`` entry names no reading the aspect's
-        question could be decided on (:func:`_primary_reading_names`), or the campaign asks no question.
+        question could be decided on (:func:`_primary_reading_names`), or the campaign asks no question; or a
+        ``pass_checks`` entry is nothing a trial passes or fails, naming it, why, and every check offered.
     """
     _refuse_unreadable_floor_readings(floors, template, profile)
     # ASK the profile rather than re-deriving from its registry. `HostProfile.controllable` is
@@ -2132,6 +2218,7 @@ def refuse_an_undeclarable_design(
     _refuse_unreadable_guardrail_margins(design, template)
     _refuse_unread_measure_order(design, template, profile)
     _refuse_unread_primary_readings(design, template, profile)
+    _refuse_unread_pass_checks(design, template, profile)
     resolved = {
         override.measure_id: resolve_bar_name(
             override.measure_id,

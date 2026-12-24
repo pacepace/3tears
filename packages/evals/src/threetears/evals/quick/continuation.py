@@ -83,7 +83,7 @@ from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import runs_again
-from threetears.evals.quick.ran import ITSELF, RAN_KEY, listed, pieces_moved, what_moved
+from threetears.evals.quick.ran import ITSELF, listed, pieces_moved, ran_of, what_moved
 from threetears.evals.run.reads import list_results
 from threetears.evals.schema import EvalRun
 
@@ -275,7 +275,7 @@ def earlier_comparison(
                     "margins": first.declared_margins,
                 }
             ),
-            ran=tuple((run.host_payload or {}).get(RAN_KEY) for run in held),
+            ran=tuple(ran_of(run) for run in held),
             cases=tuple(tuple(run.test_case_ids) for run in held),
         )
         # Each case once, where it was first launched: a later launch holds the cases an earlier one left short.

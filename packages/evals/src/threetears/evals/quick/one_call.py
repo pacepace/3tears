@@ -178,7 +178,7 @@ from threetears.evals.quick.levers import CallableLevers, levers_model
 from threetears.evals.quick.logged import Log
 from threetears.evals.quick.measures import Measure
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, carries_field, declares_a_check, predicted_label
-from threetears.evals.quick.ran import RAN_KEY, asked_of, log_record, record_of
+from threetears.evals.quick.ran import ran_payload, asked_of, log_record, record_of
 from threetears.evals.quick.tools import CellTools, Tool, ToolRecording, ToolUsingCandidate
 from threetears.evals.quick.world import (
     World,
@@ -645,7 +645,10 @@ def callable_kind_contracts(levers: Sequence[str] = ()) -> tuple[KindContract, K
 def _arm_payload(arm: str | None, ran: Mapping[str, Any]) -> dict[str, Any]:
     """The ``host_payload`` an arm's run carries, under this module's own keys: its name where it has one, and what it
     ran and what graded it (:mod:`threetears.evals.quick.ran`), which a continuation is held to."""
-    return {RAN_KEY: dict(ran), **({} if arm is None else {_ARM_PAYLOAD_KEY: arm})}
+    carried = ran_payload(ran)
+    if arm is None:
+        return carried
+    return {_ARM_PAYLOAD_KEY: arm, **carried}
 
 
 def _arm_of_run(run: EvalRun) -> str:

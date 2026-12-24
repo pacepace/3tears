@@ -69,6 +69,7 @@ from threetears.evals.kernel.result_condition import (
     judge_truncated_dims,
     trial_exclusion,
 )
+from threetears.evals.kernel.scoring import PassStandard, trial_verdict
 from threetears.evals.kernel.surface import (
     CellFacts,
     JudgedReading,
@@ -790,7 +791,9 @@ def _no_turn(members: list[ResultView]) -> int:
     )
 
 
-def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> list[ArmExclusions]:
+def cell_arm_exclusions(
+    results_by_cell: Mapping[CellKey, list[ResultView]], standard: PassStandard
+) -> list[ArmExclusions]:
     """Each arm's excluded trials by cause, and the caps the truncated ones' judge calls were sent.
 
     One entry per cell, in coordinate order, over every result the cell holds, each classified once by
@@ -799,7 +802,11 @@ def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> 
     (:func:`~threetears.evals.kernel.result_condition.judge_truncated_dims`), as each call's completion reported what
     it was sent; one that reported nothing makes the arm's cap unreported rather than guessed.
 
+    Where the aspect declares the checks its pass is made of, a trial whose missing judging that pass never reads is
+    counted here as it is on the scoreboard, usable (:func:`~threetears.evals.kernel.scoring.trial_verdict`).
+
     :param results_by_cell: Each cell's results (:func:`group_results_by_cell`).
+    :param standard: What the aspect holds a trial to.
     :return: The arms' exclusions.
     """
     arms: list[ArmExclusions] = []
@@ -809,7 +816,7 @@ def cell_arm_exclusions(results_by_cell: Mapping[CellKey, list[ResultView]]) -> 
         unreported = False
         for result in members:
             cause = trial_exclusion(result)
-            if cause is None:
+            if cause is None or (standard.pass_checks and trial_verdict(result, standard).state != "lost"):
                 continue
             by_cause[cause] += 1
             if cause == "truncated":
