@@ -37,6 +37,7 @@ __all__ = [
     "arm_is_said",
     "arm_setting_said",
     "is_stored_object",
+    "left_alone",
     "setting_changes",
     "setting_name",
 ]
@@ -328,6 +329,18 @@ def against_said(change: SettingChange, names: Mapping[str, str]) -> str:
     )
 
 
+def left_alone(report_input: ReportInput, arm: Arm) -> bool:
+    """Whether the arm the others are read against changed none of the settings they differ on, and nothing describes it:
+    all there is to say of it is that nothing changed.
+
+    :param report_input: The report input.
+    :param arm: The arm.
+    :return: Whether it did.
+    """
+    settings = [setting for setting in arm.settings if setting != _MODEL]
+    return not arm.description and bool(settings) and all(is_unset(arm.settings[setting]) for setting in settings)
+
+
 def arm_is_said(report_input: ReportInput, arm: Arm, *, values: bool = True) -> str:
     """What an arm is, as a sentence: that it is the one the others are read against, where it is, then what it was set
     to: its description where the campaign gives one, else each setting the arms differ on, the ones it did not change
@@ -344,8 +357,8 @@ def arm_is_said(report_input: ReportInput, arm: Arm, *, values: bool = True) -> 
     if base is None or base.id != arm.id:
         return setup
     part = BASE_IS["control" if arm.role == "control" else "reference"]
-    settings = [setting for setting in arm.settings if setting != _MODEL]
-    if not arm.description and settings and all(is_unset(arm.settings[setting]) for setting in settings):
+    if left_alone(report_input, arm):
+        settings = [setting for setting in arm.settings if setting != _MODEL]
         said = [report_input.unset_means[setting] for setting in settings if setting in report_input.unset_means]
         rest = [setting_name(report_input, setting) for setting in settings if setting not in report_input.unset_means]
         setup = f"{NOTHING_CHANGED} ({_listed([*said, *([f'its own {_listed(rest)}'] if rest else [])])})"

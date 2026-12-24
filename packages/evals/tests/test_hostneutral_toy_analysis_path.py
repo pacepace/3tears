@@ -254,8 +254,9 @@ class TestEveryIntervalIsAtTheOneLevel:
 
     @pytest.mark.parametrize("name", ["total_ms", "cost_usd", "field_accuracy"])
     def test_moving_the_level_moves_every_cell_interval(self, name: str, monkeypatch: pytest.MonkeyPatch) -> None:
-        """A score on a declared range takes the t interval: its half-width is the multiplier at the moved level
-        times its standard error. A time or a spend takes the skewed interval (2026-11: the t interval alone
+        """A score on a declared range takes the interval of a mean on its range
+        (``stats.reading_mean_interval``, which holds the t interval at the moved level and reaches further away
+        from the nearer end of the range). A time or a spend takes the skewed interval (2026-11: the t interval alone
         covered a skewed mean far under its level, ``tests/test_simulated_floored_mean.py``): its ends are exactly
         ``observed_mean_interval(..., skewed=True)``'s over the cell's observations at the moved level, and not the
         t interval's, so a bundle that stopped asking for it fails here."""
@@ -267,7 +268,11 @@ class TestEveryIntervalIsAtTheOneLevel:
         # The interval is read on the cell's cases, not its observations (#590).
         half = stats.t_critical_two_sided(0.80, at_80.n_independent - 1) * at_80.sem
         if name == "field_accuracy":
-            assert at_80.ci_high - at_80.mean == pytest.approx(half)
+            stated = stats.reading_mean_interval(
+                at_80.mean, at_80.sem, at_80.n_independent, n_observations=at_80.n, value_range=(0.0, 1.0)
+            )
+            assert (at_80.ci_low, at_80.ci_high) == pytest.approx(stated, rel=1e-12)
+            assert at_80.ci_low <= at_80.mean - half and at_80.ci_high >= min(1.0, at_80.mean + half)
         else:
             _, storage = toyhost_campaign()
             (run_id,) = cell.run_ids

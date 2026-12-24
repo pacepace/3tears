@@ -86,6 +86,7 @@ from threetears.evals.analysis.floors import (
     aspect_pass_rate,
     case_cost_usd,
     control_cannot_show,
+    cost_held_note,
     floor_readings,
     rate_projections,
     read_floor,
@@ -741,6 +742,9 @@ def table_blocks(
     ]
     notes += _reconciled_lines(readings, reports, rates, names, forms)
     notes += _unread_lines(campaign, readings, names, reports)
+    # What a cost floor read held rests on, once for the page.
+    if (rests := cost_held_note(readings.floors)) is not None:
+        notes.append(f"{forms.said(rests)}.")
     blocks += [DisclosureBlock(section="scorecard", source="comparisons", text=note) for note in notes if note]
     return blocks
 

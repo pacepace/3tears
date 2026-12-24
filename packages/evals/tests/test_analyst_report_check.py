@@ -612,10 +612,16 @@ _EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa
 #: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
 #: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
 #: the gap. Diffed against the text served before: nothing else moved.
+#: The editor's and the analyst's moved again when a reading's rerun came to be sized for the test that decides it,
+#: with its cost: ``settle_cases``'s page says a margin's and a paired pass-rate row's sizes are the strict test's,
+#: from the spread of one case's change, and that such a row prices each size; and, in the editor's, the grammar's
+#: ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same and list ``cases``, the
+#: ``cost_needed`` fields and the detectable gaps, and ``cost.unreported.``'s says a missing cost is not counted, never
+#: "reported none". Diffed against the text served before: those five lines in the editor's, the one in the analyst's.
 #: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
 #: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
 #: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
-_EDITOR_BYTES = "f2f579bd8834caed6e86831ca70376130b6562a868f8d69e40cb7b6b454b004a"
+_EDITOR_BYTES = "68832403079398bd3c6d60afbc36e99ff473d908e54f74bcc3b1538018183291"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -646,7 +652,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
 #: (see _EDITOR_BYTES), and again for money's one rule (see there too).
-_ANALYST_BYTES = "2267013ccfb48162143bf8203b537883740f0b6190fe5762ac46d57414a6d0e9"
+#: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
+_ANALYST_BYTES = "8fb911bd883837c91c5658dcf7d9059a660d20ddc23db6cb6af8d8a2e392f112"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

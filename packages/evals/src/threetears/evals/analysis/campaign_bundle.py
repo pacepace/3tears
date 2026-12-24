@@ -82,6 +82,10 @@ _CAMPAIGN_FINGERPRINT_PREFIX: Final[str] = "v3:"
 #: The version a ``v3:`` campaign fingerprint named each aspect's bundle in.
 _ASPECT_NAMED_IN_V3: Final[str] = "v2:"
 
+#: Figures a reading gained since version 4 replaced version 3. A frame frozen before one reads back holding it as null,
+#: so version 3 leaves each out, or the fingerprint stored with that frame would stop matching it.
+_FIGURES_SINCE_V3: Final[frozenset[str]] = frozenset({"case_spread"})
+
 #: What each kind of campaign asks of its report, as the report input says it (``report_input_build``).
 KIND_MEANS: dict[str, str] = {
     "measurement": "One arm, measured: there is nothing to choose between, so the report recommends no arm.",
@@ -94,6 +98,17 @@ KIND_MEANS: dict[str, str] = {
         "A control and candidates: the report recommends a candidate the evidence separated, or keeps the control."
     ),
 }
+
+
+def _without_later_figures(node: Any) -> Any:
+    """A campaign's frame as version 3 digests it: without :data:`_FIGURES_SINCE_V3`, at any depth.
+
+    :param node: The frame, or any value inside it.
+    :return: The same value without those figures.
+    """
+    if isinstance(node, dict):
+        return {key: _without_later_figures(value) for key, value in node.items() if key not in _FIGURES_SINCE_V3}
+    return [_without_later_figures(value) for value in node] if isinstance(node, list) else node
 
 
 class ArmSpelling(EvalDocumentModel):
@@ -278,7 +293,7 @@ class CampaignBundle(EvalDocumentModel):
             {"aspect": bundle.aspect, "fingerprint": bundle.fingerprint(like=_ASPECT_NAMED_IN_V3)}
             for bundle in self.aspects
         ]
-        return _campaign_digest(frame)
+        return _campaign_digest(_without_later_figures(frame))
 
     def _declared_evidence(self) -> dict[str, Any]:
         """The campaign's own evidence: its ids and what it declares, rendered without any field that holds its

@@ -15,9 +15,9 @@
 - Headline: "Keep 1017: 1214's quality is mixed and it costs 2.6 to 3.9 times as much." Both sides of the trade: one measure leans its way and two against, so "no clear gain" would tell half. The multiple is one key, over every aspect.
 - The table compares 1214 with 1017 on pass rate, then cost. Code prints each luck, what a pass is, and how far two runs of 1017 differed.
 - Also tested: Haiku 5.5, clearly worse on arrival and queue work and not run on character.
-- *Why it costs more:* paid searches and fact-checks: $10 per 1,000 arrival replies against $0.79; none of the gap is in its own calls. Nothing shows the checks bought better replies.
-- *In its favour:* the judge's transcript score is higher on all three aspects: 3.5 against 3.2 of 5 on arrivals (likely).
-- *Against it:* written for the ear: 61% of arrival trials passed, against 88% (clear).
+- *Why it costs more:* paid searches and fact-checks: 1214's cost $10 per 1,000 arrival replies, against 1017's $0.79; none of the gap is in its own calls. Nothing shows the checks bought better replies.
+- *In its favour:* the judge's transcript score is higher on all three aspects: on arrivals 1214 scores 3.5 of 5, against 1017's 3.2 (likely).
+- *Against it:* written for the ear: 1214 passed 61% of arrival trials, against 1017's 88% (clear). Each figure names its arm.
 - Caveats: code ranks the unchecked judge first. Its clause is what would change the decision: "people would rate 1214's replies clearly better, which could justify its cost". Haiku 5.5's are its own: each matters if it comes back into the choice.
 - Confidence: high, if the caveats aren't material. The deciding gap is cost, and it is clear.
 

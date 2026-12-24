@@ -49,9 +49,11 @@ from threetears.evals.analysis.report.doc_page.words import (
     CODE_CONDITIONS,
     CONDITIONS_JOIN,
     DIFFERED,
+    DIFFERED_WHY,
     LATE_CHOICES,
     LATE_SENTENCE,
     MANY_ARMS,
+    OBSERVED_NAMES,
     ONLY_ON,
     SHORT_RUNS,
     SMALL_COUNTS,
@@ -272,10 +274,11 @@ def _unreported_name(observation: str, report_input: ReportInput) -> str:
 def _setting_name(caveat_id: str, report_input: ReportInput) -> str:
     """What a confound's id names, its namespace left off: a setting by its declared name, else in words; a resolved
     setting folded into the one written into it by that one's, since the two are one change."""
-    name = report_input.caveats.knobs.get(caveat_id.partition(":")[2]) or caveat_id.rsplit(":", 1)[-1]
+    dimension = caveat_id.partition(":")[2]
+    name = report_input.caveats.knobs.get(dimension) or caveat_id.rsplit(":", 1)[-1]
     if name in report_input.lever_names:
         return lever_reader_name(name, report_input.lever_names)
-    return humanize("dimension", name)
+    return OBSERVED_NAMES.get(dimension) or humanize("dimension", name)
 
 
 def _confound_fact(
@@ -348,7 +351,12 @@ def _fact(
 
 
 def caveat_label(
-    caveats: Sequence[Caveat | ImpliedCaveat], report_input: ReportInput, look: PageLook, *, only: Sequence[str] = ()
+    caveats: Sequence[Caveat | ImpliedCaveat],
+    report_input: ReportInput,
+    look: PageLook,
+    *,
+    only: Sequence[str] = (),
+    why: bool = False,
 ) -> str:
     """One caveat code assigns, or several said together, as one short sentence with no full stop: the fact, naming what
     its id names as a reader is shown it.
@@ -357,10 +365,13 @@ def caveat_label(
     :param report_input: The report input they are assigned on.
     :param look: The page's look, whose names a reader is shown.
     :param only: The arms outside the comparison they are all about, which the line then opens on; none otherwise.
+    :param why: Whether to say why something else that differed matters, where the line's condition does not: code's
+        own condition for it does.
     :return: The sentence.
     """
     if not only:
-        return label_case(_fact(caveats, report_input, look))
+        said = label_case(_fact(caveats, report_input, look))
+        return said + DIFFERED_WHY if why and len(caveats) == 1 and caveats[0].kind == "confound" else said
     touches = caveat_touches(report_input)
     causes: dict[str, list[Caveat | ImpliedCaveat]] = {}
     for caveat in caveats:

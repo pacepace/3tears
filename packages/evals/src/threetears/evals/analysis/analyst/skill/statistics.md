@@ -17,7 +17,7 @@ A comparison with the control (or, in a campaign with none, with its reference a
 - **Among many comparisons a few look unlikely by luck alone,** so a tag stands by itself only on what the question is decided on. Any other difference is a **finding** when its luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or when the same measure is likely or clear, in the same direction, on every aspect it was read on, three or more. Otherwise it is a **lead**: kept off page one and said as one ("worth a rerun"), or left in `omitted` for that reason. A finding that spans several comparisons is as strong as the weakest of them.
 - **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval corrected for every comparison in its family, which the appendix prints. A line is cleared, missed or unsettled on that interval alone, whatever the luck.
 - **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
-- **No control.** Nothing was tested, so every comparison is a lead, the pass rate's too. Page one may hold them, and may say so once. Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Say what a rerun would settle.
+- **No control.** Nothing was tested, so every comparison is a lead, the pass rate's too. Page one may hold them, and code says there, once, that a rerun has to confirm them. Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Say what a rerun would settle.
 - **Under eight cases** no comparison can come out clear, and the page says so in place of a verdict. Seeing nothing there is no evidence either way: never write it as "no difference".
 - **No luck figure** (unpaired arms, two candidates compared with each other): the interval is the evidence. One that excludes zero is stated flatly; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
 
@@ -93,7 +93,7 @@ What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `c
 
 A judged figure is only as good as the judge. Read each judged dimension's `judge` figures in the overview (`judged.<dimension>.tier`, `.calibration`, `.calibration_ratings`, `.agreement`).
 
-- An **uncalibrated** judge is a caveat on every judged finding: no person's check of its scoring is on record. It bears on the call only where the deciding finding is judged.
+- An **uncalibrated** judge is a caveat on every judged finding: we have no record of a person checking its scoring. It bears on the call only where the deciding finding is judged.
 - **Relative** comparisons on one judge are sturdier than **absolute** claims: "lower than the control on the same cases" survives a biased judge better than "holds character 85% of the time".
 - Where labels come from humans, human agreement is the ceiling: errors where annotators also disagree are partly label noise.
 - No tool sizes the human ratings that would calibrate a judge: log a `capability_gap` and say it in words.
