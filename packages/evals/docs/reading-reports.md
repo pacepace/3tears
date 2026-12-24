@@ -16,6 +16,7 @@ Read a comparison's page from the top and stop when you can decide:
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | Under 1% is clear, 1 to 10% is likely. |
 | `no clear difference` | Luck alone could do this. It never means the two are the same. | To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
+| `Exploratory` | You asked no `question=`, so what it found is a lead. | Write the question down, then run fresh cases. |
 | `proof pending` | The stricter test has not decided yet. | Wait for it only where switching back is hard. |
 | `By stratum`, under Evidence | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
 | `To settle`, where you set a margin | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
@@ -755,7 +756,7 @@ top. A judged guardrail fails no trial.
 
 The margin is the measure's `materiality_threshold`, and a judged dimension's is the one its campaign declares
 (`AspectDesign.guardrail_margins`). A guardrail with no margin declared is held at zero change: `held` then
-needs the arm shown no worse at all, which a few cases rarely show.
+needs the arm shown no worse at all, which a few cases rarely show. An `Eval` always states one: `guard=0` is refused.
 
 **`held` is a claim of safety, so it is read only off a test that holds its error rate.** On a declared range
 (`value_range` on a measure, `grader(..., range=)` on the quick path; a pass/fail and a judged scale have one already)

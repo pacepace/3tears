@@ -582,8 +582,8 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
         "Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you quote a "
         "judge, have a person label its answers (labels=) and read how many of the bad ones it caught.",
         "Read the misses before the rates. A miss is the app's fault, the case's or the grader's.",
-        "In a comparison the first grader is the question: make it what matters, and nothing the control already "
-        "passes every time. Set margin= and guard= from the decision, before the run, and never widen one to pass.",
+        "In a comparison the first grader is the question: what the change should improve, and nothing the control "
+        "passes every time. What must never get worse is a later grader with guard=. Never widen a guard to pass.",
         "Report the advice, its luck and every guardrail not held: the advice reads the question alone.",
         "In CI, exit with the command's own code or Result.exit_code().",
     ):

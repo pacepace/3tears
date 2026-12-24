@@ -110,9 +110,13 @@ report: .evals/reports/emails/report.html
 `needs_human` both ways and read 81%. But 16 of its 17 misses were emails escalated that did not need a person: a minute
 of someone's time, not a customer left alone. `escalates` asks the question that matters and reads 99%.
 
-Then open the misses. One missed on every repeat (rung 0 marks `refund-after-cancel` not urgent three times in three) is
-a steady disagreement: check the case's own label before you blame the model. One missed once in three is a model that is
-unsure. A miss is the runner's fault, the case's or the grader's, and each has a different fix.
+Read a rule like that over the cases that can break it. The 17 emails nobody needs to see pass it whatever the model
+says. Of the 39 tries on the 13 that need a person, one was left alone.
+
+Then open the misses. The print shows five; the page's Trials table has them all, and in code so does
+`result.misses()`. One missed on every repeat (rung 0 marks `refund-after-cancel` not urgent three times in three) is
+a steady disagreement: check the case's own label before you blame the model. One missed once in three is a model that
+is unsure. A miss is the runner's fault, the case's or the grader's, and each has a different fix.
 
 Thirty emails are enough to learn with, not to decide with: see
 [how many cases](building-an-inventory.md#how-many-cases).
@@ -232,11 +236,12 @@ compare = Eval(
 
 - **A mapping is a comparison.** Each entry is an **arm**, and every arm runs the same cases. The first is the
   **control**: what you run today.
-- **The first grader decides.** Put first the thing you would be sorry to get wrong. A grader the control already
-  passes every time cannot show an improvement: v1 reads the currency right 90 times in 90, so a question about
+- **The first grader decides.** Put first what you want the change to improve; the ones after it explain, and decide
+  nothing. (What must never get worse is a [guardrail](#rung-3c-a-guardrail-decided-on-its-own).) A grader the control
+  already passes every time cannot show an improvement: v1 reads the currency right 90 times in 90, so a question about
   currency could never favour v2.
-- **`question=`** is written before you run, so the results cannot talk you into another one. Everything but the first
-  grader is there to explain, and decides nothing.
+- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page calls
+  what it finds `Exploratory`.
 - **One `Model` for each eval.** A replay serves each recorded answer once.
 
 What it printed, first lines and errors:
@@ -349,6 +354,8 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
 
 - **`guard=`** takes the grader out of the trade. It is read for each arm as `held`, `breached` or `undecided`, and a
   gain elsewhere cannot pay for it.
+- **It is never the question.** Put a grader without `guard=` first, or the comparison has nothing to advise on.
+- **It compares with today.** `held` means no worse than v1, so where v1 is not safe either, it does not make v2 safe.
 
 What it printed, first lines and last:
 
@@ -368,12 +375,15 @@ and the warning on its page:
 ```
 
 **The lesson: undecided is not safe, and the advice does not know that.** The advice reads the question alone, so it says
-switch while the gate fails. Read the guardrail before you act on it. Each prompt invented one total in 90, and 30
-invoices cannot say whether v2 is worse at it.
+switch while the gate fails. Read the guardrail before you act on it.
 
-**Count the cost of a guardrail when you declare it.** With nothing going wrong on either side, showing "no more than 10
-points worse" takes 41 cases, 5 points takes 83 and 2 points takes 211. Add the cases that can fail it: here only the 7
-invoices that print no total can, so 23 of the 30 say nothing. Do not widen the margin to make it pass.
+**Most of your cases may have nothing to say about it.** Only 7 of these 30 invoices print no total, and the other 23
+pass whatever the model does. So 99% flatters both prompts: each invented a total once in the 21 tries where it could.
+Write more of the cases that can fail it, and give them a [stratum](building-an-inventory.md#reading-results-by-kind-of-case)
+of their own, so the page reads the rule on them alone.
+
+**Count the cost when you declare it.** With nothing going wrong on either side, showing "no more than 10 points worse"
+takes 41 cases, 5 points takes 83 and 2 points takes 211. Do not widen the margin to make it pass.
 
 ## Rung 3d: the gate in CI
 
@@ -396,7 +406,8 @@ if __name__ == "__main__":
     raise SystemExit(result.exit_code())  # not gate().failed alone, which passes a run that did not finish
 ```
 
-`cd examples/3-invoices && python ci.py` exits 4, on the guardrail.
+`cd examples/3-invoices && python ci.py` exits 4, on the guardrail. Past runs are kept in `.evals/`, so leave it out of
+the repository and the CI cache: a build that starts empty tests the code as it is.
 
 **The lesson: a gate fails on what you decided matters.** By default that is four things: v2 shown worse on the
 question, strong evidence that it is, a guardrail breached, and a guardrail not shown held. A second check's drop is on

@@ -26,15 +26,15 @@ CASES = [  # or a .jsonl file, one case a line
 triage_eval = Eval(CASES, triage, ["urgent"], name="triage")
 ```
 
-`["urgent"]` checks that field of the answer against the case. A rule only you know is a function `(case, answer) ->
-bool` in the same list. Then:
+`["urgent"]` checks that field of the answer, a label or a yes/no, against the case. Anything else, such as a list or a
+rule only you know, is a function `(case, answer) -> bool` in the same list. Then:
 
 ```bash
 python -m threetears.evals my_eval.py
 ```
 
-It plays each case three times, prints the misses, and writes a page to `.evals/reports/triage/report.html`. Read the
-misses first. When you want to change the prompt, give the eval both versions, today's first:
+It plays each case three times, prints the first few misses, and writes a page with all of them to
+`.evals/reports/triage/report.html`. Read the misses first. When you want to change the prompt, give the eval both versions, today's first:
 `{"v1": triage, "v2": triage_v2}` in place of `triage`. With these two cases the first line says there are too few to
 tell. With enough, it says whether to switch. This one is from
 [an example that compares two prompts](docs/ladder.md#rung-3a-two-prompts-compared), over 30 cases:
@@ -43,6 +43,8 @@ tell. With enough, it says whether to switch. This one is from
 compare: Advice: switch to v2. At worst it is 1 point behind v1.
 ```
 
+It answers that one question. What must never get worse, whatever else improves, is a
+[guardrail](docs/ladder.md#rung-3c-a-guardrail-decided-on-its-own) on a line of its own: read both before you switch.
 Give each later edit a name of its own (`v3`): what is stored under a name is read again, not run again.
 [Building an inventory](docs/building-an-inventory.md) says how to find the cases worth having, and how many.
 

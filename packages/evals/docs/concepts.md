@@ -61,6 +61,38 @@ the report are kept. Written, it is one page, result first ([Reading reports](re
 errors, exclusions and their causes, truncation, unpriced spend, the self-judging warning, and how the judge stands
 against people.
 
+## `Eval` and its result, on one screen
+
+`Eval(cases, runner, grader, ...)`:
+
+| Argument | What it is |
+|---|---|
+| `cases` | A list of dicts, or a `.jsonl`, `.json`, `.csv` or `.toml` file. |
+| `runner` | Your function; a `World`'s agent; or a mapping of versions, the first one the control. |
+| `grader` | One or a list: a field name, a function `(case, answer)`, a `Judge`, a goal check. The first decides the question. |
+| `k` | How many times each case is played: 3 unless you say. |
+| `name` | Names the page, and where the runs are kept. |
+| `question` | What a comparison answers, written before it runs. |
+| `margin` | How much worse a version may be and still pass, on the question ([rung 3b](ladder.md#rung-3b-good-enough-within-a-margin)). |
+| `undo` | `"hard"` where a switch is hard to take back: the advice then asks for strong evidence. |
+| `max_cost_usd` | Stops it before the next case once it has spent this much ([cost](cost-and-budgets.md#an-eval-of-your-own)). |
+| `cell_timeout_s` | The longest one case may take: 600 seconds unless you say. |
+| `measure_latency` | Plays one case at a time, so that speed can be compared. |
+
+`python -m threetears.evals FILE` runs it. In code, `result = await my_eval.run()`, and then:
+
+| Call | What it gives |
+|---|---|
+| `print(result)` | What the command line prints. |
+| `result.misses("v2")` | Every trial v2 got wrong, each with its `input`, `answer` and why. |
+| `result.results("v2")` | Every trial, right or wrong, with its `scores`. |
+| `result.contrasts()`, `result.guardrails()` | The rows of those tables, as dicts. |
+| `result.against("v2")` | The same runs read against another control, with nothing run again (`await` it). |
+| `result.write("report")` | The page, in a directory. |
+| `result.exit_code()` | What a build should exit with ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)). |
+
+With one version, leave the name out: `result.misses()`.
+
 ## Every other word is a rung
 
 | Word | In one line | Taught at |
@@ -609,8 +641,8 @@ rendered from. See [reading a comparison](reading-reports.md#reading-a-compariso
 A trial the pass rule failed: the runner failed outright (it raised, say), or a goal check failed, the label was
 wrong, a check the host declares fell on its wrong side (on the quick path, a function grader annotated `-> bool` or
 not annotated and given no range, guarded or not), or a judged capability dimension scored under the bar. A grader that is no check is never a miss, whatever it returns, and an
-excluded result never is. `summary.misses()` lists them, each with its reason; [rung 1](ladder.md#rung-1-your-own-function) says how
-to read them.
+excluded result never is. `result.misses()` lists them, each with its reason (`result.misses("v2")` for one arm of a
+comparison); [rung 1](ladder.md#rung-1-your-own-function) says how to read them.
 
 #### Analysis bundle
 Everything code computed about one aspect of a campaign, assembled once and fingerprinted
