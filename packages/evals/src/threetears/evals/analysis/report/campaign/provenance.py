@@ -17,8 +17,8 @@ These disclosures are report-wide:
   (``AnalysisContextBundle.judge_evidence_tiers``): a state with its next step, never a failure; and a claims judge
   whose verdicts no person has checked, whose claim readings are then directional (each claim reading's arms'
   ``evidence_tier``);
-- **a declared pass not read in full on every arm**: a check it is made of was read on no trial of one arm and on
-  another's.
+- **a declared pass not read alike on every arm**: a check it is made of was read on a smaller share of one arm's
+  trials than of another's.
 
 Each of these has its line on the first screen (:func:`caveat_blocks`) and its detail one step down
 (:func:`provenance_blocks`, :func:`aspect_provenance_blocks`, :func:`setup_disclosure`, :func:`calibration_blocks`).
@@ -313,8 +313,8 @@ _JUDGE_LINE = "Judged scores on {where} are directional until people's labels ca
 
 #: The line for a declared pass an arm was not read on in full: which check and which arm, the aspect's pass rule says.
 _PASS_LINE = (
-    "The pass rates on {where} are not made of the same checks: one was never read on some arm, so that arm is not "
-    "held to it."
+    "The pass rates on {where} leave out different shares of trials: a check a pass is made of was read less often on "
+    "some arm, and a trial missing it has no pass or fail."
 )
 
 

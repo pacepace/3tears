@@ -93,6 +93,27 @@ def cited_on(**read: int) -> Callable[..., list[EvalResult]]:
     return trials
 
 
+def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
+    """``cases`` cases both arms file on: ``steady`` read on whether it cited on each and failing half, ``brisk`` read on
+    it once."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        return [
+            make_eval_result(
+                id=f"{run.candidate_model}-{case}",
+                eval_run_id=run.id,
+                scope_id=run.scope_id,
+                model=run.candidate_model,
+                test_case_id=f"tc-{case}",
+                goal_state_outcomes=[GoalStateOutcome(expression=FILED, passed=True)],
+                host_measures={CITED: candidate or case % 2 == 0} if case == 0 or not candidate else {},
+            )
+            for case in range(cases)
+        ]
+
+    return trials
+
+
 @dataclass(frozen=True)
 class Asked:
     """The two arms' campaign of one aspect, with what it was assembled from."""

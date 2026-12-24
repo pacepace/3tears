@@ -333,14 +333,22 @@ class EveryCheck(_Part):
     )
 
 
+class UnreadPassCheck(_Part):
+    """How far an arm was read on one check of its aspect's declared pass, where not on every trial."""
+
+    read: int = Field(description="Of `trials`, those it was read on.")
+    trials: int = Field(description="Answered trials on the cases it applies to: those any arm was read on it.")
+    cases: int = Field(description="The arm's cases it applies to.")
+
+
 class ScoreboardRow(_Part):
     """How one arm's trials came out."""
 
     ran: int | None = Field(default=None, description="Trials run.")
     lost: dict[str, int] = Field(
         default_factory=dict,
-        description="Trials lost, by cause: `pass_unread` counts those none of the checks the aspect declares its pass "
-        "is made of was read on, which its pass leaves out.",
+        description="Trials lost, by cause: `pass_unread` counts those a check the aspect declares its pass is made of "
+        "was not read on, which its pass leaves out.",
     )
     usable: int | None = Field(default=None, description="Trials that produced a usable measurement.")
     passed: int | None = Field(default=None, description="Trials that passed.")
@@ -363,11 +371,11 @@ class ScoreboardRow(_Part):
         "where it declares none, and `passed` is that count.",
     )
     # Left out of the document when empty, for the same reason.
-    unread_pass_checks: list[str] = Field(
-        default_factory=list,
+    unread_pass_checks: dict[str, UnreadPassCheck] = Field(
+        default_factory=dict,
         exclude_if=lambda value: not value,
-        description="The checks the aspect declares its pass is made of that were read on no trial of the arm, by key: "
-        "its passes say nothing of them.",
+        description="The checks the aspect declares its pass is made of that were not read on every trial the arm "
+        "answered, by key.",
     )
     # Left out of the document when unset, so an input built before arms carried their pricing digests as it did.
     pricing: Pricing | None = Field(

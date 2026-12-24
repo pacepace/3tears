@@ -12,7 +12,7 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.analysis.report.parts.appendix_words import (
     PASS_RULE_HEADER,
-    PassGap,
+    PassGaps,
     every_check_said,
     pass_said,
 )
@@ -27,7 +27,7 @@ __all__ = ["pass_rule_blocks"]
 def pass_rule_blocks(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], *, forms: PageForms
 ) -> list[DisclosureBlock]:
-    """What a trial passes on, what of it was never read, what was graded beside it, and each arm's count with every
+    """What a trial passes on, what of it was not read, what was graded beside it, and each arm's count with every
     check held.
 
     :param bundle: The aspect's evidence.
@@ -71,17 +71,11 @@ def pass_rule_blocks(
         ],
         boundary=[dimension(one.name) for one in judged if one.axis == "boundary"],
         guardrails=[named(name) for name in code if name not in held and code[name].guardrail],
-        gaps=[
-            PassGap(
-                arm=arm(board.variant_key),
-                unread=forms.count(unread).text if (unread := board.lost.get("pass_unread", 0)) else "",
-                ran=forms.count(board.ran).text,
-                checks=tuple(
-                    dimension(name) if name in judged_names else named(name) for name in board.unread_pass_checks
-                ),
-            )
-            for board in bundle.scoreboard
-        ],
+        gaps=PassGaps.of(
+            [(arm(board.variant_key), board) for board in bundle.scoreboard],
+            named=lambda name: dimension(name) if name in judged_names else named(name),
+            count=lambda count: forms.count(count).text,
+        ),
     )
     apart = split_arms(bundle.cells)
     counts = [

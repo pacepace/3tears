@@ -65,7 +65,7 @@ from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import ChartStatus
-from threetears.evals.analysis.report.cost_unit import money_ruler, priced_in_part
+from threetears.evals.analysis.report.cost_unit import priced_in_part
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
 from threetears.evals.analysis.report.keys.reads import (
     aspect_costs_per_thousand,
@@ -929,7 +929,7 @@ def _configs(report_input: ReportInput, look: PageLook, forms: PageForms) -> lis
 
 def _pass_said(report_input: ReportInput, aspect: Aspect, rule: PassRule, look: PageLook, forms: PageForms) -> str:
     """One aspect's pass rule in a reader's words: what code checks, what must and must not happen, and what the judge
-    has to say yes to or score, each by the name the page's tables use, and what of a declared pass was never read."""
+    has to say yes to or score, each by the name the page's tables use, and what of a declared pass was not read."""
     checks = [name for key in rule.checks if (name := input_check_name(key, report_input)) is not None]
     must = [name.removesuffix(" is true") for name in rule.named_checks if name.endswith(" is true")]
     never = [name.removesuffix(" is false") for name in rule.named_checks if name.endswith(" is false")]
@@ -949,16 +949,15 @@ def _pass_said(report_input: ReportInput, aspect: Aspect, rule: PassRule, look: 
         outside=[_check_said(report_input, key) for key in rule.outside],
         boundary=[judged[key] for key in rule.boundary],
         guardrails=[_check_said(report_input, key) for key in rule.guardrail_checks],
-        gaps=[
-            words.PassGap(
-                arm=look.arm(arm).name,
-                unread=forms.count(unread).text if (unread := row.lost.get("pass_unread", 0)) else "",
-                ran=forms.count(row.ran).text if row.ran is not None else NO_FIGURE,
-                checks=tuple(_check_said(report_input, key) for key in row.unread_pass_checks),
-            )
-            for arm, row in aspect_board(report_input, aspect.id).items()
-            if arm in look.arms
-        ],
+        gaps=words.PassGaps.of(
+            [
+                (look.arm(arm).name, row)
+                for arm, row in aspect_board(report_input, aspect.id).items()
+                if arm in look.arms
+            ],
+            named=lambda key: _check_said(report_input, key),
+            count=lambda count: forms.count(count).text,
+        ),
     )
 
 

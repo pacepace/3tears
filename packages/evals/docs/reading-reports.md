@@ -305,8 +305,9 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
   made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
   graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
-  A trial none of them was read on is counted lost (`pass_unread`), never passed; the line gives those by arm, and names
-  a check read on no trial of an arm, which that arm's passes say nothing of.
+  A trial missing one of them that applies to its case (one any arm's trial of the case was read on) is counted lost
+  (`pass_unread`), never passed, unless another failed it. The line gives those by arm, how many trials each arm was read
+  on, and the cases a check applies to where that is not all of them.
   A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
@@ -813,8 +814,8 @@ out, truncated ones included; `exclusions` says which cause each was.
 
 The report's "lost to the test setup" is this classification, trial by trial: the scoreboard, the trials and the
 verdict line read `trial_exclusion`, and the cap a truncated judge was sent comes from `exclusions`, never from the
-run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial none of the checks the aspect declares
-a pass is made of was read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
+run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial that a check the aspect declares a
+pass is made of was not read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
 check or a sub-bar dimension already decided is counted failed, though the judge could not tell on another
 dimension, while `exclusions` counts it under `judge_cannot_tell` because the measures needing every dimension
 leave it out.

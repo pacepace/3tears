@@ -20,7 +20,7 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   grouped once; then every check of a judge that does not speak for it (a claim criterion's readings sharing one
   caveat per question and rater), every aspect an arm lost trials on whose bars, contrasts or pass^k read only the
   trials that are left (``trials_lost:<aspect>``, reason ``trials_lost``, and ``trials_lost:<aspect>:pass_unread``,
-  reason ``not_recorded``, for trials none of the declared pass checks was read on), every claim criterion whose
+  reason ``not_recorded``, for trials missing a declared pass check), every claim criterion whose
   readings lost
   cells, hold cells still pending, hold
   cells the host's claim reader could not read, hold cells whose candidate said nothing, or had claims skipped past
@@ -775,9 +775,9 @@ def _cleared(
 
 
 def _pass_checks_unread(report_input: ReportInput) -> Iterator[CaveatEntry]:
-    """A caveat per aspect where a check its declared pass is made of was read on no trial of some arm and on another
-    arm's (:func:`~threetears.evals.analysis.bundle.trials.arms_short_of_a_check`): a pass on the one says nothing of a
-    check that a pass on the other held. One no arm was read on is said where the page says what a pass is."""
+    """A caveat per aspect where a check its declared pass is made of was read on a smaller share of some arm's trials
+    than of another's (:func:`~threetears.evals.analysis.bundle.trials.arms_short_of_a_check`): their pass rates leave
+    out different shares of their trials. One no arm was read on is said where the page says what a pass is."""
     asked = {aspect.id for aspect in asked_aspects(report_input)}
     for aspect in report_input.aspects:
         if short := arms_short_of_a_check(aspect_board(report_input, aspect.id)):
@@ -1217,7 +1217,7 @@ def from_states(report_input: ReportInput, bundle: CampaignBundle | None = None)
 _BAR_CLAIMS: Final = frozenset({"met", "missed"})
 
 
-#: The claims a trial its aspect's declared pass checks were never read on (``pass_unread``) is lost to: the pass's
+#: The claims a trial missing one of its aspect's declared pass checks (``pass_unread``) is lost to: the pass's
 #: own. Every other reading counts it as measured.
 _READS_THE_PASS: Final = frozenset({_PASSED, FRONTIER_RANKING_MEASURE})
 
@@ -1249,7 +1249,7 @@ _LOST_CAUSES: Final[tuple[Reason, ...]] = ("trials_lost", "not_recorded")
 def _lost_causes(row: ScoreboardRow | None, measure: str) -> set[Reason]:
     """Why a claim on ``measure`` lost trials of one arm that lost some, as the reason its remedy follows from.
 
-    A trial none of its aspect's declared pass checks was read on (``pass_unread``) was lost by no fault of the rig:
+    A trial missing one of its aspect's declared pass checks (``pass_unread``) was lost by no fault of the rig:
     the checks were not recorded, so the reason is ``not_recorded``, whose remedy is to record them and run again.
     Every other cause is the rig's (``trials_lost``, whose remedy is its repair), and so is the loss of an arm no
     row counts a lost trial for (a run that came up short): nothing says the checks were at fault.
@@ -1357,12 +1357,12 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     lost trials or against one that did), and a comparison of pass^k. Each of those on the aspect is named in the
     caveat's readings, with the arms that lost; a verdict that claims nothing (unclear, not separated, untested) is
     not, since no lost trial could overturn it. The reason is ``trials_lost``, so it ranks with the evidence that is
-    not whole and its remedy is the rig's repair. A trial none of its aspect's declared pass checks was read on is
+    not whole and its remedy is the rig's repair. A trial missing one of its aspect's declared pass checks is
     lost to the pass rate and pass^k alone (:func:`_lost_to`).
 
     **The caveat's reason is the loss's cause, and its remedy follows from the reason.** Trials the rig lost raise
-    ``trials_lost:<aspect>`` with the reason ``trials_lost`` (repair the rig). Trials none of the declared pass
-    checks was read on raise ``trials_lost:<aspect>:pass_unread`` with the reason ``not_recorded`` (record the
+    ``trials_lost:<aspect>`` with the reason ``trials_lost`` (repair the rig). Trials missing a declared pass
+    check raise ``trials_lost:<aspect>:pass_unread`` with the reason ``not_recorded`` (record the
     checks and run again): nothing in the rig broke. An aspect that lost trials both ways raises both, each naming
     the arms and readings it is the cause on, so a page that words a caveat by its remedy says both and reads no
     cause itself (:func:`_lost_causes`).

@@ -911,6 +911,7 @@ def _frontier_point(
     k: int,
     rubric_threshold: int,
     pass_checks: Collection[str],
+    case_checks: Mapping[str, frozenset[str]],
     cassette_modes_by_run: Mapping[str, str],
     templates_by_run: Mapping[str, str | None],
     degraded_by_run: Mapping[str, str],
@@ -939,6 +940,7 @@ def _frontier_point(
     :param k: The subject's depth, at which ``pass_hat_k`` is read (:attr:`SubjectFrontier.k`).
     :param rubric_threshold: Pass threshold forwarded to pass^k.
     :param pass_checks: The checks a pass is declared to be made of, forwarded to pass^k; empty holds every check.
+    :param case_checks: Which of them apply to each case, over every contestant's trials.
     :param cassette_modes_by_run: Every candidate run's recorded ``cassette_mode``, keyed by
         run id; narrowed here to the runs these results came from. **Required and
         deliberately without a default**, for the reason
@@ -987,6 +989,7 @@ def _frontier_point(
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     pass_hat_k = pooled["pass_hat_k"]
     pass_hat_1 = pass_hat_k_at(pooled["pass_hat_k_curve"], 1)["pass_hat_k"]
@@ -998,6 +1001,7 @@ def _frontier_point(
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     readings = [
         reading.model_copy(
@@ -1009,6 +1013,7 @@ def _frontier_point(
                 catalog=catalog,
                 rubric_threshold=rubric_threshold,
                 pass_checks=pass_checks,
+                case_checks=case_checks,
             )
         )
         for reading in cells.readings
@@ -1547,6 +1552,7 @@ def _cell_pass_hat_k(
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int,
     pass_checks: Collection[str],
+    case_checks: Mapping[str, frozenset[str]],
 ) -> dict[str, float | int | None]:
     """One cell's own pass^k at the point's depth, over its own results.
 
@@ -1560,6 +1566,7 @@ def _cell_pass_hat_k(
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     return {"pass_hat_k": entry["pass_hat_k"], "n_cases_at_k": entry["n_cases_at_k"]}
 
@@ -1976,6 +1983,7 @@ def compute_frontier(
     subject_id: str | None = None,
     rubric_threshold: int = 3,
     pass_checks: Collection[str] = (),
+    case_checks: Mapping[str, frozenset[str]] | None = None,
     known_run_ids: set[str] | None = None,
     archived_run_ids: set[str] | None,
     profile: HostProfile | None = None,
@@ -2067,6 +2075,8 @@ def compute_frontier(
         behavior's declared threshold.
     :param pass_checks: The checks an aspect's design declares a pass is made of (``AspectDesign.pass_checks``),
         forwarded to pass^k. Empty, as for a scope read under no aspect, holds an attempt to every check.
+    :param case_checks: Which of them apply to each case, over every trial the aspect reads
+        (:func:`~threetears.evals.kernel.scoring.case_pass_checks`). Required with ``pass_checks``.
     :param known_run_ids: Every run id in the corpus, so a result excluded by the
         caller's own run filter (in ``known_run_ids`` but not ``runs``) is
         counted as filtered-on-request rather than unplaceable. See
@@ -2191,6 +2201,7 @@ def compute_frontier(
                     k=subject_k,
                     rubric_threshold=rubric_threshold,
                     pass_checks=pass_checks,
+                    case_checks=case_checks or {},
                     cassette_modes_by_run=cassette_modes_by_run,
                     templates_by_run=templates_by_run,
                     degraded_by_run=degraded_by_run,

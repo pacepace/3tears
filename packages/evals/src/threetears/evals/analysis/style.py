@@ -686,8 +686,8 @@ GLOSSARY: dict[str, str] = {
     "case": "One input the eval feeds every arm; repeats of a case are not independent.",
     "usable": "A trial that could be scored; only usable trials count for or against an arm.",
     "lost": (
-        "A trial that could not be scored, as the test setup broke or no check of its pass was read, so it counts for "
-        "no arm."
+        "A trial that could not be scored, as the test setup broke or a check of its pass was not read, so it "
+        "counts for no arm."
     ),
     "failed by check": "A trial that broke a rule code checks, such as a required tool call.",
     "failed by judge": "A trial the judge model scored below the bar on some dimension.",

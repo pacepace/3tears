@@ -9,8 +9,9 @@ Contracts held here, over whole pages built from stored trials:
 - each check outside the pass is on the page once, pooled over the tests that graded it with each weighed alike, and an arm it
   did not grade on one of them has no pooled rate;
 - a page whose campaign declares no pass checks says none of it;
-- a trial none of the declared checks was read on is no pass and no failure on any reading, and the page counts those by
-  arm; a declared check read on no trial of an arm is named, and is a caveat where another arm was read on it;
+- a trial missing a declared check that any arm's trial of its case was read on is no pass on any reading, and the page
+  counts those by arm; a check two arms were read on unlike shares of their trials is a caveat, and one about some cases
+  only loses nothing and is said on how many;
 - the lists of what a switch would change refuse a judge's one score for the whole conversation.
 """
 
@@ -33,6 +34,7 @@ from packages.evals.tests.pass_checks_support import (
     Asked,
     asked_campaign,
     cited_on,
+    cited_unlike,
     trials_of,
 )
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
@@ -163,7 +165,7 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
             {STEADY: 0, BRISK: 0},
             (0, 0, 6),
             (0, 0, 6),
-            "Never read on any trial: Source cited. Trials none of these checks was read on, which no pass rate counts: "
+            "Never read on any trial: Source cited. Trials missing a check their pass needs, which no pass rate counts: "
             "steady, 6 of 6; brisk, 6 of 6.",
             set(),
         ),
@@ -172,8 +174,8 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
             {BRISK: 0},
             (6, 6, 0),
             (0, 0, 6),
-            "Never read on brisk, whose passes say nothing of it: Source cited. Trials none of these checks was read "
-            "on, which no pass rate counts: brisk, 6 of 6.",
+            "Read on fewer trials than it applies to: Source cited, 0 of 6 on brisk. Trials missing a check their pass "
+            "needs, which no pass rate counts: brisk, 6 of 6.",
             {"pass_check_unread"},
         ),
         (
@@ -181,22 +183,24 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
             {BRISK: 2},
             (6, 6, 0),
             (1, 2, 4),
-            "Trials none of these checks was read on, which no pass rate counts: brisk, 4 of 6.",
-            {"trials_lost"},
+            "Read on fewer trials than it applies to: Source cited, 2 of 6 on brisk. Trials missing a check their pass "
+            "needs, which no pass rate counts: brisk, 4 of 6.",
+            {"pass_check_unread", "trials_lost"},
         ),
         (
             (FILED, CITED),
             {BRISK: 0},
             (6, 6, 0),
-            (5, 6, 0),
-            "Never read on brisk, whose passes say nothing of it: Source cited.",
-            {"pass_check_unread"},
+            (0, 1, 5),
+            "Read on fewer trials than it applies to: Source cited, 0 of 6 on brisk. Trials missing a check their pass "
+            "needs, which no pass rate counts: brisk, 5 of 6.",
+            {"pass_check_unread", "trials_lost"},
         ),
         ((FILED, CITED), {STEADY: 0, BRISK: 0}, (6, 6, 0), (5, 6, 0), "Never read on any trial: Source cited.", set()),
     ],
     ids=["never read", "unread on one arm", "read on some trials", "one check unread on one arm", "one check never"],
 )
-def test_a_trial_no_declared_check_was_read_on_is_no_pass_and_no_failure(
+def test_a_trial_missing_a_declared_check_is_no_pass(
     checks: tuple[str, ...],
     read: dict[str, int],
     steady: tuple[int, int, int],
@@ -236,10 +240,46 @@ def test_a_trial_no_declared_check_was_read_on_is_no_pass_and_no_failure(
     raised = {caveat.kind: caveat for caveat in caveat_list(held)}
     assert kinds <= set(raised) and not ({"pass_check_unread", "trials_lost"} - kinds) & set(raised)
     if "pass_check_unread" in kinds:
-        assert raised["pass_check_unread"].arms == [BRISK] and "not made of the same checks" in page
+        assert raised["pass_check_unread"].arms == [BRISK] and "leave out different shares of trials" in page
     # An arm with no graded trial has no rate and no change, never one of 0 points.
     if not brisk[1]:
         assert "brisk has no graded trial" in page and "· 0 pts" not in page and "| 0 pts" not in page
+
+
+def test_an_arm_barely_read_on_a_check_is_never_better_for_it() -> None:
+    """``steady`` fails the check on half of forty cases; ``brisk`` was read on it once. Its other thirty-nine trials
+    hold what they were read on, and counted as passes they made it better at 100% against 50%."""
+    campaign, bundle = _campaign(asked_campaign((FILED, CITED), asked=True, trials=cited_unlike(40)))
+    held = report_input(bundle, counted=True)
+
+    assert (held.scoreboard[STEADY].passed, held.scoreboard[STEADY].usable) == (20, 40)
+    row = held.scoreboard[BRISK]
+    assert (row.passed, row.usable, row.lost) == (1, 1, {"pass_unread": 39})
+    assert {contrast.verdict for contrast in held.contrasts} <= {"untested", "not_separated"}
+    assert [reading.reading for reading in held.aspects[0].readings] == ["unclear"]
+    raised = {caveat.kind: caveat.arms for caveat in caveat_list(held)}
+    assert raised["pass_check_unread"] == raised["trials_lost"] == [BRISK]
+
+    page = _code_page(campaign, bundle)
+    assert "**Pass rate: brisk against steady unclear." in page
+    assert "brisk's figures are over its graded trials: 39 of 40 were not graded" in page
+    assert "Source cited, 1 of 40 on brisk" in page and "no pass rate counts: brisk, 39 of 40" in page
+
+
+def test_a_check_about_some_cases_only_loses_nothing_and_the_rule_says_on_how_many() -> None:
+    campaign, bundle = _campaign(asked_campaign((FILED, CITED), asked=True, trials=cited_on(**{STEADY: 2, BRISK: 2})))
+    held = report_input(bundle, counted=True)
+
+    # brisk filed nothing on its first case and cited nothing on its second.
+    assert {arm: (row.passed, row.usable, row.lost) for arm, row in held.scoreboard.items()} == {
+        STEADY: (6, 6, {}),
+        BRISK: (4, 6, {}),
+    }
+    assert not {"pass_check_unread", "trials_lost"} & {caveat.kind for caveat in caveat_list(held)}
+    (row,) = _tables(held)["pass_rules"]
+    said = "all of these hold. Code checks: File calls check. Must be true: Source cited, on the 2 cases that have it."
+    for page in (row["rule"], _code_page(campaign, bundle)):
+        assert said in page and "Read on fewer" not in page and "no pass rate counts" not in page
 
 
 def test_a_page_says_what_its_pass_is_and_what_every_check_would_count() -> None:

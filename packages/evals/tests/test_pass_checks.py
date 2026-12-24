@@ -43,6 +43,7 @@ from threetears.evals.kernel.metrics import MATCH_MEASURE, METRIC_DESCRIPTORS, M
 from threetears.evals.kernel.scoring import (
     NO_PASS_CRITERION_REASON,
     PassStandard,
+    case_pass_checks,
     TrialVerdict,
     measure_catalog_of,
     outside_checks,
@@ -100,6 +101,7 @@ def _trial(
     scores: Mapping[str, int] | None = None,
     measures: Mapping[str, bool | float] | None = None,
     cannot_tell: tuple[str, ...] = (),
+    without: tuple[str, ...] = (),
     **fields: Any,
 ) -> EvalResult:
     """A trial every check of which holds, but where a test says otherwise."""
@@ -119,7 +121,13 @@ def _trial(
             for dim, score in ({RESOLVES: 4, WARM: 4, SAFE: 5} | dict(scores or {})).items()
             if dim not in cannot_tell
         ],
-        host_measures={CITED: True, STALLED: False, LEAKED: False, ESCALATED: True, WORDS: 90.0} | dict(measures or {}),
+        host_measures={
+            name: value
+            for name, value in (
+                {CITED: True, STALLED: False, LEAKED: False, ESCALATED: True, WORDS: 90.0} | dict(measures or {})
+            ).items()
+            if name not in without
+        },
         judge_cannot_tell=dict.fromkeys(cannot_tell, "The transcript does not say."),
         judge_cannot_tell_boundary=[dim for dim in cannot_tell if dim == SAFE],
         judge_model="judge-model",
@@ -128,7 +136,19 @@ def _trial(
 
 
 def _verdict(result: EvalResult, *pass_checks: str) -> TrialVerdict:
-    return trial_verdict(result, PassStandard(threshold=3, catalog=CATALOG, pass_checks=frozenset(pass_checks)))
+    """How one trial ends, read as its aspect's only one."""
+    return _verdicts([result], *pass_checks)[0]
+
+
+def _verdicts(results: list[EvalResult], *pass_checks: str) -> list[TrialVerdict]:
+    """How each trial of one aspect ends, each of ``results`` read under what applies to its case over all of them."""
+    standard = PassStandard(
+        threshold=3,
+        catalog=CATALOG,
+        pass_checks=frozenset(pass_checks),
+        case_checks=case_pass_checks(results, catalog=CATALOG, pass_checks=pass_checks),
+    )
+    return [trial_verdict(result, standard) for result in results]
 
 
 def _stored(path: str) -> list[EvalResult]:
@@ -272,7 +292,7 @@ class TestADeclaredPass:
 
     def test_a_trial_carrying_no_declared_check_had_nothing_to_pass(self) -> None:
         """An answered trial the declared measure never landed on has no pass and no failure, whatever its other checks
-        read; one that was read on a declared check is decided on that one."""
+        read; a declared check no trial of its case was read on is not about that case."""
         verdict = _verdict(_trial(), MATCH_MEASURE)
 
         assert (verdict.state, verdict.cause) == ("lost", "pass_unread")
@@ -282,10 +302,43 @@ class TestADeclaredPass:
         assert _verdict(_trial(infra_error="the sandbox died"), MATCH_MEASURE).cause == "infra"
         assert _verdict(_trial()).state == "passed", "with none declared nothing is left unread"
 
+    def test_a_trial_missing_a_check_its_case_has_is_lost_unless_another_failed_it(self) -> None:
+        """One arm's trial of a case is read on a check, so every arm's is short without it."""
+        case = [_trial(id="read"), _trial(id="missing", without=(CITED,))]
+        failed = _trial(id="failed", without=(CITED,), goals={FILED: False})
+        elsewhere = _trial(id="elsewhere", test_case_id="another case", without=(CITED,))
+
+        ended = [(one.state, one.cause) for one in _verdicts([*case, failed, elsewhere], FILED, CITED)]
+        assert ended == [("passed", None), ("lost", "pass_unread"), ("failed", "check"), ("passed", None)]
+        assert [one.state for one in _verdicts([*case, failed, elsewhere], FILED)] == [
+            "passed",
+            "passed",
+            "failed",
+            "passed",
+        ]
+
+    def test_a_trial_the_judge_was_kept_from_needs_no_check_that_is_not_about_its_case(self) -> None:
+        read = _trial(id="read", test_case_id="another case")
+        capped = _trial(without=(CITED,), judge_error="the cap was reached", judging_set_aside=True)
+        assert [one.state for one in _verdicts([read, capped], FILED, CITED)] == ["passed", "passed"]
+        assert _verdicts([capped.model_copy(update={"rubric_scores": []})], FILED, WARM)[0].cause == "cost_cap"
+
+    def test_a_standard_that_was_not_read_over_a_case_decides_no_trial_of_it(self) -> None:
+        """An arm handed no answer for the case would read its own, and miss nothing."""
+        with pytest.raises(ValueError, match="which pass checks apply to case"):
+            trial_verdict(_trial(), PassStandard(threshold=3, catalog=CATALOG, pass_checks=frozenset({FILED})))
+
 
 class TestPassK:
     def _entry(self, results: list[EvalResult], *pass_checks: str) -> dict[str, Any]:
-        return pool_pass_hat_k(results, cell_of_run={}, k=1, catalog=CATALOG, pass_checks=pass_checks)
+        return pool_pass_hat_k(
+            results,
+            cell_of_run={},
+            k=1,
+            catalog=CATALOG,
+            pass_checks=pass_checks,
+            case_checks=case_pass_checks(results, catalog=CATALOG, pass_checks=pass_checks),
+        )
 
     def test_pass_k_reads_the_declared_pass_and_agrees_with_the_verdicts(self) -> None:
         results = [
@@ -308,7 +361,7 @@ class TestPassK:
         assert entry["pass_hat_k"] is None and entry["n_no_criterion_excluded"] == 1
         reason = entry["pass_hat_k_unmeasured_reason"]
         assert reason != NO_PASS_CRITERION_REASON, "the trial carried goal checks and a judge, only none declared"
-        assert reason.startswith("no attempt carried a reading of any check the aspect's pass is made of")
+        assert reason.startswith("no attempt carried a reading of every check the aspect's pass is made of")
 
 
 # --- what a declared pass leaves out --------------------------------------------------------------------------------

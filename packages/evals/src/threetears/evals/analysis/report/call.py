@@ -47,8 +47,8 @@ one.
                                           a question asks of a control (one with no margin declares shown better
                                           than the control as good enough): nothing says what is good enough, so code
                                           ranks options on cost alone (a bar only warns)
-``pass_check_unread:<aspect>``            a check the aspect declares its pass is made of was read on no trial of
-                                          some arm, and on another arm's
+``pass_check_unread:<aspect>``            a check the aspect declares its pass is made of was read on a smaller
+                                          share of one arm's trials than of another's
 ``point_estimate:<criterion>``            a gate or guardrail a surviving option clears only on a point estimate:
                                           the figure it reads holds no interval there, stated or derived from its
                                           cells (:mod:`~threetears.evals.analysis.cell_mean`; a percentile never
@@ -162,8 +162,8 @@ _MATTERS_IF = {
         "code's dominance ranks options on cost alone and the trade is the owner's to price"
     ),
     "pass_check_unread": (
-        "it matters where a call rests on the aspect's pass rates: an arm never read on a check passes without it, so its "
-        "rate can read higher than one that had to hold it"
+        "it matters where a call rests on the aspect's pass rates: a trial missing the check is left out unless "
+        "another check failed it, so an arm read on it less often keeps its failures and loses trials that may have passed"
     ),
     "point_estimate": (
         "it matters where a surviving option clears the line by little: no interval says whether the clearance is "

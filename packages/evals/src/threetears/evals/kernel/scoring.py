@@ -42,7 +42,7 @@ import dataclasses
 
 import math
 from collections.abc import Collection, Hashable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Final, Literal, TypedDict
 
 from threetears.evals.schema.base import EvalBaseModel
@@ -422,11 +422,15 @@ class PassStandard:
         check measure by its key, a judged dimension by its name. Every other check is read on its own and decides no
         trial. Empty = none declared, and a pass holds every check a trial was graded on, a check measure declared a
         guardrail with them.
+    :ivar case_checks: Which of ``pass_checks`` apply to each case, over every trial the aspect holds of any arm
+        (:func:`case_pass_checks`, the one place that decides it). Read off one arm's trials it would be another
+        answer, so :func:`trial_verdict` refuses a trial of a case it does not hold.
     """
 
     threshold: int
     catalog: Mapping[str, MetricDescriptor]
     pass_checks: frozenset[str] = frozenset()
+    case_checks: Mapping[str, frozenset[str]] = field(default_factory=dict)
 
     def holds(self, name: str) -> bool:
         """Whether a check can fail a trial under this standard, by the name it is read under.
@@ -436,6 +440,27 @@ class PassStandard:
         :return: True where no pass checks are declared, or ``name`` is one of them.
         """
         return not self.pass_checks or (goal_check_of(name) or name) in self.pass_checks
+
+
+def case_pass_checks(
+    results: Iterable[ResultView], *, catalog: Mapping[str, MetricDescriptor], pass_checks: Collection[str]
+) -> dict[str, frozenset[str]]:
+    """Which of the checks an aspect declares its pass is made of apply to each of its cases: those any trial of the
+    case, on any arm, was read on. A check no trial of a case was read on is not about that case (a check may be about
+    some cases only), and a trial there loses nothing by it.
+
+    :param results: Every trial the aspect reads, of every arm and set-up.
+    :param catalog: Each measure they carry, described as the host declares it (:func:`measure_catalog_of`).
+    :param pass_checks: The declared checks (:attr:`PassStandard.pass_checks`).
+    :return: Each case's checks, by its id, empty where none applies; empty where no pass checks are declared.
+    """
+    if not pass_checks:
+        return {}
+    standard = PassStandard(threshold=0, catalog=catalog, pass_checks=frozenset(pass_checks))
+    cases: dict[str, set[str]] = {}
+    for result in results:
+        cases.setdefault(result.test_case_id, set()).update(_checks_read(_graded_on(result, standard)))
+    return {case: frozenset(names) for case, names in cases.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -482,12 +507,14 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
       being asked), unless a failed check or a dimension under the bar has already decided it: no answer could rescue
       it, and dropping it would raise the pass rate by exactly the trials it failed. Judging outside the declared pass
       checks is not needed, so its absence loses nothing.
-    - **A trial none of the declared pass checks was read on is lost** (``pass_unread``): its candidate answered, and
-      nothing says whether the answer passes. A trial some of them were read on is decided on those.
+    - **A trial missing a declared pass check that applies to its case is lost** (``pass_unread``;
+      :attr:`PassStandard.case_checks`), unless a check it was read on failed it: its candidate answered, and nothing
+      says whether the answer holds the one it is missing. So is one none of the declared checks was read on.
 
     :param result: The trial.
     :param standard: What it is held to.
     :return: How it ended.
+    :raises ValueError: The standard declares pass checks and was not read over the trial's case.
     """
     graded_on = _graded_on(result, standard)
     failure = candidate_failure_cause(result)
@@ -504,8 +531,9 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
         decided is not None or not _judging_is_missed(result, exclusion, graded_on, standard)
     ):
         exclusion = None
-    if exclusion is None and failure is None and standard.pass_checks and not graded_on:
-        exclusion = "pass_unread"
+    if standard.pass_checks and exclusion is None and failure is None and decided is None:
+        if not graded_on or not _applying(result, standard) <= _checks_read(graded_on):
+            exclusion = "pass_unread"
     if exclusion is not None:
         return TrialVerdict("lost", exclusion, failed_checks=(), below_bar=(), graded_on=graded_on, asked=asked)
     cause = failure or decided
@@ -548,6 +576,24 @@ def outside_checks(result: ResultView, standard: PassStandard) -> dict[str, bool
     return {name: passed for name, passed in held.items() if not standard.holds(name)}
 
 
+def _checks_read(graded_on: Iterable[str]) -> frozenset[str]:
+    """The checks of :attr:`TrialVerdict.graded_on`, by the names a design declares them under."""
+    return frozenset(goal_check_of(name) or name for name in graded_on)
+
+
+def _applying(result: ResultView, standard: PassStandard) -> frozenset[str]:
+    """The declared pass checks that apply to a trial's case.
+
+    :raises ValueError: The standard was not read over the case.
+    """
+    if result.test_case_id not in standard.case_checks:
+        raise ValueError(
+            f"which pass checks apply to case {result.test_case_id!r} is not known: read them over every arm's trials "
+            "(case_pass_checks) and hand them on"
+        )
+    return standard.case_checks[result.test_case_id]
+
+
 def _graded_on(result: ResultView, standard: PassStandard) -> tuple[str, ...]:
     """What of ``standard`` graded the trial, by the name each is read under: its goal checks, then its label and check
     measures by name, then its scored capability dimensions."""
@@ -576,11 +622,14 @@ def _judging_is_missed(
 ) -> bool:
     """Whether the judging a trial lacks (``exclusion``, one of :data:`_JUDGING_ONLY`) is judging its pass reads: any of
     it where no pass checks are declared; under declared ones, a dimension among them the judge could not tell on, or,
-    where the cost cap kept the judge from being asked, any of them the trial carries no reading of."""
+    where the cost cap kept the judge from being asked, any of them the trial carries no reading of, but for a code
+    check that does not apply to its case."""
     if not standard.pass_checks:
         return True
     if exclusion == "cost_cap":
-        return not standard.pass_checks <= {goal_check_of(name) or name for name in graded_on}
+        unread = standard.pass_checks - _checks_read(graded_on)
+        code = {name for name in unread if name in standard.catalog or goal_check_measure(name) in standard.catalog}
+        return bool(unread - (code - _applying(result, standard)))
     return bool(standard.pass_checks & _capability_cannot_tell(result))
 
 
@@ -661,7 +710,7 @@ NO_PASS_CRITERION_REASON = (
 
 #: The same where the aspect declares its pass checks: its attempts may hold other checks, which are no part of a pass.
 _NO_PASS_CHECK_READ_REASON = (
-    "no attempt carried a reading of any check the aspect's pass is made of, so there is nothing for pass^k to "
+    "no attempt carried a reading of every check the aspect's pass is made of, so there is nothing for pass^k to "
     "conjoin: it is unmeasured, not 0; read the arm's own measures instead"
 )
 
@@ -687,13 +736,13 @@ def _no_criterion_count(results: Iterable[ResultView], standard: PassStandard) -
     """The attempts pass^k leaves out because they had nothing to pass (:attr:`TrialVerdict.no_criterion`).
 
     Only those it would otherwise have read: an attempt left out for a fault or a judge's can't-tell is counted
-    there, not here. One that declared pass checks were never read on is lost for that alone, so it is counted here.
+    there, not here. One missing a declared pass check is lost for that alone, so it is counted here.
     """
     verdicts = (trial_verdict(result, standard) for result in results)
     return sum(
         1
         for verdict in verdicts
-        if verdict.no_criterion and (verdict.state != "lost" or verdict.cause == "pass_unread")
+        if verdict.cause == "pass_unread" or (verdict.no_criterion and verdict.state != "lost")
     )
 
 
@@ -1296,6 +1345,7 @@ def pool_pass_hat_k_attempts(
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int = 3,
     pass_checks: Collection[str] = (),
+    case_checks: Mapping[str, frozenset[str]] | None = None,
 ) -> tuple[dict[tuple[Hashable, str, str, str], list[bool]], int]:
     """Each case's scored attempts in one pool, keyed as :func:`pool_pass_hat_k` keys them.
 
@@ -1309,11 +1359,18 @@ def pool_pass_hat_k_attempts(
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
     :param pass_checks: The checks a pass is made of, where the pool is read for an aspect that declares them
         (:attr:`PassStandard.pass_checks`); empty holds every check.
+    :param case_checks: Which of them apply to each case, read over every arm of the aspect
+        (:func:`case_pass_checks`), never over this pool alone. Required with ``pass_checks``.
     :return: ``(attempts, n_cannot_tell)``: each ``(cell, variant_key, model, test_case_id)`` unit's scored attempts
         in result order, and the attempts left out because a judge could not tell. A unit whose every attempt was
         left out is absent.
     """
-    standard = PassStandard(threshold=rubric_threshold, catalog=catalog, pass_checks=frozenset(pass_checks))
+    standard = PassStandard(
+        threshold=rubric_threshold,
+        catalog=catalog,
+        pass_checks=frozenset(pass_checks),
+        case_checks=case_checks or {},
+    )
     cases: dict[tuple[Hashable, str, str, str], list[bool]] = {}
     n_cannot_tell = 0
     for r in results:
@@ -1353,6 +1410,7 @@ def pool_pass_hat_k(
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int = 3,
     pass_checks: Collection[str] = (),
+    case_checks: Mapping[str, frozenset[str]] | None = None,
 ) -> dict[str, Any]:
     """Estimate pass^k over one pool of results, pooling a case's attempts across runs of one cell.
 
@@ -1374,6 +1432,7 @@ def pool_pass_hat_k(
     :param catalog: Each measure the pool carries, described as the host declares it (:func:`measure_catalog_of`).
     :param rubric_threshold: The 1–5 score a rubric dimension must reach to pass.
     :param pass_checks: The checks a pass is made of, as :func:`pool_pass_hat_k_attempts` reads them.
+    :param case_checks: Which apply to each case, as it reads them.
     :return: One entry in :func:`compute_pass_hat_k`'s row shape, ``n_test_cases`` counting
         case-within-cell units.
     :raises ValueError: ``k`` is below 1.
@@ -1381,9 +1440,19 @@ def pool_pass_hat_k(
     if k < 1:
         raise ValueError(f"pass^k needs k >= 1, got {k}")
     cases, n_cannot_tell = pool_pass_hat_k_attempts(
-        results, cell_of_run=cell_of_run, catalog=catalog, rubric_threshold=rubric_threshold, pass_checks=pass_checks
+        results,
+        cell_of_run=cell_of_run,
+        catalog=catalog,
+        rubric_threshold=rubric_threshold,
+        pass_checks=pass_checks,
+        case_checks=case_checks,
     )
-    standard = PassStandard(threshold=rubric_threshold, catalog=catalog, pass_checks=frozenset(pass_checks))
+    standard = PassStandard(
+        threshold=rubric_threshold,
+        catalog=catalog,
+        pass_checks=frozenset(pass_checks),
+        case_checks=case_checks or {},
+    )
     return _pass_hat_k_entry(
         cases,
         k=k,
@@ -2035,6 +2104,7 @@ __all__ = [
     "compute_per_case_composites",
     "failed_checks",
     "measure_catalog_of",
+    "case_pass_checks",
     "case_pass_hat_k",
     "median_unbiased_quantile",
     "median_unbiased_quantile_min_n",

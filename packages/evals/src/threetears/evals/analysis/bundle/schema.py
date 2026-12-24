@@ -3053,8 +3053,8 @@ class ArmExclusions(EvalDocumentModel):
     cause (:func:`~threetears.evals.kernel.result_condition.trial_exclusion`): ``infra`` (the harness faulted it),
     ``truncated`` (a judge reply ran out of room at the cap it was sent, and was not re-bought),
     ``judge_cannot_tell`` (the judge could not score a capability dimension, which leaves the trial out of pass^k
-    and the composite only) or ``pass_unread`` (none of the checks the aspect declares its pass is made of was read on
-    it, which leaves it out of the pass only). A candidate's failure is not an exclusion: it fails, and is counted.
+    and the composite only) or ``pass_unread`` (a check the aspect declares its pass is made of was not read on it,
+    which leaves it out of the pass only). A candidate's failure is not an exclusion: it fails, and is counted.
     """
 
     variant_key: str = Field(min_length=1, description="The arm's variant — its key into variant_index.")
@@ -3118,8 +3118,8 @@ class DifferentialExclusion(EvalDocumentModel):
 
 #: Why a trial was lost, as :data:`~threetears.evals.kernel.result_condition.ExclusionCause` names it: ``infra`` (the
 #: harness faulted it), ``judge_cannot_tell`` (the judge said it could not score a dimension the trial needs),
-#: ``truncated`` (the judge's reply was cut off at its output cap), ``pass_unread`` (none of the checks the aspect
-#: declares its pass is made of was read on it). A string rather than the kernel's
+#: ``truncated`` (the judge's reply was cut off at its output cap), ``pass_unread`` (a check the aspect declares
+#: its pass is made of, and that applies to its case, was not read on it). A string rather than the kernel's
 #: ``Literal`` so a cause a newer build names reads as itself rather than failing the bundle.
 LossCause = str
 
@@ -3467,6 +3467,19 @@ class OutsideCheckCount(EvalDocumentModel):
     graded: int = Field(ge=1, description="Trials it graded.")
 
 
+class UnreadPassCheck(EvalDocumentModel):
+    """How far an arm was read on one check its aspect's declared pass is made of, where not on every trial."""
+
+    read: int = Field(ge=0, description="Of `trials`, those it was read on.")
+    trials: int = Field(
+        ge=0,
+        description=(
+            "Trials the candidate answered on the cases the check applies to: those any arm was read on it. 0 = none."
+        ),
+    )
+    cases: int = Field(ge=0, description="The arm's cases it applies to.")
+
+
 class ArmScoreboard(EvalDocumentModel):
     """One arm's census: how many trials it ran, lost, could use, passed and failed, and what it cost."""
 
@@ -3498,12 +3511,12 @@ class ArmScoreboard(EvalDocumentModel):
         ),
     )
     # Left out while empty, for the same reason.
-    unread_pass_checks: list[str] = Field(
-        default_factory=list,
+    unread_pass_checks: dict[str, UnreadPassCheck] = Field(
+        default_factory=dict,
         exclude_if=lambda value: not value,
         description=(
-            "Each check the aspect declares its pass is made of that was read on no trial of the arm, though its "
-            "candidate answered some: no pass of the arm's says anything of it. By measure key, or by judged "
+            "Each check the aspect declares its pass is made of that was not read on every trial the arm's candidate "
+            "answered: how many it was read on, of those on the cases it applies to. By measure key, or by judged "
             "dimension. Empty = none, or no pass checks declared."
         ),
     )

@@ -140,9 +140,6 @@ class CauseWords:
     short: str = ""
 
 
-#: What a trial lost to ``pass_unread`` is short of, before the trials it says it of.
-_UNREAD_ON: Final = "none of the checks a pass is made of here was read on"
-
 #: Why a trial was lost, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
 #: ``truncated``'s words and remedy name the cap the judge was sent, filled in by :func:`loss_words`.
 LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
@@ -191,10 +188,10 @@ LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
         short="judge truncated",
     ),
     "pass_unread": CauseWords(
-        words=f"{_UNREAD_ON} it",
+        words="a check a pass is made of here was not read on it",
         remedy=(
-            "make the test record a check the pass is made of on every trial, or declare a pass made of checks it does"
-            " record, then rerun {every}"
+            "make the test record every check the pass is made of on each trial it applies to, or declare a pass made"
+            " of checks it does record, then rerun {every}"
         ),
         short="pass not read",
     ),
@@ -1320,7 +1317,7 @@ def _one_arm(bundle: AnalysisContextBundle, board: ArmScoreboard, arm: Callable[
     trials nothing judged: its readings carry what was measured."""
     if not board.usable:
         if set(board.lost) == {"pass_unread"}:
-            return f"{arm(board.variant_key)} ran {board.ran} trials, and {_UNREAD_ON} any of them"
+            return f"{arm(board.variant_key)} ran {board.ran} trials, each missing a check a pass is made of here"
         return f"{arm(board.variant_key)} ran {board.ran} trials, all lost to the test setup"
     count = pass_count(bundle, board)
     if count.none_answered:
