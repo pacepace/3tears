@@ -1289,3 +1289,16 @@ and whole dollars from $100, which replaces the two-significant-figures ruling o
 that every score is low. The sessions' inferences, not the owner's words: the lead-in rule covers other lead-ins of
 that kind, and an amount under one cent keeps the per-1,000 scaling so none prints as $0.00. Nothing here grants a
 merge or a paid report write; rendered pages go to the owner first.
+
+**2026-12-24 (a pass is the aspect's own checks; the conversation score leaves the switching list; land it).** Relayed by
+the Discodon session, which recorded it in its own rulings file. It asked four things, each recommended yes: (1) the
+checks that make a pass on each of its three aspects, everything else reported on its own row; (2) two sentences for its
+judge's instructions; (3) code instead of the judge for some voice rules; (4) the judge's 1-5 whole-conversation score
+leaves the "what switching would change" list and stays in the full table, which reverses part of what he asked for on
+2026-12-23. The owner: "1. yes, good finds. make this accurate! / 2. yes / 3. yes, be careful of multilingual concerns!
+/ 4. yes", then "please just run and land this!" For this package: an aspect declares its pass checks (goal checks,
+judged criteria and host measures alike), and a build merges into evals/main through the normal gates without stopping
+to ask. The sessions' readings, not the owner's words: a pass rule declared after results is disclosed as set late with
+the every-check figure beside it; with no rule declared nothing changes; a check measure declared a guardrail stops
+failing trials only under a declared rule. Not covered: a paid run or report write, a tag, a merge into develop or
+main, replacing the strict statistical test, or reordering the judge's prompt.
