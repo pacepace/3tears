@@ -1276,3 +1276,16 @@ titles are not quoted in new instruction text; the page's layout and printed tit
 Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-reversal-1675`. Not ruled by the owner,
 the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
 third revision.
+
+**2026-12-24 (page one's new first screen; money in cents under $100; no low-score line).** Relayed by the Discodon
+session, which showed the owner a mock of the report's first screen and asked three things. The owner: "1. Yes, I like
+that. There's some weird verbosity like "how to read this", where it could just say "The blue line is...". 2. Let's do
+significant digits. $16.23 makes sense. $4576.23 does not make sense. Either include cents or don't, $994.5 also
+doesh't make sense. Let's use cents if under $100, whole dollars otherwise. 3. I'm not sure what "warn" means here.
+won't the user just see low scores? is there a reason to say "warning: all scores are low"?" So: the mock's design is
+approved (a strip of what to do, how sure, what switching costs and what would change this; a likely range drawn in
+each quality row); a caption starts with the fact, with no lead-in label; money prints exactly two decimals under $100
+and whole dollars from $100, which replaces the two-significant-figures ruling of 2026-11-07 for money; no line warns
+that every score is low. The sessions' inferences, not the owner's words: the lead-in rule covers other lead-ins of
+that kind, and an amount under one cent keeps the per-1,000 scaling so none prints as $0.00. Nothing here grants a
+merge or a paid report write; rendered pages go to the owner first.
