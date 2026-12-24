@@ -2783,7 +2783,6 @@ def _engine_actions() -> tuple[Action, ...]:
                     {
                         "label": "accuracy",
                         "margin": 5,
-                        "run_ids": [run_id],
                         "design": {
                             "axes": [
                                 {
@@ -2798,14 +2797,20 @@ def _engine_actions() -> tuple[Action, ...]:
                         },
                     }
                 ],
-                "campaign_arms": [{"label": "model-a", "role": "control", "from_run_ids": [run_id]}],
+                "campaign_arms": [
+                    {"label": "model-a", "role": "control", "coordinates": {"model": "model-a"}},
+                    {"label": "model-b", "coordinates": {"model": "model-b"}},
+                ],
             },
             detail=(
                 "A campaign asks one question of its arms and measures it on its aspects: each a template and the "
                 "runs gathered on it, with the design those runs answer and a margin — how far a candidate may fall "
                 "below the control there before it is shown worse. A design is refused, naming why, when this host "
-                "cannot honour it: an axis it does not declare, a bar looser than the registered one. Each arm is "
-                "read from its runs, which must all carry one variant key, or the create is refused naming the keys. "
+                "cannot honour it: an axis it does not declare, a bar looser than the registered one. Create it before "
+                "launching: declare each arm by coordinates (a level of each axis), launch, then campaign_runs_add. "
+                "Each run joins the arm at its levels, its first run fixing the arm's stack, and a control and margin "
+                "declared before the first result are not reported as set late. Or name an arm "
+                "from runs already made, which must all carry one variant key. "
                 "Floors warn when a candidate crosses a line on an aspect; they never block. aspects_from adopts "
                 "other campaigns' aspects whole, each keeping when its design was declared; what is added at "
                 "adoption is dated now. A campaign with no settled question says exploratory: true instead of "
@@ -2830,10 +2835,11 @@ def _engine_actions() -> tuple[Action, ...]:
                 "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
-                "design is refused. On an exploratory campaign, campaign_arms names its arms, replacing them whole, "
-                "at any time (labels, short names, one reference, no control); refused on a declared one. control_from_run_id names one of the campaign's runs whose variant becomes the "
+                "design is refused. campaign_arms replaces the campaign's arms whole: an exploratory one's at any time "
+                "(labels, short names, one reference, no control), a declared one's by coordinates while it holds no "
+                "run. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
-                "frozen: question, aspects and floors are refused in any form, and so is re-pointing or clearing a "
+                "frozen: question, aspects, arms and floors are refused in any form, and so is re-pointing or clearing a "
                 "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "
                 "amended declaration is a new campaign (campaign_create, adopting the aspects it keeps). Runs join "
                 "and leave through campaign_runs_add and campaign_runs_remove."
@@ -2853,7 +2859,9 @@ def _engine_actions() -> tuple[Action, ...]:
                 "Each run joins the aspect named, or the one aspect gathered on the template it ran; a run no aspect "
                 "or several aspects could take is refused, naming them, and then none is added. A run already in "
                 "that aspect is not added twice; one in another aspect, or outside the caller's scope, is refused. "
-                "Once a run is in, campaign_update can name it the control."
+                "On a campaign that declares its arms by coordinates, each run also joins the arm at its levels: one "
+                "at no arm's levels, or set up otherwise than that arm's first run, is refused, naming the arms or "
+                "the levers that differ. Where no control is declared, campaign_update can name one from a run."
             ),
         ),
         Action(

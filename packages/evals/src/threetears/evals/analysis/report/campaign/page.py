@@ -36,6 +36,7 @@ from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count
 from threetears.evals.analysis.campaign_readings import CampaignReadings
 from threetears.evals.analysis.campaign_title import arms_line, title_arm_names
 from threetears.evals.analysis.depth_reading import PAIRING_METHOD
+from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.report.campaign.aggregate import aggregate_blocks
 from threetears.evals.analysis.report.campaign.depth_blocks import depth_blocks, depth_provenance_blocks
 from threetears.evals.analysis.report.campaign.answer_blocks import (
@@ -244,6 +245,7 @@ def build_campaign_report_in_aspect_forms(
         *floor_warnings(readings, names=names, forms=forms),
         *guardrail_warnings(campaign, readings, reports, names=names, forms=forms),
         *answer_split_warnings(readings, names=names),
+        *_awaited_arm_warnings(campaign),
         *caveat_blocks(bundles, section="warnings", names=names),
     ]
     if kind == "change":
@@ -624,6 +626,13 @@ def _arms_blocks(
         candidates = [label for key, label in readings.arm_labels().items() if key != readings.control]
     line = arms_line(_title(campaign), control=control, candidates=candidates, aspects=aspects)
     return [DisclosureBlock(section="header", source="arms", text=line)] if line else []
+
+
+def _awaited_arm_warnings(campaign: EvalCampaign) -> list[ReportBlock]:
+    """The arms declared before their runs that the campaign holds no run of, said once; nothing where it holds one of
+    each."""
+    words = awaited_arms_words(campaign)
+    return [DisclosureBlock(section="warnings", source="arms", text=words)] if words is not None else []
 
 
 def _checked_reports(

@@ -22,7 +22,7 @@ import re
 from collections.abc import Collection, Mapping, Sequence
 
 from threetears.evals.analysis.style import arm_display_name, arm_name
-from threetears.evals.kernel.campaign import EvalCampaign
+from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm
 from threetears.evals.kernel.declaration import CampaignArm, printed_aspect_name
 
 __all__ = [
@@ -55,7 +55,7 @@ def campaign_title(
     :return: The title.
     """
     arms = _title_arms(campaign, candidate_models, variants=variants, judges=judges)
-    named = [name for names in title_arm_names(campaign.arms) for name in names] if campaign.arms else []
+    named = _declared_names(campaign)
     return _once(campaign.name, arms, named, _title_measure(campaign))
 
 
@@ -185,9 +185,20 @@ def title_arm_name(
     return arm_display_name(arm_name(arm.label, declared=declared).label, arm.levers, declared)
 
 
+def _declared_names(campaign: EvalCampaign) -> list[str]:
+    """What a title calls each arm a person named, the control first, one no run has joined included. A second set-up
+    of an arm is a check of the rig, not an arm the campaign compares, so it is not among them."""
+    return [
+        arm.short_name or arm.label
+        for arm in campaign.named_arms
+        if not (isinstance(arm, PlannedArm) and arm.replicate > 1)
+    ]
+
+
 def _title_arms(campaign: EvalCampaign, candidate_models: Sequence[str], *, variants: int, judges: bool) -> str:
-    if campaign.arms:
-        return _arms_phrase(*title_arm_names(campaign.arms))
+    if named := _declared_names(campaign):
+        control = campaign.named_arms[0].role == "control"
+        return _arms_phrase(named[:1], named[1:]) if control else _arms_phrase([], named)
     candidates = [model.rsplit("/", 1)[-1] for model in candidate_models]
     if judges:
         return (
