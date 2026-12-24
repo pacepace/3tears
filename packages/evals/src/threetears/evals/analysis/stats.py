@@ -3293,7 +3293,12 @@ def paired_detectable_difference(
     return high
 
 
-def cases_to_clear(half_width: float, n_cases: int, room: float) -> int | None:
+#: The most cases a projection names (:func:`cases_to_clear`, :func:`bounded_cases_to_clear`): past it a projection
+#: says "more than" this many.
+PROJECTION_CASE_CAP: Final = 10_000
+
+
+def cases_to_clear(half_width: float, n_cases: int, room: float, *, cap: int = PROJECTION_CASE_CAP) -> int | None:
     """The independent cases a t interval needs for its half-width on ``n_cases`` to shrink within ``room``.
 
     A t interval's half-width falls close to ``1/√n`` over independent cases once its critical value has settled, so
@@ -3305,25 +3310,34 @@ def cases_to_clear(half_width: float, n_cases: int, room: float) -> int | None:
     a few cases it overstates the cases it needs, by about twice from a dozen. Project that one with
     :func:`bounded_cases_to_clear`, which computes it again at each count.
 
+    **Past the cap it names no count.** A room that is a sliver of the half-width asks for more cases than any run
+    holds, and where the half-width is about ``1e154`` times the room the count is past the largest float (#1671:
+    the square raised ``OverflowError``). No count past ``cap`` is a plan, so every one reads ``cap + 1``, as
+    :func:`bounded_cases_to_clear` answers where its search passes the cap, and a page says "more than" the cap.
+
     :param half_width: The interval's half-width on the side that must clear, in the reading's units, at least 0.
     :param n_cases: The independent cases it was read over, at least 1.
     :param room: How far that side may reach from the true difference and still clear: the margin less the true
         difference, in the same units.
-    :return: The cases, at least 1; None where ``room`` is not above zero, so no number of cases clears it.
-    :raises ValueError: ``n_cases`` below 1 or ``half_width`` negative.
+    :param cap: The most cases a plan names.
+    :return: The cases, at least 1; ``cap + 1`` where more than ``cap`` are needed, so no realistic number of cases
+        clears it; None where ``room`` is not above zero, so no number of cases does.
+    :raises ValueError: ``n_cases`` below 1, ``half_width`` negative, or either figure not a number.
     """
     if n_cases < 1:
         raise ValueError(f"an interval is read over at least one case, got {n_cases}")
+    if math.isnan(half_width) or math.isnan(room):
+        raise ValueError(f"a half-width and its room are numbers, got {half_width} and {room}")
     if half_width < 0:
         raise ValueError(f"a half-width is never negative, got {half_width}")
     if room <= 0:
         return None
+    # Compared before it is squared: a ratio of two floats is at worst infinite, and its square past a float raises.
+    if half_width / room > math.sqrt((cap + 1) / n_cases):
+        return cap + 1
     # A hair under a whole count is that count: 12 · (29.8 / 10)² is 106.5648, and 12 · (10 / 10)² must stay 12.
-    return max(1, math.ceil(n_cases * (half_width / room) ** 2 - 1e-9))
+    return min(cap + 1, max(1, math.ceil(n_cases * (half_width / room) ** 2 - 1e-9)))
 
-
-#: The most cases :func:`bounded_cases_to_clear` searches: past it a projection says "more than" this many.
-PROJECTION_CASE_CAP: Final = 10_000
 
 #: The most cases a projection of an unpaired rate searches, and the share of its count it bisects to. Each arm's
 #: interval is a betting bound read over every case, so reads over thousands of unpaired cases took over a second a
