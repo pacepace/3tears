@@ -317,14 +317,43 @@ def test_a_campaign_decided_on_a_judged_dimension_reads_its_unread_trials_both_w
 
 def test_a_gap_the_unread_trials_could_turn_round_is_given_no_luck_anywhere_on_the_page() -> None:
     """``steady`` is ahead with its unread trials counted one way and behind counted the other: there is no direction for
-    luck to have given, so no line says how often luck alone would."""
+    luck to have given, so no line says how often luck alone would, and each says what holds it open."""
     trials = read_alike(400, short=STEADY, share=0.3, seed=2, drawn=True)
     campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
 
     page = code_page(campaign, bundle)
     headline = next(line for line in page.splitlines() if line.startswith("**Pass rate: "))
-    assert "3 points higher than steady, no clear difference. " in headline
-    assert "luck alone would do this" not in page and "| — (not read) | no clear difference |" in page
+    said = "3 points higher than steady, undecided: 98 of steady's 400 trials were not read on every check, enough to"
+    assert said in headline
+    assert "luck alone would do this" not in page and "| — (not read) | undecided |" in page
+
+
+def test_a_level_reading_with_a_third_of_an_arm_s_trials_unread_is_undecided_and_says_how_many() -> None:
+    """Every answer either arm gave is right, and ``brisk``'s model refused 20 cases of 60: read level, and nothing shows
+    the two are."""
+    campaign, bundle = campaign_of(
+        asked_campaign((FILED,), asked=True, trials=_ended("refused", cases=60, rates=(1.0, 2 / 3)))
+    )
+    held = report_input(bundle, counted=True)
+    contrast = _contrasts(held)[RESOLVES]
+    assert contrast.delta == 0 and contrast.luck is None and contrast.unknown_passes is not None
+    rows = [line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Support resolves the req")]
+    (row,) = (line for line in rows if "20 of the arm's 60 trials not read" in line)
+    assert "| — (not read) | undecided |" in row
+    tables = every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+    cells = [cell.text for table in tables for line in table.rows for cell in line.values()]
+    assert any("20 of brisk's 60 trials were not read on it, enough to change this" in cell for cell in cells)
+
+
+def test_an_opening_line_claims_no_level_reading_where_a_row_is_undecided() -> None:
+    """The arms file alike, and the judge cannot tell on what ``brisk`` got wrong: the page opens on "undecided", since
+    "no clear difference on any reading" would deny the judged row."""
+    trials = told_where_right(160, short=BRISK, rates=(0.7, 0.7), seed=3)
+    campaign, bundle = campaign_of(asked_campaign((FILED,), asked=True, trials=trials))
+    page = code_page(campaign, bundle)
+    assert "| — (not read) | undecided |" in page
+    opening = next(line for line in page.splitlines() if line.startswith("**"))
+    assert opening.startswith("**The evidence leaves brisk and steady undecided on any reading"), opening
 
 
 def test_a_check_s_own_row_reads_the_trials_it_was_not_recorded_on_and_never_calls_them_not_run() -> None:

@@ -310,9 +310,9 @@ function kOkMix(a,b,share){const A=kOk(a),B=kOk(b),[L,x,y]=A.map((v,i)=>v*share+
 const kLum=c=>{const [r,g,b]=c.map(kLin);return .2126*r+.7152*g+.0722*b;};
 const kContrast=(a,b)=>{const x=kLum(a),y=kLum(b);return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);};
 const kInk=(fill,inks)=>inks.reduce((best,t)=>kContrast(kRGB(t),fill)>kContrast(kRGB(best),fill)?t:best);
-// a tag's letter on its arm's color: on-fill or the surface, whichever reads better there (the surface on the
-// control's ink-gray, which is light in the dark theme)
-const kOnTag=c=>kInk(kRGB(c),["--on-fill","--surface"]);
+// a tag's letter on its arm's color: the surface or on-fill, whichever reads better there; the surface where they tie,
+// as they do in light, since it follows the theme should that change on an open page
+const kOnTag=c=>kInk(kRGB(c),["--surface","--on-fill"]);
 function armChip(a,color){return `<span class="armchip"><span class="tag" style="background:var(${color});color:var(${kOnTag(color)})">${a.tag}</span>${a.short}</span>`;}
 function kArmChip(tag,label,color){const s=H("span",{class:"armchip"});const t=H("span",{class:"tag"}),c=kTok(color,"--ink-2");t.style.background=`var(${c})`;t.style.color=`var(${kOnTag(c)})`;t.textContent=tag;s.append(t,document.createTextNode(label));return s;}
 

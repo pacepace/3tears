@@ -167,23 +167,36 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
 
 
 @pytest.mark.parametrize(
-    ("dearer", "said"),
+    ("cases", "dearer", "said"),
     [
-        (13, "No clear difference between fast and base on any reading the question asks."),
+        (20, 13, "No clear difference between fast and base on any reading the question asks."),
         (
+            20,
             14,
             "No clear difference between fast and base on every reading but cost; Production cost: fast costs 18% more "
             "than base (luck alone would do this 7% of the time).",
         ),
+        (5, 4, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
+        (
+            5,
+            5,
+            "Only 5 cases, too few to tell fast from base on every reading but cost; Production cost: fast costs 45% "
+            "more than base (luck alone would do this 6% of the time).",
+        ),
     ],
-    ids=["luck would give the cost gap 18% of the time", "luck would give it 7% of the time"],
+    ids=[
+        "luck would give the cost gap 18% of the time",
+        "luck would give it 7% of the time",
+        "too few cases for a gap luck would give 38% of the time",
+        "too few cases but for the cost, which luck would give 6% of the time",
+    ],
 )
-def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(dearer: int, said: str) -> None:
-    """The arms pass the same 20 cases, and the candidate costs more on ``dearer`` of them and less on the rest."""
+def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, dearer: int, said: str) -> None:
+    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest."""
     trials = []
     for arm in ("base", "fast"):
         run, results = run_of(arm), []
-        for index in range(20):
+        for index in range(cases):
             cost = 0.002 if arm == "base" else 0.0029 if index < dearer else 0.0011
             usage = [RoleUsage(role="candidate", model=arm, cost_usd=cost, call_count=1)]
             results.append(result_of(run, index, cost_usd=cost, usage=usage))

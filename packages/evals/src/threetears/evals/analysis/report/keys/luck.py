@@ -115,14 +115,18 @@ class ChangeLuck:
 
     @property
     def undecided(self) -> bool:
-        """Whether the trials not read on it take away what the others lean toward, luck doing as much at least half the
-        time with them counted. Never said as no clear difference, which would put it down to the cases: they are the
-        reason given. Short of that the change reads by its figure, with them beside it (:meth:`unknown_said`)."""
+        """Whether the trials not read on it keep it open: they could turn it round (:attr:`opposed`), or they take away
+        what the others lean toward, luck doing as much at least half the time with them counted. Never said as no clear
+        difference, which would put it down to the cases: they are the reason given. Short of that the change reads by
+        its figure, with them beside it (:meth:`unknown_said`)."""
         return self.unknown is not None and self.luck >= HALF_THE_TIME and self._changed
 
     @property
     def _changed(self) -> bool:
-        """Whether the trials not read on it change what the change comes to: its band, or whether it leans either way."""
+        """Whether the trials not read on it change what the change comes to: its band, or whether it leans either way.
+        Where they could turn it round they do, however level the others read."""
+        if self.opposed:
+            return True
         if self.unknown is None or self.unknown.luck_without is None:
             return False
         without = float(self.unknown.luck_without)

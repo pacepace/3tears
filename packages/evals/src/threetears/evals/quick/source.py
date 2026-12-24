@@ -6,7 +6,7 @@
   one; for an object, its class), and each statement of the same file that it reaches by name;
 - **the files it may depend on past those**: for what another call built (a closure, a partial, an object, a wrapper),
   its own, the one its eval is written in, and what those import; for any other function, what the statements it reaches
-  import, and those of its file that may change what it reads.
+  import, and those of its file, and of the one its eval is written in, that may change what it reads.
 
 No value is followed, which files count is read from import statements, never from what is loaded, and installed code is
 not followed. A comment moves nothing. A text under a credential's name is left out: a weak one's digest gives it away.
@@ -27,7 +27,7 @@ import sysconfig
 import tokenize
 from collections.abc import Iterable, Iterator, Sequence, Set
 from pathlib import Path
-from types import FunctionType, MethodType
+from types import CodeType, FunctionType, MethodType
 from typing import Any
 
 from threetears.evals.schema.hashing import canonical_digest
@@ -214,9 +214,9 @@ def _effects(
                 yield from (each, *held)
 
 
-def _definition(function: Any) -> tuple[str, int, str, bool]:
-    """Where a runner is written, its file, its first line and its name there, and whether a call built it: it is a
-    partial, an object, a wrapper (``functools.wraps``) or a function made inside another."""
+def _definition(function: Any) -> tuple[str, int, str, CodeType | None, bool]:
+    """Where a runner is written, its file, its first line, its name there and its code, and whether a call built it: it
+    is a partial, an object, a wrapper (``functools.wraps``) or a function made inside another."""
     built = False
     while not isinstance(function, type | FunctionType) or "__wrapped__" in vars(function):
         if isinstance(function, MethodType):
@@ -231,7 +231,28 @@ def _definition(function: Any) -> tuple[str, int, str, bool]:
     else:
         path = getattr(sys.modules.get(function.__module__), "__file__", None) or ""
         line, name = vars(function).get("__firstlineno__", 0), function.__qualname__
-    return path, line, name, built or "<locals>" in name
+    return path, line, name, code, built or "<locals>" in name
+
+
+def _on_its_line(found: list[ast.AST], code: CodeType | None) -> list[ast.AST]:
+    """Which of the lambdas of one line ``code`` is, by the columns it runs from: the innermost whose body holds them all.
+    Every one of them where Python was told to keep no columns."""
+    places = [
+        ((line, at), (end, to))
+        for line, end, at, to in (code.co_positions() if code else ())
+        if None not in (line, end, at, to)
+    ]
+    ran = [(start, end) for start, end in places if start != end]
+    holds = [
+        each
+        for each in found
+        if isinstance(each, ast.Lambda) and (body := each.body)
+        if all(
+            (body.lineno, body.col_offset) <= start and end <= (body.end_lineno, body.end_col_offset)
+            for start, end in ran
+        )
+    ]
+    return holds[-1:] if ran and holds else found
 
 
 @functools.lru_cache(maxsize=4096)
@@ -257,7 +278,7 @@ class Reading:
         :return: The record; ``None`` where the definition, or for what a call built the file of its eval, is not found.
         :raises OSError: A file that is not there, as at a prompt. One that no longer parses raises as its parser does.
         """
-        path, line, name, built = _definition(function)
+        path, line, name, code, built = _definition(function)
         if built and not self._written_in:
             return None
         if _installed(path):
@@ -273,14 +294,16 @@ class Reading:
         ]
         if not found:
             return None
-        # Two lambdas on one line are not told apart, so neither is certain to be the one edited.
+        found = _on_its_line(found, code) if len(found) > 1 else found
+        # Two lambdas that nothing tells apart are neither certain to be the one edited, nor said to be.
         itself = found[0] if len(found) == 1 else ast.Pass()
         names = _names(itself)[0]
         if "<locals>" in name:  # what the functions around it bind is not the module's
             named = [each for each in ast.walk(top) if not isinstance(getattr(each, "ctx", None), ast.Load)]
-            names -= {getattr(each, part, None) for each in named for part in ("arg", "id", "name")}
+            names -= {getattr(each, part, None) for each in named for part in ("arg", "id", "name", "asname")}
         certain = {name: held for name, held in _reached(names, _parsed(text)[1]).items() if held != [itself]}
-        pieces = {name: _digest_of(held) for name, held in certain.items()} | {ITSELF: _digest_of([itself])}
+        pieces = {name: _digest_of(held) for name, held in certain.items()}
+        pieces |= {ITSELF: _digest_of([itself])} if len(found) == 1 else {}
         if built or len(found) > 1:
             return {"pieces": pieces, "files": self._followed([path, *self._written_in])}
         known = {itself, *(each for held in certain.values() for each in held)}
@@ -288,7 +311,8 @@ class Reading:
 
     def _past(self, path: str, names: Iterable[str], itself: ast.AST, known: Set[ast.AST]) -> dict[str, dict[str, str]]:
         """What a function no call built may depend on past the statements ``known`` to be its own: the files these
-        import, and in its own, what else binds a name it uses and what may change what it reads (:func:`_effects`)."""
+        import; in its own, what else binds a name it uses and what may change what it reads (:func:`_effects`); and in
+        those its eval is written in, what sets something up there: a setting it reads may be made beside the eval."""
         body, *bound = _parsed(self._text(path))
         reached = [(name, each) for name, held in _reached([*names, "*"], *bound).items() for each in held]
         values = {  # what may be changed where it is: no text, number, definition or installed import
@@ -299,10 +323,18 @@ class Reading:
         }
         far = any(isinstance(each, _IMPORTS) or getattr(each, "name", name) != name for name, each in reached)
         read = dict.fromkeys([*(each for _, each in reached), *_effects(body, values, far, itself, *bound)])
-        nodes = [node for each in (*known, *read) for node in ast.walk(each) if isinstance(node, _IMPORTS)]
-        files = self._followed([], [file for node in nodes for file in self._files_of(node, path)])
-        own = _by_name(each for each in read if each not in known)
-        return files | {_label(path): own | files.get(_label(path), {})}
+        own = {path: [each for each in read if each not in known]}
+        far = bool(reached) or any(isinstance(node, _IMPORTS) for each in known for node in ast.walk(each))
+        for other in dict.fromkeys(self._written_in) if far else ():
+            if other != path:
+                body, *bound = _parsed(self._text(other))
+                own[other] = [*dict.fromkeys(_effects(body, frozenset(), far, itself, *bound))]
+        statements = [(each, path) for each in known] + [(each, file) for file, held in own.items() for each in held]
+        nodes = [(node, file) for each, file in statements for node in ast.walk(each) if isinstance(node, _IMPORTS)]
+        files = self._followed([], [found for node, file in nodes for found in self._files_of(node, file)])
+        for file, held in own.items():
+            files[_label(file)] = files.get(_label(file), {}) | _by_name(held)
+        return files
 
     def _followed(self, whole: Sequence[str], others: Sequence[str] = ()) -> dict[str, dict[str, str]]:
         """A digest of each of ``whole`` by the names it binds, of each of ``others``, and of all that those import."""

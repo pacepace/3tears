@@ -103,7 +103,14 @@ from threetears.evals.analysis.completeness import (
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import left_undecided, measure_name
-from threetears.evals.analysis.report.luck_words import HALF_THE_TIME, NO_CLEAR_DIFFERENCE, UNDECIDED
+from threetears.evals.analysis.report.keys.luck import comparison_change
+from threetears.evals.analysis.report.luck_words import (
+    HALF_THE_TIME,
+    NO_CLEAR_DIFFERENCE,
+    TOO_FEW,
+    TOO_FEW_ONE,
+    luck_band,
+)
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -115,6 +122,7 @@ from threetears.evals.schema.reading_states import Coordinate
 
 if TYPE_CHECKING:
     from threetears.evals.analysis.report.blocks import Verdict
+    from threetears.evals.analysis.report.keys.luck import ChangeLuck
 
 #: The fewest independent cases with a usable trial an arm needs before a rate on it is estimated, charted or
 #: compared: below it a t interval is too wide and unstable to read (:data:`~threetears.evals.analysis.stats.SMALL_N_BAND_FLOOR`),
@@ -1170,19 +1178,39 @@ def _control_of(bundle: AnalysisContextBundle) -> str:
     return _control_key(bundle) or bundle.scoreboard[0].variant_key
 
 
-def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> Verdict | None:
-    """The undecided contrast luck is least likely to give, a cost's aside: what a line with no reading decided leads
-    on. None where none holds a luck figure, or a bet read them, whose words grade its evidence."""
-    held = [
+def _open_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
+    """The contrasts the strict test leaves undecided, a cost's aside, and those a bet read, whose words grade its
+    evidence."""
+    return [
         verdict
         for verdict in verdicts
         if verdict.kind == "contrast"
         and verdict.outcome == "not_separated"
-        and verdict.luck is not None
         and not _is_cost(verdict.name, bundle)
         and not graded_contrast(bundle, verdict)
     ]
+
+
+def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> Verdict | None:
+    """The undecided contrast luck is least likely to give (:func:`_open_contrasts`): what a line with no reading decided
+    leads on. None where none holds a luck figure."""
+    held = [verdict for verdict in _open_contrasts(bundle, verdicts) if verdict.luck is not None]
     return min(held, key=lambda verdict: verdict.luck or 0.0, default=None)
+
+
+def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[ChangeLuck | None]:
+    """What each contrast comes to by its luck, as its row reads it; None where it holds none."""
+    held = {
+        (one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id): one
+        for family in bundle.multiple_comparisons.families
+        for one in family.comparisons
+    }
+    return [
+        comparison_change(bundle, one)
+        if (one := held.get((said.reading, said.name, said.variant_key, said.apparatus_class_id))) is not None
+        else None
+        for said in verdicts
+    ]
 
 
 def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
@@ -1195,15 +1223,9 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
         and verdict.outcome == "not_separated"
         and _is_cost(verdict.name, bundle)
         and verdict.luck is not None
-        and _says_a_way(verdict)
+        and luck_band(verdict.luck) != "chance"
         and not graded_contrast(bundle, verdict)
     ]
-
-
-def _says_a_way(verdict: Verdict) -> bool:
-    """Whether the verdict's words say which way its gap runs, rather than that there is no clear difference."""
-    # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
-    return not any(word in verdict.words for word in (NO_CLEAR_DIFFERENCE, UNDECIDED))
 
 
 def _undecided(
@@ -1211,13 +1233,20 @@ def _undecided(
 ) -> str:
     """What a line says where the strict test calls no reading, ``where`` naming the readings: the reading luck is least
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
-    holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
+    holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`).
+
+    What it says of every reading holds of each row: too few cases to tell only where every one says so, and no clear
+    difference only where none reads undecided or over too few."""
     least = _least_lucky(bundle, verdicts)
-    # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
-    if least is None or UNDECIDED in least.words:
-        return _left_undecided(bundle, arm) + where
-    if least.luck is not None and least.luck >= HALF_THE_TIME:
-        named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+    read = _changes(bundle, _open_contrasts(bundle, verdicts))
+    named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
+    if read and all(change is not None and change.too_few for change in read):
+        cases = max(change.cases or 0 for change in read if change is not None)
+        few = TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
+        return f"{few} {' or '.join(named)} from {control}{where}"
+    if least is None or (least.luck or 0.0) >= HALF_THE_TIME:
+        if least is None or any(change is None or change.undecided or change.too_few for change in read):
+            return _left_undecided(bundle, arm) + where
         if len(named) == 1:
             return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
         return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
