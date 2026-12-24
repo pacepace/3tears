@@ -103,6 +103,7 @@ from threetears.core.ddl.run_markers import record_table_reset, run_markers_inse
 from threetears.core.ddl.tenant_moves import moves_returned, note_moves
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.keyed._filters import binds_native_arrays
+from threetears.core.keyed.binding import binder_for
 from threetears.core.keyed.point import read_nearest, read_row
 from threetears.core.keyed.rows import KeyBatch
 from threetears.core.keyed.writes import delete_keyed, update_keyed
@@ -3310,10 +3311,15 @@ class SqlL3Backend:
         """
         epoch_column = quote_identifier(EPOCH_COLUMN)
         gone = quote_identifier(GONE_COLUMN)
+        # on the pool with no caller's connection, a request's bound one or not, each statement commits by itself.
+        # More than one is sent only for more than max_rows distinct keys: a key named twice is one key of a statement
+        in_parts = conn is None and len(columns[0]) > max_rows
+        if in_parts:
+            named = KeyBatch(tuple(schema.pk_columns), keys=list(columns), casts=tuple(casts))
+            in_parts = len(binder_for(self._pool, named).distinct(named)[0]) > max_rows
         # every row carries the delete's one stamp, and each statement says so
         with (
-            # on the pool with no caller's connection, a request's bound one or not
-            committing_in_parts("a bulk gone mark") if conn is None and len(columns[0]) > max_rows else nullcontext(),
+            committing_in_parts("a bulk gone mark") if in_parts else nullcontext(),
             stamping_write(_stamp_of(schema, epoch), table=schema.name),
         ):
             await update_keyed(

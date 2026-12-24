@@ -676,11 +676,11 @@ async def test_a_bulk_write_on_no_transaction_refused_part_way_is_run_once(write
     nothing landed once a statement of it committed: run again, a delete would answer without the rows its first run
     deleted, and a plain insert would meet its own. Of one statement, nothing landed, and the database's error says so."""
 
-    async def sent(pool: _RefusesStatement, max_rows: int) -> None:
+    async def sent(pool: _RefusesStatement, max_rows: int, second: str = "b") -> None:
         store = SqlL3Backend(pool)
         for schema in (_PLAIN, _STAMPED):
             store.register_schema(schema.name, schema)
-        keys = [["a"], ["b"]]
+        keys = [["a"], [second]]
 
         async def unit() -> None:
             if write == "upsert_many":
@@ -699,6 +699,10 @@ async def test_a_bulk_write_on_no_transaction_refused_part_way_is_run_once(write
     one = _RefusesStatement(at=1)
     await sent(one, 10)
     assert one.sent == 2, "one statement, nothing landed: run again"
+    if write == "mark_gone":
+        repeated = _RefusesStatement(at=1)
+        await sent(repeated, 1, second="a")
+        assert repeated.sent == 2, "a key named twice is one statement, however few keys one may name: run again"
 
 
 class _CuttingSqlitePool:
