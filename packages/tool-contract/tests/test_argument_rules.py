@@ -1,0 +1,127 @@
+"""a TearsTool's argument rules: run refuses a call that breaks one before the tool runs, and the schema says each."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+from threetears.tool_contract import (
+    MALFORMED_REQUEST,
+    TOOL_ERROR_PREFIX,
+    MCPToolDefinition,
+    TearsTool,
+    ToolResult,
+    argument_given,
+    at_least_one_of,
+    needs,
+    never_together,
+    with_argument_rules,
+)
+
+_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "a": {"type": "string", "description": "The a."},
+        "b": {"type": "string", "description": "The b."},
+        "c": {"type": "array", "items": {"type": "string"}},
+    },
+}
+
+
+class _Ruled(TearsTool):
+    """a tool with one rule of each kind, recording every call its body sees."""
+
+    argument_rules = (at_least_one_of("a", "b", "c"), never_together("a", "b"), needs("c", "a"))
+
+    def __init__(self) -> None:
+        self.calls: list[dict[str, Any]] = []
+
+    def mcp_name(self) -> str:
+        return "example.ruled"
+
+    def mcp_version(self) -> str:
+        return "1.0.0"
+
+    def mcp_schema(self) -> MCPToolDefinition:
+        return MCPToolDefinition(
+            name=self.mcp_name(),
+            version=self.mcp_version(),
+            description="a tool with argument rules",
+            input_schema=with_argument_rules(_SCHEMA, self.argument_rules),
+        )
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        self.calls.append(kwargs)
+        return ToolResult(success=True, content="ran")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "says"),
+    [
+        ({}, "none of a, b or c was given. Give at least one of a, b and c."),
+        ({"a": "  ", "b": "", "c": []}, "none of a, b or c was given"),
+        ({"a": "x", "b": "y"}, "a and b were given together. Give a or b, never both."),
+        ({"c": ["x"]}, "c was given without a. Give a with c."),
+        ({"c": '["x"]'}, "c was given without a."),
+    ],
+)
+async def test_a_call_that_breaks_a_rule_is_refused_before_the_tool_runs(arguments: dict[str, Any], says: str) -> None:
+    """Flips if run lets a call that breaks a rule reach execute, or refuses it without naming what to give."""
+    tool = _Ruled()
+    result = await tool.run(**arguments)
+    assert result.success is False
+    assert result.error_code == MALFORMED_REQUEST
+    assert result.content == result.error
+    assert result.content.startswith(f"{TOOL_ERROR_PREFIX} example.ruled: call refused, nothing ran: ")
+    assert says in result.content
+    assert tool.calls == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("arguments", [{"a": "x"}, {"b": "y"}, {"a": "x", "c": ["z"]}, {"b": "y", "a": None}])
+async def test_a_call_that_keeps_every_rule_runs(arguments: dict[str, Any]) -> None:
+    """Flips if a rule refuses a call it allows: the guard must let legitimate calls through."""
+    tool = _Ruled()
+    result = await tool.run(**arguments)
+    assert result.content == "ran"
+    assert tool.calls == [arguments]
+
+
+def test_every_rule_is_said_in_the_description_of_each_argument_it_is_on() -> None:
+    """Flips if the schema the model reads stops saying a rule the call boundary holds."""
+    properties = _Ruled().mcp_schema().input_schema["properties"]
+    assert properties["a"]["description"] == ("The a. Give at least one of a, b and c. Give a or b, never both.")
+    assert properties["b"]["description"] == "The b. Give at least one of a, b and c. Give a or b, never both."
+    assert properties["c"]["description"] == "Give at least one of a, b and c. Give a with c."
+
+
+def test_describing_the_rules_copies_the_schema_and_is_idempotent() -> None:
+    """Flips if the helper edits the tool's own schema in place, or says a rule twice when applied twice."""
+    rules = _Ruled.argument_rules
+    once = with_argument_rules(_SCHEMA, rules)
+    assert with_argument_rules(once, rules) == once
+    assert _SCHEMA["properties"]["a"]["description"] == "The a."
+    assert "description" not in _SCHEMA["properties"]["c"]
+
+
+def test_a_rule_over_an_undeclared_argument_is_refused() -> None:
+    """Flips if a rule naming an argument the schema lacks is accepted: it could never be given."""
+    with pytest.raises(ValueError, match="does not declare"):
+        with_argument_rules(_SCHEMA, [never_together("a", "z")])
+
+
+@pytest.mark.parametrize("fields", [("a",), ("a", "a")])
+def test_a_rule_is_over_two_distinct_arguments(fields: tuple[str, ...]) -> None:
+    """Flips if a rule over one argument is built: the schema's required says that."""
+    with pytest.raises(ValueError, match="two or more distinct"):
+        at_least_one_of(*fields)
+
+
+@pytest.mark.parametrize(
+    ("value", "given"),
+    [(None, False), ("", False), ("   ", False), ([], False), ({}, False), (0, True), (False, True), ("x", True)],
+)
+def test_what_counts_as_given(value: object, given: bool) -> None:
+    """Flips if a blank or empty value counts as given, or a falsy number or flag does not."""
+    assert argument_given(value) is given

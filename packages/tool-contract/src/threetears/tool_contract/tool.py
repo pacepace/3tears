@@ -11,10 +11,11 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from threetears.observe import contain, get_logger
 
+from threetears.tool_contract.argument_rules import ArgumentRule
 from threetears.tool_contract.coercion import normalize_kwargs
 
 if TYPE_CHECKING:
@@ -30,6 +31,7 @@ __all__ = [
     "MALFORMED_REQUEST",
     "PERMISSION_DENIED",
     "TOOL_AUTHORIZATION_UNAVAILABLE",
+    "TOOL_ERROR_PREFIX",
     "TOOL_NOT_READY",
     "TOOL_RESULT_ERROR_CODES",
     "MCPToolDefinition",
@@ -38,6 +40,9 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
+
+#: how the text of a failed call opens, so a reader of the text alone (a model, a transcript) knows it failed
+TOOL_ERROR_PREFIX: Final[str] = "[TOOL ERROR]"
 
 #: what the call changes was changed by someone else at the same moment -- the tool's write lost
 #: its compare-and-swap race past any bounded re-read and retry, and nothing was written. the caller
@@ -261,6 +266,12 @@ class TearsTool(ABC):
         (the default) keeps ``requires_confirmation`` exactly as before: ``True``
         means always ask the default approvers. A rule gates the tool whether or
         not ``requires_confirmation`` is set.
+    :cvar argument_rules: which arguments a call may give together, beyond the schema's ``required``: at least
+        one of some, never two together, one that needs another
+        (:mod:`threetears.tool_contract.argument_rules`). ``run`` refuses a call that breaks one before
+        ``execute`` runs, as ``MALFORMED_REQUEST`` naming the arguments to give, and ``mcp_schema`` passes its
+        schema through :func:`~threetears.tool_contract.argument_rules.with_argument_rules` so each argument's
+        description says the rule. Empty by default.
     """
 
     tool_eligible: bool = True
@@ -271,6 +282,7 @@ class TearsTool(ABC):
     face_rest: RestAffordance | None = None
     requires_confirmation: bool = False
     confirmation: ConfirmationRule | None = None
+    argument_rules: tuple[ArgumentRule, ...] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """enforce the run/execute contract at subclass-creation time.
@@ -299,13 +311,16 @@ class TearsTool(ABC):
             raise TypeError(msg)
 
     async def run(self, **kwargs: Any) -> ToolResult:
-        """normalize loose LLM-supplied kwargs then dispatch to subclass.
+        """normalize loose LLM-supplied kwargs, hold the argument rules, then dispatch to subclass.
 
         coerces wrong-shape object/array values (empty strings or
         JSON-encoded strings) toward their declared JSON schema
         types, then calls subclass ``execute`` with the normalized
         kwargs. if ``mcp_schema`` itself raises, falls back to the
-        original kwargs so coercion never breaks a tool.
+        original kwargs so coercion never breaks a tool. a call that
+        breaks one of :attr:`argument_rules` is refused here, before
+        ``execute`` runs: a failed result coded ``MALFORMED_REQUEST``
+        whose text names what to give.
 
         :param kwargs: raw tool input parameters
         :ptype kwargs: Any
@@ -327,6 +342,10 @@ class TearsTool(ABC):
                 extra={"tool_class": type(self).__name__},
             )
             normalized = kwargs
+        broken = [refusal for rule in self.argument_rules if (refusal := rule.refusal(normalized)) is not None]
+        if broken:
+            refused = f"{TOOL_ERROR_PREFIX} {self.mcp_name()}: call refused, nothing ran: {' '.join(broken)}"
+            return ToolResult(success=False, content=refused, error=refused, error_code=MALFORMED_REQUEST)
         return await self.execute(**normalized)
 
     @abstractmethod

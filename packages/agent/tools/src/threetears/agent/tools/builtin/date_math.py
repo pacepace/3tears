@@ -15,7 +15,13 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 
-from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
+from threetears.agent.tools.base_tool import (
+    MCPToolDefinition,
+    TearsTool,
+    ToolResult,
+    never_together,
+    with_argument_rules,
+)
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.builtin.time_words import Clock, ReadError, parse_date, read_zone, system_clock
 from threetears.agent.tools.call_scope import current_scope
@@ -134,8 +140,6 @@ def _date_math(
     """
     reads: list[str] = []
     try:
-        if add and until:
-            raise ReadError("pass add or until, not both: add counts from the date, until counts to another.")
         zone_name = (zone_text or "").strip() or person_zone
         zone = read_zone(zone_name) if zone_name else None
         today = clock().astimezone(zone.zone).date() if zone else clock().date()
@@ -209,6 +213,9 @@ class DateMathTool(TearsTool):
     :ptype clock: Clock | None
     """
 
+    # add counts from the date, until counts to another: one call asks one of them
+    argument_rules = (never_together("add", "until"),)
+
     _INPUT_SCHEMA: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -276,7 +283,7 @@ class DateMathTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="weekday of a date, a date plus or minus days, weeks, months or years, and days between dates",
-            input_schema=self._INPUT_SCHEMA,
+            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
         )
 
     def mcp_name(self) -> str:
