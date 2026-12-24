@@ -28,12 +28,15 @@ fact configured.
 
 from __future__ import annotations
 
+import json
+from collections.abc import Mapping
 from typing import Any
 
 from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
 
+from threetears.langgraph.message_text import message_text
 from threetears.langgraph.offload import (
     DEFAULT_OFFLOAD_THRESHOLD_CHARS,
     format_offload_handle,
@@ -65,14 +68,36 @@ def _tool_summary_from_artifact(artifact: Any) -> str | None:
     return None
 
 
+def _offload_payload(result: ToolMessage) -> str:
+    """the text an offload measures and stores for one tool result: all of it, never a repr.
+
+    a tool result is a string or a list of content blocks (an MCP tool answers with text and image
+    blocks). text alone, in a string or in text blocks, is its text, joined as
+    :func:`~threetears.langgraph.message_text.message_text` joins it. a list holding any other block
+    is its JSON: the threshold weighs every block, an image's data included, and the stored copy
+    gives every block back in a form a reader can parse, where ``str()`` gave a Python repr.
+
+    :param result: the tool's message
+    :ptype result: ToolMessage
+    :return: the content to measure against the threshold and hand the offloader
+    :rtype: str
+    """
+    content = result.content
+    if isinstance(content, str):
+        return content
+    if all(isinstance(block, str) or (isinstance(block, Mapping) and block.get("type") == "text") for block in content):
+        return message_text(result)
+    return json.dumps(content, ensure_ascii=False, default=str)
+
+
 async def _maybe_offload_result(
     configurable: dict[str, Any],
     tool_name: str,
     content: str,
     success: bool,
     tool_summary: str | None = None,
-) -> str:
-    """offload an oversized tool result, returning the model-visible text.
+) -> str | None:
+    """offload an oversized tool result, returning the model-visible text that replaces it.
 
     reads the optional :class:`~threetears.langgraph.offload.ToolResultOffloader`
     and the size threshold off ``configurable``. offload fires only when ALL hold:
@@ -81,17 +106,17 @@ async def _maybe_offload_result(
     threshold. on a returned :class:`~threetears.langgraph.offload.OffloadResult`
     the model sees ``"<summary>\\n\\n[ctx:<handle>]"``; otherwise (no offloader,
     under threshold, not success, a never-offload tool, declined, or a soft-failed
-    offload) the original ``content`` is returned unchanged.
+    offload) ``None``: the result stays as it was.
 
     SOFT-FAIL: an exception from ``offload(...)`` is logged with context and the
-    full ``content`` is returned -- a big message beats a dropped tool result.
+    result stays inline (``None``) -- a big message beats a dropped tool result.
     ``GraphBubbleUp`` propagates (it is a control-flow signal, not a storage error).
 
     :param configurable: the ``config["configurable"]`` dict for this run.
     :ptype configurable: dict[str, Any]
     :param tool_name: name of the tool whose result may be offloaded.
     :ptype tool_name: str
-    :param content: serialized tool-result content (already ``str()``-ed).
+    :param content: the tool result as :func:`_offload_payload` reads it.
     :ptype content: str
     :param success: whether the tool invocation succeeded; failures are never
         offloaded so the error text stays inline for the model.
@@ -101,9 +126,9 @@ async def _maybe_offload_result(
         prefers it) unless it meets the offload threshold or carries a ``[ctx:``
         token -- then it is dropped for the structural summary.
     :ptype tool_summary: str | None
-    :return: the content to place in the ``ToolMessage`` -- either the
-        ``summary + [ctx:<handle>]`` form or the original ``content``.
-    :rtype: str
+    :return: the ``summary + [ctx:<handle>]`` content to place in the ``ToolMessage``,
+        or ``None`` when the result is kept as it was.
+    :rtype: str | None
     """
     offloader = configurable.get("tool_result_offloader")
     threshold = int(
@@ -123,7 +148,7 @@ async def _maybe_offload_result(
     should_offload = (
         success and conversation_id is not None and not is_never_offload_tool(tool_name) and len(content) > threshold
     )
-    message_content = content
+    message_content: str | None = None
     # "is this result worth offloading" and "have we anywhere to put it" are two separate
     # questions, and the second is asked here rather than folded into `should_offload` so
     # that it narrows `offloader` at the branch that actually dereferences it. Buried in the
@@ -197,11 +222,11 @@ class ToolResultOffloadMiddleware(AgentMiddleware):
         message_content = await _maybe_offload_result(
             configurable,
             tool_name,
-            str(result.content),
+            _offload_payload(result),
             success,
             tool_summary,
         )
-        if message_content == result.content:
+        if message_content is None:
             return result
         # preserve artifact / status / tool_call_id / name; only the model-visible
         # content is swapped for the summary + recall handle.

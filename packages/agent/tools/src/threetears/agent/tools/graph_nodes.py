@@ -354,8 +354,10 @@ def create_context_save_node(
             if tool_name is None:
                 tool_name = "unnamed_tool"
 
-            raw = msg.content or ""
-            content: str = raw if isinstance(raw, str) else str(raw)
+            # What is kept here is text a reader searches and the prompt quotes, so a
+            # result of blocks keeps its text blocks. An image's data is no text to
+            # search, and str() of the list would store the list's Python repr.
+            content = message_text(msg)
             # The copy kept here is a window, and it says so first: the whole
             # result is chunked below, so the rest is found by searching those
             # rather than by asking the tool again. The descriptions are of the
