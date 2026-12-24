@@ -477,8 +477,8 @@ def test_a_page_of_several_aspects_opens_each_aspect_s_sentence_on_its_advice() 
 
     async def compared() -> tuple[Result, Result]:
         store = InMemoryDocumentStore()
-        easy = await _eval(_HALF, ahead, "billing", question=_QUESTION).run(store=store)
-        hard = await _eval(_HALF, ahead, "refunds", question=_QUESTION, undo="hard").run(store=store)
+        easy = await _eval(_HALF, ahead, "support", question=_QUESTION).run(store=store)
+        hard = await _eval(_HALF, ahead, "support", question=_QUESTION, undo="hard").run(store=store)
         return easy, hard
 
     easy, hard = asyncio.run(compared())
