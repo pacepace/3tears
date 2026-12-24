@@ -658,11 +658,16 @@ def _sizes(row: SettleRow) -> _Row:
     two_sided = row.cases_needed_two_sided_80
     return {
         "needed": size(two_sided if two_sided is not None else row.cases_needed_80),
-        # A row against a line has both sizes (one on its line, neither); a row between arms has its two-sided one.
+        # A row against a criterion's line has both sizes (one on its line, neither); a row between arms has its
+        # two-sided one, and so has a reading against a margin or a floor, which no page reads one-sided.
         "needed_one_sided": size(row.cases_needed_80)
-        if two_sided is not None or row.settles == "on_the_line"
+        if (two_sided is not None or row.settles == "on_the_line") and not row.against.startswith(_READ_TWO_SIDED)
         else TableCell(value=None),
     }
+
+
+#: How a settle row against a margin or a floor names its line: a reading's claim, read two-sided alone.
+_READ_TWO_SIDED = ("margin:", "floor:")
 
 
 def _levers(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
