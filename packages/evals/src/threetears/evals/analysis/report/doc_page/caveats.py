@@ -56,6 +56,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     MANY_ARMS,
     OBSERVED_NAMES,
     ONLY_ON,
+    REMARKS_JOIN,
     SHORT_RUNS,
     SMALL_COUNTS,
     TANGLED,
@@ -77,6 +78,7 @@ __all__ = [
     "code_condition",
     "condition_clause",
     "page_order",
+    "reads_as_condition",
     "says_nothing",
 ]
 
@@ -96,7 +98,17 @@ _REVERSES, _DECIDES, _REST, _CHECKED = range(4)
 _LEADS = 2
 
 #: What a writer may open a condition on, which the page's own words say already.
-_CONDITION_OPENING = re.compile(r"^(?:only\s+)?if\s+", re.IGNORECASE)
+_CONDITION_OPENING = re.compile(r"^(?:material\s+)?(?:only\s+)?if\b,?\s*", re.IGNORECASE)
+
+#: How a text opens that finishes no "if": it says what the caveat bears on ("only for the lean", "material to any
+#: call"), or states a fact in a sentence of its own ("Every gate but latency is judged").
+_REMARK_OPENING = re.compile(
+    r"^(?:(?i:material\b|only\s+(?:at|for|in|on|to|when|where|with)\b|when(?:ever)?\b|where(?:ver)?\b|(?:the\s+)?high\s+applies\b)"
+    r"|(?:All|Each|Every|No|None|Nothing)\b)"
+)
+
+#: The words a clause opens on in lower case, since the page writes what stands before them.
+_CLAUSE_OPENERS = frozenset(("A", "An", "Another", "Any", "It", "One", "Our", "People", "Some", "That", "The", "This"))
 
 
 @dataclass(frozen=True)
@@ -141,15 +153,29 @@ _KIND_ORDER: Mapping[str, int] = {
 
 
 def condition_clause(text: str) -> str:
-    """A caveat's condition as the clause that finishes ``which matters if``: with no opening ``if`` or ``only if`` and
-    no full stop, which the page's sentence writes.
+    """A caveat's condition as the clause that finishes ``which matters if``: with no opening ``if``, ``only if`` or
+    ``material if`` and no full stop, which the page's sentence writes. A text that finishes none
+    (:func:`reads_as_condition`) is as it stands, with no full stop.
 
     :param text: The condition, its figure keys written out.
     :return: The clause.
     """
     clause = " ".join(text.split())
     opening = _CONDITION_OPENING.match(clause)
-    return (clause[opening.end() :] if opening else clause).rstrip(".")
+    said = (clause[opening.end() :] if opening else clause).rstrip(".")
+    return said[:1].lower() + said[1:] if said.partition(" ")[0] in _CLAUSE_OPENERS else said
+
+
+def reads_as_condition(text: str) -> bool:
+    """Whether a caveat's condition finishes ``which matters if``. A document stored before that sentence was the page's
+    could write a remark there, saying what the caveat bears on (``Only for the lean, whose range reaches the gate.``);
+    after an "if" that says nothing.
+
+    :param text: The condition, as written or with its figure keys written out.
+    :return: Whether it does.
+    """
+    said = " ".join(text.split())
+    return _CONDITION_OPENING.match(said) is not None or _REMARK_OPENING.match(said) is None
 
 
 # --- the order -----------------------------------------------------------------------------------------------------
@@ -442,5 +468,7 @@ def caveat_line(label: str, conditions: Sequence[str]) -> DocCaveatLine:
     :param conditions: Its conditions, their keys written out, one per caveat it says.
     :return: The line.
     """
-    clauses = dict.fromkeys(clause for clause in map(condition_clause, conditions) if clause)
-    return DocCaveatLine(label=label, text=CONDITIONS_JOIN.join(clauses), checked=False)
+    clauses = {one: reads_as_condition(one) for one in dict.fromkeys(conditions)}
+    text = dict.fromkeys(clause for one, reads in clauses.items() if reads and (clause := condition_clause(one)))
+    remarks = dict.fromkeys(label_case(condition_clause(one)) for one, reads in clauses.items() if not reads)
+    return DocCaveatLine(label=label, text=CONDITIONS_JOIN.join(text), remark=REMARKS_JOIN.join(remarks), checked=False)

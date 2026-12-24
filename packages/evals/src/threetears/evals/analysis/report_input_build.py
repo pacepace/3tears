@@ -590,7 +590,11 @@ class _Builder:
                 aspects=list(check.aspects),
                 arms={
                     self.arm(key): AlsoGradedArm(
-                        passed=arm.passed, graded=arm.graded, rate=arm.rate, missing=list(arm.missing)
+                        passed=arm.passed,
+                        graded=arm.graded,
+                        rate=arm.rate,
+                        missing=list(arm.missing),
+                        apart=list(arm.apart),
                     )
                     for key, arm in check.arms.items()
                 },

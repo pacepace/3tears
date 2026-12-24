@@ -702,6 +702,7 @@ def _closed_vocabularies() -> dict[str, frozenset[Any]]:
         "MembershipChange.change": frozenset({"joined", "left"}),
         "Aspect.undo": frozenset({"hard"}),
         "Aspect.undo_ignored": frozenset({"easy"}),
+        "CodeSince.state": frozenset({"changed", "not_known"}),
         "ReferenceKey.type": frozenset({"entity_set"}),
         "EvidenceProvenance": values(models.EvidenceProvenance),
         "GradedClaim.scope": frozenset({"world", "session"}),

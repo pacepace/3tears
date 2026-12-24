@@ -19,7 +19,8 @@ Each eval runs into its default store (`.evals/evals.sqlite` under the directory
 the eval), prints its result quietly (`--verbose` prints it whole), and writes its report to `.evals/reports/<name>/`.
 The exit code is the worst of the evals' (the [table below](#exit-codes)): `4` when a comparison's gate failed or one
 arm missed a bar registered for it, so a CI step that runs an eval file fails on a regression, a breach, a guardrail
-not shown held, or a missed bar. Any other first
+not shown held, or a missed bar, or because the code changed since the cases it reads ran ([`gate`](#gate)). Any other
+first
 argument is a host command ([below](#the-host-commands)).
 
 ## Keep your runs, and read them back
@@ -233,6 +234,17 @@ passed. To require every arm be shown improved or equivalent,
 add `not-separated,untested`. `--reading` gates only the readings it names. A campaign with no verdict at all
 (no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same.
 
+**Results about code that has changed since never pass.** A comparison run again under its name reads the cases it ran
+as they ran ([what starts a new one](ladder.md#rung-3a-two-prompts-compared)). Where a runner's or a grader's code is
+known to have changed after those cases ran, the gate fails and exits `4`, whatever the verdicts are and whatever
+`--fail-on` names, and leads with what changed: the results are about the code as it was. Give the eval a new `name=` to
+test the code as it is; in CI, a store that starts empty on each build does the same. Every door agrees:
+`Result.gate()`, `Result.exit_code()`, an eval file's exit, and `gate` over the campaign that run filed. In code,
+`Result.code_since` says which it is (`state` is `changed` or `not_known`), and `gate_verdicts()` takes a stored
+campaign's as `code_since=campaign.code_since`. Where it is only not known (a comparison stored by an earlier version),
+the verdicts decide as they do otherwise, and the gate prints `not known:` and whose code. A change the package cannot
+see, to another module or to a file the code opens, is not in this: name the eval by its version where that is a risk.
+
 ## Exit codes
 
 | Code | Name | Meaning |
@@ -241,7 +253,7 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 | `1` | `EXIT_RUN_DID_NOT_COMPLETE` | a launched run did not complete; from an eval file, also an eval with an arm that had no answer graded (its runner raised on every case, or every trial was lost), whether or not another arm answered |
 | `2` | `EXIT_REFUSED` | refused: a host that cannot be loaded, a template that is not there, a launch the engine refuses, a malformed command line |
 | `3` | `EXIT_FAILED` | failed on an error nothing anticipated — a host factory, launcher or host command raising — with its traceback on stderr |
-| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names; from an eval file, a comparison's gate failed or one arm missed a bar registered for it |
+| `4` | `EXIT_GATE_FAILED` | `gate` read an outcome `--fail-on` names; from an eval file, a comparison's gate failed or one arm missed a bar registered for it; from either, the code tested is known to have changed since its cases ran |
 
 The names are in `threetears.evals.quick`.
 

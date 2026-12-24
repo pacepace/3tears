@@ -3263,8 +3263,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Every capability_gap call an analyst or editor made (missing: a capability no tool gave; suspect: a "
                 "result that looked wrong, with the keys and calls that reproduce it), and code's notices from report "
-                "writes (unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 or "
-                "1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
+                "writes (suspect: an analyst tool whose own code broke on a call, or an internal id code printed on a "
+                "stored page; unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 "
+                "or 1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
                 "engine mints and the figure keys it names set aside, and no model reads them. Groups rank suspect "
                 "first, then those a must_fix finding is about (a gap touching a claim it names), then the rest; "
                 "within each, the larger count, then the later last seen. Each group carries a title and a body to "

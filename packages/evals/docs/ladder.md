@@ -375,21 +375,24 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
   later, so stopping when it first decides keeps the error it states.
 - **What starts a new comparison.** Edit a `Model.prompt` arm (its prompt, system message, answer schema, model or
   settings), or change an arm's name or levers, the control, a grader's name or what it declares (its range, direction,
-  margin or guard), a judge's model, its settings or criteria, the question or its margin, or the repeats, or edit, move
+  margin or guard), a judge's model, its settings, its criteria or its `case_material`, the question or its margin, or the repeats, or edit, move
   or remove an invoice already run, and every case runs again as a new comparison; the print names what changed
   (`A new comparison: v2's prompt changed ...`). So does a `Log` whose outputs for the cases already graded changed.
 - **Why an edit runs the control again too.** You edited v2 after reading v1's answers. If v2 looked better by luck, an
   edit no better than it looks better against the same stored answers far more often than against new ones.
 - **What does not.** A plain function's code is not all it depends on, so an edit to one, a runner's or a grader's, does
-  not start a new comparison by itself. Where the edit is in the function, or in a constant or helper of its own file
-  that it uses, the print and the page open with it (`v2's code (PROMPT) changed after these 24 cases ran ...`): the
-  figures below that line are about the code as it was, or about both together once cases are added. Give the eval a new
-  `name=` (or another scope or store) to test the edit. An edit to another module's code, or to a file the function
-  opens, is not noticed; a comment or a reformatting is no edit. Build an arm with `Model.prompt` and none of this is
+  not start a new comparison by itself. Where the edit is in the function, in a constant or helper of its own file that
+  it uses, or in a text written in the call that built it, the print and the page open with it (`v2's code (PROMPT)
+  changed after these 24 cases ran ...`): the figures under that line are about the code as it was, or about both
+  together once cases are added. **No gate passes on them**: `result.gate()`, an eval file and
+  `python -m threetears.evals gate` all fail and exit 4, leading with the same line ([Serving](serving.md#gate)). Give
+  the eval a new `name=` (or another scope or store) to test the edit. A tool added or removed is a change too. An edit
+  to another module's code, or to a file the function opens, is not noticed, nor is a value worked out as the program
+  runs (a key, a date); a comment or a reformatting is no edit. Build an arm with `Model.prompt` and none of this is
   yours to remember.
 - **A comparison stored by an earlier version** recorded none of this, which is neither "changed" nor "the same": a
   `Model.prompt` arm, a log or a judge starts a new comparison once, and a function's continues, its print opening
-  with what is not known.
+  with what is not known; its verdicts still decide its gate, which prints that it is not known.
 - **A store kept in memory** (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison,
   and the line under the first line says so in place of the one above.
 - **A run that stopped.** A run stopped by its cost cap, a replay miss or an interrupt is kept as it ran: every answer
@@ -517,7 +520,8 @@ if __name__ == "__main__":
 
 - **`result.write("report")`** writes the report for a reviewer (`report.html`, `report.md`, `campaign.json`,
   `bundle-<aspect>.json`) under the directory it names.
-- **`result.gate()`** fails a CI step on a regression, strong evidence of one, a breach, or a guardrail not shown held.
+- **`result.gate()`** fails a CI step on a regression, strong evidence of one, a breach, or a guardrail not shown held,
+  and whenever a function it ran is known to have changed since the cases it reads ran.
   Here the guardrail is
   undecided, so `cd examples/3-invoices && python ci.py` exits 4. `python -m threetears.evals gate` is the same gate
   over a stored campaign ([Serving](serving.md#gate)).

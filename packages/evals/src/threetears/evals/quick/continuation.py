@@ -61,8 +61,11 @@ against a control run afresh (2.8% against 0.09%, 24 cases at three repeats), be
 is still in it. And the bet's error is stated over an order fixed before any answer of either side was seen.
 
 **What cannot be known is said, never assumed.** A plain function's code is not all it depends on, so a change to it
-does not start a new comparison by itself: the comparison continues, and :func:`changed_since_sentence` opens its print
-and its page with what changed, how many cases ran before, and how to run it afresh. A record that is missing is neither
+does not start a new comparison by itself: the comparison continues, and :func:`code_since` opens its print and its
+page with what changed, how many cases ran before, and how to run it afresh, and no gate over it passes. What grades the
+answers is compared both ways, so a tool or a grader's function added or taken away is a change as an edited one is.
+What a judge is shown (its ``case_material``) decides its verdicts as its rubric does, so an edit to it, or giving or
+removing it, starts a new comparison. A record that is missing is neither
 "changed" nor "the same". A run stored before runs recorded their arms never joins a ``Model.prompt`` arm or a log, whose
 content is now known and was not then (:func:`_unrecorded_sentence`), as a run that froze no template digest joins no
 cell; for a function, whose code is only ever partly known, the comparison continues and opens by saying it is not known.
@@ -80,6 +83,7 @@ from threetears.evals.analysis.bundle.comparisons import redrawn_sentence
 from threetears.evals.analysis.bundle.trials import RedrawnCells
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
 from threetears.evals.analysis.campaigns import list_campaigns
+from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER, QUICK_PATH_KINDS
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.kernel.result_condition import runs_again
@@ -391,8 +395,8 @@ def runners_changed(
     graded_by: Mapping[str, Mapping[str, Any]],
 ) -> str | None:
     """Why ``earlier`` is not continued where the package holds what an arm is: an arm that sends something else now, or
-    whose logged outputs moved, a judge whose model or settings did, or one of them whose earlier runs recorded nothing;
-    ``None`` where each is the one that ran, and for a function's code, which :func:`changed_since_sentence` says.
+    whose logged outputs moved, a judge whose model or settings did, or what it is shown, or one of them whose earlier runs
+    recorded nothing; ``None`` where each is the one that ran, and for a function's code, which :func:`code_since` says.
 
     :param earlier: The comparison.
     :param now: Each arm, by how it was launched: its name for a reader, and what it is now, as each of its earlier runs
@@ -406,39 +410,58 @@ def runners_changed(
         (name, None if stored is None else stored["runner"], record)
         for key, (name, records) in now.items()
         for stored, record in zip(earlier.arms[key].ran, records, strict=True)
-    ] + [
-        (name, None if stored is None else stored["graded_by"].get(name), record)
-        for name, record in graded_by.items()
-        for stored in earlier.arms[earlier.control].ran
     ]
+    came_or_went: list[str] = []
+    for stored in earlier.arms[earlier.control].ran:
+        if stored is None:
+            ran += [(name, None, record) for name, record in graded_by.items()]
+            continue
+        for name in dict.fromkeys([*graded_by, *stored["graded_by"]]):
+            then, record = stored["graded_by"].get(name), graded_by.get(name)
+            if then is not None and record is not None:
+                ran.append((name, then, record))
+            elif "shown" in (held := then or record or {}):
+                came_or_went.append(f"{name} was {'added' if then is None else 'removed'}")
+            elif "asked" in held:
+                came_or_went.append(f"whether {name}'s client states what it asks changed")
     for name, then, record in ran:
         if then is None:
-            if "code" not in record:
+            if "code" not in record and "shown" not in record:
                 unrecorded.append(name)
         elif (what := what_moved(then, record)) is not None:
             moved.append(f"{name}'s {what}")
-    if moved:
-        return new_comparison_sentence(f"{listed(list(dict.fromkeys(moved)))} changed")
+    if moved or came_or_went:
+        edited = [f"{listed(list(dict.fromkeys(moved)))} changed"] if moved else []
+        return new_comparison_sentence(listed([*edited, *dict.fromkeys(came_or_went)]))
     return _unrecorded_sentence(list(dict.fromkeys(unrecorded))) if unrecorded else None
 
 
-def changed_since_sentence(
+def _code_of(record: Mapping[str, Any]) -> tuple[Mapping[str, str] | None, bool]:
+    """A function's code as a run recorded it, a grader's or what writes what a judge is shown, ``None`` where it could
+    not be read; and whether the record is of a function's code at all."""
+    kept = next((part for part in ("code", "shown") if part in record), None)
+    return (None, False) if kept is None else (record[kept], True)
+
+
+def code_since(
     earlier: EarlierComparison,
     runners: Mapping[tuple[str | None, str, str], tuple[str, Mapping[str, Any]]],
     graded_by: Mapping[str, Mapping[str, Any]],
     n_cases: int,
-) -> str | None:
-    """What opens a continued comparison's print and page where a function's code is not the code its earlier cases ran
-    on, or that is not known; ``None`` where every piece the package can read is as it was. The one owner of the sentence.
+) -> CodeSince | None:
+    """What is known of the code a continued comparison's earlier cases ran on, and what opens its print and page, and
+    leads its gate, of it: known to have changed, or not known; ``None`` where every piece the package can read is as it
+    was. A function that came to grade the answers, or no longer does, is a change. The one owner of the sentence.
 
     :param earlier: The comparison continued.
     :param runners: Each arm, by how it was launched: its name for a reader, and its record now.
     :param graded_by: What else the answers come through now, by what a reader calls it (``the grader right``).
     :param n_cases: How many cases the comparison holds now.
-    :return: The sentence, or ``None``.
+    :return: What is known, with its sentence, or ``None``.
     """
     unrun = set(earlier.unrun)
     moved: dict[str, dict[str, None]] = {}
+    came_or_went: dict[str, None] = {}
     unknown: dict[str, None] = {}
     before: set[str] = set()
     # Each arm's runner, then what graded them all, which every arm's run of a launch records alike.
@@ -448,35 +471,42 @@ def changed_since_sentence(
         for stored, cases in zip(arm.ran, arm.cases, strict=True):
             if not (ran := set(cases) - unrun):
                 continue
-            for whose, record in functions.items():
-                if "code" not in record:
+            recorded: Mapping[str, Mapping[str, Any]] | None = None
+            if stored is not None:
+                recorded = stored[part] if part == "graded_by" else dict.fromkeys(functions, stored[part])
+            for whose in dict.fromkeys([*functions, *(recorded or {})]):
+                if recorded is not None and (whose not in recorded or whose not in functions):
+                    came_or_went[f"{whose} was {'removed' if whose in recorded else 'added'}"] = None
+                    before |= ran
                     continue
-                code = record["code"]
-                then = {} if stored is None else stored[part] if part == "runner" else stored[part].get(whose, {})
-                was = then.get("code")
+                code, known = _code_of(functions[whose])
+                if not known:
+                    continue
+                was = None if recorded is None else _code_of(recorded[whose])[0]
                 if was is None or code is None:
                     unknown[whose] = None
                 elif pieces := pieces_moved(was, code):
                     moved.setdefault(whose, {}).update(dict.fromkeys(pieces))
                     before |= ran
-    if moved:
-        said = listed(
-            [
-                f"{whose}'s code" + (f" ({', '.join(named)})" if (named := [p for p in pieces if p != ITSELF]) else "")
-                for whose, pieces in moved.items()
-            ]
-        )
+    if moved or came_or_went:
+        edited = [
+            f"{whose}'s code" + (f" ({', '.join(named)})" if (named := [p for p in pieces if p != ITSELF]) else "")
+            for whose, pieces in moved.items()
+        ]
+        said = listed([*([f"{listed(edited)} changed"] if edited else []), *came_or_went])
         which = f"these {len(before)} cases" if len(before) == n_cases else f"{len(before)} of these {n_cases} cases"
         as_it_was = "as it was" if len(before) == n_cases else "as it was and as it is now, together"
-        return (
-            f"{said} changed after {which} ran, and they were not run or graded again: the advice and every figure below "
-            f"are about the code {as_it_was}. To test it as it is now, give the eval a new name (name=)."
+        return CodeSince(
+            state="changed",
+            said=f"{said} after {which} ran, and they were not run or graded again: the advice and every figure here are "
+            f"about the code {as_it_was}. To test it as it is now, give the eval a new name (name=).",
         )
     if unknown:
-        return (
-            f"Whether the code of {listed(list(unknown))} changed since these cases ran is not known: it was not recorded "
-            "then, or cannot be read now. If you edited it, the advice and figures below are about the code as it was: to "
-            "test it as it is now, give the eval a new name (name=)."
+        return CodeSince(
+            state="not_known",
+            said=f"Whether the code of {listed(list(unknown))} changed since these cases ran is not known: it was not "
+            "recorded then, or cannot be read now. If you edited it, the advice and figures here are about the code as it "
+            "was: to test it as it is now, give the eval a new name (name=).",
         )
     return None
 
@@ -486,7 +516,7 @@ __all__ = [
     "UNKEPT_SENTENCE",
     "EarlierComparison",
     "canonical_json",
-    "changed_since_sentence",
+    "code_since",
     "continued_sentence",
     "design_facts",
     "earlier_comparison",

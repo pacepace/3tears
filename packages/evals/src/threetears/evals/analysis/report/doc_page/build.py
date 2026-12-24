@@ -575,8 +575,9 @@ def _strip(
 
 def _condition(doc: ReportDoc, confidence: DocConfidence, leads: Sequence[RankedCaveat]) -> tuple[str, DocConfidence]:
     """What would make the first caveat that could reverse the call do so, in the document's words, and the confidence
-    with it said there and not again beside the caveat. Empty where the document gives none, since code's own condition says
-    what a kind of caveat is, never what would move this call."""
+    with it said there and not again beside the caveat. One whose words finish no "if" keeps them, and the next is read.
+    Empty where the document gives none, since code's own condition says what a kind of caveat is, never what would move
+    this call."""
     stated = {caveat.id for caveat in doc.confidence.caveats if caveat.material_if is not None}
     for place, (ranked, line) in enumerate(zip(leads, confidence.leads, strict=True)):
         if ranked.could_reverse and stated & set(ranked.ids) and line.text and not line.checked:

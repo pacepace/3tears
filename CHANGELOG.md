@@ -73,12 +73,27 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
 - Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
   it is read on (#1126).
+- **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is known
+  to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name. Where
+  that was not recorded, the verdicts decide and the gate prints `not known:`.
+- A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
+  comparison, as editing its rubric does. Only what is written in a file counts as code: a value a process holds is never
+  called changed code, a text bound to a credential's name is in no digest, and source that cannot be read stops no run.
+- A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
+- A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
   were shared and asked for far more (1,173 where 376 would do).
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
   a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
   another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
   one or leans to one, and only there must a report list it.
+- "What would change this" takes a stored condition only where it finishes an "if". One that says what its caveat bears on
+  ("Only for the low-reasoning alternative") stays beside the caveat as a sentence of its own, the next is read, and the
+  editor is told of one in a new report.
+- "What switching costs" names the tests whose cost gap is not clear. It no longer says "depending on the test" of gaps
+  that are alike, or "about under $0.01".
+- On a phone, a judged measure's figure is named where several candidates are compared.
+- A check an aspect graded on an arm whose results are kept apart there says so, where it said "not graded".
 
 ### evals: a report is not made a draft by its editor's change of mind (#1675)
 

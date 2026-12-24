@@ -54,6 +54,7 @@ from typing import Any, cast
 from pydantic import BaseModel, JsonValue
 
 from threetears.evals.kernel.offload import drain_then_cut, run_blocking, wait_through_cancellation
+from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.candidate_kind import CALLABLE_KIND, JUDGED_CALLABLE_KIND
 from threetears.evals.kernel.scoring import measure_catalog_of
 from threetears.evals.kernel.result_condition import PROGRAMMING_ERRORS
@@ -162,7 +163,7 @@ from threetears.evals.quick.answer import Answer, Document, unwrap_answer
 from threetears.evals.quick.continuation import (
     EarlierComparison,
     canonical_json,
-    changed_since_sentence,
+    code_since,
     continued_sentence,
     launched_as,
     new_comparison_sentence,
@@ -178,7 +179,7 @@ from threetears.evals.quick.levers import CallableLevers, levers_model
 from threetears.evals.quick.logged import Log
 from threetears.evals.quick.measures import Measure
 from threetears.evals.quick.graders import UNUSABLE_ANSWER, carries_field, declares_a_check, predicted_label
-from threetears.evals.quick.ran import ran_payload, asked_of, log_record, record_of
+from threetears.evals.quick.ran import asked_of, log_record, ran_payload, record_of, shown_record
 from threetears.evals.quick.tools import CellTools, Tool, ToolRecording, ToolUsingCandidate
 from threetears.evals.quick.world import (
     World,
@@ -1669,11 +1670,14 @@ def _what_runs(
     here), and of everything else its answers come through, by what a reader calls it: each function that grades them,
     the model a judge or a claims grader asks and the functions it reads a case by, and a world's tools. A field grader
     is this package's own, and a judge's client that states nothing of what it asks is left out. Reads source files."""
+    shown = (
+        {}
+        if judge is None or judge.case_material is None
+        else {"the judge's case_material": shown_record(judge.case_material)}
+    )
     functions: dict[str, object] = {
         f"the grader {_scorer_name(scorer)}": scorer for scorer in scorers if _scorer_name(scorer) not in fields
     }
-    if judge is not None and judge.case_material is not None:
-        functions["the judge's case_material"] = judge.case_material
     functions |= {} if claims is None else claims.functions
     for name, client in (
         ("the judge", None if judge is None else judge.client),
@@ -1682,7 +1686,8 @@ def _what_runs(
         functions |= {} if asked_of(client) is None else {name: client}
     functions |= {} if world is None else {f"the tool {name}": act for name, act in world.functions.items()}
     return [{} if isinstance(arm.candidate, Log) else record_of(arm.candidate) for arm in arms], {
-        name: record_of(function) for name, function in functions.items()
+        **shown,
+        **{name: record_of(function) for name, function in functions.items()},
     }
 
 
@@ -2477,8 +2482,8 @@ class Launched:
     :ivar continued: Whether it continued an earlier comparison.
     :ivar said: The sentence saying how the comparison ran (:func:`~threetears.evals.quick.continuation.continued_sentence`
         or :func:`~threetears.evals.quick.continuation.new_comparison_sentence`); ``None`` with no earlier comparison.
-    :ivar changed_since: What opens its print and its page where a runner's or a grader's code changed since cases it
-        reads ran, or that is not known (:func:`~threetears.evals.quick.continuation.changed_since_sentence`).
+    :ivar code_since: What is known of the code its earlier cases ran on, where a runner's or a grader's changed since or
+        that is not known (:func:`~threetears.evals.quick.continuation.code_since`): what opens its print and its page.
     :ivar cancelled: Whether the call was cancelled while its runs ran: its runs are settled cancelled, every result
         they recorded kept, and it is handed to the caller's ``on_cancel`` to file before the cancel goes on.
     """
@@ -2488,7 +2493,7 @@ class Launched:
     launched: list[str]
     continued: bool = False
     said: str | None = None
-    changed_since: str | None = None
+    code_since: CodeSince | None = None
     cancelled: bool = False
 
 
@@ -2741,7 +2746,7 @@ async def launch_arms(
         candidate = arms[index].candidate
         return log_record(logged[id(candidate)], case_names, k) if isinstance(candidate, Log) else runners[index]
 
-    changed_since: str | None = None
+    since: CodeSince | None = None
     if earlier is not None:
         stored = await run_blocking(host.blocking_executor, host.storage.load_template, earlier.template_id, scope_id)
         changed = (
@@ -2799,7 +2804,7 @@ async def launch_arms(
         elif changed is not None or stored is None:
             said = new_comparison_sentence(changed or "the case set it ran is no longer stored")
         else:
-            changed_since = changed_since_sentence(
+            since = code_since(
                 earlier,
                 {key: (called[index], runners[index]) for index, key in enumerate(keys)},
                 came_through,
@@ -3013,7 +3018,7 @@ async def launch_arms(
             run_ids=read_runs,
             launched=[run.id for run in runs],
             continued=continuing,
-            changed_since=changed_since if continuing else None,
+            code_since=since if continuing else None,
             cancelled=cancelled,
             said=(
                 continued_sentence(

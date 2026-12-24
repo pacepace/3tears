@@ -1003,7 +1003,12 @@ def _also_graded(report_input: ReportInput, look: PageLook, forms: PageForms) ->
         }
         for arm, held in check.arms.items():
             row[f"arm:{arm}"] = also_graded_cell(
-                held.passed, held.graded, held.rate, [names[aspect] for aspect in held.missing], forms=forms
+                held.passed,
+                held.graded,
+                held.rate,
+                [names[aspect] for aspect in held.missing],
+                apart=[names[aspect] for aspect in held.apart],
+                forms=forms,
             )
         rows.append(row)
     arms = [column for column in _arm_columns(report_input, look) if any(column.key in row for row in rows)]

@@ -51,6 +51,7 @@ from threetears.evals.analysis.report.keys.resolve import format_figure, held_fi
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.appendix_words import (
     ALSO_GRADED_COUNT,
+    ALSO_GRADED_APART,
     ALSO_GRADED_MISSING,
     MODEL_HEADER,
     NOT_STATED,
@@ -84,6 +85,7 @@ from threetears.evals.analysis.report.parts.words import (
     PRICED_HEADER,
     RECOMMENDED_MARK,
     SHARED_CASES,
+    cases_counted,
     UPLIFT_NOT_COMPARABLE,
 )
 from threetears.evals.analysis.report_input import Arm, Aspect, Pricing, ReportInput
@@ -249,8 +251,8 @@ def _cost_cell(
             if contrast is not None and contrast_levels(report_input, contrast) is not None:
                 # The column prints each arm's own cost, so an uplift read over other cases says which.
                 shared = contrast.baseline_n_cases
-                over = SHARED_CASES.format(cases=forms.count(shared).text if shared is not None else "")
-                said += " " + " ".join(over.split())
+                counted = forms.count(shared).text if shared is not None else ""
+                said += " " + SHARED_CASES.format(cases=cases_counted(shared, counted))
             marks.append(said)
     if share is not None:
         marks.append(share)
@@ -338,7 +340,7 @@ def pass_rate_cell(report_input: ReportInput, arm: str, aspect: str | None = Non
 
 
 def also_graded_cell(
-    passed: int, graded: int, rate: float | None, missing: Sequence[str], *, forms: PageForms
+    passed: int, graded: int, rate: float | None, missing: Sequence[str], *, apart: Sequence[str] = (), forms: PageForms
 ) -> TableCell:
     """How often an arm held a check no pass is made of, as the Also graded table of a written page and a code page state
     it: its rate with its count beside it, or, where the check graded it on some of the row's aspects only, the count
@@ -346,14 +348,18 @@ def also_graded_cell(
 
     :param passed: The trials that held it.
     :param graded: The trials it graded.
-    :param rate: The aspects' shares averaged, 0 to 1; None where ``missing`` names any.
+    :param rate: The aspects' shares averaged, 0 to 1; None where ``missing`` or ``apart`` names any.
     :param missing: The aspects it did not grade the arm on, by the names the page gives them.
+    :param apart: The aspects it graded the arm on whose results are kept apart, named alike.
     :param forms: The page's forms.
     :return: The cell.
     """
     counted = ALSO_GRADED_COUNT.format(passed=forms.count(passed).text, graded=forms.count(graded).text)
     if rate is None:
-        return TableCell(value=counted, flag=ALSO_GRADED_MISSING.format(places=listed(missing)))
+        said = ((ALSO_GRADED_MISSING, missing), (ALSO_GRADED_APART, apart))
+        return TableCell(
+            value=counted, flag="; ".join(words.format(places=listed(places)) for words, places in said if places)
+        )
     return TableCell(value=forms.share(rate).text, flag=counted)
 
 

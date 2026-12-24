@@ -9,7 +9,9 @@ prompts' answers were pooled. Held here:
 - where it cannot know (a plain function), a change it can see opens the print and both pages, and one it cannot is not
   claimed either way;
 - nothing is said where nothing changed: a comment, a reformatting, a counter a runner keeps;
-- a comparison stored before runs recorded their arms is read as neither changed nor the same.
+- a comparison stored before runs recorded their arms is read as neither changed nor the same;
+- no gate passes on results about code that changed since, through any door, and one that cannot know says so;
+- nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested.
 """
 
 from __future__ import annotations
@@ -27,11 +29,14 @@ import pytest
 from pydantic import BaseModel
 
 from packages.evals.tests.off_loop import off_loop
-from threetears.evals import Eval, Judge, Log, Result
+from threetears.evals import Eval, Judge, Log, Result, World
 from threetears.evals.analysis import campaign_report_html
 from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.providers import Model
-from threetears.evals.quick.ran import ITSELF, record_of
+from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, run_cli
+from threetears.evals.quick.files import main
+from threetears.evals.quick.ran import ITSELF, pieces_moved, record_of
+from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.run import list_runs
 from threetears.evals.storage import InMemoryDocumentStore
 
@@ -258,7 +263,7 @@ async def test_a_function_whose_code_changed_opens_the_print_and_the_pages_with_
     again = await _run(store, {"v1": steady, "v2": after.answer}, after.right, CASES[:4])
     line = (
         f"{said} changed after these 4 cases ran, and they were not run or graded again: the advice and every figure "
-        "below are about the code as it was. To test it as it is now, give the eval a new name (name=)."
+        "here are about the code as it was. To test it as it is now, give the eval a new name (name=)."
     )
     assert again.changed_since == line
     assert str(again).splitlines()[0] == f"edits: {line}"
@@ -333,10 +338,15 @@ def test_a_functions_code_is_read_as_far_as_it_was_built() -> None:
 
 def test_what_a_model_was_asked_never_records_a_credential_its_address_carries() -> None:
     # prawduct:allow prawduct/credential-shape -- made-up credentials on a reserved example host; the test asserts none is recorded
-    held = Model("a-model", base_url="https://user:hunter2@llm.example:8443/v1?api_key=hunter3", api_key="hunter4")
-    recorded = json.dumps(record_of(held))
-    assert "https://llm.example:8443/v1" in recorded
-    assert "hunter" not in recorded and "user" not in recorded
+    def recorded(path: str) -> str:
+        address = f"https://user:hunter2@llm.example:8443{path}?api_key=hunter3"
+        return json.dumps(record_of(Model("a-model", base_url=address, api_key="hunter4")))
+
+    one, other = recorded("/v1/sk-hunter5/chat"), recorded("/v1/sk-hunter6/chat")
+    assert "https://llm.example:8443" in one
+    assert "hunter" not in one and "user" not in one and "/v1" not in one
+    assert one != other, "another path is another address"
+    assert one == recorded("/v1/sk-hunter5/chat/")
 
 
 async def test_an_earlier_comparison_that_recorded_nothing_never_joins_a_prompt() -> None:
@@ -364,3 +374,347 @@ async def test_an_earlier_comparison_that_recorded_nothing_says_a_functions_code
     assert str(again).startswith(
         "edits: Whether the code of v1, v2 and the grader right changed since these cases ran is not known: "
     )
+
+
+# --- the gate ---------------------------------------------------------------------------------------------------------
+
+#: An eval file whose v2 is right on every case where v1 is right on none.
+GATED = """
+from threetears.evals import Eval
+
+CASES = [{"id": f"c{n}", "n": n} for n in range(30)]
+
+
+async def v1(case):
+    return "no"
+
+
+async def v2(case):
+    return "yes"
+
+
+def right(case, out) -> bool:
+    return out == "yes"
+
+
+gated = Eval(CASES, {"v1": v1, "v2": v2}, right, k=1, name="gated", question="Is v2 better?")
+"""
+
+MANY = [{"id": f"c{n}", "n": n} for n in range(30)]
+
+
+def _gate_from_the_store(result: Result, *extra: str) -> int:
+    """``python -m threetears.evals gate`` over the campaign ``result`` was filed as."""
+    return run_cli(["gate", result.campaign_id, "--scope", "s", *extra], host_factory=lambda: result.host)
+
+
+@pytest.mark.parametrize("graded_again", [False, True], ids=["nothing-ran", "cases-added"])
+async def test_no_gate_passes_on_results_about_code_that_changed_since(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], graded_again: bool
+) -> None:
+    """The review's fault: v2, proven better, was edited to be wrong everywhere, and its build stayed green."""
+    store = InMemoryDocumentStore()
+    before = _written(tmp_path, "before", GATED)
+    after = _written(tmp_path, "after", GATED.replace('return "yes"', 'return "no"'))
+    first = MANY[:28] if graded_again else MANY
+    ran = await _run(store, {"v1": before.v1, "v2": before.v2}, before.right, first)
+    assert ran.gate().passed and ran.exit_code() == 0 and off_loop(_gate_from_the_store, ran) == EXIT_OK
+    capsys.readouterr()
+
+    again = await _run(store, {"v1": after.v1, "v2": after.v2}, after.right, MANY)
+    assert again.code_since is not None and again.code_since.state == "changed"
+    gate = again.gate()
+    assert (gate.outcome, gate.failed, gate.passed) == ("failed", True, False)
+    assert not gate.failures, "no verdict fails it: they are the old code's"
+    opening = gate.render().splitlines()[0]
+    assert opening == f"gate FAILED: {again.changed_since}"
+    assert "code as it was" in opening and "give the eval a new name (name=)" in opening
+    # Whatever it is asked to fail on, and whichever reading it reads.
+    assert again.gate(["breached"]).failed and again.gate(readings=["right"]).failed
+    assert again.exit_code() == EXIT_GATE_FAILED
+    assert again.why_failed() == f"The gate failed: {again.changed_since}"
+    # The stored campaign holds it, so the gate over it fails too, and so does the same comparison read against another arm.
+    assert off_loop(_gate_from_the_store, again, "--fail-on", "breached") == EXIT_GATE_FAILED
+    assert capsys.readouterr().out.startswith(f"gate FAILED: {again.changed_since}")
+    turned = await again.against("v2")
+    assert turned.gate().failed and off_loop(_gate_from_the_store, turned) == EXIT_GATE_FAILED
+
+    anew = await Eval(
+        MANY, {"v1": after.v1, "v2": after.v2}, after.right, k=1, name="anew", question="Is v2 better?"
+    ).run(store=store, scope="s")
+    assert anew.code_since is None and not anew.gate().code_changed, "under a new name the code as it is runs"
+
+
+def test_an_eval_file_whose_code_changed_since_exits_4_and_says_what_to_do(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    file = tmp_path / "gated.py"
+    file.write_text(GATED, encoding="utf-8")
+    assert main([str(file)]) == EXIT_OK
+    file.write_text(GATED.replace('return "yes"', 'return "no"'), encoding="utf-8")
+    capsys.readouterr()
+    assert main([str(file)]) == EXIT_GATE_FAILED
+    (line,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("exit 4: ")]
+    assert line.startswith("exit 4: The gate failed: v2's code changed after these 30 cases ran")
+    assert line.endswith("To test it as it is now, give the eval a new name (name=).")
+
+
+async def test_a_gate_that_cannot_know_whether_the_code_changed_reads_the_verdicts_and_says_so(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    store, module = InMemoryDocumentStore(), _written(tmp_path, "gated", GATED)
+    arms = {"v1": module.v1, "v2": module.v2}
+    _forget_what_ran(store, await _run(store, arms, module.right, MANY))
+    again = await _run(store, arms, module.right, MANY)
+    assert again.code_since is not None and again.code_since.state == "not_known"
+    gate = again.gate()
+    assert gate.passed and again.exit_code() == 0 and again.why_failed() is None
+    first, second = gate.render().splitlines()
+    assert first.startswith("gate passed: ") and second == f"  not known: {again.changed_since}"
+    assert off_loop(_gate_from_the_store, again) == EXIT_OK
+    assert f"  not known: {again.changed_since}" in capsys.readouterr().out
+
+
+# --- what grades it, come or gone -------------------------------------------------------------------------------------
+
+
+def _policy(case: Mapping[str, Any]) -> str:
+    return "POLICY-A"
+
+
+def _stricter(case: Mapping[str, Any]) -> str:
+    return "POLICY-B"
+
+
+@pytest.mark.parametrize(
+    ("then", "now", "said"),
+    [
+        (_policy, None, "the judge's case_material was removed"),
+        (None, _policy, "the judge's case_material was added"),
+        (_policy, _stricter, "the judge's case_material's code changed"),
+    ],
+    ids=["removed", "added", "edited"],
+)
+async def test_what_a_judge_is_shown_is_the_judge_so_a_change_to_it_grades_every_case_again(
+    then: Any, now: Any, said: str
+) -> None:
+    """As an edited rubric does: the verdicts of two judges were pooled into one rate, unsaid."""
+    store, provider = InMemoryDocumentStore(), Provider()
+    arms = {"v1": provider.model().prompt("Reply: {n}"), "v2": provider.model().prompt("Answer: {n}")}
+
+    def judge(material: Any) -> Judge:
+        return Judge(provider.model("j/j"), {"kind": "Is it kind?"}, case_material=material)
+
+    await _run(store, arms, judge(then), CASES[:4])
+    assert _how_it_ran(await _run(store, arms, judge(then), CASES[:4])).startswith("Continues")
+    provider.sent.clear()
+    again = await _run(store, arms, judge(now))
+    assert _how_it_ran(again).startswith(f"A new comparison: {said} since the comparison run before")
+    judged = [sent for sent in provider.sent if "# Output under review" in sent]
+    assert len(provider.sent) - len(judged) == 12 and judged, "every case answered again on both arms, and judged"
+    assert again.code_since is None
+    shown = "POLICY-A" if now is _policy else "POLICY-B"
+    assert all((shown in sent) is (now is not None) for sent in judged)
+
+
+async def look_up(word: str) -> str:
+    """Look a word up."""
+    return word
+
+
+async def spell(word: str) -> str:
+    """Spell a word."""
+    return word
+
+
+def answered(case: Mapping[str, Any], out: Any) -> bool:
+    """Whether the agent said yes."""
+    return bool(out.answer == "yes")
+
+
+async def test_a_tool_the_answers_come_through_that_is_added_or_removed_is_a_change() -> None:
+    async def agent(case: Mapping[str, Any], tools: Any) -> str:
+        return "yes"
+
+    def arms(*tools: Any) -> dict[str, Any]:
+        world = World(tools=list(tools))
+        return {"v1": world(agent), "v2": world(agent)}
+
+    store = InMemoryDocumentStore()
+    await _run(store, arms(look_up), answered, CASES[:4])
+    assert (await _run(store, arms(look_up), answered, CASES[:4])).code_since is None
+    added = await _run(store, arms(look_up, spell), answered, CASES[:4])
+    assert added.changed_since is not None and added.gate().failed
+    assert added.changed_since.startswith("the tool spell was added after these 4 cases ran")
+    swapped = await _run(store, arms(spell), answered, CASES[:4])
+    assert swapped.changed_since is not None
+    assert swapped.changed_since.startswith("the tool spell was added and the tool look_up was removed after these 4")
+
+
+# --- what is no edit --------------------------------------------------------------------------------------------------
+
+
+def _built_in_a_function() -> Any:
+    class Agent:
+        PROMPT = """
+Answer the message.
+Be brief.
+"""
+
+        async def __call__(self, case: Mapping[str, Any]) -> str:
+            return "yes"
+
+    return Agent()
+
+
+async def test_reading_what_a_runner_is_never_stops_a_run_that_worked(tmp_path: Path) -> None:
+    """A class in a function with a prompt at the margin raised IndentationError before any case ran."""
+    store, runner = InMemoryDocumentStore(), _built_in_a_function()
+    result = await _run(store, {"v1": steady, "v2": runner})
+    assert result.arms["v2"].n_results == 6
+    known = record_of(runner)["code"]
+    assert known is not None and record_of(_built_in_a_function())["code"] == known
+
+    # A file that does not parse by the time it is read: neither changed nor the same.
+    source = "class Bot:\n    async def __call__(self, case):\n        return 'yes'\n\n\nasync def ask(case):\n    return 'yes'\n"
+    module = _written(tmp_path, "broken", source)
+    bot = module.Bot()
+    assert record_of(bot)["code"] is not None and record_of(module.ask)["code"] is not None
+    (tmp_path / "broken.py").write_text("class Bot:\n  def (\n", encoding="utf-8")
+    assert record_of(bot) == record_of(module.ask) == {"code": None}
+
+
+HELD = """
+import os
+from datetime import datetime
+
+API_KEY = os.environ["HELD_KEY"]
+STARTED = datetime.now().isoformat()
+if os.environ.get("HELD_KEY"):
+    REGION = os.environ["HELD_KEY"] + "-region"
+
+
+async def v2(case):
+    return "yes" if API_KEY and STARTED and REGION else "no"
+
+
+def built(key):
+    async def run(case):
+        return "yes" if key else "no"
+
+    return run
+
+
+v3 = built(API_KEY)
+
+
+class Bot:
+    def __init__(self, prompt, run_id):
+        self.prompt = prompt
+        self.run_id = run_id
+        self.last = ""
+
+    async def answer(self, case):
+        self.last = f"case {case['n']}"
+        return "yes"
+
+
+bot = Bot("Answer: ", STARTED)
+"""
+
+
+async def test_what_a_process_holds_is_never_called_changed_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A key, the hour a file was imported and an object's last answer opened every rerun with a change nobody made."""
+    monkeypatch.setenv("HELD_KEY", "one")
+    first = _written(tmp_path, "held", HELD)
+    monkeypatch.setenv("HELD_KEY", "two")
+    second = _written(tmp_path, "held", HELD)
+    assert first.STARTED != second.STARTED and first.API_KEY != second.API_KEY
+
+    store = InMemoryDocumentStore()
+
+    def arms(module: ModuleType) -> dict[str, Any]:
+        return {"v1": steady, "v2": module.v2, "v3": module.v3, "bot": module.bot.answer}
+
+    ran = await _run(store, arms(first))
+    for module in (first, second):
+        again = await _run(store, arms(module))
+        assert _how_it_ran(again).startswith("Continues") and again.changed_since is None
+        assert again.exit_code() == ran.exit_code()
+    said = json.dumps([record_of(arm) for arm in arms(second).values()])
+    for value in (second.API_KEY, second.STARTED, second.REGION, second.bot.last):
+        assert canonical_digest(value)[:16] not in said and canonical_digest(repr(value))[:16] not in said
+
+
+@pytest.mark.parametrize(
+    ("was", "now", "piece"),
+    [
+        ('Bot("Answer: ", STARTED)', 'Bot("Reply: ", STARTED)', "prompt"),
+        ('os.environ["HELD_KEY"] + "-region"', 'os.environ["HELD_KEY"] + "-zone"', "REGION"),
+        ("datetime.now().isoformat()", "datetime.now().ctime()", "STARTED"),
+    ],
+    ids=["a-constructors-text", "a-binding-in-a-block", "a-binding"],
+)
+def test_an_edit_to_what_is_written_is_still_a_change(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, was: str, now: str, piece: str
+) -> None:
+    monkeypatch.setenv("HELD_KEY", "one")
+    before = _written(tmp_path, "before", HELD)
+    after = _written(tmp_path, "after", HELD.replace(was, now))
+    moved = [
+        pieces_moved(record_of(then)["code"], record_of(is_now)["code"])
+        for then, is_now in ((before.v2, after.v2), (before.bot.answer, after.bot.answer))
+    ]
+    assert [each for each in moved if each] == [[piece]]
+
+
+def test_no_digest_of_a_secret_written_in_a_file_is_recorded(tmp_path: Path) -> None:
+    """A weak password's digest is its password to whoever can read the store: one guess settles it."""
+    source = """
+PASSWORD = "hunter2"
+HEADERS = {"authorization": "hunter2", "style": "brief"}
+
+
+def built(api_key="hunter2"):
+    async def run(case):
+        return api_key
+
+    return run
+
+
+class Bot:
+    def __init__(self, password):
+        self.password = password
+
+    async def __call__(self, case):
+        return self.password
+
+
+async def ask(case, client=None):
+    secret = "hunter2"
+    return PASSWORD, HEADERS, secret
+
+
+run, bot = built(api_key="hunter2"), Bot(password="hunter2")
+"""
+    # prawduct:allow prawduct/credential-shape -- made-up passwords; the test asserts that neither moves a record
+    one = _written(tmp_path, "one", source)
+    other = _written(tmp_path, "other", source.replace("hunter2", "hunter3"))
+    brief = _written(tmp_path, "brief", source.replace("brief", "long"))
+    for name in ("ask", "run", "bot"):
+        kept = record_of(getattr(one, name))
+        assert kept["code"] and kept == record_of(getattr(other, name)), f"{name}: nothing kept moves with the password"
+    assert pieces_moved(record_of(one.ask)["code"], record_of(brief.ask)["code"]) == ["HEADERS"]
+
+
+async def test_a_second_control_keeps_the_table_of_what_each_version_was_sent() -> None:
+    store, provider = InMemoryDocumentStore(), Provider()
+    arms = {"v1": provider.model().prompt("Reply: {n}"), "v2": provider.model().prompt("Answer: {n}")}
+    result = await _run(store, arms)
+    turned = await result.against("v2")
+    (kept,) = [block for block in turned.page.blocks if getattr(block, "name", None) == "prompts"]
+    assert kept in result.page.blocks and "What each version was sent" in campaign_report_html(turned.page)
