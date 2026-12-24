@@ -1875,7 +1875,8 @@ def _with_runs(
                 what=f"aspect {joined.label!r} of campaign {campaign.name!r}",
             )
     _refuse_another_template(storage, campaign, routed)
-    placed = {run_id for arm in campaign.planned_arms for run_id in arm.run_ids}
+    # An arm keeps the id of a run that left the campaign, so a run is on its arm only where the campaign holds it too.
+    placed = {run_id for arm in campaign.planned_arms for run_id in arm.run_ids} - set(fresh)
     return _with_runs_joined_to_arms(
         storage,
         campaign.model_copy(update={"aspects": aspects}),
