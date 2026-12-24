@@ -212,6 +212,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "LeverCoverageInput.cohort_scope",
         "Measure.grade",
         "MeasureMovement.test",
+        "Reading.open_on_unread",
         "RealizedDesign.shape",
         "SubjectKeyInstability.kind",
     ),

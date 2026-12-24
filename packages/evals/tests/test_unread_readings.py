@@ -7,16 +7,16 @@ breached, or a bar cleared or missed only where both agree with the trials that 
 
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
-- ``scoring.unread_readings`` returning nothing: every test of two like versions, the guardrail, the bar.
+- ``scoring.unread_readings`` returning nothing: a check's own row, a bar, the frontier's boundary pillar.
 - ``bundle.comparisons._read_both_ways`` handed the pass's trials alone (``_counts_on`` returning None): the quick
   comparisons, the primary dimension, a check's own row.
-- ``_guardrail_check`` keeping the graded decision; keeping "breached" where only the control's unread trials make it.
-- ``bars.bar_adjudications`` widening nothing; ``frozen_cases`` handing it no readings.
+- ``stats.guardrail_whichever_way`` keeping the graded decision, or reading one end alone.
+- ``bars._covering_the_unread`` widening nothing (a schedule's bars too, in ``test_schedule_bars.py``).
 - ``floors.project_rate`` counting cases where only unread trials hold a rate open; ``settle`` sizing one.
-- ``caveats._bar_rate`` looking a goal check's bar up by its text.
+- ``report_margins.measures_named`` looking a goal check's bar up by its text alone.
 - ``ChangeLuck.clause`` or the page's headline giving a figure to a gap that could run either way.
 - ``contrasts._comparison_cases`` calling an answered case not run.
-- ``scorecard._reconciled`` blaming the interval; ``pass_rule_blocks`` leaving out the cases a check applied to.
+- ``scorecard._reconciled`` blaming the interval; ``pass_rule._some_cases`` leaving out the cases a check applied to.
 """
 
 from __future__ import annotations

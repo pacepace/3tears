@@ -71,7 +71,7 @@ from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.result_condition import resolve_result_condition
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.kernel.scoring import PassStandard, result_composite
+from threetears.evals.kernel.scoring import PassStandard, case_readings, result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
 from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum, RubricDim
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
@@ -909,7 +909,14 @@ def test_no_bar_is_read_on_a_claim_reading_ranked_diagnostic_or_withheld() -> No
         update={"bars": [BarOverride(measure_id=f"{RULES}_false_per_unit", threshold=5.0, direction="lower_is_better")]}
     )
     (adjudication,) = bar_adjudications(
-        "b", design, by_cell, records, tiers=[], frontier_bar=None, profile=toyhost_profile()
+        "b",
+        design,
+        by_cell,
+        records,
+        tiers=[],
+        frontier_bar=None,
+        profile=toyhost_profile(),
+        applying=case_readings(every),
     )
     assert adjudication.state != "adjudicated" and not adjudication.verdicts, "a withheld claim reading clears no bar"
 
