@@ -36,10 +36,11 @@ from pydantic import ValidationError
 from threetears.evals.analysis import ChartBlock, DisclosureBlock, TableBlock, campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.doc_page.build import build
-from threetears.evals.analysis.report.chart_svg import chart_drawing, ink_on
+from threetears.evals.analysis.report.chart_svg import chart_drawing
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.html_parts import KIT_JS, check_header_links, escape, table_html
+from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.model import TableCell, TableColumn
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.style import UNDECIDED_TERM, CHECK_LINK_TITLE

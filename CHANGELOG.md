@@ -46,6 +46,10 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 
 **Changed.**
 
+- **The evals onboarding is rewritten around the reader's own app.** The README starts from your own function. The ladder
+  teaches one habit a rung, and rung 3 asks about the whole invoice. A table says how many cases a comparison takes.
+  `examples/3-invoices/ci.py` now fails a build whose run did not finish: if you copied it, exit by `result.exit_code()`.
+  Rung 2's stronger judge moved to `2-replies/stronger.py`.
 - **A difference luck would give over 10% of the time reads "no clear difference"** (owner ruling, 2026-12-24). One phrase,
   with no direction and its luck figure beside it, replaces "maybe better", "maybe worse" and "no sign of a difference" on
   every page, chart, key, listing and cost row. It never says the two are the same. A page-one row luck gives at least half
