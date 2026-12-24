@@ -91,7 +91,9 @@ def test_the_definition_is_in_no_fingerprint() -> None:
     )
 
 
-def test_it_reaches_the_report_input_and_moves_no_digest_of_it() -> None:
+def test_it_reaches_the_report_input_and_is_part_of_what_a_snapshot_freezes() -> None:
+    """A snapshot is named by its input's digest and a freeze hands back one already stored. A digest blind to the
+    definition would hand back one frozen without it, and a report written again would say nothing of what was tested."""
     shape = s1_change()
 
     def read(definition: str | None) -> ReportInput:
@@ -102,7 +104,7 @@ def test_it_reaches_the_report_input_and_moves_no_digest_of_it() -> None:
 
     assert said.aspects and all(aspect.definition == _CLASSIFIER for aspect in said.aspects)
     assert all(aspect.definition is None for aspect in bare.aspects)
-    assert report_input_digest(said) == report_input_digest(bare)
+    assert len({report_input_digest(each) for each in (said, bare, read(_PERSONA))}) == 3
 
 
 # --- a draft that leaves one out is refused ------------------------------------------------------------------------
@@ -213,6 +215,12 @@ def test_two_aspects_are_counted_and_a_case_count_is_said_only_where_every_arm_r
     lines = [_LINE, {"aspect": "arrival", "text": "A listener joins a silent room. Does the host greet them?"}]
     assert _page(lines, another(299)).tests_title == "2 tests, 299 cases each"
     assert _page(lines, another(20)).tests_title == "2 tests"
+
+    def uncounted(held: dict[str, Any]) -> None:
+        another(299)(held)
+        held["aspects"][1].pop("depth")
+
+    assert _page(lines, uncounted).tests_title == "2 tests"
     assert [test.aspect for test in _page(lines, another(20)).tests] == ["Character adherence (v2)", "Arrival"]
 
 

@@ -16,12 +16,14 @@ packages (bumped in lock-step).
 - A new report that leaves out the line of an aspect whose eval states a definition is refused by the page's check, naming the
   aspect. A snapshot frozen before this build holds no definition, and asks for none.
 - `AnalysisContextBundle.definition`, `ReportInput`'s `Aspect.definition` and `campaign_overview`'s aspect row carry the
-  definition. It is in no fingerprint and no digest.
+  definition. It is in no bundle fingerprint. It is part of a report input's digest, so a campaign frozen before this build,
+  or before its eval's words were corrected, freezes as a new snapshot, and a report written again says what was tested.
 
 **Upgrade order.** `REPORT_DOC_SCHEMA_VERSION` stays 15: a report stored before this build reads and draws as it did, without
 the lines, where a bump would have dropped every one. The report document has no minor version, so a build before this one
-refuses a report that carries the lines as an extra field, without naming a version. Upgrade every process that reads
-reports before the first report is written on this build; after one is, a rollback past this build cannot read it.
+refuses a report that carries the lines, and a snapshot that carries a definition, as an extra field, without naming a
+version. Upgrade every process that reads reports or snapshots before the first snapshot is frozen on this build; after one
+is, a rollback past this build cannot read it.
 
 ### evals: page one of a written report reads at a glance
 
@@ -37,6 +39,7 @@ reports before the first report is written on this build; after one is, a rollba
   no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
 - Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
   readers saw squeezed headings.
+- On the script-free page, one of two panels is drawn for the half row it fills, where it was a quarter-row drawing enlarged.
 - A row of chart panels fills its width: three panels no longer leave room for a fourth. A panel per aspect is titled with a
   capital, as the tables name it.
 

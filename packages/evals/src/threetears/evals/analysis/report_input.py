@@ -436,8 +436,9 @@ class Aspect(_Part):
         "else the first), whose scoreboard is the input's own.",
     )
     description: str | None = Field(default=None, description="How the aspect is graded, in a sentence or two.")
-    # Left out of the document when unset, and never part of the digest (:data:`_ASPECT_OUTSIDE_THE_DIGEST`): it is the
-    # words of a template the aspect's runs already name, so a snapshot digests as it did before the field.
+    # Left out of the document when unset, so an input built before the field digests as it did. Set, it is part of the
+    # digest: the writer reads it, so a snapshot frozen without it, or over words since corrected, is another snapshot,
+    # and a freeze never hands back one that would leave the report silent on what was tested.
     definition: str | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -1849,7 +1850,7 @@ _OUTSIDE_THE_DIGEST = frozenset({"caveat_list", "first_screen"})
 
 #: The keys of each aspect no digest reads, for the same reason: its looks are counted from stored facts about the
 #: campaign at read time (a run joining, a re-judge), which move no input the author gave.
-_ASPECT_OUTSIDE_THE_DIGEST = frozenset({"looks", "aa", "definition"})
+_ASPECT_OUTSIDE_THE_DIGEST = frozenset({"looks", "aa"})
 
 
 def report_input_digest(report_input: ReportInput) -> str:

@@ -648,6 +648,17 @@ def test_entries_that_name_no_gain_or_loss_promise_no_change() -> None:
     assert '<div class="points" data-part="decision"><dl>' in _body(page)
 
 
+def test_one_arm_alone_has_nothing_to_switch_to() -> None:
+    name = "prototype2/s3"
+    doc = converted_doc(name)
+    _entries("against_it")(doc)
+    held = ReportInput.model_validate(snapshot_of(name).report_input)
+    assert len(held.arms) == 1, "the control: one arm ran"
+
+    page = build(ReportDoc.model_validate(doc), held, strict=False)
+    assert [entry.key for entry in page.decision] == ["against_it"] and page.decision_title == ""
+
+
 def test_an_entry_of_the_analyst_s_own_title_keeps_it_under_the_heading() -> None:
     def said(doc: dict[str, Any]) -> None:
         doc["decision"] = [{"slot": "against_it", "title": "What listeners lose:", "text": "It wanders."}]

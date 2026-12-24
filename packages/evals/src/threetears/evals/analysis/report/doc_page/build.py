@@ -19,7 +19,9 @@ the page has or their order.
   (:func:`~threetears.evals.analysis.report.figure_keys.render`).
 - *Comparison*: page one's table of what the document's ``compare`` names, every value code's
   (:mod:`~threetears.evals.analysis.report.doc_page.compare`).
-- *Decision*: each entry in the document's order, opened by its own lead-in, else its slot word's title.
+- *Tests*: what each aspect tests, in the document's order, with code's count of the checks a pass takes.
+- *Decision*: what is gained, what is lost, then the other entries in the document's order, each opened by its own
+  lead-in, else its slot word's title, under code's heading saying what they are read about.
 - *Confidence*: the form in code's words, then the caveats in code's order, those of one cause in one line
   (:mod:`~threetears.evals.analysis.report.doc_page.caveats`): each its sentence (code's for a caveat code assigns, the
   analyst's for an ``analyst:`` one), then the analyst's condition, or code's checked line where code proved it
@@ -428,9 +430,9 @@ def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms) ->
         return ""
     form = "one" if len(doc.tests) == 1 else "many"
     held = {aspect.id: aspect for aspect in report_input.aspects}
-    ran = {
-        depth.cases for test in doc.tests if test.aspect in held for depth in (held[test.aspect].depth or {}).values()
-    }
+    depths = [(held[test.aspect].depth if test.aspect in held else None) or {} for test in doc.tests]
+    # Said for every test or for none: one whose cases the input does not count could have run any number.
+    ran = {depth.cases for by_arm in depths for depth in by_arm.values()} if all(depths) else set()
     title = TESTS_SAID[form].format(count=forms.count(len(doc.tests)).text)
     return title + (TESTS_CASES[form].format(cases=forms.count(ran.pop()).text) if len(ran) == 1 else "")
 
@@ -461,6 +463,8 @@ def _entries_title(doc: ReportDoc, report_input: ReportInput, look: PageLook) ->
     lost, since a heading that promises a change over "What is tangled" promises what is not there."""
     if not any(entry.slot in FOR_AND_AGAINST for entry in doc.decision):
         return ""
+    if len(report_input.arms) < 2:
+        return ""  # one arm: nothing to switch to, and no options to differ
     base = report_input.base_arm
     if base is None or base.role != "control":
         return OPTIONS_DIFFER

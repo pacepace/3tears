@@ -44,6 +44,8 @@ Decided while planning, each the durable choice:
 - `REPORT_DOC_SCHEMA_VERSION` stays 15. The document has one integer and no minor, and a bump drops every stored report, the first
   production one among them, for a field a document may lack. The cost is that an older build refuses a report carrying the lines
   without naming a version, so the changelog gives the upgrade order.
+- The definition is part of the report input's digest where it is held, since the writer reads it: a campaign frozen before this
+  build, or over words since corrected, freezes as a new snapshot, and a report written again says what was tested.
 - The count of checks is code's, off the aspect's pass rule, whatever the eval's kind; an aspect with no countable rule states none.
 
 ## Chunks
@@ -62,7 +64,7 @@ Done when: a page of each shape is drawn and looked at, wide and at a phone's wi
 
 - The report input's `Aspect` carries the definition its template states; the analyst's tools show it.
 - `ReportDoc.tests`, one line per compared aspect; the page's check; the block under the headline in every form of the page.
-- The writer's and the editor's instructions (`analyst/skill`), with a `PROMOTIONS.toml` entry. Merge order with #1675 is agreed with that session first.
+- The writer's and the editor's instructions (`packages/evals/src/threetears/evals/analysis/analyst/skill`), with a `PROMOTIONS.toml` entry. Merge order with #1675 is agreed with that session first.
 
 Done when: a persona campaign and a classifier campaign, neither with anything written for it by hand, each ask the writer for a line per aspect from its own
 definition; a draft lacking one is refused naming the aspect; and a document stored before the field still draws.

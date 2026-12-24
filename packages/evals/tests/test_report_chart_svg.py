@@ -89,7 +89,7 @@ def test_a_chart_not_drawn_says_in_one_line_that_it_is_shown_as_its_table() -> N
         assert figure.count(f'<p class="chart-note">{AS_TABLE_NOTE}</p>') == 1 and "chart-values" in figure
 
 
-def test_a_chart_is_drawn_at_three_widths_and_a_small_multiple_once_at_a_panel_s() -> None:
+def test_a_chart_is_drawn_at_three_widths_and_a_small_multiple_at_its_panel_s() -> None:
     bars = _block(chart="bars", data={"rows": [{"label": "a", "value": 2}], "domain": [0, 4], "fmt": "int"})
     drawn = _svgs(chart_drawing(bars) or "")
     assert [(svg["class"], (svg["viewbox"] or "").split()[2]) for svg in drawn] == [
@@ -98,9 +98,19 @@ def test_a_chart_is_drawn_at_three_widths_and_a_small_multiple_once_at_a_panel_s
         ("viz-chart viz-wide", "960"),
     ]
     assert all(svg["role"] == "img" and "width" not in svg and "height" not in svg for svg in drawn), "it scales"
-    panels = {"panels": [{"title": "one", "rows": [{"label": "a", "value": 1}]}, {"title": "two"}]}
-    drawn = _svgs(chart_drawing(_block(chart="bars", data={**(bars.kit_chart() or ("", {}))[1], **panels})) or "")
-    assert [svg["class"] for svg in drawn] == ["viz-chart viz-panel"], "a panel once; a text card none"
+
+    def panelled(*panels: dict[str, Any]) -> list[tuple[str | None, str]]:
+        data = {**(bars.kit_chart() or ("", {}))[1], "panels": list(panels)}
+        drawn = _svgs(chart_drawing(_block(chart="bars", data=data)) or "")
+        return [(svg["class"], (svg["viewbox"] or "").split()[2]) for svg in drawn]
+
+    one, text = {"title": "one", "rows": [{"label": "a", "value": 1}]}, {"title": "two"}
+    assert panelled(one, one, text) == [("viz-chart viz-panel", "280")] * 2, "a panel once; a text card none"
+    # Two share the row three or four fill, so each is drawn for the half it has: enlarged from a quarter, its text would be
+    # nearly twice the size of every other chart's.
+    pair = [("viz-chart viz-panel", "280"), ("viz-chart viz-pair", "490")]
+    assert panelled(one, one) == pair * 2 and panelled(one, text) == pair
+    assert ".pair svg.viz-panel { display: none; }" in CHART_STYLE.partition("min-width: 800px")[2]
 
 
 def test_a_chart_or_a_panel_given_no_row_draws_nothing_and_the_page_shows_its_table() -> None:
@@ -121,7 +131,8 @@ def test_a_chart_or_a_panel_given_no_row_draws_nothing_and_the_page_shows_its_ta
         "panels": [{"title": "one", "rows": [row]}, {"title": "two", "rows": []}],
     }
     drawn = chart_drawing(_block(chart="dot_interval", data=panels)) or ""
-    assert [svg["class"] for svg in _svgs(drawn)] == ["viz-chart viz-panel"], "the panel with rows is drawn"
+    drawn_at = [svg["class"] for svg in _svgs(drawn)]
+    assert drawn_at == ["viz-chart viz-panel", "viz-chart viz-pair"], "the panel with rows is drawn, and it alone"
     assert drawn.count(f'<p class="chart-note">{AS_TABLE_NOTE}</p>') == 1, "the panel with none says so"
     page = report_html(report_of([forest, dots]), static=True)
     for figure in re.findall(r'<figure class="fig".*?</figure>', page, flags=re.DOTALL):
