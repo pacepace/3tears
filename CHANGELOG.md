@@ -26,7 +26,7 @@ password-free DSN is unchanged.
 
 ### core: a waited-for delta file's states are named in the copy's worker
 
-**Fixed:** when a file a copy follower's table waited for arrived (a commit too big to list), the follower found the
+**Fixed:** when a file a `CopyFollower`'s table waited for arrived (a commit too big to list), the follower found the
 states its keys name on the event loop: one turn held 7.8-11.0 ms for a 200,000-key file on the pool host brooks-nas,
 against the 10 ms bar of `test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns`. A file of 2,000
 keys or more of a table held by file name now has its states found in the copy's worker process, as a keys message's
