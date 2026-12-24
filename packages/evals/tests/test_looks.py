@@ -28,7 +28,7 @@ What the plan buys, and what looking without one costs, is measured in ``test_si
 from __future__ import annotations
 
 import random
-from collections.abc import Collection, Sequence
+from collections.abc import Callable, Collection, Sequence
 from dataclasses import replace as dataclass_replace
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal, cast
@@ -92,8 +92,11 @@ from threetears.evals.schema.models import (
     GoalStateOutcome,
     JudgeRepeat,
     JudgeRescore,
+    MeasureRemeasure,
     RepeatedScore,
+    RunLifetime,
 )
+from threetears.evals.schema.job_lease import JobLoss
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -233,6 +236,8 @@ def _bundle(
     guardrail_margin: float | None = None,
     stripped: bool = True,
     second_check: bool = False,
+    amend_run: Callable[[EvalRun], EvalRun] = lambda run: run,
+    amend_result: Callable[[EvalResult], EvalResult] = lambda result: result,
 ) -> tuple[AnalysisContextBundle, EvalCampaign, dict[str, dict[str, float]]]:
     """A two-arm campaign asked a question, its runs launched as ``launches`` says: each a launch group (None: each
     arm launched alone, the candidate five minutes after the control), when it started in minutes, the cases it ran,
@@ -243,7 +248,8 @@ def _bundle(
     appended. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
     destructive call a case, read as a guardrail on its declared range at ``guardrail_margin``. With ``second_check``
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
-    family holds it beside the checks. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
+    family holds it beside the checks. ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
+    fact no launch says (a take-up, a re-measure, a time). Returns the bundle, the campaign and each arm's per-case accuracy as written."""
     rng = random.Random(seed)
     # Each other draw on a stream of its own, so the accuracy a seed was chosen for is drawn as it always was.
     passes, spend, calls = (random.Random(f"{seed}:{stream}") for stream in ("passes", "spend", "calls"))
@@ -373,8 +379,12 @@ def _bundle(
         looks_rule=1 if stamped else None,
     )
     record = [*membership, *left] if recorded else list(left)
-    campaign = campaign.model_copy(update={"aspects": [campaign.aspects[0].model_copy(update={"membership": record})]})
+    # One id for every campaign built, so two that differ in one stored fact differ in nothing else.
+    held = campaign.aspects[0].model_copy(update={"membership": record})
+    campaign = campaign.model_copy(update={"id": "looks-campaign", "aspects": [held]})
     profile = _unranged_accuracy() if guardrail_margin is None else _with_guardrail(guardrail_margin)
+    runs = [amend_run(run) for run in runs]
+    results = {run_id: [amend_result(result) for result in members] for run_id, members in results.items()}
     bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile)
     return bundle, campaign, written
 
@@ -485,6 +495,154 @@ def test_a_deleted_run_s_departure_is_counted_and_makes_the_count_a_lower_bound(
     gone = MembershipChange(run_id="gone", change="left", at=_stamp(300))
     bundle, _, _ = _bundle([("g1", 0, range(20))], left=[gone])
     assert _counted(bundle) == Looks(planned=None, taken=2, lower_bound=True)
+
+
+def _minutes_apart(result: EvalResult) -> EvalResult:
+    """The result scored a minute after the case before it, its run's first case when the run started."""
+    started = 5 if result.eval_run_id.endswith(_CANDIDATE) else 0
+    return result.model_copy(update={"scored_at": _stamp(started + int(result.test_case_id.removeprefix("tc-")))})
+
+
+def test_arms_launched_alone_that_ran_at_the_same_time_are_one_look() -> None:
+    """#1218: a candidate launched alone five minutes into its control's twenty is the other half of one comparison.
+    The control's results after the first pair are no second look."""
+    together, _, _ = _bundle([(None, 0, range(20))], amend_result=_minutes_apart)
+    assert together.reading_scope.looks is None, "one look, as a launch of both arms in one group is"
+
+
+def test_an_arm_extended_after_it_finished_is_a_look_however_long_the_other_arm_ran() -> None:
+    """The control ran alone for the whole hour; the candidate ran its first cases, finished, and was launched again on
+    more: two launches of one arm, so two looks, though both overlap the control."""
+
+    def hour(result: EvalResult) -> EvalResult:
+        case = int(result.test_case_id.removeprefix("tc-"))
+        return result.model_copy(update={"scored_at": _stamp(case)}) if "run-0" in result.eval_run_id else result
+
+    extended, _, _ = _bundle(
+        [(None, 0, range(40), "control"), (None, 25, range(20), "candidate"), (None, 32, range(20, 32), "candidate")],
+        amend_result=hour,
+    )
+    assert _counted(extended) == Looks(planned=None, taken=2)
+
+
+def _taken_up(*, lost: bool) -> Callable[[EvalRun], EvalRun]:
+    """Each run stopped (or, ``lost``, its process gone) at 60 minutes and taken up again at 100."""
+
+    def amend(run: EvalRun) -> EvalRun:
+        ended = RunLifetime(
+            started_at=run.created_at,
+            status="cancelled",
+            ended_at=_stamp(60),
+            lost=JobLoss(at=_stamp(60), cause="its process stopped") if lost else None,
+        )
+        again = RunLifetime(started_at=_stamp(100), status="completed", ended_at=_stamp(140))
+        return run.model_copy(update={"lifetimes": [ended, again]})
+
+    return amend
+
+
+def _half_after_the_take_up(result: EvalResult) -> EvalResult:
+    case = int(result.test_case_id.removeprefix("tc-"))
+    return result.model_copy(update={"scored_at": _stamp(120 + case)}) if case >= 10 else result
+
+
+def test_a_run_taken_up_again_after_it_was_stopped_is_a_look_and_one_after_its_process_died_is_none() -> None:
+    """#1218: what a stopped run had was there to read before the rest came, so both arms' take-up is one more look. A
+    run whose process died was ended by nobody: finishing it is the launch it was, and an honest single reading takes
+    no caveat for a restart."""
+    stopped, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up)
+    assert _counted(stopped) == Looks(planned=None, taken=2)
+    lost, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=True), amend_result=_half_after_the_take_up)
+    assert lost.reading_scope.looks is None
+
+
+@pytest.mark.parametrize(("reread", "looks"), [(["field_accuracy"], Looks(planned=None, taken=2)), ([], None)])
+def test_a_re_measure_of_both_arms_is_one_look_and_one_that_read_nothing_again_is_none(
+    reread: list[str], looks: Looks | None
+) -> None:
+    """#1218: a re-measure is stored on each run it covered, and the runs moved to the same definitions are one pass."""
+
+    def remeasured(run: EvalRun) -> EvalRun:
+        done = _stamp(300 if run.id.endswith(_CONTROL) else 310)
+        entry = MeasureRemeasure(
+            remeasured_at=done, completed_at=done, was=None, now={"field_accuracy": "b" * 64}, reread=reread
+        )
+        return run.model_copy(update={"measure_remeasures": [entry]})
+
+    bundle, _, _ = _bundle([("g1", 0, range(20))], amend_run=remeasured)
+    assert _counted(bundle) == looks
+
+
+#: A stored time with no offset, which cannot be ordered against another.
+_UNORDERED = "2026-11-01T09:00:00"
+
+
+def _unordered_rejudge(result: EvalResult) -> EvalResult:
+    moved = [rescore.model_copy(update={"rejudged_at": _UNORDERED}) for rescore in result.judge_rescores]
+    return result.model_copy(update={"judge_rescores": moved})
+
+
+def _unordered_score(result: EvalResult) -> EvalResult:
+    return result.model_copy(update={"scored_at": _UNORDERED})
+
+
+def _unordered_remeasure(run: EvalRun) -> EvalRun:
+    entry = MeasureRemeasure(
+        remeasured_at=_UNORDERED, was=None, now={"field_accuracy": "b" * 64}, reread=["field_accuracy"]
+    )
+    return run.model_copy(update={"measure_remeasures": [entry]})
+
+
+def _unordered_take_up(run: EvalRun) -> EvalRun:
+    taken_up = _taken_up(lost=False)(run)
+    ended, again = taken_up.lifetimes
+    unordered = again.model_copy(update={"started_at": _UNORDERED})
+    return taken_up.model_copy(update={"lifetimes": [ended, unordered]})
+
+
+@pytest.mark.parametrize(
+    "stored",
+    [
+        {"amend_result": _unordered_score},
+        {"rescores": 1, "amend_result": _unordered_rejudge},
+        {"amend_run": _unordered_remeasure},
+        {"amend_run": _unordered_take_up},
+        {"left": [MembershipChange(run_id="gone", change="left", at=_UNORDERED, first_result_at=_stamp(-60))]},
+        {
+            "left": [
+                MembershipChange(run_id="gone", change="joined", at=_UNORDERED),
+                MembershipChange(run_id="gone", change="left", at=_stamp(300), first_result_at=_stamp(-60)),
+            ]
+        },
+    ],
+    ids=["scored", "rejudged", "remeasured", "taken-up", "left", "rejoined"],
+)
+def test_a_time_that_cannot_be_ordered_makes_the_count_a_lower_bound(stored: dict[str, Any]) -> None:
+    """#1218: a look whose time cannot be ordered may be missing from the count, which then says so."""
+    bundle, _, _ = _bundle([("g1", 0, range(20))], **stored)
+    looks = bundle.reading_scope.looks
+    assert looks is not None and looks.lower_bound
+
+
+def test_when_a_re_judge_was_made_moves_the_looks_and_nothing_else() -> None:
+    """#1218: ``rejudged_at`` dates a look. Two campaigns that differ in it alone differ in their looks, and read every
+    verdict and interval alike, under one fingerprint and one input digest."""
+
+    def before_the_first_look(result: EvalResult) -> EvalResult:
+        moved = [rescore.model_copy(update={"rejudged_at": _stamp(-30)}) for rescore in result.judge_rescores]
+        return result.model_copy(update={"judge_rescores": moved})
+
+    after, campaign, _ = _bundle([("g1", 0, range(20))], rescores=1, **_TWO_LOOKS_AND_A_GAIN)
+    before, _, _ = _bundle(
+        [("g1", 0, range(20))], rescores=1, amend_result=before_the_first_look, **_TWO_LOOKS_AND_A_GAIN
+    )
+    assert _counted(after) == Looks(planned=None, taken=2, lower_bound=True)
+    assert before.reading_scope.looks is None
+    assert after.multiple_comparisons == before.multiple_comparisons
+    assert (after.guardrails, after.floor_contrasts) == (before.guardrails, before.floor_contrasts)
+    assert after.fingerprint() == before.fingerprint()
+    assert after.fingerprint(like="v2:") == before.fingerprint(like="v2:")
+    assert report_input_digest(_built(after, campaign)) == report_input_digest(_built(before, campaign))
 
 
 def test_an_aspect_whose_members_joining_was_never_recorded_states_its_looks_were_not_recorded() -> None:

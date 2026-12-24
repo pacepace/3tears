@@ -7,10 +7,11 @@ family by Holm's method (:func:`_corrected_family`) and decides every guardrail 
 
 from __future__ import annotations
 
+from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from datetime import datetime
-from itertools import batched
+from itertools import batched, pairwise
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
@@ -2499,10 +2500,13 @@ def aspect_looks(
 
     - **Each result** reaches the contrast when it was scored, or, for a run that joined the aspect after it was
       scored, when the run joined (:attr:`~threetears.evals.kernel.declaration.Aspect.membership`). Its occasion is its
-      run's launch (its launch group, or the run where it was launched alone), or the membership write it joined in.
+      run's launch, or the membership write it joined in. Runs launched alone that ran at the same time are one launch,
+      and a run taken up again after it was stopped is another (:func:`_launch_occasions`).
     - **Each run that left** is counted by what its departure recorded: when its evidence first reached the aspect
       (its first result, or its later joining), under its launch, and its leaving, under the write that removed it.
-    - **Each re-measure** of a member run is one occasion, at when it finished (or began, where it has not); **each
+    - **Each re-measure** that read a value again is one occasion, at when it finished (or began, where it has not),
+      whichever of the runs it covered: a re-measure is stored on each run, and those that moved runs to the same
+      definitions are one pass. One that found nothing to read again changed no reading and is none. **Each
       re-judge** is read per result (``rejudged_at``), of every kind a result carries
       (:func:`~threetears.evals.kernel.result_reading.rejudge_records`): of its judged dims, of its claim criteria,
       and their re-grades under a later definition, each of which changes what the result reads.
@@ -2521,8 +2525,9 @@ def aspect_looks(
     is checked against.
 
     **The count is a lower bound** (``lower_bound``) where a fact it needs is not stored: a run that left with no first
-    result recorded (a deleted run), an archived or unresolved member (``unread``), a result with no ordered time, or
-    any re-judge after the first look.
+    result recorded (a deleted run), an archived or unresolved member (``unread``), any time a look is dated by that
+    cannot be ordered (a result's, a joining's or a leaving's, a take-up's, a re-measure's, a re-judge's), or any
+    re-judge after the first look.
 
     **A plan declared after the first look is no plan** (``planned`` None, ``late_plan`` the looks it named): the
     looks it would count were taken before it, perhaps read at α. The first look here is timed by when both arms first
@@ -2547,7 +2552,8 @@ def aspect_looks(
         if change.change == "joined":
             joined[change.run_id] = change.at
     recorded = all(run_id in joined for run_id in by_id)
-    lower = unread
+    launches, short = _launch_occasions(by_id, results_by_cell)
+    lower = unread or short
     deliveries: dict[str, list[tuple[datetime, str, str, Hashable]]] = {}
     scored_first: dict[str, datetime] = {}
     rejudges: dict[str, list[list[datetime]]] = {}
@@ -2557,38 +2563,45 @@ def aspect_looks(
             run = by_id.get(result.eval_run_id)
             if run is None:
                 continue
-            scored = _orderable(result.scored_at) or _orderable(run.created_at)
+            ordered = _orderable(result.scored_at)
+            # Dated by its run where its own time cannot be ordered, so a look it made may be missed.
+            lower = lower or ordered is None
+            scored = ordered or _orderable(run.created_at)
             if scored is None:
-                lower = True
                 continue
             scored_first[variant] = min(scored, scored_first.get(variant, scored))
             joined_at = _orderable(joined[run.id]) if run.id in joined else None
+            lower = lower or (run.id in joined and joined_at is None)
             delivery: tuple[datetime, str, str, Hashable]
             if joined_at is not None and scored < joined_at:
                 delivery = (joined_at, variant, result.test_case_id, ("membership", joined_at))
             else:
-                delivery = (scored, variant, result.test_case_id, ("launch", run.launch_group_id or run.id))
+                delivery = (scored, variant, result.test_case_id, launches[run.id].at(scored))
             deliveries.setdefault(variant, []).append(delivery)
             arm_runs.setdefault(variant, set()).add(run.id)
-            rejudges.setdefault(variant, []).append(
-                [at for rescore in rejudge_records(result) if (at := _orderable(rescore.rejudged_at)) is not None]
-            )
+            rejudged = [_orderable(rescore.rejudged_at) for rescore in rejudge_records(result)]
+            lower = lower or None in rejudged
+            rejudges.setdefault(variant, []).append([at for at in rejudged if at is not None])
     departed: list[tuple[datetime, Hashable]] = []
     changes: list[tuple[datetime, Hashable]] = []
     for index, change in enumerate(membership):
-        if change.change != "left" or (left := _orderable(change.at)) is None:
+        if change.change != "left":
             continue
-        changes.append((left, ("membership", left)))
+        if (left := _orderable(change.at)) is None:
+            lower = True
+        else:
+            changes.append((left, ("membership", left)))
         reached = _orderable(change.first_result_at) if change.first_result_at is not None else None
         if reached is None:
             lower = True
             continue
         rejoined = [
-            at
+            _orderable(earlier.at)
             for earlier in membership[:index]
-            if earlier.change == "joined" and earlier.run_id == change.run_id and (at := _orderable(earlier.at))
+            if earlier.change == "joined" and earlier.run_id == change.run_id
         ]
-        if rejoined and rejoined[-1] > reached:
+        lower = lower or None in rejoined
+        if rejoined and rejoined[-1] is not None and rejoined[-1] > reached:
             departed.append((rejoined[-1], ("membership", rejoined[-1])))
         else:
             departed.append((reached, ("launch", change.launch or change.run_id)))
@@ -2599,25 +2612,25 @@ def aspect_looks(
         else [(first, second) for index, first in enumerate(arms) for second in arms[index + 1 :]]
     )
     # The launches of runs whose joining was never recorded: occasions of how the runs were stored, not recorded looks.
-    launch_of = {run_id: ("launch", run.launch_group_id or run.id) for run_id, run in by_id.items()}
-    uncounted = {launch_of[run_id] for run_id in by_id if run_id not in joined} - {
-        launch_of[run_id] for run_id in by_id if run_id in joined
+    uncounted = {key for run_id in by_id if run_id not in joined for key in launches[run_id].keys} - {
+        key for run_id in by_id if run_id in joined for key in launches[run_id].keys
     }
+    remeasured: dict[str, list[tuple[datetime, Hashable]]] = {}
+    for run in by_id.values():
+        for remeasure in run.measure_remeasures:
+            if not (remeasure.reread or remeasure.recut):
+                continue
+            if (at := _orderable(remeasure.completed_at or remeasure.remeasured_at)) is None:
+                lower = True
+                continue
+            remeasured.setdefault(run.id, []).append((at, ("remeasure", tuple(sorted(remeasure.now.items())))))
     counts: list[tuple[int, bool]] = []
     since: list[int] = []
     sizes: list[tuple[int, int]] = []
     for pair in pairs:
         pair_runs = sorted(arm_runs[pair[0]] | arm_runs[pair[1]])
         pair_deliveries = [*deliveries[pair[0]], *deliveries[pair[1]]]
-        pair_changes = [
-            *changes,
-            *(
-                (at, ("remeasure", run_id, index))
-                for run_id in pair_runs
-                for index, remeasure in enumerate(by_id[run_id].measure_remeasures)
-                if (at := _orderable(remeasure.completed_at or remeasure.remeasured_at)) is not None
-            ),
-        ]
+        pair_changes = [*changes, *(change for run_id in pair_runs for change in remeasured.get(run_id, ()))]
         pair_rejudges = [*rejudges[pair[0]], *rejudges[pair[1]]]
         counted = looks_taken(
             pair_deliveries, arms=pair, changes=pair_changes, departed=departed, rejudges=pair_rejudges
@@ -2666,6 +2679,83 @@ def aspect_looks(
     return None if _one_look_and_nothing_else(looks) else looks
 
 
+class _Launches(NamedTuple):
+    """The launches one run's results came in: its own, and each time it was taken up again after it was stopped.
+
+    :ivar taken_up: When each take-up after a stop began, in order.
+    :ivar keys: The occasion of the run's launch, then of each take-up.
+    """
+
+    taken_up: tuple[datetime, ...]
+    keys: tuple[Hashable, ...]
+
+    def at(self, scored: datetime) -> Hashable:
+        """The occasion that brought a result scored then."""
+        return self.keys[bisect_right(self.taken_up, scored)]
+
+
+def _launch_occasions(
+    runs: Mapping[str, EvalRun], results_by_cell: Mapping[CellKey, Iterable[ResultView]]
+) -> tuple[dict[str, _Launches], bool]:
+    """Which launch each run's results came in, and whether a take-up's time could not be ordered.
+
+    - **Runs of one launch group** are one launch.
+    - **A run taken up again** (``EvalRun.lifetimes``) after it was stopped (cancelled, or out of its budget or its
+      account) is a second launch: what it had was there to be read before more came. The runs of a group taken up again
+      the same number of times share it. A holding that was lost is no stop: its process died, nobody ended it to read
+      it, so what finished it is the same launch, and an honest single reading is not charged for a restart.
+    - **Runs launched alone that ran at the same time** are one launch: an arm started while another was still running
+      is the other half of one comparison, and there was no moment between them at which either was done. A run is not
+      put with a run of its own arm that had finished before it started, which is that arm extended.
+
+    :param runs: The aspect's runs, by id.
+    :param results_by_cell: Each cell's results.
+    :return: Each run's launches, by run id, and whether one is missing for want of an ordered time.
+    """
+    arm_of: dict[str, str] = {}
+    scored: dict[str, list[datetime]] = {}
+    for (variant, _), members in results_by_cell.items():
+        for result in members:
+            arm_of[result.eval_run_id] = variant
+            if (at := _orderable(result.scored_at)) is not None:
+                scored.setdefault(result.eval_run_id, []).append(at)
+    short = False
+    taken_up: dict[str, tuple[datetime, ...]] = {}
+    alone: list[tuple[datetime, datetime, str, int]] = []
+    keys: dict[tuple[str, int], Hashable] = {}
+    for run in runs.values():
+        begun = [
+            _orderable(holding.started_at)
+            for before, holding in pairwise(run.lifetimes)
+            if before.lost is None and before.status != "running"
+        ]
+        short = short or None in begun
+        taken_up[run.id] = tuple(sorted(at for at in begun if at is not None))
+        for held in range(len(taken_up[run.id]) + 1):
+            launch = run.launch_group_id or run.id
+            keys[run.id, held] = ("launch", launch) if held == 0 else ("launch", launch, held)
+            ran = [at for at in scored.get(run.id, ()) if bisect_right(taken_up[run.id], at) == held]
+            if run.launch_group_id is None and ran:
+                started = _orderable(run.created_at) if held == 0 else taken_up[run.id][held - 1]
+                alone.append((min(started or ran[0], *ran), max(ran), run.id, held))
+    together: list[list[tuple[datetime, datetime, str, int]]] = []
+    for one in sorted(alone):
+        started, _, run_id, held = one
+        for others in together:
+            if any(other[1] >= started for other in others) and not any(
+                other[1] < started and arm_of[other[2]] == arm_of[run_id] for other in others
+            ):
+                others.append(one)
+                keys[run_id, held] = keys[others[0][2], others[0][3]]
+                break
+        else:
+            together.append([one])
+    return {
+        run_id: _Launches(begun, tuple(keys[run_id, held] for held in range(len(begun) + 1)))
+        for run_id, begun in taken_up.items()
+    }, short
+
+
 def _one_look_and_nothing_else(looks: Looks) -> bool:
     """Whether the looks say nothing past one look: no plan stated (in time or late), no count known only as a lower
     bound, and one look counted (or, unrecorded, one change of the evidence). Such looks qualify no reading and raise
@@ -2710,7 +2800,8 @@ def _orderable(stamp: str) -> datetime | None:
     try:
         return aware_instant(stamp, "a look")
     except ValueError:
-        # NOSILENT: an unorderable time dates no look; the bundle counts results with no ordered time apart
+        # NOSILENT: an unorderable time dates no look: the caller marks the count a lower bound, and the bundle counts
+        # results with no ordered time apart
         return None
 
 
