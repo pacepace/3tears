@@ -1797,8 +1797,8 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
 ) -> None:
     """Flips if a table waiting for a commit too big to list hears its file's keys in one turn of the loop once it
     reads (the audit's 337,000 keys, the copy answering nothing else meanwhile), or reads the file's rows on the loop:
-    the reach is read on a thread and the keys spelled in the copy's worker process. The change then applies whole, with
-    no L3 statement."""
+    the reach is read on a thread, and the keys spelled and the states they name found in the copy's worker process.
+    The change then applies whole, with no L3 statement."""
     monkeypatch.setattr(copy_follower, "FILE_POLL_SECONDS", 0.01, raising=False)
     world = _world()
     l3, log, lock, backend, follower = world
@@ -1831,6 +1831,17 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
         return texts(rows, key, instants)
 
     monkeypatch.setattr(copy_key_work, "key_text_table", watched_texts)
+    # the states the file's keys name, found here (heard_scopes_of, under _files_named): on the loop they held one turn
+    # 9.5 ms of the 10 ms bar (the pool host brooks-nas, 2026-12-24); they belong in the worker process
+    named_on_loop: list[int] = []
+    scopes_of = copy_follower.heard_scopes_of
+
+    def watched_scopes(prefix: str, column: Any) -> tuple[str, ...]:
+        if threading.get_ident() == loop_thread:
+            named_on_loop.append(len(column))
+        return scopes_of(prefix, column)
+
+    monkeypatch.setattr(copy_follower, "heard_scopes_of", watched_scopes)
     with turn_holds() as holds:
         # the writer's file lands whole under its name, as its rename lands it
         (staging / lost).replace(_volume / lost)
@@ -1839,8 +1850,14 @@ async def test_a_waited_for_commit_too_big_to_list_hears_its_keys_in_short_turns
     assert "heard_job" in _WORKERS.jobs, (
         f"the file's keys were not spelled in the copy's worker process: {_WORKERS.jobs}"
     )
-    longest = max(seconds for seconds, _ in holds)
-    assert longest < _WAIT_TURN_SECONDS, f"a turn held the loop {longest * 1000:.1f} ms hearing the file's keys"
+    assert named_on_loop == [], f"the states the file's keys name were found on the event loop: {named_on_loop}"
+    assert "heard_scopes_job" in _WORKERS.jobs, (
+        f"the states the file's keys name were not found in the copy's worker process: {_WORKERS.jobs}"
+    )
+    longest, held_by = max(holds)
+    assert longest < _WAIT_TURN_SECONDS, (
+        f"a turn held the loop {longest * 1000:.1f} ms hearing the file's keys ({held_by})"
+    )
     assert await follower.catch_up()
     assert await _same_now(backend, l3)
     assert l3.statements == 0
