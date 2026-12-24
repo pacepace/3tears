@@ -238,7 +238,8 @@ VERDICT_OUTCOMES: dict[str, frozenset[str]] = {
 #: it inside the margin), ``untestable`` (no test could run), ``too_few_cases`` (an arm had fewer cases than a rate
 #: is read on, so the report states no difference). A bar: ``interval_clears``, ``interval_misses``,
 #: ``interval_straddles``, ``too_few_observations``, ``no_observations``. A guardrail: ``within_margin`` (held),
-#: ``beyond_margin`` (breached), ``interval_straddles`` or ``no_interval`` (undecided).
+#: ``beyond_margin`` (breached), ``interval_straddles`` or ``no_interval`` (undecided). Any of the three:
+#: ``failed_left_out`` (the measure declares no range, and the side the claim would favour failed trials it leaves out).
 VerdictReason = Literal[
     "separated",
     "inside_margin",
@@ -255,6 +256,7 @@ VerdictReason = Literal[
     "within_margin",
     "beyond_margin",
     "no_interval",
+    "failed_left_out",
 ]
 
 

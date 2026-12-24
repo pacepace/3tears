@@ -2082,6 +2082,20 @@ class ComparedCell(EvalDocumentModel):
         description="Of those left out, the cases the other side ran and failed on without answering, on every try it was not "
         "lost on.",
     )
+    n_failed_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Where the measure declares no range and the side `delta` favours failed some of the trials it leaves out "
+        "(`unread_left_out`): how many of this side's its candidate failed. Nothing bounds what they would have read, so "
+        "the comparison claims nothing. 0 everywhere else.",
+    )
+    n_ran: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="The trials this side ran, stated where a side's `n_failed_left_out` is.",
+    )
 
 
 class PairingCorrelation(EvalDocumentModel):
@@ -2228,7 +2242,9 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "On a measure that declares no range, the control's trials and the arm's that it applies to and that were "
             "not read on it: nothing bounds what they would have read, so the comparison is made without them and a page "
-            "says how many. None where every trial was read, and where a range bounds them (`unknown_passes`)."
+            "says how many. Where the side `delta` favours failed some of them (`ComparedCell.n_failed_left_out`) it "
+            "claims nothing: the p is 1 and there is no interval. None where every trial was read, and where a range "
+            "bounds them (`unknown_passes`)."
         ),
     )
     hedges_g: float | None = Field(
@@ -2435,6 +2451,12 @@ class FamilyComparison(EvalDocumentModel):
             "where no advice is read: a secondary reading, or a contrast no bet read (an engine campaign's)."
         ),
     )
+
+    @property
+    def failed_left_out(self) -> int:
+        """How many failed trials keep it from claiming a direction, both sides' together
+        (`ComparedCell.n_failed_left_out`); 0 where none does."""
+        return self.control.n_failed_left_out + self.contrast.n_failed_left_out
 
     @property
     def sample(self) -> tuple[list[float], list[float]] | None:
@@ -2700,6 +2722,12 @@ class ArmCases(EvalDocumentModel):
         description="By kind of reading, then its key, for each reading some trial of the arm was not read on: for each "
         "case, how many trials the arm ran on it, and the setup did not lose, that the reading holds nothing of (on the "
         "pass, whose pass is unknown). Empty where every trial was read on everything that applies.",
+    )
+    failed_left_out: dict[Literal["measure", "judged"], dict[str, int]] = Field(
+        default_factory=dict,
+        exclude_if=lambda value: not value,
+        description="By kind of reading, then its key, for each that declares no range: how many of those trials the "
+        "candidate failed. Nothing bounds what they would have read, so a gap in the arm's favour claims nothing.",
     )
     ran: int | None = Field(
         default=None,
@@ -3867,7 +3895,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by unread trials: a comparison's and a floor contrast's `unknown_passes`, an arm's cases' `unknown_passes`
     # and a frontier point's, a comparison's `unread_left_out`, a compared cell's `n_left_unread` and `n_left_failed`, and
     # a bar verdict's and a guardrail cell's `n_unread` and `n_unread_left_out` are written only where some trial was not
-    # read on something that applies to it, and are no part of a version 2 pre-image (`_ADDED_SINCE_V2`). Where one is,
+    # read on something that applies to it, and are no part of a version 2 pre-image (`_ADDED_SINCE_V2`). So are what
+    # they say of the trials a candidate failed (`n_failed_left_out`, `failed_left_out`, `n_ran`). Where one is,
     # the figures moved with it, and the fingerprint does too.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
@@ -5124,6 +5153,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # The trials a contrast, a floor, an arm's cases, a bar or a guardrail was not read on (`FamilyComparison`,
     # `FloorContrast`, `ArmCases`; `ComparedCell`; `BarVerdict`, `GuardrailCell`).
     | {"unknown_passes", "unread_left_out", "n_left_unread", "n_left_failed", "n_unread", "n_unread_left_out"}
+    # Those a candidate failed on a measure with no range, which keep a claim in its favour from being made
+    # (`ComparedCell`, `ArmCases`, `BarVerdict`, `GuardrailCell`).
+    | {"n_failed_left_out", "failed_left_out", "n_ran"}
 )
 
 

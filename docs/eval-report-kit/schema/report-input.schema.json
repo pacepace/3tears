@@ -745,7 +745,7 @@
     },
     "unknown_passes": {
      "anyOf": [{"$ref": "#/$defs/UnknownTrials"}, {"type": "null"}],
-     "description": "The trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends (`unread_left_out`)."
+     "description": "The trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends (`unread_left_out`), unless that keeps the contrast from claiming a direction (`failed_left_out`)."
     },
     "unread_left_out": {
      "anyOf": [
@@ -760,6 +760,10 @@
       }
      ],
      "description": "On a measure that declares no range, the control's trials and the arm's that were not read on it, and that the contrast leaves out, since nothing bounds them; none where every one was read."
+    },
+    "failed_left_out": {
+     "anyOf": [{"type": "integer"}, {"type": "null"}],
+     "description": "Of those left out, how many were failed, where the arm the delta favours failed some: a trial it failed could have read anything, so the contrast claims no direction, and its unknown_passes are opposed. None everywhere else. Declaring a range on the measure has them counted."
     },
     "delta_note": {
      "anyOf": [

@@ -532,10 +532,9 @@ def _unknown_said(
                 read = contrast_luck(report_input, contrast) if contrast is not None else None
                 held_open = read.unknown_said(look.arm(arm).name, base) if read is not None else None
                 left_out = sum(contrast.unread_left_out or ()) if contrast is not None else 0
-                for said in (
-                    held_open,
-                    unread_trials_said(0, left_out, on=label_case(_reader_name(report_input, measure, look))),
-                ):
+                failed = (contrast.failed_left_out or 0) if contrast is not None else 0
+                on = label_case(_reader_name(report_input, measure, look))
+                for said in (held_open, unread_trials_said(0, left_out, failed, on=on)):
                     if said and said not in found.setdefault(name, []):
                         found[name].append(said)
     return [f"{label_case(name)}: {'; '.join(said)}." for name, said in found.items() if said]

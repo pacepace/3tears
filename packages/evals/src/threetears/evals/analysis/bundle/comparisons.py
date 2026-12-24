@@ -62,7 +62,7 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.analysis.aspects import AspectDeclaration
-from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE, unknown_passes_said
+from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE, unknown_passes_said, unread_trials_said
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.significance import (
     SeparationTest,
@@ -94,6 +94,7 @@ from threetears.evals.kernel.metrics import (
     is_latency_measure,
     materiality,
     reads_as_rate,
+    reads_turns,
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView, rejudge_records
@@ -154,6 +155,7 @@ from threetears.evals.analysis.bundle.cell_reads import (
     took_no_turn,
     projected_readings,
     unread_by_case,
+    failed_by_case,
 )
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
@@ -611,6 +613,40 @@ def _read_both_ways(
     )
 
 
+def _less_what_failed(one: _Tested, pair: tuple[_CellReads, _CellReads]) -> _Tested:
+    """A comparison on a measure that declares no range, with the trials it leaves out counted, and claiming nothing where
+    the side its difference favours failed some of them.
+
+    On a declared range such a trial is read at both ends (:func:`_read_both_ways`). With none, nothing bounds what it
+    would have read, so a version that fails on the cases it would have got wrong would lead on the ones it answered.
+    The p is then 1, there is no interval (:func:`_drawn`), and the reason names the remedy. A difference against the side
+    that failed stands: failing cannot have flattered the other. So does one beside trials that went unread some other
+    way.
+
+    :param one: The comparison over the trials read, uncorrected.
+    :param pair: What the control's cell and the arm's read.
+    """
+    comparison = one.comparison
+    reading = comparison.reading, comparison.name
+    left_out = _left_out_on(reading, pair)
+    failed = tuple(side.failed_left_out.get(reading, 0) for side in pair)
+    comparison = comparison.model_copy(update={"unread_left_out": left_out})
+    if not comparison.delta or not failed[(comparison.delta > 0) == comparison.higher_is_better]:
+        return one._replace(comparison=comparison)
+    sides = {
+        side: cell.model_copy(update={"n_failed_left_out": count, "n_ran": read.passes.ran})
+        for side, cell, count, read in zip(
+            ("control", "contrast"), (comparison.control, comparison.contrast), failed, pair, strict=True
+        )
+    }
+    if comparison.verdict == "untested":
+        return one._replace(comparison=comparison.model_copy(update=sides))
+    p_raw = None if one.p_raw is None else 1.0
+    reason = unread_trials_said(0, sum(left_out or ()), sum(failed))
+    update = {**sides, "p_raw": p_raw, "not_separated_reason": reason}
+    return one._replace(p_raw=p_raw, comparison=comparison.model_copy(update=update))
+
+
 def _trial_pass_counts(members: list[ResultView], standard: PassStandard) -> ReadingCounts:
     """One cell's overall pass rate per case, as counts: each case's usable trials passed and its usable trials, the
     case's share passed being the one over the other, and its trials whose pass is unknown.
@@ -769,6 +805,9 @@ def _drawn(one: _Tested, level: float) -> _Drawn:
             drawn[0].on_bounded,
         )
     comparison = one.comparison
+    if comparison.failed_left_out:
+        # Nothing bounds the trials its favoured side failed, so nothing bounds the difference either.
+        return _Drawn(None, None, False)
     control_sample, contrast_sample = one.samples
     bounded = (
         None
@@ -2130,12 +2169,15 @@ class _CellReads(NamedTuple):
     :ivar counts: Its trials as counts: the pass rate's always, and every other reading's that some cell read with this
         one leaves a trial unread on (:func:`unread_by_case`) and whose scale has two ends (:func:`unread_ends`).
     :ivar left_out: The trials it was not read on each reading of that declares no range, by case: nothing bounds them.
+    :ivar failed_left_out: How many of those its candidate failed, on each such reading but a turn's time or spend, which
+        a failed trial has or has not and never hides.
     """
 
     values: dict[tuple[ComparisonReading, str], dict[str, float]]
     observed: dict[tuple[ComparisonReading, str], dict[str, int]]
     counts: dict[tuple[ComparisonReading, str], ReadingCounts]
     left_out: dict[tuple[ComparisonReading, str], dict[str, int]]
+    failed_left_out: dict[tuple[ComparisonReading, str], int]
 
     @property
     def passes(self) -> ReadingCounts:
@@ -2168,6 +2210,7 @@ def _cells_read(
         reading: found for reading in known if (found := unread_ends(reading, catalog, measures_judged)) is not None
     }
     unbounded = [reading for reading in known if reading_range(reading, catalog, measures_judged) is None]
+    hidden = [reading for reading in unbounded if reading[0] == "judged" or not reads_turns(catalog[reading[1]])]
     read: dict[CellKey, _CellReads] = {}
     for key, members in results_by_cell.items():
         by_reading, counted, totals = _per_case(members, judged_rows, profile=profile, totalled=ends)
@@ -2186,11 +2229,13 @@ def _cells_read(
         observed: dict[tuple[ComparisonReading, str], dict[str, int]] = dict(counted.items())
         values[passed] = passes.shares()
         observed[passed] = {case: usable for case, (_, usable) in passes.graded.items()}
+        failed = failed_by_case(members, judged_rows, standard.case_readings, projected, catalog) if hidden else {}
         read[key] = _CellReads(
             values,
             observed,
             {**counts, passed: passes},
             {reading: unread[key][reading] for reading in unbounded if reading in unread[key]},
+            {reading: sum(failed[reading].values()) for reading in hidden if reading in failed},
         )
     return read
 
@@ -2470,15 +2515,11 @@ def multiple_comparisons(
                     standard,
                 )
                 one = _read_both_ways(one, counts, (control_key, contrast_key), compare)
+                one = _less_what_failed(one, (read[control_key], read[contrast_key]))
                 confounds = pair_confounds[(control_key, contrast_key)]
                 tested.append(
                     one._replace(
-                        comparison=one.comparison.model_copy(
-                            update={
-                                "mechanism_confounds": confounds,
-                                "unread_left_out": _left_out_on(reading, (read[control_key], read[contrast_key])),
-                            }
-                        ),
+                        comparison=one.comparison.model_copy(update={"mechanism_confounds": confounds}),
                         rate=_is_rate(reading, catalog, judged_ranges),
                     )
                 )
@@ -2547,6 +2588,10 @@ def multiple_comparisons(
             (contrast_key, values[contrast_key].get(reading, {})),
             counts=(read[control_key].counts.get(reading), read[contrast_key].counts.get(reading)),
             left_out=_left_out_on(reading, (read[control_key], read[contrast_key])),
+            failed=(
+                read[control_key].failed_left_out.get(reading, 0),
+                read[contrast_key].failed_left_out.get(reading, 0),
+            ),
             contended=_contended_sides(reading, (control_key, contrast_key), catalog, contended),
             looks=planned_looks,
         )
@@ -2687,8 +2732,8 @@ def identical_arms_readings(
         )
         counts = _counts_on(reading, (first[1], again[1]), (before, after), readings, range_of, standard)
         one = _read_both_ways(one, counts, (first[0], again[0]), compare)
-        left_out = one.comparison.model_copy(update={"unread_left_out": _left_out_on(reading, (before, after))})
-        tested.append(one._replace(comparison=left_out, rate=_is_rate(reading, catalog, judged_ranges)))
+        one = _less_what_failed(one, (before, after))
+        tested.append(one._replace(rate=_is_rate(reading, catalog, judged_ranges)))
     return IdenticalArmsReadings(tuple(tested))
 
 
@@ -2792,6 +2837,10 @@ def _arm_cases(
         unknown: dict[ComparisonReading, dict[str, list[int]]] = {}
         for (kind, name), by_unread in sorted(unread.items()):
             unknown.setdefault(kind, {})[name] = [by_unread.get(case, 0) for case in cases]
+        failed: dict[Literal["measure", "judged"], dict[str, int]] = {}
+        for (kind, name), count in sorted(read[key].failed_left_out.items()):
+            if kind != "trial" and (kind, name) in found:
+                failed.setdefault(kind, {})[name] = count
         if values:
             held.append(
                 ArmCases(
@@ -2800,6 +2849,7 @@ def _arm_cases(
                     cases=cases,
                     values=values,
                     unknown_passes=unknown,
+                    failed_left_out=failed,
                     ran=passes.ran,
                 )
             )
@@ -3495,6 +3545,7 @@ def _guardrail_check(
     *,
     counts: tuple[ReadingCounts | None, ReadingCounts | None] = (None, None),
     left_out: tuple[int, int] | None = None,
+    failed: tuple[int, int] = (0, 0),
     contended: tuple[str, ...] = (),
     looks: int | None = None,
 ) -> GuardrailCheck:
@@ -3508,7 +3559,8 @@ def _guardrail_check(
 
     **Where some trials were not read on it** (``counts``), it is held, or breached, only whichever way they went
     (:func:`~threetears.evals.analysis.stats.guardrail_whichever_way`). On a reading that declares no range nothing
-    bounds them: it is decided on the trials left, and the check says how many that leaves out (``left_out``).
+    bounds them: it is decided on the trials left, and the check says how many that leaves out (``left_out``). A breach
+    favours the control, so it is not called where the control ``failed`` some of those.
 
     The samples are the ones a comparison on the same reading would read (:func:`_test_samples`), so a
     guardrail and a comparison never disagree about which cases were compared. An undecided check says
@@ -3527,7 +3579,11 @@ def _guardrail_check(
     mean_b = sum(b) / len(b) if b else None
     margin = guardrail.margin or 0.0
     reason = None
-    if verdict.decision == "undecided":
+    uncalled = verdict.decision == "breached" and failed[0] > 0
+    if uncalled:
+        verdict = verdict._replace(decision="undecided", interval=None, basis=None)
+        reason = unread_trials_said(0, sum(left_out or ()), sum(failed))
+    elif verdict.decision == "undecided":
         if contended and (len(a) < 2 or len(b) < 2):
             reason = (
                 f"the {' and the '.join(contended)}'s latency was read while other cells or runs executed beside it, "
@@ -3573,6 +3629,7 @@ def _guardrail_check(
             mean=mean_a,
             n_unread=0 if unread is None else unread.control,
             n_unread_left_out=0 if left_out is None else left_out[0],
+            n_failed_left_out=failed[0] if uncalled else 0,
         ),
         contrast=GuardrailCell(
             variant_key=contrast_key[0],
@@ -3581,6 +3638,7 @@ def _guardrail_check(
             mean=mean_b,
             n_unread=0 if unread is None else unread.contrast,
             n_unread_left_out=0 if left_out is None else left_out[1],
+            n_failed_left_out=failed[1] if uncalled else 0,
         ),
         test=("paired" if paired else "unpaired") if verdict.interval is not None else None,
         delta=None if mean_a is None or mean_b is None else mean_b - mean_a,

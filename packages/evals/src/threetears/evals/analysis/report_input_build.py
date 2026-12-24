@@ -105,6 +105,7 @@ from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
 from threetears.evals.analysis.comparison_luck import (
     Observations,
+    cells_failed,
     cells_left_out,
     cells_read,
     cells_unknown,
@@ -112,6 +113,7 @@ from threetears.evals.analysis.comparison_luck import (
     cost_observations,
     luck_over_rigs,
     luck_read,
+    luck_unclaimed,
 )
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
@@ -1187,6 +1189,12 @@ class _Builder:
         (before, after), counts, paired = cells_read(cells, kind, name)
         ends = unread_ends((kind, name), aspect.measure_catalog, aspect.judged_measures)
         base, arm = cells
+        delta = math.fsum(after) / len(after) - math.fsum(before) / len(before)
+        luck = luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends))
+        left_out = cells_left_out(cells, kind, name) if ends is None else None
+        failed = cells_failed(cells, kind, name, favoured=_favoured(aspect, kind, name, delta))
+        if failed and left_out is not None:
+            luck = luck_unclaimed(luck, left_out, (base.ran or 0, arm.ran or 0))
         return Contrast(
             arm=self.arm(arm.variant_key),
             control=self.arm(base.variant_key),
@@ -1194,14 +1202,15 @@ class _Builder:
             measure=name,
             aspect=aspect.aspect,
             verdict="untested",
-            delta=math.fsum(after) / len(after) - math.fsum(before) / len(before),
+            delta=delta,
             reason=_NO_CONTROL,
             n_cases=len(after),
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
             aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
-            **luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends)),
-            unread_left_out=cells_left_out(cells, kind, name) if ends is None else None,
+            **luck,
+            unread_left_out=left_out,
+            failed_left_out=failed or None,
         )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
@@ -1303,6 +1312,7 @@ class _Builder:
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
             **(comparison_luck(aspect, comparison) if counted else {}),
             unread_left_out=comparison.unread_left_out,
+            failed_left_out=comparison.failed_left_out or None,
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )
@@ -1640,6 +1650,20 @@ _NOT_BY_CASE = "Its figures case by case are not held, so how often luck alone w
 
 def _apart(control: float | None, arm: float | None) -> float | None:
     return None if control is None or arm is None else arm - control
+
+
+def _favoured(
+    aspect: AnalysisContextBundle, kind: Literal["trial", "measure", "judged"], name: str, delta: float
+) -> Literal[0, 1] | None:
+    """Which of two arms a gap on a reading favours, the one read against (0) or the compared one (1); None for no gap,
+    and where neither end of the reading is better."""
+    if kind == "measure":
+        higher = aspect.measure_catalog[name].higher_is_better
+    else:
+        higher = next((judged.higher_is_better for judged in aspect.judged_measures if judged.name == name), True)
+    if higher is None or not delta:
+        return None
+    return 1 if (delta > 0) == higher else 0
 
 
 #: How far, as a share of the whole cost gap, sources may move against it and still leave the rest a share each: past it,

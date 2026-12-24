@@ -768,7 +768,8 @@ is the truth about coarse data: a perfect record shows a pass/fail guardrail wit
 bets in a fixed pseudo-random order, so the order cases were listed in cannot steer it. **With no declared range a
 guardrail is never `held`**: no test of a mean holds its rate there (an unbounded value can hide a rare large
 move), so the row reads `undecided` and says to declare the range. It can still read `breached`, off the t interval,
-which blocks an arm rather than clearing one; that claim's rate is not guaranteed on skewed values
+which blocks an arm rather than clearing one, unless the control failed trials the row leaves out; that claim's rate is
+not guaranteed on skewed values
 ([open problems](open-problems.md#a-guardrail-is-held-only-on-a-declared-range-accepted-limit)). The interval
 column marks such a row `(t: no declared range)`. An `undecided` guardrail does not block adoption because at a few cases and no margin almost every
 guardrail is undecided, and a rule that blocked them all would block every adoption.
@@ -879,13 +880,23 @@ Which trials those are depends on the reading:
 - *A trial the arm failed*: it crashed, its model refused, or it ran out of time. It fails the pass. On anything else,
   what was read before it failed counts as it stands (a goal check nobody graded counts as failed), and what was not
   read is unread like any other. A turn's time or spend does not apply to one that took no turn.
+- *A case every try of which failed*, on every arm. Nothing was read there, so nothing shows which checks and scores it
+  has. A bar reads one arm alone, so it counts each of those failed trials as not read on its own measure: a version
+  that refuses the same cases every time clears no bar on the ones it answers. A schedule's bar does the same over its
+  window. A comparison leaves such a case out, since a case both versions failed favours neither.
 - *A claim reading or a unit dimension*, which reads what the arm said. An arm that answered and said nothing has been
   read, and has nothing to count. One that failed before it said anything has not.
 - *A measure the host records with no declared range*, such as a count, has no ends to count at. It is read on the
   trials left, and its bar, its contrast and its guardrail say so: `20 trials were not read on it and are left out,
-  since the measure declares no range`. Declare a range on the measure and they are counted at both ends. A measure
-  with no better direction makes no claim for them to undo. The engine's own times, tokens and costs are read on the
-  trials that hold one.
+  since the measure declares no range`. Where the arm a claim would favour *failed* some of them, the claim is not
+  made: it may have failed on just the cases it would have done badly on, and nothing says how badly. The contrast reads
+  `undecided` with no luck figure and no interval, its bar reads `undecided`, a guardrail is not `breached` against a
+  control that failed, and each adds how many failed: `8 of them failed, so declare a range on the measure to have them
+  counted`. With a range they are counted at both ends, and the claim is made where it holds at both. A claim against
+  the arm that failed stands, since failing cannot have flattered the other arm, and a bar already missed stays missed.
+  Trials that went unread for another reason (nothing was recorded on them) are left out and counted, and undo no claim.
+  A measure with no better direction makes no claim for them to undo. The engine's own times, tokens and costs, and
+  a host's measure of time or spend, are read on the trials that hold one.
 
 A case the other version has no reading on at all is left out of a paired test, and the count of cases says why: not
 run by the other side, lost, failed without answering, or not read. Its trials are still counted both ways.

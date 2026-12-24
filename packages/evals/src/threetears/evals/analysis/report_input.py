@@ -1018,13 +1018,21 @@ class Contrast(_Part):
         default=None,
         exclude_if=lambda value: value is None,
         description="The trials that were not read on it, which the luck and its range allow for; none where every one "
-        "was, and where its scale has no ends (`unread_left_out`).",
+        "was, and where its scale has no ends (`unread_left_out`), unless that keeps the contrast from claiming a "
+        "direction (`failed_left_out`).",
     )
     unread_left_out: tuple[int, int] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="On a measure that declares no range, the control's trials and the arm's that were not read on it, and "
         "that the contrast leaves out, since nothing bounds them; none where every one was read.",
+    )
+    failed_left_out: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Of those left out, how many were failed, where the arm the delta favours failed some: a trial it "
+        "failed could have read anything, so the contrast claims no direction, and its unknown_passes are opposed. None "
+        "everywhere else. Declaring a range on the measure has them counted.",
     )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,

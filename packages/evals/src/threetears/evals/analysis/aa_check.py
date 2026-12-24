@@ -285,7 +285,8 @@ def _pair_checks(pair: AaPair, comparisons: Sequence[FamilyComparison]) -> list[
             interval=comparison.interval,
             p_adjusted=comparison.p_adjusted,
             luck=None
-            if comparison.case_observations is not None and luck_misled(*comparison.case_observations)
+            if comparison.failed_left_out
+            or (comparison.case_observations is not None and luck_misled(*comparison.case_observations))
             else luck_p(*samples, paired=comparison.test == "paired"),
             reading=check_reading(comparison.reading, comparison.name),
             sample_cases=comparison.contrast.n_cases,

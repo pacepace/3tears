@@ -8,7 +8,7 @@ frontier lens is handed.
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Literal, NamedTuple
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
@@ -45,6 +45,8 @@ from threetears.evals.kernel.metrics import (
     FRONTIER_RANKING_MEASURE,
     MeritAxis,
     goal_check_measure,
+    goal_check_of,
+    reads_turns,
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView
@@ -60,6 +62,7 @@ from threetears.evals.analysis.bundle.measures import measure_collection, pool_m
 from threetears.evals.analysis.bundle.cell_reads import (
     cannot_tell_on,
     CellKey,
+    failed_by_case,
     judged_rows_with_nulls,
     judged_values,
     member_run_ids,
@@ -138,6 +141,7 @@ class _BarReading(NamedTuple):
 
     :ivar unread: The trials it applies to and was not read on, which ``interval`` holds at both ends of its range.
     :ivar left_out: The same trials where it declares no range: nothing bounds them, so nothing here reads them.
+    :ivar failed: How many of those left out the candidate failed, on any measure but a turn's time or spend.
     """
 
     mean: float | None
@@ -147,6 +151,7 @@ class _BarReading(NamedTuple):
     interval: tuple[float, float] | None
     unread: int = 0
     left_out: int = 0
+    failed: int = 0
 
 
 #: What adjudicating a bar came to — see :attr:`BarAdjudication.state`.
@@ -207,12 +212,16 @@ def _bar_reading(
         reading applies to trials of the cell that were not read on it, it covers the same with every one of them
         at each end of the scale too (:func:`_covering_the_unread`), so a bar is cleared, or missed, only where they
         could not have changed it. A measure that declares no range has no ends to count them at, so it is read on the
-        trials left and says how many those leave out.
+        trials left and says how many those leave out, and how many of them the candidate failed.
     """
+    catalog = {bar.name: bar.descriptor}
 
-    def unread_on(reading: CaseReading) -> dict[str, int]:
-        found = unread_by_case(members, judged_rows, applying, projected, {bar.name: bar.descriptor})
-        return found.get(reading, {})
+    def covering(reading: CaseReading, values: Sequence[float], cases: Sequence[str], read: _BarReading) -> _BarReading:
+        unread = unread_by_case(members, judged_rows, applying, projected, catalog).get(reading, {})
+        if bar.descriptor.value_range is not None or reads_turns(bar.descriptor):
+            return _covering_the_unread(bar, values, cases, read, unread)
+        failed = failed_by_case(members, judged_rows, applying, projected, catalog).get(reading, {})
+        return read._replace(left_out=sum(unread.values()), failed=sum(failed.values()))
 
     if bar.kind in ("measure", "goal_state"):
         # A check's rate is the measure the walk publishes for it, read here rather than recomputed,
@@ -224,11 +233,10 @@ def _bar_reading(
             return None
         interval = None if summary.ci_low is None or summary.ci_high is None else (summary.ci_low, summary.ci_high)
         read = _BarReading(summary.mean, summary.sem, summary.n, summary.n_independent, interval)
-        unread = unread_on(("measure", name))
-        if not unread or interval is None:
+        if interval is None:
             return read
         pooled = pool_measures(members, profile=profile, undeclared="scored").pooled[name]
-        return _covering_the_unread(bar, [float(value) for value in pooled[1]], pooled[2], read, unread)
+        return covering(("measure", name), [float(value) for value in pooled[1]], pooled[2], read)
     rows = [
         (float(record.value), record.test_case_id)
         for result in non_faulted(members)
@@ -245,7 +253,42 @@ def _bar_reading(
     read = _BarReading(
         sum(values) / len(values), clustered_standard_error(values, cases), len(values), len(set(cases)), interval
     )
-    return read if interval is None else _covering_the_unread(bar, values, cases, read, unread_on(("judged", bar.name)))
+    return read if interval is None else covering(("judged", bar.name), values, cases, read)
+
+
+def _applying_with(
+    bar: BarName,
+    applying: Mapping[str, frozenset[CaseReading]],
+    projected: Mapping[str, frozenset[str]],
+    unanswered: Collection[str],
+) -> tuple[Mapping[str, frozenset[CaseReading]], Mapping[str, frozenset[str]]]:
+    """What each case was read on, with a bar's own reading added on the cases no arm answered.
+
+    A judged reading is added to the projected ones, since a bar on it reads the projected rows. Two bars are kept off
+    some of those cases:
+
+    - A measure the engine takes itself (a cost, a time) and no grader gives. It is read on every trial that holds it.
+    - A goal check, on a case whose failed trials carry other checks and not it. The runner fills in every check a
+      failed trial was held to, so that case never had this one.
+
+    :param bar: The resolved bar name.
+    :param applying: What each case was read on, over every arm.
+    :param projected: The same for the readings only the projection carries.
+    :param unanswered: The cases no arm answered.
+    :return: Both, as given but for those cases.
+    """
+    if bar.kind == "judged":
+        added = {case: projected.get(case, frozenset()) | {bar.name} for case in unanswered}
+        return applying, {**projected, **added}
+    reading: CaseReading = ("measure", bar.name if bar.kind == "measure" else goal_check_measure(bar.name))
+    if not any(reading in held for held in applying.values()):
+        return applying, projected
+    about = {
+        case: applying.get(case, frozenset())
+        for case in unanswered
+        if bar.kind == "measure" or not any(goal_check_of(name) for _, name in applying.get(case, ()))
+    }
+    return {**applying, **{case: held | {reading} for case, held in about.items()}}, projected
 
 
 def _covering_the_unread(
@@ -337,6 +380,7 @@ def bar_adjudications(
     profile: HostProfile,
     applying: Mapping[str, frozenset[CaseReading]],
     projected: Mapping[str, frozenset[str]],
+    unanswered: Collection[str],
 ) -> list[BarAdjudication]:
     """Adjudicate every applicable bar against every cell.
 
@@ -363,6 +407,9 @@ def bar_adjudications(
         (:func:`~threetears.evals.kernel.scoring.case_readings`), which says whose trials a bar's measure was not read on.
     :param projected: The same for the readings only the projection carries
         (:func:`~threetears.evals.analysis.bundle.cell_reads.projected_readings`).
+    :param unanswered: The cases no arm answered (:func:`~threetears.evals.analysis.bundle.cell_reads.unanswered_cases`).
+        Every trial there failed, so nothing was read to say what applies: each bar takes its own measure to
+        (:func:`_applying_with`), and a version that refuses a case on every try clears no bar on the cases left.
     :return: One adjudication per applicable bar, in :func:`_applicable_bars` order.
     """
     judged_rows: dict[str, list[ScoreRecord]] = {}
@@ -414,9 +461,10 @@ def bar_adjudications(
                     )
                 )
         else:
+            on_cases, on_projected = _applying_with(resolved, applying, projected, unanswered)
             readings = {
                 key: _bar_reading(
-                    resolved, members, judged_rows, profile=profile, applying=applying, projected=projected
+                    resolved, members, judged_rows, profile=profile, applying=on_cases, projected=on_projected
                 )
                 for key, members in results_by_cell.items()
             }
@@ -431,6 +479,14 @@ def bar_adjudications(
                 for key, members in results_by_cell.items():
                     read = readings[key] or _BarReading(None, None, 0, 0, None)
                     interval = read.interval
+                    cleared = (
+                        None
+                        if interval is None
+                        else interval_clears(interval, threshold, margin=margin, higher_is_better=higher_is_better)
+                    )
+                    # On a measure that declares no range nothing bounds what a failed trial would have read, so the
+                    # trials left clear no bar for the arm that failed it. A bar they miss is missed all the same.
+                    uncalled = cleared is True and read.failed > 0
                     verdicts.append(
                         BarVerdict(
                             variant_key=key[0],
@@ -443,13 +499,12 @@ def bar_adjudications(
                             n_infra_excluded=0 if keeps_faults else len(members) - len(counted_by_cell[key]),
                             n_unread=read.unread,
                             n_unread_left_out=read.left_out,
+                            n_failed_left_out=read.failed if uncalled else 0,
                             n_cannot_tell=cannot_tell_on(resolved, counted_by_cell[key], judged_rows),
                             ci_low=None if interval is None else interval[0],
                             ci_high=None if interval is None else interval[1],
                             margin=margin,
-                            cleared=None
-                            if interval is None
-                            else interval_clears(interval, threshold, margin=margin, higher_is_better=higher_is_better),
+                            cleared=None if uncalled else cleared,
                             judge_evidence_tier=_judged_bar_tier(resolved, members, judged_rows, tiers=tiers),
                         )
                     )

@@ -16,6 +16,8 @@ Mutations that turn this file red (each run against a saved copy and restored fr
   comparisons, the primary dimension, a check's own row.
 - ``stats.guardrail_whichever_way`` keeping the graded decision, or reading one end alone.
 - ``bars._covering_the_unread`` widening nothing (a schedule's bars too, in ``test_schedule_bars.py``).
+- ``bars._applying_with`` adding a bar's reading to no case, to every case, or to one whose failed trials carry other
+  goal checks; ``cell_reads.unanswered_cases`` told by what a trial holds and not by its failure.
 - ``floors.project_rate`` counting cases where only unread trials hold a rate open; ``settle`` sizing one.
 - ``report_margins.measures_named`` looking a goal check's bar up by its text alone.
 - ``ChangeLuck.clause`` or the page's headline giving a figure to a gap that could run either way.
@@ -24,6 +26,10 @@ Mutations that turn this file red (each run against a saved copy and restored fr
   setup lost; ``unread_by_case`` counting a failed call on a turn's time.
 - ``floors._read_on`` turning a lower-is-better measure's per-case values and not its two ends.
 - ``unread_trials_said`` handed no count left out: the bar, the contrast, the guardrail and the gate each lose it.
+- ``comparisons._less_what_failed`` withholding nothing, every claim, or a claim against the side that failed;
+  ``bars`` calling a bar cleared over ``failed`` trials, or withholding a missed one (``test_schedule_bars.py``);
+  ``_guardrail_check`` breaching against a control that ``failed``; ``comparison_luck`` giving the luck of the trials left;
+  ``cells_failed`` counting none.
 - ``scorecard._reconciled`` blaming the interval; ``pass_rule._some_cases`` leaving out the cases a check applied to.
 """
 
@@ -70,7 +76,10 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report_input import BarRead, Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.campaign_bundle import CampaignBundle
+from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import BarOverride, RateDrop
+from threetears.evals.kernel.analysis_measures import BarVerdict
 from threetears.evals.kernel.covariates import TURN_BUDGET_ENDED_KEY
 from threetears.evals.kernel.host import MeasureRegistry
 from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
@@ -291,6 +300,29 @@ async def test_a_gate_says_how_many_trials_a_score_with_no_range_was_read_withou
     left_out = "20 trials were not read on it and are left out, since the measure declares no range"
     (guardrail,) = result.guardrails()
     assert left_out in guardrail["decision"] and left_out in result.gate().render()
+
+
+async def test_a_guardrail_with_no_range_is_not_breached_against_a_control_that_crashed() -> None:
+    """``today`` crashes on its shallow answers, so the deep ones left read past ``cheap``'s by more than the margin."""
+    today, cheap = _version(80, 0.8, seed=1, crashes=True), _version(80, 0.75, seed=2)
+    result = await _compared(today, cheap, graders=[_is_right, grader(_depth, guard=0.5)])
+
+    (guardrail,) = result.guardrails()
+    assert guardrail["outcome"] == "undecided"
+    assert guardrail["decision"].count("16 trials were not read on it and are left out") == 1
+    assert "all of them failed, so declare a range on the measure to have them counted" in guardrail["decision"]
+
+
+async def test_a_version_that_crashes_is_not_ahead_on_a_score_with_no_range() -> None:
+    """Read on the answers it gave, ``cheap`` scored five points deeper on one case in four, and the gate passed."""
+    result = await _compared(
+        _version(80, 0.75, seed=1), _version(80, 0.75, seed=2, crashes=True), graders=[grader(_depth)]
+    )
+
+    (row,) = result.contrasts()
+    assert row["outcome"] == "not_separated" and result.gate().outcome == "undecided"
+    said = "all of them failed, so declare a range on the measure to have them counted"
+    assert said in result.gate().render() and "better" not in result.gate().render()
 
 
 # --- a campaign -------------------------------------------------------------------------------------------------------
@@ -549,10 +581,16 @@ def _measured(asked: Asked, *measures: MetricDescriptor) -> Asked:
 
 
 def _graded(
-    name: str, reader_name: str, data_type: Literal["boolean", "numeric"], *, higher_is_better: bool = True
+    name: str,
+    reader_name: str,
+    data_type: Literal["boolean", "numeric"],
+    *,
+    higher_is_better: bool = True,
+    value_range: tuple[float, float] | None = None,
 ) -> MetricDescriptor:
     return CITED_MEASURE.model_copy(
         update={
+            "value_range": value_range,
             "name": name,
             "reader_name": reader_name,
             "data_type": data_type,
@@ -564,6 +602,7 @@ def _graded(
 
 _DEPTH = _graded("depth_score", "Depth score", "numeric")
 _LEFT_OUT = "20 trials were not read on it and are left out, since the measure declares no range"
+_UNCLAIMED = f"{_LEFT_OUT}; 8 of them failed, so declare a range on the measure to have them counted"
 
 
 def _deep(cases: int, *, failed: int, unrecorded: int) -> Trials:
@@ -581,32 +620,202 @@ def _deep(cases: int, *, failed: int, unrecorded: int) -> Trials:
     return trials
 
 
-def test_a_measure_with_no_range_is_read_on_the_trials_left_and_every_surface_says_how_many_it_left_out() -> None:
-    trials = _deep(60, failed=8, unrecorded=12)
-    asked = _measured(asked_campaign((FILED,), asked=True, trials=trials), _DEPTH)
+def _deep_campaign(*, failed: int, unrecorded: int) -> tuple[EvalCampaign, CampaignBundle]:
+    """Sixty cases of :func:`_deep` under a bar of six on the depth."""
+    asked = _measured(
+        asked_campaign((FILED,), asked=True, trials=_deep(60, failed=failed, unrecorded=unrecorded)), _DEPTH
+    )
     bar = BarOverride(measure_id=_DEPTH.name, threshold=6.0, direction="higher_is_better")
-    campaign, bundle = campaign_of(replace(asked, campaign=redeclared(asked.campaign, design={"bars": [bar]})))
+    return campaign_of(replace(asked, campaign=redeclared(asked.campaign, design={"bars": [bar]})))
+
+
+def test_trials_nothing_recorded_leave_a_claim_on_a_measure_with_no_range_as_it_reads_and_are_counted() -> None:
+    held = report_input(_deep_campaign(failed=0, unrecorded=20)[1], counted=True)
+
+    contrast = _contrasts(held)[_DEPTH.name]
+    assert (contrast.verdict, contrast.unread_left_out) == ("improved", (0, 20))
+    assert contrast.unknown_passes is None and contrast.luck is not None and contrast.failed_left_out is None
+    (bar,) = (one for one in held.bars if one.arm == BRISK)
+    assert bar.status == "met" and (bar.why or "").endswith(f"({_LEFT_OUT})")
+
+
+def test_an_arm_that_failed_wins_no_claim_on_a_measure_with_no_range_and_every_surface_says_why() -> None:
+    """``brisk`` reads three points deeper and clears the bar on the forty trials left: eight of the other twenty failed,
+    and nothing bounds what they would have read."""
+    campaign, bundle = _deep_campaign(failed=8, unrecorded=12)
     held = report_input(bundle, counted=True)
 
     contrast = _contrasts(held)[_DEPTH.name]
-    assert contrast.verdict == "improved" and contrast.unknown_passes is None, "the call is not withheld"
+    assert contrast.verdict == "not_separated" and contrast.reason == _UNCLAIMED
+    assert (contrast.luck, contrast.luck_range, contrast.interval) == (None, None, None)
+    assert contrast.unknown_passes is not None and contrast.unknown_passes.opposed
+    assert (contrast.unknown_passes.arm, contrast.unknown_passes.arm_ran, contrast.failed_left_out) == (20, 60, 8)
     assert contrast.unread_left_out == (0, 20) and contrast.turned().unread_left_out == (20, 0)
     (read,) = (one for one in held.bars if one.arm == BRISK)
-    assert read.status == "met" and _LEFT_OUT in (read.why or "")
-    rows = [line for line in code_page(campaign, bundle).splitlines() if "Depth score" in line and _LEFT_OUT in line]
-    assert any("improved" in row or "clearly better" in row for row in rows), "the contrast's row"
-    assert any("cleared" in row for row in rows), "the bar's row"
+    assert read.status == "unclear" and _UNCLAIMED in (read.why or "") and "straddles" not in (read.why or "")
+    rows = [line for line in code_page(campaign, bundle).splitlines() if "Depth score" in line and _UNCLAIMED in line]
+    assert any("undecided" in row and "not read)" in row for row in rows), "the contrast's row, with no luck figure"
+    assert any("undecided: the interval clears the bar only over the trials that were read" in row for row in rows)
+    assert not any(word in row for row in rows for word in ("clearly", "likely better", "improved", "cleared:"))
     look, forms = block_look(held, fact_arms(held)), PageForms.of(held)
     compared = compare_table(held, PageCompare(arms=[BRISK], measures=[_DEPTH.name]), look, forms=forms)
-    assert compared is not None and _LEFT_OUT.replace("on it", "on Depth score") in " ".join(compared.notes)
+    assert compared is not None and _UNCLAIMED.replace("read on it", "read on Depth score") in " ".join(compared.notes)
     rows_told = [row for table in every_table(held, look, forms=forms) for row in table.rows if "verdict" in row]
-    assert sum(_LEFT_OUT in (row["verdict"].flag or "") for row in rows_told) == 1
+    (told,) = (row["verdict"] for row in rows_told if _UNCLAIMED in (row["verdict"].flag or ""))
+    assert told.value == "Undecided"
     (aspect,) = bundle.aspects
     report = build_code_only_report(aspect, assembled_at="2026-12-24T00:00:00+00:00")
     spoken = [verdict for verdict in report.verdicts if verdict.name == _DEPTH.name]
-    gate = gate_verdicts([one.model_copy(update={"outcome": "regressed"}) for one in spoken if one.kind == "contrast"])
-    assert gate.render().count(_LEFT_OUT) == 1
-    assert {verdict.kind for verdict in spoken if _LEFT_OUT in verdict.words} == {"bar", "contrast"}
+    gate = gate_verdicts([one for one in spoken if one.kind == "contrast"])
+    assert gate.outcome == "undecided" and gate.render().count(_UNCLAIMED) == 1
+    assert {
+        (one.kind, one.outcome) for one in spoken if one.reason == "failed_left_out" and _UNCLAIMED in one.words
+    } == {
+        ("bar", "undecided"),
+        ("contrast", "not_separated"),
+    }
+
+
+@pytest.mark.parametrize("higher", [True, False], ids=["higher_is_better", "lower_is_better"])
+@pytest.mark.parametrize(
+    ("failing", "leading", "verdict"),
+    [
+        (BRISK, BRISK, "not_separated"),
+        (BRISK, STEADY, "regressed"),
+        (STEADY, BRISK, "improved"),
+        (STEADY, STEADY, "not_separated"),
+    ],
+)
+def test_a_claim_against_the_arm_that_failed_stands_on_a_measure_with_no_range(
+    failing: str, leading: str, verdict: str, higher: bool
+) -> None:
+    """Failing cannot have flattered the other arm's lead."""
+    measure = _graded("depth_score", "Depth score", "numeric", higher_is_better=higher)
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        arm = BRISK if candidate else STEADY
+
+        def one(case: int) -> EvalResult:
+            read = (8.0 if (arm == leading) is higher else 5.0) + case % (5 if candidate else 3) / 10
+            failed = arm == failing and case < 10
+            held = {"host_measures": {}, **_ENDED["refused"]} if failed else {"host_measures": {measure.name: read}}
+            return _filed(run, case, not failed).model_copy(update=held)
+
+        return [one(case) for case in range(40)]
+
+    asked = _measured(asked_campaign((FILED,), asked=True, trials=trials), measure)
+    contrast = _contrasts(report_input(campaign_of(asked)[1], counted=True))[measure.name]
+    assert contrast.verdict == verdict and sum(contrast.unread_left_out or ()) == 10
+    withheld = verdict == "not_separated"
+    assert (contrast.luck is None, contrast.interval is None, contrast.failed_left_out == 10) == (withheld,) * 3
+
+
+#: A share of a reply's fields, which has two ends.
+_FIELDS = _graded("field_share", "Fields right", "numeric", value_range=(0.0, 1.0))
+#: The checks the runner fills in as failed on a trial whose model refused before any was read.
+_FILLED = {"goal_state_outcomes": [GoalStateOutcome(expression=FILED, passed=False)]}
+
+
+def _refusing(
+    refuses: Callable[[str, int, int], bool], *, tries: int = 1, held: Mapping[str, Any] = _FILLED, read_on: int = 60
+) -> Trials:
+    """Sixty cases, each answered trial of which files, resolves and, on the first ``read_on`` cases, gets every field
+    right; ``refuses`` says of an arm, a case and a try that its model refused, and ``held`` what such a trial holds."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        def one(case: int, k: int) -> EvalResult:
+            at = {"id": f"{run.candidate_model}-{case}-{k}", "k_iteration": k}
+            answered = {
+                "host_measures": {_FIELDS.name: 1.0, _DEPTH.name: 8.0 + case % 5 / 10} if case < read_on else {},
+                **_scored(True),
+            }
+            refused = {"goal_state_outcomes": [], **_ENDED["refused"], **held}
+            gone = refuses(BRISK if candidate else STEADY, case, k)
+            return _filed(run, case, True).model_copy(update=at | (refused if gone else answered))
+
+        return [one(case, k) for case in range(60) for k in range(1, tries + 1)]
+
+    return trials
+
+
+def _bars_of(asked: Asked, *arms: str) -> dict[tuple[str, str], BarVerdict]:
+    """Each of ``arms``' verdicts on a bar on every kind of reading, over the campaign those arms alone ran."""
+    bars = [
+        BarOverride(measure_id=measure, threshold=threshold, direction="higher_is_better")
+        for measure, threshold in ((RESOLVES, 4.0), (_FIELDS.name, 0.7), (_DEPTH.name, 6.0), (FILED, 0.5))
+    ]
+    campaign = redeclared(asked.campaign, design={"bars": bars})
+    ran = {f"run-b-{arm}": arm for arm in arms}
+    (aspect,) = campaign.aspects
+    only = campaign.model_copy(update={"aspects": [aspect.model_copy(update={"run_ids": list(ran)})]})
+    return {
+        (ran[run], bar.measure_id): verdict
+        for bar in replace(asked, campaign=only).bundle().bar_adjudications
+        for verdict in bar.verdicts
+        for run in verdict.run_ids
+    }
+
+
+@pytest.mark.parametrize("refused", [2, 3])
+def test_one_arm_clears_no_bar_on_the_cases_it_did_not_refuse(refused: int) -> None:
+    """A measurement of ``brisk`` alone, whose model refuses a third of the cases on two tries of three, or on every one:
+    refusing more read "cleared" where refusing less read "undecided"."""
+    trials = _refusing(lambda _arm, case, k: case < 20 and k <= refused, tries=3)
+    read = _bars_of(_measured(asked_campaign(trials=trials), _FIELDS, _DEPTH), BRISK)
+
+    for measure in (RESOLVES, _FIELDS.name):
+        bar = read[BRISK, measure]
+        assert (bar.n, bar.n_unread, bar.decision) == (180 - 20 * refused, 20 * refused, "undecided")
+    depth = read[BRISK, _DEPTH.name]
+    assert (depth.n_unread_left_out, depth.n_failed_left_out, depth.decision) == (
+        20 * refused,
+        20 * refused,
+        "undecided",
+    )
+    assert (read[BRISK, FILED].n, read[BRISK, FILED].n_unread) == (180, 0), "a goal check already counts them as failed"
+
+
+def test_two_arms_that_refuse_the_same_cases_clear_no_bar_and_neither_is_favoured() -> None:
+    asked = _measured(
+        asked_campaign((FILED,), asked=True, trials=_refusing(lambda _arm, case, _k: case < 20)), _FIELDS, _DEPTH
+    )
+
+    read = _bars_of(asked, STEADY, BRISK)
+    for arm in (STEADY, BRISK):
+        assert {(read[arm, one].n_unread, read[arm, one].decision) for one in (RESOLVES, _FIELDS.name)} == {
+            (20, "undecided")
+        }
+        assert (read[arm, _DEPTH.name].n_unread_left_out, read[arm, _DEPTH.name].decision) == (20, "undecided")
+    compared = _contrasts(report_input(campaign_of(asked)[1], counted=True))
+    for measure in (RESOLVES, _FIELDS.name, _DEPTH.name):
+        assert compared[measure].unknown_passes is None and compared[measure].unread_left_out is None
+        assert (compared[measure].n_cases, compared[measure].verdict) == (40, "not_separated")
+
+
+@pytest.mark.parametrize(
+    ("held", "unread"),
+    [
+        pytest.param(_FILLED, (0, 5), id="the_check_filled_in_as_failed"),
+        pytest.param(
+            {"goal_state_outcomes": [GoalStateOutcome(expression="ticket.closed", passed=False)]},
+            (0, 5),
+            id="held_to_another_check",
+        ),
+        pytest.param({"goal_state_outcomes": []}, (5, 5), id="no_check_recorded"),
+    ],
+)
+def test_a_reading_about_some_cases_only_is_not_widened_to_a_case_an_arm_answered_without_it(
+    held: Mapping[str, Any], unread: tuple[int, int]
+) -> None:
+    """Fields are read on the first forty cases. ``brisk`` refuses ten past them that ``steady`` answered, with no fields
+    to read, and five nobody answered, which alone could have had some. A goal check needs no such guess: a refused
+    trial carries the checks it was held to."""
+    trials = _refusing(lambda arm, case, _k: case >= (45 if arm == BRISK else 55), held=held, read_on=40)
+    read = _bars_of(_measured(asked_campaign(trials=trials), _FIELDS, _DEPTH), STEADY, BRISK)
+
+    assert {read[arm, _FIELDS.name].n_unread for arm in (STEADY, BRISK)} == {unread[1]}
+    assert read[BRISK, _DEPTH.name].n_unread_left_out == unread[1]
+    assert read[STEADY, FILED].n_unread == unread[0]
 
 
 def test_a_call_that_took_no_turn_is_not_unread_on_a_turn_s_time() -> None:
@@ -640,7 +849,8 @@ def test_arms_compared_with_no_control_say_what_a_measure_with_no_range_leaves_o
 
     held = report_input(marked, counted=True)
     (contrast,) = (one for one in held.every_contrast if one.measure == _DEPTH.name)
-    assert sorted(contrast.unread_left_out or ()) == [0, 20]
+    assert sorted(contrast.unread_left_out or ()) == [0, 20] and contrast.failed_left_out == 8
+    assert contrast.luck is None and contrast.unknown_passes is not None and contrast.unknown_passes.opposed
 
 
 def test_a_bar_on_a_goal_check_that_the_lost_trials_could_turn_leads_the_first_screen_and_is_sized() -> None:
@@ -809,4 +1019,5 @@ def test_a_campaign_read_whole_holds_no_word_of_an_unread_trial() -> None:
     page, stored = code_page(campaign, bundle), bundle.model_dump_json()
     assert not re.search(r"not read on|not read\b|left out", page)
     added = "unknown_passes|unread_left_out|n_unread|n_unread_left_out|n_left_unread|n_left_failed|open_on_unread"
+    added += "|n_failed_left_out|failed_left_out|n_ran"
     assert not re.search(rf'"({added})"', stored)

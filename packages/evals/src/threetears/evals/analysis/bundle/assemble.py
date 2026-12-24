@@ -171,6 +171,7 @@ from threetears.evals.analysis.bundle.cell_reads import (
     group_results_by_cell,
     cell_arm_exclusions,
     projected_readings,
+    unanswered_cases,
     differential_exclusions,
 )
 from threetears.evals.analysis.bundle.bars import bar_adjudications, read_frontier_bar, verdict_order
@@ -1004,6 +1005,7 @@ def _assembled(
         profile=profile,
         applying=applying,
         projected=projected_readings(projection.records),
+        unanswered=unanswered_cases(every_trial),
     )
     bundle.verdict_order = verdict_order(bundle.bar_adjudications, view.aspect, declared)
     # One rule across the campaign: every aspect names a lever alike, by the first of the campaign's declared axes to

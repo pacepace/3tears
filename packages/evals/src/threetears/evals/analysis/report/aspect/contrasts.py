@@ -862,6 +862,8 @@ def _contrast_reason(comparison: FamilyComparison) -> tuple[VerdictReason, str |
         return "separated", None
     if comparison.verdict == "equivalent":
         return "inside_margin", None
+    if comparison.failed_left_out:
+        return "failed_left_out", reason_words(comparison.not_separated_reason)
     if comparison.margin_source is None:
         return "no_margin", reason_words(comparison.not_separated_reason)
     if comparison.equivalence_p_adjusted is None:
@@ -1090,7 +1092,9 @@ def _added_words(
         own (:func:`_strict_cell`), never the change's.
     """
     on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
-    undecided_why = None if by_luck else reason_words(comparison.not_separated_reason)
+    left_out = unread_trials_said(0, sum(comparison.unread_left_out or ()), comparison.failed_left_out)
+    # Where failed trials are why no direction is claimed, the stored reason is what the trials left out say.
+    undecided_why = None if by_luck or comparison.failed_left_out else reason_words(comparison.not_separated_reason)
     return (
         _decided_when(comparison, forms)
         + (f" ({reason_words(comparison.untested_reason)})" if comparison.untested_reason else "")
@@ -1105,7 +1109,7 @@ def _added_words(
             if comparison.materiality == "immaterial" and comparison.verdict != "equivalent"
             else ""
         )
-        + (f" ({left_out})" if (left_out := unread_trials_said(0, sum(comparison.unread_left_out or ()))) else "")
+        + (f" ({left_out})" if left_out else "")
     )
 
 
