@@ -26,7 +26,7 @@ from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
 
 from threetears.evals.quick.answer import Answer
-from threetears.evals.quick.source import asked_of, pieces_moved, pieces_of
+from threetears.evals.quick.source import Loaded, asked_of, pieces_moved, pieces_of
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.schema.logs import contain, get_logger
 from threetears.evals.schema.models import EvalRun
@@ -41,18 +41,19 @@ RAN_KEY = "ran"
 _READ_AS = 2
 
 
-def record_of(answerer: object) -> dict[str, Any]:
+def record_of(answerer: object, loaded: Loaded | None = None) -> dict[str, Any]:
     """What a run records of what answered or graded it: ``{"asked": ...}`` for a ``Model.prompt`` runner or a judge's
-    ``Model``, else ``{"code": ...}``, ``None`` where its source cannot be read."""
+    ``Model``, else ``{"code": ...}``, ``None`` where its source cannot be read. ``loaded`` is what the process has loaded,
+    where one run records several."""
     asked = asked_of(answerer)
-    return {"code": _code_digests(answerer)} if asked is None else {"asked": asked}
+    return {"code": _code_digests(answerer, loaded)} if asked is None else {"asked": asked}
 
 
-def shown_record(function: object) -> dict[str, Any]:
+def shown_record(function: object, loaded: Loaded | None = None) -> dict[str, Any]:
     """What a run records of a function that writes what a judge is shown (its ``case_material``): ``{"shown": ...}``, its
     code as :func:`record_of` reads a function's, ``None`` where its source cannot be read. Apart from a grader's code,
     since what a judge is shown decides its verdicts as its rubric does: an edit to it is another judge."""
-    return {"shown": _code_digests(function)}
+    return {"shown": _code_digests(function, loaded)}
 
 
 def log_record(outputs: Mapping[str, Sequence[Answer]], cases: Iterable[str], k: int) -> dict[str, Any]:
@@ -98,11 +99,11 @@ def names_known(ran: Mapping[str, Any]) -> bool:
     return ran.get("read_as") == _READ_AS
 
 
-def _code_digests(function: object) -> dict[str, str] | None:
+def _code_digests(function: object, loaded: Loaded | None) -> dict[str, str] | None:
     """A digest of each piece of ``function``'s code (:func:`~threetears.evals.quick.source.pieces_of`); ``None`` where its
     own source cannot be read, which is never a reason not to run it."""
     try:
-        return pieces_of(function)
+        return pieces_of(function, loaded)
     except Exception as exc:
         contain(exc, log=log, what="reading a runner's or a grader's code failed; it is recorded as not known")
         return None
