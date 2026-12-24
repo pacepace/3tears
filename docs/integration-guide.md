@@ -181,6 +181,14 @@ entries.
 | `l3.truncate` | `SchemaBackedCollection.reset()` (an operator's reset) | body `{correlation_id, identity_token, namespace, table, timeout_ms}`; `TRUNCATE` alone, outside any transaction, under the database's DDL lock, only for a declared table of the caller's own data space; replies as `l3.query` does |
 | `l3.load_files` | `SchemaBackedCollection.load_files()` | body `{correlation_id, identity_token, namespace, table, columns, constants, files: [{url, rows}], format: "parquet", rows_per_transaction, timeout_ms}`; the broker fetches each file and `COPY`s its rows into a declared table of the caller's own data space, committing every `rows_per_transaction` rows, outside any transaction; replies `{success, row_count, files: [{index, rows_loaded}]}` plus `generations`. It fetches only a presigned `https` URL (no user info, no port but 443, no fragment, no redirect followed) on an S3 host of the caller's export bucket, under the prefix of an export recorded for that caller, and refuses the whole request otherwise (`LoadingStore`'s docstring). One request's wait (`timeout_ms` per transaction) never passes `LOAD_FILES_MAX_WAIT_SECONDS`: `load_files()` sends a longer load as several requests of whole files, in order (`load_requests`), and the proxy refuses a request that would pass it |
 
+**A failed reply** is `{success: false, error_code, error_message}`, and for a statement or a COMMIT the database itself
+refused it must also carry `sqlstate`, the database's own code: `23xxx` with `error_code: "CONSTRAINT_VIOLATION"`, and
+`40001` (a serialization conflict) or `40P01` (a deadlock) with any other code. The client rebuilds the asyncpg error a
+direct pool raises from it, and YugabyteDB asks its client to run a transaction refused with either of those two again;
+a reply without `sqlstate` reads as an outage (`DataLayerUnavailableError`), which nothing runs again. Send it on every
+door, `l3.load_files` and `l3.batch` included: the client knows which requests commit in parts and never asks for those
+to be run again.
+
 A broker that predates a subject answers it with an error, so upgrade the broker before
 any pod sends `l3.truncate`, `l3.tx.copy` or `l3.load_files`.
 
