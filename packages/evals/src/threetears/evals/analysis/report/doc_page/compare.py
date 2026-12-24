@@ -57,7 +57,6 @@ from threetears.evals.analysis.report.doc_page.words import (
     ANY_COLOUR,
     BEST_OF,
     CASES_SAID,
-    LEAD_SAID,
     LINE_COLOURS,
     OTHERS_ALIKE,
     OTHERS_SAID,
@@ -106,7 +105,7 @@ from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
-from threetears.evals.analysis.report.setting_words import arm_is_said
+from threetears.evals.analysis.report.setting_words import arm_is_said, left_alone
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -282,7 +281,6 @@ def _row(
     forms: PageForms,
     *,
     several: bool,
-    lead: bool,
 ) -> DocCompareRow | None:
     place, place_name = aspect
     contrast = _contrast(compared, place, arm, measure)
@@ -311,9 +309,6 @@ def _row(
             read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
-            if lead and not spend and not read.too_few and read.luck < NO_SIGN_FROM:
-                so = LEAD_SAID.format(verdict=read.verdict())
-                so = f"{said_arm} {so}" if said_arm else so
         elif contrast is not None:
             so = _by_the_engine(report_input, contrast, said_arm, forms)
         if contrast is not None:
@@ -623,11 +618,11 @@ def _scale_said(
 
 
 def _base_said(report_input: ReportInput, base: str, look: PageLook) -> str:
-    """What the arm the table reads the others against is, once: ``C is the reference: nothing changed for this run (its
-    own directives and goals).`` A control is said only where the campaign describes it, since its name and its column's
-    place say what it is; a reference is nobody's idea of today's version until the page says so."""
+    """What the arm the table reads the others against is, once: ``C is the reference: today's prompt.`` Only where the
+    campaign describes it, or it is a reference set to something of its own: its column's place says what the others are
+    read against, and that nothing changed for it tells a reader who does not know the settings nothing."""
     arm = next(arm for arm in report_input.arms if arm.id == base)
-    if arm.role == "control" and not arm.description:
+    if (arm.role == "control" and not arm.description) or left_alone(report_input, arm):
         return ""
     held = report_input.base_arm
     said = arm_is_said(report_input, arm) if held is not None and held.id == base else ""
@@ -669,7 +664,6 @@ def compare_table(
             control.id,
             forms,
             several=arms_said,
-            lead=look.control is None,
         )
         for measure in compare.measures
         for place in places

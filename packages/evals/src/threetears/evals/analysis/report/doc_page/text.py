@@ -37,7 +37,7 @@ from collections.abc import Iterator
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import ExamplesChart
-from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows, strip_lines
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocClaim,
@@ -181,6 +181,8 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.stopped)]
     if page.moved:
         yield [one_line(page.moved)]
+    if page.awaited:
+        yield [one_line(page.awaited)]
     if page.draft:
         yield [draft_line(page)]
     if page.degraded:
@@ -189,7 +191,7 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
     if page.confidence.form == "low":
         yield [page.confidence.words]
     if page.strip:
-        yield [f"{part.title}: {one_line(part.text).replace('**', '')}" for part in page.strip]
+        yield [line.replace("**", "") for part in page.strip for line in strip_lines(part)]
     if page.lede:
         yield [one_line(page.lede)]
     if page.flag:

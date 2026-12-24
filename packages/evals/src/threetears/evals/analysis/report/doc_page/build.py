@@ -382,10 +382,12 @@ def _caveat(
     stated = {caveat.id: (f"confidence.caveats[{at}]", caveat) for at, caveat in enumerate(doc.confidence.caveats)}
     said = [labels.label(one, f"{stated[one][0]}.id" if one in stated else "claims") for one in ranked.ids]
     assigned = [labels.code[one] for one in ranked.ids if one in labels.code]
-    # Only code's caveats are said together, so a line of several is one code words whole.
-    whole = len(assigned) > 1 or bool(ranked.only)
-    label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only) if whole else said[0]
     held = [stated[one] for one in ranked.ids if one in stated]
+    landed = any(caveat.material_if is not None for _, caveat in held)
+    # Only code's caveats are said together, so a line of several is one code words whole.
+    label = said[0]
+    if assigned:
+        label = caveat_label(assigned, reader.report_input, labels.look, only=ranked.only, why=landed)
     if held and held[0][1].checked is not None:
         lines = dict.fromkeys(_checked_line(caveat, path, reader, materiality) for path, caveat in held)
         return DocCaveatLine(label=label, text=" ".join(lines), checked=True)
