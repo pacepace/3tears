@@ -234,25 +234,20 @@ def _definition(function: Any) -> tuple[str, int, str, CodeType | None, bool]:
     return path, line, name, code, built or "<locals>" in name
 
 
-def _on_its_line(found: list[ast.AST], code: CodeType | None) -> list[ast.AST]:
+def _on_its_line(found: Sequence[ast.AST], code: CodeType | None) -> Sequence[ast.AST]:
     """Which of the lambdas of one line ``code`` is, by the columns it runs from: the innermost whose body holds them all.
     Every one of them where Python was told to keep no columns."""
-    places = [
-        ((line, at), (end, to))
-        for line, end, at, to in (code.co_positions() if code else ())
-        if None not in (line, end, at, to)
-    ]
-    ran = [(start, end) for start, end in places if start != end]
-    holds = [
-        each
-        for each in found
-        if isinstance(each, ast.Lambda) and (body := each.body)
-        if all(
-            (body.lineno, body.col_offset) <= start and end <= (body.end_lineno, body.end_col_offset)
-            for start, end in ran
-        )
-    ]
-    return holds[-1:] if ran and holds else found
+    ran = []
+    for line, end, at, to in code.co_positions() if code else ():
+        if line is not None and end is not None and at is not None and to is not None and (line, at) != (end, to):
+            ran.append(((line, at), (end, to)))
+
+    def holds(body: ast.expr) -> bool:
+        first, last = (body.lineno, body.col_offset), (body.end_lineno or 0, body.end_col_offset or 0)
+        return all(first <= start and stop <= last for start, stop in ran)
+
+    held = [each for each in found if isinstance(each, ast.Lambda) and holds(each.body)]
+    return held[-1:] if ran and held else found
 
 
 @functools.lru_cache(maxsize=4096)
@@ -285,7 +280,7 @@ class Reading:
             return {"pieces": {}, "files": self._followed(self._written_in if built else [])}
         text = self._text(path := os.path.abspath(path))
         top = next((each for each in _parsed(text)[0] if line <= (each.end_lineno or 0)), ast.Pass())
-        found = [
+        found: Sequence[ast.AST] = [
             node
             for node in ast.walk(top)
             if isinstance(node, (*_DEFINITIONS, ast.Lambda))
