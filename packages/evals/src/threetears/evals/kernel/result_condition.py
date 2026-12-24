@@ -562,9 +562,13 @@ _JUDGING_DISCLOSURE: dict[JudgingState, str | None] = {
 #: little left to judge the trial (``EvalResult.judging_set_aside``), so its candidate ran whole and nothing scored
 #: it. Narrowed as ``judge_cannot_tell`` is: it leaves the trial out of the judged readings (its dims, pass^k and the
 #: composite, unless a failed check already decided it) and nowhere else, so its host measures, goal checks and cost
-#: count as measured, whether its report was finished among them. Its remedy is a re-judge, never a repair. Counted
-#: per cause wherever exclusions are counted, so a shrunken ``n`` always says why.
-ExclusionCause = Literal["infra", "model_unserved", "cost_cap", "truncated", "judge_cannot_tell"]
+#: count as measured, whether its report was finished among them. Its remedy is a re-judge, never a repair.
+#: ``pass_unread``: the aspect declares the checks its pass is made of (``AspectDesign.pass_checks``) and none of them
+#: was read on the trial, whose candidate answered. It is left out of the pass (the pass rate, pass^k) and nowhere else:
+#: what the arm is short of is evidence, so it is no failure of the candidate's. Only a pass can say so
+#: (:func:`~threetears.evals.kernel.scoring.trial_verdict`), so :func:`trial_exclusion`, which knows no aspect, never
+#: does. Counted per cause wherever exclusions are counted, so a shrunken ``n`` always says why.
+ExclusionCause = Literal["infra", "model_unserved", "cost_cap", "truncated", "judge_cannot_tell", "pass_unread"]
 
 #: The share of one arm's trials a single exclusion cause may take before the arm is flagged as excluded
 #: differentially (the bundle's ``differential_exclusions``): above it, the arms of a comparison are no longer read

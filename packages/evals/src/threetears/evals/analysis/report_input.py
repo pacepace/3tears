@@ -337,7 +337,11 @@ class ScoreboardRow(_Part):
     """How one arm's trials came out."""
 
     ran: int | None = Field(default=None, description="Trials run.")
-    lost: dict[str, int] = Field(default_factory=dict, description="Trials lost, by cause.")
+    lost: dict[str, int] = Field(
+        default_factory=dict,
+        description="Trials lost, by cause: `pass_unread` counts those none of the checks the aspect declares its pass "
+        "is made of was read on, which its pass leaves out.",
+    )
     usable: int | None = Field(default=None, description="Trials that produced a usable measurement.")
     passed: int | None = Field(default=None, description="Trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Trials that failed, by cause.")
@@ -357,6 +361,13 @@ class ScoreboardRow(_Part):
         exclude_if=lambda value: value is None,
         description="The count with every check held, where the aspect declares the checks its pass is made of; none "
         "where it declares none, and `passed` is that count.",
+    )
+    # Left out of the document when empty, for the same reason.
+    unread_pass_checks: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="The checks the aspect declares its pass is made of that were read on no trial of the arm, by key: "
+        "its passes say nothing of them.",
     )
     # Left out of the document when unset, so an input built before arms carried their pricing digests as it did.
     pricing: Pricing | None = Field(

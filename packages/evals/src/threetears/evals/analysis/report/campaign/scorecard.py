@@ -1050,7 +1050,7 @@ def _change_cell(
     points at one decimal (``23.0% · +2.5 pts``); the interval its reading was read on, drawn against the margin where
     two or more cases bound it; the reading, and its floors' status where they read otherwise. Where the aspect's
     candidates read different baselines (``stated``), the control's cell is its trials passed, so the cell names its
-    own (``from v1's 86.7%``), and its level less that is its change."""
+    own (``from v1's 86.7%``), and its level less that is its change. No figure where an arm has no graded trial there."""
     marks = [_reading_words(row, _cell_words(row, luck))]
     strict, _ = _shown_interval(row)
     interval = (luck.range if luck is not None else None) if likely else strict
@@ -1062,6 +1062,8 @@ def _change_cell(
         marks.append(f"floor {status}")
     if stated:
         marks.append(f"from {readings.control_label}'s {_rate_level(forms, baseline).text}")
+    if not min(row.control_cases, row.arm_cases):
+        return TableCell(value=None, flag="; ".join(marks))
     figure = _rate_change(forms, row.change)
     level = _rate_level(forms, baseline + row.change)
     change = TableCell(
@@ -1166,7 +1168,9 @@ def _change_rows(
                         TableCell(value=change.held, unit=change.unit, value_text=change.text),
                         measure=TRIAL_PASS_NAME,
                         kind="trial",
-                    ),
+                    )
+                    if min(row.control_cases, row.arm_cases)
+                    else None,
                     **(
                         {
                             "range": points(luck.range if luck is not None else None),
@@ -1993,7 +1997,9 @@ def pair_blocks(
         )
         # Signed, as every other change on the page reads: a pair is direction-free, so an unsigned 5.0 would read as a
         # magnitude. Bare under the column's ``(pts)``, its glyph's ends as the interval column prints them.
-        if pair.interval is None:
+        if not min(pair.first_cases, pair.second_cases):
+            cells["change"] = TableCell(value=None)
+        elif pair.interval is None:
             cells["change"] = TableCell(value=change.held, value_text=change.digits)
         else:
             low_text, high_text = forms.interval(TRIAL_PASS_NAME, *pair.interval, kind="trial", change=True).ends_beside

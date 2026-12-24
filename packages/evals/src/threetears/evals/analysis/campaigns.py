@@ -1788,15 +1788,16 @@ def add_runs_to_campaign(
     run no aspect or several aspects could take is refused, naming the run, its template and the aspects; so is a run
     of another template joining an aspect that names one, routed or named.
 
-    A run the campaign already holds in the aspect it would join is ignored; one it holds in another aspect is
-    refused, since a run belongs to one aspect. A run that does not resolve in the campaign's scope is refused, as at
+    A run the campaign already holds in the aspect it would join is ignored, but for its arm (below); one it holds in
+    another aspect is refused, since a run belongs to one aspect. A run that does not resolve in the campaign's scope is refused, as at
     creation, and so is an aspect that would hold runs of two revisions of one template. Every refusal is
     all-or-nothing.
 
     **On a campaign that declares arms by coordinates, each run joins the arm whose levels it carries too**, and the
     first run of an arm fixes its stack (:func:`~threetears.evals.analysis.planned_arms.join_arm`). A run at no declared
     arm is refused, naming the arms; one carrying another stack than its arm's is refused, naming each lever that
-    differs.
+    differs. A run the campaign holds on no arm, as one added by a process that knew of none, joins its arm when it is
+    added again, by the same rules.
 
     :param storage: The campaign store.
     :param campaign_id: Campaign to attach to.
@@ -1874,7 +1875,13 @@ def _with_runs(
                 what=f"aspect {joined.label!r} of campaign {campaign.name!r}",
             )
     _refuse_another_template(storage, campaign, routed)
-    return _with_runs_joined_to_arms(storage, campaign.model_copy(update={"aspects": aspects}), fresh, profile=profile)
+    placed = {run_id for arm in campaign.planned_arms for run_id in arm.run_ids}
+    return _with_runs_joined_to_arms(
+        storage,
+        campaign.model_copy(update={"aspects": aspects}),
+        [run_id for run_id in requested if run_id not in placed],
+        profile=profile,
+    )
 
 
 def _with_runs_joined_to_arms(

@@ -1304,8 +1304,8 @@ def campaign_runs_add(
     """Put runs in a campaign's aspect — runs launched after it was created, or a run first measured on its own.
 
     Each run joins ``aspect``, or, when it is None, the one aspect gathered on the template it ran
-    (:func:`~threetears.evals.analysis.add_runs_to_campaign`). A run already in that aspect is not added twice, and a
-    run outside the scope, or held by another aspect, is refused, all-or-nothing, as at creation.
+    (:func:`~threetears.evals.analysis.add_runs_to_campaign`). A run already in that aspect is not added twice (one on
+    no arm of a campaign that declares its arms by coordinates joins its arm), and a run outside the scope, or held by another aspect, is refused, all-or-nothing, as at creation.
 
     :param host: The host whose store holds the campaign and the runs.
     :param campaign_id: The campaign.

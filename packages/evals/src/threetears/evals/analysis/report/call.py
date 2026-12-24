@@ -47,6 +47,8 @@ one.
                                           a question asks of a control (one with no margin declares shown better
                                           than the control as good enough): nothing says what is good enough, so code
                                           ranks options on cost alone (a bar only warns)
+``pass_check_unread:<aspect>``            a check the aspect declares its pass is made of was read on no trial of
+                                          some arm, and on another arm's
 ``point_estimate:<criterion>``            a gate or guardrail a surviving option clears only on a point estimate:
                                           the figure it reads holds no interval there, stated or derived from its
                                           cells (:mod:`~threetears.evals.analysis.cell_mean`; a percentile never
@@ -159,6 +161,10 @@ _MATTERS_IF = {
         "it matters for any call: with no gate, floor or margin declared, nothing says what is good enough, so "
         "code's dominance ranks options on cost alone and the trade is the owner's to price"
     ),
+    "pass_check_unread": (
+        "it matters where a call rests on the aspect's pass rates: an arm never read on a check passes without it, so its "
+        "rate can read higher than one that had to hold it"
+    ),
     "point_estimate": (
         "it matters where a surviving option clears the line by little: no interval says whether the clearance is "
         "more than noise, so a clearance inside its noise reads as a pass"
@@ -210,7 +216,7 @@ class ImpliedCaveat:
 
     :ivar id: Its stable id.
     :ivar kind: The id's kind: ``judge_unstated``, ``judge_partly_uncalibrated``, ``no_control``,
-        ``nothing_declared``, ``point_estimate``, ``borderline`` or ``best_of_n``.
+        ``nothing_declared``, ``pass_check_unread``, ``point_estimate``, ``borderline`` or ``best_of_n``.
     :ivar reach: ``report`` (a call may rest on it) or ``scoped`` (said beside the claims it touches).
     :ivar matters_if: When it matters, in one sentence: the condition a report's ``material_if`` weighs.
     :ivar arms: The arms it touches, in the input's order; empty for every arm.
@@ -266,7 +272,8 @@ def implied_caveats(report_input: ReportInput) -> list[ImpliedCaveat]:
     implied raiser (:func:`~threetears.evals.analysis.caveats.implied`), read off the input as it stands.
 
     :param report_input: The report input.
-    :return: The judge's, then no control, nothing declared, each gate cleared on a point estimate, each gate cleared
+    :return: The judge's, then no control, nothing declared, each aspect whose arms were not read on the same checks of
+        its declared pass, each gate cleared on a point estimate, each gate cleared
         on a borderline figure, then a pick among many; each once, in that order.
     """
     return [_implied(report_input, entry) for entry in implied(report_input, from_legacy(report_input))]
@@ -325,7 +332,7 @@ class CaveatTouch:
 
 
 #: The kinds that question what a figure means: an instrument no person has checked, a second change on the same arm, a
-#: reading that sits on its line.
+#: pass not made of the same checks on every arm, a reading that sits on its line.
 _QUESTIONS = frozenset(
     {
         "judge_uncalibrated",
@@ -334,6 +341,7 @@ _QUESTIONS = frozenset(
         "confound",
         "apparatus",
         "unsettled",
+        "pass_check_unread",
         "point_estimate",
         "borderline",
     }
@@ -473,7 +481,7 @@ def caveat_touches(report_input: ReportInput, against: str | None = None) -> dic
         else:
             named = caveat.arms if isinstance(caveat, ImpliedCaveat) else tuple(stated[caveat.id].arms)
             arms = None if not named or control in named else named
-            measures = (TRIAL_PASS_NAME,) if caveat.kind == "unsettled" else None
+            measures = (TRIAL_PASS_NAME,) if caveat.kind in ("unsettled", "pass_check_unread") else None
             cause = caveat.kind if caveat.kind == "short_run" else caveat.id
             found[caveat.id] = CaveatTouch(arms, measures, caveat.kind in _QUESTIONS, cause)
     return found

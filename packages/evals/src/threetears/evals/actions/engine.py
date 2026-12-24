@@ -2884,7 +2884,7 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Each run joins the aspect named, or the one aspect gathered on the template it ran; a run no aspect "
                 "or several aspects could take is refused, naming them, and then none is added. A run already in "
-                "that aspect is not added twice; one in another aspect, or outside the caller's scope, is refused. "
+                "that aspect is not added twice, and is put on its arm if it is on none; one in another aspect, or outside the caller's scope, is refused. "
                 "On a campaign that declares its arms by coordinates, each run also joins the arm at its levels: one "
                 "at no arm's levels, or set up otherwise than that arm's first run, is refused, naming the arms or "
                 "the levers that differ. Where no control is declared, campaign_update can name one from a run."

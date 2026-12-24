@@ -1087,7 +1087,6 @@ def floor_readings(
     if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
         return FloorReadings(rates=(), check_names=dict(check_names or {}))
     ours, theirs = boards[control], boards[candidate]
-    lost_control, lost_candidate = sum(ours.lost.values()), sum(theirs.lost.values())
     rates = [_trials_rate(bundle, ours, theirs, confidence=confidence)]
     oriented = rule_rates(bundle.measure_catalog.values())
     measures: dict[str, dict[str, tuple[int, int]]] = {}
@@ -1108,8 +1107,8 @@ def floor_readings(
                         _rate_name(bundle, name, check_names=check_names),
                         *by_arm[control],
                         *by_arm[candidate],
-                        lost_control,
-                        lost_candidate,
+                        _could_add(ours, by_arm[control][1]),
+                        _could_add(theirs, by_arm[candidate][1]),
                         measure=name,
                     ),
                     _contrast(bundle, "measure", _compared_as(name), control, candidate),
@@ -1144,8 +1143,8 @@ def floor_readings(
                         _rate_name(bundle, judged.name, judged=True),
                         *counts[control],
                         *counts[candidate],
-                        lost_control,
-                        lost_candidate,
+                        _could_add(ours, counts[control][1]),
+                        _could_add(theirs, counts[candidate][1]),
                         measure=judged.name,
                         judged=True,
                     ),
@@ -1293,6 +1292,15 @@ def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> 
     readings = FloorReadings(rates=(rate,), control_cases=ours.usable_cases, candidate_cases=theirs.usable_cases)
     verdict = margin_reading(readings, rate, aspect=bundle.aspect, margin=margin, control=control, candidate=candidate)
     return verdict.outcome == "held"
+
+
+def _could_add(board: ArmScoreboard, read: int) -> int:
+    """How many lost trials could still add to one check's rate, read on ``read`` of the arm's: every one the setup
+    lost, and of those lost for want of a pass check alone (``pass_unread``), whose other checks count as read, only as
+    many as this check has no reading of."""
+    unread = board.lost.get("pass_unread", 0)
+    setup = sum(board.lost.values()) - unread
+    return setup + min(unread, max(0, board.ran - setup - read))
 
 
 def _looked(bundle: AnalysisContextBundle, rate: RateReading) -> RateReading:

@@ -378,8 +378,9 @@ def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own
     assert 0.12 <= planned.delta <= 0.20, planned.delta
     assert planned.strict_delta is not None and planned.strict_delta > 1.5 * planned.delta
     assert block.lead == (
-        f"20 cases, 6 tries each: a gap in the pass rate of about {round(100 * planned.delta)} points would be found "
-        "about 4 times in 5, and smaller ones could be missed; the stricter test that decides a pass rate would call "
+        "20 cases, 6 tries each: a gap in the pass rate, every check counted, of about "
+        f"{round(100 * planned.delta)} points would be found about 4 times in 5, and smaller ones could be missed; "
+        "the stricter test that decides a pass rate would call "
         f"a gap of about {round(100 * planned.strict_delta)} points about 4 times in 5"
     )
     lines = detectable_effect_lines(block)

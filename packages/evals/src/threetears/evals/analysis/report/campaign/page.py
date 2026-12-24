@@ -246,7 +246,7 @@ def build_campaign_report_in_aspect_forms(
         *floor_warnings(readings, names=names, forms=forms),
         *guardrail_warnings(campaign, readings, reports, names=names, forms=forms),
         *answer_split_warnings(readings, names=names),
-        *_awaited_arm_warnings(campaign),
+        *_awaited_arm_warnings(campaign, readings),
         *caveat_blocks(bundles, section="warnings", names=names),
     ]
     if kind == "change":
@@ -633,10 +633,10 @@ def _arms_blocks(
     return [DisclosureBlock(section="header", source="arms", text=line)] if line else []
 
 
-def _awaited_arm_warnings(campaign: EvalCampaign) -> list[ReportBlock]:
-    """The arms declared before their runs that the campaign holds no run of, said once; nothing where it holds one of
-    each."""
-    words = awaited_arms_words(campaign)
+def _awaited_arm_warnings(campaign: EvalCampaign, readings: CampaignReadings) -> list[ReportBlock]:
+    """The arms declared before their runs that no run is on, and that some runs are on none, said once; nothing where
+    each has one and every run is on one."""
+    words = awaited_arms_words(campaign, readings.arm_labels())
     return [DisclosureBlock(section="warnings", source="arms", text=words)] if words is not None else []
 
 

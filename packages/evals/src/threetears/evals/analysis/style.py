@@ -684,10 +684,10 @@ GLOSSARY: dict[str, str] = {
         "the control."
     ),
     "case": "One input the eval feeds every arm; repeats of a case are not independent.",
-    "usable": "A trial the test setup did not spoil; only usable trials count for or against an arm.",
+    "usable": "A trial that could be scored; only usable trials count for or against an arm.",
     "lost": (
-        "A trial that could not be scored because the test setup broke (a tool, simulator or judge), so it counts "
-        "for no arm."
+        "A trial that could not be scored, because the test setup broke (a tool, simulator or judge) or none of the "
+        "checks a pass is made of was read on it, so it counts for no arm."
     ),
     "failed by check": "A trial that broke a rule code checks, such as a required tool call.",
     "failed by judge": "A trial the judge model scored below the bar on some dimension.",
@@ -760,7 +760,7 @@ GLOSSARY: dict[str, str] = {
     "judge": "The model that scores each trial's transcript against a rubric.",
     "judged score": ("A judge's score on one dimension of a trial, from 1 to 5 where 5 is best, or pass or fail."),
     "calibrated": "A judge whose scores have been shown to agree with people's.",
-    "marks": "✓ passed, ✗ failed, – lost to the test setup; one mark per repeat.",
+    "marks": "✓ passed, ✗ failed, – lost; one mark per repeat.",
     "ran": "Every trial the arm ran, usable or not.",
     "verdict": (
         "What a contrast came to for the arm against the control: shown better or worse, within the margin, or "
@@ -782,8 +782,8 @@ GLOSSARY: dict[str, str] = {
         "Regression marks a case a candidate passed on a smaller share of its usable trials than the control; a tie "
         "or a gain never flags."
     ),
-    "outcome": "How a trial ended: passed, failed, or lost to the test setup.",
-    "why": "Which check or judged dimension failed the trial, or what the test setup broke.",
+    "outcome": "How a trial ended: passed, failed, or lost.",
+    "why": "Which check or judged dimension failed the trial, or why it was lost.",
     "floor": "A line an arm is warned for crossing, such as a pass rate dropping too far; it warns and never decides.",
     "reading": "One thing measured on a trial: a check, a judged dimension, a cost or a time.",
     "confidence": "How sure the analysis's writer was of the finding: low, medium, high or very high.",

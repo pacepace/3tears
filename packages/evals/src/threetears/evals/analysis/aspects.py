@@ -193,7 +193,7 @@ def _unread_without_control(label: str, margin: float | None, floors: Sequence[F
     terms += [f"floor {floor.key}" for floor in floors]
     if awaited is not None:
         return (
-            f"No run of the control, {awaited}, has joined the campaign, so {' and '.join(terms)} declared on {label} "
+            f"The control, {awaited}, has no run on it yet, so {' and '.join(terms)} declared on {label} "
             f"{'is' if len(terms) == 1 else 'are'} not read yet; its arms are held to its bars."
         )
     return (

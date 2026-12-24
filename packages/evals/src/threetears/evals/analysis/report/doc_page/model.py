@@ -368,7 +368,7 @@ class DocPage(EvalDocumentModel):
         default="",
         exclude_if=lambda said: not said,
         description=(
-            "Code's line naming each arm the campaign declared ahead and holds no run of "
+            "Code's line naming each arm the campaign declared ahead that no run is on, and saying where runs are on none "
             "(threetears.evals.analysis.planned_arms.awaited_arms_words), after what moved, before a draft's line: an "
             "arm that never ran is otherwise nowhere on the page. Set only on a page read for a campaign; empty on one "
             "built or checked for storing."

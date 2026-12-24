@@ -3051,9 +3051,10 @@ class ArmExclusions(EvalDocumentModel):
 
     One per cell (the arm, under one rig), over every member result the cell holds. A trial is excluded for one
     cause (:func:`~threetears.evals.kernel.result_condition.trial_exclusion`): ``infra`` (the harness faulted it),
-    ``truncated`` (a judge reply ran out of room at the cap it was sent, and was not re-bought) or
+    ``truncated`` (a judge reply ran out of room at the cap it was sent, and was not re-bought),
     ``judge_cannot_tell`` (the judge could not score a capability dimension, which leaves the trial out of pass^k
-    and the composite only). A candidate's failure is not an exclusion: it fails, and is counted.
+    and the composite only) or ``pass_unread`` (none of the checks the aspect declares its pass is made of was read on
+    it, which leaves it out of the pass only). A candidate's failure is not an exclusion: it fails, and is counted.
     """
 
     variant_key: str = Field(min_length=1, description="The arm's variant — its key into variant_index.")
@@ -3115,9 +3116,10 @@ class DifferentialExclusion(EvalDocumentModel):
     )
 
 
-#: Why a trial was lost to the test setup, as :func:`~threetears.evals.kernel.result_condition.trial_exclusion` names
-#: it: ``infra`` (the harness faulted it), ``judge_cannot_tell`` (the judge said it could not score a dimension the
-#: trial needs), ``truncated`` (the judge's reply was cut off at its output cap). A string rather than the kernel's
+#: Why a trial was lost, as :data:`~threetears.evals.kernel.result_condition.ExclusionCause` names it: ``infra`` (the
+#: harness faulted it), ``judge_cannot_tell`` (the judge said it could not score a dimension the trial needs),
+#: ``truncated`` (the judge's reply was cut off at its output cap), ``pass_unread`` (none of the checks the aspect
+#: declares its pass is made of was read on it). A string rather than the kernel's
 #: ``Literal`` so a cause a newer build names reads as itself rather than failing the bundle.
 LossCause = str
 
@@ -3470,7 +3472,9 @@ class ArmScoreboard(EvalDocumentModel):
 
     variant_key: str = Field(min_length=1, description="The arm.")
     ran: int = Field(ge=0, description="Trials run.")
-    lost: dict[str, int] = Field(default_factory=dict, description="Trials lost to the test setup, by cause.")
+    lost: dict[str, int] = Field(
+        default_factory=dict, description="Trials lost, counted neither passed nor failed, by cause (`LossCause`)."
+    )
     usable: int = Field(ge=0, description="Trials not lost: `ran` less every lost one.")
     passed: int = Field(ge=0, description="Usable trials that passed.")
     failed: dict[str, int] = Field(default_factory=dict, description="Usable trials that failed, by cause.")
@@ -3491,6 +3495,16 @@ class ArmScoreboard(EvalDocumentModel):
             "Each check the arm's trials were graded on that the aspect's declared pass leaves out, by name, with how "
             "many held it. A guardrail is read in `guardrails`, never here. Empty = no pass checks declared, or none "
             "left out."
+        ),
+    )
+    # Left out while empty, for the same reason.
+    unread_pass_checks: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description=(
+            "Each check the aspect declares its pass is made of that was read on no trial of the arm, though its "
+            "candidate answered some: no pass of the arm's says anything of it. By measure key, or by judged "
+            "dimension. Empty = none, or no pass checks declared."
         ),
     )
     cases: int = Field(ge=0, description="Distinct cases run.")
@@ -3752,8 +3766,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # Unmoved by primary readings: `multiple_comparisons.exploratory`, a family's `primary_readings` and a late
     # criterion of kind `primary_reading` are written only where the aspect's design declares primary readings, so a
     # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
-    # Unmoved by a declared pass: an arm's `held_every_check`, a trial's `outside_checks` and a late criterion of kind
-    # `pass_rule` are written only where the aspect's design declares its pass checks.
+    # Unmoved by a declared pass: an arm's `held_every_check` and `unread_pass_checks`, a trial's `outside_checks` and a
+    # late criterion of kind `pass_rule` are written only where the aspect's design declares its pass checks.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
