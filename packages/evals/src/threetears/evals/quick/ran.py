@@ -39,7 +39,7 @@ RAN_KEY = "ran"
 
 #: How this version reads code, stated on what a run records. A record stating another, or none, was read by other rules,
 #: so its code is held to nothing: it is not known whether that code changed (:func:`ran_of`).
-_READ_AS = 3
+_READ_AS = 4
 
 
 def asked_of(value: object) -> dict[str, Any] | None:

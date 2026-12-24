@@ -1240,7 +1240,7 @@ def _undecided(
     least = _least_lucky(bundle, verdicts)
     read = _changes(bundle, _open_contrasts(bundle, verdicts))
     named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
-    if read and all(change is not None and change.too_few for change in read):
+    if read and all(change is not None and change.too_few and not change.undecided for change in read):
         cases = max(change.cases or 0 for change in read if change is not None)
         few = TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
         return f"{few} {' or '.join(named)} from {control}{where}"

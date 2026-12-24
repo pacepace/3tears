@@ -178,16 +178,18 @@ class ChangeLuck:
         )
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
-    def clause(self, arm: str, control: str) -> str:
+    def clause(self, arm: str, control: str, *, why: bool = True) -> str:
         """What the change comes to, said of its two arms with the figure after it
         (:func:`~threetears.evals.analysis.report.luck_words.luck_clause`).
 
         :param arm: The first arm, as the reader knows it.
         :param control: The second.
+        :param why: Whether to say which trials keep an undecided change open; False where the sentence does so itself.
         :return: The clause, with no closing stop.
         """
         if self.undecided:
-            return f"{UNDECIDED} between {arm} and {control} ({self.unknown_said(arm, control)})"
+            said = f"{UNDECIDED} between {arm} and {control}"
+            return f"{said} ({self.unknown_said(arm, control)})" if why else said
         return luck_clause(
             self.luck,
             arm,

@@ -1069,7 +1069,8 @@ def _contrast_words(
             provable=provable and comparison.evidence_better is not None,
         )
     elif luck is not None:
-        said = luck.clause(*arms)
+        # What a measure with no range leaves out is counted once, by the words added after it.
+        said = luck.clause(*arms, why=not comparison.failed_left_out)
     else:
         said = comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
     by_luck = luck is not None and not on_its_bet

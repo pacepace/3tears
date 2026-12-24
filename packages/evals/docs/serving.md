@@ -118,7 +118,7 @@ first line says what the package can tell:
 | It says | When | The gate |
 |---|---|---|
 | `v2's code (PROMPT) changed after these 24 cases ran` | You edited the function, or a constant, helper or class of its own file that it uses; or a tool was added or removed. | Fails, exit 4: the figures are about the code as it was, or about both together once cases are added. |
-| `Not known whether v2 changed: prompts.py was edited after these 24 cases ran` | You edited another file of yours that it may depend on, or what its file or the eval's sets up as it starts (`lib.configure(...)`). For an arm built by a call (a factory, `functools.partial`, an object), any edit to its own file, the eval's or those they import, so an edited argument, and a case added beside it. | The verdicts decide, as they would have. |
+| `Not known whether v2 changed: prompts.py was edited after these 24 cases ran` | You edited another file of yours that it may depend on, or what its file, or the file its eval is written in, sets up as it starts (`lib.configure(...)`, `os.environ[...] = ...`). For an arm built by a call (a factory, `functools.partial`, an object), any edit to its own file, the eval's or those they import, so an edited argument, and a case added beside it. | The verdicts decide, as they would have. |
 | nothing | A comment, or an edit that cannot reach the function: a case added beside a plain function, or another arm. | The verdicts decide. |
 
 **It cannot see** an edit to a file your code opens (a prompt read from `prompt.txt`), to an environment setting, to an

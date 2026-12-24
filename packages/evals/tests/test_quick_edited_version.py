@@ -951,6 +951,13 @@ EDITS = {
     "a-value-the-evals-file-sets-on-another-files-module": Edit(
         'import agent\nfrom agent import v2\n\nagent.TONE = "kind"\n', _not_known("ev.py (agent)"), CONFIGURED
     ),
+    # As ``asyncio.run(start())`` would, which no test's own loop lets run.
+    "a-setting-a-function-of-the-evals-file-makes": Edit(
+        'import json\n\nimport lib\nfrom agent import v2\n\n\ndef start():\n    lib.configure(prompt="kind")\n\n\n'
+        "json.dumps(start())\n",
+        _not_known("ev.py (start)"),
+        CONFIGURED,
+    ),
     "put-in-a-table-by-a-call": Edit(
         'SAID = {}\nSAID.update(v2="kind")\n\n\nasync def v2(case):\n    return SAID["v2"]\n', _not_known("ev.py")
     ),
@@ -971,6 +978,12 @@ EDITS = {
         CONFIGURED,
         was='{"id": "b"}',
         now='{"id": "b"}, {"id": "c"}',
+    ),
+    "what-the-evals-file-shuffles-and-checks-beside-another-files-function": Edit(
+        'import random\n\nfrom agent import v2\n\n\ndef check(cases):\n    assert cases\n\n\nMORE = ["kind"]\nrandom.shuffle(MORE)\n'
+        "check(MORE)\n",
+        None,
+        CONFIGURED,
     ),
     "two-lambdas-of-one-line-put-on-two": Edit(
         TWO_LAMBDAS, None, was='"x": lambda case: "x", ', now='\n    "x": lambda case: "x",\n    '
@@ -1053,6 +1066,22 @@ async def test_an_edit_is_certain_not_known_or_none_to_a_runner_by_where_it_is(
     else:
         assert found is not None and found.said.startswith(edit.says)
         assert found.state == ("not_known" if edit.says.startswith("Not known") else "changed")
+
+
+async def test_an_eval_started_by_another_file_is_no_edit(
+    tmp_path: Path, imported: Callable[[str], ModuleType]
+) -> None:
+    """A script and a test each start one eval, whose runner is in a third file, and set up what they run in."""
+    start = 'import os\n\nimport suite\n\nos.environ["EDITS_AT"] = "{at}"\nev = suite.build()\n'
+    build = EVAL.format(above="from agent import v2").replace("ev = Eval(", "def build():\n    return Eval(")
+    _put(
+        tmp_path,
+        {**CONFIGURED, "suite.py": build, "script.py": start.format(at="hand"), "check.py": start.format(at="ci")},
+    )
+    store = InMemoryDocumentStore()
+    for launcher in ("script", "check", "script"):
+        result = await imported(launcher).ev.run(store=store, scope="s")
+        assert isinstance(result, Result) and result.code_since is None
 
 
 def test_a_program_nobody_edited_reads_as_it_did_whatever_its_process_did_before(tmp_path: Path) -> None:

@@ -662,7 +662,7 @@ def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> T
         sure = read.better is not None and luck_band(read.luck) != "chance"
         status = ("good" if read.better else "bad") if sure else "neutral"
     against = read_against(report_input, contrast)
-    if read.unknown is not None and against is not None:
+    if read.unknown is not None and against is not None and not contrast.failed_left_out:
         held_open = read.unknown_said(look.arm(contrast.arm).name, look.arm(against).name)
         flag = "; ".join(one for one in (flag, held_open) if one) or None
     if left_out:

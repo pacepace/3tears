@@ -178,12 +178,22 @@ def _parsed(text: str) -> tuple[list[ast.stmt], _Bindings, _Bindings]:
     return body, *_bindings(body)
 
 
+def _sets_up(node: ast.AST) -> bool:
+    """Whether a statement imports what a program may set something up on: anything past Python's own library, or ``os``."""
+    if not isinstance(node, _IMPORTS):
+        return False
+    whole = (node.module or "") if isinstance(node, ast.ImportFrom) else node.names[0].name
+    level = node.level if isinstance(node, ast.ImportFrom) else 0
+    return bool(level) or (top := whole.partition(".")[0]) == "os" or top not in sys.stdlib_module_names
+
+
 def _effects(
     body: Iterable[ast.stmt], values: Set[str], far: bool, launched: ast.AST, *bound: _Bindings
 ) -> Iterator[ast.stmt]:
     """What a file runs that may change what the function in ``launched`` reads, with what it uses: what calls something
     and names one of ``values``; and, for a function that reads anything ``far``, a call for no result and a value set
-    on an import. What starts an eval is looked through, to the functions it calls, else a case added would edit all.
+    that reach an import past Python's own library, ``os`` aside, whose environment is a setting: to shuffle the cases,
+    check them or set up a log reaches no function. What starts an eval is looked through, to the functions it calls, else a case added would edit all.
     """
     met: set[ast.AST] = set()
     for statements, names in (queue := [(body, bound)]):
@@ -209,8 +219,10 @@ def _effects(
                 continue
             done = [node.value for node in nodes if isinstance(node, ast.Expr)]
             done += [node.context_expr for node in nodes if isinstance(node, ast.withitem)]
-            on = [node for name in {*sets, *map(_root, done)} for node in behind.get(name, ())]
-            if named or (far and any(isinstance(node, (*_IMPORTS, *_DEFINITIONS)) for node in on)):
+            on = {*sets, *map(_root, done)}
+            if any(isinstance(node, _IMPORTS) for name in on for node in behind.get(name, ())):
+                on |= calls  # asyncio.run(start()) calls start
+            if named or (far and any(_sets_up(node) for held in _reached(on, *names).values() for node in held)):
                 yield from (each, *held)
 
 
@@ -307,7 +319,8 @@ class Reading:
     def _past(self, path: str, names: Iterable[str], itself: ast.AST, known: Set[ast.AST]) -> dict[str, dict[str, str]]:
         """What a function no call built may depend on past the statements ``known`` to be its own: the files these
         import; in its own, what else binds a name it uses and what may change what it reads (:func:`_effects`); and in
-        those its eval is written in, what sets something up there: a setting it reads may be made beside the eval."""
+        the one its eval stands in, what sets something up there: a setting it reads may be made beside the eval. The
+        files that launch that one are left out, since a script and a test that start one eval are no edit to it."""
         body, *bound = _parsed(self._text(path))
         reached = [(name, each) for name, held in _reached([*names, "*"], *bound).items() for each in held]
         values = {  # what may be changed where it is: no text, number, definition or installed import
@@ -320,7 +333,7 @@ class Reading:
         read = dict.fromkeys([*(each for _, each in reached), *_effects(body, values, far, itself, *bound)])
         own = {path: [each for each in read if each not in known]}
         far = bool(reached) or any(isinstance(node, _IMPORTS) for each in known for node in ast.walk(each))
-        for other in dict.fromkeys(self._written_in) if far else ():
+        for other in self._written_in[:1] if far else ():
             if other != path:
                 body, *bound = _parsed(self._text(other))
                 own[other] = [*dict.fromkeys(_effects(body, frozenset(), far, itself, *bound))]
