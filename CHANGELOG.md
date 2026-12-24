@@ -8,23 +8,42 @@ packages (bumped in lock-step).
 
 ### core: a load runs its transaction again when YugabyteDB refuses its touch with a conflict
 
-**Fixed:** a load on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
-(`LoadDelta.replaces`), stopped at the first `asyncpg.SerializationError` YugabyteDB
-answered. Every writer of a scope locks that scope's row just before its COMMIT, each commit wakes the waiters to a
-conflict, and a session that loses the database's own 60 re-runs is refused with one it asks its client to retry: 1 to
-5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such transaction is now run
-again whole, five times at most, 0.1 s before the second. PostgreSQL refuses none of these.
+**Fixed:** two kinds of transaction stopped at the first conflict YugabyteDB asks its client to retry (SQLSTATE 40001):
+a load's on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
+(`LoadDelta.replaces`), on a direct pool or through the hub's broker. Every writer of a scope locks that scope's row
+just before its COMMIT, each commit wakes the waiters to a conflict, and a session that loses the database's own 60
+re-runs is refused: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such
+transaction, and one refused as a deadlock (40P01), is now run again whole, five times at most, 0.1 s before the
+second. PostgreSQL refuses none of these for a conflict.
 
-**Consumers:** nothing to change for loads. A `CallerTransaction` cannot run its caller's body again, so it still
-raises the refusal; a caller whose body is safe to run again wraps the block in
-`threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+**Changed:** through the hub's broker, a failed reply that names one of those two SQLSTATEs (`sqlstate`) is now raised
+as `asyncpg.SerializationError` or `asyncpg.DeadlockDetectedError`, as on a direct pool, where it was
+`DataLayerUnavailableError`. An `l3.load_files` reply is not: that request's earlier transactions stay committed, so
+running it again could write them twice.
+
+**Consumers:** the hub must name `sqlstate` on the failed reply of a statement or a COMMIT refused with 40001 or 40P01
+(`l3.tx.*` and the statement doors), as it does for a constraint violation. Until it does, a pod still sees
+`DataLayerUnavailableError` and the delete of a load's replaced prefixes still stops at the first refusal. Code that
+catches only `DataLayerUnavailableError` around a write, to run it again on a conflict, catches the two asyncpg types as
+well. A `CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is
+safe to run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+
+### core: work the database refused and that is run again says so
+
+**Added:** `retry_serialization_conflicts` logs a WARNING at a unit's first refusal, with its SQLSTATE, and an INFO with
+the runs and seconds when a later run answers, two lines at most a unit; and counts every refusal run again in
+`threetears_serialization_reruns_total{what}`. It takes `what` (the unit, a fixed phrase: a metric label) and `extra`
+(what else the log names), both optional. A load, a load's replaced prefixes, an index rebuild, a keyed copy's read and
+the ACL ensures name theirs.
+
+**Consumers:** nothing to change. A caller of your own can name its unit with `what=`.
 
 ### core: the unusable-index repair runs a statement again on YugabyteDB's schema version mismatch
 
 **Fixed:** `rebuild_unusable_indexes`, which every migrate run calls, raised the serialization conflict YugabyteDB
 answers a statement right after a failed index build ("schema version mismatch for table ...: expected 3, got 2",
-SQLSTATE 40001), so the migrate run failed. Its duplicate check, and each index's drop and build, are run again on it,
-six times at most over 3.1 s. Any other error is still raised at once.
+SQLSTATE 40001), so the migrate run failed. Its duplicate check, and each index's drop and build, are run again on a
+serialization conflict or a deadlock, six times at most, with 3.1 s of waits. Any other error is still raised at once.
 
 **Consumers:** nothing to change.
 
@@ -33,6 +52,9 @@ six times at most over 3.1 s. Any other error is still raised at once.
 **Fixed:** a keyed read bound in Arrow made a page of 100 to 10,000 keys of several columns distinct on the caller's
 event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
 millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
+
+**Fixed:** a keyed read driven by `run_inline` does all its work where it stands, whatever its size. From 10,000 Arrow
+keys on it raised "no running event loop", its distinct keys being found in a worker process.
 
 **Consumers:** nothing to change.
 
