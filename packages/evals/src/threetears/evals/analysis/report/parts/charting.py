@@ -53,8 +53,11 @@ retired planned page) are here, once:
   states it, never rounded.
 - **Row order** (:meth:`ChartContext.arm_order`): a chart's rows in its query's order, else the page's.
 - **The descriptive rule** (:func:`separated`): a change code computes from two point figures is bold where it lies
-  beyond 1.96 times the two standard errors' hypotenuse (a half-width counts as 1.96 standard errors), muted
-  otherwise, and uncorrected (GENERATOR §5.2).
+  beyond the hypotenuse of the two figures' 95% half-widths, muted otherwise, and uncorrected (GENERATOR §5.2). A
+  figure's half-width is its own where it states one, else its standard error times the t multiplier at its cases
+  (:func:`spread`), never a fixed 1.96: over three cases an arm that multiple called a change that was not there
+  about one time in eight (#1183). A figure whose standard error states no count has no multiplier, and its row is
+  not read.
 
 Anything a resolver cannot draw is refused, never drawn empty: :meth:`ChartContext.refuse` raises an
 :class:`~threetears.evals.analysis.errors.UnresolvableReference` naming the chart's kind and source, which the service
@@ -115,6 +118,7 @@ from threetears.evals.analysis.report_input import (
     Task,
 )
 from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect
+from threetears.evals.analysis.stats import ci_half_width
 from threetears.evals.analysis.report.rows import SourceRow, query_rows
 from threetears.evals.analysis.style import measure_name
 from threetears.evals.kernel.chart_query import ChartQuery, ChartSpec
@@ -162,9 +166,6 @@ __all__ = [
     "unit_refusal",
     "with_hollow_key",
 ]
-
-#: The z a 95% interval spans either side, which the descriptive rule reads a change against (GENERATOR §5.2).
-_Z95 = 1.96
 
 #: The statistics a figure is drawn at where it has no mean, in the order they are tried after a criterion's own.
 _FALLBACK_STATISTICS = ("p95", "p50")
@@ -685,13 +686,21 @@ def stat_interval(stat: Stat) -> tuple[float, float] | None:
 
 
 def spread(stat: Stat) -> float | None:
-    """A figure's 95% half-width for the descriptive rule: 1.96 standard errors, else its half-width.
+    """A figure's 95% half-width for the descriptive rule: its standard error times the t multiplier at its cases
+    (:func:`~threetears.evals.analysis.stats.ci_half_width`), else its stated half-width.
+
+    The multiplier is read at the figure's distinct cases, or at its observations where it states no cases. Two
+    figures' half-widths combined by their hypotenuse are then at least the unpaired test's own reach on the fewer
+    cases of the two (:func:`~threetears.evals.analysis.stats.composite_significance`), so arms that do not differ
+    are bold at most 5% of the time on normal values at every count (``tests/test_chart_descriptive_rule.py``).
 
     :param stat: The figure.
-    :return: The half-width, in the figure's units; None where it carries neither.
+    :return: The half-width, in the figure's units; None where it carries neither, and where its standard error
+        states no count, or one under two, to read a multiplier at.
     """
     if stat.sem is not None:
-        return _Z95 * float(stat.sem)
+        cases = stat.n_cases if stat.n_cases is not None else stat.n
+        return None if cases is None else ci_half_width(float(stat.sem), cases)
     return float(stat.half_width) if stat.half_width is not None else None
 
 

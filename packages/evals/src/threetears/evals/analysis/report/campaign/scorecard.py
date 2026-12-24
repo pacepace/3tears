@@ -52,6 +52,7 @@ from threetears.evals.analysis.campaign_readings import (
     MeasureReading,
     PairReading,
     PASSED_READING,
+    measure_interval_withheld,
     reading_name,
     reading_reason,
 )
@@ -2237,8 +2238,11 @@ def measure_blocks(
             else _measured(reading, forms, rate=rate, bundle=reports[reading.aspect].bundle)
             if ruler is None
             else _money_cell(forms, reading.measure, reading.value, None),
+            # A mean whose interval the engine withheld says why where the interval would stand (#1185).
             "interval": None
             if nothing
+            else measure_interval_withheld(reading, reports[reading.aspect].bundle)
+            if reading.interval is None
             else _measured_interval(forms, reading.measure, reading.interval)
             if ruler is None
             else _money_interval(forms, reading.measure, reading.interval),
@@ -2406,8 +2410,12 @@ def _turned_matrix(
             if key in rates and cell.is_number:
                 # A rate states its percent on the figure here, where no head names it.
                 cell = cell.model_copy(update={"unit": PERCENT, "value_text": forms.unit_on(cell.figure, PERCENT)})
+            # A mean whose interval the engine withheld says why in the interval's column, not beside its value.
+            withheld = measure_interval_withheld(reading, reports[aspect.label].bundle)
+            if withheld is not None and cell.flag == withheld:
+                cell = cell.model_copy(update={"flag": None})
             interval = (
-                None
+                withheld
                 if cell.low is None or reading.interval is None
                 else forms.bracketed(key, reading.value, *reading.interval)[1].text
             )
@@ -2467,8 +2475,10 @@ def _measure_cell(
     if len(found) > 1:
         return TableCell(value=None, flag="split by setup")
     (reading,) = found
+    # A mean whose interval the engine withheld says why beside it, as its aspect's page does (#1185).
+    withheld = None if bundle is None else measure_interval_withheld(reading, bundle)
     if ruler is not None:
-        return _money_cell(forms, reading.measure, reading.value, reading.interval)
+        return _money_cell(forms, reading.measure, reading.value, reading.interval, flag=withheld)
     if reading.value is None:
         return TableCell(value=None)
     figure = forms.level(reading.measure, reading.value)
@@ -2478,7 +2488,7 @@ def _measure_cell(
         _rate_count(reading.passed, reading.trials, reading.cases, ungraded=_ungraded(bundle, reading.arm))
         if reading.passed is not None and reading.trials is not None
         else (counts or {}).get((reading.aspect, reading.arm, reading.measure))
-    )
+    ) or withheld
     # Bare: a rate's head names its percent, and any other measure's head its name.
     if reading.interval is None:
         cell = TableCell(value=figure.held, value_text=figure.digits, flag=count)
@@ -2553,14 +2563,21 @@ def _money_label(ruler: MoneyRuler) -> str:
     return f", {ruler.words('replies')}"
 
 
-def _money_cell(forms: PageForms, key: str, value: float | None, interval: tuple[float, float] | None) -> TableCell:
+def _money_cell(
+    forms: PageForms,
+    key: str,
+    value: float | None,
+    interval: tuple[float, float] | None,
+    *,
+    flag: str | None = None,
+) -> TableCell:
     """A money figure on its measure's ruler, in its one form, its interval where given: drawn beside it, the form then
-    holding the interval's ends too."""
+    holding the interval's ends too; where the engine withheld its interval, the reason beside it (``flag``)."""
     if value is None:
         return TableCell(value=None)
     if interval is None:
         figure = forms.level(key, value)
-        cell = TableCell(value=figure.held, unit=figure.unit, value_text=figure.text)
+        cell = TableCell(value=figure.held, unit=figure.unit, value_text=figure.text, flag=flag)
     else:
         figure, ends = forms.bracketed(key, value, *interval)
         factor = forms.measure(key).factor

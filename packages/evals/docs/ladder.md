@@ -770,7 +770,7 @@ writer: lead-first against shipped, 7 held-out case(s) x 1, judged by google/gem
 | Report finished | 43% (3 of 7) | 86% (6 of 7) |
 | Bounces | 0.9 | 1.0 |
 ...
-| Must-fix findings open | 0.43 | 0.29 |
+| Must-fix findings open | 0.4 | 0.3 |
 | Should-fix findings open | 2.43 | 1.57 |
 ...
 | Writer turns | 12.57 | 12.29 |
@@ -809,7 +809,7 @@ Further down it reads the two code measures that moved most:
 
 ```text
 | Report finished | 43% (16 to 75) | 86% (49 to 97) | +43 pts | 25% of the time | only 7 cases, too few to tell | 0 to +100 pts | 7 paired |
-| Must-fix findings open | 0.43 (0 to 0.92) | 0.29 (0 to 0.98) | -0.14 | almost always | only 7 cases, too few to tell | -0.67 to +0.33 | 7 paired |
+| Must-fix findings open | 0.4 (0 to 1.3) | 0.3 (0 to 2.2) | -0.1 | almost always | only 7 cases, too few to tell | -0.7 to +0.3 | 7 paired |
 ```
 
 | What | Recorded |
@@ -831,7 +831,7 @@ its two orders agreed on only 4 of 7 cases: which page it read first moved its a
 reading is void. Recorded again and again on the same seven cases, a few lines of the pages
 apart each time, the judge has read between 43% and 73%, which is why seven cases decide nothing. Two code measures differ, and luck could easily
 give either: 6 of 7 lead-first reports finished against 3 of 7, with fewer must-fix findings left
-open (0.29 a report against 0.43). That preference is the promotion read's primary reading, fixed before the run: it
+open (0.3 a report against 0.4). That preference is the promotion read's primary reading, fixed before the run: it
 reads `promote` only when the preference favours the candidate on enough held-out cases, no gated reading regressed
 and every guardrail held, and it counts only while the judge's two orders agree on at least 0.7 of the cases. Here
 they do not, so the pass gives no size that would settle it, and 7 held-out cases, each written once (k=1), would

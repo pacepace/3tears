@@ -82,11 +82,39 @@ union of the clipped t interval and a log-scale interval
   hold their level there span orders of magnitude. A readings cell, an evidence row and a bar proposal say so, and
   that five cases above zero give one.
 
-**Three intervals beside it are still t intervals, and none is checked on skewed values.** A count's (tokens, turns,
-calls, findings), clipped at zero: counts are skewed too, and one that is zero on most cases has too few cases above
-zero for the log-scale reading, so it was left as it was. A difference between two arms on a spend or a time: it is
-paired, so most of the skew cancels within a case. And the launch estimate's fallback band for a history holding a
-zero cost, which says on the band that it assumes symmetric costs.
+**Two intervals beside it are still t intervals, and neither is checked on skewed values.** A difference between
+two arms on a spend or a time: it is paired, so most of the skew cancels within a case. And the launch estimate's
+fallback band for a history holding a zero cost, which says on the band that it assumes symmetric costs.
+
+### An interval on a mean count holds its level on count-like spreads only (accepted limit)
+
+[#1183](https://github.com/pacepace/3tears/issues/1183). A count (tokens, turns, calls, findings) keeps the t
+interval's lower end and takes a further upper one: the score bound for a variance that grows in proportion to the
+mean, on the sample's own spread ([measuring soundly](measuring-soundly.md#variance-k-and-how-many-cases)). Five
+limits come with it.
+
+- **It is held on Poisson-like and moderately dispersed counts.** From 5 to 50 cases it covered at least 95%, less
+  the simulation's error, on Poisson counts at mean 0.1 to 10, negative-binomial counts of size 2, counts zero in
+  seven cases of ten, turns that are never zero, and cases repeated three times
+  (`tests/test_simulated_count_mean.py`).
+- **Counts whose variance is far above their mean are covered 88% to 96%.** Negative binomial at size 1 or 0.5, and
+  token counts as skewed as a spend (lognormal at log-SD 1.0), where the t interval covered 82% to 94%. A token
+  count is what a spend is priced from and is as skewed; reading it as a spend is read (the union with the
+  log-scale interval) would hold its level and state no interval under five cases. Not done: it is one line in
+  `bundle/measures.py`, and it removes intervals a page states today.
+- **Rare large cases are not covered,** as for a spend: where one case in ten holds thirty times the events of the
+  rest it covered about 55%, 65% and 88% at 5, 10 and 20 cases.
+- **Every case at zero states no interval.** A run of zeros bounds how often a case is above zero, never how far. A
+  Poisson upper end (about 3.7 events over the cases) would be right for a measure that counts whole events one at a
+  time, and a measure does not declare that it is one. A bar on such a count is then not decided; a host that needs
+  "no more than one case in ten has any" can read the share of cases above zero, a rate, which keeps its interval.
+- **Equal counts above zero state an interval of no width,** as any equal values do: three cases of three turns each
+  read `[3, 3]`.
+
+The difference between two arms on a count is the paired t interval. With no true difference it excludes zero at
+most 5% of the time on every shape above, the dispersed ones included, and it states no interval where every case
+moved by one amount. With a true difference on a heavily dispersed count (a shared level of size 0.5, the arms
+differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
 
