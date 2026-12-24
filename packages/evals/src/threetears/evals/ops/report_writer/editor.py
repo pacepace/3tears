@@ -67,7 +67,7 @@ from fractions import Fraction
 from typing import Any, Final, Literal
 
 from threetears.evals.analysis.analyst.skill import SkillText
-from threetears.evals.analysis.report.doc_page.build import build
+from threetears.evals.analysis.report.doc_page.build import build, entry_names
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.md_parts import one_line
 from threetears.evals.analysis.report.doc_page.facts import editor_facts
@@ -117,6 +117,9 @@ _REPORT: Final = "report"
 
 #: How a finding says it was first raised in this review, where it names no earlier finding it continues.
 _NEW: Final = "new"
+
+#: A fact's path that names one of page one's entries, by its index in the document, and the part of it.
+_ENTRY_PATH = re.compile(r"\bdecision\[(?P<index>\d+)\](?P<part>\.title|\.text)?")
 
 #: A fenced block: three backticks, an optional language word, the body, three backticks.
 _FENCE = re.compile(r"```[A-Za-z]*[ \t]*\n(?P<body>.*?)\n?```", re.DOTALL)
@@ -457,16 +460,33 @@ def computed_facts(doc: ReportDoc, report_input: ReportInput) -> str:
 
     :param doc: The document.
     :param report_input: Its snapshot's report input.
-    :return: The facts, one ``- [kind] path: fact`` line each, or ``- none``.
+    :return: The facts, one ``- [kind] path: fact`` line each, or ``- none``. A fact about one of page one's entries
+        names it by the title the page prints (:func:`~threetears.evals.analysis.report.doc_page.build.entry_names`),
+        never by its index in the document: the page prints the entries in another order than the document writes
+        them, and whoever reads these lines reads the page.
     """
     facts = editor_facts(doc, report_input)
     if not facts:
         return "- none"
+    entries = entry_names(doc, report_input)
     return "\n".join(
-        f"- [{fact.kind}] {fact.path or _REPORT}: {one_line(fact.fact)}"
+        f"- [{fact.kind}] {_placed(fact.path, entries) or _REPORT}: {_placed(one_line(fact.fact), entries)}"
         + (f" (keys: {', '.join(fact.figures)})" if fact.figures else "")
         for fact in facts
     )
+
+
+def _placed(text: str, entries: Sequence[str]) -> str:
+    """A fact's path, or its sentence, as its reader is shown it: each page-one entry it names by index named by its
+    printed name instead, every other field left as it is."""
+
+    def named(entry: re.Match[str]) -> str:
+        if int(entry["index"]) >= len(entries):
+            return entry.group(0)
+        part = ", its title" if entry["part"] == ".title" else ""
+        return f"page one's entry {entries[int(entry['index'])]}{part}"
+
+    return _ENTRY_PATH.sub(named, text)
 
 
 def _listed(findings: Sequence[ReportFinding]) -> str:

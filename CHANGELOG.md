@@ -28,13 +28,23 @@ packages (bumped in lock-step).
 - The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
   to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
   on what the question is decided on, over every measure of it, as well as the cost; with several candidates, of the
-  one the call picks or of all; with no control, the call as each option reads against the reference arm or its gates,
-  as a lead, never that one came out on top. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
+  one the call picks or of all; with no control, a call its gates or targets decide stated as they read, and a
+  reading against the reference arm as a lead, never that one came out on top. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
   "cost about the same" wording the editor then refused; both are corrected. The skill's digest moves; its
   ledger entry is unmeasured.
 
 **Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
 before this one refuses that record on read, since a finding is a closed object: upgrade every reader before a writer.
+
+**Fixed, in the page one that reads at a glance (below).**
+
+- A draft whose `compare.arms` names an arm the snapshot does not hold, beside an entry on what is gained or lost, is
+  sent back with the `compare.arms` fault. The heading over page one's entries raised a `KeyError` on it, so
+  `report_check` and the writer's check raised.
+- The facts the editor is sent name one of page one's entries by its printed title (and, where two share a title,
+  by how each begins). They named it by its index in the document, which the page no longer prints in that order,
+  so a finding could send the analyst to another entry.
+
 ### evals: a written report says what each aspect tests
 
 **Added.**

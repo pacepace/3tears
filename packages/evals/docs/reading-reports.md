@@ -902,9 +902,11 @@ branches on what kind of eval it is. The full design is [ANALYST.md](../../../do
    a coherent story, honest emphasis, sound elision, confounds handled, actionable next steps, and evidence that fits
    its claims. Code adds the scores. A review passes with no 0 and at least 11 of 14. From the second review, each
    finding says which earlier finding it continues, or that it is new, and the review lists the earlier ones now
-   resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
+   resolved; from the third, it is also sent the findings its earlier reviews resolved. While a finding is open the analyst revises, at most twice. A review that passes with no blocking
    finding open clears the report: every must-fix blocks, and so does a finding first raised in the first review as a
-   must-fix and carried at should-fix. A should-fix first raised as a should-fix, in any review, never blocks: it is
+   must-fix and carried at should-fix. One exception: a finding that names an earlier finding of the editor's own,
+   since resolved, as the one it reverses blocks nothing, at either severity, since the analyst did what the editor
+   asked. So a finished report may carry a must-fix that names what it reverses. A should-fix first raised as a should-fix, in any review, never blocks: it is
    listed open on the page, and the report is finished.
 6. **Store.** The document is stored with its snapshot, how the writing ended, the editor's findings left open, the
    cost of each role, round and turn, and each session's transcript.

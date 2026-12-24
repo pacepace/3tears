@@ -53,6 +53,11 @@ cut from and found three defects in it (a temperature typed as text switched the
 recording's refusal had no `paid` attribute; the guide told a host to pass the temperature its client "asks for"
 where the check reads what the answers report). They are fixed here, since the branch's review gate holds them.
 
+And two defects in the page-one layout that `evals/main` gained while this branch was built, found when its review
+covered the merge, fixed here at the layout branch's session's request so one suite and one review cover them: the
+heading over page one's entries raised on an unknown arm in `compare.arms`, and the facts the editor is sent named an
+entry by its index in the document, which the page no longer prints in that order. They are named by printed title.
+
 Not in this plan, said on the issue and filed apart (#1678, #1679): Method printing what a pass is twice; the capability gap for one
 judged dimension's paired gap on every aspect at once.
 

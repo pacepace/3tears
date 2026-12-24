@@ -23,7 +23,7 @@ _AWAITING_A_CALLER: dict[str, frozenset[str]] = {}
 
 #: Each entry point exported with its production caller, by the module that defines it.
 _CALLED: dict[str, frozenset[str]] = {
-    "threetears.evals.analysis.report.doc_page.build": frozenset({"build", "written_prose"}),
+    "threetears.evals.analysis.report.doc_page.build": frozenset({"build", "entry_names", "written_prose"}),
     "threetears.evals.analysis.report.doc_page.html": frozenset({"doc_page_html"}),
     "threetears.evals.analysis.report.doc_page.markdown": frozenset({"doc_page_markdown"}),
     "threetears.evals.analysis.report.doc_page.text": frozenset({"above_appendix_text", "doc_page_text"}),

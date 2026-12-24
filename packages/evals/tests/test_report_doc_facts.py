@@ -24,6 +24,7 @@ from threetears.evals.analysis.report.figure_keys import cost_arms
 from threetears.evals.analysis.report.doc_page.facts import EditorFact, editor_facts
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import ReportDoc
+from threetears.evals.ops.report_writer.editor import computed_facts
 
 _KAIRO = "prototype3/kairo"
 _R1 = "prototype3/r1"
@@ -702,6 +703,42 @@ def test_a_field_citing_a_difference_and_not_its_luck_is_given_it_and_one_that_p
     assert "not its luck" not in tagged.fact
     (value,) = _untagged(decision="It passed {pass_rate.1017} of trials.")
     assert "not its luck: decision[0].text (1017, pass rate" in value.fact
+
+
+def test_the_facts_the_editor_reads_name_a_page_one_entry_by_its_printed_title_not_its_index() -> None:
+    """The page prints what is gained and lost first, whatever order the document writes its entries in, so an index
+    into the document names one entry to the analyst and another to the editor, who reads the page. Flips if the
+    lines the editor is sent name an entry by index again, or if two entries under one title are named alike."""
+    delta = "{contrast.1017.%s.delta}" % FLOOR_COST_MEASURE
+
+    def write(doc: dict[str, Any]) -> None:
+        _wordless(doc)
+        doc["compare"].update(arms=["1017"], measures=["passed"])
+        doc["decision"] = [
+            {"slot": "what_explains_it", "title": "Why it costs more", "text": f"It costs {delta} more."},
+            {"slot": "in_its_favour", "text": "A line."},
+            {"slot": "watch", "title": "Cost", "text": f"First, it costs {delta} more."},
+            {"slot": "next", "title": "Cost", "text": f"Second, it costs {delta} more."},
+        ]
+
+    def read(data: dict[str, Any]) -> None:
+        for contrast in data["contrasts"]:
+            if contrast["arm"] == "1017" and contrast["measure"] in ("passed", FLOOR_COST_MEASURE):
+                contrast["luck"] = 0.3
+
+    doc = converted_doc(_STORED_KAIRO)
+    write(doc)
+    held = _input(_STORED_KAIRO, read)
+    parsed = ReportDoc.model_validate(doc)
+    (fact,) = _of(editor_facts(parsed, held), _UNTAGGED)
+    assert "decision[0].text" in fact.fact, "the control: the fact itself names the document's field"
+
+    shown = computed_facts(parsed, held)
+
+    assert "decision[" not in shown
+    assert 'page one\'s entry "Why it costs more" (1017, ' in shown
+    assert 'page one\'s entry "Cost" (the one that begins "First, it costs' in shown
+    assert 'page one\'s entry "Cost" (the one that begins "Second, it costs' in shown
 
 
 def test_a_field_citing_no_comparison_is_named_and_a_caveats_condition_is_not() -> None:
