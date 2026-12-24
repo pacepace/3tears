@@ -51,8 +51,8 @@ gone = await store.delete_where("notes", stale)    # or a sequence of filters: a
 
 | | Postgres / YugabyteDB | SQLite | BigQuery |
 |---|---|---|---|
-| `fetch_where` (`FilteredReadingStore`) | paged by the declared index the filter's equality leads | the same | one job a page |
-| `delete_where` (`FilterDeletingStore`) | a page of keys read, those rows deleted by key, until none is named | the same | one `DELETE` job for as many filters as its 8,000 parameters hold |
+| `fetch_where` (`FilteredReadingStore`) | paged by the declared index the filter's equality leads (never by one holding a nullable column past that lead); with a `limit`, by the primary key | the same | one job a page; with a `limit`, by the primary key |
+| `delete_where` (`FilterDeletingStore`) | the key of every named row read first, then those rows deleted by key a page at a time, so every filter judges the rows as they were | the same | one `DELETE` job for as many filters as its 8,000 parameters hold; past that, a filter naming rows by a membership in the table itself must come in the first job (refused otherwise) |
 | `fetch_nearest` (`NearestReadingStore`) | pgvector, by the column's declared index | not offered | `VECTOR_SEARCH` |
 
 - **A delete is one transaction**, the caller's (`conn=`) or the call's own. A filter with no condition is refused
@@ -143,8 +143,11 @@ file, so no eviction loses one.
   Statements written for Postgres alone (`= ANY($1::uuid[])`, `jsonb` operators, `COPY`, Postgres functions) fail as
   SQLite reports them, so the collection features built on them -- change notes, scope epochs, delta files, Arrow
   copies, partition loads, `bypassing_write` over raw SQL -- are Postgres features.
-- A `NUMERIC` is kept as its decimal text: equality filters match the text, so `1.50` and `1.5` are different values
-  to a scan's filter.
+- A `NUMERIC` is kept as its decimal text under an exact decimal collation, so every filter, order, `min`/`max`, key
+  and unique index compares it by value, as Postgres does: `1.50` and `1.5` are one value (it reads back as written,
+  where Postgres pads to the column's scale). A store file whose table has a `NUMERIC` column made before 0.102.0 has
+  no such collation, and SQLite cannot add one in place: the store refuses the table (`SqliteStoreFormatError`, naming
+  the column), and the table is made anew under the declared schema with its rows copied over, or the file moved aside.
 - A list of strings (`STRING_LIST_TYPE`) is kept as the JSON text of the list, under its own declared type. It
   is a value column only: no filter, key or index reads into it. A row with no list reads back `[]`, as on every
   store.
