@@ -500,10 +500,14 @@ env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THR
 # `max_batches_per_runner`: each batch's cluster is about 0.7 GB resident and sized to 3 GB at most (the services'
 # limits), where a runner's slots are sized for test processes; a few at once per runner keeps a Docker Desktop VM
 # runner within its memory. The timing suite runs each batch alone on a quiet runner, as integration_timing does.
+#
+# `--dist loadgroup`: testament keeps an `xdist_group`'s tests in one batch only under it. The tests that share a migrated
+# schema carry one (tests/require_services.py), since each batch migrates its own, about 75 s; without it most batches held
+# one test. The timing suite needs none.
 [suites.integration_yugabyte]
 adapter = "pytest"
 fly = true
-command = ["uv", "run", "--frozen", "pytest", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
+command = ["uv", "run", "--frozen", "pytest", "--dist", "loadgroup", "-m", "integration and not loop_timing and not docker and not secrets and not release_tags"]
 default_selection = ["packages/", "tests/"]
 max_batches_per_runner = 4
 env = { UV_CACHE_DIR = "/tr/cache/uv", THREETEARS_TEST_SERVICES = "process", THREETEARS_REQUIRE_SERVICES = "1", THREETEARS_TEST_ENGINE = "yugabyte" }

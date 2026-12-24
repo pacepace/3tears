@@ -262,7 +262,8 @@ _HYPOTHESIS_UNCACHEABLE = (
 @pytest.hookimpl(tryfirst=True)
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     """put every test of one package on one xdist worker, in its usual order, and declare every Hypothesis test
-    uncacheable.
+    uncacheable. A run naming YugabyteDB is the exception: there no test gets its package's group, and
+    ``tests.require_services`` groups the tests that share a migrated schema instead.
 
     under ``--dist loadgroup`` a package's tests run in one process exactly as they do serially, so
     a test meets no neighbour from its own package it would not meet in a serial run, and two tests
@@ -288,7 +289,11 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
             f"test ids longer than {_MAX_TEST_ID_LENGTH} characters; give the parametrize `ids=`:\n  "
             + "\n  ".join(too_long)
         )
+    # a run on YugabyteDB groups by what a test shares, not by package: a package there is an hour in one process, most
+    # of it schema migrations (tests/require_services.py marks the tests that share one)
+    by_package = os.environ.get("THREETEARS_TEST_ENGINE") != "yugabyte"
     for item in items:
-        item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
+        if by_package:
+            item.add_marker(pytest.mark.xdist_group(_package_of(item.nodeid)))
         if isinstance(item, pytest.Function) and is_hypothesis_test(item.obj):
             item.add_marker(pytest.mark.uncacheable(_HYPOTHESIS_UNCACHEABLE))

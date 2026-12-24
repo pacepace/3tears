@@ -219,7 +219,11 @@ def test_the_suite_and_its_speed_tests_run_again_on_yugabytedb() -> None:
     suites = tomllib.loads((_REPO_ROOT / ".testament.toml").read_text(encoding="utf-8"))["suites"]
     suite, timing = suites["integration"], suites["integration_timing"]
     yugabyte, yugabyte_timing = suites["integration_yugabyte"], suites["integration_yugabyte_timing"]
-    assert yugabyte["command"] == suite["command"]
+    # the same selection; `--dist loadgroup` only keeps the tests that share a migrated schema in one batch
+    grouped = yugabyte["command"]
+    at = grouped.index("--dist")
+    assert grouped[at : at + 2] == ["--dist", "loadgroup"]
+    assert grouped[:at] + grouped[at + 2 :] == suite["command"]
     assert yugabyte_timing["command"] == timing["command"]
     on_yugabyte = {**suite["env"], "THREETEARS_TEST_ENGINE": "yugabyte"}
     assert yugabyte["env"] == yugabyte_timing["env"] == on_yugabyte
