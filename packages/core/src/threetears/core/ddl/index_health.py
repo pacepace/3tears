@@ -19,18 +19,26 @@ definition a failed build left under that name.
 
 The duplicate check reads the table under the index's predicate, grouped by its key: a schema repair's own read,
 run only for an index found unusable.
+
+YugabyteDB answers a statement planned on a table's schema version from before a DDL just run with a serialization
+conflict (SQLSTATE 40001, "schema version mismatch for table ...: expected 7, got 6"), to be run again by the client. The repair runs right after the DDL that raised the version (the build that failed), so its duplicate check and
+each index's drop-and-build are run again on one, a bounded number of times, and any other error is raised at once.
+Both are safe to run again: the check only reads, and the drop is ``IF EXISTS``, so a build that conflicted, whatever
+it left under the name, is dropped and built whole.
 """
 
 from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import Any, Final
 
 from threetears.core.ddl.ddl_lock import DdlLockPolicy, database_ddl_lock
 from threetears.core.declared import whole_read
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.sql_fragments import quote_identifier
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.observe import get_logger
 from threetears.interfaces.errors import PicklesWhole
 
@@ -57,6 +65,11 @@ def ddl_body(statement: str) -> str:
     """
     return "\n".join(line for line in statement.splitlines() if not line.lstrip().startswith("--")).lstrip()
 
+
+#: a repair statement's runs on a serialization conflict, and the seconds before the second, doubled for each after
+#: (3.1 s in all)
+_CONFLICT_ATTEMPTS: Final = 6
+_CONFLICT_FIRST_WAIT: Final = 0.1
 
 #: how many duplicate keys a refusal names
 _DUPLICATES_NAMED: Final = 10
@@ -186,6 +199,22 @@ async def _duplicate_keys(conn: Any, index: UnusableIndex) -> list[tuple[tuple[A
     return [(tuple(row[f"k{i}"] for i in range(len(index.key_terms))), int(row["n"])) for row in rows]
 
 
+async def _drop_and_build(conn: Any, index: UnusableIndex, statement: str) -> None:
+    """drop ``index`` if it is there and build it by ``statement``: whole again whenever it is run.
+
+    :param conn: a connection to the database, outside a transaction
+    :ptype conn: Any
+    :param index: the unusable index
+    :ptype index: UnusableIndex
+    :param statement: the statement that builds it
+    :ptype statement: str
+    :return: nothing
+    :rtype: None
+    """
+    await conn.execute(f"DROP INDEX IF EXISTS {quote_identifier(index.schema)}.{quote_identifier(index.name)}")
+    await conn.execute(statement)
+
+
 async def rebuild_unusable_indexes(
     conn: Any,
     schemas: Sequence[str],
@@ -239,7 +268,11 @@ async def rebuild_unusable_indexes(
             )
             if unique:
                 duplicates = await whole_read(
-                    _duplicate_keys(conn, index),
+                    retry_serialization_conflicts(
+                        lambda index=index: _duplicate_keys(conn, index),
+                        attempts=_CONFLICT_ATTEMPTS,
+                        first_wait=_CONFLICT_FIRST_WAIT,
+                    ),
                     kind="schema_change",
                     reason="an unusable unique index is checked for duplicate keys before any index is dropped and built",
                     ruling="Pace 2026-11-12: a schema change may read whole; coordinator 2026-11-12: schema_change admits unknown-schema",
@@ -253,8 +286,11 @@ async def rebuild_unusable_indexes(
             extra={"extra_data": {"indexes": [f"{index.schema}.{index.name}" for index in found]}},
         )
         for index in found:
-            await conn.execute(f"DROP INDEX IF EXISTS {quote_identifier(index.schema)}.{quote_identifier(index.name)}")
-            await conn.execute(declared.get(index.name, index.definition))
+            await retry_serialization_conflicts(
+                partial(_drop_and_build, conn, index, declared.get(index.name, index.definition)),
+                attempts=_CONFLICT_ATTEMPTS,
+                first_wait=_CONFLICT_FIRST_WAIT,
+            )
         still = {(i.schema, i.name) for i in await unusable_indexes(conn, schemas, names=names)} & {
             (i.schema, i.name) for i in found
         }
