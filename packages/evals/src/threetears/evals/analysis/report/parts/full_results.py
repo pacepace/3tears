@@ -65,7 +65,7 @@ from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import ChartStatus
-from threetears.evals.analysis.report.cost_unit import money_ruler, priced_in_part
+from threetears.evals.analysis.report.cost_unit import priced_in_part
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
 from threetears.evals.analysis.report.keys.reads import (
     aspect_costs_per_thousand,
@@ -73,7 +73,7 @@ from threetears.evals.analysis.report.keys.reads import (
     cost_in_measure_unit,
     cost_ruler,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change
+from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_against
 from threetears.evals.analysis.report.keys.names import arms_shown, input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
 from threetears.evals.analysis.report.keys.vocabulary import looks_of
@@ -645,9 +645,10 @@ def _strict_verdict(contrast: Contrast) -> TableCell:
     return TableCell(value=words, status=_VERDICT_STATUS.get(contrast.verdict, "neutral"))
 
 
-def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
-    """What a comparison comes to, as its pill: as strongly as its luck supports; the strict test's own verdict where the
-    comparison holds no luck, with why it was not tested."""
+def _verdict(report_input: ReportInput, contrast: Contrast, look: PageLook) -> TableCell:
+    """What a comparison comes to, as its pill: as strongly as its luck supports, with why no more where trials whose pass
+    is unknown are the reason; the strict test's own verdict where the comparison holds no luck, with why it was not
+    tested."""
     read = contrast_luck(report_input, contrast)
     if read is None:
         strict = _strict_verdict(contrast)
@@ -660,6 +661,10 @@ def _verdict(report_input: ReportInput, contrast: Contrast) -> TableCell:
         flag = None
         sure = read.better is not None and luck_band(read.luck) != "chance"
         status = ("good" if read.better else "bad") if sure else "neutral"
+    against = read_against(report_input, contrast)
+    if read.unknown is not None and against is not None:
+        held_open = read.unknown_said(look.arm(contrast.arm).name, look.arm(against).name)
+        flag = "; ".join(one for one in (flag, held_open) if one) or None
     # The row's own arm cell names the arm, so the pill says the rest alone.
     said = label_case(read.verdict())
     return TableCell(value=said, status=status, flag=flag)
@@ -735,7 +740,7 @@ def _comparisons(
                 value=forms.p(float(contrast.p_adjusted)).text if contrast.p_adjusted is not None else None
             ),
             "verdict": forms.of_measure(
-                _verdict(report_input, contrast), measure=contrast.measure, kind=contrast.kind
+                _verdict(report_input, contrast, look), measure=contrast.measure, kind=contrast.kind
             )
             if lucky else _strict_verdict(contrast),
             "confounds": TableCell(
@@ -929,7 +934,7 @@ def _configs(report_input: ReportInput, look: PageLook, forms: PageForms) -> lis
 
 def _pass_said(report_input: ReportInput, aspect: Aspect, rule: PassRule, look: PageLook, forms: PageForms) -> str:
     """One aspect's pass rule in a reader's words: what code checks, what must and must not happen, and what the judge
-    has to say yes to or score, each by the name the page's tables use, and what of a declared pass was never read."""
+    has to say yes to or score, each by the name the page's tables use, and what of a declared pass was not read."""
     checks = [name for key in rule.checks if (name := input_check_name(key, report_input)) is not None]
     must = [name.removesuffix(" is true") for name in rule.named_checks if name.endswith(" is true")]
     never = [name.removesuffix(" is false") for name in rule.named_checks if name.endswith(" is false")]
@@ -949,16 +954,15 @@ def _pass_said(report_input: ReportInput, aspect: Aspect, rule: PassRule, look: 
         outside=[_check_said(report_input, key) for key in rule.outside],
         boundary=[judged[key] for key in rule.boundary],
         guardrails=[_check_said(report_input, key) for key in rule.guardrail_checks],
-        gaps=[
-            words.PassGap(
-                arm=look.arm(arm).name,
-                unread=forms.count(unread).text if (unread := row.lost.get("pass_unread", 0)) else "",
-                ran=forms.count(row.ran).text if row.ran is not None else NO_FIGURE,
-                checks=tuple(_check_said(report_input, key) for key in row.unread_pass_checks),
-            )
-            for arm, row in aspect_board(report_input, aspect.id).items()
-            if arm in look.arms
-        ],
+        gaps=words.PassGaps.of(
+            [
+                (look.arm(arm).name, row)
+                for arm, row in aspect_board(report_input, aspect.id).items()
+                if arm in look.arms
+            ],
+            named=lambda key: _check_said(report_input, key),
+            count=lambda count: forms.count(count).text,
+        ),
     )
 
 

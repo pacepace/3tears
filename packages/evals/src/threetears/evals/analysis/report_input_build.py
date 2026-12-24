@@ -100,6 +100,7 @@ from threetears.evals.schema.reading_states import Coordinate, StateOf
 from threetears.evals.analysis.comparison_luck import (
     Observations,
     cells_read,
+    cells_unknown,
     comparison_luck,
     cost_observations,
     luck_over_rigs,
@@ -114,6 +115,7 @@ from threetears.evals.analysis.report_input import (
     AlsoGraded,
     AlsoGradedArm,
     EveryCheck,
+    UnreadPassCheck,
     ApparatusConfound,
     Arm,
     Aspect,
@@ -772,7 +774,9 @@ class _Builder:
                 every_check=EveryCheck(passed=held.passed, usable=held.usable)
                 if (held := row.held_every_check) is not None and row.variant_key not in split
                 else None,
-                unread_pass_checks=row.unread_pass_checks,
+                unread_pass_checks={
+                    key: UnreadPassCheck(**short.model_dump()) for key, short in row.unread_pass_checks.items()
+                },
                 # The typed fact a reader withholds the row's counts by: never the counts' absence, which an input
                 # that never stated them shares.
                 state=_split_state(split[row.variant_key]) if row.variant_key in split else None,
@@ -1154,7 +1158,7 @@ class _Builder:
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
             aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
-            **luck_read((before, after) if paired else None, counts),
+            **luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name)),
         )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:

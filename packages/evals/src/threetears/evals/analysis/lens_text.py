@@ -193,6 +193,12 @@ def frontier_text(result: FrontierResult) -> str:
                 f"- {_contestant(point.model, point.variant_key)}: {quality}{cleared}; {cost}; {latency}"
                 + (f"; {standing}" if standing else "")
             )
+            if point.unknown_passes is not None:
+                unread, ran = point.unknown_passes
+                lines.append(
+                    f"  {unread} of its {ran} trials {'was' if unread == 1 else 'were'} not read on every check: the "
+                    "interval, the bar and domination hold with each of them passed and with each failed"
+                )
             if (depth := _point_depth(point, subject, forms)) is not None:
                 lines.append(f"  {depth}")
             cell_lines = [forms.said(line) for cell in point.pass_hat_k_cells for line in pass_hat_k_cell_lines(cell)]

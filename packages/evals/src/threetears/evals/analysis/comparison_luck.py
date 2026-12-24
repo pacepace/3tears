@@ -14,19 +14,23 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
+from threetears.evals.analysis.bundle.comparisons import PassCounts, gap_way, unknown_passes_of
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
     ArmCases,
     FamilyComparison,
     FloorContrast,
+    UnknownPasses,
 )
 from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
-from threetears.evals.analysis.stats import contrast_cases
+from threetears.evals.kernel.numbers import round_half_even
+from threetears.evals.analysis.stats import contrast_cases, covering_interval
 
 __all__ = [
     "Observations",
     "cells_read",
+    "cells_unknown",
     "comparison_luck",
     "cost_observations",
     "luck_figured_once",
@@ -97,12 +101,12 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
     floors = [one for one in aspect.floor_contrasts if one.contrast.variant_key == comparison.contrast.variant_key]
     every = _every_trial(floors)
     if comparison.sample is not None:
-        return luck_read(comparison.sample, comparison.case_observations or every)
+        return luck_read(comparison.sample, comparison.case_observations or every, comparison.unknown_passes)
     same = (one for one in floors if (one.reading, one.name) == (comparison.reading, comparison.name))
     floor = next(same, None)
     if floor is None or floor.test != "paired":
         return {}
-    return luck_read(floor.case_values, floor.case_observations or every)
+    return luck_read(floor.case_values, floor.case_observations or every, floor.unknown_passes)
 
 
 def _every_trial(floors: Sequence[FloorContrast]) -> Observations:
@@ -164,6 +168,25 @@ def cells_read(
     )
 
 
+def cells_unknown(
+    cells: tuple[ArmCases, ArmCases], kind: Literal["trial", "measure", "judged"], name: str
+) -> UnknownPasses | None:
+    """The trials of two arms' cells whose pass is unknown on a reading of the pass, and its values with every one failed
+    or passed; None where neither cell holds one."""
+    return unknown_passes_of(*(_pass_counts(cell, kind, name) for cell in cells))
+
+
+def _pass_counts(cell: ArmCases, kind: Literal["trial", "measure", "judged"], name: str) -> PassCounts:
+    """A cell's trials on the pass per case, as counts."""
+    read = zip(cell.cases, cell.values[kind][name], strict=True)
+    unknown = cell.unknown_passes.get(kind, {}).get(name, [0] * len(cell.cases))
+    return PassCounts(
+        graded={case: (int(round_half_even(one[0] * one[1], 0)), one[1]) for case, one in read if one is not None},
+        unknown={case: count for case, count in zip(cell.cases, unknown, strict=True) if count},
+        ran=cell.ran or 0,
+    )
+
+
 def _withheld(observations: Observations) -> bool:
     """Whether a paired gap's luck is withheld: its two sides average too different numbers of trials."""
     return observations is not None and luck_misled(*observations)
@@ -186,20 +209,48 @@ def luck_over_rigs(
     return _luck(*sample)
 
 
-def luck_read(sample: tuple[Sequence[float], Sequence[float]] | None, observations: Observations) -> dict[str, Any]:
+def luck_read(
+    sample: tuple[Sequence[float], Sequence[float]] | None,
+    observations: Observations,
+    unknown: UnknownPasses | None = None,
+) -> dict[str, Any]:
     """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
     the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
+
+    **On the pass, where some trial's pass is unknown**, both are read with every such trial of the arm failed and of the
+    control passed, and the reverse: the luck is the larger, the range covers both, and where the two run opposite ways
+    luck is certain (1.0), since a gap at least as far that way is no evidence of one. So no word a page chooses by them
+    is stronger than the trials bear whatever the unknown ones did.
 
     :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
         values are not held.
     :param observations: How many trials each value averages, on each side; None where not recorded, which withholds
         nothing.
+    :param unknown: The contrast's trials whose pass is unknown, where there are any.
     :return: The contrast's fields, empty for no sample.
     """
     if sample is None or not sample[0]:
         return {}
     control, arm = sample
     base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
+    if unknown is not None and unknown.paired:
+        if _withheld(unknown.case_trials):
+            return {**base, "luck_withheld": "repeats"}
+        both_ways = (unknown.at_worst, unknown.at_best)
+        ways = {gap_way(*sides) for sides in both_ways}
+        lucks = [luck for sides in both_ways if (luck := _luck(*sides)) is not None]
+        return {
+            **base,
+            "luck": (max(lucks) if len(ways) == 1 else 1.0) if lucks else None,
+            "luck_range": covering_interval([_range(*sides) for sides in both_ways]),
+            "unknown_passes": {
+                "arm": unknown.contrast,
+                "arm_ran": unknown.contrast_ran,
+                "control": unknown.control,
+                "control_ran": unknown.control_ran,
+                "luck_without": _luck(control, arm),
+            },
+        }
     if _withheld(observations):
         return {**base, "luck_withheld": "repeats"}
     return {**base, "luck": _luck(control, arm), "luck_range": _range(control, arm)}

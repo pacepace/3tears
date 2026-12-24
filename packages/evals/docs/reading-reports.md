@@ -305,8 +305,9 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
   made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
   graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
-  A trial none of them was read on is counted lost (`pass_unread`), never passed; the line gives those by arm, and names
-  a check read on no trial of an arm, which that arm's passes say nothing of.
+  A trial missing one of them that applies to its case (one any arm's trial of the case was read on) is counted lost
+  (`pass_unread`), never passed, unless another failed it. The line gives those by arm, how many trials each arm was read
+  on, and the cases a check applies to where that is not all of them.
   A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
@@ -813,8 +814,8 @@ out, truncated ones included; `exclusions` says which cause each was.
 
 The report's "lost to the test setup" is this classification, trial by trial: the scoreboard, the trials and the
 verdict line read `trial_exclusion`, and the cap a truncated judge was sent comes from `exclusions`, never from the
-run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial none of the checks the aspect declares
-a pass is made of was read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
+run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial that a check the aspect declares a
+pass is made of was not read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
 check or a sub-bar dimension already decided is counted failed, though the judge could not tell on another
 dimension, while `exclusions` counts it under `judge_cannot_tell` because the measures needing every dimension
 leave it out.
@@ -826,9 +827,22 @@ threshold the arms are not compared over the same trials, and the lost ones were
 by arm (a challenger whose long answers run its judge out of room, say). It is a flag, not a test.
 
 **Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
-worst outcome, and a reading that depends on which is `undecided`. A bar, the frontier's pass^k and an aspect page's
-contrasts read the trials left, with no bound. A cell a budget stop never started has no result, so it is not a lost
+worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
+read the trials left, with no bound, except on the pass, below. A cell a budget stop never started has no result, so it is not a lost
 trial anywhere: not in `exclusions`, not in this flag, not in a bound.
+
+**A trial whose pass is unknown can undo a claim, and is read both ways.** A pass needs every check that applies. A trial
+that failed one has failed, whatever else went unread. A trial that failed none and lacks one is *unknown*: a declared
+check was never recorded on it (`pass_unread`), the judge could not tell (`judge_cannot_tell`), or the cost cap kept the
+judge from being asked (`cost_cap`). It counts in no pass rate, and it may have passed or failed. So a claim that one arm
+passes more often than another stands only where it holds with the better arm's unknown trials all failed and the other's
+all passed, and with the reverse. That covers the contrast and its luck words, the aspect's row, a pass floor, what a gate
+fails on, the advice, an arm set up twice, pass^k against a bar and one option dominating another. The interval and the
+likely range cover both readings, and the luck figure is the larger of the two; where the two run opposite ways it is
+100%, since luck alone gives a gap one way or the other. Where the unknown trials are what holds a claim back, it reads
+`undecided` and the page says why: `12 of brisk's 40 trials were not read on every check, enough to change this`. The rate
+and the gap printed beside it are still those of the trials whose pass is known. A few unknown trials change little; many
+make most gaps undecidable, and running more cases alike does not mend it: record the check on every trial it applies to.
 
 ## A run a ceiling stopped
 

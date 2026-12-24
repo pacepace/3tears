@@ -586,6 +586,29 @@ UNDO_LOWERING_IGNORED_SENTENCE = (
     "undo before them, so the advice reads strong evidence."
 )
 
+
+def unknown_passes_said(control: str, arm: str, *, unknown: tuple[int, int], ran: tuple[int, int]) -> str:
+    """Why a claim the graded trials alone would make is not made, or is made more weakly: the trials whose pass is
+    unknown, by arm, are enough to change it.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unknown: The control's trials with an unknown pass, and the arm's; at least one.
+    :param ran: The trials each ran.
+    :return: The sentence, with no closing stop.
+    """
+    sides = [
+        (name, count, of)
+        for name, count, of in zip((arm, control), reversed(unknown), reversed(ran), strict=True)
+        if count
+    ]
+    counted = " and ".join(
+        f"{count} of {name}'s {of}{' trials' if place == 0 else ''}" for place, (name, count, of) in enumerate(sides)
+    )
+    was = "was" if sum(unknown) == 1 else "were"
+    return f"{counted} {was} not read on every check, enough to change this"
+
+
 #: The graded evidence a bet holds, in the reader's words, from weakest: below the first of
 #: :data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS` weak, from it moderate, from the second strong.
 _EVIDENCE_GRADES: tuple[str, str, str] = ("weak", "moderate", "strong")
@@ -686,8 +709,8 @@ GLOSSARY: dict[str, str] = {
     "case": "One input the eval feeds every arm; repeats of a case are not independent.",
     "usable": "A trial that could be scored; only usable trials count for or against an arm.",
     "lost": (
-        "A trial that could not be scored, as the test setup broke or no check of its pass was read, so it counts for "
-        "no arm."
+        "A trial that could not be scored, as the test setup broke or a check of its pass was not read, so it "
+        "counts for no arm."
     ),
     "failed by check": "A trial that broke a rule code checks, such as a required tool call.",
     "failed by judge": "A trial the judge model scored below the bar on some dimension.",
@@ -990,6 +1013,7 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
+    "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",
     "GLOSSARY",

@@ -1701,6 +1701,19 @@ def interval_permits_separation(interval: tuple[float, float] | None) -> bool:
     return interval is None or interval[0] > 0.0 or interval[1] < 0.0
 
 
+def covering_interval(readings: Sequence[tuple[float, float] | None]) -> tuple[float, float] | None:
+    """The one interval that covers every reading of a difference, so what it shows holds in each: with trials whose pass
+    is unknown, the difference read with every one failed and with every one passed.
+
+    :param readings: The intervals, one per reading, each at the same level.
+    :return: From the least low end to the greatest high end; None where any reading has none.
+    """
+    ends = [one for one in readings if one is not None]
+    if not ends or len(ends) < len(readings):
+        return None
+    return min(low for low, _ in ends), max(high for _, high in ends)
+
+
 def _constant_split_p(n_a: int, n_b: int) -> float:
     """The exact two-sided permutation p of two unpaired samples, each constant and the two different.
 
@@ -3923,6 +3936,7 @@ __all__ = [
     "bounded_cases_to_clear",
     "bounded_difference_interval",
     "bounded_mean_interval",
+    "covering_interval",
     "interval_permits_separation",
     "bounded_mean_lower_bound",
     "guardrail_decision",

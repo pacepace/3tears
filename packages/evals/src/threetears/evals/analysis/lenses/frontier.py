@@ -10,8 +10,9 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from fractions import Fraction
+from functools import partial
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from pydantic import Field
@@ -29,6 +30,7 @@ from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
     case_rate_interval,
     contrast_samples,
+    covering_interval,
     exact_decimal,
     guardrail_decision,
     holm_adjust,
@@ -539,10 +541,15 @@ class FrontierPoint(EvalBaseModel):
     pass_hat_k_curve: list[PassHatPoint] = []
     #: The interval on ``pass_hat_k`` at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`, over its
     #: cases (:func:`~threetears.evals.analysis.stats.case_rate_interval`): the cases are the draws, and each
-    #: case's own estimate is noisy too. ``None`` below two cases, where none is estimable.
+    #: case's own estimate is noisy too. ``None`` below two cases, where none is estimable. Where some attempts' pass
+    #: is unknown (:attr:`unknown_passes`) it covers pass^k with every one of them failed and with every one passed.
     pass_hat_k_ci_low: float | None = None
     #: The high end of that interval; ``None`` exactly when ``pass_hat_k_ci_low`` is.
     pass_hat_k_ci_high: float | None = None
+    #: The headline cell's attempts whose pass is unknown (a check their pass needs was not recorded, or the judge could
+    #: not tell or was never asked) and all it ran: ``pass_hat_k`` leaves them out, and the interval, the bar and
+    #: domination are read with them both ways. None where every attempt's pass is known.
+    unknown_passes: tuple[int, int] | None = Field(default=None, exclude_if=lambda value: value is None)
     #: Attempts behind this point with nothing for pass^k to conjoin — no goal-state check, no label, no declared
     #: check and no judge — left out of pass^k and its curve rather than read as failures (#688).
     n_pass_no_criterion: int = 0
@@ -911,6 +918,7 @@ def _frontier_point(
     k: int,
     rubric_threshold: int,
     pass_checks: Collection[str],
+    case_checks: Mapping[str, frozenset[str]],
     cassette_modes_by_run: Mapping[str, str],
     templates_by_run: Mapping[str, str | None],
     degraded_by_run: Mapping[str, str],
@@ -939,6 +947,7 @@ def _frontier_point(
     :param k: The subject's depth, at which ``pass_hat_k`` is read (:attr:`SubjectFrontier.k`).
     :param rubric_threshold: Pass threshold forwarded to pass^k.
     :param pass_checks: The checks a pass is declared to be made of, forwarded to pass^k; empty holds every check.
+    :param case_checks: Which of them apply to each case, over every contestant's trials.
     :param cassette_modes_by_run: Every candidate run's recorded ``cassette_mode``, keyed by
         run id; narrowed here to the runs these results came from. **Required and
         deliberately without a default**, for the reason
@@ -987,18 +996,31 @@ def _frontier_point(
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     pass_hat_k = pooled["pass_hat_k"]
     pass_hat_1 = pass_hat_k_at(pooled["pass_hat_k_curve"], 1)["pass_hat_k"]
     # The same cases the headline averages, one estimate each: the interval runs over them, and a
     # domination test pairs two contestants on the test cases both measured.
-    attempts, _ = pool_pass_hat_k_attempts(
+    pooled_attempts = partial(
+        pool_pass_hat_k_attempts,
         headline_results,
         cell_of_run=cells.of_run,
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
+    attempts, _ = pooled_attempts()
+    # Where some attempts' pass is unknown, pass^k is read again with every one failed and with every one passed: a bar
+    # met or missed, and one contestant ahead of another, stand only where both readings say so.
+    pass_read = _pass_reading(attempts, k)
+    lowest = highest = pass_read
+    unknown_passes: tuple[int, int] | None = None
+    if (failed := pooled_attempts(unknown=False)[0]) != attempts:
+        lowest, highest = _pass_reading(failed, k), _pass_reading(pooled_attempts(unknown=True)[0], k)
+        unread = sum(len(tries) for tries in failed.values()) - sum(len(tries) for tries in attempts.values())
+        unknown_passes = unread, len(headline_results)
     readings = [
         reading.model_copy(
             update=_cell_pass_hat_k(
@@ -1009,23 +1031,19 @@ def _frontier_point(
                 catalog=catalog,
                 rubric_threshold=rubric_threshold,
                 pass_checks=pass_checks,
+                case_checks=case_checks,
             )
         )
         for reading in cells.readings
     ]
-    unit_estimates: list[float] = []
-    unit_attempts = 0
-    pass_by_case: dict[str, list[float]] = {}
     scored: dict[str, list[bool]] = {}
     for (_, _, _, test_case_id), case_attempts in attempts.items():
         scored.setdefault(test_case_id, []).extend(case_attempts)
-        estimate = case_pass_hat_k(case_attempts, k)
-        if estimate is None:
-            continue
-        unit_estimates.append(estimate)
-        unit_attempts += len(case_attempts)
-        pass_by_case.setdefault(test_case_id, []).append(estimate)
-    pass_interval = case_rate_interval(unit_estimates, max_effective_n=unit_attempts / k) if unit_estimates else None
+    pass_interval = (
+        None
+        if pass_read.interval is None
+        else covering_interval([pass_read.interval, lowest.interval, highest.interval])
+    )
 
     # composite, cost and latency read the headline cell's runs and every other run that is one cell with them on
     # the coordinates a campaign's cells split on (split_coordinates): a run answered by another model, or read under
@@ -1147,7 +1165,9 @@ def _frontier_point(
     template_span = _template_span_entries(contributing_templates)
 
     cases = _ContestantCases(
-        pass_hat_k=_case_means((case, value) for case, values in pass_by_case.items() for value in values),
+        pass_hat_k=pass_read.by_case,
+        pass_hat_k_lowest=lowest.by_case,
+        pass_hat_k_highest=highest.by_case,
         production_replicating_cost=_case_means(priced),
         mean_total_ms=_case_means(timed),
         scored=scored,
@@ -1173,6 +1193,7 @@ def _frontier_point(
         pass_hat_k_curve=pooled["pass_hat_k_curve"],
         pass_hat_k_ci_low=None if pass_interval is None else pass_interval[0],
         pass_hat_k_ci_high=None if pass_interval is None else pass_interval[1],
+        unknown_passes=unknown_passes,
         n_pass_no_criterion=pooled["n_no_criterion_excluded"],
         pass_hat_k_unmeasured_reason=pooled["pass_hat_k_unmeasured_reason"],
         depth=depth_of(len(tries) for tries in scored.values()),
@@ -1547,6 +1568,7 @@ def _cell_pass_hat_k(
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int,
     pass_checks: Collection[str],
+    case_checks: Mapping[str, frozenset[str]],
 ) -> dict[str, float | int | None]:
     """One cell's own pass^k at the point's depth, over its own results.
 
@@ -1560,6 +1582,7 @@ def _cell_pass_hat_k(
         catalog=catalog,
         rubric_threshold=rubric_threshold,
         pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     return {"pass_hat_k": entry["pass_hat_k"], "n_cases_at_k": entry["n_cases_at_k"]}
 
@@ -1587,6 +1610,29 @@ def _moved_components(run: EvalRun, pooled: EvalRun, profile: HostProfile | None
     return [name for name in type(was).model_fields if getattr(was, name) != getattr(now, name)]
 
 
+class _PassReading(NamedTuple):
+    """A contestant's pass^k over one reading of its attempts: per test case, and its interval over the case units; None
+    where no unit was scored ``k`` times."""
+
+    by_case: dict[str, Fraction]
+    interval: tuple[float, float] | None
+
+
+def _pass_reading(attempts: Mapping[tuple[Hashable, str, str, str], Sequence[bool]], k: int) -> _PassReading:
+    """Pass^k at depth ``k`` off a pool's attempts, one estimate a case unit."""
+    estimates: list[float] = []
+    units: list[tuple[str, float]] = []
+    counted = 0
+    for (_, _, _, case), tries in attempts.items():
+        estimate = case_pass_hat_k(tries, k)
+        if estimate is not None:
+            estimates.append(estimate)
+            units.append((case, estimate))
+            counted += len(tries)
+    interval = case_rate_interval(estimates, max_effective_n=counted / k) if estimates else None
+    return _PassReading(_case_means(units), interval)
+
+
 class _ContestantCases(NamedTuple):
     """One contestant's per-test-case value on each domination axis: what a test between two pairs on.
 
@@ -1598,6 +1644,10 @@ class _ContestantCases(NamedTuple):
     pass_hat_k: dict[str, Fraction]
     production_replicating_cost: dict[str, Fraction]
     mean_total_ms: dict[str, Fraction]
+    #: Its pass^k per case with every attempt whose pass is unknown failed, and with every one passed; as ``pass_hat_k``
+    #: where none is.
+    pass_hat_k_lowest: dict[str, Fraction]
+    pass_hat_k_highest: dict[str, Fraction]
     #: The headline cell's scored attempts per test case, every cell unit of one case together: what the common
     #: depth is decided over.
     scored: dict[str, list[bool]]
@@ -1695,15 +1745,15 @@ def _dominance_p(
     for axis, higher_is_better in measured:
         if getattr(a, axis) is None:
             return None
-        p = _axis_p(
-            getattr(a_cases, axis),
-            getattr(b_cases, axis),
-            higher_is_better=higher_is_better,
-            value_range=_AXIS_RANGES.get(axis),
-        )
-        if p is None:
-            return None
-        largest = max(largest, p)
+        sides = [(getattr(a_cases, axis), getattr(b_cases, axis))]
+        if axis == "pass_hat_k":
+            # With every attempt whose pass is unknown counted against the claim: ``a``'s failed, ``b``'s passed.
+            sides.append((a_cases.pass_hat_k_lowest, b_cases.pass_hat_k_highest))
+        for ours, theirs in sides:
+            p = _axis_p(ours, theirs, higher_is_better=higher_is_better, value_range=_AXIS_RANGES.get(axis))
+            if p is None:
+                return None
+            largest = max(largest, p)
     return largest
 
 
@@ -1976,6 +2026,7 @@ def compute_frontier(
     subject_id: str | None = None,
     rubric_threshold: int = 3,
     pass_checks: Collection[str] = (),
+    case_checks: Mapping[str, frozenset[str]] | None = None,
     known_run_ids: set[str] | None = None,
     archived_run_ids: set[str] | None,
     profile: HostProfile | None = None,
@@ -2067,6 +2118,8 @@ def compute_frontier(
         behavior's declared threshold.
     :param pass_checks: The checks an aspect's design declares a pass is made of (``AspectDesign.pass_checks``),
         forwarded to pass^k. Empty, as for a scope read under no aspect, holds an attempt to every check.
+    :param case_checks: Which of them apply to each case, over every trial the aspect reads
+        (:func:`~threetears.evals.kernel.scoring.case_pass_checks`). Required with ``pass_checks``.
     :param known_run_ids: Every run id in the corpus, so a result excluded by the
         caller's own run filter (in ``known_run_ids`` but not ``runs``) is
         counted as filtered-on-request rather than unplaceable. See
@@ -2191,6 +2244,7 @@ def compute_frontier(
                     k=subject_k,
                     rubric_threshold=rubric_threshold,
                     pass_checks=pass_checks,
+                    case_checks=case_checks or {},
                     cassette_modes_by_run=cassette_modes_by_run,
                     templates_by_run=templates_by_run,
                     degraded_by_run=degraded_by_run,

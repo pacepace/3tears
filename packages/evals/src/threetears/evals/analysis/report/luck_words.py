@@ -39,6 +39,8 @@ __all__ = [
     "luck_said",
     "luck_share",
     "luck_spent",
+    "luck_undecided",
+    "luck_word_moves",
     "luck_verdict",
     "too_few_cases",
 ]
@@ -140,6 +142,17 @@ def luck_band(luck: float) -> LuckBand:
     if luck < _CLEAR:
         return "clear"
     return "likely" if luck <= _LIKELY else "chance"
+
+
+def luck_undecided(luck: float) -> bool:
+    """Whether luck does as much at least as often as not, so no direction is worth naming (:data:`NO_SIGN_FROM`)."""
+    return luck >= NO_SIGN_FROM
+
+
+def luck_word_moves(first: float, second: float) -> bool:
+    """Whether two luck figures of one gap would be said in different words: they fall in different bands, or on
+    different sides of :data:`NO_SIGN_FROM`."""
+    return luck_band(first) != luck_band(second) or luck_undecided(first) != luck_undecided(second)
 
 
 def luck_share(luck: float) -> str:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from random import Random
 from typing import Any
 
 from packages.evals.tests.factories import (
@@ -20,7 +21,15 @@ from packages.evals.tests.factories import (
 )
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis import (
+    AnalysisContextBundle,
+    assemble_context_bundle,
+    build_code_only_report,
+    campaign_readings,
+)
+from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
+from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm, DecisionClause
 from threetears.evals.kernel.host.measures import MeasureRegistry
@@ -47,6 +56,7 @@ CITED_MEASURE = MetricDescriptor(
     higher_is_better=True,
 )
 
+STEADY, BRISK = "steady", "brisk"
 CASES = 6
 #: The candidate's cases: one whose request was never filed, one that cited nothing, one the judge could not tell the
 #: warmth of, and warmth under the bar on every other. Only the first fails the declared pass.
@@ -88,6 +98,112 @@ def cited_on(**read: int) -> Callable[..., list[EvalResult]]:
         return [
             trial if case < kept else trial.model_copy(update={"host_measures": {}})
             for case, trial in enumerate(trials_of(run, candidate=candidate))
+        ]
+
+    return trials
+
+
+def read_alike(
+    cases: int,
+    *,
+    short: str,
+    share: float,
+    seed: int,
+    drawn: bool = False,
+    unread: str = "check",
+    rates: tuple[float, float] = (0.75, 0.75),
+) -> Callable[..., list[EvalResult]]:
+    """``cases`` cases each arm files on a share of, steady's then brisk's in ``rates``, each on its own, and cites and
+    resolves on all of. The arm ``short`` is not read on the rest of its pass on ``share`` of them, whatever else it did:
+    ``unread`` is ``check``, whether it cited; ``cannot_tell``, the judge on whether it resolved; or ``cost_cap``, the
+    judge never asked. ``drawn`` draws each trial rather than holding each arm to its rate exactly."""
+    rng = Random(seed)
+
+    def spread(rate: float, *, exact: bool) -> list[bool]:
+        held = [case < cases * rate for case in range(cases)]
+        rng.shuffle(held)
+        return held if exact else [rng.random() < rate for _ in range(cases)]
+
+    filed = {arm: spread(rate, exact=not drawn) for arm, rate in zip((STEADY, BRISK), rates, strict=True)}
+    missing = spread(share, exact=True)
+
+    def short_of(arm: str, case: int) -> bool:
+        return arm == short and missing[case]
+
+    if unread == "check":
+        return _paired(
+            cases,
+            filed=lambda arm, case: filed[arm][case],
+            cited=lambda arm, case: None if short_of(arm, case) else True,
+        )
+    return _paired(
+        cases,
+        filed=lambda arm, case: filed[arm][case],
+        cited=lambda _arm, _case: True,
+        judged=lambda arm, case: unread if short_of(arm, case) else "resolved",
+    )
+
+
+def cited_where_filed(cases: int, *, brisk: float, steady: float, seed: int) -> Callable[..., list[EvalResult]]:
+    """``brisk`` files on that share of the cases and cites whenever it does; ``steady`` files on all and cites on its
+    share. Whether a reply cited is recorded only where it filed."""
+    rng = Random(seed)
+    files, cites = ([case < round(cases * share) for case in range(cases)] for share in (brisk, steady))
+    rng.shuffle(files)
+    rng.shuffle(cites)
+    return _paired(
+        cases,
+        filed=lambda arm, case: arm == STEADY or files[case],
+        cited=lambda arm, case: cites[case] if arm == STEADY else True if files[case] else None,
+    )
+
+
+def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
+    """``cases`` cases both arms file on: ``steady`` read on whether it cited on each and failing half, ``brisk`` read on
+    it once."""
+    return _paired(
+        cases,
+        filed=lambda _arm, _case: True,
+        cited=lambda arm, case: case % 2 == 0 if arm == STEADY else True if case == 0 else None,
+    )
+
+
+def _judging(judged: str | None) -> dict[str, Any]:
+    """What a trial holds of its judge: a dimension held, one it could not tell, one it was never asked, or no judge."""
+    if judged is None:
+        return {}
+    if judged == "cannot_tell":
+        return {"judge_model": "judge-model", "judge_cannot_tell": {RESOLVES: "The transcript does not say."}}
+    if judged == "cost_cap":
+        return {"judge_model": "judge-model", "judge_error": "the cap was reached", "judging_set_aside": True}
+    score = RubricScore(dim=RESOLVES, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)
+    return {"judge_model": "judge-model", "rubric_scores": [score]}
+
+
+def _paired(
+    cases: int,
+    *,
+    filed: Callable[[str, int], bool],
+    cited: Callable[[str, int], bool | None],
+    judged: Callable[[str, int], str | None] = lambda _arm, _case: None,
+) -> Callable[..., list[EvalResult]]:
+    """A trial of each case on each arm: whether it filed, whether it cited, None where that was not read, and how its
+    judge came out (:func:`_judging`)."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        arm = BRISK if candidate else STEADY
+        return [
+            make_eval_result(
+                id=f"{run.candidate_model}-{case}",
+                eval_run_id=run.id,
+                scope_id=run.scope_id,
+                model=run.candidate_model,
+                test_case_id=f"tc-{case}",
+                goal_state_outcomes=[GoalStateOutcome(expression=FILED, passed=filed(arm, case))],
+                host_measures={} if (read := cited(arm, case)) is None else {CITED: read},
+                **_judging(judged(arm, case)),
+            )
+            for case in range(cases)
         ]
 
     return trials
@@ -164,3 +280,29 @@ def asked_campaign(
     profile = toyhost_profile()
     measures = MeasureRegistry((*TOYHOST_MEASURES, CITED_MEASURE), families=profile.measures.families)
     return Asked(campaign, ToyhostStorage(runs, results), replace(profile, measures=measures))
+
+
+def campaign_of(*aspects: Asked) -> tuple[EvalCampaign, CampaignBundle]:
+    """The aspects as one campaign, and its bundle."""
+    campaign = aspects[0].campaign.model_copy(
+        update={"aspects": [aspect for one in aspects for aspect in one.campaign.aspects]}
+    )
+    bundles = [replace(one, campaign=one.campaign.model_copy(update={"id": campaign.id})).bundle() for one in aspects]
+    steady, brisk = (
+        CampaignArm(
+            identity_version=IDENTITY_VERSION, label=arm, role="candidate", variant_key=fixture_variant_key(arm)
+        )
+        for arm in (STEADY, BRISK)
+    )
+    arms = [steady.model_copy(update={"role": "control"}), brisk]
+    readings = campaign_readings(campaign, {bundle.aspect: bundle for bundle in bundles}, arms=arms)
+    return campaign, build_campaign_bundle(campaign, bundles, arms=arms, readings=readings)
+
+
+def code_page(campaign: EvalCampaign, bundle: CampaignBundle) -> str:
+    labels = bundle.readings.arm_labels()
+    reports = {
+        aspect.aspect: build_code_only_report(aspect, assembled_at="2026-12-24T00:00:00+00:00", arm_labels=labels)
+        for aspect in bundle.aspects
+    }
+    return campaign_report_markdown(build_campaign_report(campaign, bundle.readings, reports))

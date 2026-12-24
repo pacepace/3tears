@@ -282,6 +282,8 @@ from threetears.evals.analysis.bundle.assemble import CampaignReadStore
 from threetears.evals.analysis.bundle.schema import (
     AliasedFactors,
     UnexercisedFactor,
+    UnknownPasses,
+    UnreadPassCheck,
     ComparisonReading,
     ArmExclusions,
     ArmMechanismReading,
@@ -604,6 +606,8 @@ __all__ = [
     # debt: retires when the English moves to one renderer
     "AliasedFactors",
     "UnexercisedFactor",
+    "UnknownPasses",
+    "UnreadPassCheck",
     "ArmExclusions",
     "ArmCases",
     "ArmCostSources",
