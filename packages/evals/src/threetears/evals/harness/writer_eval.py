@@ -1198,6 +1198,7 @@ class WriterEval:
                     campaign_id,
                     self.scope_id,
                     list(ran.values()),
+                    profile=eval_host.profile,
                 )
             for arm in arms[1:]:
                 passes[arm] = await self._pairwise(

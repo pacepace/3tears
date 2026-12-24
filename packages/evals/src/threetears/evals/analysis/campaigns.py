@@ -26,6 +26,10 @@ a read within that one scope, and a member it cannot see is one no analysis of t
 **A run belongs to one aspect.** Adding a run names its aspect, or leaves it to the run's template: the one aspect
 gathered on that template takes it, and a run no aspect or several aspects could take is refused, naming them.
 
+**An arm is named from a run, or declared before any** by its levels on the campaign's axes
+(:mod:`threetears.evals.analysis.planned_arms`). Every run that joins a campaign holding such an arm, at its creation or
+after, is joined to its arm by the same write.
+
 **One freeze rule.** Once any aspect holds a run, what the campaign declared — its question, its aspects' designs and
 margins, its floors, and an arm already named — is what those runs were gathered to answer, and is refused in any
 form; a new campaign carries the amended declaration (``aspects_from`` adopts the aspects it keeps).
@@ -41,12 +45,21 @@ from pydantic import Field, ValidationError, field_validator
 
 from threetears.evals.analysis.arms import arm_names, distinguishing_axes, elide_level, naming_levels, short_digest
 from threetears.evals.analysis.campaign_bundle import ArmSpelling
+from threetears.evals.analysis.planned_arms import (
+    RunStack,
+    adopted_planned_arms,
+    arms_example,
+    join_arm,
+    planned_arm,
+    redeclared_arms,
+    refuse_arms_one_run_could_match,
+)
 from threetears.evals.analysis.style import arm_name, level_arm_name
 from threetears.evals.kernel.host.sweepables import CANDIDATE_KIND_LEVER
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
 from threetears.evals.kernel.authoring_fields import edited_core_document, reject_unknown_authoring_fields
-from threetears.evals.kernel.campaign import EvalCampaign, VariantIndexEntry
+from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm, VariantIndexEntry
 from threetears.evals.kernel.run_pages import ResultKey, read_results
 from threetears.evals.schema.campaign_upgrade import QUESTION_SEPARATOR, UPGRADED_CONTROL_LABEL
 from threetears.evals.kernel.declaration import (
@@ -69,7 +82,7 @@ from threetears.evals.kernel.campaign_writes import rewrite_campaign
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.errors import ConflictError, NotFoundError, ValidationFailedError
 from threetears.evals.schema.logs import get_logger
-from threetears.evals.schema.models import DECLARED_NAME_CHARS, declared_name, utc_now_iso
+from threetears.evals.schema.models import DECLARED_NAME_CHARS, declared_name, replicate_of, utc_now_iso
 from threetears.evals.kernel.remedies import FIND_CAMPAIGN, FIND_RUN, FIND_TEMPLATE, SCHEMA_REMEDY
 from threetears.evals.kernel.declaration import (
     NO_TEMPLATE_REMEDY,
@@ -205,7 +218,8 @@ _MARGIN_DESCRIPTION = (
 
 
 class ArmDefinition(EvalBaseModel):
-    """An arm as a caller names it: a label, a role, and the runs it ran, from which the server reads its variant."""
+    """An arm as a caller names it: a label, a role, and either the runs it ran, from which the server reads its
+    variant, or, before any run, its levels on the campaign's axes."""
 
     label: str = Field(min_length=1, description="What a reader calls the arm; unique within the campaign.")
     role: ArmRole = Field(
@@ -224,10 +238,20 @@ class ArmDefinition(EvalBaseModel):
         ),
     )
     from_run_ids: list[str] = Field(
-        min_length=1,
+        default_factory=list,
         description=(
             "Runs of this arm, each held by one of the campaign's aspects: one is enough, one per aspect it ran in "
-            "says more. Its variant key and lever map are read from the first; every other must carry the same key."
+            "says more. Its variant key and lever map are read from the first; every other must carry the same key. "
+            "An arm gives these or `coordinates`, one of the two."
+        ),
+    )
+    coordinates: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Where the arm sits, declared before any run of it: an axis's id to one of its declared levels (its "
+            "display, its content or its content_hash), for every axis the campaign's aspects declare. A run joins the "
+            "arm whose levels it carries, and the first fixes its stack. `replicate: 2` beside them declares an arm's "
+            "A/A arm, the same stack set up again."
         ),
     )
     short_name: str | None = Field(
@@ -382,6 +406,12 @@ def create_campaign(
     aspect (one with a design) declares its margin where the campaign asks a question and names a control, and is
     asked it now.
 
+    **An arm may be declared before any run of it** (``coordinates``, its levels on the campaign's axes), and so may a
+    control, its margins and its floors: named before the first result, none reads as set late. Each run that joins, one
+    this create's aspects hold included, joins the arm whose levels it carries
+    (:func:`~threetears.evals.analysis.planned_arms.join_arm`); one at no arm's levels, or at an arm's with another
+    stack than its first run's, is refused.
+
     **Margins and floors need a control.** Each is read against the control arm, so a campaign naming none — one
     arm, a measurement, or several, a choice — declares neither, and holds its arms to absolute bars (a design's
     ``bars``) instead; a margin or floor on one is refused, saying so. Such a campaign still declares its designs,
@@ -433,7 +463,9 @@ def create_campaign(
         for an aspect it did not adopt, or a floor on an aspect that declares no design; says neither declared nor
         exploratory, or both; is exploratory and names a question, floor, margin or control, or is declared and marks
         a reference; names an arm from a run no aspect holds, from runs carrying two keys, or one an adopted
-        aspect knows under another key; or declares a design this host cannot honour.
+        aspect knows under another key; names an arm by neither its runs nor its coordinates, or by both, or by
+        coordinates that are not one declared level of each axis; holds a run that is of no arm it declares; or
+        declares a design this host cannot honour.
     :raises LeverCoordinateError: An arm's run recorded no lever map, and the host's variant map disagrees with its
         own registry.
     :raises StorageError: The campaign failed to persist.
@@ -485,6 +517,7 @@ def create_campaign(
             remedy="declare a design on an aspect, or leave question, floors and margins out",
         )
     _refuse_a_baseline_of_the_other_kind(authored.arms, declared=declared)
+    _refuse_an_arm_named_no_way(authored.arms, aspects)
     adopted_labels = {aspect.label for aspect in adopted}
     floors = _floors(
         sources,
@@ -499,8 +532,15 @@ def create_campaign(
         sources, added=bool(authored.question) or any(a.design is not None for a in own), now=now, by=created_by
     )
     arms = _resolve_arms(storage, scope_id, aspects, authored.arms, sources, at=now, profile=profile, declared=declared)
+    planned = adopted_planned_arms(_planned_arms(authored.arms, aspects, at=now, profile=profile), sources)
+    if any(arm.role == "control" for arm in arms):
+        planned = _planned_as_controlled(planned, arms)
+    refuse_arms_one_run_could_match(planned, arms)
+    renamed = {arm.label: arm.short_name for arm in planned if arm.short_name is not None}
+    arms = [arm.model_copy(update={"short_name": renamed.get(arm.label, arm.short_name)}) for arm in arms]
     _hold_relative_terms_to_a_control(
-        has_control=any(arm.role == "control" for arm in arms),
+        has_control=_a_control_among(arms, planned),
+        aspects=aspects,
         declared=own,
         margins=[f"adopted aspect {label!r}" for label in authored.margins],
         floors=[Floor(aspect=floor.aspect, clause=floor.clause).key for floor in authored.floors],
@@ -516,6 +556,7 @@ def create_campaign(
             archived=authored.archived,
             question=question,
             arms=arms,
+            planned_arms=planned,
             aspects=aspects,
             floors=floors,
             declared_at=declared_at if declared else None,
@@ -535,6 +576,11 @@ def create_campaign(
     for aspect in campaign.aspects:
         if aspect.design is not None and (aspect.label in own_labels or aspect.label in floored):
             _gate_aspect(storage, campaign, aspect, profile=profile)
+    # A run a source holds joined its arm there.
+    known = {run_id for source in sources if source.planned_arms for run_id in source.run_ids}
+    campaign = _with_runs_joined_to_arms(
+        storage, campaign, [run_id for run_id in campaign.run_ids if run_id not in known], profile=profile
+    )
 
     storage.save_campaign(campaign)
     log.info(
@@ -816,13 +862,15 @@ def _floors(sources: Sequence[EvalCampaign], authored: Sequence[Floor]) -> list[
 #: What a campaign without a control declares in place of a margin or a floor, said once for each refusal.
 _DECLARE_A_BAR = (
     "declare an absolute bar instead: name it in the aspect design's `bars` ([{measure_id, threshold, direction}]), "
-    "which every arm is held to on its own; or name a control arm (role control) for the terms to be read against"
+    "which every arm is held to on its own; or name a control arm for the terms to be read against, before any run by "
+    "its levels on the campaign's axes: "
 )
 
 
 def _hold_relative_terms_to_a_control(
     *,
     has_control: bool,
+    aspects: Sequence[Aspect],
     declared: Sequence[Aspect],
     margins: Sequence[str],
     floors: Sequence[str],
@@ -837,7 +885,8 @@ def _hold_relative_terms_to_a_control(
     without one is a superiority question, its drop read against zero
     (:func:`~threetears.evals.analysis.campaign_readings.campaign_readings`). The engine never picks one.
 
-    :param has_control: Whether the campaign the write leaves names a control arm.
+    :param has_control: Whether the campaign the write leaves names a control arm, from a run or ahead of one.
+    :param aspects: Every aspect the write leaves, whose axes a control is declared on.
     :param declared: The aspects the write declares, whose own margins it states.
     :param margins: Where else the write states a margin, as a refusal names each.
     :param floors: The keys of the floors the write states.
@@ -853,7 +902,7 @@ def _hold_relative_terms_to_a_control(
             raise ValidationFailedError(
                 f"{', '.join(dict.fromkeys(relative))}: each is read against a control, and this campaign names none, "
                 "so it would be read against nothing",
-                remedy=_DECLARE_A_BAR,
+                remedy=f"{_DECLARE_A_BAR}campaign_arms: {arms_example(aspects)}",
             )
 
 
@@ -914,7 +963,8 @@ def _resolve_arms(
     profile: HostProfile,
     declared: bool,
 ) -> list[CampaignArm]:
-    """The arms a create names, each addressed from its runs, held to the arms its adopted aspects already name.
+    """The arms a create names from their runs, each addressed from them, held to the arms its adopted aspects already
+    name. An arm declared by coordinates is :func:`_planned_arms`'.
 
     An arm named here that is a source's arm keeps the source's ``named_at``: naming it again changes nothing that
     was read against it. It keeps the source's ``short_name`` too, unless it declares its own. Every other arm named
@@ -926,7 +976,9 @@ def _resolve_arms(
         an arm of the same label or role under another key; or two adopted aspects disagree about one.
     """
     holder = {run_id: aspect.label for aspect in aspects for run_id in aspect.run_ids}
-    named = [_arm_from_runs(storage, scope_id, arm, holder, at=at, profile=profile) for arm in defined]
+    named = [
+        _arm_from_runs(storage, scope_id, arm, holder, at=at, profile=profile) for arm in defined if arm.from_run_ids
+    ]
     keeps_reference = not declared and not any(arm.reference for arm in named)
     for source in sources:
         for adopted in source.arms:
@@ -958,13 +1010,48 @@ def _resolve_arms(
                 # Naming an adopted arm again re-dates nothing, and keeps the name a page prints for it unless this
                 # create declares another.
                 kept: dict[str, Any] = {}
-                if same.named_at == at:
+                # A candidate made the control here is named the control now, whenever it was declared a candidate.
+                if same.named_at == at and (same.role == other.role or adopted.reference):
                     kept["named_at"] = other.named_at
                 if same.short_name is None and other.short_name is not None:
                     kept["short_name"] = other.short_name
                 if kept:
                     named[index] = same.model_copy(update=kept)
     return sorted(named, key=lambda arm: not (arm.role == "control" or arm.reference))
+
+
+def _refuse_an_arm_named_no_way(arms: Sequence[ArmDefinition], aspects: Sequence[Aspect]) -> None:
+    """Refuse an arm that gives neither its runs nor its coordinates, or both: one says which stack it is.
+
+    :param arms: The arms as the caller names them.
+    :param aspects: The aspects as the write leaves them, whose axes the refusal's example is on.
+    :raises ValidationFailedError: Naming the first such arm.
+    """
+    for arm in arms:
+        if bool(arm.from_run_ids) == (arm.coordinates is not None):
+            raise ValidationFailedError(
+                f"arm {arm.label!r} gives "
+                + ("both its runs and its coordinates" if arm.from_run_ids else "neither its runs nor its coordinates")
+                + ", and an arm is named by one of the two",
+                remedy=(
+                    "name an arm already run by its runs (from_run_ids: [run id, ...]); declare one before it runs by "
+                    f"its levels, for example campaign_arms: {arms_example(aspects)}"
+                ),
+            )
+
+
+def _planned_arms(
+    arms: Sequence[ArmDefinition], aspects: Sequence[Aspect], *, at: str, profile: HostProfile
+) -> list[PlannedArm]:
+    """The arms a write declares by coordinates, each read against the axes its aspects declare.
+
+    :raises ValidationFailedError: As :func:`~threetears.evals.analysis.planned_arms.planned_arm` raises it.
+    """
+    return [
+        planned_arm(arm.label, arm.role, arm.coordinates, aspects, short_name=arm.short_name, at=at, profile=profile)
+        for arm in arms
+        if arm.coordinates is not None
+    ]
 
 
 def _refuse_a_baseline_of_the_other_kind(arms: Sequence[ArmDefinition], *, declared: bool) -> None:
@@ -1021,7 +1108,10 @@ def _arm_from_runs(
         raise ValidationFailedError(
             f"arm {defined.label!r} is addressed from run(s) {', '.join(map(repr, outside))}, which no aspect of the "
             "campaign holds",
-            remedy="name runs one of the campaign's aspects holds, or add them to an aspect",
+            remedy=(
+                "name runs one of the campaign's aspects holds, or add them to an aspect; before any run, declare the "
+                "arm by its levels instead (coordinates)"
+            ),
         )
     addressed = {
         run_id: _address_arm(storage, scope_id, run_id, profile=profile)
@@ -1205,8 +1295,8 @@ def update_campaign(
     Only ``name``, ``description``, ``question``, ``aspects`` (:class:`AspectDefinition`, replacing the aspects whole),
     ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label),
     ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) and, on an
-    exploratory campaign, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be named, and an
-    unrecognised key is refused rather than ignored. A write of the declaration —
+    exploratory campaign or one holding no run, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be
+    named, and an unrecognised key is refused rather than ignored. A write of the declaration —
     ``question``, ``aspects`` or ``floors`` — is stamped with ``updated_by`` and dated now, and every aspect it
     declares is dated now too; the declaration gate runs here exactly as it does at creation.
 
@@ -1229,7 +1319,9 @@ def update_campaign(
     **An exploratory campaign names its arms here, at any time** (``arms``): labels, short names and at most one
     reference, each addressed from a run one of its aspects holds, as at creation. Nothing is read against them, so
     the freeze that holds a declaration once runs join does not hold them. A declared campaign's arms are its
-    declaration, named at creation, and ``arms`` is refused on one.
+    declaration: ``arms`` replaces them whole, each by its coordinates, while the campaign holds no run, and is refused
+    after. An update that writes the aspects and not the arms keeps the arms declared ahead, dated now with the rest of
+    the declaration, and is refused where one no longer sits on the axes.
 
     **The control is named here too** (``control_from_run_id``, resolved as :func:`set_campaign_control` resolves it)
     and ``clear_control`` clears it. Either needs a declared campaign — as this update leaves it.
@@ -1251,8 +1343,8 @@ def update_campaign(
         changing the campaign, and nothing was written.
     :raises ValidationFailedError: Nothing to change, a field that is not updatable, an aspect holding runs, a floor
         on an undeclared aspect, a declaration this host cannot honour; a
-        withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared campaign, beside
-        ``arm_short_names``, naming a control, or addressed from a run no aspect holds; or a control named beside
+        withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared campaign holding
+        a run, beside ``arm_short_names``, naming a control, or addressed from a run no aspect holds; or a control named beside
         ``clear_control``, on an exploratory campaign, or from a run the campaign does not hold.
     :raises LeverCoordinateError: ``control_from_run_id``'s run recorded no lever map, and the host's variant
         map disagrees with its own registry.
@@ -1371,10 +1463,10 @@ def _amended(
             remedy="withdraw the declaration with it (aspects that declare no design), or leave exploratory out",
         )
     if "arms" in updates:
-        if declared:
+        if declared and campaign.run_ids:
             raise ValidationFailedError(
-                f"campaign '{campaign.id}' declares a design, and a declared campaign's arms are its declaration, "
-                "named when it is created",
+                f"campaign '{campaign.id}' declares a design and holds runs, and a declared campaign's arms are its "
+                "declaration, named when it is created or before its first run",
                 remedy=(
                     "name its control with control_from_run_id, and give its arms short names with arm_short_names; "
                     "or create a campaign that adopts these aspects (aspects_from) and names the arms"
@@ -1385,7 +1477,10 @@ def _amended(
                 "the update both names the arms and names them short (arm_short_names)",
                 remedy="give each arm its short_name in arms, and leave arm_short_names out",
             )
+        if declared:
+            writes = writes | {"arms"}
     arms = list(campaign.arms)
+    planned = list(campaign.planned_arms)
     if not declared and not campaign.exploratory and not exploratory:
         # A declaration is what an analysis of the campaign is judged against, and un-declaring one turns every
         # reading after it into one that confirms nothing, so the caller says so, as a create with no design does.
@@ -1398,7 +1493,7 @@ def _amended(
         question, floors = "", []
         if not campaign.exploratory:
             # Withdrawing the declaration takes its control with it: an exploratory campaign reads nothing against one.
-            arms = []
+            arms, planned = [], []
         if writes:
             writes = writes | {"question"}
     if "arms" in updates:
@@ -1406,12 +1501,21 @@ def _amended(
             defined = [ArmDefinition.model_validate(item) for item in updates["arms"]]
         except (ValidationError, TypeError) as e:
             raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
-        _refuse_a_baseline_of_the_other_kind(defined, declared=False)
-        arms = _resolve_arms(storage, campaign.scope_id, aspects, defined, (), at=now, profile=profile, declared=False)
-        changes["arms"] = arms
+        _refuse_a_baseline_of_the_other_kind(defined, declared=declared)
+        _refuse_an_arm_named_no_way(defined, aspects)
+        arms = _resolve_arms(
+            storage, campaign.scope_id, aspects, defined, (), at=now, profile=profile, declared=declared
+        )
+        planned = _planned_arms(defined, aspects, at=now, profile=profile)
+        changes.update(arms=arms, planned_arms=planned)
+    elif writes and planned:
+        # The declaration is asked anew, so its arms wait for a run again: the stack a departed run fixed goes with it.
+        waiting = {arm.label for arm in planned}
+        arms = [arm for arm in arms if arm.label not in waiting]
+        planned = redeclared_arms(planned, aspects, at=now)
     if "arm_short_names" in updates:
-        arms = _named_arms(arms, arm_names)
-        changes["arms"] = arms
+        arms, planned = _named_arms(arms, planned, arm_names)
+        changes.update(arms=arms, planned_arms=planned)
     _refuse_floors_on_undeclared_aspects(floors, aspects)
     if writes:
         declared_here = {aspect.label for aspect in aspects} if "aspects" in updates else set()
@@ -1430,6 +1534,7 @@ def _amended(
             aspects=aspects,
             floors=floors,
             arms=arms,
+            planned_arms=planned,
             declared_at=now if declared else None,
             declared_by=updated_by if declared else "",
         )
@@ -1450,12 +1555,15 @@ def _amended(
                     ),
                 )
         else:
-            held = campaign.model_copy(update={"aspects": aspects})
-            changes["arms"] = _with_control(storage, held, arms, control_from_run_id, profile=profile)
+            held = campaign.model_copy(update={"aspects": aspects, "planned_arms": planned})
+            arms = _with_control(storage, held, arms, control_from_run_id, profile=profile)
+            planned = _planned_as_controlled(planned, arms)
+            changes.update(arms=arms, planned_arms=planned)
     if writes or names_control:
-        left = changes.get("arms", arms)
+        refuse_arms_one_run_could_match(planned, arms)
         _hold_relative_terms_to_a_control(
-            has_control=any(arm.role == "control" for arm in left),
+            has_control=_a_control_among(arms, planned),
+            aspects=aspects,
             declared=[aspect for aspect in aspects if "aspects" in updates] if writes else [],
             margins=[f"aspect {aspect.label!r}" for aspect in aspects if aspect.margin is not None],
             floors=[floor.key for floor in floors],
@@ -1472,9 +1580,26 @@ def _amended(
     return updated
 
 
-def _named_arms(arms: Sequence[CampaignArm], short_names: object) -> list[CampaignArm]:
-    """``arms`` with the short names an update gives, by label: a name sets one, null clears it, an arm not named keeps
-    its own.
+def _planned_as_controlled(planned: Sequence[PlannedArm], arms: Sequence[CampaignArm]) -> list[PlannedArm]:
+    """The arms declared ahead once ``arms`` name the control: the one a run made the control is it here too, dated as
+    it was named; with none named, one declared ahead is dropped, as clearing the control drops one named from a run."""
+    named = {arm.label: arm for arm in arms}
+    control = next((arm.label for arm in arms if arm.role == "control"), None)
+    if control is None:
+        return [arm for arm in planned if arm.role != "control"]
+    return [
+        arm.model_copy(update={"role": "control", "named_at": named[control].named_at})
+        if arm.label == control and arm.role != "control"
+        else arm
+        for arm in planned
+    ]
+
+
+def _named_arms(
+    arms: Sequence[CampaignArm], planned: Sequence[PlannedArm], short_names: object
+) -> tuple[list[CampaignArm], list[PlannedArm]]:
+    """``arms`` and those declared ahead with the short names an update gives, by label: a name sets one, null clears
+    it, an arm not named keeps its own.
 
     :raises ValidationFailedError: ``short_names`` is not a map of labels to names or nulls, names a label the campaign
         names no arm by, or gives a blank or over-long name.
@@ -1486,7 +1611,7 @@ def _named_arms(arms: Sequence[CampaignArm], short_names: object) -> list[Campai
             "invalid campaign update: arm_short_names maps an arm's label to its short name, or to null to clear it",
             remedy=SCHEMA_REMEDY,
         )
-    labels = [arm.label for arm in arms]
+    labels = list(dict.fromkeys([*(arm.label for arm in arms), *(arm.label for arm in planned)]))
     if stray := sorted(set(short_names) - set(labels)):
         raise ValidationFailedError(
             f"arm_short_names names {', '.join(map(repr, stray))}, which the campaign names no arm by",
@@ -1503,10 +1628,10 @@ def _named_arms(arms: Sequence[CampaignArm], short_names: object) -> list[Campai
                 declared_name(name, what=f"arm {label!r}")
     except ValueError as e:
         raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
-    return [
-        arm.model_copy(update={"short_name": short_names[arm.label]}) if arm.label in short_names else arm
-        for arm in arms
-    ]
+    return (
+        [arm.model_copy(update={"short_name": short_names.get(arm.label, arm.short_name)}) for arm in arms],
+        [arm.model_copy(update={"short_name": short_names.get(arm.label, arm.short_name)}) for arm in planned],
+    )
 
 
 def _named(aspects: Sequence[Aspect], short_names: object) -> list[Aspect]:
@@ -1610,7 +1735,13 @@ def list_campaigns(
 
 
 def add_runs_to_campaign(
-    storage: CampaignStore, campaign_id: str, scope_id: str, run_ids: list[str], *, aspect: str | None = None
+    storage: CampaignStore,
+    campaign_id: str,
+    scope_id: str,
+    run_ids: list[str],
+    *,
+    profile: HostProfile,
+    aspect: str | None = None,
 ) -> EvalCampaign:
     """Attach runs to one aspect of a campaign each (de-duplicated, order-preserving) and persist.
 
@@ -1624,21 +1755,31 @@ def add_runs_to_campaign(
     creation, and so is an aspect that would hold runs of two revisions of one template. Every refusal is
     all-or-nothing.
 
+    **On a campaign that declares arms by coordinates, each run joins the arm whose levels it carries too**, and the
+    first run of an arm fixes its stack (:func:`~threetears.evals.analysis.planned_arms.join_arm`). A run at no declared
+    arm is refused, naming the arms; one carrying another stack than its arm's is refused, naming each lever that
+    differs.
+
     :param storage: The campaign store.
     :param campaign_id: Campaign to attach to.
     :param scope_id: The scope the campaign and the runs live in.
     :param run_ids: Run ids to add; already-attached ids are ignored.
+    :param profile: The host whose levers a run launched without the engine's launcher is read through.
     :param aspect: The aspect every run joins, by label; None routes each by its template.
     :return: The persisted, updated :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: The aspect is not the campaign's; a run is outside the scope, held by another
-        aspect, or of a template no aspect or several aspects are gathered on; or an aspect would hold two revisions
-        of one template. Nothing was attached.
+        aspect, or of a template no aspect or several aspects are gathered on; an aspect would hold two revisions
+        of one template; or, where the campaign declares arms by coordinates, a run is of no arm or carries another
+        stack than its arm's. Nothing was attached.
     :raises ConflictError: Other writers kept changing the campaign; nothing was attached.
     :raises StorageError: The updated campaign failed to persist.
     """
     before, after = rewrite_campaign(
-        storage, campaign_id, scope_id, lambda campaign: _with_runs(storage, campaign, run_ids, aspect=aspect)
+        storage,
+        campaign_id,
+        scope_id,
+        lambda campaign: _with_runs(storage, campaign, run_ids, aspect=aspect, profile=profile),
     )
     attached = len(after.run_ids) - len(before.run_ids)
     log.info("eval.add_runs_to_campaign campaign=%s attached=%d", campaign_id, attached)
@@ -1646,7 +1787,7 @@ def add_runs_to_campaign(
 
 
 def _with_runs(
-    storage: CampaignStore, campaign: EvalCampaign, run_ids: Sequence[str], *, aspect: str | None
+    storage: CampaignStore, campaign: EvalCampaign, run_ids: Sequence[str], *, aspect: str | None, profile: HostProfile
 ) -> EvalCampaign:
     """``campaign`` with each of ``run_ids`` it does not hold joined to its aspect, as :func:`add_runs_to_campaign` says.
 
@@ -1695,7 +1836,30 @@ def _with_runs(
                 what=f"aspect {joined.label!r} of campaign {campaign.name!r}",
             )
     _refuse_another_template(storage, campaign, routed)
-    return campaign.model_copy(update={"aspects": aspects})
+    return _with_runs_joined_to_arms(storage, campaign.model_copy(update={"aspects": aspects}), fresh, profile=profile)
+
+
+def _with_runs_joined_to_arms(
+    storage: CampaignStore, campaign: EvalCampaign, run_ids: Sequence[str], *, profile: HostProfile
+) -> EvalCampaign:
+    """``campaign``, whose aspects hold ``run_ids`` as of this write, with each joined to the arm declared ahead that it
+    is a run of, in order, so two runs of one write are read against each other. Unchanged where none was declared.
+
+    :raises ValidationFailedError: As :func:`~threetears.evals.analysis.planned_arms.join_arm` raises it.
+    :raises LeverCoordinateError: A run recorded no lever map, and the host's variant map disagrees with its own
+        registry.
+    """
+    if not campaign.planned_arms or not run_ids:
+        return campaign
+    runs = [run for run_id in run_ids if (run := storage.load_eval_run(run_id, campaign.scope_id)) is not None]
+    joined = {run_id for arm in campaign.planned_arms for run_id in arm.run_ids} | set(run_ids)
+    stored = {stamp.id for stamp in storage.load_eval_run_stamps(sorted(joined), campaign.scope_id)}
+    held = set(campaign.run_ids) - set(run_ids)
+    for run, arm in zip(runs, _address_runs(storage, campaign.scope_id, runs, profile=profile), strict=True):
+        stack = RunStack(run.id, replicate_of(run.apparatus_settings), arm.key, arm.levers, arm.identity_version)
+        campaign = join_arm(campaign, stack, held=held, stored=stored)
+        held.add(run.id)
+    return campaign
 
 
 def _refuse_another_template(storage: CampaignStore, campaign: EvalCampaign, routed: Mapping[str, str]) -> None:
@@ -1821,7 +1985,8 @@ def remove_runs_from_campaign(
     the ids, all-or-nothing, so a partly-wrong request leaves the campaign exactly as the caller last saw it.
 
     No control guard: an arm names a VARIANT, so detaching a run cannot invalidate it. Where another member carries
-    the same stack the arm is untouched, and where none does the bundle reports the arm as unobserved.
+    the same stack the arm is untouched, and where none does the bundle reports the arm as unobserved. An arm declared
+    by coordinates whose every run left before any held a result takes the stack of the next run that joins it.
 
     :param storage: The campaign store.
     :param campaign_id: Campaign to detach from.
@@ -1971,7 +2136,7 @@ def _recontrolled(
     :raises ConflictError: The campaign holds a run and already names a control.
     :raises ValidationFailedError: As :func:`set_campaign_control` raises it.
     """
-    if run_id is None and campaign.control is None:
+    if run_id is None and not _names_a_control(campaign):
         return None
     if campaign.exploratory:
         raise ValidationFailedError(
@@ -1984,14 +2149,17 @@ def _recontrolled(
         campaign, writes_declaration=False, clears_control=run_id is None, names_control=run_id is not None
     )
     arms = _with_control(storage, campaign, list(campaign.arms), run_id, profile=profile)
+    planned = _planned_as_controlled(campaign.planned_arms, arms)
+    refuse_arms_one_run_could_match(planned, arms)
     _hold_relative_terms_to_a_control(
-        has_control=any(arm.role == "control" for arm in arms),
+        has_control=_a_control_among(arms, planned),
+        aspects=campaign.aspects,
         declared=[],
         margins=[f"aspect {aspect.label!r}" for aspect in campaign.aspects if aspect.margin is not None],
         floors=[floor.key for floor in campaign.floors],
     )
     try:
-        return edited_core_document(EvalCampaign, campaign, {"arms": arms})
+        return edited_core_document(EvalCampaign, campaign, {"arms": arms, "planned_arms": planned})
     except ValidationError as e:
         raise ValidationFailedError(f"invalid control: {e}", remedy=SCHEMA_REMEDY) from e
 
@@ -2023,6 +2191,11 @@ def _with_control(
     addressed = _address_arm(storage, campaign.scope_id, run_id, profile=profile)
     label = campaign.control.label if campaign.control is not None else UPGRADED_CONTROL_LABEL
     named = next((arm.short_name for arm in arms if arm.role == "control"), None)
+    ahead = {arm.label for arm in campaign.planned_arms}
+    if (own := next((a for a in candidates if a.variant_key == addressed.key and a.label in ahead), None)) is not None:
+        # The run is one of an arm declared ahead, which becomes the control under its own name.
+        label, named = own.label, own.short_name
+        candidates = [arm for arm in candidates if arm is not own]
     control = CampaignArm(
         label=label,
         role="control",
@@ -2033,6 +2206,16 @@ def _with_control(
         short_name=named,
     )
     return [control, *candidates]
+
+
+def _a_control_among(arms: Sequence[CampaignArm], planned: Sequence[PlannedArm]) -> bool:
+    """Whether one of the arms, or of those declared ahead of their runs, is the control."""
+    return any(arm.role == "control" for arm in arms) or any(arm.role == "control" for arm in planned)
+
+
+def _names_a_control(campaign: EvalCampaign) -> bool:
+    """Whether the campaign names a control, from a run or ahead of one."""
+    return _a_control_among(campaign.arms, campaign.planned_arms)
 
 
 def _refuse_frozen_declaration(
@@ -2052,9 +2235,9 @@ def _refuse_frozen_declaration(
         return
     if writes_declaration:
         changed = "its declaration (question, aspects or floors)"
-    elif clears_control and campaign.control is not None:
+    elif clears_control and _names_a_control(campaign):
         changed = "its control (clearing it)"
-    elif names_control and campaign.control is not None:
+    elif names_control and _names_a_control(campaign):
         changed = "its control (re-pointing it; a control is addressed once)"
     else:
         return

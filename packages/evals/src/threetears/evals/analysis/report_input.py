@@ -1590,16 +1590,14 @@ class RemedyStep(_Part):
         default_factory=dict,
         description="For a call that follows another of the step: each parameter only an earlier call's result holds, "
         "and which: launched_runs, the run ids job_poll names on the step's launch job once its runs start (run_ids); "
-        "launched_control_run, the one of them the control arm's model ran, named as soon as job_poll names it and "
-        "before any result is scored, or the campaign reads its control as named late; created_campaign, the id the "
-        "step's campaign_create returned.",
+        "created_campaign, the id the step's campaign_create returned; launched_control_run, on an input stored while "
+        "a new campaign's control was named from a launched run, the run the control arm's model ran.",
     )
     then: list[RemedyStep] = Field(
         default_factory=list,
         description="The calls that finish the act after this step's own, in order, each of one action and of this "
         "shape: the runs a launch makes joined to the campaign (campaign_runs_add), the runs a re-run replaces taken "
-        "out (campaign_runs_remove), the control named in a new campaign (campaign_update). Empty on a call that "
-        "follows another.",
+        "out (campaign_runs_remove). Empty on a call that follows another.",
     )
     arms: list[str] = Field(default_factory=list, description="The arms it is about, by id; empty for all.")
     runs: list[str] = Field(default_factory=list, description="The runs it is about, by id; empty for none named.")
@@ -1662,8 +1660,8 @@ class RemedyStep(_Part):
         "for a confirmation, unseen cases on such an axis are authored first. this_report_stays_flagged: the caveat "
         "is read off this report's own results (a criterion set after them, a pick among them), which nothing added "
         "anywhere lifts; the confirmation is read in the campaign the step creates, and that reading is the one to "
-        "trust. control_may_read_late: the control is named from a launched run, which exists only once the launch "
-        "starts; named after the first result is scored, the created campaign reads its control as named late.",
+        "trust. control_may_read_late: on an input stored while a new campaign's control was named from a launched "
+        "run; no step raises it now, since a campaign declares its control before it launches.",
     )
     unpaired_arms: list[str] = Field(
         default_factory=list,

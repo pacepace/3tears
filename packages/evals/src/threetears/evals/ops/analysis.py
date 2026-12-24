@@ -290,7 +290,7 @@ class CampaignLine(EvalBaseModel):
     arms: list[CampaignLineArm] = Field(
         default_factory=list,
         description=(
-            "Its declared arms, control first. A campaign that declares no candidate reads each other variant among "
+            "Its declared arms, control first, one declared before its runs included. A campaign that declares no candidate reads each other variant among "
             "its runs as one, which only its report lists."
         ),
     )
@@ -368,9 +368,12 @@ QUESTION_DESCRIPTION = (
 
 #: What a campaign's arms are, said once.
 ARMS_DESCRIPTION = (
-    "The arms, each {label, role: control|candidate (default candidate), reference?, from_run_ids: [run id, ...], "
-    "short_name?}: a contestant stack, read from the first of its runs, each a run one of the campaign's aspects "
-    "holds, all carrying one variant key. short_name is what a page prints for the arm where space is tight (chart "
+    "The arms, each {label, role: control|candidate (default candidate), reference?, short_name?, and coordinates or "
+    "from_run_ids}: a contestant stack. coordinates declares it before any run, one declared level of every axis the "
+    "aspects' designs declare ({model: model-a, temperature: 0.2}); its first run to join fixes its stack, and "
+    "replicate: 2 beside them declares an arm's A/A arm. from_run_ids reads it from runs one of the campaign's aspects "
+    "holds, all carrying one variant key. Declare the control ahead: one named after its results are in is reported "
+    "as set late. short_name is what a page prints for the arm where space is tight (chart "
     f"labels, table cells), at most {DECLARED_NAME_CHARS} characters and no other arm's label or short name; omitted, "
     "the page computes one from what differs from the control. One control at most, read first, on a declared "
     "campaign only. An exploratory campaign names no control; reference: true marks one candidate as its reference "
@@ -505,9 +508,9 @@ class CampaignDefinition(EvalBaseModel):
 
 
 class CampaignChanges(EvalBaseModel):
-    """What an update of a campaign may change: its name, its description, its declaration and its control, and an
-    exploratory campaign's arms (``arms``, replacing them whole, refused on a declared campaign) — each only when
-    given.
+    """What an update of a campaign may change: its name, its description, its declaration and its control, and its
+    arms (``arms``, replacing them whole: an exploratory campaign's at any time, a declared one's while it holds no
+    run) — each only when given.
 
     Membership is not here: runs join and leave through :func:`campaign_runs_add` and :func:`campaign_runs_remove`,
     whose rules a generic update would skip. An omitted field is left as stored; ``aspects`` replaces the aspects
@@ -528,8 +531,8 @@ class CampaignChanges(EvalBaseModel):
     floors: list[dict[str, Any]] | None = Field(default=None, description=FLOORS_DESCRIPTION)
     short_names: dict[str, str | None] | None = Field(default=None, description=SHORT_NAMES_DESCRIPTION)
     arm_short_names: dict[str, str | None] | None = Field(default=None, description=ARM_SHORT_NAMES_DESCRIPTION)
-    # One description with the create's, since the action names both `campaign_arms`: on an update they are an
-    # exploratory campaign's arms, replacing those it names whole at any time, and refused on a declared campaign.
+    # One description with the create's, since the action names both `campaign_arms`: on an update they replace those
+    # the campaign names whole, at any time on an exploratory one, and on a declared one only while it holds no run.
     arms: list[dict[str, Any]] | None = Field(default=None, description=ARMS_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
     control_from_run_id: str | None = Field(default=None, min_length=1, description=CONTROL_RUN_DESCRIPTION)
@@ -760,7 +763,9 @@ def _campaign_line(campaign: EvalCampaign) -> CampaignLine:
         created_at=campaign.created_at,
         question=campaign.question,
         question_short=_whole_question(campaign.question),
-        arms=[CampaignLineArm(label=arm.label, short_name=arm.short_name, role=arm.role) for arm in campaign.arms],
+        arms=[
+            CampaignLineArm(label=arm.label, short_name=arm.short_name, role=arm.role) for arm in campaign.named_arms
+        ],
         call=(
             CampaignLineCall(
                 arm=campaign.call.arm,
@@ -1084,7 +1089,7 @@ def _runs_title(campaign: EvalCampaign, runs: Sequence[EvalRun]) -> str:
 def _title_runs(host: EvalHost, campaign: EvalCampaign) -> list[EvalRun]:
     """The runs a title names: a campaign's own where it declares no arm, else none. Read without the payload the host
     leaves out of its listings."""
-    if campaign.arms:
+    if campaign.named_arms:
         return []
     return host.storage.load_eval_runs(campaign.run_ids, campaign.scope_id, elide_payload=host.profile.listing_elisions)
 
@@ -1093,7 +1098,7 @@ def _line_title(host: EvalHost, campaign: EvalCampaign, evidence: ListedEvidence
     """A listed campaign's title: its declared arms'; else, for a campaign declaring none, the arms its report
     resolved, as its page and analysis line are titled, where its report reads, and its runs' candidate models where it
     does not. A judge campaign counts its judges either way (``N judges``), never naming them from a report."""
-    if campaign.arms:
+    if campaign.named_arms:
         return campaign_title(campaign)
     runs = _title_runs(host, campaign)
     if evidence is None or any(run.candidate_kind == JUDGE_KIND for run in runs):
@@ -1196,7 +1201,8 @@ def campaigns_list(
 
 
 def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: str, *, created_by: str) -> CampaignLine:
-    """Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+    """Create a campaign, over runs already in the scope or before any, declared as it is created when the definition
+    says so.
 
     :param host: The host whose store the campaign is written to.
     :param definition: What the campaign is.
@@ -1206,7 +1212,8 @@ def campaign_create(host: EvalHost, definition: CampaignDefinition, scope_id: st
     :raises NotFoundError: A campaign it adopts from, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition declares neither a design nor ``exploratory``, or both; fails
         campaign validation; holds a run outside the scope or in two aspects; declares an aspect without a margin, or
-        a design this host cannot honour; or names an arm from runs no aspect holds, or that carry two keys.
+        a design this host cannot honour; names an arm from runs no aspect holds, or that carry two keys; or by
+        coordinates that are not one declared level of every axis; or holds a run of no arm it declares.
     :raises StorageError: The campaign failed to persist.
     """
     _refuse_long_name(definition.name)
@@ -1242,7 +1249,7 @@ def campaign_update(
         control.
     :raises ValidationFailedError: No field is set; a design this host cannot honour, an aspect with runs or with no
         margin; a withdrawal without ``exploratory``, or ``exploratory`` beside a design; ``arms`` on a declared
-        campaign or naming a control; or a control run on an exploratory campaign or that the campaign does not hold.
+        campaign holding a run, or naming a control on an exploratory one; or a control run on an exploratory campaign or that the campaign does not hold.
     :raises LeverCoordinateError: The control run recorded no lever map, and the host's variant map disagrees with
         its own registry — whether or not the run has results.
     :raises StorageError: The write failed.
@@ -1287,11 +1294,16 @@ def campaign_runs_add(
     :return: The campaign as persisted.
     :raises NotFoundError: No campaign with that id in the scope.
     :raises ValidationFailedError: No run is named; the aspect is not the campaign's; a run does not exist in the
-        scope, is held by another aspect, or ran a template no aspect or several aspects are gathered on.
+        scope, is held by another aspect, or ran a template no aspect or several aspects are gathered on; or, where
+        the campaign declares its arms by coordinates, a run is at no arm's levels, or carries another stack than its
+        arm's first run.
     :raises StorageError: The write failed.
     """
     _refuse_no_runs(run_ids, "add")
-    return _listed(host, add_runs_to_campaign(host.storage, campaign_id, scope_id, run_ids, aspect=aspect))
+    return _listed(
+        host,
+        add_runs_to_campaign(host.storage, campaign_id, scope_id, run_ids, profile=host.profile, aspect=aspect),
+    )
 
 
 def campaign_runs_remove(
