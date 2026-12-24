@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import threading
 import tracemalloc
 import uuid
 from collections.abc import Iterator, Sequence
@@ -15,6 +16,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from threetears.core.keyed import (
@@ -38,6 +40,9 @@ _ARROW_KEYS = KeyBatch(("k",), [pa.array(["a"])])
 
 #: the fewest keys the binder makes distinct in its worker process (``binding``'s bound, ``key_chunks_off_loop``)
 _INLINE_DISTINCT_KEYS = 10_000
+
+#: the fewest keys of several columns the binder makes distinct on a thread (below the worker process's bound)
+_INLINE_COMPOSITE_KEYS = 100
 
 #: keys a real-size read names: a page of a night's changed rows
 _REAL_KEYS = 50_000
@@ -242,15 +247,20 @@ def _sorted(rows: Sequence[Any]) -> list[tuple[Any, ...]]:
     return sorted(tuple(row.values()) for row in rows)
 
 
+def _composite_columns(composite: list[list[Any]]) -> list[pa.Array]:
+    """the composite keys' three columns as Arrow arrays."""
+    return [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
+
+
 async def _read_both(
     conn: duckdb.DuckDBPyConnection, composite: list[list[Any]], ids: list[uuid.UUID], arrow: bool
 ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], int]:
     reader = ThreadedDuckDB(conn)
     casts = ("text", "text", "bigint")
-    columns = [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
-    as_arrow = [*columns] if arrow else composite
+    # the batches of 50,000 keys made on a thread too: the test's setup, never a turn of its loop
+    as_arrow = await asyncio.to_thread(_composite_columns, composite) if arrow else composite
     rows = await read_keyed(reader, "r", keys=KeyBatch(("state", "geo", "id"), as_arrow, casts), columns=["v", "id"])
-    keyed = [pa.array(ids, pa.uuid())] if arrow else [ids]
+    keyed = [await asyncio.to_thread(pa.array, ids, pa.uuid())] if arrow else [ids]
     by_id = await read_keyed(reader, "u", keys=KeyBatch(("id",), keyed, ("uuid",)), columns=["id", "v"])
     tables = await read_keyed_arrow(
         reader, "r", keys=KeyBatch(("state", "geo", "id"), as_arrow, casts), types={"v": pa.int64()}
@@ -269,10 +279,10 @@ class TestArrowModeReadsWhatPlainModeReads:
         arrow_read = await _read_both(real, composite, ids, arrow=True)
         # plain lists bind as plain lists whether or not pyarrow imports (binder_for)
         plain_read = await _read_both(real, composite, ids, arrow=False)
-        assert arrow_read == plain_read
+        assert await asyncio.to_thread(lambda: arrow_read == plain_read)
         assert len(arrow_read[0]) == len(arrow_read[1]) == arrow_read[2] == _REAL_KEYS
         reader = InlineDuckDB(real)
-        columns = [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
+        columns = await asyncio.to_thread(_composite_columns, composite)
         keys = KeyBatch(("state", "geo", "id"), columns, ("text", "text", "bigint"))
         # run_inline drives a helper with no event loop, as a worker thread does: here on one, not on the test's loop
         written = await asyncio.to_thread(
@@ -370,6 +380,29 @@ class TestALargeBatchIsMadeDistinctOffTheLoop:
         assert len(sent.sent) == 2, "its distinct keys, half the batch, in statements of a quarter"
         await read_keyed(sent, "t", keys=KeyBatch(("k",), [pa.array(["a", "b", "a"])]), columns=["v"])
         assert in_process == [3], "a small batch is made distinct here, where the worker's round trip costs more"
+
+    async def test_a_page_of_composite_keys_is_never_made_distinct_on_the_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a keyed read of a page of keys of several columns codes them on the event loop (:func:`_first_of_each`:
+        cleanup's pages of 500 and 2,000 keys held a pool runner's loop 0.36-3.1 s there, #1666), or if the thread's
+        distinct keys differ from the binder's own."""
+        coding: list[int] = []
+        encode = pc.dictionary_encode
+
+        def recorded(*args: Any, **kwargs: Any) -> Any:
+            coding.append(threading.get_ident())
+            return encode(*args, **kwargs)
+
+        monkeypatch.setattr(pc, "dictionary_encode", recorded)
+        for count in (_INLINE_COMPOSITE_KEYS, 2_000):
+            keys = _repeating_batches(count)[-1]
+            binder = binder_for(object(), keys)
+            coding.clear()
+            off_loop = await binding.key_chunks_off_loop(keys, 500, binder)
+            assert coding and threading.get_ident() not in coding, f"{count} composite keys were coded on the loop"
+            for theirs, ours in zip(off_loop, key_chunks(keys, 500, binder), strict=True):
+                assert [list(column) for column in theirs] == [list(column) for column in ours]
 
     async def test_the_worker_finds_what_the_loop_finds(self) -> None:
         """Flips if the worker's distinct keys differ from the binder's own (a value, a type, their first-named
