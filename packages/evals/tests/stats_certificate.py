@@ -456,15 +456,15 @@ def _shards() -> list[Shard]:
             )
     # A question with a margin on a candidate exactly the margin worse, and three arms none better: 4,000 a family.
     for job, families in (("advice-margin", advice.MARGIN_FAMILIES), ("advice-arms", advice.ARMS_FAMILIES)):
-        for family in families:
+        for drawn_from in families:
             for block in _blocks(4_000, 500):
                 shards.append(
                     Shard(
-                        f"{job}-{family}-{block.start}",
-                        f"{job}-{family}",
+                        f"{job}-{drawn_from}-{block.start}",
+                        f"{job}-{drawn_from}",
                         "restated",
                         job,
-                        {"family": family, "start": block.start, "count": len(block)},
+                        {"family": drawn_from, "start": block.start, "count": len(block)},
                     )
                 )
     # Several arms with a standing decision leading the advice, at three and five arms: 4,000 a family.
@@ -1166,18 +1166,18 @@ def _claims() -> list[Claim]:
                 )
     for undo, bar in ADVICE_BARS.items():
         tag = f"{bar:g}"
-        for family in advice.MARGIN_FAMILIES:
+        for drawn_from in advice.MARGIN_FAMILIES:
             claims.append(
                 Claim(
-                    f"advice.margin.{family}.{undo}.every-look",
+                    f"advice.margin.{drawn_from}.{undo}.every-look",
                     f"On a question with a margin of {advice.MARGIN:g} of the reading's range, a candidate exactly the "
-                    f"margin worse than the control ({family}), the switch {undo} to undo, read after every case from the "
+                    f"margin worse than the control ({drawn_from}), the switch {undo} to undo, read after every case from the "
                     f"second to {advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
-                    f"advice-margin-{family}",
+                    f"advice-margin-{drawn_from}",
                     f"ever{tag}",
                     "at_most",
                     1.0 / bar,
-                    f"advice-margin-{family}-<index>, 0-3999, on stats.advice_path",
+                    f"advice-margin-{drawn_from}-<index>, 0-3999, on stats.advice_path",
                 )
             )
         for family in advice.ARMS_FAMILIES:

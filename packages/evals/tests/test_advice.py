@@ -9,7 +9,7 @@ candidate that is not better is advised at most one time in three, or ten) is ce
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -234,8 +234,8 @@ def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, fl
     def v2(case: dict[str, Any]) -> float:
         return float(case["score"])
 
-    def quality(case: dict[str, Any], out: float) -> float:
-        return out
+    def quality(case: Mapping[str, Any], out: Any) -> float:
+        return float(out)
 
     result = asyncio.run(
         Eval(
