@@ -665,7 +665,7 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again by ``usd_whole``'s example alone, "$1,892" for "$1,900" (see _EDITOR_BYTES): the text served at
 #: 7f95a5103 had left the pin by that line.
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
-_ANALYST_BYTES = "61743920ed5bfd783913f317e9b510e2a30f673c65e554521002819f5a73dba7"
+_ANALYST_BYTES = "5bb622fcaaf4d507e331c229d5e9ad17f5687950f3679333555f2dcf032220e2"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

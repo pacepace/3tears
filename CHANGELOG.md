@@ -67,6 +67,8 @@ fixes each, and rebuilds a written report's first screen around the decision.
   same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
   refuses a paid report (#1632).
 - A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+- Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
+  it is read on (#1126).
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
   were shared and asked for far more (1,173 where 376 would do).
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
