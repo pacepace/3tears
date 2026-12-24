@@ -268,6 +268,8 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         "claims_web_unstored": "run_live",
         "claims_web_lost": "repair_rig",
         "claims_web_replayed": "run_live",
+        # The rig lost the trials: what closes it is the rig's repair, as the reason it carries says.
+        "trials_lost": "repair_rig",
         "request_settings": "record_and_rerun",
         "judge_uncalibrated": "check_against_people",
         "judge_partly_uncalibrated": "check_against_people",
