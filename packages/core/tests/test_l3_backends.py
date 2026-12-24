@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 
 from threetears.core.backends import (
@@ -30,7 +31,9 @@ from threetears.core.backends import (
     parse_rowcount,
 )
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
+from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.utils import retry_serialization_conflicts
 
 
 #: a registered table for the scan tests: a scan reads only a table whose key the store knows
@@ -605,6 +608,34 @@ async def test_execute_batch_runs_on_bound_conn_in_the_request_transaction() -> 
         await backend.execute_batch([{"query": "INSERT 1"}, {"query": "INSERT 2", "params": ["p"]}])
     assert conn.calls == [("INSERT 1", ()), ("INSERT 2", ("p",))]
     assert pool.calls == []
+
+
+@pytest.mark.parametrize("refusal", [asyncpg.SerializationError, asyncpg.DeadlockDetectedError])
+async def test_a_batch_run_statement_by_statement_is_run_once_when_refused_part_way(
+    refusal: type[asyncpg.PostgresError],
+) -> None:
+    """Flips if a direct pool's batch, refused after a statement of it committed, raises the error that says nothing
+    landed, run it again: the committed statement would be run twice. The rail's batch answers alike
+    (test_nats_proxy_run_again.py)."""
+
+    class _RefusesTheSecond:
+        def __init__(self) -> None:
+            self.ran: list[str] = []
+
+        async def execute(self, query: str, *params: Any) -> str:
+            self.ran.append(query)
+            if query == "UPDATE 2":
+                raise refusal("could not serialize access")
+            return "UPDATE 1"
+
+    pool = _RefusesTheSecond()
+
+    async def unit() -> list[Any]:
+        return await SqlL3Backend(pool).execute_batch([{"query": "UPDATE 1"}, {"query": "UPDATE 2"}], transaction=False)
+
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access"):
+        await retry_serialization_conflicts(unit, attempts=3, first_wait=0)
+    assert pool.ran == ["UPDATE 1", "UPDATE 2"]
 
 
 class _CuttingSqlitePool:

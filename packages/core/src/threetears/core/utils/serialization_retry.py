@@ -17,8 +17,11 @@ there. PostgreSQL documents a deadlock failure as one to retry like a serializat
 Failure Handling"); the attempt was aborted, so retrying it is safe on the same terms.
 
 The unit is re-run whole, so it must be safe to run again: idempotent, or reading again what it decides on (a
-lookup before an insert). A conflict or a deadlock aborts the statement's transaction, so a failed attempt left
-nothing written.
+lookup before an insert). A conflict or a deadlock aborts the statement's transaction, so a unit that is ONE
+transaction left nothing written when it failed. A unit of several is run again from its first, those that committed
+included: each must be safe to repeat (an upsert, a delete by key). The two calls that commit as they go and are not
+safe to repeat, a load from files and a batch run statement by statement, never raise these errors
+(``utils/_run_again.py``), so handed here they are run once.
 
 **A unit run again says so.** A refusal that is run again reaches no caller, so it is recorded here: a WARNING at the
 unit's first refusal; an INFO with its runs and seconds when a later run answers (one refused at its last run is raised,
@@ -33,15 +36,11 @@ import time
 from collections.abc import Awaitable, Callable, Mapping
 from typing import Any, TypeVar
 
-import asyncpg
-
+from threetears.core.utils._run_again import RUN_AGAIN_ERRORS
 from threetears.observe import get_logger
 from threetears.observe.metrics import counter
 
 __all__ = ["retry_serialization_conflicts"]
-
-#: what YugabyteDB answers a racing write with and asks its client to retry: SQLSTATE 40001 and 40P01 (the module)
-_RETRYABLE: tuple[type[asyncpg.PostgresError], ...] = (asyncpg.SerializationError, asyncpg.DeadlockDetectedError)
 
 log = get_logger(__name__)
 
@@ -89,13 +88,13 @@ async def retry_serialization_conflicts(
     for tried in range(1, attempts + 1):
         try:
             answer = await attempt()
-        except _RETRYABLE as refused:
+        except RUN_AGAIN_ERRORS as refused:
             if tried == attempts:
                 raise
             _RERUNS.labels(what=what).inc()
             if tried == 1:
                 log.warning(
-                    "the database refused this work over a conflict with other writers; running it again",
+                    "the database refused this work and asks for it to be run again; running it again",
                     extra={
                         "extra_data": {
                             **(extra or {}),
@@ -111,7 +110,7 @@ async def retry_serialization_conflicts(
             continue
         if tried > 1:
             log.info(
-                "work the database refused over a conflict went through when run again",
+                "work the database refused went through when run again",
                 extra={
                     "extra_data": {
                         **(extra or {}),
