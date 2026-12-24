@@ -27,7 +27,7 @@ from collections.abc import Iterator, Sequence
 
 from threetears.evals.analysis.analyst.blocks import values_table
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
-from threetears.evals.analysis.report.doc_page.compare_text import compare_rows
+from threetears.evals.analysis.report.doc_page.compare_text import compare_rows, strip_lines
 from threetears.evals.analysis.report.doc_page.appendix import first_arm, pass_rules, result_tables
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
@@ -75,6 +75,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
 from threetears.evals.analysis.report.parts.full_results import LaidTable, arms_laid, laid_out
 from threetears.evals.analysis.report.parts.model import PageMasthead
 from threetears.evals.analysis.style import check_definition
+from threetears.evals.kernel.text_block import under
 
 #: The module's entry point, which the campaign page's serializer calls for a report document's page (the report
 #: read).
@@ -182,6 +183,8 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield [inert(f"**{one_line(page.stopped)}**")]
     if page.moved:
         yield [inert(f"**{one_line(page.moved)}**")]
+    if page.awaited:
+        yield [inert(f"**{one_line(page.awaited)}**")]
     if page.draft:
         yield [inert(f"**{draft_line(page)}**")]
     if page.degraded:
@@ -190,7 +193,11 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     if page.confidence.form == "low":
         yield [inert(f"**{page.confidence.words}**")]
     if page.strip:
-        yield [f"- **{one_line(part.title)}:** {escaped(one_line(part.text))}" for part in page.strip]
+        yield [
+            line
+            for part in page.strip
+            for line in under("\n".join(f"- {escaped(said)}" for said in strip_lines(part, bold=True)), "  ", first="")
+        ]
     if page.lede:
         yield paragraphs(page.lede)
     if page.flag:

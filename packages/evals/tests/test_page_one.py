@@ -387,6 +387,17 @@ def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_li
     assert (page.strip[-1].text, lead.text) == ("If it is weighed.", ""), "said once, as what would change the call"
 
 
+def test_what_differed_unasked_is_said_in_plain_words_with_why_it_matters() -> None:
+    """The input names it ``observed:reasoning_ratio``; a reader is told what that is and what it could do."""
+    landed = _conditions(("confound:observed:reasoning_ratio", "1017 comes back into the choice"))
+
+    held = _page(landed).confidence
+
+    assert [line.label for line in (*held.leads, *held.rest)] == [
+        "The share of output spent reasoning also differed on 1017, so part of any difference may come from that"
+    ]
+
+
 def test_an_analyst_s_caveat_is_ranked_by_the_claim_it_is_named_beside() -> None:
     """Beside evidence on a compared arm and measure it could reverse the call; beside other evidence it is of the
     rest; beside none it bears on the call as a whole."""

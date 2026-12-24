@@ -204,8 +204,7 @@ class DocCompare(EvalDocumentModel):
     )
     missed: str = Field(
         default="",
-        description="How big a gap this many cases would usually miss, first under the table; empty where nothing "
-        "supplies it.",
+        description="How big a gap this many cases could miss, first under the table; empty where nothing supplies it.",
     )
     aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
 
@@ -358,6 +357,17 @@ class DocPage(EvalDocumentModel):
             "(threetears.evals.analysis.evidence_moved): first under the masthead after what stopped a run, before a "
             "draft's line. Set only on the page the campaign is served; empty on a page built or checked for "
             "storing, and where nothing moved."
+        ),
+    )
+    # Left out of the document while empty, so a page of a campaign every declared arm of which ran is the page it was.
+    awaited: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line naming each arm the campaign declared ahead and holds no run of "
+            "(threetears.evals.analysis.planned_arms.awaited_arms_words), after what moved, before a draft's line: an "
+            "arm that never ran is otherwise nowhere on the page. Set only on a page read for a campaign; empty on one "
+            "built or checked for storing."
         ),
     )
     degraded: str = Field(

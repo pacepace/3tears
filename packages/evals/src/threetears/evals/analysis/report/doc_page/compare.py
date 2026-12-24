@@ -57,7 +57,6 @@ from threetears.evals.analysis.report.doc_page.words import (
     ANY_COLOUR,
     BEST_OF,
     CASES_SAID,
-    LEAD_SAID,
     LINE_COLOURS,
     OTHERS_ALIKE,
     OTHERS_SAID,
@@ -66,6 +65,8 @@ from threetears.evals.analysis.report.doc_page.words import (
     TOO_FEW_ON,
     ENGINE_VERDICTS,
     LUCK_WITHHELD_ON,
+    MISSED_GAP,
+    MISSED_ON,
     NO_RANGE,
     NO_SIGN_ON,
     NOT_COMPARED,
@@ -78,6 +79,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     RANGE_TITLE,
     SCALE_ON,
     SCALE_SAID,
+    SIZE_VARIES,
     TRIED_ONCE,
     TRIED_TIMES,
     TRIED_UP_TO,
@@ -106,7 +108,7 @@ from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
-from threetears.evals.analysis.report.setting_words import arm_is_said
+from threetears.evals.analysis.report.setting_words import arm_is_said, left_alone
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -282,7 +284,6 @@ def _row(
     forms: PageForms,
     *,
     several: bool,
-    lead: bool,
 ) -> DocCompareRow | None:
     place, place_name = aspect
     contrast = _contrast(compared, place, arm, measure)
@@ -311,9 +312,6 @@ def _row(
             read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
-            if lead and not spend and not read.too_few and read.luck < NO_SIGN_FROM:
-                so = LEAD_SAID.format(verdict=read.verdict())
-                so = f"{said_arm} {so}" if said_arm else so
         elif contrast is not None:
             so = _by_the_engine(report_input, contrast, said_arm, forms)
         if contrast is not None:
@@ -553,6 +551,26 @@ def _least_to_most(counts: Sequence[int], forms: PageForms) -> str:
     return least if low == high else interval_beside(least, most)
 
 
+def _missed_said(
+    report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
+) -> str:
+    """How big a gap in pass rate a run of this size could miss, so that "no sign of a difference" is not read as "the
+    same": the least to the most over the tests, each at its arm hardest to tell from the control. Empty where no test
+    states how far one case's change spreads."""
+    gaps: dict[_Place, int] = {}
+    for place in places:
+        aspect, _ = place
+        keys = [f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap" for arm in arms]
+        read = [figure.value for key in keys if (figure := held_figure(key, report_input)) is not None]
+        if sizes := [round(float(size)) for size in read if isinstance(size, int | float)]:
+            gaps[place] = max(sizes)
+    if not gaps:
+        return ""
+    points = _least_to_most(list(gaps.values()), forms)
+    on = MISSED_ON.format(places=listed([label_case(name) for _, name in gaps])) if len(gaps) < len(places) else ""
+    return MISSED_GAP.format(points=points, on=on, varies=SIZE_VARIES if len(set(gaps.values())) > 1 else "")
+
+
 def _depth(
     report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms
 ) -> dict[str, str] | None:
@@ -623,11 +641,11 @@ def _scale_said(
 
 
 def _base_said(report_input: ReportInput, base: str, look: PageLook) -> str:
-    """What the arm the table reads the others against is, once: ``C is the reference: nothing changed for this run (its
-    own directives and goals).`` A control is said only where the campaign describes it, since its name and its column's
-    place say what it is; a reference is nobody's idea of today's version until the page says so."""
+    """What the arm the table reads the others against is, once: ``C is the reference: today's prompt.`` Only where the
+    campaign describes it, or it is a reference set to something of its own: its column's place says what the others are
+    read against, and that nothing changed for it tells a reader who does not know the settings nothing."""
     arm = next(arm for arm in report_input.arms if arm.id == base)
-    if arm.role == "control" and not arm.description:
+    if (arm.role == "control" and not arm.description) or left_alone(report_input, arm):
         return ""
     held = report_input.base_arm
     said = arm_is_said(report_input, arm) if held is not None and held.id == base else ""
@@ -669,7 +687,6 @@ def compare_table(
             control.id,
             forms,
             several=arms_said,
-            lead=look.control is None,
         )
         for measure in compare.measures
         for place in places
@@ -693,6 +710,7 @@ def compare_table(
     shared = _shared_notes(report_input, compared, read, control.name, look, forms, several=arms_said)
     groups: list[DocCompareGroup] = []
     unread: list[str] = []
+    missed = ""
     for measure in compare.measures:
         shown = [place for place in places if place not in silent and (measure, place) not in ended]
         held = [(place, arm, read[measure, place, arm]) for place in shown for arm in arms]
@@ -704,6 +722,8 @@ def compare_table(
             head = _pass_head(report_input, [control.id, *arms], on, forms) if passes else titled
             spend = _is_spend(report_input, measure)
             groups.append(DocCompareGroup(measure=titled, head=head, spend=spend, passes=passes, rows=rows))
+            if passes:
+                missed = _missed_said(report_input, shown, arms, control.id, forms)
             if missing := list(dict.fromkeys(place for place, _, row in held if row is None)):
                 named = listed([label_case(place_name) for _, place_name in missing])
                 unread.append(NOT_READ_ON.format(measure=name, places=named))
@@ -764,6 +784,7 @@ def compare_table(
         groups=groups,
         luck=figured,
         sure=sure,
+        missed=missed,
         notes=lines[:room],
         aside=" ".join(lines[room:]),
     )

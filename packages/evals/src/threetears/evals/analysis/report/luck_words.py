@@ -24,6 +24,7 @@ __all__ = [
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
     "NO_LUCK",
+    "NO_SIGN",
     "NO_SIGN_FROM",
     "SO_HEADER",
     "STRICT_AND_LUCK",
@@ -35,9 +36,9 @@ __all__ = [
     "luck_band",
     "luck_beside",
     "luck_clause",
-    "luck_fell",
     "luck_said",
     "luck_share",
+    "luck_spent",
     "luck_verdict",
     "too_few_cases",
 ]
@@ -54,6 +55,9 @@ LIKELY_RANGE: Final = "likely range"
 
 #: From here up, chance does as much at least as often as not, so a direction is not worth naming.
 NO_SIGN_FROM: Final = 0.50
+
+#: What a gap comes to from there up: never "the same", which nothing measured.
+NO_SIGN: Final = "no sign of a difference"
 
 #: What a gap comes to that so few cases could never have shown to be clear: that nothing was seen says nothing.
 TOO_FEW_END: Final = "too few to tell"
@@ -187,7 +191,7 @@ def luck_verdict(
     if cases is not None and luck_band(luck) == "chance" and too_few_cases(cases):
         return TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
     if luck >= NO_SIGN_FROM:
-        return "no sign of a difference"
+        return NO_SIGN
     if spend and multiple is not None:
         return _spend_verdict(luck, multiple)
     if spend:
@@ -197,25 +201,14 @@ def luck_verdict(
     return f"{arm} {_STRONGLY[luck_band(luck)]} {way}".lstrip()
 
 
-def luck_fell(band: LuckBand, way: str, arm: str, *, spend: bool = False, many: bool = False) -> str:
-    """How the tests of one band fell for an arm, after how many they are: a count of verdicts, in the bands' words.
+def luck_spent(band: LuckBand, way: str) -> str:
+    """What a cost's gap comes to with no size said, where a count of rows each says its own: the bands' words.
 
-    :param band: The band they share (:func:`luck_band`).
-    :param way: The way they run: ``better``, ``worse``, ``higher`` or ``lower``; past the "likely" band, not said.
-    :param arm: The arm they lean against or towards, as the reader knows it; empty where the line names it, which then
-        reads as its verdicts do.
-    :param spend: Whether the measure is money spent, whose direction is said as what it is.
-    :param many: Whether they are several.
-    :return: ``are clearly worse``, ``leans against 1214``, ``clearly costs more``, ``could be chance``.
+    :param band: The gap's band (:func:`luck_band`).
+    :param way: The way it runs: ``worse`` or ``higher`` where the arm costs more.
+    :return: ``clearly costs more``, ``likely costs less``.
     """
-    if band == "chance":
-        return LUCK_TAGS[band]
-    if spend:
-        return f"{_STRONGLY[band]} cost{'' if many else 's'} {'more' if way in ('worse', 'higher') else 'less'}"
-    if band == "clear" or not arm:
-        return f"{'are' if many else 'is'} {_STRONGLY[band]} {way}"
-    towards = {"worse": f"against {arm}", "better": f"towards {arm}"}
-    return f"lean{'' if many else 's'} {towards.get(way, way)}"
+    return f"{_STRONGLY[band]} costs {'more' if way in ('worse', 'higher') else 'less'}"
 
 
 def luck_clause(
