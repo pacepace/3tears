@@ -713,6 +713,13 @@ class CampaignParams(EvalBaseModel):
     campaign_id: CampaignId
 
 
+class AnalysesListParams(CampaignParams):
+    """``analyses_list``."""
+
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
+
+
 class BarsProposeParams(EvalBaseModel):
     """``bars_propose``: one baseline, a campaign or a schedule's window."""
 
@@ -1278,6 +1285,8 @@ class InsightsListParams(EvalBaseModel):
 
     subject_filter: SubjectFilter = None
     campaign_filter: CampaignFilter = None
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 class InsightParams(EvalBaseModel):
@@ -1562,10 +1571,16 @@ async def _campaign_archive(host: OpsHost, caller: Caller, params: CampaignArchi
     )
 
 
-async def _analyses_list(host: OpsHost, caller: Caller, params: CampaignParams) -> AnalysisListing:
+async def _analyses_list(host: OpsHost, caller: Caller, params: AnalysesListParams) -> AnalysisListing:
     eval_host = host.eval_host
     return await run_blocking(
-        eval_host.blocking_executor, analyses_list, eval_host, params.campaign_id, caller.scope_id
+        eval_host.blocking_executor,
+        analyses_list,
+        eval_host,
+        params.campaign_id,
+        caller.scope_id,
+        cursor=params.cursor,
+        limit=params.limit,
     )
 
 
@@ -2116,7 +2131,13 @@ async def _insights_list(host: OpsHost, caller: Caller, params: InsightsListPara
     eval_host = host.eval_host
     return await run_blocking(
         eval_host.blocking_executor,
-        partial(insights_list, subject_id=params.subject_filter, source_campaign_id=params.campaign_filter),
+        partial(
+            insights_list,
+            subject_id=params.subject_filter,
+            source_campaign_id=params.campaign_filter,
+            cursor=params.cursor,
+            limit=params.limit,
+        ),
         eval_host,
         caller.scope_id,
     )
@@ -3130,7 +3151,7 @@ def _engine_actions() -> tuple[Action, ...]:
             summary="List a campaign's stored analyses.",
             workflow=ANALYSE,
             permission="read",
-            params=CampaignParams,
+            params=AnalysesListParams,
             result=AnalysisListing,
             handler=_analyses_list,
             render=render.render_model,
@@ -3139,7 +3160,9 @@ def _engine_actions() -> tuple[Action, ...]:
                 "Each analysis says what wrote it (basis): doc, for one the report writer wrote, with its report "
                 "document's id (report_read reads it, any version by report_doc_id); or memo or plan, for one a retired "
                 "writer wrote (the memo writer or the report planner), which report_read renders code-only with one "
-                "line to regenerate it. needs_regeneration says when an analysis no longer reads, and why."
+                "line to regenerate it. needs_regeneration says when an analysis no longer reads, and why. Paged: each "
+                "call reads limit analyses (100 unless named), archived ones included, and returns next, the cursor for "
+                "the page after; call again with cursor=next until next is None to read every analysis."
             ),
         ),
         Action(
@@ -3155,7 +3178,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Each insight with where it stands: live (fed to every later analysis of its subject as prior "
                 "context), retracted (the analysis that minted it is archived) or orphaned (that analysis was "
-                "deleted). Both filters match ids exactly; one that matches nothing lists nothing."
+                "deleted). Both filters match ids exactly; one that matches nothing lists nothing. Paged: each call "
+                "reads limit insights (100 unless named) and returns next, the cursor for the page after; call again "
+                "with cursor=next, and the same filters, until next is None to read every insight."
             ),
         ),
         Action(
@@ -3180,7 +3205,7 @@ def _engine_actions() -> tuple[Action, ...]:
             render=render.render_model,
             example={},
             detail=(
-                "Read from each stored analysis's variant index on every call, never stored: each such analysis "
+                "Looks at every analysis of the scope, archived ones included, and lists each one holding such an arm, "
                 "with how many of its arms carry levels_unavailable and why. Most useful after an identity "
                 "version bump, when arms stamped before it can no longer be described."
             ),
