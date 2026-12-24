@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import subprocess
 import sys
+import threading
 import tracemalloc
 import uuid
 from collections.abc import Iterator, Sequence
@@ -15,6 +16,7 @@ from typing import Any
 
 import duckdb
 import pyarrow as pa
+import pyarrow.compute as pc
 import pytest
 
 from threetears.core.keyed import (
@@ -38,6 +40,9 @@ _ARROW_KEYS = KeyBatch(("k",), [pa.array(["a"])])
 
 #: the fewest keys the binder makes distinct in its worker process (``binding``'s bound, ``key_chunks_off_loop``)
 _INLINE_DISTINCT_KEYS = 10_000
+
+#: the fewest keys of several columns the binder makes distinct on a thread (below the worker process's bound)
+_INLINE_COMPOSITE_KEYS = 100
 
 #: keys a real-size read names: a page of a night's changed rows
 _REAL_KEYS = 50_000
@@ -370,6 +375,29 @@ class TestALargeBatchIsMadeDistinctOffTheLoop:
         assert len(sent.sent) == 2, "its distinct keys, half the batch, in statements of a quarter"
         await read_keyed(sent, "t", keys=KeyBatch(("k",), [pa.array(["a", "b", "a"])]), columns=["v"])
         assert in_process == [3], "a small batch is made distinct here, where the worker's round trip costs more"
+
+    async def test_a_page_of_composite_keys_is_never_made_distinct_on_the_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a keyed read of a page of keys of several columns codes them on the event loop (:func:`_first_of_each`:
+        cleanup's pages of 500 and 2,000 keys held a pool runner's loop 0.36-3.1 s there, #1666), or if the thread's
+        distinct keys differ from the binder's own."""
+        coding: list[int] = []
+        encode = pc.dictionary_encode
+
+        def recorded(*args: Any, **kwargs: Any) -> Any:
+            coding.append(threading.get_ident())
+            return encode(*args, **kwargs)
+
+        monkeypatch.setattr(pc, "dictionary_encode", recorded)
+        for count in (_INLINE_COMPOSITE_KEYS, 2_000):
+            keys = _repeating_batches(count)[-1]
+            binder = binder_for(object(), keys)
+            coding.clear()
+            off_loop = await binding.key_chunks_off_loop(keys, 500, binder)
+            assert coding and threading.get_ident() not in coding, f"{count} composite keys were coded on the loop"
+            for theirs, ours in zip(off_loop, key_chunks(keys, 500, binder), strict=True):
+                assert [list(column) for column in theirs] == [list(column) for column in ours]
 
     async def test_the_worker_finds_what_the_loop_finds(self) -> None:
         """Flips if the worker's distinct keys differ from the binder's own (a value, a type, their first-named

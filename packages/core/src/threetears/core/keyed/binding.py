@@ -231,6 +231,16 @@ def _distinct_columns(columns: Sequence[Any]) -> tuple[Any, ...]:
 #: IPC written on a thread, the answer read back zero-copy). The two cross at about 10,000 keys
 _INLINE_DISTINCT_KEYS: Final = 10_000
 
+#: from this many keys on, a batch keyed by several columns is made distinct on a thread, never on the loop. Why: each
+#: column is coded and the codes combined and looked up again (:func:`_first_of_each`), 5-10x a single column's hash,
+#: and Arrow's kernels let the interpreter lock go. Measured 2026-12-24 (Linux arm64 in a VM, Python 3.14, pyarrow 25;
+#: median of 400), four columns, the loop thread's CPU: here 0.30 ms at 100 keys, 0.38 at 500, 0.87 at 2,000 and 2.6 at
+#: 9,999; through the thread 0.10-0.16 ms at every size, the read answered 0.25-0.45 ms later. And those are quiet
+#: figures: a virtual machine's host can stop it, or make it wait for each fresh page the kernels write, inside the
+#: call, and cleanup's pages of 500 and 2,000 keys held the loop 0.36-3.1 s here (#1666; brooks-14th-mbp, 2026-12-18
+#: to 12-23). One column stays on the loop: 0.10 ms at 2,000 keys, what the thread costs it
+_INLINE_COMPOSITE_KEYS: Final = 100
+
 #: the worker a batch past :data:`_INLINE_DISTINCT_KEYS` keys is made distinct in: made at its first such batch
 _WORKERS: Final = ProcessWorkers(workers=1, name="keyed reads' distinct keys", process_name="3t-keyed")
 
@@ -275,7 +285,8 @@ def _distinct_job(columns: bytes) -> bytes:
 
 async def key_chunks_off_loop(keys: KeyBatch, batch: int, binder: KeyBinder) -> list[KeyChunk]:
     """:func:`~threetears.interfaces.keyed.rows.key_chunks`, a batch's distinct keys found in a worker process when it
-    binds in Arrow and holds :data:`_INLINE_DISTINCT_KEYS` keys or more; on the loop otherwise, as ``key_chunks``.
+    binds in Arrow and holds :data:`_INLINE_DISTINCT_KEYS` keys or more, on a thread when it is keyed by several columns
+    and holds :data:`_INLINE_COMPOSITE_KEYS` or more; on the loop otherwise, as ``key_chunks``.
 
     :param keys: the keys
     :ptype keys: KeyBatch
@@ -287,7 +298,10 @@ async def key_chunks_off_loop(keys: KeyBatch, batch: int, binder: KeyBinder) -> 
     :rtype: list[KeyChunk]
     :raises ValueError: when ``batch`` is under one
     """
-    if not (isinstance(binder, _ArrowKeys) and keys.keys and len(keys.keys[0]) >= _INLINE_DISTINCT_KEYS):
+    named = len(keys.keys[0]) if isinstance(binder, _ArrowKeys) and keys.keys else 0
+    if named < _INLINE_DISTINCT_KEYS:
+        if len(keys.keys) > 1 and named >= _INLINE_COMPOSITE_KEYS:
+            return await asyncio.to_thread(key_chunks, keys, batch, binder)
         return key_chunks(keys, batch, binder)
     if batch < 1:
         raise ValueError(f"a keyed read names at least one key a statement, got {batch}")
