@@ -107,7 +107,9 @@ An intra-family API addition ships in a MINOR bump
 4. **The live Claude CLI batch runs in the release workflow.** `release.yml`'s `live-claude-cli` job
    runs `./scripts/test-live-claude-cli.sh` on the tagged commit, and `build` waits for it, so a
    failing batch publishes nothing. Nothing is run by hand. It makes a batch of real structured calls
-   through the real CLI, six at a time, that passes only if every one answers in its schema, and runs
+   through the real CLI, six at a time, that passes only if every one answers in its schema, the same
+   shapes on the pool with thinking off on a model that refuses a disabled thinking parameter
+   (`claude-sonnet-5-6`), which must answer in their schemas too, and runs
    the session pool's live proofs: a reused pooled CLI shows the next call nothing of the last, and
    one pooled CLI switches between system prompts. Every other test of the subscription route fakes
    the CLI's messages, which is how 0.55.0 shipped with a third of one consumer's structured calls
@@ -174,6 +176,9 @@ the tag. Do not bump the version to carry one artifact.
    workflow whose file is on the repo's default branch, which here is `develop`. Land it on
    `main` alone and `gh workflow run` returns 422 with the trigger apparently missing. This is a
    hotfix, so it goes to both branches anyway. The ordering is what matters.
+   Where both pull requests have the same head commit, let the first one's CI finish before you
+   merge it. Closing a pull request cancels its CI, its `check` then fails on that commit, and
+   `main` requires `check`. If that has already happened, re-run the CI of the pull request into `main`.
 3. Run `gh workflow run release.yml --ref main -f version=X.Y.Z`. The `--ref` decides which
    version of the workflow file runs and which tree is built, so it must carry both the fix and
    the version being published. Do not dispatch against the old tag: that tree predates the fix.

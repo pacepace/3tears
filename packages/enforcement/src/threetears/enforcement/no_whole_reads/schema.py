@@ -9,8 +9,11 @@ importing:
 - SQL DDL written anywhere in them (a migration's ``CREATE TABLE`` / ``CREATE INDEX`` / ``ALTER TABLE ... ADD
   PRIMARY KEY`` / ``DROP INDEX``, in ``.py`` strings and ``.sql`` files), applied in migration order (each path's
   runs of digits compared as numbers: ``v118`` before ``v1001``) so a later
-  migration's drop or rename wins; a ``DROP TABLE`` takes every index of each table it lists, and an ``ALTER TABLE ...
-  DROP COLUMN`` every index whose key, ``INCLUDE``, expression or predicate names the column, as the database does;
+  migration's drop or rename wins, and a ``.py`` module's in source order, whatever its nesting, a downgrade's body
+  (``def downgrade``, ``@<registry>.downgrade(n)``) left out, since it runs only to roll back; a ``DROP TABLE``
+  takes every index of each table it lists, and an ``ALTER TABLE ... DROP COLUMN`` every index whose key, ``INCLUDE``, expression or predicate names the column, as the database does;
+- a SQLite virtual table: an R*Tree (``USING rtree(...)``, keyed by its id, its coordinates a spatial index) and a
+  sqlite-vec ANN table (``USING vec0(...)``, keyed by its ``PRIMARY KEY`` column or its ``rowid``);
 - a table list in YAML (a tool pod's ``tables.yaml``, an ``agent.yaml`` data section): every mapping with a
   ``name``, ``columns`` and a ``primary_key`` or ``indexes``.
 
@@ -150,6 +153,12 @@ _CREATE_RTREE: Final[re.Pattern[str]] = re.compile(
     rf"\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_QNAME}\s+USING\s+(?P<method>rtree(?:_i32)?)\s*\(",
     re.IGNORECASE,
 )
+#: a sqlite-vec ANN table (``CREATE VIRTUAL TABLE [IF NOT EXISTS] <name> USING vec0(<column> TEXT PRIMARY KEY,
+#: embedding float[<n>], ...)``): a table keyed by its ``PRIMARY KEY`` column, or by its ``rowid`` when it declares none;
+#: a ``partition key`` or auxiliary column is no key
+_CREATE_VEC0: Final[re.Pattern[str]] = re.compile(
+    rf"\bCREATE\s+VIRTUAL\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?{_QNAME}\s+USING\s+vec0\s*\(", re.IGNORECASE
+)
 _CREATE_INDEX: Final[re.Pattern[str]] = re.compile(
     rf"\bCREATE\s+(UNIQUE\s+)?INDEX\s+(?:CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:{_QNAME}\s+)?ON\s+(?:ONLY\s+)?"
     rf"{_QNAME}\s*(?:USING\s+(?P<method>\w+)\s*)?\(",
@@ -210,6 +219,11 @@ _FK_ITEM: Final[re.Pattern[str]] = re.compile(rf"^(?:CONSTRAINT\s+({_IDENT})\s+)
 _ADD_FK: Final[re.Pattern[str]] = re.compile(
     rf"\bALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?{_QNAME}\s+ADD\s+(?:CONSTRAINT\s+({_IDENT})\s+)?FOREIGN\s+KEY\s*\(",
     re.IGNORECASE,
+)
+#: a column's inline foreign key (``parent_id UUID [CONSTRAINT <name>] REFERENCES parents (id)``): its name, when given,
+#: and where its ``REFERENCES`` starts; unnamed, Postgres names it ``<table>_<column>_fkey``, as a table-level one
+_INLINE_REFERENCES: Final[re.Pattern[str]] = re.compile(
+    rf"(?:\bCONSTRAINT\s+({_IDENT})\s+)?(?P<references>\bREFERENCES\b)", re.IGNORECASE
 )
 #: what a foreign key references, after its referencing columns: the referenced table and the ``(`` of its columns
 _REFERENCES: Final[re.Pattern[str]] = re.compile(rf"^\s*REFERENCES\s+{_QNAME}\s*\(", re.IGNORECASE)
@@ -945,6 +959,10 @@ def _listed(value: Any) -> list[Any]:
 _OPERATOR_AFTER: Final = re.compile(r"(?:->>?|#>>?|\|\||::|[-+*/%<>=!~@#&|^?])")
 
 
+#: an index item's trailing order (``ASC``, ``DESC NULLS LAST``), which says nothing of the column it names
+_ITEM_ORDER: Final = re.compile(r"\s+(?:ASC|DESC)(?:\s+NULLS\s+(?:FIRST|LAST))?\s*$", re.IGNORECASE)
+
+
 def _column_of(item: str) -> str:
     """the column a key or index item names (``(a) HASH`` -> ``a``, ``"b" DESC`` -> ``b``, ``lower(c)`` as written).
 
@@ -1013,6 +1031,21 @@ def _ddl_events(text: str) -> Iterator[tuple[str, Any]]:
                 key = (_column_of(item.split()[0]),)
             elif _NOT_A_COLUMN.match(item) is None and _INLINE_UNIQUE.search(item):
                 events.append((match.start(), "unique", (match.group(1), (_column_of(item.split()[0]),))))
+            inline = _INLINE_REFERENCES.search(item)
+            if inline is not None and _NOT_A_COLUMN.match(item.strip()) is None:
+                # a column's own REFERENCES: a foreign key on that column, as the table-level form declares one
+                events.append(
+                    (
+                        match.start(),
+                        "foreign_key",
+                        (
+                            match.group(1),
+                            inline.group(1) or "",
+                            (_column_of(item.split()[0]),),
+                            _referenced(item[inline.start("references") :]),
+                        ),
+                    )
+                )
         events.append((match.start(), "table", (match.group(1), key)))
     for match in _ADD_UNIQUE.finditer(text):
         inner, _ = _paren_body(text, match.end() - 1)
@@ -1081,6 +1114,12 @@ def _ddl_events(text: str) -> Iterator[tuple[str, Any]]:
                     ),
                 )
             )
+    for match in _CREATE_VEC0.finditer(text):
+        inner, _ = _paren_body(text, match.end() - 1)
+        keyed = [item for item in _split_top(_strip_comments(inner)) if _INLINE_PK.search(item)]
+        events.append(
+            (match.start(), "table", (match.group(1), (_column_of(keyed[0].split()[0]),) if keyed else ("rowid",)))
+        )
     for match in _DROP_INDEX.finditer(text):
         for name in _split_top(match.group(1)):
             events.append((match.start(), "drop_index", name))
@@ -1612,6 +1651,23 @@ def _info(call: ast.Call, values: _Values, key: str) -> str:
     return ""
 
 
+def _predicate(call: ast.Call, values: _Values) -> str:
+    """an index call's predicate: ``TableSchema``'s ``where="..."``, or SQLAlchemy's ``postgresql_where=text("...")``
+    (the text the ``text(...)`` call wraps). Empty when it has none, or one the walk cannot read.
+
+    :param call: the ``Index(...)`` call
+    :ptype call: ast.Call
+    :param values: the module's known values
+    :ptype values: _Values
+    :return: the predicate
+    :rtype: str
+    """
+    node = _keyword(call, "where") or _keyword(call, "postgresql_where")
+    if isinstance(node, ast.Call) and len(node.args) == 1 and (dotted(node.func) or "").rpartition(".")[2] == "text":
+        node = node.args[0]
+    return (values.text(node) if node is not None else None) or ""
+
+
 def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *, local: bool) -> _DeclaredIndex | None:
     """the index an ``Index(...)`` / ``IndexDef(...)`` call declares.
 
@@ -1645,6 +1701,10 @@ def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *
             spelled = (dotted(argument) or "?").rsplit(".", 1)[-1] if not isinstance(argument, ast.Starred) else "?"
             found.extend(known if known is not None else [spelled])
         columns = tuple(found)
+    # an item written with its order (SQLAlchemy's ``text("group_id ASC")``) names the column without it, and an
+    # ordered first item is range-sharded on YugabyteDB, as ``ASC`` in a CREATE INDEX is
+    ordered = bool(columns) and _ITEM_ORDER.search(columns[0]) is not None
+    columns = tuple(_ITEM_ORDER.sub("", column) for column in columns)
     # a column the index holds in an explicit collation (``collate={"signal": "C"}``) serves only comparisons in it,
     # as ``(signal COLLATE "C")`` does in a CREATE INDEX
     collations = _collations(_keyword(call, "collate"), values)
@@ -1667,10 +1727,11 @@ def _index_from_call(call: ast.Call, values: _Values, table: str, origin: str, *
         "" if written is not None else _name_pattern(name_node),
         unique=getattr(_keyword(call, "unique"), "value", False) is True,
         partial=_keyword(call, "where") is not None or _keyword(call, "postgresql_where") is not None,
-        where=values.text(_keyword(call, "where")) or "",
+        where=_predicate(call, values),
         method=(values.text(_keyword(call, "using")) or "").lower(),
         speed=values.text(_keyword(call, "speed")) or _info(call, values, "speed"),
-        ranged=bool(columns)
+        ranged=ordered
+        or bool(columns)
         and columns[0].lower()
         in {
             column.lower()
@@ -1707,6 +1768,30 @@ def _collations(node: ast.expr | None, values: _Values) -> dict[str, str]:
         if column is not None and collation is not None:
             found[column.lower()] = collation
     return found
+
+
+def _downgrade_nodes(tree: ast.Module) -> set[int]:
+    """every node inside a migration's downgrade: a function named ``downgrade`` (Alembic's), or one registered as a
+    downgrade (``@migrations.downgrade(3)``, 3tears' ``MigrationRegistry.downgrade``).
+
+    :param tree: the module
+    :ptype tree: ast.Module
+    :return: their ids
+    :rtype: set[int]
+    """
+    inside: set[int] = set()
+    for node in walk_tree(tree):
+        if not isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            continue
+        registered = any(
+            isinstance(decorator, ast.Call)
+            and isinstance(decorator.func, ast.Attribute)
+            and decorator.func.attr == "downgrade"
+            for decorator in node.decorator_list
+        )
+        if node.name == "downgrade" or registered:
+            inside.update(id(child) for child in ast.walk(node))
+    return inside
 
 
 def _enclosing_functions(
@@ -1900,10 +1985,16 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 index = _index_from_call(call, values, table, f"{relative}:{call.lineno}", local=local)
                 if index is not None:
                     _add_site(catalog, index)
+        # every DDL text the module writes, by where it is written: replayed in source order, whatever its nesting
+        # (a module-level DROP after a migration function's CREATE runs after it, #1653), never in the walk's
+        # breadth-first order. A downgrade's body is not replayed: it runs only to roll its migration back, so its
+        # DROP of what the upgrade above it creates is not the schema the code runs against
+        reverted = _downgrade_nodes(tree)
+        written_ddl: list[tuple[int, int, str]] = []
         # a docstring's example DDL declares nothing
         for node in strings:
-            if id(node) not in docstrings and id(node) not in pieces:
-                _apply_ddl(catalog, str(node.value), f"{relative}:{node.lineno}", local=local)
+            if id(node) not in docstrings and id(node) not in pieces and id(node) not in reverted:
+                written_ddl.append((node.lineno, node.col_offset, str(node.value)))
         # only an f-string DDL reads the parents: most modules have none, and the map cost a pass over every node
         parents = (
             {id(child): parent for parent in walk_tree(tree) for child in ast.iter_child_nodes(parent)}
@@ -1911,11 +2002,13 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
             else {}
         )
         for joined, written in formatted:
+            if id(joined) in reverted:
+                continue
             # an f-string of a loop's or a function's own names, each bound to literals where it is written: one DDL a
             # binding (``f"... {table}_draft_owner_idx ON {table} ..."`` for each table its callers pass); else its
             # template, the names unknown (C4)
             for text in _instances(joined, values, tree, parents) or [written]:
-                _apply_ddl(catalog, text, f"{relative}:{joined.lineno}", local=local)
+                written_ddl.append((joined.lineno, joined.col_offset, text))
         # DDL written as a ``.format(...)`` template: its placeholders filled from the module's constants (C4)
         for call in calls:
             layout = (
@@ -1923,7 +2016,7 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 if isinstance(call.func, ast.Attribute) and call.func.attr == "format"
                 else None
             )
-            if layout is not None and _DDL_HINT.search(layout):
+            if layout is not None and _DDL_HINT.search(layout) and id(call) not in reverted:
                 positional = [values.text(argument) or "{}" for argument in call.args]
                 named = {keyword.arg: values.text(keyword.value) or "{}" for keyword in call.keywords if keyword.arg}
                 try:
@@ -1931,7 +2024,9 @@ def _apply_python(catalog: SchemaCatalog, tree: ast.Module, relative: str, *, lo
                 except IndexError, KeyError, ValueError:
                     filled = ""
                 if filled:
-                    _apply_ddl(catalog, filled, f"{relative}:{call.lineno}", local=local)
+                    written_ddl.append((call.lineno, call.col_offset, filled))
+        for line, _, text in sorted(written_ddl, key=lambda item: (item[0], item[1])):
+            _apply_ddl(catalog, text, f"{relative}:{line}", local=local)
 
 
 def _instances(joined: ast.JoinedStr, values: _Values, tree: ast.Module, parents: dict[int, ast.AST]) -> list[str]:

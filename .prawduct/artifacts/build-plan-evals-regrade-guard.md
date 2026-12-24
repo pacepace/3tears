@@ -85,7 +85,7 @@ and the surface tests say how).
 **Acceptance (tests, behavioural, through `rejudge_result` / `regrade` with the in-memory store):**
 1. Two concurrent appliers on one result (the first parked mid-grade on a scripted judge, the second started then):
    the second is refused by name before it makes a call or a write; the first lands; the stored result's tallies and
-   the trace's grades are the first's, its replaced grade kept. (The #1475 test.)
+   the trace's grades are the first's, its replaced grade kept. (The test of #1475's race.)
 2. After the holder releases, the next applier acquires and applies.
 3. A guard whose lease has lapsed (holder gone, no renewal; drive the store's clock) is taken over; the taker applies.
 4. A holder whose guard was taken over after its lapse writes nothing: neither trace nor result moves, and it raises

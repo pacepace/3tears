@@ -210,7 +210,7 @@ class ProviderError(Exception):
     :ivar credit_spent: Whether the answer says the key's prepaid credit or its own limit is spent: Anthropic's 400
         credit-balance notice, a 402 (OpenRouter's insufficient credits), or OpenRouter's 403 naming the key's own
         spent limit (``limit_source`` :data:`_ROUTER_KEY_LIMIT`). An ``account`` failure that another key may not meet,
-        so it is the one answer a model fails over to a fallback key on (``<VARIABLE>_FALLBACKS``). A guardrail's or a
+        so it is the one answer a model fails over to a fallback key on (``THREETEARS_EVALS_<VARIABLE>_FALLBACKS``). A guardrail's or a
         workspace's spent budget is not: every key under the account meets it.
     :ivar resets_at: When the spent budget rolls over, in UTC, for OpenRouter's 403 naming a spent guardrail,
         workspace or key budget (``error.metadata.limit_source``, its ``resets_at``): an ``account`` failure that

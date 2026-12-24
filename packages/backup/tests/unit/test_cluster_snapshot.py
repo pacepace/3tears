@@ -19,6 +19,7 @@ The dump subprocess is the only thing faked. Both modules that launch one are pa
 from __future__ import annotations
 
 import ast
+import logging
 import inspect
 from collections.abc import AsyncIterator, Iterator
 from datetime import UTC, datetime
@@ -33,6 +34,7 @@ from threetears.backup import drivers as drivers_module
 from threetears.backup.cluster import ClusterBackup
 from threetears.backup.config import BackupConfig
 from threetears.backup.manifest import BackupManifest
+from threetears.backup.store import EngineClosedError
 from threetears.object_store.filesystem import FilesystemObjectStore
 
 _PG_VERSION = "PostgreSQL 16.3 on aarch64-apple-darwin, compiled by clang"
@@ -406,3 +408,129 @@ async def test_count_tables_is_reached_only_inside_the_inventory_snapshot(
     export = connection.log.index("SELECT pg_export_snapshot()")
     rollback = len(connection.log) - 1 - connection.log[::-1].index("ROLLBACK")
     assert all(begin < export < count < rollback for count in counts)
+
+
+class _SeveralDatabases(_RecordingConnection):
+    """a cluster holding ``names``, answering every other query as its parent does."""
+
+    def __init__(self, names: list[str]) -> None:
+        super().__init__()
+        self.names = names
+
+    async def fetch(self, query: str) -> list[Any]:
+        if "pg_database" in query:
+            self.log.append(query)
+            return [{"datname": name} for name in self.names]
+        return await super().fetch(query)
+
+
+async def _backup_with(tmp_path: Any, names: list[str], **config: Any) -> BackupManifest:
+    connection = _SeveralDatabases(names)
+
+    async def connect(_dsn: str) -> _RecordingConnection:
+        return connection
+
+    settings = BackupConfig(
+        passphrase=SecretStr("test-passphrase-not-a-real-one"), prefix="utest", encryption_work_factor=2**4, **config
+    )
+    return await ClusterBackup(settings, FilesystemObjectStore(str(tmp_path)), connect).create_backup(
+        "postgresql://u@h/app"
+    )
+
+
+class TestADatabaseIsLeftOutOnlyByName:
+    """a database the role cannot reach is left out only when somebody names it.
+
+    Skipping unconnectable databases on its own would make a set that silently lacks one, which
+    reads as a full backup until a restore comes up short; a named exclusion is a choice, logged.
+    """
+
+    async def test_by_default_every_database_is_dumped(self, tmp_path: Any, dump_argv: list[list[str]]) -> None:
+        manifest = await _backup_with(tmp_path, ["app", "locked", "other"])
+
+        assert [d.database for d in manifest.databases] == ["app", "locked", "other"]
+
+    async def test_a_named_database_is_not_dumped_and_not_recorded_failed(
+        self, tmp_path: Any, dump_argv: list[list[str]]
+    ) -> None:
+        manifest = await _backup_with(tmp_path, ["app", "locked", "other"], excluded_databases=("locked",))
+
+        assert [d.database for d in manifest.databases] == ["app", "other"]
+        assert "locked" not in {f.database for f in manifest.failed_databases}
+        assert not any(arg.endswith("/locked") for argv in dump_argv for arg in argv)
+        assert manifest.excluded_databases == ("locked",), "the set must say it does not hold `locked`"
+
+    async def test_a_name_absent_from_the_cluster_is_not_recorded(
+        self, tmp_path: Any, dump_argv: list[list[str]]
+    ) -> None:
+        manifest = await _backup_with(tmp_path, ["app"], excluded_databases=("gone",))
+
+        assert manifest.excluded_databases == ()
+
+    async def test_the_name_must_match_exactly(self, tmp_path: Any, dump_argv: list[list[str]]) -> None:
+        """a name, not a prefix: excluding `app` must not take `app_archive` with it."""
+        manifest = await _backup_with(tmp_path, ["app", "app_archive"], excluded_databases=("app",))
+
+        assert [d.database for d in manifest.databases] == ["app_archive"]
+
+    async def test_each_one_left_out_is_logged_as_a_warning(
+        self, tmp_path: Any, dump_argv: list[list[str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="threetears.backup.cluster"):
+            await _backup_with(tmp_path, ["app", "locked"], excluded_databases=("locked", "absent"))
+
+        [record] = [r for r in caplog.records if "excluded databases" in r.getMessage()]
+        assert record.levelno == logging.WARNING
+        assert record.extra_data == {"excluded": ["locked"]}  # type: ignore[attr-defined]
+
+    async def test_nothing_is_logged_when_nothing_is_left_out(
+        self, tmp_path: Any, dump_argv: list[list[str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="threetears.backup.cluster"):
+            await _backup_with(tmp_path, ["app"], excluded_databases=("absent",))
+
+        assert not [r for r in caplog.records if "excluded databases" in r.getMessage()]
+
+
+class TestACloseUnderTheRunIsReportedOnce:
+    """an engine closed while its set is being taken raises its close once, never as each remaining database's dump
+    failure: the databases are not sick, the engine is closed."""
+
+    async def test_the_close_propagates_and_no_database_is_recorded_failed(
+        self, tmp_path: Any, dump_argv: list[list[str]], caplog: pytest.LogCaptureFixture
+    ) -> None:
+        connection = _SeveralDatabases(["app", "second", "third"])
+        settings = BackupConfig(
+            passphrase=SecretStr("test-passphrase-not-a-real-one"), prefix="utest", encryption_work_factor=2**4
+        )
+        backup: ClusterBackup
+
+        async def connect(dsn: str) -> _RecordingConnection:
+            if dsn.endswith("/second"):
+                # the caller closes the engine once the first database is dumped, as a shutdown would
+                await backup.aclose()
+            return connection
+
+        backup = ClusterBackup(settings, FilesystemObjectStore(str(tmp_path)), connect)
+        with caplog.at_level(logging.INFO, logger="threetears.backup.cluster"):
+            with pytest.raises(EngineClosedError, match="ClusterBackup is closed"):
+                await backup.create_backup("postgresql://u@h/app")
+
+        dumped = [
+            vars(r)["extra_data"]["database"]
+            for r in caplog.records
+            if r.getMessage() == "cluster backup: database dumped"
+        ]
+        assert dumped == ["app"], "the close must land mid-run, after a database was dumped"
+        assert [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR] == []
+        assert not [r for r in caplog.records if "FAILED to dump" in r.getMessage()]
+
+
+class TestTheClusterGlobalsDumpUsesTheAdminDatabase:
+    async def test_the_admin_dsns_database_reaches_the_globals_dump(
+        self, tmp_path: Any, dump_argv: list[list[str]]
+    ) -> None:
+        await _backup_with(tmp_path, ["app"])
+
+        [globals_dump] = [argv for argv in dump_argv if "--globals-only" in argv]
+        assert "--database=app" in globals_dump

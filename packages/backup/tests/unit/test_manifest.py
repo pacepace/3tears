@@ -159,3 +159,20 @@ def test_a_naive_created_at_is_refused_at_write_naming_it() -> None:
     naive = replace(_manifest(), created_at=datetime(2026, 9, 1, 4, 0))
     with pytest.raises(ValueError, match="naive datetime in 'created_at'"):
         naive.to_json()
+
+
+def test_excluded_databases_survive_the_round_trip() -> None:
+    """the set says which live databases it does not hold; a restore reads THIS, not the log."""
+    manifest = replace(_manifest(), excluded_databases=("locked", "other"))
+
+    reread = BackupManifest.from_json(manifest.to_json())
+
+    assert reread.excluded_databases == ("locked", "other")
+    assert reread.is_complete, "an exclusion is a choice, not a failure"
+
+
+def test_a_manifest_written_before_exclusions_existed_reads_as_none_excluded() -> None:
+    payload = json.loads(_manifest().to_json())
+    del payload["excluded_databases"]
+
+    assert BackupManifest.from_json(json.dumps(payload).encode()).excluded_databases == ()

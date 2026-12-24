@@ -19,7 +19,7 @@ caveat list, the first-screen value, the shapes of a check), all unset. Contract
 - **The first-screen value is outside the digest**, set or not.
 - **The builder is on the numbers side**: it imports nothing from ``analysis/report/``.
 
-``SHAPE_MOVE_PINS=1`` rewrites the pins, which is right only on a tree before the move.
+``THREETEARS_EVALS_SHAPE_MOVE_PINS=1`` rewrites the pins, which is right only on a tree before the move.
 """
 
 from __future__ import annotations
@@ -190,7 +190,7 @@ def _objects_with(node: Any, key: str) -> list[dict[str, Any]]:
 
 def test_each_built_fixture_s_input_digest_is_what_it_was_before_the_move() -> None:
     built = {name: _digests(name) for name in PINNED}
-    if os.environ.get("SHAPE_MOVE_PINS") == "1":
+    if os.environ.get("THREETEARS_EVALS_SHAPE_MOVE_PINS") == "1":
         PINS.parent.mkdir(exist_ok=True)
         PINS.write_text(json.dumps({"built": built, "stored": _stored_digests()}, indent=1, sort_keys=True) + "\n")
         pytest.fail("pins rewritten: review the diff, and never rewrite them on a tree after the move")

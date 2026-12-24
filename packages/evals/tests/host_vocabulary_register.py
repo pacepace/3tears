@@ -319,6 +319,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "kernel/candidate_kind.py": {},
     "kernel/capped_completion.py": {},
     "kernel/cassettes.py": {},
+    "kernel/record_switch.py": {},
     "kernel/covariates.py": {},
     "kernel/carried_measures.py": {},
     "kernel/declaration.py": {},
@@ -472,12 +473,12 @@ CEILINGS: dict[str, dict[str, int]] = {
     "providers/pricing.py": {},
     "providers/retry.py": {},
     "providers/wire.py": {"openrouter": 24},
-    # The negotiation every completion client shares names no provider in its mapping, loop or store: OpenRouter's
-    # request shape is the `router` family there. Only its readers name the provider whose answers they read.
+    # The negotiation every completion client shares lives in threetears.interfaces.negotiation; this root re-exports
+    # it and names no provider.
     "negotiation/__init__.py": {},
     "negotiation/catalogue.py": {},
     "negotiation/loop.py": {},
-    "negotiation/readers.py": {"openrouter": 1},
+    "negotiation/readers.py": {},
     "negotiation/refusals.py": {},
     "negotiation/settings.py": {},
     "quick/__init__.py": {},

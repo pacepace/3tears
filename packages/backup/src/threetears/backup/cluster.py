@@ -43,7 +43,7 @@ import asyncio
 import hashlib
 import os
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Mapping
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from typing import Any, Protocol, cast, runtime_checkable
@@ -52,7 +52,6 @@ from uuid import UUID, uuid7
 
 from threetears.core.declared import whole_read
 from threetears.interfaces.media import ObjectStore
-from threetears.object_store import EncryptedObjectStore
 from threetears.observe import contain, get_logger
 
 from threetears.backup.config import BackupConfig
@@ -61,6 +60,7 @@ from threetears.backup.gzip import gunzip_stream, gzip_stream
 from threetears.backup.manifest import BackupManifest, DatabaseDump, DatabaseFailure, TableCount, manifest_key
 from threetears.backup.process import BackupToolError, feed_stdin, stream_stdout
 from threetears.backup.retention import BackupRecord, GfsRetention, RetentionDecision
+from threetears.backup.store import EngineClosedError, EngineStore
 
 __all__ = [
     "ClusterBackup",
@@ -216,6 +216,8 @@ class ClusterBackup:
         plaintext.
     :param connect: an ``asyncpg.connect``-shaped callable used for enumeration and inventory.
     :param env: environment for the dump/restore subprocesses (e.g. ``PGPASSWORD``).
+    :param owns_store: whether :meth:`aclose` closes ``store``, as
+        :class:`~threetears.backup.engine.BackupEngine` takes it: ``False`` (the default) leaves it to the caller.
     """
 
     def __init__(
@@ -225,13 +227,23 @@ class ClusterBackup:
         connect: Connect,
         *,
         env: Mapping[str, str] | None = None,
+        owns_store: bool = False,
     ) -> None:
         self._config = config
         self._connect = connect
         self._env = env
-        self._store: ObjectStore = EncryptedObjectStore(
-            store, config.passphrase, scrypt_n=config.encryption_work_factor
-        )
+        self._store = EngineStore(store, config, owns_store=owns_store, engine="ClusterBackup")
+
+    async def aclose(self) -> None:
+        """Close this: every later call that reads or writes a set raises
+        :class:`~threetears.backup.store.EngineClosedError`.
+
+        The store is closed too when this owns it (``owns_store=True``), once; a second call closes nothing.
+
+        :return: nothing
+        :rtype: None
+        """
+        await self._store.aclose()
 
     # ------------------------------------------------------------------ create
 
@@ -254,7 +266,7 @@ class ClusterBackup:
         moment = when or datetime.now(UTC)
         backup_id = uuid7()
         driver = await self._detect(admin_dsn)
-        databases = await self._list_databases(admin_dsn)
+        databases, excluded = await self._list_databases(admin_dsn)
         # the WHOLE id: its leading hex is its millisecond timestamp, so a prefix of it put two sets
         # started in one millisecond under one root, the second's dumps replacing the first's. every
         # reader takes a dump's key from the manifest, so roots already written stay valid.
@@ -324,6 +336,11 @@ class ClusterBackup:
                     dump = await self._dump_database(
                         driver, admin_dsn, database, set_root=set_root, backup_id=backup_id
                     )
+                except EngineClosedError:
+                    # closed is not a sick database: the engine was closed under the run, and every remaining
+                    # database would fail the same way, each logged as FAILED to dump. The close is the run's
+                    # one error, raised once, as get_manifest raises it
+                    raise
                 except Exception as exc:  # prawduct:allow prawduct/broad-except -- see below
                     # Deliberately broad, and deliberately NOT BaseException: the dump
                     # tool fails in as many ways as the databases it reads (a catalog
@@ -396,6 +413,7 @@ class ClusterBackup:
             databases=tuple(dumps),
             globals_key=globals_key,
             failed_databases=tuple(failures),
+            excluded_databases=tuple(excluded),
         )
         await self._store.put(
             manifest_key(self._config.prefix, backup_id),
@@ -439,6 +457,8 @@ class ClusterBackup:
         key = manifest_key(self._config.prefix, backup_id)
         try:
             return await self._read_manifest(key)
+        except EngineClosedError:
+            raise  # closed is not missing: the set may be there
         except Exception as exc:
             raise ManifestNotFoundError(f"no manifest for backup {backup_id}") from exc
 
@@ -501,33 +521,60 @@ class ClusterBackup:
 
     # ------------------------------------------------------------------ retention / delete
 
-    async def plan_retention(self) -> RetentionDecision:
+    async def plan_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
         """Compute (without deleting) which SETS the GFS policy would keep vs prune.
 
         The unit of retention is the whole set — a manifest and every dump it names live and
         die together, because a set missing one database is not a smaller backup, it is a
-        broken one.
+        broken one. Each set's record key is its ``backup_id`` in canonical string form.
+
+        :param eligible: the record keys (each set's ``backup_id`` as a string) of the sets retention may judge --
+            the ones that passed restore verification -- or ``None`` to judge every listed set. A
+            listed set not named here holds no slot and is reported in ``not_judged``, never in
+            ``delete``; a key naming no listed set is ignored. The listing cannot tell a set that
+            restores from one that does not, so without this a run of failed nights can push the
+            restorable ones out.
+        :ptype eligible: Collection[str] | None
+        :return: the decision: ``keep`` and ``delete`` over the judged sets, ``not_judged`` the rest
+        :rtype: RetentionDecision
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a
+            ``str`` (a ``UUID`` included: pass each id as a string)
         """
         manifests = await self.list_manifests()
         records = [
             BackupRecord(key=str(m.backup_id), created_at=m.created_at, size_bytes=m.total_size_bytes)
             for m in manifests
         ]
-        return GfsRetention.from_config(self._config).select(records)
+        return GfsRetention.from_config(self._config).select(records, eligible=eligible)
 
-    async def apply_retention(self) -> RetentionDecision:
-        """Prune whole sets outside the GFS policy. Requires ``allow_delete``.
+    async def apply_retention(self, *, eligible: Collection[str] | None = None) -> RetentionDecision:
+        """Prune the judged sets outside the GFS policy, each whole. Requires ``allow_delete``.
 
+        Only ``decision.delete`` is deleted. A set in ``not_judged`` (listed, not in ``eligible``)
+        is never deleted here: removing a set that failed verification is the caller's own
+        :meth:`delete_set`.
+
+        :param eligible: as :meth:`plan_retention` takes it; ``None`` judges every listed set
+        :ptype eligible: Collection[str] | None
+        :return: the decision that was applied
+        :rtype: RetentionDecision
         :raises SetDeleteNotAllowedError: when ``config.allow_delete`` is False.
+        :raises TypeError: when ``eligible`` is a ``str`` or ``bytes``, or holds a key that is not a ``str``
         """
         if not self._config.allow_delete:
             raise SetDeleteNotAllowedError("retention prune requires config.allow_delete=True")
-        decision = await self.plan_retention()
+        decision = await self.plan_retention(eligible=eligible)
         for record in decision.delete:
             await self.delete_set(UUID(record.key))
         log.info(
             "set retention pruned",
-            extra={"extra_data": {"deleted": len(decision.delete), "kept": len(decision.keep)}},
+            extra={
+                "extra_data": {
+                    "deleted": len(decision.delete),
+                    "kept": len(decision.keep),
+                    "not_judged": len(decision.not_judged),
+                }
+            },
         )
         return decision
 
@@ -609,7 +656,8 @@ class ClusterBackup:
             await conn.close()
         return driver_for_version(str(version))
 
-    async def _list_databases(self, admin_dsn: str) -> list[str]:
+    async def _list_databases(self, admin_dsn: str) -> tuple[list[str], list[str]]:
+        """The databases to dump, and the excluded ones present in the cluster (for the manifest)."""
         conn = await self._connect(admin_dsn)
         try:
             rows = await conn.fetch(_DATABASES_SQL)
@@ -626,8 +674,16 @@ class ClusterBackup:
                 "cluster backup: skipping transient databases",
                 extra={"extra_data": {"skipped": transient}},
             )
-        skip = set(transient)
-        return [name for name in named if name not in skip]
+        excluded = [name for name in named if name in self._config.excluded_databases]
+        if excluded:
+            # WARNING, not INFO: unlike a scratch, an excluded database is real data this set
+            # does not hold, and the operator who reads the log must see that it is missing.
+            log.warning(
+                "cluster backup: leaving out excluded databases",
+                extra={"extra_data": {"excluded": excluded}},
+            )
+        skip = set(transient) | set(excluded)
+        return [name for name in named if name not in skip], excluded
 
     async def _count_tables(self, conn: _Connection) -> tuple[TableCount, ...]:
         """Exact per-table row counts on ``conn``: estimates would poison later verification.

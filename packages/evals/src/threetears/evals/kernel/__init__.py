@@ -386,11 +386,15 @@ if TYPE_CHECKING:
     from threetears.evals.kernel.world_session import WorldSession, WorldSessionError
     from threetears.evals.kernel.eval_file import beside_eval_file
     from threetears.evals.kernel.runner_spend import note_spend
+    from threetears.evals.kernel.record_switch import RECORD_ENV, recording_missing, rerecording
     from threetears.evals.kernel.capped_completion import prompt_token_bound
     from threetears.evals.kernel.capped_completion import turn_prompt_token_bound
 
 __all__ = [
     "EarlierControl",
+    "RECORD_ENV",
+    "recording_missing",
+    "rerecording",
     "EvalGenerationSlot",
     "ANALYSIS_JOB",
     "LEASE_WRITE_ATTEMPTS",
@@ -728,6 +732,9 @@ __all__ = [
 _LAZY_EXPORTS: Mapping[str, str] = MappingProxyType(
     {
         "EarlierControl": "threetears.evals.kernel.surface",
+        "RECORD_ENV": "threetears.evals.kernel.record_switch",
+        "recording_missing": "threetears.evals.kernel.record_switch",
+        "rerecording": "threetears.evals.kernel.record_switch",
         "EvalGenerationSlot": "threetears.evals.kernel.campaign",
         "ANALYSIS_JOB": "threetears.evals.kernel.job_leases",
         "LEASE_WRITE_ATTEMPTS": "threetears.evals.kernel.job_leases",

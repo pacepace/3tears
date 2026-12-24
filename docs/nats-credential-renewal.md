@@ -13,7 +13,12 @@ connection's permissions. So a short TTL used to be the fence: every pod renewed
 so that a revoked or superseded one would be cut off within one TTL, and every renewal was a
 handover carrying its own residual risk.
 
-The TTL is now a **backstop**: `PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS` is a day. Access is
+The TTL is now a **backstop**: `PLATFORM_DEFAULT_NATS_USER_JWT_TTL_SECONDS` is a day. A deployment
+tunes it with `THREETEARS_NATS_USER_JWT_TTL_SECONDS` (`NATS_USER_JWT_TTL_ENV`; before 0.101.0 it was
+`FOURTEENAIBOTS_NATS_USER_JWT_TTL_SECONDS`, which is no longer read). One reading of it,
+`nats_user_jwt_ttl_seconds`, gives both the TTL a client schedules its renewals against and the TTL an
+`AuthCalloutResponder` built with no `user_jwt_ttl_seconds` mints; a value that is no positive whole
+number of seconds is an unknown TTL to the client and refuses the responder's construction. Access is
 taken away when it must be:
 
 - **Kick.** Every auth-callout request carries the requesting server's id and the client's id
@@ -106,12 +111,16 @@ first one is closed:
 1. **Open the successor** with the options the first connection used (bounded by
    `REAUTH_CONNECT_TIMEOUT_SECONDS`). A failure changes nothing; the loop retries in
    `REAUTH_RETRY_SECONDS` while the current credential is still valid.
-2. **Subscribe every subscription on it, in the same queue group**, and round-trip it. Both
-   connections are now members.
+2. **Subscribe every subscription on it, in the same queue group, and every key watch's inbox**
+   (`ReconnectSignal.move_watches_onto`), and round-trip it. Both connections are now members, and
+   each key watch's consumer pushes to its inbox on both. A failure here gives each inbox up again
+   (`KeyWatchMove.give_up`), so the next renewal moves the watch.
 3. **Settle the old connection's publishes, then switch.** New publishes wait (the publish gate)
    while the old connection makes an ordered round trip, so a message published on the successor never
    overtakes one already published on the old connection. Then the successor is current.
-4. **End each subscription's old half without dropping anything**, and rebind durable push
+4. **End each subscription's old half without dropping anything**, move each key watch onto its
+   successor inbox after the same hold (`KeyWatchMove.move_to`: the watch takes what its old inbox
+   holds first, then reads the successor's, and the old inbox is dropped), and rebind durable push
    consumers.
 5. **Retire the old connection** after `longest_request_seconds` (never later than `ttl - leeway`
    less the drain bound): until then, unless its server drops it first (it then closes, see below),
@@ -120,9 +129,10 @@ first one is closed:
    acknowledged there. Then `drain()` and close.
 
 Anything else bound to a connection follows the current one on its own: `NatsKvBucket` rebinds its
-handle before its next operation (one `STREAM.INFO`); a `watch_key` whose connection closed while the
-client lives on replaces its consumer on the successor (last-per-subject redelivers the latest
-value); a `JetStreamResultWaiter` rebuilds on the current connection (`DeliverPolicy.ALL` still finds
+handle before its next operation (one `STREAM.INFO`); a `watch_key` the handover could not move (its
+move from an earlier renewal still pending, or a consumer created while the renewal ran) notices its
+connection closed and replaces its consumer on the successor (last-per-subject redelivers the latest
+value), the fallback that costs up to three heartbeats unwatched; a `JetStreamResultWaiter` rebuilds on the current connection (`DeliverPolicy.ALL` still finds
 the answer); a `JetStreamPullConsumer` rebinds its durable before its next fetch. Per-call
 subscriptions (a gateway token stream, a key listing) finish on the connection they started on,
 which is held open for the longest request.
@@ -138,6 +148,13 @@ the two members. Verified against nats-server source (`client.go`, `canSubscribe
 subscribe allow-list entry admits any queue name unless the allow list itself names queues, which no
 grant here does. Reverting to plain subscriptions makes the live test deliver messages twice.
 
+A key watch's inbox is the exception: it holds no group, so while it is subscribed on both
+connections its consumer pushes every delivery to both, and the watch takes each once by the
+consumer's delivery number (1, 2, 3 ...). A number no later than the last one taken is the copy and
+is skipped; one past the next is a delivery neither inbox kept, which ends the consumer for its
+replacement to catch up. It can, because a consumer numbers its own deliveries and a core
+subscription has nothing to number.
+
 The price is ordering across the handover: while both are members, two consecutive messages can go
 to different connections. Core NATS orders per publisher per connection only.
 
@@ -147,8 +164,9 @@ The successor opens `ttl - REAUTH_LEEWAY_SECONDS - REAUTH_BUFFER_SECONDS - longe
 connection was established (90s at TTL 300 with a 120s completion); the old connection is retired
 `longest` later, `REAUTH_BUFFER_SECONDS` short of `ttl - leeway`. A TTL at or below
 `longest + REAUTH_MARGIN_SECONDS` cannot hold the longest request across a renewal:
-`unsafe_renewal_reason` names it every cycle, and the Hub refuses to start with it
-(`MINIMUM_SAFE_NATS_USER_JWT_TTL_SECONDS`, the same inequality).
+`unsafe_renewal_reason` names it every cycle, and an `AuthCalloutResponder` refuses at construction to
+mint it (its `longest_request_seconds`, by default `SYNC_REPLY_BUDGET_SECONDS` as the client's, is the
+`longest` here).
 
 ### One lifecycle model
 

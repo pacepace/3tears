@@ -111,7 +111,7 @@ entropy = true
 #   made them expired, and a name-mismatch test passed for the wrong reason).
 live_sites = [
     "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._commit_intent_local",
-    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo._sweep",
+    "packages/core/src/threetears/core/backends/git/repo.py:GitRepo.sweep",
     "packages/search/tests/test_standalone.py:_issue_certificate",
 ]
 
@@ -399,6 +399,7 @@ default_selection = [
     "packages/nats/tests/integration/test_forward_grants_live.py",
     "packages/nats/tests/integration/test_forward_round_trip.py",
     "packages/nats/tests/integration/test_hitl_grant_silent_failure_live.py",
+    "packages/nats/tests/integration/test_key_watch_renewal_handover_live.py",
     "packages/nats/tests/integration/test_kv_aged_marker_purge_live.py",
     "packages/nats/tests/integration/test_kv_bucket_not_found_live.py",
     "packages/nats/tests/integration/test_kv_bucket_reconcile_live.py",

@@ -199,7 +199,7 @@ PGVECTOR_IMAGE: Final[str] = (
     "pgvector/pgvector:1.0.0-pg16@sha256:e6d8e5e37ceb25639628e11ca011b90ff6f2b7beb9c2698b2575f3b0038a4c30"
 )
 
-_NATS_CONF_ENV = "NATS_CONF"
+_NATS_CONF_ENV = "THREETEARS_NATS_CONF"
 _WRITE_NATS_CONF_AND_SERVE = (
     f'printf "%s" "${_NATS_CONF_ENV}" > /tmp/nats.conf || exit 1; exec nats-server -c /tmp/nats.conf'
 )

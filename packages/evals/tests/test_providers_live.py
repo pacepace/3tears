@@ -4,7 +4,7 @@ Each test builds its :class:`~threetears.evals.providers.Model` with ``recording
 ``fixtures/providers/``, so the suite replays what OpenRouter answered and calls nothing. To record them again, with
 ``OPENROUTER_API_KEY`` set (four calls on the cheapest models, well under a cent)::
 
-    RECORD=1 ./scripts/test.sh evals -k test_providers_live
+    THREETEARS_EVALS_RECORD=1 ./scripts/test.sh evals -k test_providers_live
 
 What only a live call can show is asserted here, on the recorded answer: that the request each wire builds is one
 OpenRouter serves (plain, under a strict schema, and resent after a refusal), and what it reports back (the upstream
@@ -45,7 +45,7 @@ EMAIL = "Subject: charged twice\n\nMy card was charged twice for this month's pl
 
 
 def recorded(name: str, model_id: str = MODEL, **options: Any) -> Model:
-    """``model_id`` replaying (or, under ``RECORD=1``, recording) ``fixtures/providers/<name>.jsonl``."""
+    """``model_id`` replaying (or, under ``THREETEARS_EVALS_RECORD=1``, recording) ``fixtures/providers/<name>.jsonl``."""
     return Model(model_id, recording=RECORDINGS / f"{name}.jsonl", **options)
 
 

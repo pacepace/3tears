@@ -25,7 +25,11 @@ alike, so the next "this model can't be a judge" bug is fixed once:
   own request settings (:data:`~threetears.evals.run.JUDGE_REQUEST_SETTINGS` and the simulator's) and a temperature,
   so a host never hand-copies either.
 
-It imports nothing but the package's schema: no SDK, no HTTP client, no LangChain, so it is on the base install.
+The rules are :mod:`threetears.interfaces.negotiation`'s, the family's one implementation, which every chat model
+``threetears.models`` builds applies to its request bodies too; this root re-exports them under the names evals
+hosts import, with the evals-shaped report (:meth:`WireSettings.reported`, ``Negotiated.sent_settings``) on top. It
+imports nothing but the package's schema and the dependency-free interfaces package: no SDK, no HTTP client, no
+LangChain, so it is on the base install.
 ``docs/adopting-a-host.md`` ("A client of your own that never fails a request") is a worked client of a router
 over raw HTTP, and :func:`~threetears.evals.testing.check_refusal_negotiation` the check a host runs over its own.
 

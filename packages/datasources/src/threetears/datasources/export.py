@@ -115,7 +115,8 @@ class ExportConfig(BaseModel):
     :ptype cleanup_secret_key_ref: str | None
     """
 
-    model_config = ConfigDict(extra="forbid", frozen=True)
+    # hide_input_in_errors: a refused ``cleanup_*_ref`` may be the secret itself, which ValidationError would print
+    model_config = ConfigDict(extra="forbid", frozen=True, hide_input_in_errors=True)
 
     bucket: str = Field(description="the S3 bucket the warehouse writes exports to")
     prefix: str = Field(default="exports/", description="the key prefix every export lands under, ending in '/'")

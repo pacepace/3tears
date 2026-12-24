@@ -65,7 +65,7 @@ class CodebaseConventionsConfig:
         for symmetry with sibling domains).
     :ivar mode_env_var: environment variable controlling strict vs
         report mode. defaults to
-        ``CODEBASE_CONVENTIONS_ENFORCEMENT_MODE``.
+        ``THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE``.
     :ivar print_exempt_files: relative-posix-path -> rationale mapping.
         files listed here skip the no-print check entirely.
     :ivar getlogger_exempt_files: relative-posix-path -> rationale
@@ -93,7 +93,7 @@ class CodebaseConventionsConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "CODEBASE_CONVENTIONS_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_CODEBASE_CONVENTIONS_ENFORCEMENT_MODE"
     print_exempt_files: dict[str, str] = field(default_factory=dict)
     getlogger_exempt_files: dict[str, str] = field(default_factory=dict)
     getlogger_marker: str = "# stdlib-getlogger: ok"

@@ -12,7 +12,11 @@ shows it to the person, and nothing runs. Each model family writes its own synta
 - **Hermes'** ``<function=NAME>`` with ``<parameter=KEY>VALUE`` blocks, each optionally closed.
 - ``<tool_call>{"name": ..., "arguments": {...}}</tool_call>``, and **GLM's**
   ``<tool_call>NAME<arg_key>KEY</arg_key><arg_value>VALUE</arg_value>``.
-- **DeepSeek's** ``<｜DSML｜ invoke name="NAME">`` with ``<｜DSML｜ parameter name="KEY">`` values.
+- **DeepSeek's** ``<｜DSML｜ invoke name="NAME">`` with ``<｜DSML｜ parameter name="KEY">`` values, and
+  its native block ``<｜tool▁calls▁begin｜>`` holding ``<｜tool▁call▁begin｜>`` calls: V3
+  ``function<｜tool▁sep｜>NAME`` then the arguments as fenced JSON, V3.1 ``NAME<｜tool▁sep｜>{json}``.
+  Its arguments must be a JSON object; a call whose name or arguments cannot be read without guessing
+  is no call (it is still stripped).
 
 Every syntax is one row of :data:`WRITTEN_CALL_OPENERS`, which :func:`has_written_tool_call` (the
 detector) and :func:`strip_written_tool_calls` (the stripper) both read, so a syntax one knows the
@@ -38,6 +42,7 @@ from __future__ import annotations
 
 import ast
 import json
+import logging
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any, Final
@@ -52,9 +57,11 @@ from threetears.models.tool_name_validation import is_valid_tool_name
 from threetears.observe import get_logger
 
 __all__ = [
+    "WRITTEN_CALLS_DROPPED",
     "WRITTEN_CALL_OPENERS",
     "bound_tool_names",
     "has_written_tool_call",
+    "log_dropped",
     "log_promoted",
     "match_bound_tool_name",
     "parse_written_tool_calls",
@@ -70,6 +77,15 @@ _logger = get_logger(__name__)
 #: results then overflowed every later call's context); past this many, none is run and the caller
 #: asks the model again.
 _MAX_WRITTEN_CALLS: Final = 64
+
+#: The ``response_metadata`` key a reply carries when ``drop_unpromoted`` cut written calls from it that cannot
+#: run (to a tool that was not bound, or too broken to read), whether or not prose is left: the names the cut
+#: calls were written under, a list, empty when no call in the markup could be read (a tag cut off before its
+#: name closed). With the markup gone the text no longer shows that the model wrote a call, and prose such as
+#: "Sure." promises an action that never happens, so this is how a reader (``WrittenToolCallMiddleware``)
+#: still knows the reply was a call that did not run. Not set for markup echoed beside a call the model made:
+#: that reply's call runs. Set by :func:`promote_written_tool_calls` and by the stream filter alike.
+WRITTEN_CALLS_DROPPED: Final = "written_calls_dropped"
 
 # ``<function=NAME>``: the name is any run of non-space, non-``>`` characters.
 _FUNCTION_OPEN_RE = re.compile(r"<\s*function\s*=\s*([^>\s]+)\s*>", re.IGNORECASE)
@@ -115,6 +131,30 @@ _DSML_PARAM_RE = re.compile(
 # Every DSML tag, open or close.
 _DSML_ANY_RE = re.compile(r"</?" + _DSML[1:] + r"[^>]*>", re.IGNORECASE)
 
+# DeepSeek's native block: U+FF5C FULLWIDTH VERTICAL LINE and U+2581 LOWER ONE EIGHTH BLOCK in its token
+# words. A block or call left unclosed runs to the end of the reply.
+_DS_CALLS_BEGIN = "<｜tool▁calls▁begin｜>"
+_DS_CALLS_END = "<｜tool▁calls▁end｜>"
+_DS_CALL_BEGIN = "<｜tool▁call▁begin｜>"
+_DS_CALL_END = "<｜tool▁call▁end｜>"
+_DS_SEP = "<｜tool▁sep｜>"
+_DS_CALLS_BLOCK_RE = re.compile(re.escape(_DS_CALLS_BEGIN) + r".*?(?:" + re.escape(_DS_CALLS_END) + r"|\Z)", re.DOTALL)
+# One call: its body runs to its end token, the next call, the block's end, or the end of the reply.
+_DS_CALL_RE = re.compile(
+    re.escape(_DS_CALL_BEGIN)
+    + r"(.*?)(?:"
+    + re.escape(_DS_CALL_END)
+    + r"|(?="
+    + re.escape(_DS_CALL_BEGIN)
+    + r")|(?="
+    + re.escape(_DS_CALLS_END)
+    + r")|\Z)",
+    re.DOTALL,
+)
+# Any of its tokens, left over once the blocks are cut.
+_DS_TOKEN_RE = re.compile(r"<｜tool▁(?:calls?▁(?:begin|end)|sep)｜>")
+_JSON_FENCE_RE = re.compile(r"^\s*```(?:json)?\s*(.*?)\s*```\s*$", re.DOTALL)
+
 # Anthropic: other attributes may come before or after the name. An unclosed block ends at the next
 # block of its kind, so its values stay its own.
 _INVOKE_RE = re.compile(
@@ -145,6 +185,8 @@ WRITTEN_CALL_OPENERS: tuple[str, ...] = (
     r"tool_use\b",
     r"function_calls\b",
     "｜DSML｜",
+    "｜tool▁calls▁begin｜",
+    "｜tool▁call▁begin｜",
 )
 
 #: a run of calls written the way a flattened history shows past ones: ``[Tool calls: name({...}), ...]``
@@ -159,8 +201,28 @@ WRITTEN_CALL_START_RE = re.compile(
 )
 _WRITTEN_CALL_RE = WRITTEN_CALL_START_RE
 
+#: an opening tag the reply was cut off inside, before its ``>``: no block rule reads it, so it goes to the end
+_CUT_OFF_TAG_RE = re.compile(r"<\s*(?:" + "|".join(WRITTEN_CALL_OPENERS) + r")[^>]*\Z", re.IGNORECASE)
+
+#: three or more line breaks in a row, LF or CRLF, where a cut block left them; they close up to one blank line,
+#: written in the run's first line break
+_BLANK_RUN_RE = re.compile(r"(\r?\n)(?:\r?\n){2,}")
+
 #: closing tags left behind when a model ends a bracketed call with the tag form's closers
 _STRAY_CLOSERS_RE = re.compile(r"</\s*(?:parameter|invoke|tool_use|function)\s*>", re.IGNORECASE)
+
+#: the block rules the stripper cuts by, in order, before the Hermes form, which runs to the end
+_CUT_RULES = (
+    _DS_CALLS_BLOCK_RE,
+    _DS_CALL_RE,
+    _DS_TOKEN_RE,
+    _DSML_INVOKE_RE,
+    _DSML_ANY_RE,
+    _TOOL_CALL_BLOCK_RE,
+    _INVOKE_BLOCK_RE,
+    _TOOL_USE_BLOCK_RE,
+    _FUNCTION_CALLS_TAG_RE,
+)
 
 #: The CLI's name for a tool it serves over MCP: ``mcp__<server>__<tool>``. The server name has no
 #: double underscore, so the first ``__`` after it ends the prefix.
@@ -187,7 +249,11 @@ def strip_written_tool_calls(text: str) -> str:
 
     What is left is what the model said to the person, its paragraphs kept. Empty means the reply
     was a written call and nothing else, whichever syntax it was written in. A Hermes block runs to
-    the end of the reply (it has no reliable end), so everything after a ``<function=`` goes.
+    the end of the reply (it has no reliable end), so everything after a ``<function=`` goes, as does
+    an opening tag the reply ended inside, before its ``>``. Where a cut sat inside a line, the text on
+    either side rejoins with one space (none when neither side had any); where it crossed lines, the
+    line breaks around it stay and the spaces beside them go. Three or more line breaks in a row
+    close up to one blank line, in LF or CRLF as the run was written.
 
     :param text: the model's reply text
     :ptype text: str
@@ -196,21 +262,49 @@ def strip_written_tool_calls(text: str) -> str:
     """
     if not text:
         return ""
+    # each cut leaves a mark, so the whitespace around it is judged once every block is gone
+    mark = _cut_mark(text)
     out = text
     for (start, end), _calls in reversed(_bracket_calls(text)):
-        out = out[:start] + out[end:]
-    out = _DSML_INVOKE_RE.sub("", out)
-    out = _DSML_ANY_RE.sub("", out)
-    out = _TOOL_CALL_BLOCK_RE.sub("", out)
-    out = _INVOKE_BLOCK_RE.sub("", out)
-    out = _TOOL_USE_BLOCK_RE.sub("", out)
-    out = _FUNCTION_CALLS_TAG_RE.sub("", out)
+        out = out[:start] + mark + out[end:]
+    for rule in _CUT_RULES:
+        out = rule.sub(mark, out)
     opens = list(_FUNCTION_OPEN_RE.finditer(out))
     if opens:
         out = out[: opens[0].start()]
-    out = _PARAMETER_RE.sub("", out)
-    out = _STRAY_CLOSERS_RE.sub("", out)
-    return re.sub(r"\n{3,}", "\n\n", out).strip()
+    out = _PARAMETER_RE.sub(mark, out)
+    out = _STRAY_CLOSERS_RE.sub(mark, out)
+    out = _CUT_OFF_TAG_RE.sub(mark, out)
+    out = re.sub(r"(\s*)" + re.escape(mark) + r"(?:\s*" + re.escape(mark) + r")*(\s*)", _rejoined, out)
+    return _BLANK_RUN_RE.sub(lambda run: run.group(1) * 2, out).strip()
+
+
+def _cut_mark(text: str) -> str:
+    """A character ``text`` does not hold, to mark where the stripper cut.
+
+    :param text: the model's reply text
+    :ptype text: str
+    :return: the mark: NUL, or the first private-use character ``text`` lacks
+    :rtype: str
+    """
+    return next(ch for ch in ("\x00", *map(chr, range(0xE000, 0xF900))) if ch not in text)
+
+
+def _rejoined(cut: re.Match[str]) -> str:
+    """What one cut (a run of marks and the whitespace around it) leaves between the text on its sides.
+
+    Only the whitespace outside the run counts: whitespace between two cut blocks was the markup's. Line
+    breaks there stay, so a paragraph break around a block is kept; otherwise one space, or none when
+    neither side had whitespace.
+
+    :param cut: the run, its leading and trailing whitespace as groups 1 and 2
+    :ptype cut: re.Match[str]
+    :return: the text that replaces it
+    :rtype: str
+    """
+    outside = cut.group(1) + cut.group(2)
+    breaks = "".join(re.findall(r"\r?\n", outside))
+    return breaks or (" " if outside else "")
 
 
 def _invoke_value(value: str) -> Any:
@@ -227,6 +321,36 @@ def _invoke_value(value: str) -> Any:
         except json.JSONDecodeError:
             return value
     return value
+
+
+def _deepseek_call(body: str) -> tuple[str, dict[str, Any]] | None:
+    """One DeepSeek-native call's body as ``(name, args)``; ``None`` when it cannot be read without guessing.
+
+    V3 writes ``function<｜tool▁sep｜>NAME`` and the arguments on the lines after, usually fenced as
+    JSON; V3.1 writes ``NAME<｜tool▁sep｜>`` and the JSON. A name holding whitespace, or arguments that
+    are not a JSON object, make no call.
+
+    :param body: the text between a call's begin token and its end
+    :ptype body: str
+    :return: the call, or ``None``
+    :rtype: tuple[str, dict[str, Any]] | None
+    """
+    head, separator, tail = body.partition(_DS_SEP)
+    if not separator:
+        return None
+    if head.strip() == "function":
+        name, _newline, raw = tail.partition("\n")
+    else:
+        name, raw = head, tail
+    name = name.strip()
+    fenced = _JSON_FENCE_RE.match(raw)
+    text = (fenced.group(1) if fenced else raw).strip()
+    try:
+        args: Any = json.loads(text) if text else {}
+    except json.JSONDecodeError:  # NOSILENT: arguments that are not JSON make no call; the markup is still cut
+        args = None
+    readable = bool(name) and not any(ch.isspace() for ch in name) and isinstance(args, dict)
+    return (name, args) if readable else None
 
 
 def _named_args(pairs: Iterable[tuple[str, Any]]) -> dict[str, Any]:
@@ -340,6 +464,11 @@ def parse_written_tool_calls(text: str) -> list[ToolCall]:
         segment = text[match.end() : end]
         args = _named_args((p.group(1), p.group(2).strip()) for p in _PARAMETER_RE.finditer(segment))
         found.append((match.group(1).strip(), args))
+
+    for call in _DS_CALL_RE.finditer(text):
+        parsed = _deepseek_call(call.group(1))
+        if parsed is not None:
+            found.append(parsed)
 
     for block in _DSML_INVOKE_RE.finditer(text):
         args = _named_args((p.group(1), p.group(2).strip()) for p in _DSML_PARAM_RE.finditer(block.group(2)))
@@ -519,26 +648,39 @@ def _stripped_content(content: Any, prose: str) -> Any:
     return out
 
 
-def promote_written_tool_calls(message: AIMessage, bound_names: Sequence[str]) -> list[ToolCall]:
+def promote_written_tool_calls(
+    message: AIMessage, bound_names: Sequence[str], *, drop_unpromoted: bool = False
+) -> list[ToolCall]:
     """Make the calls ``message`` wrote out into its real tool calls, in place.
 
     Only a message with no tool call of its own is touched, and only when every call written in it
     names a bound tool (:func:`match_bound_tool_name`) with a valid tool name: then ``tool_calls``
     holds them under their bound names (on a chunk, ``tool_call_chunks`` too) and the content keeps
-    only the prose around the markup. Logged at INFO. Otherwise nothing changes.
+    only the prose around the markup. Logged at INFO. Otherwise nothing changes, unless
+    ``drop_unpromoted``: then markup that was not promoted (a call to a tool that was not bound, or
+    markup beside a call the model made) is cut from the content, so no reader sees it. Unless the
+    message made a call of its own, ``response_metadata[WRITTEN_CALLS_DROPPED]`` then names the calls
+    that were cut.
 
     :param message: a finished reply (``AIMessage`` or a summed ``AIMessageChunk``)
     :ptype message: AIMessage
     :param bound_names: the names of the tools the call was made with
     :ptype bound_names: Sequence[str]
+    :param drop_unpromoted: cut written-call markup that was not promoted, rather than keep it
+    :ptype drop_unpromoted: bool
     :return: the promoted calls; empty when nothing was promoted
     :rtype: list[ToolCall]
     """
-    if message.tool_calls or getattr(message, "tool_call_chunks", None):
-        return []
     text = _message_text(message.content)
-    calls = resolved_written_calls(text, bound_names)
+    made = bool(message.tool_calls or getattr(message, "tool_call_chunks", None))
+    calls = None if made else resolved_written_calls(text, bound_names)
     if calls is None:
+        if drop_unpromoted and has_written_tool_call(text):
+            names = [call["name"] for call in parse_written_tool_calls(text)]
+            message.content = _stripped_content(message.content, strip_written_tool_calls(text))
+            if not made:
+                message.response_metadata[WRITTEN_CALLS_DROPPED] = names
+            log_dropped(names, beside_a_made_call=made)
         return []
     message.content = _stripped_content(message.content, strip_written_tool_calls(text))
     message.tool_calls = list(calls)
@@ -549,6 +691,27 @@ def promote_written_tool_calls(message: AIMessage, bound_names: Sequence[str]) -
         ]
     log_promoted(calls)
     return list(calls)
+
+
+def log_dropped(names: Sequence[str], *, beside_a_made_call: bool) -> None:
+    """Log the written calls cut from a reply (``drop_unpromoted``) because they could not run.
+
+    At WARNING when the reply made no call of its own: the model meant an action that never ran, and a
+    reader sees only the prose around it. At INFO for an echo beside a call the model made, whose call
+    runs.
+
+    :param names: the names the cut calls were written under; empty when none could be read
+    :ptype names: Sequence[str]
+    :param beside_a_made_call: whether the reply made a call of its own
+    :ptype beside_a_made_call: bool
+    """
+    _logger.log(
+        logging.INFO if beside_a_made_call else logging.WARNING,
+        "written tool calls that could not run were cut from the reply",
+        extra={
+            "extra_data": {"count": len(names), "tool_names": list(names), "beside_a_made_call": beside_a_made_call}
+        },
+    )
 
 
 def log_promoted(calls: Sequence[ToolCall]) -> None:

@@ -118,9 +118,13 @@ def test_a_version_names_each_tables_parts_and_says_a_table_written_whole(store:
 def test_a_version_made_from_another_names_its_own_parts(store: SharedArrowStore) -> None:
     """Flips if a part a later version drops is still answered, or one it adds or keeps from its base is not."""
     store.publish("v1", {"results": Parts(schema=_SCHEMA, parts={"VA": _rows("VA"), "NC": _rows("NC")})})
-    store.publish("v2", {"results": Parts(schema=_SCHEMA, parts={"NC": None, "GA": _rows("GA")})}, base="v1")
-    assert store.part_names("v2", ["results"])["results"].parts == frozenset({"VA", "GA"})
-    assert store.part_names("v1", ["results"])["results"].parts == frozenset({"VA", "NC"})
+    # v1 is asked after v2 supersedes it, so it is held, as a caller holds the version it asks (a lease, a pin): the
+    # sweep v2's publish leaves on the store's thread retires a superseded version no one holds
+    with store.lease("v1"):
+        store.publish("v2", {"results": Parts(schema=_SCHEMA, parts={"NC": None, "GA": _rows("GA")})}, base="v1")
+        store.settle()  # that sweep run to its end before the asks: it has had every chance to retire v1
+        assert store.part_names("v2", ["results"])["results"].parts == frozenset({"VA", "GA"})
+        assert store.part_names("v1", ["results"])["results"].parts == frozenset({"VA", "NC"})
 
 
 def test_a_version_the_store_holds_no_manifest_of_is_refused_never_answered_empty(store: SharedArrowStore) -> None:

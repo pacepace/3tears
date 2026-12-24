@@ -261,6 +261,8 @@ class ToolUseBlock:
 class AnthropicMessagesWire:
     """the Anthropic Messages API: records each request body and answers it, streamed or not.
 
+    Each answer has its own message id, ``msg_<n>`` for the n-th request, as the real API gives each its own.
+
     :ivar blocks: the answer's content blocks
     :ivar stop_reason: the reason the answer ends with
     :ivar bodies: every request body received, in order
@@ -272,7 +274,7 @@ class AnthropicMessagesWire:
 
     def _message(self, model: str, content: list[dict[str, Any]]) -> dict[str, Any]:
         return {
-            "id": "msg_1",
+            "id": f"msg_{max(len(self.bodies), 1)}",
             "type": "message",
             "role": "assistant",
             "model": model,

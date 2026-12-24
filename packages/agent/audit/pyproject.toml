@@ -33,6 +33,12 @@ dependencies = [
     "pydantic>=2.0",
 ]
 
+[project.optional-dependencies]
+# threetears.agent.audit.l3_tables imports SQLAlchemy, and this extra is where the package declares it: the
+# declared-imports gate wants every import declared, and the package's pinned dependency floor keeps it off the hard
+# list. It installs nothing more: 3tears itself requires SQLAlchemy. Nothing needs to ask for it; metallm does.
+tables = ["sqlalchemy"]
+
 [project.urls]
 Repository = "https://github.com/pacepace/3tears"
 

@@ -93,7 +93,7 @@ from threetears.evals.quick.result import (
     with_prompts,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
-from threetears.evals.quick.tools import RECORD_ENV
+from threetears.evals.kernel.record_switch import record_asked, rerecording
 from threetears.evals.quick.world import World, WorldRunner
 from threetears.evals.run.curation import set_run_archived
 from threetears.evals.storage import InMemoryDocumentStore, SqliteDocumentStore
@@ -814,14 +814,13 @@ class Eval:
         """What the result must say about how the runner's answers were come by, beside its readings."""
         said: list[str] = []
         if self.world is not None and self.world.recording is not None:
-            asked = os.environ.get(RECORD_ENV)
             # Said before the run, so only what holds of every answer: a mode that replays the calls the file holds and
             # records the rest does both, and which it did of each is not known here.
             come_by = (
                 "recorded to"
-                if asked == "1" or not self.world.recording.is_file()
+                if rerecording() or not self.world.recording.is_file()
                 else "replayed from"
-                if not asked
+                if not record_asked()
                 else "held in"
             )
             said.append(f"tool answers {come_by} {self.world.recording}: every arm faced the same answers")

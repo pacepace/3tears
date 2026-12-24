@@ -4,9 +4,10 @@ A suite that exercises code calling a model has three choices for the model: cal
 never the same answer twice), stand a scripted double in for it (free, but what is scored is the double's text, not
 a model's), or call it once and keep what it said. :class:`RecordedCompletions` is the third.
 :meth:`RecordedCompletions.record` wraps the host's real client and appends every completion it returns to a JSONL
-file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network. :meth:`RecordedCompletions.record_missing` does both: it
-replays what the file holds and records what it lacks. The package's examples run on it: live with a key, recorded with
-``RECORD=1``, and otherwise replayed from the ``recordings/`` beside each rung (``examples/README.md``).
+file; :meth:`RecordedCompletions.replay` reads that file and hands the same completions back, with no network.
+:meth:`RecordedCompletions.record_missing` does both: it replays what the file holds and records what it lacks. The
+package's examples run on it: live with a key, recorded with ``THREETEARS_EVALS_RECORD=1``, and otherwise replayed from the
+``recordings/`` beside each rung (``examples/README.md``).
 
 **What a call is matched on.** A recording holds one model's calls at one temperature. Each line is keyed by the
 sha256 of the canonical JSON of the call's ``system``, ``user`` and ``response_format``, the model and temperature, and
@@ -122,7 +123,7 @@ call. A page whose text moved under a judge's recording is named, never judged o
 is how a test says by name that a prompt changed under its recording.
 
 **Recording only what is missing** (:meth:`RecordedCompletions.record_missing`; a
-:class:`~threetears.evals.providers.Model` under ``RECORD=missing``). Each ask is matched against the recording as it
+:class:`~threetears.evals.providers.Model` under ``THREETEARS_EVALS_RECORD=missing``). Each ask is matched against the recording as it
 was read, by the rules above. A call it holds is served and nothing is sent; a call a replay would refuse is sent to
 the inner client and appended. No line already in the file is rewritten or removed. One case appends a copy, which
 sends nothing: a cell served calls recorded under another name (a renamed arm, or an added one asking a recorded arm's
@@ -171,6 +172,7 @@ from typing import Any, ClassVar, Final, Literal, NamedTuple, Self, get_args
 from threetears.evals.kernel.capped_completion import refresh_prices
 from threetears.evals.kernel.eval_scope import RunningEval, running_eval
 from threetears.evals.kernel.host.apparatus import ReplayMiss
+from threetears.evals.kernel.record_switch import RECORD_ENV
 from threetears.evals.kernel.runner_spend import noting_misses
 from threetears.evals.schema.logs import get_logger
 from threetears.evals.schema.call_inputs import current_call_inputs
@@ -665,7 +667,7 @@ class RecordedCompletions:
         :param settings: The request settings the client this one stands in for is built with, the same value
             :meth:`record` was given for it, or ``None`` for one built with none (which matches only calls recorded
             with none).
-        :param rerecord: The command that re-records ``path`` (``"RECORD=1 pytest tests/test_judge.py"``), quoted in
+        :param rerecord: The command that re-records ``path`` (``"THREETEARS_EVALS_RECORD=1 pytest tests/test_judge.py"``), quoted in
             every refusal; ``None`` says to re-record it with the client it stands in for.
         :param temperature: The temperature the requests of the client this one stands in for carry, as
             :meth:`record`'s, or ``None`` for one that names
@@ -1388,7 +1390,7 @@ def _why_absent(package: str | None, asked: str) -> str:
 def _missing_remedy(path: Path, rerecord: str | None) -> str:
     """What to do about a call a recording lacks: record what is missing, or all of it again."""
     only = (
-        "sending only what it lacks with RecordedCompletions.record_missing (a Model: RECORD=missing), which replays "
+        f"sending only what it lacks with RecordedCompletions.record_missing (a Model: {RECORD_ENV}=missing), which replays "
         "and keeps every call it holds"
     )
     if rerecord:

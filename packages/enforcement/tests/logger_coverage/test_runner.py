@@ -289,7 +289,7 @@ class TestTheCallKwargsWalkerReachesPackageInits:
         _write(src / "pkg" / "__init__.py", 'log.info("wired", kv_key_scope="registry")\n')
         # pinned to a test-only env var like every sibling in this file. the two no-raise
         # tests below would pass VACUOUSLY under an ambient
-        # LOGGER_COVERAGE_ENFORCEMENT_MODE=report, which is the whole reason the file
+        # THREETEARS_LOGGER_COVERAGE_ENFORCEMENT_MODE=report, which is the whole reason the file
         # already does this.
         monkeypatch.setenv("LC_TEST_MODE", "strict")
         config = LoggerCoverageConfig(repo_root=repo, src_roots=(src,), mode_env_var="LC_TEST_MODE")

@@ -22,7 +22,7 @@ class TestDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "NO_SILENT_SWALLOW_MODE"
+        assert config.mode_env_var == "THREETEARS_NO_SILENT_SWALLOW_MODE"
         assert config.logger_names == _DEFAULT_LOGGER_NAMES
         assert config.logger_methods == _DEFAULT_LOGGER_METHODS
         assert config.nosilent_marker == "# NOSILENT:"

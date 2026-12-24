@@ -13,6 +13,8 @@ scheme name no other test (and no re-run in the same process) can collide with.
 from __future__ import annotations
 
 import uuid
+from collections.abc import Callable
+from pathlib import Path
 
 import pytest
 from pydantic import SecretStr
@@ -77,3 +79,61 @@ def test_resolution_failure_names_the_ref_not_the_value() -> None:
     with pytest.raises(SecretResolutionError) as exc:
         resolve_secret("schemefailtest://secret")
     assert "schemefailtest://secret" in str(exc.value)
+
+
+def test_a_k8s_secret_is_read_byte_for_byte_and_equals_the_same_env_secret(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A projected Secret's file holds the exact secret: a ``\\r\\n`` or a lone ``\\r`` is part of it, never rewritten
+    to ``\\n`` as text mode's universal newlines would, so one secret gives one value under either scheme."""
+    secret = "a\r\nb\r"
+    (tmp_path / "backup").mkdir()
+    (tmp_path / "backup" / "passphrase").write_bytes(secret.encode("utf-8"))
+    monkeypatch.setenv("THREETEARS_DATASOURCE_SECRETS_DIR", str(tmp_path))
+    monkeypatch.setenv("CORE_SECRET_REFS_CRLF_PROBE", secret)
+
+    from_file = resolve_secret("k8s://backup/passphrase").get_secret_value()
+
+    assert from_file == secret
+    assert from_file == resolve_secret("env://CORE_SECRET_REFS_CRLF_PROBE").get_secret_value()
+
+
+def test_a_k8s_secret_that_is_not_utf8_is_refused_without_quoting_it(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """A file that does not decode is a resolution failure naming the reference, never a byte of the content."""
+    (tmp_path / "bad").write_bytes(b"ok\xffsecret")
+    monkeypatch.setenv("THREETEARS_DATASOURCE_SECRETS_DIR", str(tmp_path))
+
+    with pytest.raises(SecretResolutionError, match="is not UTF-8") as refused:
+        resolve_secret("k8s://bad")
+
+    assert "0xff" not in str(refused.value)
+    assert "position" not in str(refused.value)
+
+
+@pytest.mark.parametrize(
+    ("given", "call"),
+    [
+        ("hunter2-pasted-in-place-of-its-reference", resolve_secret),
+        ("hunter2-pasted-in-place-of-its-reference", validate_ref),
+        ("hunter2://pasted-in-place-of-its-reference", resolve_secret),
+        ("hunter2://pasted-in-place-of-its-reference", validate_ref),
+        ("HUNTER2://pasted-in-place-of-its-reference", resolve_secret),
+        ("env://hunter2 pasted in place", validate_ref),
+        ("env://hunter2 pasted in place", resolve_secret),
+    ],
+)
+def test_a_string_that_is_no_usable_reference_is_described_never_quoted(
+    given: str, call: Callable[[str], object], caplog: pytest.LogCaptureFixture
+) -> None:
+    """a string that does not parse, names an unknown scheme, or holds a malformed env name may be the secret,
+    pasted where its reference belongs: the error and the WARNING line give its shape, never the string."""
+    with caplog.at_level("WARNING"), pytest.raises(SecretResolutionError) as refused:
+        call(given)
+    assert "pasted" not in str(refused.value) and "hunter2" not in str(refused.value).replace("'hunter2'", "")
+    assert f"{len(given)} characters" in str(refused.value)
+    warned = [record for record in caplog.records if record.levelname == "WARNING"]
+    assert warned, "the refusal is logged"
+    for record in warned:
+        assert "pasted" not in repr(record.__dict__)

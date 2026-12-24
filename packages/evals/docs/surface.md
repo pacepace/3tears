@@ -655,12 +655,12 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `analysis.SentSettingsShare`: One value a role's calls were sent with, and how many of the role's units carried it.
 - `analysis.SentSettingsState`: What a role's calls were sent with, read across a run's (or a campaign's) calls, for display only — never stored: `as_asked` (every call reported, one value, the one asked for), `sent_otherwise` (every call reported, one value, not the one asked for), `mixed` (every call reported, more than one value), `unverified` (some call's client did not report what it sent).
 - `actions.Refusal`: Why a call was refused, as data: the kind of error and the status it carries.
-- `negotiation.Negotiated`: A served request: the caller's reply, and what the request that produced it carried.
+- `negotiation.Negotiated`: A served request: the caller's reply, what the request that produced it carried, and that as a completion reports it.
 - `negotiation.ProviderFamily`: The request shape a client speaks, which decides how a setting goes on the wire: `anthropic` (Anthropic's Messages API: thinking budgets, adaptive thinking with effort words, no temperature beside thinking), `openai` (OpenAI's `reasoning_effort`, no budget) and `router` (a router's chat completions: `reasoning.effort` with all seven words or a `reasoning.max_tokens` budget, never both, and enforcement as `provider.require_parameters`, under which a router that finds no endpoint taking every parameter refuses the request).
 - `negotiation.RefusedSetting`: What a provider refused:
 - `negotiation.SettingFacts`: What is known of the request settings one model accepts: each fact `None` while nothing says.
 - `negotiation.SettingRefusal`: A provider refusing a request for one setting it carried, in the provider's own words.
-- `negotiation.WireSettings`: Request settings as a client is asked for them, or as one request carries them.
+- `negotiation.WireSettings`: Request settings as a client is asked for them, or as one request carries them, reported as a completion's.
 - `providers.Completion`: One reply: the completion port's ten members, and seven of the client's own.
 
 ### Measures (4)
@@ -804,7 +804,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `ops.ANALYSIS_PREPARATION_BUDGET_S`: The default wall-clock ceiling on a generation job's preparation, used when a host supplies none (`AnalysisGeneration.preparation_budget_s`, read on every call): building the `analyst` client, holding it to the host's allowed writers and asking whether its turns can be priced — in seconds.
 - `ops.LIST_PAGE_MAX`: The most rows one listing page reads; a caller wanting more reads the next page.
 - `ops.LIST_PAGE_SIZE`: How many rows a listing page reads when its caller names no `limit`.
-- `negotiation.MAX_RESENDS`: The most times one call is resent for a refused setting: one per setting a client can drop or move (the temperature, the reasoning parameter, the reply format, enforcement).
+- `negotiation.MAX_RESENDS`: The most times one call is resent for a refused setting.
 - `providers.CATALOGUE_FETCH_TIMEOUT_S`: How long the catalogue fetch may take, in seconds, on a client the catalogue opens itself.
 
 ## Awaiting demotion (#1199): 21

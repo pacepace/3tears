@@ -13,7 +13,10 @@ a security review.
 ## What it does
 
 - Encrypted, grandfather-father-son (GFS) rotated backups -- keep N daily /
-  weekly / monthly, prune the rest.
+  weekly / monthly, prune the rest. Retention can be told which backups
+  passed restore verification (`eligible=`); it then judges only those and
+  never prunes the others, so unrestorable backups cannot push restorable
+  ones out.
 - Storage-agnostic: takes an injected `ObjectStore` -- the protocol comes
   from `3tears-interfaces`; `3tears-object-store` is the typical
   implementation -- and streams the dump through `EncryptedObjectStore`

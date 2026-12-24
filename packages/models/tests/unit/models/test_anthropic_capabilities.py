@@ -154,6 +154,7 @@ class TestTheMapping:
             "adaptive_reasoning": True,
             "reasoning_disable": True,
             "structured_output": True,
+            "max_output_tokens": 128_000,
         }
 
     def test_temperature_is_never_set(self) -> None:
@@ -229,15 +230,31 @@ class TestTheMapping:
         body["capabilities"]["thinking"]["types"]["a_future_type"] = None
         assert anthropic_published_facts(body) == expected
 
-    def test_a_model_object_without_capabilities_publishes_nothing(self) -> None:
-        """no tree: an empty result, so every static fact stands.
+    def test_a_model_object_without_capabilities_publishes_nothing_but_its_cap(self) -> None:
+        """no tree: only the output cap the object's ``max_tokens`` states, so every other static fact stands.
 
         :return: nothing
         :rtype: None
         """
         body = _recorded_body("m")
         del body["capabilities"]
+        assert anthropic_published_facts(body).model_dump(exclude_unset=True) == {"max_output_tokens": 128_000}
+        del body["max_tokens"]
         assert anthropic_published_facts(body).model_dump(exclude_unset=True) == {}
+
+    @pytest.mark.parametrize("cap", [0, -1, "128000", True, 1.5])
+    def test_an_output_cap_that_is_no_count_is_an_error(self, cap: object) -> None:
+        """``max_tokens`` is the published cap: a value that is no positive count is a changed contract.
+
+        :param cap: the malformed cap
+        :ptype cap: object
+        :return: nothing
+        :rtype: None
+        """
+        body = _recorded_body("m")
+        body["max_tokens"] = cap
+        with pytest.raises(PublishedCapabilityShapeError, match="max_tokens"):
+            anthropic_published_facts(body)
 
     @pytest.mark.parametrize(
         ("mutate", "path"),

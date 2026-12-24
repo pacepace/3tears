@@ -277,9 +277,9 @@ class TestFromEnv:
         ``cls(...)``, so a subclass that only adds a transport sees exactly
         the configuration ``from_env`` resolved.
         """
-        monkeypatch.setenv("MCP_E2E_URL", "http://override.example")
-        monkeypatch.setenv("MCP_ADMIN_EMAIL", "ops@example.org")
-        monkeypatch.setenv("MCP_ADMIN_PASSWORD", "topsecret")
+        monkeypatch.setenv("THREETEARS_MCP_E2E_URL", "http://override.example")
+        monkeypatch.setenv("THREETEARS_MCP_ADMIN_EMAIL", "ops@example.org")
+        monkeypatch.setenv("THREETEARS_MCP_ADMIN_PASSWORD", "topsecret")
         seen: list[httpx.Request] = []
 
         def responder(request: httpx.Request) -> httpx.Response:

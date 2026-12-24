@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Final, Literal
 
 import httpx
+from threetears.evals.kernel import RECORD_ENV
 import pytest
 from pydantic import BaseModel, ValidationError
 
@@ -1371,7 +1372,7 @@ async def test_a_judge_named_by_id_is_built_from_the_judges_request_settings(mon
 async def test_a_recording_is_made_live_once_then_replayed_with_no_key_and_no_network(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "triage.jsonl"
     live = model("deepseek/deepseek-v4-flash", Scripted(chat('{"category": "bug", "urgent": true}')), recording=path)
     assert await live.json("Triage.", Triage) == Triage(category="bug", urgent=True)
@@ -1396,13 +1397,13 @@ async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_th
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("new")), recording=path).text("x")
     await model("vendor/m", Scripted(chat("newer")), recording=path).text("x")
-    monkeypatch.delenv("RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     lines = path.read_text(encoding="utf-8").splitlines()
     assert [json.loads(line)["result"]["content"] for line in lines] == ["new", "newer"]
     replay = RecordedCompletions.replay(path, settings=ClientRequestSettings(max_tokens=8192))
@@ -1412,22 +1413,22 @@ async def test_record_starts_a_stale_recording_afresh_and_adds_to_one_written_th
 async def test_record_missing_sends_only_what_the_recording_lacks_and_no_mode_sends_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "triage.jsonl"
     await model("vendor/m", Scripted(chat("held")), recording=path).text("x")
     held = path.read_bytes()
     server = Scripted(chat("new"))
     # A key and a transport are there, and a miss with no mode set is still refused with nothing sent.
-    with pytest.raises(RecordingRefused, match="RECORD=missing"):
+    with pytest.raises(RecordingRefused, match=f"{RECORD_ENV}=missing"):
         await model("vendor/m", server, recording=path).text("y")
     assert server.sent == [] and path.read_bytes() == held
 
-    monkeypatch.setenv("RECORD", "missing")
+    monkeypatch.setenv(RECORD_ENV, "missing")
     filling = model("vendor/m", server, recording=path)
     assert (await filling.text("x"), await filling.text("y")) == ("held", "new")
     assert len(server.sent) == 1 and path.read_bytes().startswith(held)
 
-    monkeypatch.delenv("RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     replayed = Model("vendor/m", recording=path)
     assert (await replayed.text("x"), await replayed.text("y")) == ("held", "new")
 
@@ -1450,10 +1451,10 @@ def test_importing_the_model_module_reads_no_clock() -> None:
 )
 async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     path = tmp_path / "triage.jsonl"
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     await model("vendor/m", Scripted(chat("old")), recording=path).text("x")
     os.utime(path, (time.time() - 3600, time.time() - 3600))
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     await model("vendor/m", Scripted(chat("first")), recording=path).text("x")
     stamp = path.stat().st_mtime
     # a later call within the same run keeps what was written since the first check
@@ -1462,12 +1463,13 @@ async def test_the_run_start_is_read_on_first_use_and_kept(tmp_path: Path, monke
     assert len(path.read_text(encoding="utf-8").splitlines()) == 2
 
 
-#: A fresh process recording one file twice under ``RECORD=1``: the first model creates it, the second is built ten
+#: A fresh process recording one file twice under ``THREETEARS_EVALS_RECORD=1``: the first model creates it, the second is built ten
 #: seconds later, as a second eval deriving the same model is, and the count of lines the file kept is printed.
 _RECORDS_A_NEW_FILE_TWICE: Final = """
 import asyncio, os, sys, time
 from pathlib import Path
-os.environ["RECORD"] = "1"
+from threetears.evals.kernel import RECORD_ENV
+os.environ[RECORD_ENV] = "1"
 from packages.evals.tests.test_providers_model import Scripted, chat, model
 path = Path(sys.argv[1])
 async def record() -> None:
@@ -1491,3 +1493,52 @@ def test_a_file_this_run_created_is_never_read_as_an_earlier_run_s(tmp_path: Pat
     )
     assert done.returncode == 0, done.stderr
     assert done.stdout.strip() == "2", "the second model kept the first's line: the file is this run's"
+
+
+async def test_an_openai_compatible_endpoint_reads_its_own_request_facts_not_openai_s() -> None:
+    """The client keys a base_url's model per host, as every chat model ``threetears.models`` builds does: what is
+    declared of a model on OpenAI's own API says nothing of the same id on a gateway."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    no_temperature = DeclaredFacts(published=SettingFacts(accepts_temperature=False))
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            no_temperature if (provider, model_id) == ("openai", "keyed-m") else before(provider, model_id)
+        )
+    )
+    try:
+        gateway, direct = Scripted(chat()), Scripted(chat())
+        await model("keyed-m", gateway, base_url="https://gw.example/v1", temperature=0.3).generate(system="", user="x")
+        await model("keyed-m", direct, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert gateway.sent[0][2]["temperature"] == 0.3, "the gateway is told only what was declared of it"
+    assert "temperature" not in direct.sent[0][2], "OpenAI's own API is told what was declared of it"
+
+
+async def test_a_deployment_s_override_reaches_what_generate_sends_over_what_was_published() -> None:
+    """The client reads in the family's order: a deployment's override over what refusals taught over what the
+    provider published. Published says no temperature; the override says one is taken; the request carries it."""
+    from threetears.interfaces.negotiation import DeclaredFacts, SettingFacts, set_declared_facts_source
+
+    declared = {
+        "overridden-m": DeclaredFacts(
+            override=SettingFacts(accepts_temperature=True), published=SettingFacts(accepts_temperature=False)
+        ),
+        "published-m": DeclaredFacts(published=SettingFacts(accepts_temperature=False)),
+    }
+    before = set_declared_facts_source(
+        lambda provider, model_id: (
+            declared[model_id] if provider == "openai" and model_id in declared else before(provider, model_id)
+        )
+    )
+    try:
+        overridden, published = Scripted(chat()), Scripted(chat())
+        await model("overridden-m", overridden, provider="openai", temperature=0.3).generate(system="", user="x")
+        await model("published-m", published, provider="openai", temperature=0.3).generate(system="", user="x")
+    finally:
+        set_declared_facts_source(before)
+
+    assert overridden.sent[0][2]["temperature"] == 0.3, "the override wins over the published fact"
+    assert "temperature" not in published.sent[0][2], "with no override, the published fact holds"

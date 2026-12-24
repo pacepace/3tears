@@ -23,7 +23,7 @@ class TestDictStateConfigDefaults:
         assert config.repo_root == tmp_path
         assert config.src_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "DICT_STATE_ENFORCEMENT_MODE"
+        assert config.mode_env_var == "THREETEARS_DICT_STATE_ENFORCEMENT_MODE"
         assert config.allowlist == ()
         assert config.known_violations == ()
 

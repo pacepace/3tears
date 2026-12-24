@@ -17,7 +17,7 @@ class TestDefaults:
         assert config.scan_roots is None
         assert config.inheritance_roots is None
         assert config.exemptions_path is None
-        assert config.mode_env_var == "UNDERSCORE_AUDIT_MODE"
+        assert config.mode_env_var == "THREETEARS_UNDERSCORE_AUDIT_MODE"
         assert "conftest.py" in config.skip_basenames
         assert "__main__.py" in config.skip_basenames
         assert "_version.py" in config.skip_basenames

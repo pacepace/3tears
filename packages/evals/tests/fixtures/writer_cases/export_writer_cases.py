@@ -50,6 +50,7 @@ from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.harness.writer_cases import WRITER_CASE_SUFFIX, writer_case_freeze
 from threetears.evals.kernel.report_snapshot import EvalReportSnapshot
 from threetears.evals.ops import OpsHost
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import load_evals
 
 #: The package directory.
@@ -71,7 +72,7 @@ SCOPE: Final = "writer-cases"
 MISFIT: Final = "misfit"
 
 #: The variables a recording run reads: none is set here, so a rung's recording that no longer serves it is refused.
-_KEYS: Final = ("RECORD", "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
+_KEYS: Final = (RECORD_ENV, "ANTHROPIC_API_KEY", "OPENROUTER_API_KEY", "OPENAI_API_KEY")
 
 
 def replay_only() -> None:

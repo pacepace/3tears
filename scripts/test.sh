@@ -192,7 +192,7 @@ fi
 # the `release` suite after it, below). A `-m` given here narrows that expression (testament sends
 # `-m "(<manifest's>) and (<yours>)"`).
 #
-# A run gated by an environment variable (RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) stays local,
+# A run gated by an environment variable (THREETEARS_EVALS_RECORD, THREETEARS_LIVE_*, TAVILY_API_KEY) stays local,
 # because it would reach runners that do not have it, so its tests would skip -- and a skip reads
 # like a pass. TAVILY_API_KEY is the `secrets` test the pool deselects and no other script runs
 # (packages/search/tests/test_embedded_smoke.py's live tier): `TAVILY_API_KEY=... ./scripts/test.sh

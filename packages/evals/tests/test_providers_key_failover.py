@@ -1,4 +1,4 @@
-"""A provider key whose credit is spent fails over to the next key ``<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
+"""A provider key whose credit is spent fails over to the next key ``THREETEARS_EVALS_<VARIABLE>_FALLBACKS`` names, over scripted HTTP.
 
 Every test sends through ``httpx.MockTransport``, answering by the key each request carries, so which key a call went
 out on is read off the request itself. Each test's keys are fresh values: a key spent in one test is spent for the
@@ -23,12 +23,14 @@ import pytest
 
 from threetears.evals.providers import Catalogue, DeclinedRetry, Model, ProviderError, describe_failure
 from threetears.evals.providers.failures import error_from_response
+from threetears.evals.providers.wire import fallback_list_variable
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.schema import TurnMessage, TurnToolSpec
 
 PRIMARY: Final = "ANTHROPIC_API_KEY"
 LUMENS: Final = "ANTHROPIC_API_KEY_LUMENS"
 THIRD: Final = "ANTHROPIC_API_KEY_3"
-FALLBACKS: Final = "ANTHROPIC_API_KEY_FALLBACKS"
+FALLBACKS: Final = fallback_list_variable("ANTHROPIC_API_KEY")
 
 #: Anthropic's answer when an account's prepaid credit is spent: a 400, not a 402.
 CREDIT_SPENT: Final = (
@@ -134,7 +136,7 @@ async def test_a_spent_key_fails_over_to_the_next_and_the_same_request_is_resent
     assert server.keys == [key[PRIMARY], key[LUMENS]]
     assert server.sent[0][1] == server.sent[1][1], "the refused request is resent unchanged"
     [switch] = switches(caplog)
-    assert PRIMARY in switch and LUMENS in switch
+    assert PRIMARY in switch and LUMENS in switch and f"listed={FALLBACKS}" in switch
     assert all(value not in caplog.text for value in key.values()), "a log line names variables, never a key"
 
 
@@ -269,7 +271,7 @@ async def test_a_tool_turn_fails_over_as_a_completion_does(monkeypatch: pytest.M
 
 async def test_no_key_and_no_variable_name_enters_a_recording(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     key = keys(monkeypatch, PRIMARY, LUMENS)
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     server = KeyedServer({key[PRIMARY]: CREDIT_SPENT, key[LUMENS]: reply("recorded")})
     completions, turns = tmp_path / "completions.jsonl", tmp_path / "turns.jsonl"
     model = opus(server, recording=completions, turn_recording=turns)
@@ -324,7 +326,7 @@ def chain(monkeypatch: pytest.MonkeyPatch, primary: str, fallback: str) -> dict[
     values = {name: f"sk-{name.lower()}-{uuid.uuid4().hex}" for name in (primary, fallback)}
     for name, value in values.items():
         monkeypatch.setenv(name, value)
-    monkeypatch.setenv(f"{primary}_FALLBACKS", fallback)
+    monkeypatch.setenv(fallback_list_variable(primary), fallback)
     return values
 
 

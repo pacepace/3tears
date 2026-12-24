@@ -22,10 +22,15 @@ client tree. The impl package re-exports it for back-compat.
 from __future__ import annotations
 
 import re
-from datetime import datetime
+from datetime import date, datetime
 from uuid import UUID
 
-__all__ = ["build_object_key"]
+__all__ = ["PENDING_UPLOADS_CATEGORY", "build_object_key", "object_key_category"]
+
+#: the ``category`` segment reserved for a file a client uploaded through a signed URL and no tool has accepted yet.
+#: such an object is temporary and in no catalog, so nothing else may be written under it: a producing tool asking
+#: for this category is refused (``threetears.agent.tools.produce``).
+PENDING_UPLOADS_CATEGORY = "pending-uploads"
 
 #: anything outside the safe key-segment alphabet collapses to a hyphen.
 _UNSAFE = re.compile(r"[^a-z0-9-]+")
@@ -39,6 +44,12 @@ _DEFAULT_FILENAME = "object"
 #: still needs *a* leading segment to grant against -- it just cannot be a
 #: customer. see :func:`build_object_key`.
 _SHARED_PREFIX = "shared"
+
+#: the ``YYYY/MM/DD`` partition as the builder writes it.
+_DATE_PARTITION = re.compile(r"[0-9]{4}/[0-9]{2}/[0-9]{2}")
+
+#: how many segments an opaque-address key has: owner, scope, category, year, month, day, object id, filename.
+_OPAQUE_KEY_SEGMENTS = 8
 
 
 def _sanitize_segment(value: str) -> str:
@@ -144,3 +155,62 @@ def build_object_key(
         raise ValueError("build_object_key requires either path=, or both object_id= and created=")
     leaf = _sanitize_filename(filename)
     return f"{head}/{created:%Y/%m/%d}/{object_id}/{leaf}"
+
+
+def _is_canonical_uuid(text: str) -> bool:
+    """Whether ``text`` is a UUID in the one spelling ``str(UUID)`` gives.
+
+    :param text: candidate segment
+    :ptype text: str
+    :return: True for the canonical spelling; a braced, ``urn:`` or unhyphenated one is not
+    :rtype: bool
+    """
+    try:
+        return str(UUID(text)) == text  # convert at border: the object key's own spelling
+    except ValueError:  # NOSILENT: "not a UUID" is the question asked, and False is its answer
+        return False
+
+
+def _is_date_partition(text: str) -> bool:
+    """Whether ``text`` is a real date as the builder writes it, ``YYYY/MM/DD``.
+
+    :param text: the three candidate segments, joined
+    :ptype text: str
+    :return: True for a zero-padded ASCII date that exists
+    :rtype: bool
+    """
+    if not _DATE_PARTITION.fullmatch(text):
+        return False
+    try:
+        date.fromisoformat(text.replace("/", "-"))
+    except ValueError:  # NOSILENT: "no such date" is the question asked, and False is its answer
+        return False
+    return True
+
+
+def object_key_category(key: str) -> str | None:
+    """The category of a key :func:`build_object_key` made from ``object_id`` and ``created``.
+
+    The builder's reader, kept beside it so one module owns the layout. Every segment must already be what the
+    builder's own sanitizing gives, so a key this answers for is one the builder could have made. Safe on untrusted
+    text. It says nothing about who owns the key: the caller compares the leading segment with a verified customer.
+
+    :param key: candidate object key
+    :ptype key: str
+    :return: the category segment, or ``None`` when the builder could not have made the key; a deterministic
+        (``path=``) key has another layout and normally answers ``None`` too
+    :rtype: str | None
+    """
+    segments = key.split("/")
+    if len(segments) != _OPAQUE_KEY_SEGMENTS:
+        return None
+    owner, scope, category, year, month, day, object_id, filename = segments
+    built = (
+        (owner == _SHARED_PREFIX or _is_canonical_uuid(owner))
+        and _sanitize_segment(scope) == scope
+        and _sanitize_segment(category) == category
+        and _is_date_partition(f"{year}/{month}/{day}")
+        and _is_canonical_uuid(object_id)
+        and _sanitize_filename(filename) == filename
+    )
+    return category if built else None

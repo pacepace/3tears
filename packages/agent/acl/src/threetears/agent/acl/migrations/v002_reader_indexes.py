@@ -26,6 +26,7 @@ log = get_logger(__name__)
 #: Every statement, in order. Each is safe to run twice.
 _ACL_READER_INDEXES_DDL: tuple[str, ...] = (
     "-- purpose: packages/agent/acl/src/threetears/agent/acl/collections.py::GroupMemberCollection._load_naming;"
+    " packages/agent/acl/src/threetears/agent/acl/collections.py::GroupMemberCollection.find_live_membership;"
     " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::visible_customers;"
     " packages/agent/acl/src/threetears/agent/acl/visible_customers.py::_walk_a_page_at_a_time;"
     " src/aibots/hub/rbac/collections.py::HubGroupMemberCollection.remove_member_everywhere;"

@@ -270,8 +270,8 @@ async def test_presign_failure_still_succeeds() -> None:
 
 
 async def test_presign_ttl_env_override(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The delivery-URL TTL is read from REPORT_PRESIGN_TTL_SECONDS."""
-    monkeypatch.setenv("REPORT_PRESIGN_TTL_SECONDS", "120")
+    """The delivery-URL TTL is read from THREETEARS_REPORT_PRESIGN_TTL_SECONDS."""
+    monkeypatch.setenv("THREETEARS_REPORT_PRESIGN_TTL_SECONDS", "120")
     store = _FakeStore()
     tool = ReportTool()
     async with enter_call_scope(_scope(store)):
@@ -284,7 +284,7 @@ async def test_presign_ttl_env_override(monkeypatch: pytest.MonkeyPatch) -> None
 def test_schema_timeout_honors_env(monkeypatch: pytest.MonkeyPatch) -> None:
     """The tool advertises a render+store timeout, overridable via env."""
     assert ReportTool().mcp_schema().timeout_seconds == 120.0
-    monkeypatch.setenv("REPORT_TIMEOUT_SECONDS", "45")
+    monkeypatch.setenv("THREETEARS_REPORT_TIMEOUT_SECONDS", "45")
     assert ReportTool().mcp_schema().timeout_seconds == 45.0
 
 

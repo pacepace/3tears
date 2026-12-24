@@ -149,7 +149,7 @@ The tag does not move and the version is not bumped (`docs/releasing.md`; v0.18.
 | `static` | Lint, typecheck, the CHANGELOG check, the OTel and MCP floors, beside the unit route | `.github/workflows/ci.yml` |
 | Unit route | Testament pool when the key, event and a probe allow it; otherwise eleven GitHub shards (`evals-1`..`evals-8`, `core`, `tests`, `rest`). A pool lost mid-run falls back to the shards | `.github/workflows/ci.yml`, `docs/testing.md` |
 | `loop-timing` job | The `loop_timing` suite on the pool's quiet runner, beside `unit-pool`; serial on a GitHub runner as the fallback | `.github/workflows/ci.yml`, `.testament.toml` |
-| `yugabyte` job and nightly | The integration suites on YugabyteDB, on the pool: pull requests into develop or main, and `yugabyte-nightly.yml` over develop and evals/main. Not part of `check` | `.github/workflows/ci.yml`, `.github/workflows/yugabyte-nightly.yml` |
+| YugabyteDB on merge and nightly | The integration suites on YugabyteDB, on the pool: `yugabyte-on-merge.yml` on a merge into develop or main, and `yugabyte-nightly.yml` over develop and evals/main. No push to a pull request starts them. Not part of `check` | `.github/workflows/yugabyte-on-merge.yml`, `.github/workflows/yugabyte-nightly.yml` |
 | `integration` job | core, nats, epoch, scheduled-jobs, agent/acl against Postgres (pgvector pg16) and NATS 2.11 with JetStream | `.github/workflows/ci.yml` |
 | Doc-only changes | Skip lint, typecheck and the suites | `scripts/ci-scope.sh` |
 | Concurrency | A newer run of the same ref cancels the older | `.github/workflows/ci.yml` |

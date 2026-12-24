@@ -46,6 +46,7 @@ from threetears.nats import (
     decode_auth_request,
     generate_account_seed,
 )
+from threetears.nats.credential_renewal import REAUTH_MARGIN_SECONDS
 from threetears.nats.subject_permissions import SERVER_USER_INFO_SUBJECT
 
 from .nats_support import running_nats
@@ -59,18 +60,17 @@ _ECHO = "ttl.echo"
 _NS = "ttllive"
 _BUCKET = f"{_NS}-cfg"
 _KEY = "k"
-#: what the responder mints. Short, so the test outlives it: every lifetime under the renewal's margins
-#: (:data:`~threetears.nats.credential_renewal.REAUTH_MARGIN_SECONDS`) schedules the same renewal, one
-#: :data:`~threetears.nats.credential_renewal.REAUTH_MIN_SLEEP_SECONDS` after each connect, so a shorter
-#: one changes nothing but how long the test waits for it to run out.
-_MINTED_TTL_SECONDS = 10
+#: the longest request the pod declares, and the responder is told. Small, so the shortest TTL the responder will
+#: mint (:func:`~threetears.nats.credential_renewal.unsafe_renewal_reason`) is small too.
+_LONGEST_REQUEST_SECONDS = 2.0
+#: what the responder mints: the shortest TTL it accepts, so the test outlives it soonest. The renewal it schedules
+#: fires two seconds after the connect, well before the minted expiry and a day before the configured one.
+_MINTED_TTL_SECONDS = REAUTH_MARGIN_SECONDS + int(_LONGEST_REQUEST_SECONDS) + 1
 #: how far past the minted expiry the pod is asked to serve: the server ends an expired connection at
 #: its ``exp``, a whole second, so a few seconds past it is past it on any clock.
 _PAST_EXPIRY_SECONDS = 5
 #: what the pod is configured to believe: the platform default that bit cobalt-dev.
 _CONFIGURED_TTL_SECONDS = 86_400
-#: the longest request the pod declares. Small, so the renewal fires well inside the minted TTL.
-_LONGEST_REQUEST_SECONDS = 2.0
 
 
 class _Resolver(PrincipalResolver):
@@ -143,7 +143,7 @@ def _server_config(account_pub: str) -> str:
 
 
 async def test_the_server_reports_the_minted_lifetime_and_the_renewal_runs_on_it() -> None:
-    """the pod believes a day, the hub mints 10s; the pod learns 10s and is still serving after it."""
+    """the pod believes a day, the hub mints far less; the pod learns what was minted and is still serving after it."""
     account_seed = generate_account_seed()
     resolver = _Resolver()
     responder = AuthCalloutResponder(
@@ -153,6 +153,7 @@ async def test_the_server_reports_the_minted_lifetime_and_the_renewal_runs_on_it
         policy=_PodGrant(),
         account_name="$G",
         user_jwt_ttl_seconds=_MINTED_TTL_SECONDS,
+        longest_request_seconds=_LONGEST_REQUEST_SECONDS,
     )
 
     with running_nats(_server_config(account_public_key(account_seed))) as uri:

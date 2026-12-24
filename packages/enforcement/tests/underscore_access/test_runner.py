@@ -448,7 +448,7 @@ class TestShapeFScansTheTestsTrees:
     def test_a_fixture_under_a_package_tests_tree_fails_the_gate_by_default(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo = self._repo(tmp_path)
         config = UnderscoreAccessConfig(repo_root=repo, enable_shape_b_ruff=False)
 
@@ -456,7 +456,7 @@ class TestShapeFScansTheTestsTrees:
             run_underscore_enforcement(config, walker="shape_f")
 
     def test_all_includes_shape_f(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo = self._repo(tmp_path)
         config = UnderscoreAccessConfig(repo_root=repo, enable_shape_b_ruff=False)
 
@@ -464,7 +464,7 @@ class TestShapeFScansTheTestsTrees:
             run_underscore_enforcement(config, walker="all")
 
     def test_empty_test_roots_scans_src_alone(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo = self._repo(tmp_path)
         config = UnderscoreAccessConfig(repo_root=repo, enable_shape_b_ruff=False, test_roots=())
 
@@ -495,7 +495,7 @@ class TestShapeIScansTheTestsTrees:
     def test_a_subclass_reaching_base_state_fails_shape_i_and_all(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        monkeypatch.delenv("UNDERSCORE_AUDIT_MODE", raising=False)
+        monkeypatch.delenv("THREETEARS_UNDERSCORE_AUDIT_MODE", raising=False)
         repo = self._repo(tmp_path)
         config = UnderscoreAccessConfig(repo_root=repo, enable_shape_b_ruff=False)
 

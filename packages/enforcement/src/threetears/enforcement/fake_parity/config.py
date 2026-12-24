@@ -40,10 +40,10 @@ class FakeParityConfig:
     :ivar exemptions_path: path to ``_fake_parity_exemptions.txt``.
         ``None`` means "no exemptions file" (used by tests).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``FAKE_PARITY_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE``.
     """
 
     repo_root: Path
     scan_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "FAKE_PARITY_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE"

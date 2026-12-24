@@ -39,6 +39,7 @@ from threetears.evals.ops.report_writer.writer_contract import WRITER_KIND
 from threetears.evals.quick.cli import EXIT_GATE_FAILED, EXIT_OK
 from threetears.evals.quick.files import main
 from threetears.evals.run import LaunchHost, freeze_judge_cases, launchable_judge_kind
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.schema import TurnMessage
 from threetears.evals.schema.models import EvalTemplate
@@ -106,7 +107,7 @@ async def test_a_quick_run_of_a_plain_function_records_every_coordinate() -> Non
 async def test_a_quick_run_replaying_a_model_recording_records_what_answered(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.delenv("RECORD", raising=False)
+    monkeypatch.delenv(RECORD_ENV, raising=False)
     path = tmp_path / "recordings" / "label.jsonl"
     await record_model(path, "scripted/labeller", [str(t["text"]) for t in TICKETS], lambda _: "billing", repeats=2)
     model = Model("scripted/labeller", recording=path)

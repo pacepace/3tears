@@ -55,6 +55,7 @@ a set) serves it whatever its order: it reads at most one row a value.
 from __future__ import annotations
 
 import re
+import threading
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -117,6 +118,7 @@ __all__ = [
     "refuse_non_unique_order",
     "register_table_indexes",
     "register_table_keys",
+    "register_table_setting",
     "serving_index",
     "register_partial_predicates",
     "not_null_guards",
@@ -247,10 +249,95 @@ def register_table_keys(table: str, keys: Iterable[TableKey]) -> None:
     relation = _relation(table)
     if relation is None:
         raise ValueError(f"{table!r} names no table (schema.table, or a bare table): its keys cannot be registered")
+    # every writer of the keys under one lock: one racing a setting's keys would otherwise read the keys before the
+    # other stored, and store over them
+    with _SETTINGS_LOCK:
+        _append_keys(relation, keys)
+
+
+def _append_keys(relation: Relation, keys: Iterable[TableKey]) -> None:
+    """add ``keys`` for ``relation``, each once. The caller holds :data:`_SETTINGS_LOCK`.
+
+    :param relation: the table
+    :ptype relation: Relation
+    :param keys: its keys
+    :ptype keys: Iterable[TableKey]
+    :return: nothing
+    :rtype: None
+    """
     # a schema built again (``dataclasses.replace``) registers nothing new: the list stays one entry a key however
     # often its declarations are built
     global _KEYS
     _KEYS = (*_KEYS, *(pair for pair in {(relation, key) for key in keys} if pair not in _KEYS))
+
+
+#: each table's declared settings (``register_table_setting``): one value a setting a process, for a declaration
+#: whose keys follow a setting (agent-acl's ``groups``, whose names are unique or labels)
+_SETTINGS: tuple[tuple[Relation, str, object], ...] = ()
+
+
+#: held while a setting is looked at and stored (:func:`register_table_setting`), and while any writer reads and
+#: replaces the keys (:func:`register_table_keys`, :func:`register_table_setting`, :func:`restore_declarations`): each
+#: read-modify-write of :data:`_KEYS` is one step, so no writer stores over another's keys
+_SETTINGS_LOCK: Final = threading.Lock()
+
+
+def _settings_with(
+    held: tuple[tuple[Relation, str, object], ...], table: str, relation: Relation, name: str, value: object
+) -> tuple[tuple[Relation, str, object], ...]:
+    """``held`` with ``relation`` declared with ``name`` set to ``value``: unchanged when it already is.
+
+    :param held: the settings declared so far
+    :ptype held: tuple[tuple[Relation, str, object], ...]
+    :param table: the table's name as declared, for the refusal
+    :ptype table: str
+    :param relation: the table
+    :ptype relation: Relation
+    :param name: the setting
+    :ptype name: str
+    :param value: its value
+    :ptype value: object
+    :return: the settings with it
+    :rtype: tuple[tuple[Relation, str, object], ...]
+    :raises ValueError: when ``relation`` is already declared with another value of ``name``
+    """
+    declared = [setting for named, setting_name, setting in held if named == relation and setting_name == name]
+    if declared and declared[0] != value:
+        raise ValueError(
+            f"{table} is already declared with {name}={declared[0]!r} in this process; a "
+            f"declaration with {name}={value!r} would register keys the table does not hold"
+        )
+    return held if declared else (*held, (relation, name, value))
+
+
+def register_table_setting(table: str, name: str, value: object, keys: Iterable[TableKey] = ()) -> None:
+    """record that the L3 table ``table`` names is declared with ``name`` set to ``value`` in this process, refusing a
+    second declaration of another value: the table is one table, and keys registered under one value would be wrong
+    under the other (a read let through on a key the table does not hold skips rows). ``keys`` are the keys the value
+    gives the table, registered with it in the same call: a test harness that puts back each test's declarations
+    (``threetears.core.testing.declaration_isolation``) then puts back both together, never a setting without its keys.
+
+    :param table: the table's name as declared: ``schema.table``, or bare for the one the search path finds
+    :ptype table: str
+    :param name: the setting's name
+    :ptype name: str
+    :param value: its value
+    :ptype value: object
+    :param keys: the keys the table holds under this value, beyond those its declaration registers
+    :ptype keys: Iterable[TableKey]
+    :return: nothing
+    :rtype: None
+    :raises ValueError: when ``table`` is no relation's name, or is already declared with another value of ``name``
+    """
+    global _SETTINGS
+    relation = _relation(table)
+    if relation is None:
+        raise ValueError(f"{table!r} names no table (schema.table, or a bare table): its setting cannot be registered")
+    # the look and the store in one step: two threads declaring conflicting values at once would otherwise both
+    # look before either stored, and both pass the refusal
+    with _SETTINGS_LOCK:
+        _SETTINGS = _settings_with(_SETTINGS, table, relation, name, value)
+        _append_keys(relation, keys)
 
 
 def _registered_keys(table: str) -> frozenset[TableKey]:
@@ -1901,6 +1988,7 @@ class Declarations:
     :ivar indexes: their B-tree indexes (:func:`register_table_indexes`)
     :ivar versioned: the versioned tables (:func:`register_versioned_table`)
     :ivar stamped: the stamped tables (:func:`register_stamped_table`)
+    :ivar settings: the tables' declared settings (:func:`register_table_setting`)
     """
 
     keys: tuple[tuple[Relation, TableKey], ...]
@@ -1908,6 +1996,7 @@ class Declarations:
     indexes: tuple[tuple[Relation, DeclaredIndex], ...]
     versioned: tuple[tuple[Relation, VersionedTable], ...]
     stamped: tuple[tuple[Relation, StampedTable], ...]
+    settings: tuple[tuple[Relation, str, object], ...] = ()
 
 
 def declarations() -> Declarations:
@@ -1916,7 +2005,7 @@ def declarations() -> Declarations:
     :return: the registrations
     :rtype: Declarations
     """
-    return Declarations(_KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED)
+    return Declarations(_KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS)
 
 
 def restore_declarations(saved: Declarations) -> None:
@@ -1928,14 +2017,16 @@ def restore_declarations(saved: Declarations) -> None:
     :return: nothing
     :rtype: None
     """
-    global _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED
-    _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED = (
-        saved.keys,
-        saved.stated,
-        saved.indexes,
-        saved.versioned,
-        saved.stamped,
-    )
+    global _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS
+    with _SETTINGS_LOCK:
+        _KEYS, _STATED, _INDEXES, _VERSIONED, _STAMPED, _SETTINGS = (
+            saved.keys,
+            saved.stated,
+            saved.indexes,
+            saved.versioned,
+            saved.stamped,
+            saved.settings,
+        )
     _bump_generation()
 
 

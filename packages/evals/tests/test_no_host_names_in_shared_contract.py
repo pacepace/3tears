@@ -459,6 +459,9 @@ _SHARED_CONTRACT_MODULES: tuple[str, ...] = (
     # is what every host's kind is written against, so a host noun here would be one host's
     # candidate shape written into every host's contract.
     "kernel/cassettes.py",
+    # The recording switch every shipped recorder asks (``THREETEARS_EVALS_RECORD``): the engine's own setting,
+    # read the same for every host, so it names none.
+    "kernel/record_switch.py",
     # The safe-edit protocol for a run document, and the two-method port it composes. It moved
     # out of `storage.py` because the policy names no backend, no tier and no host — `EvalStorage`
     # is one implementation of the two methods it drives and a test double is another — while

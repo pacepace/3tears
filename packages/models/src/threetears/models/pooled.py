@@ -82,6 +82,7 @@ from threetears.models.key_pool import (
     reservation_estimate,
 )
 from threetears.models.pricing import cost_of_usage
+from threetears.models.provider_facts import request_facts
 from threetears.models.tracking import estimate_input_tokens, extract_usage
 
 if TYPE_CHECKING:
@@ -122,6 +123,11 @@ class PooledChatModel(Runnable[Any, Any]):
     :ptype models: Mapping[str, Runnable[Any, Any]]
     :param max_tokens: the ``max_tokens`` the models were built or bound with, ``None`` when unset
     :ptype max_tokens: int | None
+    :param facts_key: the key the models' requests read their facts under
+        (:func:`~threetears.interfaces.negotiation.request_facts`), so a call naming no ``max_tokens``
+        reserves the output cap those requests know; ``None`` reserves the static row's
+        ``max_output_tokens``
+    :ptype facts_key: str | None
     :raises ValueError: when ``models`` doesn't hold exactly the pool's labels
     """
 
@@ -133,6 +139,7 @@ class PooledChatModel(Runnable[Any, Any]):
         models: Mapping[str, Runnable[Any, Any]],
         *,
         max_tokens: int | None = None,
+        facts_key: str | None = None,
     ) -> None:
         if set(models) != set(pool.labels):
             raise ValueError(f"a pooled model needs one model per key of pool {pool.name!r}: {pool.labels}")
@@ -143,6 +150,7 @@ class PooledChatModel(Runnable[Any, Any]):
         self._models: dict[str, Runnable[Any, Any]] = {label: models[label] for label in pool.labels}
         self._first = self._models[pool.labels[0]]
         self._max_tokens = max_tokens
+        self._facts_key = facts_key
 
     def __repr__(self) -> str:
         """The model by its id and pool, never a secret."""
@@ -240,6 +248,12 @@ class PooledChatModel(Runnable[Any, Any]):
             self._capabilities,
             input_tokens=estimate_input_tokens(_prompt_messages(input)),
             max_tokens=kwargs.get(_MAX_TOKENS, self._max_tokens),
+            # where the call names no cap, the model's own as its requests read it: the same facts, under the same key
+            known_max_tokens=(
+                request_facts(self._facts_key, self._model_id).max_output_tokens
+                if self._facts_key is not None
+                else None
+            ),
         )
         return _Call(self._pool, self._model_id, self._capabilities, amount)
 
@@ -256,7 +270,9 @@ class PooledChatModel(Runnable[Any, Any]):
         max_tokens = self._max_tokens
         if name == "bind" and _MAX_TOKENS in kwargs:
             max_tokens = kwargs[_MAX_TOKENS]
-        return PooledChatModel(self._pool, self._model_id, self._capabilities, models, max_tokens=max_tokens)
+        return PooledChatModel(
+            self._pool, self._model_id, self._capabilities, models, max_tokens=max_tokens, facts_key=self._facts_key
+        )
 
     # -- calls -----------------------------------------------------------------------------------
 

@@ -487,8 +487,24 @@ _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _RAISES = re.compile(r"^:raises ~?([A-Za-z_][A-Za-z0-9_.]*):", re.M)
 
 
+@cache
+def _reexported_classes() -> frozenset[int]:
+    """Each 3tears class a public root exports though another package defines it, by ``id``: a name the package
+    re-exports as its own (``threetears.evals.negotiation.SettingFacts``, ``threetears.interfaces.negotiation``'s) is
+    reached and walked as a class the package defines is."""
+    return frozenset(
+        id(obj)
+        for _, _, obj in public_names()
+        if inspect.isclass(obj)
+        and obj.__module__.startswith("threetears.")
+        and not obj.__module__.startswith("threetears.evals")
+    )
+
+
 def _engine_class(value: object) -> bool:
-    return inspect.isclass(value) and value.__module__.startswith("threetears.evals")
+    return inspect.isclass(value) and (
+        value.__module__.startswith("threetears.evals") or id(value) in _reexported_classes()
+    )
 
 
 @cache
@@ -657,7 +673,7 @@ def _class_edges(value: type) -> Iterator[tuple[Position, object]]:
         if _engine_class(base):
             yield "base", base
     for klass in value.__mro__:
-        if not klass.__module__.startswith("threetears.evals"):
+        if not _engine_class(klass):
             continue
         namespace = _class_namespace(klass)
         for annotation_format in _FORMATS:
@@ -706,7 +722,7 @@ def doc_edges(value: object) -> tuple[object, ...]:
         namespace = _class_namespace(value)
         docs = [inspect.getdoc(value) or ""]
         for klass in value.__mro__:
-            if not klass.__module__.startswith("threetears.evals"):
+            if not _engine_class(klass):
                 continue
             for member_name, member in vars(klass).items():
                 if member_name.startswith("_") and member_name != "__init__":

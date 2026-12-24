@@ -234,8 +234,8 @@ naming the call, and the run fails, since the next cell reads the same recording
 failure, naming the call, and prints no verdict: the readings after it cover only the results recorded before it.
 Every run that did not finish reads so, on every surface: a failed, cancelled or budget-stopped run's print, its
 report in Markdown and HTML, and the line its analysis is listed by open on what stopped it, with no verdict.
-`RECORD=1` records the file again; `RECORD=missing` replays every answer it holds and records only the asks it lacks,
-appending them. A world with state takes no recording. A host's own kind can wire cassettes for its
+`THREETEARS_EVALS_RECORD=1` records the file again; `THREETEARS_EVALS_RECORD=missing` replays every answer it holds and
+records only the asks it lacks, appending them. A world with state takes no recording. A host's own kind can wire cassettes for its
 lookups next to a world ([cassettes](adopting-a-host.md#cassettes-recording-and-replaying-tools)).
 
 ## Step 5: run the conformance kit against your world

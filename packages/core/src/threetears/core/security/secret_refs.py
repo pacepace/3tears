@@ -20,8 +20,17 @@ scheme surface is stable for config authors today): ``vault://``,
 
 Apps add their own scheme with :func:`register_scheme` -- e.g. scriob registers
 ``scriob://<repo_id>`` to resolve an encrypted-at-rest deploy key. Every resolution
-failure raises :class:`SecretResolutionError` whose message names the *reference*
-(scheme + locator -- safe to log) but never the resolved secret value.
+failure raises :class:`SecretResolutionError` and logs it at WARNING, and neither ever
+holds the resolved secret value. A reference that parses as ``scheme://locator`` with a
+known scheme and a well-formed locator is named in the message (it is safe to log). One
+that does not parse, names an unknown scheme, or holds a malformed ``env`` name is
+described by its shape alone (:func:`_shape`: its length, whether it holds ``://``, and its
+scheme when one parses), never quoted: a string of the wrong shape may be the secret itself,
+pasted where its reference belongs.
+
+"At use time" means when :func:`resolve_secret` is called. A caller that resolves once at
+construction (``threetears.backup.BackupConfig.from_env``) holds the value from then on, in
+a ``SecretStr``; it says so where it does.
 """
 
 from __future__ import annotations
@@ -62,7 +71,9 @@ def _reject(reason: str) -> NoReturn:
 
     A secret that will not resolve is a deployment failure an operator has to see, and the
     reference (not the secret) is what tells them which one. The resolved VALUE never
-    appears here -- that is the entire point of the type it is carried in.
+    appears here -- that is the entire point of the type it is carried in -- and neither does
+    a string that has not parsed as a reference: ``reason`` carries its :func:`_shape`, because
+    such a string may be the secret, pasted where its reference belongs.
     """
     log.warning("secret resolution failed", extra={"extra_data": {"reason": reason}})
     raise SecretResolutionError(reason) from None
@@ -83,6 +94,23 @@ _ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 # via env so a deployment can relocate the projected-secret mount.
 _K8S_SECRETS_DIR_ENV = "THREETEARS_DATASOURCE_SECRETS_DIR"
 _K8S_SECRETS_DIR_DEFAULT = "/var/run/secrets/3tears"
+
+
+def _shape(ref: str) -> str:
+    """What ``ref`` looks like, never what it says: its length, whether it holds ``://``, and its scheme when the text
+    before ``://`` is a well-formed scheme name.
+
+    :param ref: the string given as a reference
+    :ptype ref: str
+    :return: a description safe to log
+    :rtype: str
+    """
+    scheme, separator, _ = ref.partition("://")
+    if not separator:
+        return f"a string of {len(ref)} characters with no '://'"
+    if _SCHEME_NAME_RE.match(scheme):
+        return f"a string of {len(ref)} characters, scheme {scheme!r}"
+    return f"a string of {len(ref)} characters holding '://' after no well-formed scheme"
 
 
 class SecretResolutionError(ValueError):
@@ -106,7 +134,7 @@ def parse_ref(ref: str) -> tuple[str, str]:
     match = _REF_RE.match(ref)
     if match is None:
         _reject(
-            f"invalid secret reference {ref!r}: expected "
+            f"invalid secret reference ({_shape(ref)}): expected "
             f"'scheme://locator' (e.g. 'env://MY_VAR' or 'k8s://my-datasource/password')."
         )
     return match.group("scheme"), match.group("locator")
@@ -118,7 +146,9 @@ def _resolve_env(locator: str) -> SecretStr:
     :raises SecretResolutionError: when the name is malformed or unset
     """
     if not _ENV_VAR_NAME_RE.match(locator):
-        _reject(f"invalid env reference 'env://{locator}': {locator!r} is not a valid environment variable name.")
+        _reject(
+            f"invalid env reference ({_shape(f'env://{locator}')}): its name is not a valid environment variable name."
+        )
     raw = os.environ.get(locator)
     if raw is None:
         _reject(f"env://{locator} is not set. export {locator} before the secret is used.")
@@ -130,16 +160,18 @@ def _resolve_k8s(locator: str) -> SecretStr:
 
     reads ``<secrets-dir>/rel/path`` where ``<secrets-dir>`` is
     ``THREETEARS_DATASOURCE_SECRETS_DIR`` or ``/var/run/secrets/3tears``. the file content
-    is the exact secret (no newline stripping -- k8s Secret volumes store exact bytes).
+    is the exact secret, decoded from its bytes as UTF-8: no newline stripping, and no newline translation (text
+    mode's universal newlines would turn a ``\r\n`` or a lone ``\r`` into ``\n``, so the same secret would differ
+    from its ``env://`` value). k8s Secret volumes store exact bytes.
 
-    :raises SecretResolutionError: on path traversal, missing file, or read error
+    :raises SecretResolutionError: on path traversal, missing file, read error, or content that is not UTF-8
     """
     if ".." in Path(locator).parts:
         _reject(f"invalid k8s reference 'k8s://{locator}': path traversal ('..') is not allowed.")
     base = Path(os.environ.get(_K8S_SECRETS_DIR_ENV, _K8S_SECRETS_DIR_DEFAULT))
     secret_path = base / locator
     try:
-        raw = secret_path.read_text(encoding="utf-8")
+        raw = secret_path.read_bytes().decode("utf-8")
     except FileNotFoundError:
         _reject(
             f"k8s://{locator} not found at {secret_path}. confirm the Secret is mounted "
@@ -147,6 +179,9 @@ def _resolve_k8s(locator: str) -> SecretStr:
         )
     except OSError as exc:
         _reject(f"k8s://{locator}: failed to read {secret_path}: {type(exc).__name__}.")
+    except UnicodeDecodeError:
+        # the decode error's own text quotes a byte of the secret: name the file, never the content
+        _reject(f"k8s://{locator}: {secret_path} is not UTF-8.")
     return SecretStr(raw)
 
 
@@ -230,9 +265,9 @@ def validate_ref(ref: str) -> str:
     scheme, locator = parse_ref(ref)
     if scheme not in _BACKENDS:
         known = ", ".join(sorted(_BACKENDS))
-        _reject(f"unknown secret scheme {scheme!r} in {ref!r}. known schemes: {known}.")
+        _reject(f"unknown secret scheme in {_shape(ref)}. known schemes: {known}.")
     if scheme == "env" and not _ENV_VAR_NAME_RE.match(locator):
-        _reject(f"invalid env reference {ref!r}: {locator!r} is not a valid environment variable name.")
+        _reject(f"invalid env reference ({_shape(ref)}): its name is not a valid environment variable name.")
     return ref
 
 
@@ -251,5 +286,5 @@ def resolve_secret(ref: str) -> SecretStr:
         if scheme in _BACKENDS:
             raise _resolve_unimplemented(scheme)
         known = ", ".join(sorted(_BACKENDS))
-        _reject(f"unknown secret scheme {scheme!r} in {ref!r}. known schemes: {known}.")
+        _reject(f"unknown secret scheme in {_shape(ref)}. known schemes: {known}.")
     return backend(locator)

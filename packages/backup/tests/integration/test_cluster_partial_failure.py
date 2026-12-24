@@ -35,6 +35,8 @@ from threetears.core.testing.services import require_services, running_postgres
 
 from threetears.backup.cluster import ClusterBackup, ClusterBackupError
 from threetears.backup.config import BackupConfig
+from threetears.backup.gzip import gunzip_stream
+from threetears.object_store import EncryptedObjectStore
 from threetears.object_store.filesystem import FilesystemObjectStore
 
 _TOOLS_PRESENT = all(shutil.which(tool) for tool in ("pg_dump", "pg_dumpall"))
@@ -209,3 +211,67 @@ class TestOneSickDatabaseDoesNotCostTheClusterItsBackup:
 
         with pytest.raises(ClusterBackupError, match="no database dumps"):
             await backup.create_backup(admin_dsn)
+
+
+class TestARoleWithoutConnectOnTheMaintenanceDatabasesStillBacksUp:
+    """the globals dump connects to the dsn's own database, not to ``postgres`` or ``template1``.
+
+    pg_dumpall ignores the database named in ``--dbname`` and tries ``postgres``, then
+    ``template1``, unless ``--database`` names one. A backup role that may connect only to the
+    application database failed every set at its first step with "User does not have CONNECT
+    privilege" -- measured on Postgres 17.12 before the fix.
+    """
+
+    async def test_the_set_is_written_and_the_globals_hold_the_roles(
+        self, tmp_path_factory: pytest.TempPathFactory
+    ) -> None:
+        with running_postgres(PGVECTOR_IMAGE) as admin_dsn:
+            parsed = urlsplit(admin_dsn)
+            app = f"app_{uuid4().hex[:8]}"
+            role = f"backup_{uuid4().hex[:8]}"
+            conn = await asyncpg.connect(admin_dsn)
+            try:
+                await conn.execute(f'CREATE DATABASE "{app}"')
+                await conn.execute(f"CREATE ROLE \"{role}\" LOGIN CREATEDB PASSWORD 'backup-pw'")
+                await conn.execute(f'GRANT pg_read_all_data TO "{role}"')
+                await conn.execute(f'GRANT CONNECT ON DATABASE "{app}" TO "{role}"')
+                for maintenance in ("postgres", "template1"):
+                    await conn.execute(f"REVOKE CONNECT ON DATABASE {maintenance} FROM PUBLIC")
+                # whatever else the server image made (its own `test` database, say) is not this
+                # role's either: only `app` is connectable, so `app` is the whole of what it can dump.
+                others = await conn.fetch(
+                    "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> $1", app
+                )
+                for row in others:
+                    await conn.execute(f'REVOKE CONNECT ON DATABASE "{row["datname"]}" FROM PUBLIC')
+            finally:
+                await conn.close()
+
+            seeded = await asyncpg.connect(urlunsplit(parsed._replace(path=f"/{app}")))
+            try:
+                await seeded.execute("CREATE TABLE widgets (id int PRIMARY KEY)")
+                await seeded.execute("INSERT INTO widgets (id) VALUES (1), (2)")
+            finally:
+                await seeded.close()
+
+            host = parsed.netloc.rsplit("@", 1)[-1]
+            role_dsn = urlunsplit(parsed._replace(netloc=f"{role}:backup-pw@{host}", path=f"/{app}"))
+            config = BackupConfig(
+                passphrase=SecretStr("test-passphrase-not-a-real-one"),
+                prefix="itest",
+                encryption_work_factor=2**4,
+                excluded_databases=tuple(row["datname"] for row in others),
+            )
+            store = FilesystemObjectStore(str(tmp_path_factory.mktemp("sets")))
+            backup = ClusterBackup(config, store, asyncpg.connect)
+
+            manifest = await backup.create_backup(role_dsn)
+
+            assert manifest.is_complete, manifest.failed_databases
+            assert [d.database for d in manifest.databases] == [app]
+            assert set(manifest.excluded_databases) == {row["datname"] for row in others}
+            assert manifest.globals_key is not None
+            plain = EncryptedObjectStore(store, config.passphrase, scrypt_n=config.encryption_work_factor)
+            globals_sql = b"".join([chunk async for chunk in gunzip_stream(plain.open_read(manifest.globals_key))])
+            assert f"CREATE ROLE {role};".encode() in globals_sql
+            assert b"PASSWORD" not in globals_sql, "a backup must not become a credential store"
