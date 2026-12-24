@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import asyncio
 from decimal import Decimal
-from typing import Any
+from typing import Any, cast
 from uuid import UUID, uuid4
 
 import pytest
@@ -481,12 +481,17 @@ def _cost_at(caps: Any, *, input_tokens: int, output_tokens: int) -> Decimal:
     return cost_of_usage(caps, input_tokens=input_tokens, output_tokens=output_tokens)
 
 
+def _stamped(model: GenericFakeChatModel, model_id: str) -> RunnableBinding[Any, Any]:
+    """``model`` with the run metadata create_chat_model stamps on every call, naming ``model_id``."""
+    return cast("RunnableBinding[Any, Any]", model.with_config(metadata={MODEL_ID_METADATA_KEY: model_id}))
+
+
 async def test_an_accumulator_without_rates_prices_each_call_at_its_own_models_prices() -> None:
     (first, first_caps), (second, second_caps) = _priced_chat_models(2)
     accumulator = UsageAccumulator()
     fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE), _reply(usage=_USAGE)]))
-    await attach_callbacks(fake.with_config(metadata={MODEL_ID_METADATA_KEY: first}), accumulator).ainvoke("one")
-    await attach_callbacks(fake.with_config(metadata={MODEL_ID_METADATA_KEY: second}), accumulator).ainvoke("two")
+    await attach_callbacks(_stamped(fake, first), accumulator).ainvoke("one")
+    await attach_callbacks(_stamped(fake, second), accumulator).ainvoke("two")
 
     assert accumulator.cost_usd == _cost_at(first_caps, input_tokens=12, output_tokens=5) + _cost_at(
         second_caps, input_tokens=12, output_tokens=5
@@ -498,11 +503,11 @@ async def test_a_factory_built_model_names_its_model_to_the_accumulator() -> Non
     [(model_id, caps)] = _priced_chat_models(1)
     try:
         set_default_usage_tracker(_RecordingTracker())
-        built = create_chat_model(model_id, api_key="sk-test")
+        built: Any = create_chat_model(model_id, api_key="sk-test")
     finally:
         set_default_usage_tracker(None)
     # the factory's own binding config (its callbacks and metadata) around a model that answers offline
-    offline = type(built)(bound=GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)])), config=built.config)
+    offline: Any = type(built)(bound=GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)])), config=built.config)
     accumulator = UsageAccumulator()
 
     await attach_callbacks(offline, accumulator).ainvoke("hi")
@@ -527,7 +532,7 @@ async def test_one_unpriced_call_makes_the_total_unknown_not_short() -> None:
     [(model_id, _)] = _priced_chat_models(1)
     accumulator = UsageAccumulator()
     fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE), _reply(usage=_USAGE)]))
-    await attach_callbacks(fake.with_config(metadata={MODEL_ID_METADATA_KEY: model_id}), accumulator).ainvoke("one")
+    await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
     assert accumulator.cost_usd is not None
     await attach_callbacks(fake, accumulator).ainvoke("a call that names no model")
 
@@ -539,7 +544,7 @@ async def test_rates_given_win_over_the_models_prices() -> None:
     [(model_id, _)] = _priced_chat_models(1)
     accumulator = UsageAccumulator(cost_per_input_token=Decimal("1"), cost_per_output_token=Decimal("10"))
     fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)]))
-    await attach_callbacks(fake.with_config(metadata={MODEL_ID_METADATA_KEY: model_id}), accumulator).ainvoke("one")
+    await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
 
     assert accumulator.cost_usd == Decimal(12 + 50)
 
@@ -552,7 +557,7 @@ async def test_an_accumulator_without_rates_reads_a_price_override_registered_af
     try:
         register_capability_override(model_id, override)
         fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)]))
-        await attach_callbacks(fake.with_config(metadata={MODEL_ID_METADATA_KEY: model_id}), accumulator).ainvoke("x")
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("x")
     finally:
         if before is None:
             unregister_capability_override(model_id)
