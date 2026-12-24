@@ -38,7 +38,7 @@ import math
 import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from threetears.evals.analysis.cells import unread_arms
@@ -412,7 +412,7 @@ class TrialReading:
     :ivar outside_checks: The checks it failed that its aspect's declared pass leaves out; empty where none is declared.
     :ivar every_check: How it would have ended with every check held, where its aspect declares its pass checks; None
         where none are declared, when ``state`` is that.
-    :ivar outside_held: Whether it held each check that pass leaves out, by name, guardrails aside
+    :ivar outside_held: Each check that pass leaves out and whether it held it, by name, guardrails aside
         (:func:`~threetears.evals.kernel.scoring.outside_checks`).
     """
 
@@ -422,7 +422,7 @@ class TrialReading:
     no_criterion: bool = False
     outside_checks: tuple[TrialCheck, ...] = ()
     every_check: TrialState | None = None
-    outside_held: Mapping[str, bool] = field(default_factory=dict)
+    outside_held: tuple[tuple[str, bool], ...] = ()
 
 
 def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
@@ -445,7 +445,7 @@ def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
         every_check=(
             trial_verdict(result, replace(standard, pass_checks=frozenset())).state if standard.pass_checks else None
         ),
-        outside_held=outside_checks(result, standard),
+        outside_held=tuple(outside_checks(result, standard).items()),
     )
 
 
@@ -856,8 +856,8 @@ def _held_every_check(states: Sequence[TrialReading]) -> EveryCheckCount | None:
 
 def _outside_counts(states: Sequence[TrialReading]) -> list[OutsideCheckCount]:
     """How often an arm held each check its aspect's declared pass leaves out, by the check's name."""
-    graded = Counter(name for reading in states for name in reading.outside_held)
-    passed = Counter(name for reading in states for name, held in reading.outside_held.items() if held)
+    graded = Counter(name for reading in states for name, _ in reading.outside_held)
+    passed = Counter(name for reading in states for name, held in reading.outside_held if held)
     return [OutsideCheckCount(name=name, passed=passed[name], graded=graded[name]) for name in sorted(graded)]
 
 
