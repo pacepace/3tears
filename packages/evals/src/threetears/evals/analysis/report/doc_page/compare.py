@@ -367,6 +367,7 @@ def _unit_once(rows: Sequence[DocCompareRow]) -> tuple[list[DocCompareRow], str]
 def _without(drawn: DocRange | None, unit: str) -> DocRange | None:
     if drawn is None:
         return None
+    # prose-canary: allow — DocRange.text is the range code printed from two figures, not a model's
     return drawn.model_copy(update={"text": drawn.text.removesuffix(unit)})
 
 

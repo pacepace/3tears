@@ -27,6 +27,7 @@ from typing import Any
 
 from threetears.evals.quick.answer import Answer
 from threetears.evals.schema.hashing import canonical_digest
+from threetears.evals.schema.models import EvalRun
 
 #: Where a run carries what its arm ran and what graded it, on its ``host_payload``.
 RAN_KEY = "ran"
@@ -57,6 +58,16 @@ def log_record(outputs: Mapping[str, Sequence[Answer]], cases: Iterable[str], k:
         for case in cases
     }
     return {"logged": canonical_digest(graded)}
+
+
+def ran_payload(ran: Mapping[str, Any]) -> dict[str, Any]:
+    """What a run carries on its ``host_payload`` of what its arm ran and what graded it, under this module's key."""
+    return {RAN_KEY: dict(ran)}
+
+
+def ran_of(run: EvalRun) -> Any:
+    """What a stored run recorded of what it ran (:func:`ran_payload`); ``None`` for a run stored before runs did."""
+    return (run.host_payload or {}).get(RAN_KEY)
 
 
 def _code_digests(function: object) -> dict[str, str] | None:
@@ -235,11 +246,12 @@ def listed(words: Sequence[str]) -> str:
 
 __all__ = [
     "ITSELF",
-    "RAN_KEY",
     "asked_of",
     "listed",
     "log_record",
     "pieces_moved",
+    "ran_of",
+    "ran_payload",
     "record_of",
     "what_moved",
 ]
