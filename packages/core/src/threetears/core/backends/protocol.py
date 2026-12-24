@@ -1262,8 +1262,9 @@ class FilteredReadingStore(Protocol):
 
         In key order the read is paged as :meth:`DurableStore.scan` is, by the declared index the filter's equality
         conditions lead, so no statement reads more than the store's page; a filter with no condition reads every
-        row. With ``newest_by`` it is one statement: the rows ordered by that column, newest first, a row holding
-        no value last, rows of one value in key order.
+        row. With a ``limit`` and no ``newest_by`` the rows answered are the first the filter names in primary-key
+        order, on every store. With ``newest_by`` it is one statement: the rows ordered by that column, newest first,
+        a row holding no value last, rows of one value in key order.
 
         :param table: the table; its schema registered with the store
         :ptype table: str
@@ -1293,8 +1294,9 @@ class FilterDeletingStore(Protocol):
 
     For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
     The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose
-    tables hold a key index deletes as it reads by a filter: a page of the named rows' keys read, those rows deleted
-    by key, until none is left, so no statement of it reads or writes a whole table.
+    tables hold a key index reads the keys of every row the filters name first, a page a statement, then deletes
+    those rows by key, a page a statement, so no statement of it reads or writes a whole table and every filter
+    judges the rows as they were before the delete began.
     """
 
     async def delete_where(
@@ -1306,7 +1308,9 @@ class FilterDeletingStore(Protocol):
     ) -> int:
         """Delete every row of ``table`` that ``where`` names; return how many went.
 
-        Given several filters, a row any of them names goes, and is counted once. The delete is whole: on the
+        Given several filters, a row any of them names goes, and is counted once. Every filter judges the rows as
+        they were before the delete began: a membership in the table deleted from (a row whose parent is named)
+        reads its rows before any of them goes. The delete is whole: on the
         caller's transaction when ``conn`` is given, else in one of the store's own, so every filter's rows go or
         none does. A filter holding no condition is refused, never read as the whole table: that is
         :meth:`TruncatingStore.truncate`.

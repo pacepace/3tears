@@ -80,6 +80,7 @@ from threetears.core.backends.row_filter import (
     RowFilter,
     conditions,
     filters_to_delete,
+    keys_named,
     nearest_checked,
     projected,
     read_where,
@@ -3808,7 +3809,8 @@ class SqlL3Backend:
         """delete every row of ``table`` that ``where`` names; the rows deleted
         (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
 
-        A page of the named rows' keys is read and those rows deleted by key, until none is left, so every
+        The keys of every row the filters name are read first, a page a statement, so each filter judges the rows
+        as they were before the delete began; then those rows are deleted by key, a page a statement, so every
         statement is led by the key and bounded by a page. All of it runs in one transaction: the caller's, or one
         opened here.
 
@@ -3836,8 +3838,8 @@ class SqlL3Backend:
             return await self._delete_named(table, schema, filters, own)
 
     async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
-        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
-        until a filter names none.
+        """delete the rows ``filters`` name on ``conn``: every named row's key read first
+        (:func:`~threetears.core.backends.row_filter.keys_named`), then those rows deleted by key, a page a statement.
 
         :param table: the table
         :ptype table: str
@@ -3850,21 +3852,14 @@ class SqlL3Backend:
         :return: the rows deleted
         :rtype: int
         """
-        key = list(schema.pk_columns)
         cap = self.rows_per_statement
         page = max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1)
+        keys = await keys_named(self, table, schema.pk_columns, filters, conn)
         deleted = 0
-        for one in filters:
-            while True:
-                named = await self.fetch_where(table, one, columns=key, limit=page, conn=conn)
-                if not named:
-                    break
-                keys = [[row[column] for column in key] for row in named]
-                _, _, statements = await self._planned_delete(table, keys, max_rows=page)
-                for sql, args in statements:
-                    deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
-                if len(named) < page:
-                    break
+        for start in range(0, len(keys), page):
+            _, _, statements = await self._planned_delete(table, keys[start : start + page], max_rows=page)
+            for sql, args in statements:
+                deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
         return deleted
 
     async def _update_fenced(

@@ -106,6 +106,22 @@ class TestAPageInKeyOrder:
         )
         assert len(parameters) == 3
 
+    def test_a_none_among_the_values_names_the_null_and_is_never_bound(self) -> None:
+        """Flips if the None is bound into the array (BigQuery binds no array holding a null, and a set test over
+        one is never true for a value it does not hold) or is dropped from among."""
+        where = RowFilter(among={"kind": ["a", None]}, not_among={"n": [1, None]})
+        statement, parameters = where_statement(
+            _THINGS, _SCHEMAS.get, where, ["id", "tenant"], after=None, limit=5, newest_by=None
+        )
+        assert " WHERE (`kind` IN UNNEST(@p1) OR `kind` IS NULL) AND NOT (`n` IN UNNEST(@p2)) ORDER BY" in statement
+        assert _kinds(parameters) == [("p1", "ARRAY<STRING>", ["a"]), ("p2", "ARRAY<INT64>", [1])]
+        only_null = RowFilter(among={"kind": [None]}, not_among={"n": [None]})
+        statement, parameters = where_statement(
+            _THINGS, _SCHEMAS.get, only_null, ["id", "tenant"], after=None, limit=5, newest_by=None
+        )
+        assert " WHERE `kind` IS NULL AND `n` IS NOT NULL ORDER BY" in statement
+        assert parameters == []
+
     def test_sets_with_no_values(self) -> None:
         where = RowFilter(among={"n": []}, not_among={"kind": []}, like_any={"kind": []})
         statement, parameters = where_statement(
@@ -161,6 +177,18 @@ class TestADeleteByFilters:
             assert [parameter.name for parameter in write.parameters[:2]] == ["p1", "p2"]
             assert write.statements[0].count("@p") == len(write.parameters)
         assert _kinds(list(writes[0].parameters[:1])) == [("p1", "STRING", "0-0%")]
+
+    def test_a_membership_in_the_table_itself_past_the_first_statement_is_refused(self) -> None:
+        """Flips if a later statement's membership in the table is run over what the earlier statements left."""
+        many = [RowFilter(like_any={"kind": [f"{n}-{m}%" for m in range(100)]}) for n in range(120)]
+        own = RowFilter(within=[Membership("id", "things", "id", {"kind": "x"})])
+        with pytest.raises(ValueError, match="membership in 'things'"):
+            delete_where_writes(_THINGS, _SCHEMAS.get, [*many, own])
+        # first, it is in the first statement, which judges the rows as they were
+        assert len(delete_where_writes(_THINGS, _SCHEMAS.get, [own, *many])) > 1
+        # a membership in another table reads no row the delete changes
+        other = RowFilter(within=[Membership("id", "owners", "id", {"rank": "high"})])
+        assert len(delete_where_writes(_THINGS, _SCHEMAS.get, [*many, other])) > 1
 
 
 _POINTS = TableSchema(

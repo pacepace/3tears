@@ -14,6 +14,7 @@ failure of one of them, never a branch here.
 from __future__ import annotations
 
 from datetime import UTC, date, datetime, timedelta
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -24,6 +25,7 @@ from threetears.core.collections.schema_backed import (
     DATE_TYPE,
     DATETIMETZ_TYPE,
     INT_TYPE,
+    NUMERIC_TYPE,
     STRING_TYPE,
     VECTOR_TYPE,
     Column,
@@ -44,8 +46,15 @@ NOTES = TableSchema(
         Column("seen_at", DATETIMETZ_TYPE, nullable=True),
         Column("title", STRING_TYPE, nullable=True),
         Column("date_due", DATE_TYPE, nullable=True),
+        Column("amount", NUMERIC_TYPE, nullable=True, precision=12, scale=2),
     ],
-    indexes=(Index("flt_notes_region", "region", "id"),),
+    indexes=(
+        Index("flt_notes_region", "region", "id"),
+        # led by kind, then a column no row is without, then the key: a read pinning kind could page on it
+        Index("flt_notes_kind_region", "kind", "region", "id"),
+        # led by title, then a column a row may hold no value in: no read may page on it
+        Index("flt_notes_title_owner", "title", "owner_id", "id"),
+    ),
     l1_eviction=TEST_L1_TABLE,
 )
 OWNERS = TableSchema(
@@ -79,8 +88,20 @@ POINTS = TableSchema(
     l1_eviction=TEST_L1_TABLE,
 )
 
+#: a table whose rows name a parent in it: a delete by a membership in the table it deletes from
+NODES = TableSchema(
+    name="flt_nodes",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("kind", STRING_TYPE, nullable=True),
+        Column("parent_id", STRING_TYPE, nullable=True),
+    ],
+    l1_eviction=TEST_L1_TABLE,
+)
+
 #: every table the read and delete contracts write, registered by the ``store`` fixture over empty tables
-FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS, TALLIES)
+FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS, TALLIES, NODES)
 #: every table the nearest-vector contract writes: a store that claims it registers these too
 NEAREST_SCHEMAS: tuple[TableSchema, ...] = (POINTS, OWNERS)
 
@@ -98,9 +119,14 @@ def _note(key: str, **held: Any) -> dict[str, Any]:
         "seen_at": None,
         "title": None,
         "date_due": None,
+        "amount": None,
     }
     row.update(held)
     return row
+
+
+#: more rows than a statement of any store answers, so a read or delete of them is several pages
+_PAGES_OF_ROWS = 2500
 
 
 #: the rows every case reads, in key order
@@ -212,6 +238,18 @@ class FilteredReadContract(_HeldNotes):
     async def test_not_among_no_values_leaves_out_only_the_rows_holding_none(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(not_among={"kind": []})) == ["a", "b", "c", "d"]
 
+    async def test_among_none_reads_the_rows_holding_no_value_beside_those_holding_a_value_named(
+        self, notes: Any
+    ) -> None:
+        """Flips if a None among the values is dropped, or makes the filter match no row."""
+        assert await self._ids(notes, RowFilter(among={"kind": ["memo", None]})) == ["a", "b", "e"]
+        assert await self._ids(notes, RowFilter(among={"kind": [None]})) == ["e"]
+
+    async def test_not_among_none_leaves_out_the_values_and_the_rows_holding_none(self, notes: Any) -> None:
+        """Flips if a None among the values makes the filter match no row (NOT IN over a null is never true)."""
+        assert await self._ids(notes, RowFilter(not_among={"kind": ["memo", None]})) == ["c", "d"]
+        assert await self._ids(notes, RowFilter(not_among={"kind": [None]})) == ["a", "b", "c", "d"]
+
     async def test_not_null_reads_the_rows_holding_a_value(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(not_null=["score", "kind"])) == ["a", "b", "c"]
 
@@ -263,6 +301,44 @@ class FilteredReadContract(_HeldNotes):
     async def test_newest_first_reads_the_latest_rows_and_a_row_with_no_value_last(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(), newest_by="seen_at", limit=2) == ["e", "c"]
         assert await self._ids(notes, RowFilter(), newest_by="seen_at", limit=10) == ["e", "c", "b", "a", "d"]
+
+    async def test_a_limit_reads_the_first_rows_by_the_key_whatever_index_the_filter_leads(self, notes: Any) -> None:
+        """Flips if a limited read takes the first rows of the index its filter leads (here kind, then region),
+        which is not the key order every store answers by."""
+        await notes.upsert(NOTES.name, _note("f", kind="letter", region="south"))
+        await notes.upsert(NOTES.name, _note("g", kind="letter", region="north"))
+        assert await self._ids(notes, RowFilter(equals={"kind": "letter"}), limit=1) == ["f"]
+        assert await self._ids(notes, RowFilter(equals={"kind": "letter"}), limit=2) == ["f", "g"]
+
+    async def test_a_read_of_many_pages_keeps_every_row_an_index_column_holds_no_value_in(self, store: Any) -> None:
+        """Flips if a read pinning the lead of an index with a nullable column pages on that index: the cursor
+        past a row compares its null, which is never true, and every row after it is lost."""
+        rows = [
+            _note(f"k{n:04d}", title="bulk", owner_id=None if n % 5 < 3 else f"o{n % 7}") for n in range(_PAGES_OF_ROWS)
+        ]
+        await store.upsert_many(NOTES.name, rows, max_rows=500, max_bytes=5_000_000)
+        expected = [row["id"] for row in rows]
+        assert await self._ids(store, RowFilter(equals={"title": "bulk"})) == expected
+        scanned = await store.scan(NOTES.name, {"title": "bulk"})
+        assert sorted(row["id"] for row in scanned) == expected
+
+    async def test_newest_first_by_a_decimal_orders_by_its_value(self, notes: Any) -> None:
+        """Flips if a decimal is ordered by its text, which puts 9.00 above 100.00."""
+        for key, amount in (("m1", "9.00"), ("m2", "100.00"), ("m3", "10.50"), ("m4", "-2.00"), ("m5", "9.50")):
+            await notes.upsert(NOTES.name, _note(key, kind="money", amount=Decimal(amount)))
+        await notes.upsert(NOTES.name, _note("m6", kind="money"))
+        money = RowFilter(equals={"kind": "money"})
+        assert await self._ids(notes, money, newest_by="amount", limit=10) == ["m2", "m3", "m5", "m1", "m4", "m6"]
+        assert await self._ids(notes, money, newest_by="amount", limit=2) == ["m2", "m3"]
+
+    async def test_a_decimal_is_found_by_its_value_however_it_is_written(self, notes: Any) -> None:
+        """Flips if a decimal is compared as its text, so 9 never finds the row holding 9.00."""
+        await notes.upsert(NOTES.name, _note("m1", kind="money", amount=Decimal("9.00")))
+        await notes.upsert(NOTES.name, _note("m2", kind="money", amount=Decimal("10.50")))
+        assert await self._ids(notes, RowFilter(equals={"amount": Decimal("9")})) == ["m1"]
+        assert await self._ids(notes, RowFilter(among={"amount": [Decimal("10.5"), Decimal("7")]})) == ["m2"]
+        money = RowFilter(equals={"kind": "money"}, not_among={"amount": [Decimal("9.0")]})
+        assert await self._ids(notes, money) == ["m2"]
 
     async def test_newest_first_reads_rows_of_one_value_in_key_order(self, notes: Any) -> None:
         assert await self._ids(notes, RowFilter(), newest_by="region", limit=10) == ["d", "e", "a", "b", "c"]
@@ -393,6 +469,11 @@ class FilteredDeleteContract(_HeldNotes):
         assert await notes.delete_where(NOTES.name, RowFilter(not_among={"kind": []})) == 4
         assert await self._ids(notes, RowFilter()) == ["e"]
 
+    async def test_not_among_none_deletes_the_rows_holding_another_value(self, notes: Any) -> None:
+        """Flips if a None among the values makes the delete name no row."""
+        assert await notes.delete_where(NOTES.name, RowFilter(not_among={"kind": ["memo", None]})) == 2
+        assert await self._ids(notes, RowFilter()) == ["a", "b", "e"]
+
     async def test_a_filter_with_no_condition_is_refused_and_nothing_is_deleted(self, notes: Any) -> None:
         with pytest.raises(ValueError, match="truncate"):
             await notes.delete_where(NOTES.name, RowFilter())
@@ -431,6 +512,37 @@ class FilteredDeleteContract(_HeldNotes):
         async with notes.transaction() as conn:
             assert await notes.delete_where(TALLIES.name, named, conn=conn) == 2
         assert await self._tallies(notes, RowFilter()) == [("a", "sent"), ("b", "seen"), ("c", "sent")]
+
+    async def test_a_membership_in_the_table_deleted_from_judges_the_rows_before_the_delete(self, store: Any) -> None:
+        """Flips if the filters are run one after another over what the earlier ones left: the parents go first,
+        and the children their membership names are no longer named."""
+        nodes = [
+            {"id": "p1", "kind": "x", "parent_id": None},
+            {"id": "p2", "kind": "x", "parent_id": None},
+            {"id": "c1", "kind": "y", "parent_id": "p1"},
+            {"id": "c2", "kind": "y", "parent_id": "p2"},
+            {"id": "g1", "kind": "y", "parent_id": "c1"},
+            {"id": "q1", "kind": "y", "parent_id": None},
+        ]
+        await store.upsert_many(NODES.name, nodes, max_rows=100, max_bytes=1_000_000)
+        parents = RowFilter(equals={"kind": "x"})
+        children = RowFilter(within=[Membership("parent_id", NODES.name, "id", {"kind": "x"})])
+        assert await store.delete_where(NODES.name, [parents, children]) == 4
+        left = await store.fetch_where(NODES.name, RowFilter(), columns=["id"])
+        assert [row["id"] for row in left] == ["g1", "q1"]
+
+    async def test_a_membership_in_the_table_deleted_from_judges_every_page_before_the_delete(self, store: Any) -> None:
+        """Flips if a delete of many pages reads each page after the last was deleted: a row whose parent an
+        earlier page deleted is no longer named, though it was when the delete began."""
+        chain = [
+            {"id": f"n{n:04d}", "kind": "y", "parent_id": None if n == 0 else f"n{n - 1:04d}"}
+            for n in range(_PAGES_OF_ROWS)
+        ]
+        await store.upsert_many(NODES.name, chain, max_rows=500, max_bytes=5_000_000)
+        has_parent = RowFilter(within=[Membership("parent_id", NODES.name, "id")])
+        assert await store.delete_where(NODES.name, has_parent) == _PAGES_OF_ROWS - 1
+        left = await store.fetch_where(NODES.name, RowFilter(), columns=["id"])
+        assert [row["id"] for row in left] == ["n0000"]
 
     async def test_the_rows_of_the_keys_named_are_deleted(self, notes: Any) -> None:
         assert await notes.delete_where(NOTES.name, RowFilter(among={"id": ["c", "a", "zz"]})) == 2

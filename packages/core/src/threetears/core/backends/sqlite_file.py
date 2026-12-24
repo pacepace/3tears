@@ -23,8 +23,9 @@ refused (:class:`SqliteStoreFormatError`).
 
 **Tables.** :meth:`SqliteL3Backend.register_schema` (which a schema-backed collection calls when it is built)
 creates its table when the file has none, with the declared columns (``NOT NULL`` where the schema says so), the
-primary key and each ``server_default`` the store can spell (``now()``, a quoted literal, a number, ``true`` /
-``false``). A table already in the file must hold the declared columns under the same storage types; a declared column
+primary key and each ``server_default`` the store can spell (``now()``, ``NULL``, ``true`` / ``false``, or a quoted
+literal or number, read as Postgres reads it for the column's type and kept as the store keeps a value of that
+type). A table already in the file must hold the declared columns under the same storage types; a declared column
 it lacks is added when it is nullable or has a constant default (an additive migration, the one kind applied here;
 SQLite adds no column defaulted to ``now()``, so such a column is refused as a change to migrate), and anything else -- a column dropped, a type changed -- is refused with the difference named, rather than
 misreading stored rows. The schema's unique indexes (a partial one's ``WHERE`` included) and unique constraints are
@@ -38,7 +39,10 @@ event loop waits on the table change. Build the collections at startup, before a
 text) and a ``TIMESTAMPTZ`` (its UTC instant to the microsecond, :func:`~threetears.core.cache.base.stored_instant`,
 which sorts and compares as the instant) are stored as text under a declared type the reader converts back from,
 as is a calendar date (its ISO text, which sorts as the date); a boolean as ``0`` / ``1``; a float as ``REAL``; ints
-and bytes as themselves. Reads answer the Python types the Postgres store answers.
+and bytes as themselves. Reads answer the Python types the Postgres store answers. A ``NUMERIC`` column is declared
+with the store's decimal collation (:func:`_decimal_order`), so every comparison and order of it -- a filter, a
+newest-first read, ``min``/``max``, its key and unique indexes -- is by its exact value, as on Postgres; a stored
+table whose ``NUMERIC`` column lacks it (one created before it) is refused as a change to migrate.
 
 **Errors.** A statement the file's constraints refuse raises the ``asyncpg`` exception Postgres raises for it
 (``asyncpg.UniqueViolationError`` for a key already held, ``NotNullViolationError`` ...), so a caller's
@@ -67,6 +71,7 @@ import asyncio
 import contextlib
 import fcntl
 import json
+import math
 import os
 import re
 import sqlite3
@@ -74,7 +79,7 @@ import threading
 import uuid
 from collections.abc import AsyncIterator, Callable, Mapping, Sequence
 from datetime import date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Final, TypeVar
@@ -82,7 +87,7 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.backends import schema_sql
-from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, read_where
+from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, keys_named, read_where
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.base import stored_instant
 from threetears.core.declared import whole_read
@@ -196,6 +201,36 @@ def _instant(raw: bytes) -> datetime:
     return datetime.fromisoformat(raw.decode())
 
 
+#: the collation every ``NUMERIC`` column is declared with: its decimal text compared as the number it is
+_DECIMAL_COLLATION: Final = "tt3_decimal"
+
+
+def _decimal_order(left: str, right: str) -> int:
+    """how two ``NUMERIC`` values, kept as decimal text, compare: as Postgres compares the numbers, exactly.
+
+    WHY a collation: text order puts ``'9.00'`` above ``'100.00'``, and text equality keeps ``'9'`` from
+    ``'9.00'``. Declared on the column, it is what every ``ORDER BY``, comparison, ``IN``, ``min``/``max`` and key
+    or unique index of the column uses, with no statement written for it. Exact: ``Decimal``, never a float, which
+    would make two distinct values of more than 15 digits equal. A ``NaN`` is above every number and equals itself,
+    as in Postgres.
+
+    :param left: one value's text
+    :ptype left: str
+    :param right: the other's
+    :ptype right: str
+    :return: negative, zero or positive as ``left`` is below, equal to or above ``right``
+    :rtype: int
+    """
+    try:
+        first, second = Decimal(left), Decimal(right)
+    except InvalidOperation:
+        # text no write of this store keeps in the column: ordered as text, so the order is still total
+        return (left > right) - (left < right)
+    if first.is_nan() or second.is_nan():
+        return int(first.is_nan()) - int(second.is_nan())
+    return (first > second) - (first < second)
+
+
 sqlite3.register_converter("tt3_uuid", lambda raw: uuid.UUID(raw.decode()))
 sqlite3.register_converter("tt3_instant", _instant)
 sqlite3.register_converter("tt3_json", lambda raw: json.loads(raw.decode()))
@@ -212,7 +247,6 @@ _PLACEHOLDER: Final = re.compile(r"\$(\d+)")
 _CAST: Final = re.compile(r"::\s*[A-Za-z_][A-Za-z0-9_.]*(?:\s*\[\])?")
 _VERB: Final = re.compile(r"^\s*(\w+)")
 _NOW_TEXT: Final = "(strftime('%Y-%m-%dT%H:%M:%f', 'now') || '000+00:00')"
-_LITERAL_DEFAULT: Final = re.compile(r"^\s*('(?:[^']|'')*'|-?\d+(?:\.\d+)?)\s*(?:::\s*[A-Za-z_][A-Za-z0-9_.]*)?\s*$")
 
 
 #: SQLite's integrity refusals, by the words its message starts with, and the SQLSTATE Postgres raises for each; any
@@ -372,16 +406,88 @@ def _default_sql(column: Column) -> str | None:
     if expr is None:
         return None
     lowered = expr.strip().lower()
+    if lowered == "null":
+        return "NULL"
     if lowered in ("now()", "current_timestamp", "clock_timestamp()", "transaction_timestamp()"):
         return _NOW_TEXT
     if lowered in ("true", "false"):
         return "1" if lowered == "true" else "0"
-    matched = _LITERAL_DEFAULT.match(expr)
-    if matched is not None:
-        return matched.group(1)
-    raise SqliteStoreFormatError(
-        f"column {column.name!r}: the SQLite store cannot spell its server_default {expr!r}; supply the value",
-    )
+    literal = schema_sql.default_literal(expr)
+    if literal is None:
+        raise SqliteStoreFormatError(
+            f"column {column.name!r}: the SQLite store cannot spell its server_default {expr!r}; supply the value",
+        )
+    # the constant as Postgres reads it for the column, then as a write of it is kept here: the file holds its
+    # own form of a value (an instant's UTC text, a uuid's canonical text, a boolean as 0 / 1, a list as JSON), and
+    # the default must be that form, or a row it fills reads back wrong, or not at all
+    try:
+        value = schema_sql.default_value(column, literal)
+        kept = (
+            json.dumps(value, default=json_default)
+            if column.column_type == "jsonb"
+            else _bound(schema_sql.normalize_write_value(column, value))
+        )
+        return _sql_literal(kept)
+    except (ValueError, TypeError) as exc:
+        raise SqliteStoreFormatError(
+            f"column {column.name!r}: its server_default {expr!r} is no {column.column_type} value: {exc}",
+        ) from exc
+
+
+def _sql_literal(value: Any) -> str:
+    """a value as this store keeps it (:func:`_bound`), written as an SQLite literal.
+
+    :param value: the value: text, a whole number, a float or bytes
+    :ptype value: Any
+    :return: the literal
+    :rtype: str
+    :raises ValueError: for a float that is not finite, which SQLite writes no literal of
+    """
+    if isinstance(value, bytes):
+        return f"X'{value.hex()}'"
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError(f"{value!r} has no SQLite literal")
+    if isinstance(value, (int, float)):
+        return repr(value)
+    text = str(value).replace("'", "''")
+    return f"'{text}'"
+
+
+def _column_sql(column: Column, *, required: bool) -> str:
+    """``column``'s definition in a ``CREATE TABLE`` or ``ADD COLUMN``: its declared type, a ``NUMERIC``'s collation,
+    ``NOT NULL`` unless it is nullable, its default.
+
+    :param column: the column
+    :ptype column: Column
+    :param required: whether it is ``NOT NULL`` however declared (a key column)
+    :ptype required: bool
+    :return: the definition
+    :rtype: str
+    :raises SqliteStoreFormatError: when its default is one this store cannot spell
+    """
+    default = _default_sql(column)
+    collate = f" COLLATE {_DECIMAL_COLLATION}" if column.column_type == "numeric" else ""
+    null = " NOT NULL" if required or not column.nullable else ""
+    return f'"{column.name}" {_decl_for(column)}{collate}{null}' + ("" if default is None else f" DEFAULT {default}")
+
+
+def _uncollated(table_sql: str, schema: TableSchema) -> list[str]:
+    """the ``NUMERIC`` columns a stored table declares without the decimal collation, so it compares them as text.
+
+    :param table_sql: the table's ``CREATE TABLE`` as the file keeps it (``sqlite_master.sql``, which an ``ADD
+        COLUMN`` extends)
+    :ptype table_sql: str
+    :param schema: its declared schema
+    :ptype schema: TableSchema
+    :return: the columns' names
+    :rtype: list[str]
+    """
+    return [
+        column.name
+        for column in schema.columns
+        if column.column_type == "numeric"
+        and f'"{column.name}" {_DECIMAL_DECL} COLLATE {_DECIMAL_COLLATION}' not in table_sql
+    ]
 
 
 def _tag(sql: str, rows: int) -> str:
@@ -666,6 +772,8 @@ class SqliteL3Backend:
         )
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=FULL")
+        # every connection: a statement over a NUMERIC column fails on one that does not know its collation
+        conn.create_collation(_DECIMAL_COLLATION, _decimal_order)
         return conn
 
     def _check_format(self, conn: sqlite3.Connection) -> None:
@@ -867,7 +975,11 @@ class SqliteL3Backend:
         try:
             stored = {row[1]: row[2] for row in ddl.execute(f'PRAGMA table_info("{table}")').fetchall()}
             created = not stored
-            statements = [self._create_table_sql(table, schema)] if created else self._additions(table, schema, stored)
+            if created:
+                statements = [self._create_table_sql(table, schema)]
+            else:
+                kept = ddl.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (table,))
+                statements = self._additions(table, schema, stored, kept.fetchone()[0])
             indexed = {
                 row[0]
                 for row in ddl.execute(
@@ -890,18 +1002,12 @@ class SqliteL3Backend:
         self._schemas = MappingProxyType({**self._schemas, table: schema})
 
     def _create_table_sql(self, table: str, schema: TableSchema) -> str:
-        parts = []
-        for column in schema.columns:
-            default = _default_sql(column)
-            null = " NOT NULL" if column.name in schema.pk_columns or not column.nullable else ""
-            parts.append(
-                f'"{column.name}" {_decl_for(column)}{null}' + ("" if default is None else f" DEFAULT {default}")
-            )
+        parts = [_column_sql(column, required=column.name in schema.pk_columns) for column in schema.columns]
         keys = ", ".join(f'"{name}"' for name in schema.pk_columns)
         parts.append(f"PRIMARY KEY ({keys})")
         return f'CREATE TABLE "{table}" ({", ".join(parts)})'
 
-    def _additions(self, table: str, schema: TableSchema, stored: Mapping[str, str]) -> list[str]:
+    def _additions(self, table: str, schema: TableSchema, stored: Mapping[str, str], table_sql: str) -> list[str]:
         """the statements that add the declared columns ``table`` lacks.
 
         :param table: the table
@@ -910,16 +1016,22 @@ class SqliteL3Backend:
         :ptype schema: TableSchema
         :param stored: the columns the file holds, by name, with their declared types
         :ptype stored: Mapping[str, str]
+        :param table_sql: the table's ``CREATE TABLE`` as the file keeps it
+        :ptype table_sql: str
         :return: the statements (none when nothing is added)
         :rtype: list[str]
         :raises SqliteStoreFormatError: when the stored table holds a column the schema does not, under another
-            type, or lacks one that can be neither null nor given a constant default
+            type or (a ``NUMERIC``) without the decimal collation, or lacks one that can be neither null nor given a
+            constant default
         """
         declared = {column.name: column for column in schema.columns}
         dropped = sorted(set(stored) - set(declared))
         changed = sorted(
             name for name, column in declared.items() if name in stored and stored[name] != _decl_for(column)
         )
+        # a NUMERIC column stored without its collation compares and orders as text; SQLite cannot change a
+        # column's collation in place (the table is rebuilt), so it is a change to migrate
+        changed += sorted(name for name in _uncollated(table_sql, schema) if name in stored and name not in changed)
         added = [column for name, column in declared.items() if name not in stored]
         unaddable = [c.name for c in added if not (c.nullable or c.server_default is not None)]
         # SQLite adds a column with a constant default only: an expression (now()) would mean rebuilding the table
@@ -928,7 +1040,8 @@ class SqliteL3Backend:
         if dropped or changed or unaddable:
             raise SqliteStoreFormatError(
                 f"the SQLite store {self._path} holds table {table!r} in another shape than declared: "
-                f"columns it holds and the schema does not: {dropped}; columns whose type changed: {changed}; "
+                f"columns it holds and the schema does not: {dropped}; columns whose type changed (or NUMERIC columns "
+                f"stored without the {_DECIMAL_COLLATION} collation, compared as text): {changed}; "
                 f"new columns that are neither nullable nor defaulted to a constant (SQLite adds no column defaulted to "
                 f"now()): {unaddable}. Migrate the file",
             )
@@ -937,15 +1050,7 @@ class SqliteL3Backend:
                 "SQLite L3 store: adding a declared column",
                 extra={"extra_data": {"path": str(self._path), "table": table, "column": column.name}},
             )
-        statements = []
-        for column in added:
-            default = _default_sql(column)
-            null = "" if column.nullable else " NOT NULL"
-            statements.append(
-                f'ALTER TABLE "{table}" ADD COLUMN "{column.name}" {_decl_for(column)}{null}'
-                + ("" if default is None else f" DEFAULT {default}")
-            )
-        return statements
+        return [f'ALTER TABLE "{table}" ADD COLUMN {_column_sql(column, required=False)}' for column in added]
 
     def _schema(self, table: str) -> TableSchema:
         schema = self._schemas.get(table)
@@ -1094,8 +1199,9 @@ class SqliteL3Backend:
         """delete every row of ``table`` that ``where`` names; the rows deleted
         (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
 
-        A page of the named rows' keys is read and those rows deleted by key, until none is left. All of it runs in
-        one transaction: the caller's, or one of the store's own.
+        The keys of every row the filters name are read first, so each filter judges the rows as they were before
+        the delete began; then those rows are deleted by key, a page at a time. All of it runs in one transaction:
+        the caller's, or one of the store's own.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -1117,8 +1223,8 @@ class SqliteL3Backend:
             return await self._delete_named(table, schema, filters, own)
 
     async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
-        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
-        until a filter names none.
+        """delete the rows ``filters`` name on ``conn``: every named row's key read first
+        (:func:`~threetears.core.backends.row_filter.keys_named`), then those rows deleted by key, a page at a time.
 
         :param table: the table
         :ptype table: str
@@ -1133,16 +1239,14 @@ class SqliteL3Backend:
         """
         key = [schema.column(name) for name in schema.pk_columns]
         sql = schema_sql.build_delete_sql(schema)
+        named = await keys_named(self, table, schema.pk_columns, filters, conn)
         deleted = 0
-        for one in filters:
-            while True:
-                named = await self.fetch_where(table, one, columns=schema.pk_columns, limit=_SCAN_PAGE_ROWS, conn=conn)
-                if not named:
-                    break
-                keys = [[schema_sql.normalize_write_value(column, row[column.name]) for column in key] for row in named]
-                deleted += await self._write(_delete_each(sql, keys), conn)
-                if len(named) < _SCAN_PAGE_ROWS:
-                    break
+        for start in range(0, len(named), _SCAN_PAGE_ROWS):
+            keys = [
+                [schema_sql.normalize_write_value(column, value) for column, value in zip(key, held, strict=True)]
+                for held in named[start : start + _SCAN_PAGE_ROWS]
+            ]
+            deleted += await self._write(_delete_each(sql, keys), conn)
         return deleted
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
@@ -1254,7 +1358,7 @@ def _unique_indexes(table: str, schema: TableSchema) -> list[tuple[str, str]]:
         if not index.unique:
             continue
         keys = ", ".join(
-            f'ifnull("{name}", {_NULL_KEY})' if index.nulls_not_distinct else f'"{name}"' for name in index.columns
+            _null_keyed(schema, name) if index.nulls_not_distinct else f'"{name}"' for name in index.columns
         )
         where = "" if index.where is None else f" WHERE {_sqlite_statement(index.where)}"
         made.append((index.name, f'CREATE UNIQUE INDEX "{index.name}" ON "{table}" ({keys}){where}'))
@@ -1262,6 +1366,21 @@ def _unique_indexes(table: str, schema: TableSchema) -> list[tuple[str, str]]:
         keys = ", ".join(f'"{name}"' for name in constraint.columns)
         made.append((constraint.name, f'CREATE UNIQUE INDEX "{constraint.name}" ON "{table}" ({keys})'))
     return made
+
+
+def _null_keyed(schema: TableSchema, name: str) -> str:
+    """a ``nulls_not_distinct`` index's key of the column ``name``: a NULL as :data:`_NULL_KEY`, a ``NUMERIC`` under
+    its collation, which an expression does not carry from its column.
+
+    :param schema: the table's schema
+    :ptype schema: TableSchema
+    :param name: the column
+    :ptype name: str
+    :return: the index key
+    :rtype: str
+    """
+    collate = f" COLLATE {_DECIMAL_COLLATION}" if schema.column(name).column_type == "numeric" else ""
+    return f'ifnull("{name}", {_NULL_KEY}){collate}'
 
 
 def _apply_ddl(

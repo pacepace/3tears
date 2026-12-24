@@ -22,9 +22,10 @@ from __future__ import annotations
 import base64
 import json
 import math
+import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, date, datetime
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
 from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
 from uuid import UUID
 
@@ -90,6 +91,8 @@ __all__ = [
     "decode_jsonb",
     "decode_l2_value",
     "decode_vector",
+    "default_literal",
+    "default_value",
     "encode_jsonb",
     "encode_vector",
     "insert_columns_for_data",
@@ -102,6 +105,7 @@ __all__ = [
     "normalize_write_value",
     "ordered_upsert_columns",
     "pull_value",
+    "read_string_list",
     "render_param",
     "sql_cast",
     "transport_param",
@@ -584,6 +588,109 @@ def json_default(obj: object) -> Any:
     return result
 
 
+def read_string_list(value: Any) -> list[str]:
+    """a string-list column's value as every tier reads it: its list, or the empty list for a row holding none.
+
+    WHY the empty list: BigQuery stores no null array, so it is the one answer every store can give. The one rule
+    for each place a row is read or kept: a store's read (:func:`normalize_read_value`), an L2 payload
+    (:func:`decode_l2_value`), and a row a write keeps in L1 (``SchemaBackedCollection``), so a process that saved
+    a row reads it as every other does.
+
+    :param value: the list held, or None
+    :ptype value: Any
+    :return: the list, a new one
+    :rtype: list[str]
+    """
+    return [] if value is None else list(value)
+
+
+#: a constant ``server_default`` as Postgres writes it: a quoted literal or a number, with an optional cast
+_LITERAL_DEFAULT: Final = re.compile(
+    r"\s*(?:'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?))\s*(?:::\s*[A-Za-z_][A-Za-z0-9_. ]*(?:\(\s*\d+(?:\s*,\s*\d+)?\s*\))?"
+    r"(?:\s*\[\s*\])?)?\s*"
+)
+#: the empty array as Postgres writes it with a constructor (``ARRAY[]::text[]``)
+_EMPTY_ARRAY_DEFAULT: Final = re.compile(
+    r"\s*ARRAY\s*\[\s*\]\s*::\s*[A-Za-z_][A-Za-z0-9_. ]*\s*\[\s*\]\s*", re.IGNORECASE
+)
+#: the texts Postgres reads as a boolean
+_BOOLEAN_TEXTS: Final[Mapping[str, bool]] = {
+    **dict.fromkeys(("t", "true", "y", "yes", "on", "1"), True),
+    **dict.fromkeys(("f", "false", "n", "no", "off", "0"), False),
+}
+
+
+def default_literal(expression: str) -> str | None:
+    """the constant a ``server_default`` names, as text: a quoted literal unquoted, a number as written; None when
+    the default is an expression of another kind (``now()``, ``gen_random_uuid()``, ``nextval(...)``).
+
+    The empty array a constructor writes (``ARRAY[]::text[]``) is its literal text, ``{}``.
+
+    :param expression: the default, a Postgres expression
+    :ptype expression: str
+    :return: the constant's text, or None
+    :rtype: str | None
+    """
+    if _EMPTY_ARRAY_DEFAULT.fullmatch(expression) is not None:
+        return "{}"
+    matched = _LITERAL_DEFAULT.fullmatch(expression)
+    if matched is None:
+        return None
+    quoted, number = matched.group(1), matched.group(2)
+    return number if quoted is None else quoted.replace("''", "'")
+
+
+def default_value(column: Column, text: str) -> Any:
+    """the value of ``column``'s type that a constant default's text (:func:`default_literal`) names, as Postgres
+    reads that text for the column.
+
+    A store that keeps a value in its own form spells the default from this value, through the store's own write
+    of it, so a row the default fills reads back as one written with the value. A string list takes only the
+    empty list: every store answers it for a row holding none, and a non-empty array has no default every store
+    keeps (BigQuery keeps none on an array).
+
+    :param column: the column
+    :ptype column: Column
+    :param text: the constant's text
+    :ptype text: str
+    :return: the value
+    :rtype: Any
+    :raises ValueError: when the text is no value of the column's type, or a string list's is not the empty one
+    """
+    kind = column.column_type
+    try:
+        if kind == _STRING_LIST_TYPE:
+            if text.strip() != "{}":
+                raise ValueError("a string-list column's default can only be the empty list, '{}'")
+            result: Any = []
+        elif kind == _DATE_TYPE:
+            result = date.fromisoformat(text.strip())
+        elif kind == _DATETIMETZ_TYPE:
+            parsed = datetime.fromisoformat(text.strip())
+            result = parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=UTC)
+        elif kind == _UUID_TYPE:
+            result = UUID(text.strip())
+        elif kind == _BOOL_TYPE:
+            result = _BOOLEAN_TEXTS[text.strip().lower()]
+        elif kind == _NUMERIC_TYPE:
+            result = Decimal(text.strip())
+        elif kind in (_INT_TYPE, _BIGINT_TYPE):
+            result = int(text.strip())
+        elif kind == _FLOAT_TYPE:
+            result = float(text.strip())
+        elif kind in (_JSONB_TYPE, _VECTOR_TYPE):
+            result = json.loads(text)
+        elif kind == _BYTES_TYPE:
+            if not text.startswith("\\x"):
+                raise ValueError("a bytes default is written in hex, '\\x...'")
+            result = bytes.fromhex(text[2:])
+        else:
+            result = text
+    except (KeyError, InvalidOperation, json.JSONDecodeError) as exc:
+        raise ValueError(f"{text!r} is no {kind} value") from exc
+    return result
+
+
 def decode_l2_value(column: Column, value: Any) -> Any:
     """decode a single field from the L2 JSON payload back to native type.
 
@@ -595,8 +702,7 @@ def decode_l2_value(column: Column, value: Any) -> Any:
     :rtype: Any
     """
     if column.column_type == _STRING_LIST_TYPE:
-        # no list reads as the empty one, as every store answers it (normalize_read_value)
-        result: Any = [] if value is None else list(value)
+        result: Any = read_string_list(value)
     elif value is None:
         result = None
     elif column.column_type == _UUID_TYPE and isinstance(value, str):
@@ -682,9 +788,7 @@ def normalize_read_value(column: Column, value: Any) -> Any:
     :rtype: Any
     """
     if column.column_type == _STRING_LIST_TYPE:
-        # no list reads as the empty one: BigQuery stores no null array, so the empty list is the one answer
-        # every store can give for a row that holds none
-        result: Any = [] if value is None else list(value)
+        result: Any = read_string_list(value)
     elif value is None:
         result = None
     elif column.column_type == _UUID_TYPE:
