@@ -67,6 +67,10 @@ fixes each, and rebuilds a written report's first screen around the decision.
   same tool breaking twice ends it (#1635). An id only code printed is logged and noted for the operator, and no longer
   refuses a paid report (#1632).
 - A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
+- A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
+  a control's does; the setting compared is no longer printed as a caveat on its own comparison, and one that moved with
+  another names the arms it moved on. "The pick is the best of several candidates" prints only where a report recommends
+  one or leans to one, and only there must a report list it.
 
 ### evals: a report is not made a draft by its editor's change of mind (#1675)
 
