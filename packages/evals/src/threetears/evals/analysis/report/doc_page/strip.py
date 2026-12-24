@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
-from threetears.evals.analysis.report.cost_unit import MoneyRuler, month_dollars, per_one
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
     COST_ABOUT,
@@ -248,7 +248,7 @@ def switching_costs(
     ruler, monthly = forms.money_ruler_of(levels, per=1000), None
     if volume is not None:
         thousands = float(volume) / 1000.0
-        months = {arm: [month_dollars(gap * thousands) for gap in held] for arm, held in gaps.items()}
+        months = {arm: [gap * thousands for gap in held] for arm, held in gaps.items()}
         monthly = forms.money_ruler_of([gap for held in months.values() for gap in held], per=0)
     several = len(gaps) > 1
     lines, month = [], ""

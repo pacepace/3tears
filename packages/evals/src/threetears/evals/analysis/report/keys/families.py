@@ -831,7 +831,7 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         _Word("cost_per_month"),
         _keyed("<arm>", costs_per_thousand),
-        what="an arm's cost per month at the declared monthly volume, an estimate, so two significant figures from $100: "
+        what="an arm's cost per month at the declared monthly volume, an estimate: "
         "write `about` before it; from the least to the most over the aspects where "
         "several hold a cost, since the volume is the whole campaign's: a range, never a sum",
         resolve=_cost_per_month,

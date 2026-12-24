@@ -29,7 +29,7 @@ import pytest
 from packages.evals.tests.analyst_support import KAIRO, budget_inputs, fixture_inputs, fixture_snapshots
 from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.snapshot import frozen_input
-from threetears.evals.analysis.report.cost_unit import month_dollars, per_count
+from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.kernel.numbers import spell_multiple
 from threetears.evals.analysis.report.forms import PageForms
@@ -99,7 +99,7 @@ def test_two_arms_costs_apart_read_the_pages_own_costs(name: str) -> None:
                 resolve(f"{key}.monthly", held)
         else:
             monthly = resolve(f"{key}.monthly", held)
-            assert monthly.value == pytest.approx(month_dollars((costs[first] - costs[second]) * float(volume) / 1000))
+            assert monthly.value == pytest.approx((costs[first] - costs[second]) * float(volume) / 1000)
         if costs[second]:
             assert resolve(f"{key}.multiple", held).value == pytest.approx(costs[first] / costs[second])
         else:

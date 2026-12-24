@@ -24,7 +24,6 @@ from threetears.evals import Answer, Eval
 from threetears.evals.actions import MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.analyst.price import price_tradeoff
 from threetears.evals.analysis.errors import UnstatedFigure
-from threetears.evals.analysis.report.cost_unit import month_dollars
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import ReportInput
@@ -100,12 +99,12 @@ async def test_a_volume_stated_after_the_results_reaches_every_monthly_figure() 
 
 @pytest.mark.parametrize(
     ("a_month", "reads"),
-    [(1208.0, "$1,200"), (4576.23, "$4,600"), (994.5, "$990"), (137.0, "$140"), (99.996, "$100"), (36.146, "$36.15")],
+    [(1208.0, "$1,208"), (4576.23, "$4,576"), (994.5, "$995"), (99.996, "$100"), (36.146, "$36.15")],
 )
-def test_a_months_money_keeps_what_its_volume_supports(a_month: float, reads: str) -> None:
-    """The volume is somebody's estimate, so from $100 a month's cost keeps two significant figures; under it, cents."""
-    assert spell_dollars(month_dollars(a_month)) == reads
-    assert spell_dollars(month_dollars(-a_month)) == f"-{reads}"
+def test_a_months_money_reads_by_the_one_money_rule(a_month: float, reads: str) -> None:
+    """The owner's rule (2026-12-24), a month's cost included: whole dollars from $100, cents under it."""
+    assert spell_dollars(a_month) == reads
+    assert spell_dollars(-a_month) == f"-{reads}"
 
 
 async def test_a_campaign_stating_no_volume_states_no_monthly_figure() -> None:

@@ -13,7 +13,7 @@ from typing import Literal
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, cost_measures, costs_per_thousand
 from threetears.evals.analysis.cell_mean import CellMeanInterval, NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report.cost_unit import month_dollars, per_noun
+from threetears.evals.analysis.report.cost_unit import per_noun
 from threetears.evals.analysis.report.keys.counts import _spelled_cell
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure, Scale, _count
 from threetears.evals.analysis.report.keys.names import _measure_reader_name
@@ -586,7 +586,7 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
     money: Scale = "usd" if monthly else "usd_per_1k"
 
     def stated(amount: float) -> float:
-        return month_dollars(amount * factor) if monthly else amount
+        return amount * factor if monthly else amount
 
     # Money read off a slice's own cost measure is per what that measure counts, not the page's cost basis.
     per = per_noun(report_input.measures[basis.cost_key]) if basis.cost_key and not monthly else ""
@@ -722,8 +722,8 @@ def _a_month(path: str, amounts: Sequence[float], *, change: bool = False) -> Fi
     """A month's money read on each aspect: from the least to the most, one figure where one aspect holds one. Never a
     sum, since the volume is the whole campaign's and is not split over them."""
     if len(amounts) == 1:
-        return Figure(path=path, kind="number", value=month_dollars(amounts[0]), scale="usd", change=change)
-    ends = (month_dollars(min(amounts)), month_dollars(max(amounts)))
+        return Figure(path=path, kind="number", value=amounts[0], scale="usd", change=change)
+    ends = (min(amounts), max(amounts))
     return Figure(path=path, kind="interval", value=ends, scale="usd", change=change)
 
 
