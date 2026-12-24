@@ -559,6 +559,7 @@ class CampaignCreateParams(EvalBaseModel):
     aspects_from: Annotated[list[str | dict[str, str]], CampaignDefinition.model_fields["aspects_from"]] = Field(
         default_factory=list
     )
+    volume_per_month: Annotated[float | None, CampaignDefinition.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignDefinition.model_fields["exploratory"]] = False
 
 
@@ -583,6 +584,7 @@ class CampaignUpdateParams(EvalBaseModel):
     short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["short_names"]] = None
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
+    volume_per_month: Annotated[float | None, CampaignChanges.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
     control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
         None
@@ -2827,14 +2829,14 @@ def _engine_actions() -> tuple[Action, ...]:
             example={"campaign_id": campaign_id, "question": "Is model-b as accurate as model-a, and cheaper?"},
             detail=(
                 "Changes only what it is sent: name, description, question, aspects (replacing them whole, holding "
-                "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
+                "no runs), floors, short_names (what a page prints for each aspect), arm_short_names (for each named arm) and volume_per_month. A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
                 "design is refused. On an exploratory campaign, campaign_arms names its arms, replacing them whole, "
                 "at any time (labels, short names, one reference, no control); refused on a declared one. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
                 "frozen: question, aspects and floors are refused in any form, and so is re-pointing or clearing a "
-                "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "
+                "control, which may be named once while none is; name, description, short_names, arm_short_names and volume_per_month stay editable, and an "
                 "amended declaration is a new campaign (campaign_create, adopting the aspects it keeps). Runs join "
                 "and leave through campaign_runs_add and campaign_runs_remove."
             ),

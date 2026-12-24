@@ -21,6 +21,7 @@ from threetears.evals.analysis.report.keys.reads import (
     _cell_spelling,
     _one_stratum,
     _scale_of,
+    aspect_costs_per_thousand,
     cost_basis,
 )
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -471,6 +472,24 @@ def _gain_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     return [arm for arm in costs_per_thousand(report_input) if arm != prior[0]]
 
 
+def _aspect_costs(report_input: ReportInput) -> list[dict[str, float]]:
+    """Each arm's cost per 1,000, by arm, on every aspect that holds one; the page's own cost alone where fewer than
+    two do."""
+    held = [costs for aspect in report_input.aspects if (costs := aspect_costs_per_thousand(report_input, aspect.id))]
+    return held if len(held) > 1 else [costs_per_thousand(report_input)]
+
+
+def priced_by_month(report_input: ReportInput) -> bool:
+    """Whether a price per point is stated a month: a volume is declared and one aspect holds the costs. The volume is
+    the whole campaign's, and nothing says how much of it each aspect is, so where several hold a cost a price, read on
+    the lead one alone, is stated per 1,000 and a month's cost reads as a range over them (``cost_per_month.<arm>``).
+
+    :param report_input: The report input.
+    :return: Whether the ``monthly_`` price fields read.
+    """
+    return report_input.meta.volume_per_month is not None and len(_aspect_costs(report_input)) == 1
+
+
 def _monthly_factor(report_input: ReportInput, path: str) -> float:
     """What turns a figure per 1,000 of what the cost counts into one per month at the declared volume."""
     volume = report_input.meta.volume_per_month
@@ -549,6 +568,12 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
             raise _unstated(path, f"names {arm}'s cost, which the input does not state")
     gap = basis.costs[second] - basis.costs[first]
     monthly = field.startswith(_MONTHLY_PREFIX)
+    if monthly and report_input.meta.volume_per_month is not None and not priced_by_month(report_input):
+        raise _unstated(
+            path,
+            "names a month's price, which reads one aspect's costs, and the monthly volume is the whole campaign's, over "
+            f"several: cost.gap.{second}.{first}.monthly reads the gap from the least to the most over them",
+        )
     factor = _monthly_factor(report_input, path) if monthly else 1.0
     money: Scale = "usd" if monthly else "usd_per_1k"
     # Money read off a slice's own cost measure is per what that measure counts, not the page's cost basis.
@@ -683,10 +708,19 @@ def _slice_compares(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...]],
     return compares
 
 
+def _a_month(path: str, amounts: Sequence[float], *, change: bool = False) -> Figure:
+    """A month's money read on each aspect: from the least to the most, one figure where one aspect holds one. Never a
+    sum, since the volume is the whole campaign's and is not split over them."""
+    if len(amounts) == 1:
+        return Figure(path=path, kind="number", value=amounts[0], scale="usd", change=change, total=True)
+    ends = (min(amounts), max(amounts))
+    return Figure(path=path, kind="interval", value=ends, scale="usd", change=change, total=True)
+
+
 def _cost_per_month(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     factor = _monthly_factor(report_input, path)
-    costs = costs_per_thousand(report_input)
-    return Figure(path=path, kind="number", value=costs[values[0]] * factor, scale="usd", total=True)
+    held = [costs[values[0]] * factor for costs in _aspect_costs(report_input) if values[0] in costs]
+    return _a_month(path, held or [costs_per_thousand(report_input)[values[0]] * factor])
 
 
 # --- the price frontier: the options best at some price per point --------------------------------------------------
@@ -977,7 +1011,8 @@ def _aspect_unanswered(report_input: ReportInput, values: tuple[str, ...], path:
 # --- two arms' costs apart ------------------------------------------------------------------------------------------
 
 #: What two arms' costs apart read: the first's cost per 1,000 of what the cost counts minus the second's, the same per
-#: month at the declared volume, and the first's cost as a multiple of the second's.
+#: month at the declared volume (from the least to the most over the aspects, where several hold a cost), and the
+#: first's cost as a multiple of the second's.
 _COST_GAP_FIELDS = ("per_1k", "monthly", "multiple")
 
 #: The units a figure keeps under every filter, rounding included: a multiple's ``times`` is what makes it one, and
@@ -998,14 +1033,13 @@ def _cost_gap(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
     if field == "per_1k":
         return Figure(path=path, kind="number", value=gap, scale="usd_per_1k", change=True)
     if field == "monthly":
-        return Figure(
-            path=path,
-            kind="number",
-            value=gap * _monthly_factor(report_input, path),
-            scale="usd",
-            change=True,
-            total=True,
-        )
+        factor = _monthly_factor(report_input, path)
+        held = [
+            (costs[first] - costs[second]) * factor
+            for costs in _aspect_costs(report_input)
+            if first in costs and second in costs
+        ]
+        return _a_month(path, held or [gap * factor], change=True)
     if not costs[second]:
         raise _unstated(path, f"names {first}'s cost as a multiple of {second}'s, and {second} costs nothing")
     return Figure(path=path, kind="number", value=costs[first] / costs[second], scale="plain", unit=MULTIPLE_UNIT)
@@ -1074,4 +1108,5 @@ __all__ = [
     "gain_axis",
     "pooled_figures",
     "price_frontier",
+    "priced_by_month",
 ]

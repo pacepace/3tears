@@ -26,7 +26,8 @@ axis (:func:`gain_axis`): the gain, signed toward better, the cost gap per 1,000
 (:func:`cost_basis`), and the price per point
 gained, whose low and high ends are read off the gain's interval where a contrast states one (an end the interval
 leaves open is refused as unbounded, never written as a number). ``cost_per_month.<arm>`` and the ``monthly_`` price
-fields read the same at the declared ``meta.volume_per_month``. All are derived and marked so.
+fields read the same at the declared ``meta.volume_per_month``; where several aspects hold a cost, the first is a range
+over them and the second are refused, since the volume is the whole campaign's. All are derived and marked so.
 
 **A cost some trials did not report.** ``cost.unreported.<arm>.<field>`` reads the page's cost
 (``cost_per_1k.<arm>``) where some of the arm's trials report no cost: ``missing`` counts them (the trials the arm's

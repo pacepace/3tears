@@ -450,6 +450,13 @@ EXPLORATORY_DESCRIPTION = (
     "no aspect declares a design."
 )
 
+#: What a campaign's monthly volume is, said once for the operations and the actions that take it.
+VOLUME_DESCRIPTION = (
+    "How many replies the subject serves a month (or whatever its cost counts), an estimate being enough: with it a "
+    "report says what each arm costs a month. It scales prices and judges no reading, so it can be stated or changed "
+    "after results exist; a report already written keeps the volume it was written with until it is regenerated."
+)
+
 #: What the control run is, said once for the operation and the action.
 CONTROL_RUN_DESCRIPTION = (
     "One of the campaign's runs whose variant becomes the control arm, the stack every other is read against: its "
@@ -491,6 +498,7 @@ class CampaignDefinition(EvalBaseModel):
     margins: dict[str, Margin] = Field(default_factory=dict, description=MARGINS_DESCRIPTION)
     primary_readings: dict[str, list[str]] = Field(default_factory=dict, description=PRIMARY_READINGS_DESCRIPTION)
     aspects_from: list[str | dict[str, str]] = Field(default_factory=list, description=ASPECTS_FROM_DESCRIPTION)
+    volume_per_month: float | None = Field(default=None, ge=0, description=VOLUME_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
 
 
@@ -521,6 +529,7 @@ class CampaignChanges(EvalBaseModel):
     # One description with the create's, since the action names both `campaign_arms`: on an update they are an
     # exploratory campaign's arms, replacing those it names whole at any time, and refused on a declared campaign.
     arms: list[dict[str, Any]] | None = Field(default=None, description=ARMS_DESCRIPTION)
+    volume_per_month: float | None = Field(default=None, ge=0, description=VOLUME_DESCRIPTION)
     exploratory: bool = Field(default=False, description=EXPLORATORY_DESCRIPTION)
     control_from_run_id: str | None = Field(default=None, min_length=1, description=CONTROL_RUN_DESCRIPTION)
 

@@ -188,12 +188,14 @@ _CAMPAIGN_UPDATABLE_FIELDS: tuple[str, ...] = (
     "short_names",
     "arm_short_names",
     "arms",
+    "volume_per_month",
 )
 
 #: The part of an update that rewrites the declaration: frozen once any aspect holds a run. ``short_names`` and
 #: ``arm_short_names`` are not in it: what a page prints for an aspect or an arm asks nothing of its runs, so each
 #: stays editable, as ``name`` does. Nor is ``arms``, which an update writes only on an exploratory campaign, where an
-#: arm is what its pages call a variant and nothing is read against it.
+#: arm is what its pages call a variant and nothing is read against it. Nor is ``volume_per_month``: a price scale, no
+#: reading is judged by it, so it carries no time and is never a criterion set late.
 _DECLARATION_FIELDS = frozenset({"question", "aspects", "floors"})
 
 
@@ -348,6 +350,7 @@ class CampaignAuthoring(EvalBaseModel):
     floors: list[FloorDefinition] = Field(default_factory=list)
     margins: dict[str, Margin] = Field(default_factory=dict)
     primary_readings: dict[str, list[str]] = Field(default_factory=dict)
+    volume_per_month: float | None = Field(default=None, ge=0)
 
 
 class _AddressedArm(NamedTuple):
@@ -373,8 +376,9 @@ def create_campaign(
 
     ``definition`` names ``name``, ``subject_id`` and ``behavior`` (required), and optionally ``subject_kind``,
     ``description``, ``question``, ``arms`` (:class:`ArmDefinition`), ``aspects`` (:class:`AspectDefinition`),
-    ``floors`` (:class:`FloorDefinition`), ``margins`` (an adopted aspect's label to its margin) and
-    ``primary_readings`` (an adopted aspect's label to its primary readings). A name it does
+    ``floors`` (:class:`FloorDefinition`), ``margins`` (an adopted aspect's label to its margin),
+    ``primary_readings`` (an adopted aspect's label to its primary readings) and ``volume_per_month`` (what the subject
+    serves a month; not given, the one every adopted campaign states, where they state one alike). A name it does
     not declare is refused; server-owned fields (:data:`CAMPAIGN_SERVER_FIELDS`) are ignored.
 
     **Each aspect is a template and its runs.** Its template is the one it names, else the one every run it holds
@@ -518,6 +522,7 @@ def create_campaign(
             arms=arms,
             aspects=aspects,
             floors=floors,
+            volume_per_month=_volume(authored.volume_per_month, sources),
             declared_at=declared_at if declared else None,
             declared_by=declared_by if declared else "",
             # Created once looks are counted: its looks past its plan, or more than one with none, qualify its report.
@@ -887,6 +892,13 @@ def _declared_instant(source: EvalCampaign) -> datetime | None:
         ) from unordered
 
 
+def _volume(stated: float | None, sources: Sequence[EvalCampaign]) -> float | None:
+    """What a created campaign's subject serves a month: as the create states it, else as every campaign it adopts from
+    does, so amending a declaration by adoption keeps the volume; None where they differ or one states none."""
+    adopted = {source.volume_per_month for source in sources}
+    return stated if stated is not None or len(adopted) != 1 else adopted.pop()
+
+
 def _when_declared(sources: Sequence[EvalCampaign], *, added: bool, now: str, by: str) -> tuple[str | None, str]:
     """When, and by whom, a created campaign's question, as it is worded, was declared in full.
 
@@ -1204,7 +1216,8 @@ def update_campaign(
 
     Only ``name``, ``description``, ``question``, ``aspects`` (:class:`AspectDefinition`, replacing the aspects whole),
     ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label),
-    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) and, on an
+    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one),
+    ``volume_per_month`` (what the subject serves a month) and, on an
     exploratory campaign, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be named, and an
     unrecognised key is refused rather than ignored. A write of the declaration —
     ``question``, ``aspects`` or ``floors`` — is stamped with ``updated_by`` and dated now, and every aspect it
@@ -1212,8 +1225,8 @@ def update_campaign(
 
     **The declaration is frozen once any aspect holds a run.** It is what those runs were gathered to answer, so once
     the campaign holds a run, ``question``, ``aspects`` and ``floors`` are refused in any form, and so is re-pointing
-    or clearing a control already named. ``name``, ``description``, ``short_names`` and ``arm_short_names`` stay
-    editable, since none asks
+    or clearing a control already named. ``name``, ``description``, ``short_names``, ``arm_short_names`` and
+    ``volume_per_month`` stay editable, since none asks
     anything of the runs, and a control may be named once,
     from a member run, while none is (which is how a comparison names its control after launching its arms). The
     amended declaration is a new campaign (``campaign_create``, which adopts the aspects it keeps with
@@ -1328,7 +1341,9 @@ def _amended(
         clears_control=clear_control,
         names_control=control_from_run_id is not None,
     )
-    changes: dict[str, Any] = {key: updates[key] for key in ("name", "description") if key in updates}
+    changes: dict[str, Any] = {
+        key: updates[key] for key in ("name", "description", "volume_per_month") if key in updates
+    }
     now = utc_now_iso()
     question = updates["question"] if "question" in updates else campaign.question
     if not isinstance(question, str):

@@ -777,7 +777,7 @@ is not known. One gap is known and not closed: an aspect adopted from a campaign
 source's time when the adopting campaign asks one, so its being put to the question after its readings were visible is
 not named. A campaign's declaration is frozen once any aspect holds a run: `campaign_update` refuses
 `question`, `aspects` and `floors` in any form, and refuses re-pointing or clearing the control (which may be named
-once, from a run, while none is); the name and description stay editable, and an amended question is a new campaign
+once, from a run, while none is); the name, the description and the monthly volume stay editable, and an amended question is a new campaign
 that adopts the aspects it keeps.
 
 ## Excluded trials by cause
@@ -947,7 +947,10 @@ too small for cents, by one rule down the column (each cost to two significant f
 needs one), with the price source, the provider that served it and the share of
 calls priced. A partly unpriced arm says how many calls were priced, and never shows a smaller total. Prices are the
 host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly figures appear only where the
-campaign declares a volume.
+campaign states a volume (`volume_per_month`, on `campaign_create` or `campaign_update`: an estimate is enough). It is a
+price scale and no criterion, so stating or changing it after results exist is never listed as set late; a report
+already written keeps the volume it was written with until it is regenerated. The volume is the whole campaign's, so where several aspects hold a cost a month's cost is a range from
+the least to the most over them, never a sum, and a price per point is stated per 1,000 only.
 
 **A report over evidence that has since moved says so.** A report reads the evidence frozen when it was written. Once
 the campaign holds other runs, or a run the report read unfinished has finished, the page the campaign is served opens
