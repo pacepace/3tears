@@ -648,7 +648,10 @@ _EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37
 #: The editor's moved again when a bar on a pass rate came to be sized for the interval a rate is read on:
 #: ``settle.criteria.``'s line says so, and the note every separation family carries says a size is a normal
 #: approximation except where its line says otherwise. Diffed against the text served before: those eight lines.
-_EDITOR_BYTES = "e71e1e5884371c05ebcd11dcf5acd399839b68be54f0f701f12d1faa6c665f36"
+#: Both moved again when a cost came to read per 1,000,000 wherever cents cannot tell its family apart, and when
+#: ``pass_check_unread`` came to be said of any share of an arm's trials, not of none alone. Diffed against the text
+#: served before: the three money lines and that kind's words.
+_EDITOR_BYTES = "5531f1961329d1bfd50fd882f5f09bc2896fbc334fca97a8f2722bc8125bbd37"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -684,7 +687,7 @@ _ANALYST_ACTIONS_BEFORE = [
 #: 7f95a5103 had left the pin by that line.
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
 #: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
-_ANALYST_BYTES = "9985fa250c03c1da2415e91f77a260c596919d7078905c00e3594e72f89101e0"
+_ANALYST_BYTES = "0a370ab96939c5aeeeb6400e63ef6c5aa209fb7e892b7206159ee5fd69faeba9"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

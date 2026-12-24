@@ -435,7 +435,8 @@ def printed_change(report_input: ReportInput, contrast: Contrast) -> float | Non
     wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no figure of an arm's own;
     else the difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
     So it is too where the contrast states no level of its own (an input frozen before it held one), whichever way the
-    two figures differ: the page prints them alone, so no other gap is one a reader can find.
+    two figures differ: the page prints them alone, so no other gap is one a reader can find. Two equal figures are never
+    printed as no change where the contrast's own delta is one: its luck and its verdict are of that delta.
 
     :param report_input: The report input.
     :param contrast: The contrast.
@@ -450,7 +451,7 @@ def printed_change(report_input: ReportInput, contrast: Contrast) -> float | Non
     if base is None or own is None:
         return delta
     apart = own[0] - base[0]
-    if apart == 0 and contrast.baseline is not None:
+    if apart == 0:
         return delta
     return delta if abs(apart - delta) <= 1e-9 * max(abs(own[0]), abs(base[0])) else apart
 

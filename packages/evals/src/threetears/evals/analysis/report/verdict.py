@@ -1190,6 +1190,7 @@ def _undecided(
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
     least = _least_lucky(bundle, verdicts)
+    # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
     if least is None or UNDECIDED in least.words:
         return _left_undecided(bundle, arm) + where
     if least.luck is not None and least.luck >= NO_SIGN_FROM:

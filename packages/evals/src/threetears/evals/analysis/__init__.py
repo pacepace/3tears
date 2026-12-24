@@ -162,7 +162,7 @@ from threetears.evals.analysis.gate import (
     GateToken,
     gate_verdicts,
 )
-from threetears.evals.analysis.floors import CasesNeeded, NeedKind, SampleProjection
+from threetears.evals.analysis.floors import FloorRate, CasesNeeded, NeedKind, SampleProjection
 from threetears.evals.analysis.report import (
     BarRow,
     BarSegment,
@@ -451,6 +451,7 @@ __all__ = [
     "campaign_kind",
     "FloorState",
     "FloorDecision",
+    "FloorRate",
     "FloorStatus",
     "ShownReading",
     "campaign_readings",

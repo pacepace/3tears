@@ -458,7 +458,7 @@ _PRINTED = [
     "flag",
     "confidence.words",
     "confidence.leads[0].label",
-    "confidence.leads[1].text",
+    "confidence.leads[1].remark",
     "confidence.rest[0].label",
     "confidence.rest[0].text",
     "compare.groups[0].head",

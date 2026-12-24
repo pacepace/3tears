@@ -74,7 +74,11 @@ def ran_of(run: EvalRun) -> Any:
     """What a stored run recorded of what it ran (:func:`ran_payload`); ``None`` for a run stored before runs did. Code
     read by another version's rules is given as not known, never compared: the same function reads otherwise under these,
     so a difference is no edit. What a prompt sends and what a log held are the same under every version."""
-    ran = (run.host_payload or {}).get(RAN_KEY)
+    return _as_read_now((run.host_payload or {}).get(RAN_KEY))
+
+
+def _as_read_now(ran: Any) -> Any:
+    """A run's record with the code another version's rules read given as not known (:func:`ran_of`)."""
     if not isinstance(ran, Mapping) or ran.get("read_as") == _READ_AS:
         return ran
 

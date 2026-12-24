@@ -61,8 +61,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - Judge agreement is stated as counts of verdicts, never a kappa, and a page says "We have no record of a person checking
   the judge's scoring" where that is all that is known (#1254, #1208, #1231).
 - Advice reads a question's margin on the first grader's own scale, and an undecided claim share says about how many cases
-  would decide it in four runs of five. The default gate of a build also fails on strong evidence that a candidate is worse where the advice is
-  to keep the control.
+  would decide it in four runs of five. The default gate of a build also fails on strong evidence that a candidate is
+  worse where the advice is to keep the control.
 - Every pass count over graded trials says how many were not graded (#1211). Trials are listed by their case's place in
   the run's list, so a host campaign's T numbers may change (#1243).
 - The instructions a report's writer and editor follow say all of this; their digests move, unmeasured.

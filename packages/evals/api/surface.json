@@ -53,7 +53,7 @@
     },
     "threetears.evals.Result": {
       "kind": "dataclass",
-      "signature": "Result(name: str, scope_id: str, control: str, arms: dict[str, EvalSummary], report: Report, host: EvalHost, campaign_id: str, page: CampaignReport, factors: tuple[str, ...] = ('model',), store: str = '', fields: tuple[str, ...] = (), judge: Judge | None = None, disclosures: tuple[str, ...] = (), calibrations: tuple[JudgeCalibration, ...] = (), judge_examples: JudgeExamples | None = None, blind_read: BlindReadReport | None = None, blind_read_files: dict[str, str] = dict(), judge_read: tuple[str, ...] = (), reviews_kept: Path | None = None, contrast_arms: tuple[str | None, ...] = (), contrast_measures: tuple[str | None, ...] = (), kind: str = 'callable', guardrail_readings: GuardrailReadings = GuardrailReadings(), arm_variants: dict[str, str] = dict(), labelled_arms: dict[str, str | None] = dict(), arm_labels: dict[str, str] = dict(), grader_readings: tuple[str, ...] = (), question: str | None = None, margin: float | None = None, changed_since: str | None = None)",
+      "signature": "Result(name: str, scope_id: str, control: str, arms: dict[str, EvalSummary], report: Report, host: EvalHost, campaign_id: str, page: CampaignReport, factors: tuple[str, ...] = ('model',), store: str = '', fields: tuple[str, ...] = (), judge: Judge | None = None, disclosures: tuple[str, ...] = (), calibrations: tuple[JudgeCalibration, ...] = (), judge_examples: JudgeExamples | None = None, blind_read: BlindReadReport | None = None, blind_read_files: dict[str, str] = dict(), judge_read: tuple[str, ...] = (), reviews_kept: Path | None = None, contrast_arms: tuple[str | None, ...] = (), contrast_measures: tuple[str | None, ...] = (), kind: str = 'callable', guardrail_readings: GuardrailReadings = GuardrailReadings(), arm_variants: dict[str, str] = dict(), labelled_arms: dict[str, str | None] = dict(), arm_labels: dict[str, str] = dict(), grader_readings: tuple[str, ...] = (), question: str | None = None, margin: float | None = None, code_since: CodeSince | None = None)",
       "tier": "host-contract"
     },
     "threetears.evals.ROOT_EXTRAS": {
@@ -2226,6 +2226,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.kernel.CodeSince": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.kernel.CompositeBasis": {
       "kind": "model",
       "signature": "",
@@ -2433,7 +2438,7 @@
     },
     "threetears.evals.kernel.EvalCampaign": {
       "kind": "model",
-      "signature": "EvalCampaign(schema_minor: DurableSchemaMinor = 24, id: str = <lambda>(), doc_type: Literal['eval_campaign'] = 'eval_campaign', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', subject_id: str, subject_kind: str = '', behavior: str, question: str = '', arms: list[CampaignArm] = list(), planned_arms: list[PlannedArm] = list(), aspects: list[Aspect], floors: list[Floor] = list(), declared_at: str | None = None, declared_by: str = '', volume_per_month: float | None = None, call: CampaignCall | None = None, dispositions: list[ArmDisposition] = list(), archived: bool = False, looks_rule: int | None = None, created_at: str = utc_now_iso(), created_by: str)",
+      "signature": "EvalCampaign(schema_minor: DurableSchemaMinor = 24, id: str = <lambda>(), doc_type: Literal['eval_campaign'] = 'eval_campaign', schema_version: DurableSchemaVersion = 17, scope_id: str, name: str, description: str = '', subject_id: str, subject_kind: str = '', behavior: str, question: str = '', arms: list[CampaignArm] = list(), planned_arms: list[PlannedArm] = list(), aspects: list[Aspect], floors: list[Floor] = list(), declared_at: str | None = None, declared_by: str = '', volume_per_month: float | None = None, code_since: CodeSince | None = None, call: CampaignCall | None = None, dispositions: list[ArmDisposition] = list(), archived: bool = False, looks_rule: int | None = None, created_at: str = utc_now_iso(), created_by: str)",
       "tier": "host-contract"
     },
     "threetears.evals.kernel.EvalGenerationSlot": {
@@ -5293,7 +5298,7 @@
     },
     "threetears.evals.analysis.create_campaign": {
       "kind": "function",
-      "signature": "create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None) -> EvalCampaign",
+      "signature": "create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None, code_since: CodeSince | None = None) -> EvalCampaign",
       "tier": "stable"
     },
     "threetears.evals.analysis.declarable_axes": {
@@ -5591,6 +5596,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.FloorRate": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.FloorState": {
       "kind": "literal",
       "signature": "",
@@ -5668,7 +5678,7 @@
     },
     "threetears.evals.analysis.gate_verdicts": {
       "kind": "function",
-      "signature": "gate_verdicts(verdicts: Sequence[Verdict], *, fail_on: Iterable[str] = ('regressed', 'strong-evidence-worse', 'breached', 'undecided-guardrail'), readings: Iterable[str] | None = None) -> GateResult",
+      "signature": "gate_verdicts(verdicts: Sequence[Verdict], *, fail_on: Iterable[str] = ('regressed', 'strong-evidence-worse', 'breached', 'undecided-guardrail'), readings: Iterable[str] | None = None, code_since: CodeSince | None = None) -> GateResult",
       "tier": "stable"
     },
     "threetears.evals.analysis.GateCell": {
@@ -5688,7 +5698,7 @@
     },
     "threetears.evals.analysis.GateResult": {
       "kind": "dataclass",
-      "signature": "GateResult(fail_on: tuple[GateToken, ...], gated: tuple[Verdict, ...], failures: tuple[Verdict, ...], undecided: tuple[Verdict, ...])",
+      "signature": "GateResult(fail_on: tuple[GateToken, ...], gated: tuple[Verdict, ...], failures: tuple[Verdict, ...], undecided: tuple[Verdict, ...], code_since: CodeSince | None = None)",
       "tier": "stable"
     },
     "threetears.evals.analysis.GateRow": {
@@ -6616,6 +6626,11 @@
       "signature": "",
       "tier": "provisional"
     },
+    "threetears.evals.analysis.UnknownPasses": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
     "threetears.evals.analysis.UnpairedRating": {
       "kind": "model",
       "signature": "",
@@ -6647,6 +6662,11 @@
       "tier": "provisional"
     },
     "threetears.evals.analysis.UnreadJudgeTrial": {
+      "kind": "model",
+      "signature": "",
+      "tier": "provisional"
+    },
+    "threetears.evals.analysis.UnreadPassCheck": {
       "kind": "model",
       "signature": "",
       "tier": "provisional"
