@@ -641,6 +641,7 @@ class _Builder:
             limited_by=self.arm(precision.limited_by) if precision.limited_by is not None else None,
             between_case_share=precision.between_share,
             means=REPEATS_FLOOR,
+            case_spread=precision.case_spread,
         )
 
     def floors(self) -> list[FloorRead]:

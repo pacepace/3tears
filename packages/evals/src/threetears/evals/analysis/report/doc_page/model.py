@@ -204,10 +204,13 @@ class DocCompare(EvalDocumentModel):
     )
     missed: str = Field(
         default="",
-        description="How big a gap this many cases would usually miss, first under the table; empty where nothing "
+        description="How big a real gap may not show on it as likely or clear, first under the table; empty where nothing "
         "supplies it.",
     )
-    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+    aside: str = Field(
+        description="What those lines had no room for, and how big a gap the stricter test would usually call, which Method "
+        "says; empty for none."
+    )
 
 
 class DocStripPart(EvalDocumentModel):
@@ -444,7 +447,7 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
 #: The words a caveat may open on that are no name, so that after a colon they read in lower case.
 _OPENERS = frozenset(
     "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
-    "six seven eight".split()
+    "six seven eight we".split()
 )
 
 

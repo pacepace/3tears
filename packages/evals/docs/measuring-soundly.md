@@ -289,8 +289,13 @@ and `short_cells` names the cells that got fewer repeats than intended.
 ## How many cases, how many repeats
 
 **For a difference in means, add cases first.** That covers the A/B, the single changes and the grid. Every
-interval is computed over cases, so six cases at k = 3 are as wide as six draws, not eighteen. Repeats only
-steady each case's mean, and k = 1 to 3 is enough. Size the bank from an effect you have measured:
+interval is computed over cases, and each case is read by its mean over its repeats. Where cases differ from one
+another far more than repeats of one case do, six cases at k = 3 are about as wide as six draws, not eighteen:
+repeats only steady each case's mean, and k = 1 to 3 is enough. Where the noise is mostly within a case (a pass
+rate near the middle, on cases that are much alike), a repeat narrows the interval about as much as a new case
+does, and a trial costs the same either way; new cases still win, because only they tell you about situations the
+bank does not hold yet. A report states the split (the between-case share of a comparison's variance). Size the
+bank from an effect you have measured:
 [Variance, k and how many cases](#variance-k-and-how-many-cases) gives the numbers. A grid
 multiplies the cost, since each combination is a cell: 2 × 3 levels at 20 cases and k = 3 is 360 trials.
 [Cost and budgets](cost-and-budgets.md) prices a launch before it runs.
@@ -423,6 +428,22 @@ width however many cases there are. The interval reads a case far below the
 rest as skew too, so one near-free case widens the upper end; it errs wide
 ([open problems](open-problems.md#an-interval-on-a-mean-cost-is-wide-and-holds-only-up-to-the-skew-tested-accepted-limit)).
 An interval on a difference between two arms' costs is still the paired t interval.
+
+**A score's interval reaches further from the nearer end of its scale.** A 1-to-5 score near 5, or a share near 0,
+is lopsided: a sample with no bad case has a high mean and a small standard error together, so the t interval's
+flattering end stops short. A mean on a declared range that is no yes/no rate takes Wilson's interval on its place in
+the range, at the sample size its own standard error implies (the trials a yes/no rate would need for that standard
+error), capped near an end at the observations, and never inside the t interval. Mid-scale it is the t interval.
+Nineteen cases at 5 and one at 3 read `[4.2, 5]` where the t interval read `[4.7, 5]`; twenty cases all at 5 read
+`[4.3, 5]`, never `[5, 5]`.
+*Evidence:* in simulation (2026-12), on a score that is 5 unless a trial slips to 1 to 4 (8% of trials), the clipped
+t interval covered 70% at 5 cases of 6 tries, 86% at 20 and 91% at 50, every miss flattering; the engine's covered at
+least 93.8% at 5 to 50 cases of 1 and 6 tries on that score, on one slipping 20% of trials, on fours among fives, on
+perfect cases with one in twenty low, mid-scale, two-humped half and half, and on shares zero on most trials, the
+truth past its flattering end at most 3.6% of the time (`tests/test_simulated_ranged_mean.py`, 1,000 replicates each,
+pooled 98%). Near the ceiling it is 1.1 to 1.4 times the t interval's width at 20 cases of 6 tries. It does not cover
+a kind of case the sample lacks
+([open problems](open-problems.md#an-interval-on-a-score-holds-its-level-on-the-spread-it-sees-accepted-limit)).
 
 **A count's interval reaches further up than the t interval's.** Turns, calls, findings and tokens are skewed too,
 the more so the fewer there are: a sample that happens to hold few events has a small mean and a small standard error

@@ -188,7 +188,11 @@ class FloorDecision(EvalDocumentModel):
     candidate_passed: int | None = Field(default=None, description="What the candidate passed, likewise.")
     candidate_n: int | None = Field(default=None, description="What the candidate measured, likewise.")
     fewest: int | None = Field(
-        default=None, description="For a reason under the case floor: the fewer usable cases of the two arms."
+        default=None,
+        description=(
+            "The fewer usable cases of the two arms: for a reason under the case floor, and for a cost floor read "
+            "held (`cost_less`), whose claim rests on that many cases (`cost_held_note`)."
+        ),
     )
     low: float | None = Field(
         default=None,
@@ -757,6 +761,39 @@ def _cost_reason(decision: FloorDecision, control: str, candidate: str) -> Said:
     return Said.of("the cost difference did not separate")
 
 
+def cost_held_note(statuses: Sequence[FloorStatus]) -> Said | None:
+    """What a page says once of its cost floors read held: how many cases the claim rests on, and what that many
+    cannot rule out. ``v2 costs less per reply, from 20 cases; a rare, very dear reply could be missed``.
+
+    "Costs less" is a claim of safety read on the paired t interval over the cases' costs. Where a candidate is
+    cheaper on every reply but a rare one that costs many times the rest (an agent that sometimes loops), a sample
+    of a few dozen replies often holds no such reply, and nothing in it says one exists: with one reply in a
+    hundred at eleven times the rest and the arms' mean costs equal, 31% of samples of 20 cases of 6 tries held
+    none, and 64% of those read the floor held (20% in all, where the interval states 2.5%). No interval on those
+    cases can know it, and a cap wide enough to hold such a reply leaves every cost comparison unclear, so the
+    claim stands and says what it rests on (``docs/open-problems.md``).
+
+    Only a floor read held says it. One read broken claims the candidate costs more, which a rare dear reply of
+    the candidate's would only strengthen, and one left unclear claims nothing.
+
+    :param statuses: A page's floor statuses (``CampaignReadings.floors``).
+    :return: The sentence, with no closing stop, naming each arm a cost floor is read held for and the fewest
+        cases among them; None where none is.
+    """
+    held = [status for status in statuses if status.status == "held" and status.decision.case == "cost_less"]
+    if not held:
+        return None
+    arms = list(dict.fromkeys(status.arm_label for status in held))
+    named = arms[0] if len(arms) == 1 else f"{', '.join(arms[:-1])} and {arms[-1]}"
+    claim = f"{named} cost{'s' if len(arms) == 1 else ''} less per reply"
+    counted = [status.decision.fewest for status in held if status.decision.fewest is not None]
+    rests = "; a rare, very dear reply could be missed"
+    if not counted:
+        # Readings frozen before the count was kept with the claim.
+        return Said.of(claim + rests)
+    return Said.of(f"{claim}, from ", _count(min(counted)), " cases" + rests)
+
+
 def floor_subject(
     decision: FloorDecision, bundle: AnalysisContextBundle, *, check_names: Mapping[str, str] | None = None
 ) -> str:
@@ -887,7 +924,7 @@ def _cost_floor(readings: FloorReadings) -> tuple[FloorOutcome, FloorDecision]:
     # Cheaper is a claim of safety, read on the interval a plan of looks tightens.
     held = readings.cost_held_interval if readings.cost_held_interval is not None else interval
     if held[1] < 0:
-        return "held", FloorDecision(case="cost_less")
+        return "held", FloorDecision(case="cost_less", fewest=fewest)
     return "unclear", FloorDecision(case="cost_unseparated")
 
 
@@ -1599,6 +1636,7 @@ __all__ = [
     "aspect_pass_rate",
     "case_cost_usd",
     "control_cannot_show",
+    "cost_held_note",
     "definitions_moved",
     "evaluate_floor",
     "floor_projection",

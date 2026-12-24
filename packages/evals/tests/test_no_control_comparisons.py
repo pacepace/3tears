@@ -145,6 +145,10 @@ def test_the_listing_names_the_arm_each_is_read_against() -> None:
     assert all(row.against is not None and row.figures for row in listing.contrasts)
 
 
+#: What page one says of a best picked from several versions.
+_BEST_OF = "The best of several versions usually looks a little better than it is."
+
+
 # --- page one -------------------------------------------------------------------------------------------------------
 
 
@@ -159,7 +163,23 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
     assert f"Pass rate of the others against {FIRST}: {LIKE}, no sign of a difference." in small
-    assert f"Two versions were compared with {FIRST}, so the best is partly the luckiest." in small
+    assert _BEST_OF in small
+
+
+def test_a_best_is_said_to_be_flattered_only_where_several_versions_are_still_in_the_running() -> None:
+    """The first arm fails a check the reference passes: at a luck past any doubt it is out, and one is left."""
+
+    def table(luck: float) -> str:
+        held = analyst_input(no_control_bundle())
+        behind = [
+            one.model_copy(update={"luck": luck}) if (one.arm, one.measure) == (DEAR, TRIAL_PASS_NAME) else one
+            for one in held.exploratory
+        ]
+        found = _table(held.model_copy(update={"exploratory": behind}), arms=[DEAR], measures=[TRIAL_PASS_NAME])
+        assert found is not None
+        return " ".join(found.notes)
+
+    assert _BEST_OF in table(0.05) and _BEST_OF not in table(0.001)
 
 
 def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_marked() -> None:

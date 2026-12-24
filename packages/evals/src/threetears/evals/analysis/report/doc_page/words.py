@@ -254,6 +254,19 @@ TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
 TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
 CASES_SAID: Final = "{cases} cases tried {tries} each."
+#: How big a gap the page's own words can miss on this many cases, first under the table, whose head already counts them:
+#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ.
+MISSED_GAP: Final = (
+    "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
+    "likely or clear."
+)
+#: The same of the test that decides, in Method: it asks for more than the page's words do.
+STRICT_REACH: Final = (
+    "The stricter test, the one behind “proven”, would usually call a gap in pass rate{on} only from about {points} points "
+    "up{varies} on this many cases."
+)
+MISSED_ON: Final = " on {places}"
+SIZE_VARIES: Final = " (depending on the test)"
 TRIED_ONCE: Final = "once"
 TRIED_TIMES: Final = "{count} times"
 #: The same where a case or two was tried fewer times.
@@ -276,8 +289,8 @@ ONE_VERSION: Final = "One version"
 LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
-#: Under the table of a campaign with no control, where nothing corrects for how many versions were tried.
-BEST_OF: Final = "{others} versions were compared with {base}, so the best is partly the luckiest."
+#: Under the table of a campaign with no control, where nothing corrects for how many versions a best is picked from.
+BEST_OF: Final = "The best of several versions usually looks a little better than it is."
 
 #: Under the table: what the versions it leaves out came to on its first measure, then one of them or a count of them.
 OTHERS_SAID: Final = "{measure} of the others against {base}: {others}."
@@ -414,7 +427,7 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 #: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
     "aa_check": "One version run twice did not come out even",
-    "judge_uncalibrated": "No person's check of the judge's scoring is on record",
+    "judge_uncalibrated": "We have no record of a person checking the judge's scoring",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
     "short_run": "a run{arms} lost part of its measurements",
@@ -422,7 +435,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
-    "judge_partly_uncalibrated": "No person's check of some of the judges' scoring is on record",
+    "judge_partly_uncalibrated": "We have no record of a person checking some of the judges' scoring",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
     "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",

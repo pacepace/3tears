@@ -21,6 +21,13 @@ only the noise within cases: the spread between cases is a floor that only more 
 both: each side's own half-width, which side limits the comparison, and the between-case share of the difference's
 variance (:func:`~threetears.evals.analysis.stats.variance_components`,
 :func:`~threetears.evals.analysis.stats.paired_case_variance`).
+
+**One case's spread** (``Precision.case_spread``) is what a rerun is sized by: the standard deviation of one case's
+difference at the repeats it ran. It is modelled from the trials, the repeats' noise (the within-case variance, which
+every trial pins, over each side's repeats) plus how far the sides disagree about a case, and is never read below
+that noise: a few dozen case differences pin a spread poorly, and by luck they read under the noise their own trials
+show about as often as over it, which would size a rerun too small. Where the differences spread wider than the noise
+explains, the two are the same number. With no repeats to read the noise from, it is the differences' own spread.
 """
 
 from __future__ import annotations
@@ -393,6 +400,12 @@ class Precision(EvalDocumentModel):
         description="The share of the difference's variance that lies between cases: what extra repeats cannot lower. "
         "None with `within_case`, or with no variance.",
     )
+    case_spread: float | None = Field(
+        default=None,
+        ge=0,
+        description="One case's spread of the difference at the repeats it ran, in points: what a design of more "
+        "cases is sized by (`precision`). None where fewer than two cases give one.",
+    )
 
 
 def _repeats(passed: int, trials: int) -> list[float]:
@@ -432,7 +445,13 @@ def precision(
         return None
     first, second = sides[0], sides[1]
     limited = None if first == second else keys[0] if first > second else keys[1]
-    attribution = Precision(half_width=whole, half_widths={keys[0]: first, keys[1]: second}, limited_by=limited)
+    observed = _observed_case_variance(samples, paired=paired)
+    attribution = Precision(
+        half_width=whole,
+        half_widths={keys[0]: first, keys[1]: second},
+        limited_by=limited,
+        case_spread=None if observed is None else 100 * math.sqrt(observed),
+    )
     if trials is None:
         return attribution
     passed = passes or tuple(
@@ -452,19 +471,35 @@ def precision(
         between = read[0] if read is not None else components.between_case
         noise = within * math.fsum(1 / len(a) + 1 / len(b) for a, b in zip(*cases, strict=True)) / len(cases[0])
         signal = between
+        # One case's difference varies by how far the sides disagree about it and by both sides' repeat noise.
+        modelled = between + noise
     else:
         between = components.between_case
         # Each side's mean varies by the case levels over its cases and by its repeats' noise.
         signal = between * sum(1 / len(side) for side in cases)
         noise = within * sum(math.fsum(1 / len(case) for case in side) / len(side) ** 2 for side in cases)
+        # One case a side: its level, and its repeats' noise at the repeats the side's cases ran.
+        modelled = sum(between + within * math.fsum(1 / len(case) for case in side) / len(side) for side in cases)
     total = signal + noise
     return attribution.model_copy(
         update={
             "within_case": within,
             "between_case": between,
             "between_share": signal / total if total > 0 else None,
+            "case_spread": 100 * math.sqrt(max(modelled, observed or 0.0)),
         }
     )
+
+
+def _observed_case_variance(samples: tuple[Sequence[float], Sequence[float]], *, paired: bool) -> float | None:
+    """The variance of one case's difference as the per-case shares show it: of the paired differences, else the sum
+    of each side's own (one case a side); None where a side, or the pairs, hold fewer than two cases."""
+    if paired:
+        differences = [b - a for a, b in zip(*samples, strict=True)]
+        return statistics.variance(differences) if len(differences) >= 2 else None
+    if any(len(side) < 2 for side in samples):
+        return None
+    return sum(statistics.variance(side) for side in samples)
 
 
 # =============================================================================

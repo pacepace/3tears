@@ -96,7 +96,7 @@ Nothing here reads an eval's kind, a campaign's shape or a measure's name.
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping, Sequence
 from types import MappingProxyType
 from typing import Any, Final, Literal, NamedTuple
 
@@ -135,6 +135,7 @@ from threetears.evals.analysis.report_input import (
     RemedyStep,
     Remedy,
     ReportInput,
+    ScoreboardRow,
     StepArgument,
     UnsizedReason,
 )
@@ -152,11 +153,13 @@ from threetears.evals.analysis.separation import (
     cases_to_separate,
     difference_spread,
     level_share,
+    reading_cases_to_settle,
+    reading_rerun_level,
     stat_spread,
 )
 from threetears.evals.analysis.checks import Check, Looks
 from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
+from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR, lost_trials_could_flip
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
@@ -1196,8 +1199,45 @@ def _lost_arms(report_input: ReportInput, aspect_id: str | None) -> set[str]:
     return lost
 
 
+def _could_flip(
+    board: Mapping[str, ScoreboardRow], measure: str, arm: str, control: str | None, uncounted: Collection[str] = ()
+) -> bool:
+    """Whether the trials lost on one aspect could change the side of one claim there: the one place this module
+    asks the rule (:func:`~threetears.evals.analysis.stats.lost_trials_could_flip`).
+
+    A claim about the trials' own pass rate, of an arm against another, is given both outcomes from the two rows'
+    counts. Any other claim (a bar, a contrast on a cost or a score, a pass^k) is read by the stated share, on
+    each arm it names. An arm that lost trials no row counts (a run that came up short, whose cells never started)
+    could change it: how many is not known.
+
+    :param board: Each arm's scoreboard row on the aspect.
+    :param measure: The claim's measure, by key.
+    :param arm: The arm the claim is about.
+    :param control: The arm it is read against; None for a claim about one arm alone.
+    :param uncounted: The arms that lost trials no row counts.
+    :return: True where the lost trials could change the claim's side.
+    """
+
+    def counts(key: str) -> tuple[int | None, int, int] | None:
+        row = board.get(key)
+        if row is None or row.ran is None:
+            return None
+        return row.passed, row.ran, sum(row.lost.values())
+
+    named = [key for key in (arm, control) if key is not None]
+    held = [counts(key) for key in named]
+    if any(found is None for found in held) or any(key in uncounted for key in named):
+        return True
+    known = [found for found in held if found is not None]
+    (passed, ran, lost), theirs = known[0], known[1] if len(known) > 1 else None
+    if measure == _PASSED and theirs is not None and passed is not None and theirs[0] is not None:
+        return lost_trials_could_flip(lost, ran, passed=passed, against=(theirs[0], theirs[1], theirs[2]))
+    return any(lost_trials_could_flip(found[2], found[1]) for found in known)
+
+
 def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
-    """A caveat per aspect on which an arm lost trials and a verdict reads only the trials that are left (#1180).
+    """A caveat per aspect on which an arm lost trials and a verdict reads only the trials that are left (#1180):
+    report-wide where they could change what is claimed, a note in the method where they could not.
 
     A floor and a reading against the control give every lost trial its best and its worst outcome, and stand only
     where both agree (:mod:`~threetears.evals.analysis.floors`, :mod:`~threetears.evals.analysis.campaign_readings`).
@@ -1206,6 +1246,11 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     caveat's readings, with the arms that lost; a verdict that claims nothing (unclear, not separated, untested) is
     not, since no lost trial could overturn it. The reason is ``trials_lost``, so it ranks with the evidence that is
     not whole and its remedy is the rig's repair.
+
+    **It leads only where the lost trials could change a claim** (:func:`_could_flip`): one cell lost of nine
+    hundred changes no claim's side, and a caveat that led every such page would be read past on the page where a
+    third of an arm's trials were lost. Where no claim could change, the caveat reaches the method only, a note
+    that trials were lost and which readings read past them; the count is the scoreboard's.
 
     :param report_input: The report input.
     :return: The caveats, in the aspects' order.
@@ -1219,26 +1264,35 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
         lost = _lost_arms(report_input, here)
         if not lost:
             continue
+        board = aspect_board(report_input, here)
+        uncounted = {arm for arm in lost if not sum(board[arm].lost.values())}
         touched: dict[str, set[str]] = {}
+        flips = False
         for bar in report_input.bars:
             if (aspect is None or bar.aspect == here) and bar.arm in lost and bar.status in _BAR_CLAIMS:
                 touched.setdefault(bar.measure, set()).add(bar.arm)
+                flips = flips or _could_flip(board, bar.measure, bar.arm, None, uncounted)
         for contrast in report_input.contrasts:
             if (contrast.aspect or lead) != (here or lead) or contrast.verdict not in _CLAIMS:
                 continue
             if sides := {contrast.arm, contrast.control} & lost:
                 touched.setdefault(contrast.measure, set()).update(side for side in sides if side is not None)
+                flips = flips or _could_flip(board, contrast.measure, contrast.arm, contrast.control, uncounted)
         for compared in (aspect.pass_k if aspect is not None else None) or ():
             if measured := lost - set(compared.unmeasured_for):
                 touched.setdefault(FRONTIER_RANKING_MEASURE, set()).update(measured)
+                flips = flips or any(
+                    _could_flip(board, FRONTIER_RANKING_MEASURE, arm, None, uncounted) for arm in measured
+                )
         if not touched:
             continue
         arms = set().union(*touched.values())
+        report_wide = not asked or here is None or here in asked
         yield _entry(
             report_input,
             "trials_lost" if here is None else f"trials_lost:{here}",
             "trials_lost",
-            "report" if not asked or here is None or here in asked else "scoped",
+            "method" if not flips else "report" if report_wide else "scoped",
             reason="trials_lost",
             arms=[arm.id for arm in report_input.arms if arm.id in arms] or sorted(arms),
             readings=[f"{here or ''}/{measure}" for measure in sorted(touched)],
@@ -1592,26 +1646,37 @@ def _criteria_plan(
 
 
 def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
-    """The plan that settles a candidate's reading against its margin's line (no margin: against no change) on its
-    nominal interval, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`: what an unsettled reading
-    is lifted by, and what one candidate against its control reads a gain on. Its spread is read from that interval
-    and the cases each arm ran; a reading with no margin holds no nominal interval, so its gain interval gives the
-    spread, read at that interval's own level."""
-    level: float | None
-    if reading.within_interval is not None:
-        interval, level = reading.within_interval, INTERVAL_LEVEL
-    elif reading.gain_interval is not None:
-        interval, level = reading.gain_interval, level_share(reading.gain_confidence)
-    else:
+    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
+    two-sided at the level a rerun of it is judged at
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: the nominal interval's against a margin, which
+    is what lifts an unsettled reading, and the reading's own family level against no change), the level its
+    ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
+    the cases at which the rule that decides a reading calls the change in four reruns of five
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
+    the reading states and never from its interval's width; a reading that states none (an input built before
+    readings carried one) reads no size. A step that adds cases plans the size less the cases the reading holds."""
+    if reading.within_interval is None and reading.gain_interval is None:
         return Plan(unsized="no_interval")
     counts = tuple(float(count) for count in reading.cases)
-    try:
-        spread = difference_spread(float(reading.change), (float(interval[0]), float(interval[1])), level, counts)
-    except NoSpread:
-        return Plan(unsized="no_interval")
+    case_spread = None if reading.precision is None else reading.precision.case_spread
     margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
-    return _settling(spread, float(reading.change) - line, INTERVAL_LEVEL, fresh=fresh)
+    level = reading_rerun_level(level_share(reading.gain_confidence), against_margin=margin is not None)
+    try:
+        spread = difference_spread(
+            float(reading.change), None if case_spread is None else float(case_spread), level, counts
+        )
+    except NoSpread:
+        return Plan(unsized="no_interval")
+    if spread.per_case is None:
+        return Plan(unsized="no_count")
+    if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
+        return Plan(unsized="on_the_line")
+    try:
+        needed = reading_cases_to_settle(spread.per_case, spread.mean, line, level, sided=2, power=POWER)
+    except NoSpread:
+        return Plan(unsized="no_spread")
+    return Plan(needed) if fresh else Plan(max(needed - math.ceil(spread.n or 0), 1))
 
 
 def _readings_plan(aspects: Iterable[Aspect], arms: Iterable[str], *, fresh: bool) -> Plan:

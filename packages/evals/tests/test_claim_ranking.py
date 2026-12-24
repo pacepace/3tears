@@ -1287,7 +1287,9 @@ def test_the_page_leads_with_the_grounded_share_its_bracket_as_detail_its_unplac
     assert "of placed claims" not in control, "the control left no claim unplaced"
     assert cases.endswith("; 2 of the arm's cells and 1 of the control's cells lost to claim grading"), cases
     unplaced = _row(page, f"{_UNPLACED} (rules.claims, judged)")
-    assert unplaced[1] == "0%" and unplaced[2].startswith("11%"), "its own ranked reading, beside the grounded share"
+    # The control left no claim unplaced on any cell: 0%, with the range its cases still allow, never ``0 to 0``.
+    assert re.fullmatch(r"0% \(0 to \d+\)", unplaced[1]), unplaced[1]
+    assert unplaced[2].startswith("11%"), "its own ranked reading, beside the grounded share"
     assert "of placed claims" not in " ".join(unplaced)
     truth = _row(page, "False claims per answer (rules.claims, judged)")
     assert "lost to claim grading" not in truth[-1], "a lost ground step costs no truth reading"
