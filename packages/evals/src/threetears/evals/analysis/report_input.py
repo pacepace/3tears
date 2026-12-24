@@ -189,6 +189,13 @@ class Precision(_Part):
         default=None, description="The share of the variance that lies between cases."
     )
     means: str | None = Field(default=None, description="What the decomposition means, in one sentence.")
+    # Left out of the document when unset, so an input built before the field existed digests as it did.
+    case_spread: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="One case's spread of the change at today's repeats, in points: the repeats' noise plus how far "
+        "the arms disagree about a case, never below that noise. What a rerun is sized by.",
+    )
 
 
 class Reading(_Part):

@@ -24,11 +24,11 @@ from __future__ import annotations
 import math
 from functools import cache
 from statistics import NormalDist
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 
-from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs
+from packages.evals.tests.analyst_support import budget_inputs, fixture_inputs, with_case_spreads
 from packages.evals.tests.fixtures.report_inputs.misfits import gates_in_each_task, reference_data
 from threetears.evals.analysis.analyst.compare import arms_compare
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
@@ -36,7 +36,7 @@ from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigu
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.call import dominant_options
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.separation import level_share
+from threetears.evals.analysis.separation import bounded_cases_to_separate, level_share
 from threetears.evals.kernel.errors import RefusedInput
 
 _NORMAL = NormalDist()
@@ -140,10 +140,14 @@ def _harmonic(counts: list[int]) -> float:
 
 
 @pytest.mark.parametrize("name", sorted(MARGIN_INPUTS))
-def test_a_readings_margin_is_settled_on_the_readings_own_interval_and_cases(name: str) -> None:
-    held = MARGIN_INPUTS[name]
-    for aspect in held.aspects:
-        for reading in aspect.readings:
+def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(name: str) -> None:
+    """A margin's sizes are the cases the strict test that reads the rerun needs, from the spread of one case's change
+    the reading states and never from its interval read as a standard error. A reading frozen before it carried that
+    spread still reads its change, distance and level, and its sizes are refused with the remedy."""
+    frozen = MARGIN_INPUTS[name]
+    held = with_case_spreads(frozen)
+    for aspect, as_frozen in zip(held.aspects, frozen.aspects, strict=True):
+        for reading, before in zip(aspect.readings, as_frozen.readings, strict=True):
             margin = reading.margin if reading.margin is not None else aspect.margin
             if margin is None:
                 continue
@@ -154,15 +158,32 @@ def test_a_readings_margin_is_settled_on_the_readings_own_interval_and_cases(nam
                 with pytest.raises(UnstatedFigure):
                     resolve(f"{prefix}.cases_needed", held)
                 continue
-            low, high = reading.gain_interval
-            se = (float(high) - float(low)) / 2 / _NORMAL.inv_cdf(0.5 + level / 2)
             distance = float(reading.change) + float(margin)
-            assert resolve(f"{prefix}.distance", held).value == pytest.approx(distance)
-            assert resolve(f"{prefix}.change", held).value == pytest.approx(float(reading.change))
-            if distance == 0 or not reading.cases:
+            for stated in (held, frozen):
+                assert resolve(f"{prefix}.distance", stated).value == pytest.approx(distance)
+                assert resolve(f"{prefix}.change", stated).value == pytest.approx(float(reading.change))
+            if before.precision is None or before.precision.case_spread is None:
+                with pytest.raises(UnstatedFigure, match="build the report input again"):
+                    resolve(f"{prefix}.cases_needed", frozen)
+            assert reading.precision is not None and reading.precision.case_spread is not None
+            spread = float(reading.precision.case_spread)
+            if abs(distance) < 1e-9 or not reading.cases or spread == 0:
+                # On its line (to rounding), or every case alike: no size settles it, and the key says so.
+                with pytest.raises(UnstatedFigure):
+                    resolve(f"{prefix}.cases_needed", held)
                 continue
-            per_case = se * math.sqrt(_harmonic(reading.cases))
-            assert resolve(f"{prefix}.cases_needed", held).value == _least(per_case, distance, _NORMAL.inv_cdf(level))
+            sides: tuple[tuple[str, Literal[1, 2]], ...] = (("cases_needed", 1), ("cases_needed_two_sided", 2))
+            for field, sided in sides:
+                assert resolve(f"{prefix}.{field}", held).value == bounded_cases_to_separate(
+                    spread,
+                    float(reading.change),
+                    -float(margin),
+                    level,
+                    value_range=(-100.0, 100.0),
+                    sided=sided,
+                    power=0.5,
+                )
+            se = spread / math.sqrt(_harmonic(reading.cases))
             assert resolve(f"{prefix}.wrong_side", held).value == pytest.approx(_NORMAL.cdf(-abs(distance) / se))
 
 
