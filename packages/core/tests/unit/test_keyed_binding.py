@@ -247,15 +247,20 @@ def _sorted(rows: Sequence[Any]) -> list[tuple[Any, ...]]:
     return sorted(tuple(row.values()) for row in rows)
 
 
+def _composite_columns(composite: list[list[Any]]) -> list[pa.Array]:
+    """the composite keys' three columns as Arrow arrays."""
+    return [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
+
+
 async def _read_both(
     conn: duckdb.DuckDBPyConnection, composite: list[list[Any]], ids: list[uuid.UUID], arrow: bool
 ) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]], int]:
     reader = ThreadedDuckDB(conn)
     casts = ("text", "text", "bigint")
-    columns = [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
-    as_arrow = [*columns] if arrow else composite
+    # the batches of 50,000 keys made on a thread too: the test's setup, never a turn of its loop
+    as_arrow = await asyncio.to_thread(_composite_columns, composite) if arrow else composite
     rows = await read_keyed(reader, "r", keys=KeyBatch(("state", "geo", "id"), as_arrow, casts), columns=["v", "id"])
-    keyed = [pa.array(ids, pa.uuid())] if arrow else [ids]
+    keyed = [await asyncio.to_thread(pa.array, ids, pa.uuid())] if arrow else [ids]
     by_id = await read_keyed(reader, "u", keys=KeyBatch(("id",), keyed, ("uuid",)), columns=["id", "v"])
     tables = await read_keyed_arrow(
         reader, "r", keys=KeyBatch(("state", "geo", "id"), as_arrow, casts), types={"v": pa.int64()}
@@ -274,10 +279,10 @@ class TestArrowModeReadsWhatPlainModeReads:
         arrow_read = await _read_both(real, composite, ids, arrow=True)
         # plain lists bind as plain lists whether or not pyarrow imports (binder_for)
         plain_read = await _read_both(real, composite, ids, arrow=False)
-        assert arrow_read == plain_read
+        assert await asyncio.to_thread(lambda: arrow_read == plain_read)
         assert len(arrow_read[0]) == len(arrow_read[1]) == arrow_read[2] == _REAL_KEYS
         reader = InlineDuckDB(real)
-        columns = [pa.array(composite[0]), pa.array(composite[1]), pa.array(composite[2], pa.int64())]
+        columns = await asyncio.to_thread(_composite_columns, composite)
         keys = KeyBatch(("state", "geo", "id"), columns, ("text", "text", "bigint"))
         # run_inline drives a helper with no event loop, as a worker thread does: here on one, not on the test's loop
         written = await asyncio.to_thread(
