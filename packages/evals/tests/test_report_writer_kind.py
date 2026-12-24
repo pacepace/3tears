@@ -957,7 +957,7 @@ async def test_a_writing_the_package_broke_excludes_the_cell_and_is_not_the_cand
     priced = {"gain_key": "cost_usd", "arm_filter": "arm:September"}
 
     def factory(effort: EffortWord | None) -> FakeTurnModel:
-        analyst = FakeToolTurnClient(reply(call(1, "price_tradeoff", _snapshot_id(KAIRO), **priced)))
+        analyst = FakeToolTurnClient(*(reply(call(n, "price_tradeoff", _snapshot_id(KAIRO), **priced)) for n in (1, 2)))
         return FakeTurnModel(analyst=analyst)
 
     host = off_loop(_host)

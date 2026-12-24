@@ -40,6 +40,7 @@ __all__ = [
     "SETTLE_MARGIN_TEMPLATE",
     "SETTLE_EACH",
     "SETTLE_NO_SIZE",
+    "SETTLE_ON_THE_LINE",
     "COMPARE_NARROW_NOTE",
     "COMPARE_NESTED_TEMPLATE",
     "COMPARE_STATED_COUNT",
@@ -446,6 +447,12 @@ COMPARE_UNSTATED_COUNT = (
 
 #: What a settle table's size reads on a row whose estimate sits exactly on its line: no size settles it there.
 SETTLE_NO_SIZE = "none settles it at today's estimate"
+#: What a settle chart or table says of such a row: why no size does, and what a run could be sized for. The tool call
+#: that sizes one is the analyst's to read (``settle_cases``' ``what_would``), never a page's reader's.
+SETTLE_ON_THE_LINE = (
+    "Where today's estimate sits exactly on its line, no size settles it: a rerun of any size centred there reads "
+    "either side alike. A rerun can be sized only for a result some way off the line."
+)
 
 #: How a compare chart's intervals were read, in the analysis's own words.
 BASIS_NOTE = "The interval is {basis}."
