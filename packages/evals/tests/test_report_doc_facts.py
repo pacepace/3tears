@@ -368,6 +368,35 @@ def test_a_count_written_in_words_with_no_key_is_a_fact() -> None:
     ] == [True] * 3
 
 
+_TWO = "{scoreboard.September.reply_cost_usd|usd_per_1k} against {scoreboard.1017.reply_cost_usd|usd_per_1k}"
+
+
+def _entry(text: str, *, comparing: tuple[str, ...] = ("1017",)) -> list[EditorFact]:
+    """The facts on whose the figures of Kairo's one page-one entry are, its table comparing these arms."""
+
+    def write(doc: dict[str, Any]) -> None:
+        doc["decision"] = [{"slot": "against_it", "text": text}]
+        doc["compare"]["arms"] = list(comparing)
+
+    return _of(_facts(_KAIRO, doc_change=write), "arm_not_named")
+
+
+def test_an_entry_of_two_arms_figures_that_names_neither_is_a_fact() -> None:
+    """A figure's key holds its arm's id, which no reader sees: only a name in the text, or its key, names it."""
+    (fact,) = _entry(f"The cost is {_TWO}.")
+
+    assert (fact.path, fact.figures) == ("decision[0].text", ["arm:September", "arm:1017"])
+    assert fact.fact.endswith("and names no arm by the page's name for it.")
+    assert _entry(f"{{arm:1017}} costs more: {_TWO}.") == [] and _entry(f"1017 costs more: {_TWO}.") == []
+
+
+def test_an_entry_of_one_arm_s_figure_that_names_none_is_a_fact_only_where_several_are_compared() -> None:
+    one = "It costs {scoreboard.1017.reply_cost_usd|usd_per_1k}."
+
+    assert _entry(one) == []
+    assert [fact.figures for fact in _entry(one, comparing=("1017", "qwen3.8-flash"))] == [["arm:1017"]]
+
+
 _STORED_KAIRO = "prototype4/kairo"
 
 #: The reasoning-ratio confound, which Kairo's snapshot attaches to 1017's contrasts.

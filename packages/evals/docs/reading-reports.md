@@ -935,8 +935,10 @@ Top to bottom, simplest first:
 |---|---|---|
 | Masthead | code's | what kind of eval it is, the system under test, its counts and when it ran |
 | Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
+| Declared, and not measured | code's | only where an arm the campaign declared ahead had no run when the report was written: each by name |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
 | Headline | the analyst's | the call and its one reason, in at most 90 characters; "Low confidence" under it where the evidence is thin, and a lede or a flag of one sentence where one is needed |
+| The strip | both | four answers under the headline: what to do; how sure, counted from the table's own verdicts; what switching costs, per the same count as the table's cost; what would change this. With no control, how sure opens by saying a rerun has to confirm any difference |
 | What it tests | the analyst's, counted by code | one line for each aspect whose eval says what it tests: the situation and what is asked of it, after the aspect's name, then how many checks a pass takes |
 | Comparison | code's | each arm the call turns on against the control, aspect by aspect: what each scored, how often luck alone would give that gap, and what it comes to. One line says how to read luck; the analyst's line under it says what became of any other arm |
 | Entries | the analyst's | at most four lines, each opened by what it says: what favours each side first, under a heading that names what they are about, then what explains the result, or for a tradeoff the trade and where it flips |

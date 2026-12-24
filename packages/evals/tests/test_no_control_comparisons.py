@@ -154,7 +154,7 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
     (row,) = passed.rows
-    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} reads likely worse")
+    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} likely worse")
     # A cent or more a reply reads per 1,000 too, the one unit the page's charts draw.
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
@@ -169,7 +169,7 @@ def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)
     assert table is not None and table.control == DEAR
     (row,) = table.groups[0].rows
-    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} reads likely better")
+    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} likely better")
 
 
 def test_a_comparison_turned_twice_is_itself() -> None:
