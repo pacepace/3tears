@@ -611,7 +611,13 @@ _EVALS_BYTES = "6b27dfd7ca93d57112c6d01f915f5afd4a84eb5e9e6609b612f3e6afe356a5d0
 #: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
 #: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
 #: the gap. Diffed against the text served before: nothing else moved.
-_EDITOR_BYTES = "41ef543aa9d3d8368f4962f2a168034cb5e7f3686abd80701849863b4469e3a6"
+#: The editor's and the analyst's moved again when a reading's rerun came to be sized for the test that decides it,
+#: with its cost: ``settle_cases``'s page says a margin's and a paired pass-rate row's sizes are the strict test's,
+#: from the spread of one case's change, and that such a row prices each size; and, in the editor's, the grammar's
+#: ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same and list ``cases``, the
+#: ``cost_needed`` fields and the detectable gaps, and ``cost.unreported.``'s says a missing cost is not counted, never
+#: "reported none". Diffed against the text served before: those five lines in the editor's, the one in the analyst's.
+_EDITOR_BYTES = "8a1e7d41441cf812268d79574f72a825a22b70bf3ab6d4dbe1fd4819dcb5c220"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -642,7 +648,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
 #: (see _EDITOR_BYTES).
-_ANALYST_BYTES = "3d6a1b0af8b4e63bea8988410e1f07b59cb3350328d9447892ef387657a4454d"
+#: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
+_ANALYST_BYTES = "cc4fa73d9a198ac9d47837225feb7df2de70d448dc3dff10b3ce82147c1d4fb7"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:
