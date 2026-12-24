@@ -32,6 +32,7 @@ __all__ = [
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",
     "LuckBand",
+    "likely_luck",
     "likely_range_level",
     "luck_band",
     "luck_beside",
@@ -129,6 +130,14 @@ def likely_range_level() -> str:
     :return: ``90%``.
     """
     return FixedForms().confidence_share(1 - LUCK_EDGE).text
+
+
+def likely_luck() -> str:
+    """The most luck a change called likely or clear carries, as a sentence that sizes one names its test.
+
+    :return: ``luck of 10% or less``.
+    """
+    return f"luck of {FixedForms().share(_LIKELY).text} or less"
 
 
 def luck_band(luck: float) -> LuckBand:
