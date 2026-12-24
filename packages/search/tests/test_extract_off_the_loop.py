@@ -10,25 +10,30 @@ workers gets that work off the loop; one that passes none gets it inline.
 from __future__ import annotations
 
 import asyncio
+import gzip
 import logging
 import os
 import threading
 from collections.abc import AsyncIterator, Callable, Iterator
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
-from typing import Any, NoReturn
+from typing import Any, Literal, NoReturn
 
 import pytest
 
 from threetears.core.process_workers import ProcessWorkers, require_plain
-from threetears.interfaces.media import EXTRACTION_STATUS_COMPLETE
+from threetears.interfaces.media import EXTRACTION_STATUS_COMPLETE, EXTRACTION_STATUS_FAILED
+from threetears.search.contracts import TransportFailed
 from threetears.search.contracts.candidate import Candidate, Locator
 from threetears.search.extract import (
+    EXTRACTION_NEXT_STEP_FACET,
     EXTRACTION_NOTES_FACET,
+    EXTRACTION_REASON_FACET,
     EXTRACTION_STATUS_FACET,
     PageWorkers,
     extract,
 )
-from threetears.search.testing import RecordedFetchTransport, RecordedPage
+from threetears.search.standalone import StandaloneTransport
+from threetears.search.testing import LocalHttpServer, RecordedFetchTransport, RecordedPage, Reply
 
 from packages.search.tests.search_instances import PROVENANCE
 
@@ -166,6 +171,94 @@ async def test_a_thin_page_s_frame_is_found_and_read_in_a_process_pool(processes
     assert result.content is not None and "South America" in result.content.text
     notes = result.facets[EXTRACTION_NOTES_FACET]
     assert isinstance(notes, list) and any("held only its menu" in str(note) for note in notes)
+
+
+class DiesOnFirstDecode:
+    """A host's real process pool whose worker dies the first time a received body reaches it, as one killed out of
+    memory does: the pool breaks, and :class:`ProcessWorkers` replaces it at its next job."""
+
+    def __init__(self, pool: ProcessWorkers) -> None:
+        self.pool = pool
+        self.jobs: list[str] = []
+        self.killed = False
+
+    async def run(self, job: Callable[..., Any], *args: Any) -> Any:
+        self.jobs.append(job.__name__)
+        if job.__name__ == "received_body" and not self.killed:
+            self.killed = True
+            return await self.pool.run(os._exit, 1)
+        return await self.pool.run(job, *args)
+
+
+GZIPPED_ARTICLE = Reply(body=gzip.compress(ARTICLE), headers={"Content-Type": "text/html", "Content-Encoding": "gzip"})
+
+
+async def test_a_decode_worker_that_dies_fails_its_fetch_typed_and_the_next_fetch_reads(
+    processes: ProcessWorkers,
+) -> None:
+    """The dead worker is the transport's TransportFailed, "try again"; the replaced pool decodes the next body."""
+    workers = DiesOnFirstDecode(processes)
+    transport = StandaloneTransport(allow_private_addresses=True, workers=workers)
+    async with LocalHttpServer((GZIPPED_ARTICLE,)) as server:
+        url = f"{server.base_url}/article/42"
+        with pytest.raises(TransportFailed) as raised:
+            await transport.fetch("GET", url, max_bytes=1 << 20)
+        response = await transport.fetch("GET", url, max_bytes=1 << 20)
+
+    assert raised.value.message == f"the worker decoding the response from {url} stopped before it finished; try again"
+    assert raised.value.remediation == "try again"
+    assert raised.value.egress is not None, "stamped by the transport like every failure it raises"
+    assert (response.status_code, response.body, response.content_undecodable) == (200, ARTICLE, None)
+    assert workers.jobs == ["received_body", "received_body"]
+
+
+async def read_past_a_robots_file_whose_worker_dies(
+    workers: DiesOnFirstDecode, *, robots_unreadable: Literal["deny", "allow"]
+) -> tuple[Candidate, str]:
+    """One extract() of a page whose robots file's decode worker dies; the result, and the robots read's reason."""
+    robots = Reply(body=b"User-agent: *\nAllow: /\n", headers={"Content-Type": "text/plain"})
+    async with LocalHttpServer((robots, GZIPPED_ARTICLE)) as server:
+        site = server.base_url
+        result = await extract(
+            candidate(f"{site}/article/42"),
+            transport=StandaloneTransport(allow_private_addresses=True, workers=workers),
+            robots_unreadable=robots_unreadable,
+            workers=workers,
+        )
+    return result, (
+        f"robots.txt could not be read (the site could not be reached: the worker decoding the response from "
+        f"{site}/robots.txt stopped before it finished; try again)"
+    )
+
+
+async def test_a_decode_worker_that_dies_on_the_robots_file_is_a_failed_read_under_deny(
+    processes: ProcessWorkers,
+) -> None:
+    workers = DiesOnFirstDecode(processes)
+
+    result, unreadable = await read_past_a_robots_file_whose_worker_dies(workers, robots_unreadable="deny")
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.facets[EXTRACTION_REASON_FACET] == unreadable
+    assert result.facets[EXTRACTION_NEXT_STEP_FACET] == "try again"
+    assert workers.jobs == ["received_body"], "the page is not read"
+
+
+async def test_a_decode_worker_that_dies_on_the_robots_file_leaves_the_page_to_the_replaced_pool(
+    processes: ProcessWorkers,
+) -> None:
+    """The robots file and the page are two bodies of one call in one shared pool: the first one's dead worker does
+    not fail the second."""
+    workers = DiesOnFirstDecode(processes)
+
+    result, unreadable = await read_past_a_robots_file_whose_worker_dies(workers, robots_unreadable="allow")
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
+    assert result.content is not None and "South America" in result.content.text
+    assert result.facets[EXTRACTION_NOTES_FACET] == [
+        f"{unreadable}; this deployment reads a page whose robots.txt cannot be read."
+    ]
+    assert workers.jobs == ["received_body", "received_body", "page_article"]
 
 
 async def test_the_loop_is_free_while_a_page_is_parsed(held: HeldWorkers) -> None:

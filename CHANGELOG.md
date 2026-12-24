@@ -6,6 +6,42 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### search: content decoding refuses only what it cannot decode, and its failures stay typed
+
+**Fixed:** four ways the standalone transport's own content decoding (v0.98.0) turned a readable answer into a
+failure, and two ways a decoding failure escaped untyped (#1623, #1624, #1625):
+
+- **An undecodable `robots.txt` no longer allows every page.** `extract` parsed the empty body `StandaloneTransport.fetch`
+  answers for bytes it could not decode (`Content-Encoding: br` sent unasked, a cut or corrupt gzip body) as a robots
+  file with no rules. After the status checks, such a body is now an unreadable robots file, so the host's
+  `robots_unreadable` decides: under `deny` the page is not read ("try again"), under `allow` it is read and the note
+  says why the robots file could not be read.
+- **A page worker that dies decoding a body is a typed failure of that read.** `StandaloneTransport.fetch` and
+  `StandaloneTransport.request` let the host pool's `BrokenProcessPool` out raw, so `extract` (and `web_fetch`) raised
+  it, and because the pool is shared every body in its hands failed the call that held it. Each such read now raises
+  `TransportFailed` ("try again"), which `extract` records as a failed read; the host's pool (3tears-core's
+  `ProcessWorkers`) replaces itself at its next job, so the next body in the same call decodes.
+- **A `Content-Encoding` token that names no coding is read past** (`utf-8`, `none`, anything not a coding), as
+  httpx's decoder read past it, and the body is decoded by the codings that are named. Only a coding in the IANA
+  registry the transport cannot undo is refused: `br`, `zstd`, `compress`, `x-compress`, `aes128gcm`, `dcb`, `dcz`,
+  `exi`, `pack200-gzip`. `x-gzip` is now read as gzip (RFC 9110 §8.4.1.3); before, it was refused, and httpx returned
+  it still compressed. The record's `content_encoding` still lists the header's tokens as sent.
+- **Stray bytes after a complete gzip body keep the page.** `received_body` took them for another member and threw the
+  decoded page away as corrupt. Another member now starts only where the rest begins `1f 8b`; anything else ends the
+  body, as zlib and httpx's decoder treat it. A member that begins `1f 8b` and does not decode still fails the read.
+  Bytes after a `deflate` stream's end are still refused, as before.
+- **A provider's error answer whose body does not decode reaches the adapter as its status.** `StandaloneTransport.request`
+  raised a plain `TransportFailed` for any undecodable body, so a 401, 429 or 5xx lost its status and `Retry-After`
+  (a 429 became `TransportFailed`, not `RateLimited`). It now raises only for a 2xx; a non-2xx comes back with its
+  status and headers, an empty body and `TransportResponse.content_undecodable` saying why.
+- **A heavy fetcher's undecodable answer is a failed read, not a `ValidationError`.** When a `HeavyFetcher`'s answer
+  carried received facts and `content_undecodable`, `extract` built a `FetchRecord` the record refuses (a rendered page
+  has no received bytes) and raised. It now records the read failed with no fetch record, as for a transport that
+  states no received facts.
+
+**Consumers:** nothing to change. A search adapter now sees an error status whose body did not decode as that status
+(`RateLimited`, `AuthFailed`, ...) where it saw `TransportFailed`.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`
