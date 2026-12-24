@@ -292,7 +292,7 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
 ) -> None:
     """Rung 3a, replayed offline into its store: the print says the one sentence under its first line; every paired
     reading on a range is the bet's, and cost is read by its t test, once. Its question is asked, so the family is
-    decided on the question's own reading, the first grader's (currency's accuracy), alone: its adjusted p is the bet's
+    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's
     staked toward the better side, at α, and every other reading, the t reading of cost among them, is secondary, with
     no adjusted p and no verdict, so no t p bears on a decision. Kept in memory, the line under the first says instead
     that running it again is a new comparison (:func:`test_kept_in_memory_a_comparison_says_running_it_again_is_a_new_one`)."""
@@ -308,8 +308,8 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     on_t = [comparison for comparison in family.comparisons if comparison.basis == "t"]
     on_bet = [comparison for comparison in family.comparisons if comparison.basis == "bounded"]
     assert [comparison.name for comparison in on_t] == ["production_replicating_cost"]
-    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 5
-    assert family.primary == "accuracy" and family.family_size == 1
+    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 6
+    assert family.primary == "whole_invoice" and family.family_size == 1
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
     assert primary.p_adjusted is not None and primary.evidence_better is not None
     secondaries = [comparison for comparison in family.comparisons if comparison is not primary]

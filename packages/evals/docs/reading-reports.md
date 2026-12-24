@@ -236,11 +236,11 @@ the render's):
 
 ```markdown
 # invoices
-"Does v2 read the currency an invoice charges in right more often than v1?"
+"Does v2 read a whole invoice right more often than v1?"
 
-v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
+v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2. At worst it is 1 point behind v1. Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
 “Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
@@ -284,11 +284,12 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
-  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Accuracy: v2 behind v1, proof pending.` on the question's own reading), its change
-  over the paired cases (`Over 30 paired cases, v2 is 1 point behind v1.`), what the interval allows it to be (`The
-  interval allows v2 to be as much as 14 points worse or 12 better.`, its level the table's header), how strong the
-  evidence is (`The evidence that v2 is worse is weak (1.2).`) and what the measure was on each arm, in its own verb
-  (`Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.`; only the pass rate's trials "passed"); a
+  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending.` on the question's own
+  reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the interval
+  allows it to be (`The interval allows v2 to be as much as 1 point worse or 38 better.`, its level the table's header),
+  how strong the evidence is (`The evidence that v2 is better is strong (14); proving it needs evidence of 22.`) and what
+  the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
+  rate's trials "passed"); a
   comparison no bet read says what luck makes of it (`v2 likely worse than v1 (luck alone would do this 5% of the
   time)`), its size and its likely range; then what else the
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `the
