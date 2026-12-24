@@ -1,12 +1,12 @@
 """behavioural tests for ``scripts/check-all.sh``: its steps at once, a red ending it, a suite given no verdict.
 
-The unit and integration suites run on the testament pool, so check-all sends them first and runs lint, typecheck
-and the local suites (the MCP SDK floors, the OpenTelemetry floor, the sidecar) while they run. Off the pool route
+The suites run on the testament pool (unit, integration, the MCP SDK floors, the OpenTelemetry floor, the sidecar), so
+check-all sends them first and runs lint and typecheck while they run. Off the pool route
 ``test.sh`` runs the unit suite on this machine, so check-all runs it first and alone, before any local step. A red anywhere ends
 the gate at once with its status and stops the pool runs still going. The manifest is ``fallback = "pool-only"``, so
 when the pool can't take the unit suite ``test.sh`` exits 2 instead of running it here, and the integration suite
-(``test-integration.sh``, also on the pool) does the same: check-all then runs everything else and fails at the end,
-saying which suite did not run.
+(``test-integration.sh``, also on the pool) does the same, as do the floors and the sidecar: check-all then runs
+everything else and fails at the end, saying which suite did not run.
 
 Self-contained: check-all is staged in a miniature repo under ``tmp_path`` beside stand-in scripts
 that record that they ran and exit as told, so nothing here runs a test or reaches the pool.
@@ -27,7 +27,7 @@ import pytest
 
 _SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "check-all.sh"
 
-#: the scripts check-all runs: the two pool suites run alongside the rest, so in no fixed order among them
+#: the scripts check-all runs: the pool suites run alongside the rest, so in no fixed order among them
 _STEPS = (
     "lint.sh",
     "typecheck.sh",
@@ -314,7 +314,63 @@ def test_the_pool_suites_run_while_the_local_steps_do(tmp_path: Path) -> None:
     assert "All checks passed" in run.output
 
 
-#: the steps that always run on this machine
+#: the suites with dependency versions of their own, and what check-all calls each on the pool
+_OWN_VERSIONS = {
+    "test-mcp-floor.sh": "MCP floor suite",
+    "test-otel-floor.sh": "OpenTelemetry floor suite",
+    "test-sidecar.sh": "sidecar suite",
+}
+
+
+@pytest.mark.parametrize("script", _OWN_VERSIONS)
+def test_the_floors_and_the_sidecar_run_on_the_pool_while_the_local_steps_do(tmp_path: Path, script: str) -> None:
+    """each waits for typecheck to have started, and typecheck for it: they pass only when it was sent to the pool
+    before the local steps and runs beside them.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param script: the suite's script
+    :ptype script: str
+    :return: nothing
+    :rtype: None
+    """
+    suite_started, typecheck_started = tmp_path / "suite-started", tmp_path / "typecheck-started"
+    run = _check_all(
+        tmp_path,
+        test_sh_exit=0,
+        bodies={
+            script: f': > "{suite_started}"\n{_wait_for(typecheck_started)}',
+            "typecheck.sh": f'{_wait_for(suite_started)}\n: > "{typecheck_started}"',
+        },
+    )
+    assert run.returncode == 0, run.output
+    assert f"=== Tests ({_OWN_VERSIONS[script]}, on the pool): exit 0 ===" in run.output
+
+
+@pytest.mark.parametrize(("script", "title"), _OWN_VERSIONS.items())
+def test_a_floor_or_the_sidecar_keeps_the_pool_suites_status_rules(tmp_path: Path, script: str, title: str) -> None:
+    """no verdict lets the rest run and fails the gate at the end, named; a red ends it with the red's status.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param script: the suite's script
+    :ptype script: str
+    :param title: what check-all calls it
+    :ptype title: str
+    :return: nothing
+    :rtype: None
+    """
+    unavailable = _check_all(tmp_path / "unavailable", test_sh_exit=0, bodies={script: "exit 2"})
+    assert unavailable.returncode == 2, unavailable.output
+    assert sorted(unavailable.ran) == sorted(_STEPS)
+    assert f"{title[0].upper()}{title[1:]} NOT run: testament gave no verdict" in unavailable.output
+    assert "All checks passed" not in unavailable.output
+    red = _check_all(tmp_path / "red", test_sh_exit=0, bodies={script: "exit 1", "test-integration.sh": _SLOW})
+    assert red.returncode == 1, red.output
+    assert f"{title} failed (exit 1); stopping the gate" in red.output
+
+
+#: the steps that run on this machine off the pool route
 _LOCAL_STEPS = ("lint.sh", "typecheck.sh", "test-mcp-floor.sh", "test-otel-floor.sh", "test-sidecar.sh")
 
 #: the routes that keep test.sh's whole-suite run on this machine: (extra environment, testament on PATH)

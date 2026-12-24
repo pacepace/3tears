@@ -31,7 +31,7 @@ cd "$REPO_ROOT"
 # `default_selection`, through `./scripts/test.sh --suite integration`, against Postgres, NATS and S3
 # started as child processes inside the pool's container. Its speed tests (`loop_timing`) then run over the
 # same paths in [suites.integration_timing], each batch alone on a quiet runner. test.sh's rules hold: its exit 2 (no verdict),
-# and its refusal of flags that need one local process (-x, --pdb, ...). Nothing runs on this machine.
+# and its refusal of flags that need one local process (-s, --pdb, ...). Nothing runs on this machine.
 #
 # A whole run (no package, no test paths) on the pool runs only the integration areas this branch's changes reach:
 # each suite gets `--changed-since <the nearest long-lived branch>` (scripts/gate_scope.py --base, the branch its

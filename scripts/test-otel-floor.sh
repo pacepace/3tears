@@ -3,6 +3,8 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
+# where the run goes (send_suite): one definition with test.sh's
+. "$REPO_ROOT/scripts/_route.sh"
 
 # Run threetears.observe's OpenTelemetry tests against the OpenTelemetry FLOOR that
 # 3tears-observe declares, not the version uv.lock happens to pin.
@@ -23,7 +25,17 @@ cd "$REPO_ROOT"
 # observe does not depend on, and installing them would let their own OpenTelemetry pins move the
 # versions under test.
 #
-# Usage: ./scripts/test-otel-floor.sh [extra pytest args...]
+# Where: on the testament pool, as the manifest's `otel_floor` suite, wherever test.sh would go there; here off the pool
+# route (no testament, CI, TESTAMENT=off with a TESTAMENT_OFF_REASON, or an environment gate). The suite's command is this
+# script's `pytest` form below, so the pinned environment and pytest's settings in it are one definition.
+#
+# Usage: ./scripts/test-otel-floor.sh [extra pytest options...]
+#        ./scripts/test-otel-floor.sh pytest <pytest args...>   # pytest at the floor, here, with exactly these arguments:
+#                                                               # what .testament.toml's [suites.otel_floor] runs
+
+if [ "${1:-}" != "pytest" ]; then
+    send_suite otel_floor "$@"
+fi
 
 OBSERVE_DIR="packages/observe"
 
@@ -50,22 +62,35 @@ if [ "${#FLOOR_PINS[@]}" -eq 0 ]; then
     exit 1
 fi
 
-echo "observe OpenTelemetry floor under test: ${FLOOR_PINS[*]}"
+# to stderr: on the pool, stdout is pytest's alone
+echo "observe OpenTelemetry floor under test: ${FLOOR_PINS+${FLOOR_PINS[*]}}" >&2
 
-uv run --isolated --no-project --python 3.14 \
-    --with "./$OBSERVE_DIR" \
-    "${FLOOR_PINS[@]}" \
-    --with "pytest>=8.0" \
-    --with "pytest-asyncio>=0.23" \
-    --with "pytest-timeout>=2.3" \
-    pytest \
-        -c "$OBSERVE_DIR/pyproject.toml" \
-        --import-mode=importlib \
-        -o asyncio_mode=auto \
-        -p no:cacheprovider \
-        "$OBSERVE_DIR/tests/test_otel_internals.py" \
-        "$OBSERVE_DIR/tests/test_setup.py" \
-        "$OBSERVE_DIR/tests/test_http_trace_export.py" \
-        "$OBSERVE_DIR/tests/test_tracing.py" \
-        "$OBSERVE_DIR/tests/test_smoke.py" \
-        ${@+"$@"}
+# pytest in the pinned environment, from packages/observe, whose pyproject is the config `-c` names
+at_floor() {
+    cd "$REPO_ROOT/$OBSERVE_DIR"
+    exec uv run --isolated --no-project --python 3.14 \
+        --with "$REPO_ROOT/$OBSERVE_DIR" \
+        ${FLOOR_PINS+"${FLOOR_PINS[@]}"} \
+        --with "pytest>=8.0" \
+        --with "pytest-asyncio>=0.23" \
+        --with "pytest-timeout>=2.3" \
+        pytest \
+            -c pyproject.toml \
+            --import-mode=importlib \
+            -o asyncio_mode=auto \
+            -p no:cacheprovider \
+            "$@"
+}
+
+if [ "${1:-}" = "pytest" ]; then
+    shift
+    at_floor "$@"
+fi
+# the pool's suite lists the same files (tests/enforcement/test_otel_floor.py holds it to them)
+at_floor \
+    tests/test_otel_internals.py \
+    tests/test_setup.py \
+    tests/test_http_trace_export.py \
+    tests/test_tracing.py \
+    tests/test_smoke.py \
+    "$@"

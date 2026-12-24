@@ -13,18 +13,20 @@ cd "$REPO_ROOT"
 #                whatever the branch changed. Without it, the YugabyteDB suites run only when the branch's changes
 #                reach the database (scripts/test-integration.sh, scripts/gate_scope.py).
 #
-# The unit and integration suites run on the testament pool, so this machine only waits for them: they are sent
-# first, and run while lint, typecheck and the local suites (the MCP SDK floors, the OpenTelemetry floor, the
-# sidecar) run here one after another, since those share this machine's cores. Each pool run writes to a log of its
+# Every test suite runs on the testament pool: the unit and integration suites, and the suites with dependency versions
+# of their own (the MCP SDK floors, the OpenTelemetry floor, the sidecar). This machine only waits for them: they are
+# sent first, and run while lint and typecheck run here one after the other. Each pool run writes to a log of its
 # own, printed whole when it ends. A red ends the gate with its status and stops what is still running, so a failure
 # is not held behind the slowest suite: a local red at once, a pool red as soon as the local step running when it
 # arrives ends (those steps stream their output here, so none is cut short).
 #
 # Off the pool route (no testament, CI, TESTAMENT=off, or one of test.sh's environment gates set), test.sh runs the
-# unit suite here: four pytest workers, then the loop_timing tests serially. Beside lint, strict mypy and the local
+# unit suite here: four pytest workers, then the loop_timing tests serially. Beside lint, strict mypy and the other
 # suites on the same cores, a bound on the code becomes a bound on the machine, and the loop-stall guard and the
 # loop_timing tests fail at random. So there the unit suite is a local step of its own, run first and alone, with
-# the same rules: exit 2 is no verdict, reported at the end; any other red ends the gate.
+# the same rules: exit 2 is no verdict, reported at the end; any other red ends the gate. The floor suites and the
+# sidecar take the same route as the unit suite (scripts/_route.sh), so there they are local steps too, after lint and
+# typecheck.
 BOUNDARY=""
 for arg in "$@"; do
     case "$arg" in
@@ -82,16 +84,30 @@ start_pool() {
 # stopped the run (the manifest is pool-only). The gate goes on, and fails at the end saying which suite did not run.
 # Any other non-zero status is a red: the gate stops at once with it. docs/testing.md, "When the pool is down".
 unit_status=""
-integration_status=""
+#: the pool runs testament gave no verdict on, as the gate's last lines name them
+NO_VERDICT=()
+
+# what a pool run's name is called in the gate's output
+pool_title() {
+    case "$1" in
+        unit) echo "unit suite" ;;
+        integration) echo "integration suite" ;;
+        mcp-floor) echo "MCP floor suite" ;;
+        otel-floor) echo "OpenTelemetry floor suite" ;;
+        sidecar) echo "sidecar suite" ;;
+        *) echo "$1" ;;
+    esac
+}
 
 # print a finished pool run's log and record its status; a red ends the gate
 finish_pool() {
-    local index="$1" name="${POOL_NAMES[$1]}" status
+    local index="$1" name="${POOL_NAMES[$1]}" status title
+    title="$(pool_title "$name")"
     # absent when the run's shell died before writing it (collect_pool): a run that left no status is a red
     status="$(cat "$LOGS/${name}.status" 2>/dev/null || true)"
     case "$status" in
         '' | *[!0-9]*)
-            echo "check-all.sh: the ${name} suite's run left no exit status ('${status}'); treating it as red" >&2
+            echo "check-all.sh: the ${title}'s run left no exit status ('${status}'); treating it as red" >&2
             status=1
             ;;
     esac
@@ -99,18 +115,14 @@ finish_pool() {
     # reaped: its pid may be reused, so the exit trap must not signal it
     POOL_PIDS[index]=""
     echo ""
-    case "$name" in
-        unit) echo "=== Tests (unit suite, on the pool): exit ${status} ===" ;;
-        integration) echo "=== Tests (integration suite, on the pool): exit ${status} ===" ;;
-    esac
+    echo "=== Tests (${title}, on the pool): exit ${status} ==="
     cat "$LOGS/${name}.log"
-    case "$name" in
-        unit) unit_status="$status" ;;
-        integration) integration_status="$status" ;;
-    esac
-    if [ "$status" -ne 0 ] && [ "$status" -ne 2 ]; then
+    if [ "$status" -eq 2 ]; then
+        # as a sentence starts (bash 3.2 has no ${title^})
+        NO_VERDICT+=("$(printf '%s' "${title:0:1}" | tr '[:lower:]' '[:upper:]')${title:1}")
+    elif [ "$status" -ne 0 ]; then
         echo "" >&2
-        echo "=== ${name} suite failed (exit ${status}); stopping the gate ===" >&2
+        echo "=== ${title} failed (exit ${status}); stopping the gate ===" >&2
         exit "$status"
     fi
 }
@@ -181,6 +193,15 @@ else
     start_pool integration "$REPO_ROOT/scripts/test-integration.sh" -rs
 fi
 
+# The suites with dependency versions of their own, by the route the unit suite takes: their scripts decide by the same
+# function (send_suite, scripts/_route.sh). CI's static job runs the two floors too.
+if [ -z "$unit_here" ]; then
+    echo "=== Tests (the MCP and OpenTelemetry floors, the sidecar, on the pool): sent ==="
+    start_pool mcp-floor "$REPO_ROOT/scripts/test-mcp-floor.sh" -q
+    start_pool otel-floor "$REPO_ROOT/scripts/test-otel-floor.sh" -q
+    start_pool sidecar "$REPO_ROOT/scripts/test-sidecar.sh"
+fi
+
 # off the pool route the unit suite runs here, before the other local steps and alone (the header says why)
 if [ -n "$unit_here" ]; then
     collect_pool
@@ -198,32 +219,28 @@ fi
 
 local_step "Lint" "$REPO_ROOT/scripts/lint.sh"
 local_step "Typecheck" "$REPO_ROOT/scripts/typecheck.sh"
-# CI runs this too; it stays local because it overlays the MCP SDK floors on the locked environment.
-local_step "Tests (the MCP packages at their SDK floors)" "$REPO_ROOT/scripts/test-mcp-floor.sh" -q
-# CI runs this too; it stays local because it pins observe's OpenTelemetry floors in an isolated env.
-local_step "Tests (observe at its OpenTelemetry floor)" "$REPO_ROOT/scripts/test-otel-floor.sh" -q
-# The sidecar has its own venv (nodriver is AGPL and never enters the workspace one), so the
-# workspace suite carries --ignore for it. Ruff still formats its source, and mypy still does not
-# check it, which left a window where an autofix could write a syntax error that every gate
-# reported as clean. This closes it.
-local_step "Tests (nodriver sidecar)" "$REPO_ROOT/scripts/test-sidecar.sh"
+if [ -n "$unit_here" ]; then
+    local_step "Tests (the MCP packages at their SDK floors)" "$REPO_ROOT/scripts/test-mcp-floor.sh" -q
+    local_step "Tests (observe at its OpenTelemetry floor)" "$REPO_ROOT/scripts/test-otel-floor.sh" -q
+    # The sidecar has its own venv (nodriver is AGPL and never enters the workspace one), so the
+    # workspace suite carries --ignore for it. Ruff still formats its source, and mypy still does not
+    # check it, which left a window where an autofix could write a syntax error that every gate
+    # reported as clean. This closes it.
+    local_step "Tests (nodriver sidecar)" "$REPO_ROOT/scripts/test-sidecar.sh"
+fi
 
 echo ""
 echo "=== Waiting for the pool runs ==="
 collect_pool wait
 
-if [ "$unit_status" -eq 2 ] || [ "${integration_status:-0}" -eq 2 ] || [ -n "$integration_skipped" ]; then
+if [ "${unit_status:-0}" -eq 2 ] || [ ${#NO_VERDICT[@]} -gt 0 ] || [ -n "$integration_skipped" ]; then
     echo ""
-    if [ "$unit_status" -eq 2 ]; then
-        if [ -n "$unit_here" ]; then
-            echo "=== Unit suite NOT run: test.sh gave no verdict here (exit 2; its message above says why). ===" >&2
-        else
-            echo "=== Unit suite NOT run: testament gave no verdict (exit 2). ===" >&2
-        fi
+    if [ "${unit_status:-0}" -eq 2 ]; then
+        echo "=== Unit suite NOT run: test.sh gave no verdict here (exit 2; its message above says why). ===" >&2
     fi
-    if [ "${integration_status:-0}" -eq 2 ]; then
-        echo "=== Integration suite NOT run: testament gave no verdict (exit 2). ===" >&2
-    fi
+    for title in ${NO_VERDICT+"${NO_VERDICT[@]}"}; do
+        echo "=== ${title} NOT run: testament gave no verdict (exit 2). ===" >&2
+    done
     if [ -n "$integration_skipped" ]; then
         echo "=== Integration suite NOT run here: ${integration_skipped}; run ./scripts/test-integration.sh -rs where the pool is reachable, or TESTAMENT=off TESTAMENT_OFF_REASON=\"...\" ./scripts/test-integration.sh <package> -rs on a machine with Docker. ===" >&2
     fi

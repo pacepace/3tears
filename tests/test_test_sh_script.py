@@ -337,17 +337,17 @@ class TestAnotherSuite:
         assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
 
     def test_a_local_flag_with_a_suite_is_refused(self, repo: Path) -> None:
-        """named files with ``-x`` would run here, outside the suite named, so the pair is refused.
+        """named files with ``-s`` would run here, outside the suite named, so the pair is refused.
 
         :param repo: the miniature repo root
         :ptype repo: Path
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["--suite", "integration", _EVALS_FILE, "-x"])
+        run = _run(repo, ["--suite", "integration", _EVALS_FILE, "-s"])
         assert run.returncode == 2
         assert run.argv == []
-        assert "--suite integration runs on the testament pool, and -x keeps this run local" in run.stderr
+        assert "--suite integration runs on the testament pool, and -s keeps this run local" in run.stderr
 
 
 class TestAPackageWithOnlyFlagsRunsTheWholePackage:
@@ -866,6 +866,22 @@ class TestTestamentOffNeedsAReason:
         assert run.returncode == 0, run.stderr
         assert "test.sh: running locally, not via testament: debugging under pdb" in run.stderr
         assert run.argv == ["uv", "run", "pytest", "packages/core/tests/", "-m", "not long_simulation"]
+        assert "the pool runs named test files too" not in run.stderr
+
+    def test_named_files_with_a_reason_run_here_and_are_told_the_pool_takes_them(self, repo: Path) -> None:
+        """a reason still takes named files local, and the run says the pool would have taken them.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(
+            repo, ["evals", _EVALS_FILE], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "delegate, named files"}
+        )
+        assert run.returncode == 0, run.stderr
+        assert run.argv == ["uv", "run", "pytest", _EVALS_FILE]
+        assert "the pool runs named test files too" in run.stderr
 
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
@@ -1050,28 +1066,18 @@ class TestDashMGoesToThePool:
 
 
 class TestFlagsThatNeedOneLocalProcess:
-    """``-x``, ``--maxfail``, ``--lf``, ``-n`` and their kin: the pool can't take them, and the manifest is pool-only.
+    """``--sw``, ``-s``, ``--pdb`` and their kin: the pool can't take them, and the manifest is pool-only.
 
-    A run naming only test files runs here with them; a wider one is refused rather than load this machine.
+    A run naming only test files runs here with them; a wider one is refused rather than load this machine. The flags
+    the pool takes itself (``-x``, ``--maxfail``, ``--lf``, ``--ff``, ``-n``) keep nothing here.
     """
 
     @pytest.mark.parametrize(
         "flags",
         [
-            pytest.param(["-x"], id="x"),
-            pytest.param(["-vx"], id="bundle"),
-            pytest.param(["--maxfail", "2"], id="maxfail"),
-            pytest.param(["--maxfail=2"], id="maxfail-joined"),
-            pytest.param(["--lf"], id="lf"),
-            pytest.param(["--last-failed"], id="last-failed"),
-            pytest.param(["-n", "4"], id="xdist"),
-            pytest.param(["-n4"], id="xdist-joined"),
-            pytest.param(["--numprocesses=auto"], id="numprocesses"),
-            pytest.param(["--ff"], id="failed-first"),
             pytest.param(["--sw"], id="stepwise"),
             pytest.param(["--sw-skip"], id="stepwise-skip"),
             pytest.param(["-xvs"], id="bundle-x-first"),
-            pytest.param(["-xrs"], id="bundle-before-a-value"),
             pytest.param(["-s"], id="no-capture"),
             pytest.param(["-vs"], id="no-capture-bundle"),
             pytest.param(["-srx"], id="no-capture-before-a-value"),
@@ -1098,14 +1104,14 @@ class TestFlagsThatNeedOneLocalProcess:
         assert "name the files" in run.stderr
 
     def test_a_directory_is_wider_than_named_files(self, repo: Path) -> None:
-        """a directory selection with ``-x`` is refused too.
+        """a directory selection with ``-s`` is refused too.
 
         :param repo: the miniature repo root
         :ptype repo: Path
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["evals", "packages/evals/tests", "-x"])
+        run = _run(repo, ["evals", "packages/evals/tests", "-s"])
         assert run.returncode == 2
         assert run.argv == []
 
@@ -1114,7 +1120,7 @@ class TestFlagsThatNeedOneLocalProcess:
         [pytest.param([_EVALS_FILE], id="file"), pytest.param([f"{_EVALS_FILE}::test_y"], id="node-id")],
     )
     def test_named_test_files_run_here_with_them(self, repo: Path, selection: list[str]) -> None:
-        """named files with ``-x`` run locally, exactly as named, and say why.
+        """named files with ``-s`` run locally, exactly as named, and say why.
 
         :param repo: the miniature repo root
         :ptype repo: Path
@@ -1123,10 +1129,10 @@ class TestFlagsThatNeedOneLocalProcess:
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["evals", *selection, "-x"])
+        run = _run(repo, ["evals", *selection, "-s"])
         assert run.returncode == 0, run.stderr
-        assert run.argv == ["uv", "run", "pytest", *selection, "-x"]
-        assert "running locally, not via testament: -x needs one local pytest process" in run.stderr
+        assert run.argv == ["uv", "run", "pytest", *selection, "-s"]
+        assert "running locally, not via testament: -s needs one local pytest process" in run.stderr
 
     @pytest.mark.parametrize(
         "flags",
@@ -1136,10 +1142,29 @@ class TestFlagsThatNeedOneLocalProcess:
             pytest.param(["-vv"], id="verbose"),
             pytest.param(["--capture", "sys"], id="capture-sys"),
             pytest.param(["-p", "no:randomly"], id="plugin"),
+            pytest.param(["-x"], id="x"),
+            pytest.param(["--exitfirst"], id="exitfirst"),
+            pytest.param(["-vx"], id="x-bundle"),
+            pytest.param(["-xrs"], id="x-bundle-before-a-value"),
+            pytest.param(["--maxfail", "2"], id="maxfail"),
+            pytest.param(["--maxfail=2"], id="maxfail-joined"),
+            pytest.param(["--lf"], id="lf"),
+            pytest.param(["--last-failed"], id="last-failed"),
+            pytest.param(["--ff"], id="ff"),
+            pytest.param(["--failed-first"], id="failed-first"),
+            pytest.param(["-n", "4"], id="xdist"),
+            pytest.param(["-n4"], id="xdist-joined"),
+            pytest.param(["--numprocesses=auto"], id="numprocesses"),
         ],
     )
-    def test_flags_that_keep_nothing_local_go_to_the_pool(self, repo: Path, flags: list[str]) -> None:
-        """``-rx`` asks for a report of xfails, not a stop at the first failure; these go to the pool.
+    @pytest.mark.parametrize(
+        "selection", [pytest.param([], id="package"), pytest.param(["packages/core/tests/test_a.py"], id="file")]
+    )
+    def test_flags_that_keep_nothing_local_go_to_the_pool(
+        self, repo: Path, flags: list[str], selection: list[str]
+    ) -> None:
+        """a report of skips is no ``-s``, and the pool stops at a failure, reruns the last ones and splits the work
+        itself: these go to the pool as given, for a package and for a named file.
 
         :param repo: the miniature repo root
         :ptype repo: Path
@@ -1148,22 +1173,24 @@ class TestFlagsThatNeedOneLocalProcess:
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["core", *flags])
+        (repo / "packages/core/tests/test_a.py").write_text("def test_a() -> None:\n    pass\n")
+        run = _run(repo, ["core", *selection, *flags])
         assert run.returncode == 0, run.stderr
-        assert run.argv[:2] == ["testament", "run"]
+        assert run.argv == [*_POOL, "--", *(selection or ["packages/core/tests/"]), *flags]
+        assert not [call for call in run.calls if call[0] == "uv"], run.calls
 
     def test_areas_with_a_local_flag_are_refused(self, repo: Path) -> None:
-        """named files with ``-x`` run here, where no areas exist, so an area flag beside them is refused.
+        """named files with ``-s`` run here, where no areas exist, so an area flag beside them is refused.
 
         :param repo: the miniature repo root
         :ptype repo: Path
         :return: nothing
         :rtype: None
         """
-        run = _run(repo, ["evals", _EVALS_FILE, "--area", "evals", "-x"])
+        run = _run(repo, ["evals", _EVALS_FILE, "--area", "evals", "-s"])
         assert run.returncode == 2
         assert run.argv == []
-        assert "-x keeps this run local; name test files instead" in run.stderr
+        assert "-s keeps this run local; name test files instead" in run.stderr
 
     @pytest.mark.parametrize(
         ("env", "testament"),
@@ -1292,6 +1319,25 @@ class TestWhenThePoolGivesNoVerdict:
         last = run.stderr.strip().splitlines()[-1]
         assert "An agent stops here and tells the person" in last
         assert "one at a time on a machine with Docker, only if the person agrees" in last
+        assert "no package or whole-suite rerun" not in last
+
+    @pytest.mark.parametrize("suite", ["mcp_floor", "otel_floor", "sidecar"])
+    def test_a_suite_with_a_script_of_its_own_names_that_scripts_local_run(self, repo: Path, suite: str) -> None:
+        """after a floor or the sidecar the closing line names the script's own local form, a person's choice too.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param suite: the suite given no verdict
+        :ptype suite: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["--suite", suite], testament_exit=75)
+        assert run.returncode == 2
+        assert len(run.calls) == 1, "a local run took the pool's place"
+        last = run.stderr.strip().splitlines()[-1]
+        assert "An agent stops here and tells the person" in last
+        assert "its script" in last and "only if the person agrees" in last
         assert "no package or whole-suite rerun" not in last
 
     def test_testament_s_exit_75_is_this_script_s_exit_2(self, repo: Path) -> None:

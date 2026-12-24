@@ -135,6 +135,10 @@ site = "tests/test_check_all_script.py:_check_all"
 why = "runs scripts/check-all.sh itself under bash, the subject of the test"
 
 [[suites.default.uncacheable]]
+site = "tests/test_own_version_suites_script.py:_run"
+why = "runs the floor and sidecar scripts themselves under bash, the subject of the test"
+
+[[suites.default.uncacheable]]
 site = "tests/test_update_test_durations_script.py:_run"
 why = "runs the durations script itself under bash, the subject of the test"
 
@@ -317,6 +321,73 @@ why = "reads this checkout's release tags, the subject of the changelog check's 
 [[suites.release.uncacheable]]
 site = "tests/enforcement/scan_cache.py:tree_id"
 why = "names the tree a release tag points at, so the public-API ledger reads the baseline release's surface"
+
+# Three suites with dependency versions of their own, which the workspace's locked environment cannot run. Each is its
+# script's pool form: scripts/test-mcp-floor.sh, test-otel-floor.sh and test-sidecar.sh send it (through scripts/test.sh)
+# where test.sh would go to the pool, and run the same tests here otherwise; CI's static job runs the two floors on
+# GitHub's runner. Their commands carry the unit suite's marker expression, so a test that belongs to another suite, or
+# reads a credential, is left to it.
+#
+# The MCP SDK floors: 3tears-mcp, 3tears-models and the evals tests that touch an MCP SDK, at the floors those packages
+# declare. The command is the script itself, which reads the floors from the pyprojects, overlays them on the locked
+# environment and refuses to run unless the overlay took, so a batch on any runner is at the floors or fails.
+# `default_selection` is the script's own list; tests/enforcement/test_mcp_floor.py holds the two together.
+[suites.mcp_floor]
+adapter = "pytest"
+command = ["./scripts/test-mcp-floor.sh", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
+default_selection = [
+    "packages/mcp",
+    "packages/models",
+    "packages/evals/tests/test_action_catalogue.py",
+    "packages/evals/tests/test_api_tiers.py",
+    "packages/evals/tests/test_apparatus_settings.py",
+    "packages/evals/tests/test_booking_rung.py",
+    "packages/evals/tests/test_declared_holdbacks.py",
+    "packages/evals/tests/test_extraction_import_boundary.py",
+    "packages/evals/tests/test_fastmcp_hooks.py",
+    "packages/evals/tests/test_fastmcp_transport.py",
+    "packages/evals/tests/test_one_owner_of_number_forms.py",
+    "packages/evals/tests/test_package_matrix.py",
+    "packages/evals/tests/test_refusal_remedies.py",
+]
+
+# observe at the OpenTelemetry floor its `otel` extra declares, in an isolated environment the script builds. It runs in
+# packages/observe, whose pyproject is its pytest config, so the root conftest (threetears.core, langchain) stays out.
+# Its setup builds that environment once, into the uv cache, and installs no workspace.
+# tests/enforcement/test_otel_floor.py holds `default_selection` to the script's list.
+[suites.otel_floor]
+adapter = "pytest"
+cwd = "packages/observe"
+command = ["../../scripts/test-otel-floor.sh", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
+default_selection = [
+    "packages/observe/tests/test_otel_internals.py",
+    "packages/observe/tests/test_setup.py",
+    "packages/observe/tests/test_http_trace_export.py",
+    "packages/observe/tests/test_tracing.py",
+    "packages/observe/tests/test_smoke.py",
+]
+
+[suites.otel_floor.setup]
+timeout_s = 1800
+steps = [["./scripts/test-otel-floor.sh", "pytest", "--version"]]
+
+# The nodriver sidecar's own tests, in its own venv: nodriver is AGPL-3.0 and never enters the workspace's, which is why
+# the workspace's pytest ignores this tree. The sidecar runs on Python 3.12 (its .python-version and Dockerfile), and its
+# suite must too: `except A, B:`, the fault it was made to catch, is valid syntax on 3.14. The image has 3.14 alone and
+# forbids uv to download another, so this suite's `env` (which replaces the project's whole) lets uv fetch the 3.12 its
+# release pins by hash, kept beside the uv cache.
+# `max_batches_per_runner`: its x11vnc stand-in binds a fixed port, which two batches in one container would fight over.
+[suites.sidecar]
+adapter = "pytest"
+cwd = "packages/scrape/sidecar"
+command = ["uv", "run", "--frozen", "pytest", "-m", "not integration and not loop_timing and not docker and not secrets and not long_simulation and not release_tags"]
+default_selection = ["packages/scrape/sidecar/tests/"]
+max_batches_per_runner = 1
+env = { UV_CACHE_DIR = "/tr/cache/uv", UV_PYTHON_DOWNLOADS = "automatic", UV_PYTHON_INSTALL_DIR = "/tr/cache/uv-python" }
+
+[suites.sidecar.setup]
+timeout_s = 1800
+steps = [["uv", "sync", "--frozen", "--directory", "packages/scrape/sidecar", "--quiet"]]
 
 # The integration suite: the tests marked `integration` that need only Postgres, NATS or S3, with those
 # services started inside the pool's container as child processes (threetears.core.testing.services),

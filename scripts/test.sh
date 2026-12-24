@@ -19,6 +19,8 @@ cd "$REPO_ROOT"
 #   ./scripts/test.sh --not-area evals    # everything but evals, on the pool (areas: .testament.toml)
 #   ./scripts/test.sh --suite integration packages/scheduled-jobs/tests/integration   # another suite, on the pool
 #   ./scripts/test.sh --suite release     # the tests that read release tags (`release_tags`), on the pool
+#   ./scripts/test.sh evals packages/evals/tests/test_x.py -x    # stop at the first failure (--maxfail, --lf, --ff too),
+#                                         # on the pool as any other run
 #
 # Test paths (`.py` files, `file.py::name` node ids or directories, under packages/ or tests/) run
 # instead of the package's whole tests/, on the pool or locally alike. A package name with only
@@ -215,22 +217,25 @@ for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
     esac
 done
 
-# Flags that keep a run on this machine: they need one local pytest process (stop at the first
-# failure, rerun the last failures, step through, xdist) or this terminal (`-s`, `--pdb`,
-# `--trace`). The pool can't honour them: the manifest's `fallback = "pool-only"` refuses the first
-# kind, and testament runs the second here whatever the manifest says. A run that names only test
+# Flags that keep a run on this machine: they need one local pytest process (`--sw`, stepping through the failures) or
+# this terminal (`-s`, `--pdb`, `--trace`). The pool can't honour them: the manifest's `fallback = "pool-only"` refuses
+# the first kind, and testament runs the second here whatever the manifest says. A run that names only test
 # files (no package-wide or directory selection) runs locally with them; any wider run is refused,
 # since that would load this machine with a whole package.
 #
-# A short-option bundle (`-vxs`, `-xrs`) is read letter by letter up to the first option that takes
-# a value (`-r`, `-k`, ...), whose value is the rest of the bundle: `-rx` reports xfails, it is no -x.
+# The pool takes every other flag itself (`testament run --help`): `-x` and `--maxfail N` stop the run after the Nth
+# failure, `--lf` and `--ff` read the failures this machine recorded for this worktree's last runs, and `-n` is left out
+# of what it is sent, since it splits the tests across its runners.
+#
+# A short-option bundle (`-vsx`, `-srx`) is read letter by letter up to the first option that takes
+# a value (`-r`, `-k`, ...), whose value is the rest of the bundle: `-rs` reports skips, it is no -s.
 bundle_keeps_local() {
     local rest="${1#-}" c
     while [ -n "$rest" ]; do
         c="${rest:0:1}"
         case "$c" in
-            x | s | n) return 0 ;;
-            v | q | l) ;;
+            s) return 0 ;;
+            v | q | l | x) ;;
             *) return 1 ;;
         esac
         rest="${rest:1}"
@@ -266,9 +271,7 @@ for arg in ${EXTRA_ARGS+"${EXTRA_ARGS[@]}"}; do
         continue
     fi
     case "$arg" in
-        -x | --exitfirst | --maxfail | --maxfail=* | --lf | --last-failed | --ff | --failed-first | \
-            --sw | --stepwise | --sw-skip | --stepwise-skip | -n | -n* | --numprocesses | --numprocesses=* | \
-            -s | --capture=no | --pdb | --trace)
+        --sw | --stepwise | --sw-skip | --stepwise-skip | -s | --capture=no | --pdb | --trace)
             needs_local_process="$arg"
             ;;
         --capture) capture_value=1 ;;
@@ -294,6 +297,9 @@ if [ "$route_off" = "TESTAMENT=off" ] && [ -z "$local_only" ]; then
         exit 2
     fi
     echo "test.sh: running locally, not via testament: ${TESTAMENT_OFF_REASON}" >&2
+    if [ -n "$only_files" ] && command -v testament >/dev/null 2>&1; then
+        echo "test.sh: the pool runs named test files too, with -x, --maxfail, --lf and --ff: without TESTAMENT=off this machine is spared the run" >&2
+    fi
 fi
 if command -v testament >/dev/null 2>&1 && [ -n "$local_only" ]; then
     echo "test.sh: running locally, not via testament: ${local_only}" >&2
@@ -441,9 +447,14 @@ if [ -z "$route_off" ]; then
         # the unit suite never reruns wide here; the integration suite may, one package at a time on a
         # machine with Docker, when the person agrees (CLAUDE.md, docs/testing.md "When the pool is down")
         rerun="no package or whole-suite rerun with TESTAMENT=off"
-        if [ "$SUITE" = "integration" ]; then
-            rerun="an integration package may run here through testcontainers, one at a time on a machine with Docker, only if the person agrees"
-        fi
+        case "$SUITE" in
+            integration)
+                rerun="an integration package may run here through testcontainers, one at a time on a machine with Docker, only if the person agrees"
+                ;;
+            mcp_floor | otel_floor | sidecar)
+                rerun="its script (test-mcp-floor.sh, test-otel-floor.sh or test-sidecar.sh) runs it here with TESTAMENT=off and a TESTAMENT_OFF_REASON, only if the person agrees"
+                ;;
+        esac
         echo "test.sh: testament gave no verdict (exit 2). If the pool, this machine's key or its testament release stopped the run, docs/testing.md, \"When the pool is down\", says how to go on. An agent stops here and tells the person: ${rerun}." >&2
     fi
     exit "$pool_status"
@@ -454,7 +465,7 @@ if [ ${#AREA_ARGS[@]} -gt 0 ]; then
     exit 2
 fi
 if [ "$SUITE" != "default" ]; then
-    echo "test.sh: --suite ${SUITE} selects a suite on the testament pool, and this run is local; the integration suite's local form is scripts/test-integration.sh" >&2
+    echo "test.sh: --suite ${SUITE} selects a suite on the testament pool, and this run is local; the integration suite's local form is scripts/test-integration.sh, and mcp_floor's, otel_floor's and sidecar's their own scripts (test-mcp-floor.sh, test-otel-floor.sh, test-sidecar.sh)" >&2
     exit 2
 fi
 

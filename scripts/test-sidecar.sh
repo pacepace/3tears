@@ -15,9 +15,19 @@ set -euo pipefail
 # workspace suite. Only this suite could catch it, and nothing ran this suite.
 #
 # Requires `uv`, which resolves the sidecar's own pyproject.toml.
+#
+# Where: on the testament pool, as the manifest's `sidecar` suite (in the sidecar's own venv there too), wherever test.sh
+# would go there; here off the pool route (no testament, CI, TESTAMENT=off with a TESTAMENT_OFF_REASON, or an
+# environment gate).
+#
+# Usage: ./scripts/test-sidecar.sh [extra pytest options...]
 
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 SIDECAR="$REPO_ROOT/packages/scrape/sidecar"
+# where the run goes (send_suite): one definition with test.sh's
+. "$REPO_ROOT/scripts/_route.sh"
+
+send_suite sidecar "$@"
 
 cd "$SIDECAR"
 uv run pytest tests/ "$@"
