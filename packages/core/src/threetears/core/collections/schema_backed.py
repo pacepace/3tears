@@ -190,6 +190,7 @@ from threetears.core.serialization import resolve_base_type
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.step_timing import StepTimings
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
+from threetears.core.utils._run_again import committing_in_parts
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.keys import (
@@ -4787,6 +4788,10 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
             could not; the rows are loaded and this process's caches dropped
         :raises DeltaFileRefusedError: when the table opts in to delta files and no ``delta`` is given: the store
             copies the files itself, so no row passes through this process to be saved in one
+        :raises DataLayerUnavailableError: when L3 is out of reach, or the database refused a step of the load with a
+            conflict or a deadlock every time it was run: the delete of the prefixes it replaces, or one of its
+            transactions. Never ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``, which would say
+            that nothing landed: whatever committed before the refusal stays
         :raises LoadPrefixesTooLargeError: with a ``delta``, when the load's key prefixes and its copy-only drops pass
             :data:`~threetears.core.collections.epoch_change.LOAD_KEY_PREFIXES_MAX_BYTES`; nothing is sent, the
             replaced prefixes' delete included
@@ -5225,6 +5230,8 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
         :return: nothing
         :rtype: None
         :raises ValueError: when the store opens no connection of its own, or as :meth:`delete_prefixes`
+        :raises DataLayerUnavailableError: when the database refused the delete with a conflict or a deadlock every
+            time it was run
         """
         acquire = getattr(store, "acquire", None)
         if acquire is None:
@@ -5247,13 +5254,15 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
 
         # its touch of the scopes meets every other writer's just before the COMMIT, so YugabyteDB may refuse it with a
         # conflict; nothing of a refused one stays in L3, and the delete stamps anew, so the whole of it is run again
-        transaction = await retry_serialization_conflicts(
-            deleted,
-            attempts=_REPLACED_CONFLICT_ATTEMPTS,
-            first_wait=_REPLACED_CONFLICT_FIRST_WAIT,
-            what="the delete of the prefixes a load replaces",
-            extra={"table": self.table_name},
-        )
+        # refused every time, it is a step of a load, which raises one type whichever step was refused
+        with committing_in_parts(f"a load of {self.table_name!r}, deleting the prefixes it replaces,"):
+            transaction = await retry_serialization_conflicts(
+                deleted,
+                attempts=_REPLACED_CONFLICT_ATTEMPTS,
+                first_wait=_REPLACED_CONFLICT_FIRST_WAIT,
+                what="the delete of the prefixes a load replaces",
+                extra={"table": self.table_name},
+            )
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
 

@@ -5,11 +5,16 @@ aborted the transaction, so nothing of it landed, and it may be run again whole.
 :func:`~threetears.core.utils.retry_serialization_conflicts` runs its unit again on them, and
 :func:`~threetears.core.collections.caller_transaction.outcome_known` takes a write that raised one as never committed.
 
-So a call that commits as it goes (a load from files, a batch run statement by statement) never raises either: the
-refusal ended one of its transactions, and those before it stay committed. It runs under :func:`committing_in_parts`,
-which raises :class:`~threetears.core.exceptions.DataLayerUnavailableError` instead, whichever store it runs on, and
-whether or not an earlier part landed: a pod cannot tell (the hub's reply does not say), and a caller should not have to
-know which store it has.
+So a call that commits as it goes never raises either: the refusal ended one of its transactions, and those before it
+stay committed. It runs under :func:`committing_in_parts`, which raises
+:class:`~threetears.core.exceptions.DataLayerUnavailableError` instead, whichever store it runs on, and whether or not
+an earlier part landed: a pod cannot tell (the hub's reply does not say), and a caller should not have to know which
+store it has. Such calls are:
+
+* a load from files, a collection's or a store's, each step of it (the delete of the prefixes it replaces is one);
+* a batch run statement by statement (``execute_batch(..., transaction=False)``);
+* a bulk write the SQL store sends as several statements on no transaction (``upsert_many``, ``delete_many``,
+  ``delete_many_returning``, a stamped table's ``mark_gone``). Sent as one statement it keeps the database's error.
 """
 
 from __future__ import annotations
@@ -46,6 +51,6 @@ def committing_in_parts(what: str) -> Iterator[None]:
         yield
     except RUN_AGAIN_ERRORS as refused:
         raise DataLayerUnavailableError(
-            f"{what} failed: {refused} (SQLSTATE {refused.sqlstate}); it commits as it goes, so what ran before this "
-            f"stays committed: read what landed before sending it again"
+            f"{what} failed: {refused} (SQLSTATE {refused.sqlstate}); it commits as it goes, so any part of it that "
+            f"committed before this stays: read what landed before sending it again"
         ) from refused

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 
 from threetears.core.backends.sql import SqlL3Backend
@@ -261,6 +262,21 @@ async def test_a_pod_s_replaced_prefixes_delete_the_hub_refuses_with_a_conflict_
     assert hub.sent("tx.commit") == (3 if door == "tx.commit" else 1), "one transaction commits"
     assert all(body["prefixes"] == [{"office_key": "sn_NC1"}] for body in _bodies(hub))
     assert all(body["source_version"] == 17 for body in _bodies(hub))
+
+
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01"])
+async def test_a_load_whose_replaced_prefixes_delete_is_refused_every_time_raises_as_any_refused_load(
+    root: Path, monkeypatch: pytest.MonkeyPatch, sqlstate: str
+) -> None:
+    """Flips if a load raises the database's own conflict or deadlock when the step refused is its delete of the
+    prefixes it replaces, and ``DataLayerUnavailableError`` when it is a transaction of rows: a caller handles one type,
+    whichever step was refused."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    hub = _RefusingHub("tx.delete_prefixes", "QUERY_FAILED", sqlstate, refusals=100)
+    with pytest.raises(DataLayerUnavailableError, match=f"deleting the prefixes it replaces.*{sqlstate}") as raised:
+        await _replacing_load(hub)
+    assert isinstance(raised.value.__cause__, asyncpg.PostgresError) and raised.value.__cause__.sqlstate == sqlstate
+    assert (hub.sent("tx.begin"), hub.sent("tx.commit")) == (5, 0)
 
 
 async def test_a_refusal_the_hub_names_no_sqlstate_for_stops_the_load(root: Path) -> None:

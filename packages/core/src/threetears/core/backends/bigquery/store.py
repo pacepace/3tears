@@ -14,7 +14,9 @@ What BigQuery does not do, the store does:
   ``asyncpg.SerializationError``.
 * **transactions.** ``transaction()`` and ``acquire()`` hand out a connection; a transaction on it is a BigQuery
   session. Inside one, every statement runs in that session and a concurrent writer's collision is raised to the
-  caller as ``asyncpg.SerializationError``, not retried. A statement that fails leaves the transaction failed, as
+  caller as ``asyncpg.SerializationError``, not retried. ``execute_batch(..., transaction=False)`` commits each
+  statement as it runs, so there a refused one is ``DataLayerUnavailableError``, never an error that asks for the
+  whole batch to be run again. A statement that fails leaves the transaction failed, as
   on Postgres: every later statement is refused and the block's end rolls back. Transactions do not nest.
 * **ending what a dead process left open.** While a transaction is open, every table it wrote is closed to every
   other writer, and BigQuery keeps it so long after its process is gone. So a transaction may live at most

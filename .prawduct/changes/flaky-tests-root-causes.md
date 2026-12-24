@@ -39,8 +39,9 @@ speed or memory grew. What a test now tolerates that it did not:
   breaker's probe answered before the second call reached it (#1398).
 - The wall clock in place of the event: #1490, #1491.
 - A control read that was itself approximate (#1556).
-- Row work in a test's own setup or checks on the event loop: #1444, #1445, #1547, #1585, #1602, #1631; the collector's
-  walk of a test's own million values, landing on the loop (#1543).
+- Row work in a test's own setup or checks on the event loop: #1444, #1445, #1547, #1585, #1602, #1631, and the
+  million rows a test of `test_epoch_range_readers.py` built (once in 307 runs); the collector's walk of a test's own
+  million values, landing on the loop (#1543).
 - The process's epoch clock, which never goes back, compared with the wall clock after a test that ran on a later one
   (`test_touched_scopes.py`; once in 283 runs).
 
@@ -56,7 +57,9 @@ speed or memory grew. What a test now tolerates that it did not:
 - Once the hub names it, code that catches only `DataLayerUnavailableError` around any statement, a read or a write, to
   try it again, should also catch `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` (a pod's
   `start_when_needed(retry_on=...)` among them).
-- A load, and a batch run statement by statement, raise `DataLayerUnavailableError` for those two on every store, a
-  direct pool and BigQuery too: what ran before the refusal stays committed.
+- A call that commits as it goes raises `DataLayerUnavailableError` for those two, since what committed before the
+  refusal stays. On a direct pool: a load (the delete of the prefixes it replaces included), a batch run statement by
+  statement, and a bulk upsert, delete or gone mark of several statements on no transaction. On BigQuery: a batch run
+  statement by statement. Each raised the asyncpg error there. Read what landed before running one again.
 - A suite that loads the loop-stall guard and pins its wall clock starts judging stalls again, and may show one that was
   hidden.
