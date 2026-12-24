@@ -419,6 +419,7 @@ class RateReading:
             candidate,
             unknown=(self.unknown.control, self.unknown.contrast),
             ran=(self.unknown.control_ran, self.unknown.contrast_ran),
+            whole_pass=self.measure is None,
         )
 
     def known(self) -> RateReading:
@@ -812,7 +813,13 @@ def _floor_reason(decision: FloorDecision, *, name: str, control: str, candidate
     """
     if decision.unknown_passes is not None:
         ours, theirs = decision.unknown_passes
-        held_open = unknown_passes_said(control, candidate, unknown=(ours[0], theirs[0]), ran=(ours[1], theirs[1]))
+        held_open = unknown_passes_said(
+            control,
+            candidate,
+            unknown=(ours[0], theirs[0]),
+            ran=(ours[1], theirs[1]),
+            whole_pass=decision.measure is None,
+        )
         known = decision.model_copy(update={"unknown_passes": None})
         return Said.of(_floor_reason(known, name=name, control=control, candidate=candidate), f": {held_open}")
     case = decision.case
@@ -1545,10 +1552,10 @@ def control_cannot_show(
 #: had (``cases`` of them), ``enough`` (a rerun of the run's own ``cases`` would), ``lost`` (the interval already clears and only the
 #: lost trials keep the drop from being shown within the margin), ``never`` (no number of cases would), or ``beyond``
 #: (more than ``cases``, the most a plan names).
-NeedKind = Literal["more", "enough", "lost", "never", "beyond"]
+NeedKind = Literal["more", "enough", "lost", "unread", "never", "beyond"]
 
 #: Each kind's rank when two floors are needed together: the one needing more decides.
-_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "never": 4}
+_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "unread": 4, "never": 5}
 
 
 @dataclass(frozen=True)
@@ -1583,7 +1590,9 @@ class SampleProjection:
     the two arms' (:meth:`FloorReadings.run_cases`). ``if_none`` is what holding
     needs if the arms truly do not differ, the optimistic bound; ``if_observed`` the same if they differ as the run
     observed. A count is always more than ``cases`` and at least the case floor: one the run already reaches is
-    ``enough``, or ``lost`` where the interval clears and only the lost trials stand in the way. ``per_case_usd`` is
+    ``enough``, or ``lost`` where the interval clears and only the lost trials stand in the way. Where the interval over
+    the trials that were read clears, and only those that were not keep it open, both sides are ``unread``: no number of
+    cases shows it until the checks are recorded. ``per_case_usd`` is
     what one case costs over the two arms compared (:func:`case_cost_usd`), None where unpriced. A count is of cases:
     repeats of a case narrow an interval far less than new cases, and none is counted.
     """
@@ -1683,8 +1692,10 @@ def project_rate(
     (:func:`~threetears.evals.analysis.significance.looks_confidence`). So the count here is the one a
     ``settle.margin.`` or ``settle.floor.`` key states for the same reading. Where every case reads alike that key
     refuses a size, and the count is the one its refusal names, marked ``least``. Where the interval already keeps the
-    drop within the margin and the floor is met, only the lost trials kept it open (``lost``). A count assumes a rerun
-    loses no trial, since a claim within a margin holds every lost one against the candidate.
+    drop within the margin and the floor is met, only the lost trials kept it open (``lost``); where it does so over the
+    trials that were read alone, only the others did (``unread``, on both sides), and no count is given. A count assumes
+    a rerun loses no trial and reads each on every check, since a claim within a margin holds every lost one, and every
+    unread one, against the candidate.
 
     :param rate: One rate read and left unclear.
     :param cases: The usable cases a run of today's size holds, each arm (:meth:`FloorReadings.run_cases`): where the
@@ -1722,6 +1733,10 @@ def project_rate(
         return _needed(math.ceil(found * run / read_on), run, least=least)
 
     held = rate.held_worst_drop()
+    alone = rate.known().held_worst_drop() if rate.unknown is not None else None
+    if alone is not None and alone <= margin < (math.inf if held is None else held) and run >= _FLOOR:
+        unread = CasesNeeded("unread")
+        return SampleProjection(cases=run, if_none=unread, if_observed=unread, per_case_usd=per_case_usd)
     observed = needed(rate.change())
     if held is not None and held <= margin and run >= _FLOOR:
         observed = CasesNeeded("lost")

@@ -24,11 +24,14 @@ from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
 from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
+    LUCK_NOT_READ,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
     WITHIN_MARGIN,
     luck_band,
+    luck_beside,
     luck_clause,
+    luck_said,
     luck_undecided,
     luck_verdict,
     luck_word_moves,
@@ -73,8 +76,10 @@ class ChangeLuck:
     :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
         contrast's units (a reading's in points); None where the contrast holds none.
     :ivar cases: The paired cases it was read over, where the contrast counts them.
-    :ivar unknown: On the pass, the trials whose pass is unknown, counted from the first arm's side: the luck and the
-        range hold with every one failed and with every one passed.
+    :ivar unknown: The answered trials that were not read on it, counted from the first arm's side: the luck and the
+        range hold with every one of them at either end of the scale. Where they could turn the change round
+        (:attr:`opposed`), ``luck`` is 1 and is said as no figure.
+    :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.
     """
 
     luck: float
@@ -86,6 +91,23 @@ class ChangeLuck:
     multiple: float | None = None
     cases: int | None = None
     unknown: UnknownTrials | None = None
+    whole_pass: bool = False
+
+    @property
+    def opposed(self) -> bool:
+        """Whether the trials not read on it could turn the change round, so there is no luck to say."""
+        return self.unknown is not None and self.unknown.opposed
+
+    @property
+    def figure(self) -> str:
+        """How often luck alone would do this, as a cell prints it (:func:`~threetears.evals.analysis.report.luck_words.
+        luck_said`), or that it was not read."""
+        return LUCK_NOT_READ if self.opposed else luck_said(self.luck)
+
+    def beside(self, said: str) -> str:
+        """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
+        where there is none."""
+        return said if self.opposed else luck_beside(said, self.luck)
 
     @property
     def too_few(self) -> bool:
@@ -94,18 +116,18 @@ class ChangeLuck:
 
     @property
     def undecided(self) -> bool:
-        """Whether only the trials whose pass is unknown keep the change from being said either way. Never said as no sign
-        of a difference: the other trials may show one."""
+        """Whether only the trials not read on it keep the change from being said either way. Never said as no sign of a
+        difference: the other trials may show one."""
         return self.unknown is not None and luck_undecided(self.luck) and self._changed
 
     @property
     def _changed(self) -> bool:
-        """Whether the trials whose pass is unknown change what the change comes to."""
+        """Whether the trials not read on it change what the change comes to."""
         without = self.unknown.luck_without if self.unknown is not None else None
         return without is not None and luck_word_moves(float(without), self.luck)
 
     def unknown_said(self, arm: str, control: str) -> str | None:
-        """Why the change is said no more strongly, where trials whose pass is unknown are the reason
+        """Why the change is said no more strongly, where trials not read on it are the reason
         (:func:`~threetears.evals.analysis.style.unknown_passes_said`).
 
         :param arm: The first arm, as the reader knows it.
@@ -115,7 +137,13 @@ class ChangeLuck:
         if self.unknown is None or not self._changed:
             return None
         held = self.unknown
-        return unknown_passes_said(control, arm, unknown=(held.control, held.arm), ran=(held.control_ran, held.arm_ran))
+        return unknown_passes_said(
+            control,
+            arm,
+            unknown=(held.control, held.arm),
+            ran=(held.control_ran, held.arm_ran),
+            whole_pass=self.whole_pass,
+        )
 
     @property
     def said(self) -> str:
@@ -187,7 +215,8 @@ def contrast_luck(report_input: ReportInput, contrast: Contrast) -> ChangeLuck |
 
 def _read(report_input: ReportInput, contrast: Contrast, change: float) -> ChangeLuck | None:
     """A change's luck off the contrast that holds it; None where the contrast holds none."""
-    if contrast.luck is None:
+    unknown = contrast.unknown_passes
+    if (luck := _luck_held(contrast.luck, unknown)) is None:
         return None
     higher = higher_is_better(report_input, contrast.measure, kind=contrast.kind)
     ends = contrast.luck_range
@@ -195,12 +224,11 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     turned = change * float(contrast.delta or 0.0) < 0
     if ends is not None and turned:
         ends = (-float(ends[1]), -float(ends[0]))
-    unknown = contrast.unknown_passes
     multiple = cost_multiple(report_input, contrast)
     if multiple is not None and turned:
         multiple = 1.0 / multiple
     return ChangeLuck(
-        luck=float(contrast.luck),
+        luck=luck,
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
         within=contrast.verdict == "equivalent",
@@ -209,7 +237,16 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         range=None if ends is None else (float(ends[0]), float(ends[1])),
         cases=contrast.baseline_n_cases if contrast.baseline_n_cases is not None else contrast.n_cases,
         unknown=unknown.turned() if turned and unknown is not None else unknown,
+        whole_pass=contrast.kind == "trial",
     )
+
+
+def _luck_held(luck: float | None, unknown: UnknownTrials | None) -> float | None:
+    """The luck a change's words are chosen by: its own, and 1 where the trials not read on it could turn it round, so no
+    way it runs is said; None where there is none."""
+    if unknown is not None and unknown.opposed:
+        return 1.0
+    return None if luck is None else float(luck)
 
 
 def comparison_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> bool:
@@ -233,13 +270,15 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
     :return: The luck; None where the comparison holds no value case by case, or the figure is withheld.
     """
     held = comparison_luck(bundle, comparison)
-    if held.get("luck") is None or comparison.delta is None:
+    unknown = _unknown(held)
+    luck = _luck_held(held.get("luck"), unknown)
+    if luck is None or comparison.delta is None:
         return None
     described = bundle.measure_catalog.get(comparison.name) if comparison.reading == "measure" else None
     spend = described is not None and described.unit in _DOLLARS and not comparison.higher_is_better
     base, own = _cost_levels(bundle, comparison) if spend else (None, None)
     return ChangeLuck(
-        luck=float(held["luck"]),
+        luck=luck,
         better=(comparison.delta > 0) == comparison.higher_is_better,
         up=comparison.delta > 0,
         within=comparison.verdict == "equivalent",
@@ -247,12 +286,13 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         multiple=own / base if spend and base is not None and own is not None and base > 0 and own > 0 else None,
         range=held["luck_range"],
         cases=held["baseline_n_cases"],
-        unknown=_unknown(held),
+        unknown=unknown,
+        whole_pass=comparison.reading == "trial",
     )
 
 
 def _unknown(held: Mapping[str, Any]) -> UnknownTrials | None:
-    """The trials whose pass is unknown that a luck read off a bundle allows for."""
+    """The unread trials that a luck read off a bundle allows for."""
     found = held.get("unknown_passes")
     return None if found is None else UnknownTrials.model_validate(found)
 
@@ -294,17 +334,19 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
         return None
     values = held[0].case_values
     read = luck_read(values, held[0].case_observations or held[0].case_trials, held[0].unknown_passes)
-    if read.get("luck") is None:
+    unknown = _unknown(read)
+    if (luck := _luck_held(read.get("luck"), unknown)) is None:
         return None
     up = math.fsum(values[1]) > math.fsum(values[0])
     ends = read["luck_range"]
     return ChangeLuck(
-        luck=float(read["luck"]),
+        luck=luck,
         better=up,
         up=up,
         range=None if ends is None else (ends[0] * 100.0, ends[1] * 100.0),
         cases=read["baseline_n_cases"],
-        unknown=_unknown(read),
+        unknown=unknown,
+        whole_pass=True,
     )
 
 

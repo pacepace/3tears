@@ -70,6 +70,7 @@ from threetears.evals.kernel.result_condition import (
 from threetears.evals.kernel.result_reading import LatencyView, ResultView, ScoreView
 from threetears.evals.kernel.host.measures import MeasureRegistry
 from threetears.evals.kernel.metrics import (
+    ACCURACY_MEASURE,
     MATCH_MEASURE,
     MetricDescriptor,
     describe_reported_measure,
@@ -410,6 +411,11 @@ def measure_catalog_of(results: Iterable[ResultView], measures: MeasureRegistry 
     return {name: describe_reported_measure(name, registry) for name in names}
 
 
+#: One thing a trial can be read on, as a comparison names it: a measure by its key (a goal check's is
+#: :func:`~threetears.evals.kernel.metrics.goal_check_measure`), or a judged dimension by its name.
+type CaseReading = tuple[Literal["measure", "judged"], str]
+
+
 @dataclass(frozen=True, slots=True)
 class PassStandard:
     """What a trial is held to: the one statement of it every reader of "did this trial pass" is given.
@@ -425,12 +431,16 @@ class PassStandard:
     :ivar case_checks: Which of ``pass_checks`` apply to each case, over every trial the aspect holds of any arm
         (:func:`case_pass_checks`, the one place that decides it). Read off one arm's trials it would be another
         answer, so :func:`trial_verdict` refuses a trial of a case it does not hold.
+    :ivar case_readings: What each case was read on, checks, scores and all, over the same trials
+        (:func:`case_readings`): what says a trial was not read on something that applies to its case
+        (:func:`unread_readings`). No pass reads it. Empty where the reader holds no comparison to it.
     """
 
     threshold: int
     catalog: Mapping[str, MetricDescriptor]
     pass_checks: frozenset[str] = frozenset()
     case_checks: Mapping[str, frozenset[str]] = field(default_factory=dict)
+    case_readings: Mapping[str, frozenset[CaseReading]] = field(default_factory=dict)
 
     def holds(self, name: str) -> bool:
         """Whether a check can fail a trial under this standard, by the name it is read under.
@@ -461,6 +471,49 @@ def case_pass_checks(
     for result in results:
         cases.setdefault(result.test_case_id, set()).update(_checks_read(_graded_on(result, standard)))
     return {case: frozenset(names) for case, names in cases.items()}
+
+
+def _read_on(result: ResultView) -> set[CaseReading]:
+    """What a trial's own graders read it on: its goal checks, its host's measures, and the dimensions its judge scored.
+    A label's match is read as its accuracy, the reading a comparison holds of it."""
+    read: set[CaseReading] = {("measure", goal_check_measure(check.expression)) for check in result.goal_state_outcomes}
+    read.update(("measure", name) for name in result.host_measures)
+    if MATCH_MEASURE in result.host_measures:
+        read.add(("measure", ACCURACY_MEASURE))
+    read.update(("judged", score.dim) for score in result.rubric_scores)
+    return read
+
+
+def case_readings(results: Iterable[ResultView]) -> dict[str, frozenset[CaseReading]]:
+    """What each case was read on by any trial of it, on any arm, as :func:`case_pass_checks` decides it for the checks a
+    pass is made of: a reading applies to a case where some trial of the case holds it.
+
+    :param results: Every trial the aspect reads, of every arm and set-up.
+    :return: Each case's readings, by its id.
+    """
+    cases: dict[str, set[CaseReading]] = {}
+    for result in results:
+        cases.setdefault(result.test_case_id, set()).update(_read_on(result))
+    return {case: frozenset(names) for case, names in cases.items()}
+
+
+def unread_readings(result: ResultView, applying: Mapping[str, frozenset[CaseReading]]) -> set[CaseReading]:
+    """What a trial its candidate answered was not read on, though it applies: a dimension its judge could not tell on,
+    and whatever else its case was read on elsewhere that it holds no reading of (a check nothing recorded, a score its
+    judge was never asked for).
+
+    The one statement of it for every reading but the pass, whose own is :attr:`TrialVerdict.unknown`. The trial would
+    have read one way or the other and nothing says which, so a claim about the reading is read with it at each end. A
+    trial the rig lost whole answered nothing, and one its candidate failed is counted as a failure, so neither is one.
+
+    :param result: The trial.
+    :param applying: What each case was read on (:func:`case_readings`).
+    :return: The readings, empty for a trial read on everything that applies.
+    """
+    if classify_result(result) is not ResultOutcome.OK:
+        return set()
+    lacking = applying.get(result.test_case_id, frozenset()) - _read_on(result)
+    return {*lacking, *(("judged", dim) for dim in result.judge_cannot_tell)}
 
 
 @dataclass(frozen=True, slots=True)
@@ -2118,7 +2171,10 @@ __all__ = [
     "compute_per_case_composites",
     "failed_checks",
     "measure_catalog_of",
+    "CaseReading",
     "case_pass_checks",
+    "case_readings",
+    "unread_readings",
     "case_pass_hat_k",
     "median_unbiased_quantile",
     "median_unbiased_quantile_min_n",

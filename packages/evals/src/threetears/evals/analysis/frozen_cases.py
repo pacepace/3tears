@@ -36,7 +36,7 @@ arm is one cell: a schedule's window lies within one boundary, so its pinned inp
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.bars import bar_adjudications
@@ -48,6 +48,7 @@ from threetears.evals.kernel.analysis_measures import BarAdjudication
 from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier
 from threetears.evals.kernel.host.profile import HostProfile
 from threetears.evals.kernel.result_reading import ResultView
+from threetears.evals.kernel.scoring import CaseReading, case_readings
 from threetears.evals.schema.models import EvalRun
 
 #: The rig coordinate every arm of a window is read under: one, since no pinned input moved within it.
@@ -61,10 +62,13 @@ class FrozenCaseReading:
     :ivar results_by_cell: Each arm's results, keyed ``(variant_key, _WINDOW_RIG)`` in arm order, each relabelled to
         its own case.
     :ivar records: The score projection of those results, its rows carrying the same relabelled cases.
+    :ivar applying: What each relabelled case was read on: everything any result of its true case was
+        (:func:`~threetears.evals.kernel.scoring.case_readings`).
     """
 
     results_by_cell: dict[CellKey, list[ResultView]]
     records: list[ScoreRecord]
+    applying: Mapping[str, frozenset[CaseReading]]
 
     def adjudications(
         self, behavior: str, *, tiers: list[JudgeEvidenceTier], profile: HostProfile
@@ -77,7 +81,14 @@ class FrozenCaseReading:
         :return: One adjudication per registered bar, in :func:`bar_adjudications` order.
         """
         return bar_adjudications(
-            behavior, None, self.results_by_cell, self.records, tiers=tiers, frontier_bar=None, profile=profile
+            behavior,
+            None,
+            self.results_by_cell,
+            self.records,
+            tiers=tiers,
+            frontier_bar=None,
+            profile=profile,
+            applying=self.applying,
         )
 
 
@@ -101,9 +112,9 @@ def frozen_case_reading(
     results_by_run = {
         run_id: withhold_contended_latency(members, profile.measures) for run_id, members in results_by_run.items()
     }
-    relabelled = [
-        result.model_copy(update={"test_case_id": result.id}) for run in runs for result in results_by_run[run.id]
-    ]
+    every_result = [result for run in runs for result in results_by_run[run.id]]
+    by_case = case_readings(every_result)
+    relabelled = [result.model_copy(update={"test_case_id": result.id}) for result in every_result]
     projection = project_score_records(list(runs), relabelled, archived_run_ids=None, profile=profile)
     by_arm: dict[str, list[ResultView]] = {}
     for result in relabelled:
@@ -114,6 +125,7 @@ def frozen_case_reading(
             for variant_key, members in sorted(by_arm.items())
         },
         records=list(projection.records),
+        applying={result.id: by_case[result.test_case_id] for result in every_result},
     )
 
 

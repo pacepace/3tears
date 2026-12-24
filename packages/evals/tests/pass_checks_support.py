@@ -158,6 +158,27 @@ def cited_where_filed(cases: int, *, brisk: float, steady: float, seed: int) -> 
     )
 
 
+def told_where_right(
+    cases: int, *, short: str, rates: tuple[float, float], seed: int
+) -> Callable[..., list[EvalResult]]:
+    """``cases`` cases each arm files on and resolves its share of, steady's then brisk's in ``rates``; the judge cannot
+    tell on any that ``short`` did not resolve, so its graded trials all passed."""
+    rng = Random(seed)
+
+    def spread(rate: float) -> list[bool]:
+        held = [case < round(cases * rate) for case in range(cases)]
+        rng.shuffle(held)
+        return held
+
+    right = {arm: spread(rate) for arm, rate in zip((STEADY, BRISK), rates, strict=True)}
+    return _paired(
+        cases,
+        filed=lambda _arm, _case: True,
+        cited=lambda _arm, _case: True,
+        judged=lambda arm, case: "resolved" if right[arm][case] else "cannot_tell" if arm == short else "unresolved",
+    )
+
+
 def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
     """``cases`` cases both arms file on: ``steady`` read on whether it cited on each and failing half, ``brisk`` read on
     it once."""
@@ -169,14 +190,16 @@ def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
 
 
 def _judging(judged: str | None) -> dict[str, Any]:
-    """What a trial holds of its judge: a dimension held, one it could not tell, one it was never asked, or no judge."""
+    """What a trial holds of its judge: a dimension held (``resolved``) or missed (``unresolved``), one it could not tell,
+    one it was never asked, or no judge."""
     if judged is None:
         return {}
     if judged == "cannot_tell":
         return {"judge_model": "judge-model", "judge_cannot_tell": {RESOLVES: "The transcript does not say."}}
     if judged == "cost_cap":
         return {"judge_model": "judge-model", "judge_error": "the cap was reached", "judging_set_aside": True}
-    score = RubricScore(dim=RESOLVES, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)
+    level = 2 if judged == "unresolved" else 4
+    score = RubricScore(dim=RESOLVES, score=level, scale="ordinal", axis="capability", judge_temperature=0.0)
     return {"judge_model": "judge-model", "rubric_scores": [score]}
 
 

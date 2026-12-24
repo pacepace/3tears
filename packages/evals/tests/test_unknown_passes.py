@@ -11,7 +11,7 @@ control, pass^k against a bar and one option ahead of another on it.
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
 - ``bundle.comparisons``: ``_read_both_ways`` returning the reading as it came; reading the extremes the wrong way round;
-  ``unknown_passes_of`` holding none for a judging a pass lacks; ``PassCounts.trials`` leaving the unknown out.
+  ``unknown_passes_of`` holding none for a judging a pass lacks; ``ReadingCounts.trials`` leaving the unknown out.
 - ``floors.RateReading.interval_at``: reading the graded trials alone.
 - ``comparison_luck.luck_read``: keeping the graded trials' luck.
 - ``frontier``: the interval over the graded attempts alone; dominance read on them alone.
@@ -79,6 +79,14 @@ def _asked(trials: Trials, *declared: str) -> tuple[EvalCampaign, CampaignBundle
     return campaign, bundle, held, contrast
 
 
+def _luck_decides_nothing(contrast: Contrast) -> bool:
+    """Whether no luck is given, the arm reading ahead with the unknown trials counted one way and behind the other, or
+    luck gives a gap like it more than one time in ten."""
+    if contrast.luck is None:
+        return contrast.unknown_passes is not None and contrast.unknown_passes.opposed
+    return contrast.luck > 0.1
+
+
 def _headline(campaign: EvalCampaign, bundle: CampaignBundle) -> str:
     return next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("**Pass rate: "))
 
@@ -125,7 +133,7 @@ def test_a_draw_of_two_like_arms_is_not_called_for_the_one_read_more(short: str,
     whose pass is known alone, most such draws came out "likely" or "clearly" a difference."""
     _, _, held, contrast = _asked(read_alike(400, short=short, share=0.3, seed=seed, drawn=True), FILED, CITED)
 
-    assert contrast.verdict == "not_separated" and contrast.luck is not None and contrast.luck > 0.1
+    assert contrast.verdict == "not_separated" and _luck_decides_nothing(contrast)
     assert [reading.reading for reading in held.aspects[0].readings] == ["unclear"]
 
 
@@ -143,7 +151,7 @@ def test_a_check_recorded_only_where_the_arm_acts_makes_no_worse_arm_better(decl
         assert "pass_check_unread" not in {one.kind for one in caveat_list(held)}, "no pass rate leaves a trial out"
     else:
         assert held.scoreboard[BRISK].lost == {"pass_unread": 96}, "nothing says how the rest ended"
-        assert contrast.verdict == "not_separated" and contrast.luck == 1.0
+        assert contrast.verdict == "not_separated" and contrast.luck is None and _luck_decides_nothing(contrast)
         why = "96 of brisk's 160 trials were not read on every check, enough to change this"
         assert held.aspects[0].readings[0].why == why, "read alone, those trials would have called it better"
     readings = [reading.reading for reading in held.aspects[0].readings]
@@ -244,7 +252,7 @@ def test_two_arms_with_no_control_are_told_apart_only_where_the_unknown_trials_c
         return pair.ahead_label, contrast
 
     label, contrast = ahead(read_alike(400, short=STEADY, share=0.3, seed=7))
-    assert label is None and contrast.luck == 1.0 and contrast.unknown_passes is not None
+    assert label is None and contrast.luck is None and contrast.unknown_passes is not None
     assert (contrast.unknown_passes.arm_ran, contrast.unknown_passes.control_ran) == (400, 400)
     label, contrast = ahead(read_alike(400, short=STEADY, share=0.02, seed=7, rates=(0.4, 0.75)))
     assert label == BRISK and contrast.luck is not None and contrast.luck < 0.01

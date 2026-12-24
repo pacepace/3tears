@@ -87,7 +87,6 @@ from threetears.evals.analysis.report.luck_words import (
     WITHIN_MARGIN,
     LuckBand,
     luck_band,
-    luck_said,
 )
 from threetears.evals.analysis.report.parts import appendix_words as words
 from threetears.evals.analysis.report.parts.appendix_words import counted, listed
@@ -708,7 +707,7 @@ def _comparisons(
     if not held:
         return []
     by_aspect = len({contrast.aspect for contrast in held}) > 1
-    lucky = any(contrast.luck is not None for contrast in held)
+    lucky = any(contrast_luck(report_input, contrast) is not None for contrast in held)
     ranged = any(_range(contrast) is not None for contrast in held)
     strict = [_column("interval", words.STRICT_INTERVAL if lucky else None), _column(_LEVEL, words.STRICT_LEVEL_HEADER if lucky else None), _column("p_adjusted")]
     luck = [
@@ -730,6 +729,7 @@ def _comparisons(
     rows = []
     for contrast in held:
         change, interval = _change(report_input, forms, contrast)
+        read = contrast_luck(report_input, contrast)
         cells = {
             "arm": _chip(look, contrast.arm) if named is None else named(contrast),
             "measure": TableCell(value=_named(report_input, forms, contrast.measure, kind=contrast.kind)),
@@ -750,8 +750,8 @@ def _comparisons(
         if lucky:
             cells["luck"] = (
                 TableCell(value=LUCK_UNKNOWN)
-                if contrast.luck is None
-                else TableCell(value=luck_said(float(contrast.luck)), luck=float(contrast.luck))
+                if read is None
+                else TableCell(value=read.figure, luck=None if read.opposed else read.luck)
             )
             cells["strict"] = TableCell(value=words.STRICT_CALLS.get(contrast.verdict, contrast.verdict))
         if ranged:

@@ -69,7 +69,7 @@ from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, luck_said, likely_range_level
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -226,7 +226,7 @@ def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withhe
     the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
     if luck is not None:
         status = luck_status(luck.luck, luck.better)
-        return {"luck": _words(luck_said(luck.luck)), "so": TableCell(value=luck.said, status=status)}
+        return {"luck": _words(luck.figure), "so": TableCell(value=luck.said, status=status)}
     if otherwise is None:
         return {"luck": TableCell(value=None), "so": TableCell(value=None)}
     said = UNDECIDED if otherwise == UNDECIDED_NO_LUCK else humanize("dimension", otherwise)

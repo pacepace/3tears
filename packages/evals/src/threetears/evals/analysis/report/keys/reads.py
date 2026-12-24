@@ -101,13 +101,13 @@ from threetears.evals.analysis.report_margins import (
     flip_margin,
     held_means,
     lead_aspect,
+    measures_named,
     on_aspect,
     rate_scale,
 )
 from threetears.evals.analysis.significance import looks_confidence
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.style import lever_reader_name
-from threetears.evals.kernel.metrics import goal_check_of
 
 
 def _of_the_pass_rate(roles: Mapping[str, Role]) -> _LedgerAs:
@@ -192,7 +192,7 @@ def _floor_rate(report_input: ReportInput, read: FloorRead) -> tuple[str, str] |
         return pass_rate_measure(report_input)
     if read.reading in report_input.judged:
         return (read.reading, "judged")
-    named = [key for key in report_input.measures if key == read.reading or goal_check_of(key) == read.reading]
+    named = measures_named(report_input, read.reading)
     return (named[0], "measure") if len(named) == 1 else None
 
 

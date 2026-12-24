@@ -2064,9 +2064,15 @@ class ComparedCell(EvalDocumentModel):
         default=0,
         ge=0,
         description=(
-            "Cases this side carried the reading on that the test did not read, because the other side did not run "
-            "them: a paired test reads only the cases both ran. 0 when the test read every case this side has."
+            "Cases this side carried the reading on that the test did not read, because the other side holds no value "
+            "on them: a paired test reads only the cases both do. 0 when the test read every case this side has."
         ),
+    )
+    n_left_unread: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the cases the other side answered and was not read on, rather than never ran or lost.",
     )
 
 
@@ -2091,24 +2097,26 @@ class PairingCorrelation(EvalDocumentModel):
 
 
 class UnknownPasses(EvalDocumentModel):
-    """The trials of a contrast on the pass whose own pass is unknown, and the contrast's values with every one failed or
-    passed: a declared check nothing recorded, or judging the pass needs and the judge could not give or was never asked
-    for. Each passed or failed and nothing says which, so a claim of direction stands only where it holds both ways."""
+    """The trials of a contrast its arms answered that were not read on it, and its values with every one of them at each
+    end of its scale. On the pass, one whose own pass is unknown: a declared check nothing recorded, or judging the pass
+    needs and the judge could not give or was never asked for. On a check, a judged dimension or a score, one it applies
+    to (its case was read on it elsewhere, or the judge was asked and could not tell) that holds none of it. Each would
+    have read one way or the other and nothing says which, so a claim stands only where it holds both ways."""
 
-    control: int = Field(ge=0, description="The control's unknown trials.")
+    control: int = Field(ge=0, description="The control's unread trials.")
     contrast: int = Field(ge=0, description="The arm's.")
     control_ran: int = Field(ge=0, description="The trials the control ran.")
     contrast_ran: int = Field(ge=0, description="The trials the arm ran.")
     paired: bool = Field(description="Whether the two samples are aligned case by case.")
     at_worst: tuple[list[float], list[float]] = Field(
-        description="The control's and the arm's per-case pass rates with every unknown trial of the control passed and "
-        "every one of the arm failed."
+        description="The control's and the arm's per-case values with every unread trial of the control at the reading's "
+        "best (passed) and every one of the arm at its worst (failed)."
     )
     at_best: tuple[list[float], list[float]] = Field(
-        description="The same with the control's failed and the arm's passed."
+        description="The same with the control's at its worst and the arm's at its best."
     )
     case_trials: tuple[list[int], list[int]] = Field(
-        description="The trials each of those rates is over, unknown ones counted, aligned with them."
+        description="The trials each of those values is over, unread ones counted, aligned with them."
     )
 
 
@@ -2198,10 +2206,10 @@ class FamilyComparison(EvalDocumentModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "On the pass rate, or the one check a pass is made of: the trials whose pass is unknown, and the values with "
-            "every one failed or passed. The interval then covers both readings and the one over the graded trials, the "
-            "p is the largest of theirs (1 where they differ in direction), and a verdict stands only where it holds in "
-            "all. None where every trial's pass is known, and on any other reading."
+            "The answered trials that were not read on it, and the values with every one of them at each end of its "
+            "scale. The interval then covers both readings and the one over the trials read, the p is the largest of "
+            "theirs (1 where they differ in direction), and a verdict stands only where it holds in all. None where "
+            "every trial was read, and on a measure that declares no range, whose unread trials nothing bounds."
         ),
     )
     hedges_g: float | None = Field(
@@ -2670,13 +2678,14 @@ class ArmCases(EvalDocumentModel):
     unknown_passes: dict[Literal["trial", "measure", "judged"], dict[str, list[int]]] = Field(
         default_factory=dict,
         exclude_if=lambda value: not value,
-        description="On the pass rate, and on the one check a pass is made of: for each case, how many trials whose pass is "
-        "unknown the arm ran on it. Empty where every trial's pass is known.",
+        description="By kind of reading, then its key, for each reading some trial of the arm was not read on: for each "
+        "case, how many trials the arm answered on it that the reading holds nothing of (on the pass, whose pass is "
+        "unknown). Empty where every trial was read on everything that applies.",
     )
     ran: int | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="The trials the arm ran, where some arm of the aspect has one whose pass is unknown.",
+        description="The trials the arm ran, where some arm of the aspect has one that was not read on something.",
     )
 
 
@@ -3836,9 +3845,10 @@ class AnalysisContextBundle(EvalDocumentModel):
     # bundle whose design declares none is this shape byte for byte and its fingerprint stays put.
     # Unmoved by a declared pass: an arm's `held_every_check` and `unread_pass_checks`, a trial's `outside_checks` and a
     # late criterion of kind `pass_rule` are written only where the aspect's design declares its pass checks.
-    # Unmoved by unknown passes: a comparison's and a floor contrast's `unknown_passes`, an arm's cases' `unknown_passes`
-    # and a frontier point's are written only where some trial's pass is unknown, and are no part of a version 2
-    # pre-image (`_ADDED_SINCE_V2`). Where one is, the comparison's figures moved with it, and its fingerprint does too.
+    # Unmoved by unread trials: a comparison's and a floor contrast's `unknown_passes`, an arm's cases' `unknown_passes`
+    # and a frontier point's, a compared cell's `n_left_unread`, and a bar verdict's and a guardrail cell's `n_unread`
+    # are written only where some answered trial was not read on something that applies to it, and are no part of a
+    # version 2 pre-image (`_ADDED_SINCE_V2`). Where one is, the figures moved with it, and the fingerprint does too.
     schema_version: int = Field(
         default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
@@ -5091,8 +5101,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # An arm's cells whose claims nothing could check, and the items its claims extraction dropped
     # (`judged_measures[].arms[]`), and the counts a judge's agreement is said in (`judge_evidence_tiers[]`).
     | {"n_claim_unchecked", "n_claims_dropped", "agreed", "one_verdict"}
-    # The trials of a contrast on the pass whose pass is unknown (`FamilyComparison`, `FloorContrast`, `ArmCases`).
-    | {"unknown_passes"}
+    # The answered trials a contrast, a floor, an arm's cases, a bar or a guardrail was not read on (`FamilyComparison`,
+    # `FloorContrast`, `ArmCases`; `ComparedCell`; `BarVerdict`, `GuardrailCell`).
+    | {"unknown_passes", "n_left_unread", "n_unread"}
 )
 
 

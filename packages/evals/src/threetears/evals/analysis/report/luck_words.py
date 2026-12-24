@@ -20,6 +20,7 @@ __all__ = [
     "HOW_TO_READ_LUCK",
     "LIKELY_RANGE",
     "LUCK_HEADER",
+    "LUCK_NOT_READ",
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
@@ -88,6 +89,10 @@ LUCK_UNKNOWN: Final = "not measured"
 #: The same where they were paired and the figure is withheld, since identical arms run unequal numbers of times look
 #: different too often: said in full, because it is the run's design and the reader can mend it.
 LUCK_WITHHELD: Final = "not measured: the two ran different numbers of repeats"
+
+#: The same where the trials nothing read on the measure could turn the change round: with no way shown, how often luck
+#: alone would give it is no question to answer.
+LUCK_NOT_READ: Final = "— (not read)"
 
 #: The head of the column that says what the change comes to, by its luck.
 SO_HEADER: Final = "So"

@@ -105,7 +105,6 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_UNKNOWN,
     NO_SIGN_FROM,
     luck_band,
-    luck_said,
     too_few_cases,
 )
 from threetears.evals.analysis.report.parts.appendix_words import listed
@@ -315,7 +314,7 @@ def _row(
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
         if read is not None:
-            luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
+            luck, so, strength = read.figure, read.verdict(said_arm), luck_band(read.luck)
         elif contrast is not None:
             so = _by_the_engine(report_input, contrast, said_arm, forms)
         if contrast is not None:

@@ -67,7 +67,6 @@ from threetears.evals.analysis.report.luck_words import (
     STRICT_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
-    luck_said,
 )
 from threetears.evals.analysis.report.parts.appendix_words import (
     RANGE_HEADER,
@@ -272,9 +271,9 @@ def contrast_evidence(
                 ),
             ]
             return " ".join([*lead, *said])
-        if luck is not None and comparison.verdict != "not_separated":
+        if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
             # An undecided contrast's own words say its luck; a decided one's say what the stricter test called.
-            said.insert(0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
+            said.insert(0, STRICT_AND_LUCK.format(luck=luck.figure))
         if paired and luck is not None and comparison.verdict == "not_separated":
             size = page.ruled_change_size(
                 ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
@@ -288,7 +287,7 @@ def contrast_evidence(
         elif paired:
             said.append(f"Over {comparison.control.n_cases} paired cases, {allows[:1].lower()}{allows[1:]}")
         else:
-            said += [f"The test read {_comparison_cases(comparison)} cases.", allows]
+            said += [f"The test read {_comparison_cases(bundle, comparison, noun=' cases')}.", allows]
         return " ".join(said)
 
     return figures
@@ -615,20 +614,44 @@ def _no_variation(
     return f"no variation (all {texts[0]})" if len(texts) == 1 else f"no variation ({' vs '.join(said)})"
 
 
-def _comparison_cases(comparison: FamilyComparison) -> str:
-    """The cases a contrast's test read, and how many each side ran that it left out."""
+def _comparison_cases(bundle: AnalysisContextBundle, comparison: FamilyComparison, *, noun: str = "") -> str:
+    """The cases a contrast's test read; how many each side ran that it left out, and whether the other side never ran
+    them, lost some, or answered them and was not read on them; and the trials it was read both ways over. ``noun`` follows the count of
+    cases where a sentence says it; a table's heading says it already."""
     control, contrast = comparison.control, comparison.contrast
     if comparison.test == "paired":
-        text = f"{control.n_cases} paired"
+        text = f"{control.n_cases} paired{noun}"
     else:
-        text = f"{contrast.n_cases} vs {control.n_cases}" + (" unpaired" if comparison.test == "unpaired" else "")
-    left_out = [
-        f"{count} of the {side}'s"
-        for side, count in (("arm", contrast.n_left_out), ("control", control.n_left_out))
-        if count
-    ]
-    if left_out:
-        text += f"; {' and '.join(left_out)} left out, not run by the other side"
+        text = (
+            f"{contrast.n_cases} vs {control.n_cases}" + (" unpaired" if comparison.test == "unpaired" else "") + noun
+        )
+    sides = (("arm", contrast), ("control", control))
+    # A trial the setup lost ran, so where the other side lost any, its cases may be missing for that.
+    lost = {board.variant_key for board in bundle.scoreboard if set(board.lost) - {"pass_unread"}}
+    for counts, why in (
+        (
+            [(side, cell.n_left_out - cell.n_left_unread) for side, cell in sides],
+            "not run, or lost, by the other side"
+            if any(
+                other.variant_key in lost and cell.n_left_out
+                for cell, other in ((contrast, control), (control, contrast))
+            )
+            else "not run by the other side",
+        ),
+        ([(side, cell.n_left_unread) for side, cell in sides], "not read on the other side"),
+    ):
+        if left_out := [f"{count} of the {side}'s" for side, count in counts if count]:
+            text += f"; {' and '.join(left_out)} left out, {why}"
+    if (unknown := comparison.unknown_passes) is not None:
+        unread = [
+            f"{count} of the {side}'s {ran} trials"
+            for side, count, ran in (
+                ("arm", unknown.contrast, unknown.contrast_ran),
+                ("control", unknown.control, unknown.control_ran),
+            )
+            if count
+        ]
+        text += f"; {' and '.join(unread)} not read"
     return text
 
 
@@ -1235,7 +1258,7 @@ def _contrast_table_rows(
                         measure=comparison.name,
                         kind=comparison.reading,
                     ),
-                    "luck": TableCell(value=luck_said(luck.luck) if luck is not None else LUCK_UNKNOWN),
+                    "luck": TableCell(value=luck.figure if luck is not None else LUCK_UNKNOWN),
                     "verdict": TableCell(
                         value=_verdict_cell(
                             verdict,
@@ -1245,7 +1268,9 @@ def _contrast_table_rows(
                             _added_words(comparison, margin, verdict.heading, ruler, forms, by_luck=luck is not None),
                         )
                     ),
-                    "cases": TableCell(value=_comparison_cases(comparison) + _lost_text(held_control, held_arm)),
+                    "cases": TableCell(
+                        value=_comparison_cases(bundle, comparison) + _lost_text(held_control, held_arm)
+                    ),
                 }
             )
             statistics.append(
@@ -1797,7 +1822,7 @@ def contrast_rows(
                     else None,
                     "p_adjusted": None if untold else comparison.p_adjusted,
                     "verdict": verdict.words,
-                    "cases": _comparison_cases(comparison),
+                    "cases": _comparison_cases(bundle, comparison),
                     "advice": comparison.advice,
                 }
             )

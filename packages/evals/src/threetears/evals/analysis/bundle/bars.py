@@ -8,6 +8,7 @@ frontier lens is handed.
 from __future__ import annotations
 
 from collections import defaultdict
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
@@ -27,6 +28,7 @@ from threetears.evals.kernel.numbers import format_number
 from threetears.evals.analysis.reporting import ScoreRecord
 from threetears.evals.analysis.stats import (
     clustered_standard_error,
+    covering_interval,
     interval_clears,
     observed_mean_interval,
 )
@@ -46,6 +48,7 @@ from threetears.evals.kernel.metrics import (
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView
+from threetears.evals.kernel.scoring import CaseReading
 from threetears.evals.kernel.result_condition import delivered_a_turn
 from threetears.evals.analysis.bundle.schema import (
     MeritTier,
@@ -53,7 +56,7 @@ from threetears.evals.analysis.bundle.schema import (
     VerdictOrder,
     question_axes,
 )
-from threetears.evals.analysis.bundle.measures import measure_collection
+from threetears.evals.analysis.bundle.measures import measure_collection, pool_measures
 from threetears.evals.analysis.bundle.cell_reads import (
     cannot_tell_on,
     CellKey,
@@ -61,6 +64,7 @@ from threetears.evals.analysis.bundle.cell_reads import (
     judged_values,
     member_run_ids,
     non_faulted,
+    unread_by_case,
 )
 
 
@@ -129,8 +133,8 @@ def read_frontier_bar(
     return None, f"{_FRONTIER_BAR_WITHHELD} {why}"
 
 
-#: A bar's per-cell reading: ``(mean, sem, n, n_independent, interval)``.
-_BarReading = tuple[float | None, float | None, int, int, tuple[float, float] | None]
+#: A bar's per-cell reading: ``(mean, sem, n, n_independent, interval, trials not read on it)``.
+_BarReading = tuple[float | None, float | None, int, int, tuple[float, float] | None, int]
 
 #: What adjudicating a bar came to — see :attr:`BarAdjudication.state`.
 _BarState = Literal["adjudicated", "names_no_stored_measure", "not_numeric"]
@@ -164,7 +168,12 @@ def _applicable_bars(
 
 
 def _bar_reading(
-    bar: BarName, members: list[ResultView], judged_rows: dict[str, list[ScoreRecord]], *, profile: HostProfile
+    bar: BarName,
+    members: list[ResultView],
+    judged_rows: dict[str, list[ScoreRecord]],
+    *,
+    profile: HostProfile,
+    applying: Mapping[str, frozenset[CaseReading]],
 ) -> _BarReading | None:
     """Read one bar's value over one cell's results, from where its kind is carried.
 
@@ -174,10 +183,14 @@ def _bar_reading(
         the non-faulted results, as every score is.
     :param judged_rows: Projected judged-score rows by result id, for a judged dimension.
     :param profile: The host whose vocabulary this reads.
-    :return: ``(mean, sem, n, n_independent, interval)``, or None when no counted result carries the name.
+    :param applying: What each case was read on, over every arm (:func:`~threetears.evals.kernel.scoring.case_readings`).
+    :return: ``(mean, sem, n, n_independent, interval, unread)``, or None when no counted result carries the name.
         The interval is the one the cell's own reading states — a measure's summary, or a judged
         dimension's through the same rule (:func:`~threetears.evals.analysis.stats.observed_mean_interval`)
-        — never one computed for the bar, so a bar and the cell it reads cannot state two widths.
+        — never one computed for the bar, so a bar and the cell it reads cannot state two widths. Where the cell
+        answered trials the bar's reading applies to and was not read on them, it covers the same with every one of them
+        at each end of the scale too (:func:`_covering_the_unread`), so a bar is cleared, or missed, only where they
+        could not have changed it.
     """
     if bar.kind in ("measure", "goal_state"):
         # A check's rate is the measure the walk publishes for it, read here rather than recomputed,
@@ -188,7 +201,14 @@ def _bar_reading(
         if summary is None or summary.mean is None:
             return None
         interval = None if summary.ci_low is None or summary.ci_high is None else (summary.ci_low, summary.ci_high)
-        return summary.mean, summary.sem, summary.n, summary.n_independent, interval
+        unread = unread_by_case(members, judged_rows, applying).get(("measure", name), {})
+        if unread and interval is not None:
+            pooled = pool_measures(members, profile=profile, undeclared="scored").pooled[name]
+            observed = [float(value) for value in pooled[1]]
+            interval, counted = _covering_the_unread(bar, observed, pooled[2], interval, unread)
+        else:
+            counted = 0
+        return summary.mean, summary.sem, summary.n, summary.n_independent, interval, counted
     rows = [
         (float(record.value), record.test_case_id)
         for result in non_faulted(members)
@@ -199,14 +219,61 @@ def _bar_reading(
         return None
     values = [value for value, _ in rows]
     cases = [case for _, case in rows]
+    interval = observed_mean_interval(
+        values, cases=cases, value_range=bar.descriptor.value_range, floor=bar.descriptor.interval_floor
+    )
+    counted = 0
+    if interval is not None:
+        unread = unread_by_case(members, judged_rows, applying).get(("judged", bar.name), {})
+        interval, counted = _covering_the_unread(bar, values, cases, interval, unread)
     return (
         sum(values) / len(values),
         clustered_standard_error(values, cases),
         len(values),
         len(set(cases)),
-        observed_mean_interval(
-            values, cases=cases, value_range=bar.descriptor.value_range, floor=bar.descriptor.interval_floor
+        interval,
+        counted,
+    )
+
+
+def _covering_the_unread(
+    bar: BarName,
+    values: Sequence[float],
+    cases: Sequence[str],
+    interval: tuple[float, float],
+    unread: Mapping[str, int],
+) -> tuple[tuple[float, float] | None, int]:
+    """A bar's interval over the trials read, widened to hold with every unread one at either end of the measure's range,
+    and how many those are.
+
+    :param bar: The resolved bar name.
+    :param values: The observations read.
+    :param cases: Each one's case.
+    :param interval: The interval over them.
+    :param unread: The answered trials not read on it, by case.
+    :return: The interval and the count; as given, and 0, where there are none or the measure declares no range.
+    """
+    ends = bar.descriptor.value_range
+    count = sum(unread.values())
+    if ends is None or not count:
+        return interval, 0
+    missing = [case for case, trials in unread.items() for _ in range(trials)]
+    return (
+        covering_interval(
+            [
+                interval,
+                *(
+                    observed_mean_interval(
+                        [*values, *([end] * count)],
+                        cases=[*cases, *missing],
+                        value_range=ends,
+                        floor=bar.descriptor.interval_floor,
+                    )
+                    for end in ends
+                ),
+            ]
         ),
+        count,
     )
 
 
@@ -257,6 +324,7 @@ def bar_adjudications(
     tiers: list[JudgeEvidenceTier],
     frontier_bar: float | None,
     profile: HostProfile,
+    applying: Mapping[str, frozenset[CaseReading]],
 ) -> list[BarAdjudication]:
     """Adjudicate every applicable bar against every cell.
 
@@ -279,6 +347,8 @@ def bar_adjudications(
     :param frontier_bar: The bar the frontier was given (:func:`read_frontier_bar`), or None. A bar on pass^k carries
         no cell verdict, and its reason says whether the frontier read it.
     :param profile: The host whose vocabulary this reads.
+    :param applying: What each case was read on, by any trial of any arm
+        (:func:`~threetears.evals.kernel.scoring.case_readings`), which says whose trials a bar's measure was not read on.
     :return: One adjudication per applicable bar, in :func:`_applicable_bars` order.
     """
     judged_rows: dict[str, list[ScoreRecord]] = {}
@@ -331,7 +401,7 @@ def bar_adjudications(
                 )
         else:
             readings = {
-                key: _bar_reading(resolved, members, judged_rows, profile=profile)
+                key: _bar_reading(resolved, members, judged_rows, profile=profile, applying=applying)
                 for key, members in results_by_cell.items()
             }
             # A measure computed over every observation excluded none; reporting the cell's faults as
@@ -343,7 +413,7 @@ def bar_adjudications(
             if any(reading is not None for reading in readings.values()):
                 state = "adjudicated"
                 for key, members in results_by_cell.items():
-                    mean, sem, n, n_independent, interval = readings[key] or (None, None, 0, 0, None)
+                    mean, sem, n, n_independent, interval, unread = readings[key] or (None, None, 0, 0, None, 0)
                     verdicts.append(
                         BarVerdict(
                             variant_key=key[0],
@@ -354,6 +424,7 @@ def bar_adjudications(
                             n=n,
                             n_independent=n_independent,
                             n_infra_excluded=0 if keeps_faults else len(members) - len(counted_by_cell[key]),
+                            n_unread=unread,
                             n_cannot_tell=cannot_tell_on(resolved, counted_by_cell[key], judged_rows),
                             ci_low=None if interval is None else interval[0],
                             ci_high=None if interval is None else interval[1],

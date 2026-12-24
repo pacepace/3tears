@@ -86,7 +86,7 @@ from threetears.evals.analysis.report.cost_unit import priced_in_part, per_count
 from threetears.evals.analysis.report.keys.luck import reading_luck
 from threetears.evals.analysis.report.keys.reads import cost_basis
 from threetears.evals.analysis.report.keys.resolve import figure_unit, resolve
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, UNDECIDED_NO_LUCK, luck_said
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, UNDECIDED_NO_LUCK
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
     Drawn,
@@ -420,7 +420,8 @@ def _reading_cell(context: ChartContext, aspect: Aspect, reading: Reading | None
     reasons = [said]
     if luck is not None:
         status, comes_to = luck_status(luck.luck, luck.better), dataclasses.replace(luck, within=False).said
-        reasons.append(LUCK_REASON.format(said=luck_said(luck.luck)))
+        if not luck.opposed:
+            reasons.append(LUCK_REASON.format(said=luck.figure))
         if likely is not None and strict is not None and margin is not None:
             reasons.append(MARGIN_READ_ON.format(interval=ends(strict)))
     elif not direction:

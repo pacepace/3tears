@@ -64,7 +64,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
 
 __all__ = [
     "CriterionFigure",
@@ -86,6 +86,7 @@ __all__ = [
     "held_stats",
     "lead_aspect",
     "margins",
+    "measures_named",
     "on_aspect",
     "rate_scale",
     "surviving_arms",
@@ -283,6 +284,17 @@ def higher_is_better(report_input: ReportInput, key: str, *, kind: str | None = 
             return True
     directions = {criterion.direction for criterion in report_input.criteria if criterion.measure == key}
     return directions.pop() == "higher_is_better" if len(directions) == 1 else None
+
+
+def measures_named(report_input: ReportInput, name: str) -> list[str]:
+    """The measures a declared name reads, by key: the one of that key, or the one a goal check is reported under, which a
+    bar and a floor name by the check's own text. The one join of a declared name to the input's measure table.
+
+    :param report_input: The report input.
+    :param name: The name, as the campaign declares it.
+    :return: Every measure it could be; empty where the input holds none.
+    """
+    return [key for key in report_input.measures if key == name or goal_check_of(key) == name]
 
 
 def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:

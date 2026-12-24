@@ -587,14 +587,17 @@ UNDO_LOWERING_IGNORED_SENTENCE = (
 )
 
 
-def unknown_passes_said(control: str, arm: str, *, unknown: tuple[int, int], ran: tuple[int, int]) -> str:
-    """Why a claim the graded trials alone would make is not made, or is made more weakly: the trials whose pass is
-    unknown, by arm, are enough to change it.
+def unknown_passes_said(
+    control: str, arm: str, *, unknown: tuple[int, int], ran: tuple[int, int], whole_pass: bool = False
+) -> str:
+    """Why a claim the graded trials alone would make is not made, or is made more weakly: the trials the reading holds
+    nothing of, by arm, are enough to change it.
 
     :param control: What the sentence calls the control.
     :param arm: What it calls the arm.
-    :param unknown: The control's trials with an unknown pass, and the arm's; at least one.
+    :param unknown: The control's unread trials, and the arm's; at least one.
     :param ran: The trials each ran.
+    :param whole_pass: Whether the reading is the pass rate, whose trials are read on some checks and not on others.
     :return: The sentence, with no closing stop.
     """
     sides = [
@@ -606,7 +609,19 @@ def unknown_passes_said(control: str, arm: str, *, unknown: tuple[int, int], ran
         f"{count} of {name}'s {of}{' trials' if place == 0 else ''}" for place, (name, count, of) in enumerate(sides)
     )
     was = "was" if sum(unknown) == 1 else "were"
-    return f"{counted} {was} not read on every check, enough to change this"
+    return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
+
+
+def counted_both_ends(unread: int) -> str:
+    """What a bar's or a guardrail's interval holds where some answered trials were not read on its measure: how many,
+    counted at both ends.
+
+    :param unread: How many; 0 where every trial was read.
+    :return: The clause, with no closing stop; empty for 0.
+    """
+    if not unread:
+        return ""
+    return f"{unread} trial{' was' if unread == 1 else 's were'} not read on it, counted at both ends"
 
 
 #: The graded evidence a bet holds, in the reader's words, from weakest: below the first of
@@ -1013,6 +1028,7 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
+    "counted_both_ends",
     "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",

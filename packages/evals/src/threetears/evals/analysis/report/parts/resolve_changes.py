@@ -162,8 +162,6 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_TAGS,
     LUCK_UNKNOWN,
     luck_band,
-    luck_beside,
-    luck_said,
     likely_range_level,
 )
 from threetears.evals.analysis.report.setting_words import arm_setting_said
@@ -298,7 +296,7 @@ def _read_by_luck(
         so=luck.said,
         strong=None,
         likely=likely is not None,
-        tip=[*change.tip, LUCK_TIP.format(said=luck_said(luck.luck), so=luck.said)],
+        tip=[*change.tip, luck.said if luck.opposed else LUCK_TIP.format(said=luck.figure, so=luck.said)],
     )
 
 
@@ -314,7 +312,7 @@ def _draws_ranges(context: ChartContext, lucks: Iterable[ChangeLuck | None], *, 
 def _row_note(change: _Change) -> str:
     """A change's note as the picture prints it at the row's end: its value, then what it comes to, with its luck
     (``-10 pts, likely worse (luck 6%)``)."""
-    so = luck_beside(change.so, change.luck.luck) if change.luck is not None else change.so
+    so = change.luck.beside(change.so) if change.luck is not None else change.so
     return ", ".join(part for part in (change.note, so) if part)
 
 
@@ -324,7 +322,8 @@ def _short_note(change: _Change) -> str | None:
     is short already."""
     if change.luck is None:
         return None
-    return LUCK_TAGGED.format(change=change.note, tag=LUCK_TAGS[luck_band(change.luck.luck)])
+    tag = change.luck.said if change.luck.opposed else LUCK_TAGS[luck_band(change.luck.luck)]
+    return LUCK_TAGGED.format(change=change.note, tag=tag)
 
 
 def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
@@ -332,7 +331,7 @@ def _table_read(change: _Change, lucky: bool) -> LuckRead | None:
     change holds one (``lucky``), whose table keeps the note as the picture prints it."""
     if not lucky:
         return None
-    said = luck_said(change.luck.luck) if change.luck is not None else LUCK_UNKNOWN
+    said = change.luck.figure if change.luck is not None else LUCK_UNKNOWN
     return LuckRead(said=said, so=change.so, note=change.note or None)
 
 
@@ -930,7 +929,7 @@ def _figure_changes(context: ChartContext) -> tuple[list[_Change], Quantity, tup
         if (contrast := arms_contrast(report_input, arm, control, key, aspect=aspect, kind=figure_kind(context, key)))
         is not None
         and contrast.delta is not None
-        and (contrast.luck is not None or contrast.luck_withheld is not None)
+        and (contrast_luck(report_input, contrast) is not None or contrast.luck_withheld is not None)
     }
     ranged = _draws_ranges(context, [contrast_luck(report_input, contrast) for contrast in held.values()])
     changes: list[_Change] = []

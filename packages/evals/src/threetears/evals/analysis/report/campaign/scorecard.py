@@ -42,7 +42,12 @@ from functools import reduce
 from types import MappingProxyType
 
 from threetears.evals.analysis.arms import short_digest
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
+from threetears.evals.analysis.bundle.schema import (
+    TRIAL_PASS_NAME,
+    AnalysisContextBundle,
+    FamilyComparison,
+    UnknownPasses,
+)
 from threetears.evals.analysis.campaign_readings import (
     AggregateFigure,
     AspectReading,
@@ -51,6 +56,7 @@ from threetears.evals.analysis.campaign_readings import (
     MeasureReading,
     PairReading,
     PASSED_READING,
+    bar_unread,
     measure_interval_withheld,
     reading_name,
     reading_projection,
@@ -125,8 +131,6 @@ from threetears.evals.analysis.report.luck_words import (
     STRICT_AND_LUCK,
     NO_LUCK,
     likely_range_level,
-    luck_beside,
-    luck_said,
 )
 from threetears.evals.analysis.report.parts.appendix_words import (
     RANGE_HEADER,
@@ -139,7 +143,14 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import UNDECIDED_TERM, as_clause, all_left_undecided, left_undecided
+from threetears.evals.analysis.style import (
+    UNDECIDED_TERM,
+    all_left_undecided,
+    as_clause,
+    counted_both_ends,
+    left_undecided,
+    unknown_passes_said,
+)
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import RateDrop
 from threetears.evals.analysis.style import measure_name_of
@@ -311,10 +322,10 @@ def _cell_words(row: AspectReading, luck: ChangeLuck | None) -> str:
     if luck is None:
         enough = min(row.control_cases, row.arm_cases) >= SMALL_N_BAND_FLOOR
         return f"{_row_words(row)}, {NO_LUCK}" if row.reading == "unclear" and enough else _row_words(row)
-    said = luck_beside(replace(luck, within=False).said, luck.luck)
+    said = luck.beside(replace(luck, within=False).said)
     if row.reading != "unclear":
         # The strict test decided it, so its own word leads.
-        return luck_beside(READING_WORDS[row.reading], luck.luck)
+        return luck.beside(READING_WORDS[row.reading])
     return f"{said}; {MARGIN_UNCLEAR}" if row.margin is not None else said
 
 
@@ -386,8 +397,8 @@ def row_figures(
         said = (
             [f"{row.arm_label} is {change_size(row, forms)} {way}."] if row.reading != "unclear" and row.change else []
         )
-    if luck is not None and row.reading != "unclear":
-        said.insert(len(said) if brief else 0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
+    if luck is not None and row.reading != "unclear" and not luck.opposed:
+        said.insert(len(said) if brief else 0, STRICT_AND_LUCK.format(luck=luck.figure))
     projection = row.projection if bundle is None else reading_projection(row, bundle)
     need = projection.if_observed if projection is not None else None
     if row.reading == "unclear" and row.margin is not None and need is not None and need.kind == "more":
@@ -1181,7 +1192,7 @@ def _change_rows(
                     **(
                         {
                             "range": points(luck.range if luck is not None else None),
-                            "luck": luck_said(luck.luck) if luck is not None else LUCK_UNKNOWN,
+                            "luck": luck.figure if luck is not None else LUCK_UNKNOWN,
                             "so": luck.said if luck is not None else _row_words(row),
                         }
                         if lucky
@@ -1379,7 +1390,18 @@ def _reconciled_lines(
             said = comparison.verdict if comparison.verdict in ("improved", "regressed") else None
             if said == _CONTRAST_OF.get(row.reading):
                 continue
-            lines.append(_reconciled(row, comparison, bundle, level, names(row.aspect), forms))
+            lines.append(
+                _reconciled(
+                    row,
+                    comparison,
+                    bundle,
+                    level,
+                    names(row.aspect),
+                    forms,
+                    control=readings.control_label,
+                    unread=rate.unknown,
+                )
+            )
     return lines
 
 
@@ -1414,8 +1436,12 @@ def _reconciled(
     level: float,
     aspect: str,
     forms: PageForms,
+    *,
+    control: str,
+    unread: UnknownPasses | None,
 ) -> str:
-    """One row and the contrast reading its values to another verdict: both verdicts, then how each was read."""
+    """One row and the contrast reading its values to another verdict: both verdicts, then how each was read, or, where
+    the row holds trials that were not read and the contrast does not, that."""
     if comparison.reading == "trial":
         reading = rate_words([bundle]).noun
     elif comparison.reading == "judged":
@@ -1431,9 +1457,27 @@ def _reconciled(
     )
     # The interval the contrast is drawn on, which is not always the test its p came from: a rate's is its bounded one.
     basis = comparison.interval_basis or ("t" if comparison.basis == "t" else "bounded")
-    said = (
+    both = (
         f"On {aspect}, {row.arm_label}'s row reads {_row_words(row)} and its contrast on {reading} reads "
-        f"{_CONTRAST_WORDS[comparison.verdict]}, over the same per-case values. The row reads a bounded interval "
+        f"{_CONTRAST_WORDS[comparison.verdict]}, over the same per-case values."
+    )
+    held = comparison.unknown_passes
+    if unread is not None and (held is None or held.control + held.contrast < unread.control + unread.contrast):
+        # The row counts every trial its pass is unknown on both ways, and the contrast only those its own reading holds
+        # nothing of, so what parts them is those trials and never how strict either interval is.
+        counted = unknown_passes_said(
+            control,
+            row.arm_label,
+            unknown=(unread.control, unread.contrast),
+            ran=(unread.control_ran, unread.contrast_ran),
+            whole_pass=True,
+        )
+        return (
+            f"{both} The row counts both ways each trial not read on every check, and the contrast only those not read "
+            f"on {reading}: {counted}."
+        )
+    said = (
+        f"{both} The row reads a bounded interval "
         f"{own}; the contrast a {basis} interval corrected within the aspect's family."
     )
     if comparison.verdict == "regressed" and row.reading != "worse" and row.margin is not None:
@@ -1733,7 +1777,7 @@ def _rate_words(rate: RateVerdict, words: RateWords = PASS_WORDS) -> str:
 def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> str:
     """The sentences under the sizing table, each said only where a row needs it: what a count is and how often a run of
     it settles, what each side assumes, why a floor's count can exceed the pass rate's, what ``none would`` and
-    ``re-run the lost trials`` mean, and how rough a count is."""
+    ``re-run the lost trials`` and ``record the checks`` mean, and how rough a count is."""
     needs = [
         need
         for sizing in sizings
@@ -1761,6 +1805,11 @@ def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> s
         )
     if any(need.kind == "lost" for need in needs):
         said.append('A "re-run the lost trials" means only the lost trials keep the interval open.')
+    if any(need.kind == "unread" for need in needs):
+        said.append(
+            'A "record the checks" means only the trials not read on every check keep it open: more cases alike would '
+            "leave it open too."
+        )
     said += [
         "A count is rough: it assumes new cases vary as these did and lose no trial, and it would not show an arm "
         "better.",
@@ -2770,7 +2819,14 @@ def bar_blocks(
                     measure=status.measure,
                     kind=kind(status),
                 ),
-                "status": BAR_WORDS[status.status],
+                "status": "; ".join(
+                    said
+                    for said in (
+                        BAR_WORDS[status.status],
+                        counted_both_ends(bar_unread(status, reports[status.aspect].bundle)),
+                    )
+                    if said
+                ),
             }
         )
         for status in readings.bars
