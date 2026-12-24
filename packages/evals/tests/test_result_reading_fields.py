@@ -2097,7 +2097,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
                 "analysis/bundle/trials.py _row",
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2126,7 +2126,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
             {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
-                "kernel/scoring.py has_pass_criterion",
+                "kernel/scoring.py _capability_cannot_tell",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(
@@ -2150,21 +2150,25 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "bundle": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
                 "outcome_score.reasoning at analysis/bundle/trials.py _row",
                 "transcript_score.reasoning at analysis/bundle/trials.py _row",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2177,19 +2181,23 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
     "aggregates": {
         "scaled": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "scaled_two_aspects": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
         "toyhost": frozenset(
             {
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
+        "enriched": frozenset({"judge_cannot_tell at kernel/scoring.py _capability_cannot_tell"}),
         "courierhost": frozenset(
             {
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
@@ -2198,7 +2206,7 @@ PROSE_UNREAD: dict[str, dict[str, frozenset[str]]] = {
         "regressed": frozenset(
             {
                 "judge_cannot_tell at analysis/reporting.py project_score_records",
-                "judge_cannot_tell at kernel/scoring.py has_pass_criterion",
+                "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
                 "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
             }
         ),
@@ -2425,7 +2433,7 @@ PIECE_PROSE: dict[str, frozenset[str]] = {
     _FRONTIERS: frozenset(
         {
             _JUDGED,
-            "judge_cannot_tell at kernel/scoring.py has_pass_criterion",
+            "judge_cannot_tell at kernel/scoring.py _capability_cannot_tell",
             "judge_repeats[].scores[].cannot_tell at analysis/agreement.py self_agreement_of_repeats",
         }
     ),
