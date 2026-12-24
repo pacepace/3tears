@@ -4891,6 +4891,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # How many results each run of an aspect with an unfinished one was launched to produce, and how many are missing
     # (`run_summaries[]`), which a page says of what stopped.
     | {"n_planned", "n_missing"}
+    # An arm's cells whose claims nothing could check, and the items its claims extraction dropped
+    # (`judged_measures[].arms[]`), and the counts a judge's agreement is said in (`judge_evidence_tiers[]`).
+    | {"n_claim_unchecked", "n_claims_dropped", "agreed", "one_verdict"}
 )
 
 

@@ -431,31 +431,36 @@ def _directional_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], s
 
 
 def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
-    """Each rubric judge not yet calibrated against people's labels, by judge and state."""
-    by_judge: dict[tuple[str, bool, int], list[str]] = {}
+    """Each rubric judge not yet calibrated against people's labels, by judge and state.
+
+    The page is built from what is stored with the runs, so where it holds no label it says that, never that nobody
+    checked the judge: a quick eval's labels file (``Judge(labels=)``) is read in its call and not stored (#1254).
+    """
+    by_judge: dict[tuple[str, str, str], list[str]] = {}
     for tier in bundle.judge_evidence_tiers:
         criterion = tier.calibration
         if tier.tier == "calibrated" or criterion.state in ("met", "not_met"):
             continue
-        key = (
-            tier.judge_model or "an unnamed judge",
-            criterion.n == 0,
-            criterion.results_needed or criterion.min_results,
-        )
-        dims = by_judge.setdefault(key, [])
+        more = f"Rate about {criterion.results_needed or criterion.min_results} of its outputs to calibrate it."
+        if criterion.n == 0:
+            state = "is uncalibrated"
+            why = "no human labels are stored with its runs (labels read from a file are not)"
+        else:
+            state = "is not yet calibrated"
+            agreed = "" if criterion.agreed is None else f" (it agreed with {criterion.agreed} of {criterion.n})"
+            why = f"too few human labels so far{agreed}"
+            if criterion.one_verdict:
+                why = f"people or the judge gave every answer the same score{agreed}"
+                more = "Rate outputs that should score differently to calibrate it."
+        dims = by_judge.setdefault((f"Judge {tier.judge_model or 'an unnamed judge'} {state}", why, more), [])
         # A unit dimension's says so: the same dimension asked of whole outputs is calibrated apart.
         dim = judged_name(tier.rubric_dim) + (" (each unit)" if tier.per_unit else "")
         if dim not in dims:
             dims.append(dim)
-    said = []
-    for (judge, none_yet, more), dims in by_judge.items():
-        state = "is uncalibrated" if none_yet else "is not yet calibrated"
-        why = "no human labels yet" if none_yet else "too few human labels so far"
-        said.append(
-            f"Judge {judge} {state} on {', '.join(dims)}: {why}, so its scores are directional. "
-            f"Rate about {more} of its outputs to calibrate it."
-        )
-    return said
+    return [
+        f"{judge} on {', '.join(dims)}: {why}, so its scores are directional. {more}"
+        for (judge, why, more), dims in by_judge.items()
+    ]
 
 
 #: What a claim read's check against people names each question it asked by.

@@ -21,13 +21,11 @@ actions) calls these four and re-implements none of them:
 - :func:`close_blind_read` turns the answers into ratings and reads them: the judge's scores against each reader
   configuration per criterion, stored as counts (on pass/fail the confusion counts, on 1-5 the full cross-table), the
   preference with its test, and each rater's standing. Nothing derived from those counts is stored (#1208): a host's
-  door reads its catch rates off them, and the kappa and tier the quick path's print still states are computed at the
-  close beside them (:class:`BlindAgreementReading`).
+  door and the quick path's print each read the catch and false-fail rates off them.
 
 **Who answered is never mixed.** A person's answers are read against the judge as agreement with people. A reference
 reviewer's (a model's) are read apart, as agreement with that model, once per model that served its answers (two
-served models under one reviewer id are two readings, never pooled), and decide a criterion's tier only where no
-person has answered on it. A reference reviewer that is the judge's own model is refused as calibration: its
+served models under one reviewer id are two readings, never pooled). A reference reviewer that is the judge's own model is refused as calibration: its
 answers repeat the judge and check nothing. Where a person and a reference reviewer answered the same outputs, their
 agreement with each other is reported, since the anchor is itself a measurement.
 
@@ -56,25 +54,18 @@ from __future__ import annotations
 import hashlib
 import math
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Any, Final, Literal, NamedTuple
 
 from threetears.evals.analysis.agreement import (
-    DimensionAgreement,
-    JudgeKey,
     judge_agreement,
-    judge_evidence_tiers,
     RatedPair,
-    judge_key,
     judge_key_of,
-    judge_self_agreement,
     rated_pairs,
     rated_unit_pairs,
     unit_judge_agreement,
-    unit_judge_keys,
 )
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, bounded_separation_p
-from threetears.evals.kernel.evidence_tiers import JudgeEvidenceTier, agreement_statistic, calibration_criterion
 from threetears.evals.kernel.unit_rubric import cut_units, unit_judge_evidence, unit_score
 from threetears.evals.schema.blind_read import (
     PREFERENCE_MIN_ITEMS,
@@ -170,8 +161,7 @@ class BlindClose(NamedTuple):
     model's as an agent's: never a person's; a read over units has none there, and its answers in ``unit_ratings``. ``random`` holds the ids of those given by a rater whose answered items
     are a random sample, which is what a reading that needs a random sample admits. ``reviewed`` says which ratings
     are a model reviewer's, by rating id, with the reviewer's model id: read off the answer each came from. ``agreement``
-    is each stored agreement (``read.report.agreement``, counts only) beside the kappa and tier the quick path's print
-    still reads, computed here and never stored. No code
+    is each stored agreement (``read.report.agreement``) as the quick path's print reads it. No code
     reads that out of a rater's name. It stands in for the typed ``made_by`` a rating is to carry: when a rating
     records who made it (a person, or a model with its id, served model and the read it answered), this map and the
     ``agent`` kind it qualifies are what that field replaces.
@@ -851,37 +841,14 @@ def _table(pairs: Sequence[RatedPair], scale: RubricScale) -> BlindVerdictTable:
 
 @dataclass(frozen=True)
 class BlindAgreementReading:
-    """One stored agreement (its counts) beside what the quick result's calibrations and the report page still read
-    at close: kappa with its bounds against the bar, and the tier.
-
-    Computed when a read is closed, from its answers and the results, and never stored or served by a host's door
-    (#1208: a judge's agreement is stated as counts). The console prints the counts alone; the figures are kept here
-    only for the page and the quick result's calibrations, which a later change converts (#1231). The stored document
-    holds :attr:`counts` alone.
+    """One stored agreement as the quick path's print reads it: its counts, and whether a model reviewer and the
+    judge name one provider. No kappa, bar or tier is read of it, so no reading decides over another (#1208).
 
     :ivar counts: The stored agreement: who read, how many pairs, and the table.
-    :ivar exact_agreement: The share of pairs where both sides gave the same score.
-    :ivar kappa: Kappa on pass/fail, quadratic-weighted on 1-5, per person and pooled by result; None where undefined.
-    :ivar lower: Its one-sided 95% lower bound.
-    :ivar upper: Its one-sided 97.5% upper bound.
-    :ivar calibration: How the calibration criterion reads: met, not_met, undecided or insufficient.
-    :ivar results_needed: About how many more results would decide it; None once decided.
-    :ivar tier_before: The tier the judge's readings bore before these answers.
-    :ivar tier: The tier they bear with them, on this anchor.
-    :ivar decides: Whether this reading decides the criterion's tier.
     :ivar shares_family: A model's reading only: the reviewer and the judge name one provider.
     """
 
     counts: BlindAgreement
-    exact_agreement: float
-    kappa: float | None
-    lower: float | None
-    upper: float | None
-    calibration: str
-    results_needed: int | None
-    tier_before: str
-    tier: str
-    decides: bool
     shares_family: bool
 
     @property
@@ -935,12 +902,6 @@ class BlindAgreementReading:
         return self.counts.table
 
 
-def _judged_by(results: Sequence[EvalResult]) -> set[JudgeKey]:
-    """Every judge behind a score of ``results``, of a whole result or of a unit of one."""
-    whole = {key for result in results for score in result.judge_scores() if (key := judge_key(result, score.dim))}
-    return whole | {key for result in results for dim in result.unit_scores for key in unit_judge_keys(result, dim)}
-
-
 def _agreements(
     ratings: Sequence[CalibrationRating | UnitRating],
     results: Sequence[EvalResult],
@@ -948,12 +909,10 @@ def _agreements(
     anchor: Maker,
     names: list[str] | None,
     served_model: str | None,
-    before: Mapping[JudgeKey, str],
     own: frozenset[str],
     random_ids: frozenset[str],
-) -> list[tuple[DimensionAgreement, BlindAgreementReading]]:
-    """One reader configuration's agreement with each judge on each criterion: the counts stored, and beside them
-    the tier it bears on that anchor, read at close and kept off the document."""
+) -> list[BlindAgreementReading]:
+    """One reader configuration's agreement with each judge on each criterion, as counts."""
     if not ratings:
         return []
     rated_by: RaterKind = "person" if anchor == "person" else "agent"
@@ -964,21 +923,13 @@ def _agreements(
     unit_agreement = unit_judge_agreement(of_units, results, rated_by=rated_by)
     pairs = rated_pairs(whole, results, rated_by=rated_by)
     unit_pairs = rated_unit_pairs(of_units, results, rated_by=rated_by)
-    tiers = {
-        judge_key_of(tier): tier
-        for tier in judge_evidence_tiers(
-            agreement, judge_self_agreement(results), _judged_by(results), units=unit_agreement
-        )
-    }
     by_id = {result.id: result for result in results}
-    read: list[tuple[DimensionAgreement, BlindAgreementReading]] = []
+    read: list[BlindAgreementReading] = []
     for entry, read_off in (
         *((entry, pairs) for entry in agreement.dimensions),
         *((entry, unit_pairs) for entry in unit_agreement.dimensions),
     ):
         key = judge_key_of(entry)
-        statistic = agreement_statistic(entry.scale, entry.kappa, entry.weighted_kappa)
-        criterion = calibration_criterion(entry.n, entry.results, statistic, entry.agreement_interval)
         on_dim = [rating for rating in ratings if rating.rubric_dim == entry.rubric_dim]
         anchor_names = names if names is not None else entry.raters
         counts = BlindAgreement(
@@ -995,24 +946,8 @@ def _agreements(
             random_pairs=sum(1 for rating in on_dim if rating.id in random_ids),
             table=_table(read_off[key], entry.scale),
         )
-        read.append(
-            (
-                entry,
-                BlindAgreementReading(
-                    counts=counts,
-                    exact_agreement=entry.exact_agreement,
-                    kappa=statistic,
-                    lower=None if entry.agreement_interval is None else entry.agreement_interval[0],
-                    upper=None if entry.agreement_interval is None else entry.agreement_interval[1],
-                    calibration=criterion.state,
-                    results_needed=criterion.results_needed,
-                    tier_before=before.get(key, "undetermined"),
-                    tier=tiers[key].tier,
-                    decides=anchor == "person",
-                    shares_family=anchor == "model" and shares_family(anchor_names[0], entry.judge_model),
-                ),
-            )
-        )
+        shares = anchor == "model" and shares_family(anchor_names[0], entry.judge_model)
+        read.append(BlindAgreementReading(counts=counts, shares_family=shares))
     return read
 
 
@@ -1274,7 +1209,6 @@ REFUSED_UNRECORDED: Final = (
 def close_blind_read(
     read: BlindRead,
     results: Iterable[EvalResult],
-    tiers_before: Sequence[JudgeEvidenceTier] | None = None,
     *,
     other_ratings: Sequence[CalibrationRating] = (),
     unread: Sequence[str] = (),
@@ -1284,14 +1218,12 @@ def close_blind_read(
 ) -> BlindClose:
     """Close ``read``: its answers as ratings, and what they say of the judge and of the arms.
 
-    A person's answers and a model's are read apart. On each criterion the person reading decides the tier once it is
-    itself decided; until then a model's reading stands. A model's reading is refused where the model is the judge's
+    A person's answers and a model's are read apart. A model's reading is refused where the model is the judge's
     own (its id, or any model that served one of its answers, is the judge's asked or served model), and where which
     model served either side was not recorded: an unrecorded model matches nothing, so the guard cannot be passed.
 
     :param read: The read, with its answers.
     :param results: The results the answers may rate: every result the read was drawn over.
-    :param tiers_before: The judge's tiers before these answers; None reads them from ``results`` with no ratings.
     :param other_ratings: People's ratings from outside the read (an older labels sheet), which count toward
         agreement as ``selected``: never as a random sample.
     :param unread: Answers offered that could not be read against the read, each with why; carried on the report.
@@ -1313,28 +1245,13 @@ def close_blind_read(
     random_ids = frozenset(
         rating.id for rating, answer in given if samples[(answer.rater, answer.made_by)].sample == "random"
     )
-    if tiers_before is None:
-        tiers_before = judge_evidence_tiers(
-            judge_agreement([], results), judge_self_agreement(results), _judged_by(results)
-        )
-    before = {judge_key_of(tier): tier.tier for tier in tiers_before}
     people: list[CalibrationRating | UnitRating] = [
         *(rating for rating, answer in given if answer.made_by == "person"),
         *(rating for rating in other_ratings if rating.rater_kind == "person"),
     ]
-    agreement = [
-        reading
-        for _, reading in _agreements(
-            people,
-            results,
-            anchor="person",
-            names=None,
-            served_model=None,
-            before=before,
-            own=own,
-            random_ids=random_ids,
-        )
-    ]
+    agreement = _agreements(
+        people, results, anchor="person", names=None, served_model=None, own=own, random_ids=random_ids
+    )
     # A model's answers, by the model and by the model that served each: read off the answers themselves, every one
     # of them. A reviewer is one model id; the answers two served models gave under it are read apart, never pooled.
     reviewed: dict[tuple[str, str | None], list[CalibrationRating | UnitRating]] = {}
@@ -1353,21 +1270,20 @@ def close_blind_read(
     asked = set(judge_models)
     refused: dict[str, list[str]] = {}
     for reviewer, by in sorted(reviewed, key=lambda key: (key[0], key[1] or "")):
-        for entry, reading in _agreements(
+        for reading in _agreements(
             reviewed[(reviewer, by)],
             results,
             anchor="model",
             names=[reviewer],
             served_model=by,
-            before=before,
             own=own,
             random_ids=random_ids,
         ):
-            judge_names = asked | ({entry.judge_model} if entry.judge_model is not None else set())
+            judge_names = asked | ({reading.judge_model} if reading.judge_model is not None else set())
             reason: str | None = None
             if ({reviewer} | served.get(reviewer, set())) & judge_names:
                 reason = REFUSED_SAME_MODEL
-            elif entry.judge_model is None:
+            elif reading.judge_model is None:
                 reason = REFUSED_UNRECORDED.format(side="the judge's scores")
             elif reviewer in unrecorded:
                 reason = REFUSED_UNRECORDED.format(side="the reviewer's answers")
@@ -1376,7 +1292,6 @@ def close_blind_read(
                     refused[reviewer].append(reason)
                 continue
             agreement.append(reading)
-    agreement = _with_the_deciding_anchor(agreement)
     closing = closed_by is not None
     planned_ids = {item.item for item in read.items[: read.draw.planned_items]}
     finished = any(
@@ -1416,27 +1331,6 @@ def close_blind_read(
         reviewed={rating.id: answer.rater for rating, answer in given if answer.made_by == "model"},
         agreement=tuple(agreement),
     )
-
-
-def _with_the_deciding_anchor(agreement: Sequence[BlindAgreementReading]) -> list[BlindAgreementReading]:
-    """Mark which reading decides each criterion's tier for each judge.
-
-    A person reading decides once it is itself decided (met or not met), or where no reference reading stands beside
-    it. Until then the first reference reading decides, so a few person labels never remove a standing a reference
-    reviewer earned; the person reading is shown beside it.
-    """
-    marked: list[BlindAgreementReading] = []
-    for reading in agreement:
-        beside = [other for other in agreement if (other.dim, other.judge_model) == (reading.dim, reading.judge_model)]
-        person = next((other for other in beside if other.anchor == "person"), None)
-        references = [other for other in beside if other.anchor == "model"]
-        person_decides = person is not None and (person.calibration in ("met", "not_met") or not references)
-        if reading.anchor == "person":
-            decides = person_decides
-        else:
-            decides = not person_decides and reading is references[0]
-        marked.append(replace(reading, decides=decides))
-    return marked
 
 
 def _preference_groups(read: BlindRead, kind: Maker) -> list[tuple[str | None, list[BlindAnswer]]]:

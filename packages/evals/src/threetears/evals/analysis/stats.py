@@ -368,6 +368,9 @@ def exact_rate_interval(n_true: int, n: int) -> tuple[float, float] | None:
     Wilson reads ``[0, 0.66]``. A judge's catch rate on a blind read is a count of a few failures, which is where
     that matters; ``tests/test_simulated_blind_read.py`` checks the coverage by seeded simulation.
 
+    That coverage holds for independent trials alone. Several answers on one case (a pair's two outputs, several
+    readers) are not, so over them the interval is narrower than its level says: a caller stating one says so.
+
     :param n_true: Trials that held.
     :param n: Trials.
     :return: ``(low, high)``, containing ``n_true / n``; ``None`` with no trials.

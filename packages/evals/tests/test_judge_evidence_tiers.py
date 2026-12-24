@@ -474,21 +474,34 @@ class TestTheTiersFromResults:
         assert f"needs {CALIBRATION_MIN_RESULTS} results" in tier_sentence(tier)
         assert (tier.separation.state, tier.separation.results_needed, tier.tier) == ("met", None, "separation")
 
-    def test_an_undefined_kappa_below_the_floor_still_says_how_many_more_results_it_needs(self) -> None:
-        """Every rating one value leaves kappa undefined; below the floor that is still a count short of it."""
+    def test_agreement_where_one_side_gave_one_score_says_so_and_asks_for_no_more_of_the_same(self) -> None:
+        """#1208: a judge that passes everything agrees with 19 of 20 people's scores, and its kappa can only be 0.
+        The sentence leads with the count and says why it settles nothing, prints no kappa, and asks for no count of
+        results: more answers every reader passes would leave it where it is."""
+        results = [_scored(f"r-{i}", 5) for i in range(20)]
+        ratings = [
+            make_calibration_rating(result_id=f"r-{i}", rubric_dim=TONE, score=1 if i == 0 else 5) for i in range(20)
+        ]
+        (tier,) = judge_evidence_tiers(judge_agreement(ratings, results), judge_self_agreement([]), {_key()})
+        assert (tier.calibration.agreement, tier.calibration.agreed, tier.calibration.one_verdict) == (0.0, 19, True)
+        sentence = tier_sentence(tier)
+        assert "agreement with people on 19 of 20 scores, but one side gave every answer the same score" in sentence
+        assert "more results" not in sentence and "kappa" not in sentence
+
+    def test_an_undefined_kappa_says_the_scores_never_varied(self) -> None:
+        """Every score one value on both sides leaves the agreement undefined: more of the same would not define it."""
         tier = JudgeEvidenceTier(
             rubric_dim=TONE,
             scale="ordinal",
             judge_model="j",
             judge_config_id=None,
             tier="undetermined",
-            calibration=calibration_criterion(7, 7, None),
+            calibration=calibration_criterion(7, 7, None, agreed=7),
             separation=separation_criterion(0, 0, None),
         )
         assert tier.calibration.results_needed == CALIBRATION_MIN_RESULTS - 7
         sentence = tier_sentence(tier)
-        assert "undefined over 7 pairs from 7 results" in sentence
-        assert f"needs {CALIBRATION_MIN_RESULTS - 7} more results" in sentence
+        assert "on 7 of 7 scores, but one side gave every answer the same score" in sentence
 
     def test_nineteen_repeats_do_not(self) -> None:
         assert self._tiers(repeated=SEPARATION_MIN_RESULTS - 1).tier == "undetermined"
@@ -918,9 +931,8 @@ class TestTheReportStatesEachTier:
         assert sentences == [
             "Judge: extraction layout fidelity (an unnamed judge, temperature not recorded, request "
             "settings unconfirmed): calibrated "
-            "— agreement with people 1 "
-            "(bounds 0.6904 to 1) over 20 pairs from 20 results, meets (bar 0.6 over at least 20 results); with its "
-            "own repeats not measured (bar 0.8 over at least 120 results) — needs 120 results."
+            "— agreement with people on 20 of 20 scores over 20 results, enough beyond chance; with its own repeats "
+            "not measured (needs 120 results)."
         ]
 
     def test_a_criterion_short_of_its_floor_says_how_many_more_results_it_needs(self) -> None:
@@ -929,8 +941,8 @@ class TestTheReportStatesEachTier:
         (sentence,) = [text for text in texts if text.startswith("Judge: ")]
         assert "undetermined — " in sentence
         assert (
-            "with its own repeats 1 (bounds 0.6904 to 1) over 20 pairs from 20 results, too few results for (bar 0.8 "
-            "over at least 120 results) — needs 100 more results" in sentence
+            "with its own repeats on 20 of 20 scores over 20 results, too few to judge by (needs 100 more results)"
+            in sentence
         )
 
 
@@ -945,15 +957,14 @@ class TestTheWordsClaimOnlyWhatWasMeasured:
             judge_model="j",
             judge_config_id=None,
             tier="separation",
-            calibration=calibration_criterion(20, 20, 0.1, (-0.1, 0.3)),
+            calibration=calibration_criterion(20, 20, 0.1, (-0.1, 0.3), agreed=17),
             separation=separation_criterion(SEPARATION_MIN_RESULTS, SEPARATION_MIN_RESULTS, 0.9, (0.85, 1.0)),
         )
         assert tier.calibration.state == "not_met", "the case the words must stay true for"
         words = tier_sentence(tier)
         assert "not checked" not in words
         assert (
-            ": separation — agreement with people 0.1 (bounds -0.1 to 0.3) over 20 pairs from 20 results, misses"
-            in words
+            ": separation — agreement with people on 17 of 20 scores over 20 results, too little beyond chance" in words
         )
 
 

@@ -36,7 +36,7 @@ Under page one, each claim adds evidence page one doesn't hold. Its first senten
 ## Plain words
 
 - **Uncertainty is a tag, not a clause.** After page one, how sure a finding is rides in its tag (`statistics.md`), printed through `|tag`: "10 points lower (likely)". A sentence that already says it in words takes no tag: one or the other, never "could be chance (could be chance)". Never type one: a typed "(clear)" goes on saying it when the figure moves, and the editor sends it back. No sentence above the appendix explains luck, an interval, a correction or a test. That is Method's.
-- **Say it as the decider would.** "No person has checked the judge's scoring yet", not "the judge is uncalibrated"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
+- **Say it as the decider would.** "No person's check of the judge's scoring is on record", not "the judge is uncalibrated"; "the two ran on different hosts", not "a routing confound". Interval, corrected, confound, exploratory, paired and apparatus are Method's words.
 - **Never write** "cannot tell apart", "not separated" or "separated from zero", in any form: readers take them for "the same", and the editor sends them back. Say the direction and its tag, or "no sign of a difference".
 - **Numbers live in tables;** a sentence carries the figure its claim turns on.
 - **Measured facts are stated flatly:** "costs 28% more". "Seems" reads as doubt about the measuring.

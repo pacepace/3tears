@@ -248,7 +248,7 @@ CONFIDENCE_SAID: Final[dict[str, str]] = {
 #: and ``{s}`` their verb's ending. A kind not listed here is labelled by its kind in words.
 CAVEAT_LABELS: Final[dict[str, str]] = {
     "aa_check": "One version run twice did not come out even",
-    "judge_uncalibrated": "No person has checked the judge's scoring yet",
+    "judge_uncalibrated": "No person's check of the judge's scoring is on record",
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
     "short_run": "a run{arms} lost part of its measurements",
@@ -256,7 +256,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",
-    "judge_partly_uncalibrated": "No person has checked some of the judges' scoring yet",
+    "judge_partly_uncalibrated": "No person's check of some of the judges' scoring is on record",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
     "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",

@@ -87,7 +87,7 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
-    with_judge_examples,
+    with_judge_checks,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
 from threetears.evals.quick.tools import RECORD_ENV
@@ -776,7 +776,7 @@ class Eval:
             result = filed()
             closed, _loose = read_blind(judge, host, keyed, control, scope_id, self.name, runs=runs_of)
             drawn.extend([closed.read.id] if closed is not None else [])
-            return with_judge_examples(
+            return with_judge_checks(
                 replace(
                     result,
                     store=where,
