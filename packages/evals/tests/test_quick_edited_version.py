@@ -29,6 +29,7 @@ from pydantic import BaseModel
 from packages.evals.tests.off_loop import off_loop
 from threetears.evals import Eval, Judge, Log, Result
 from threetears.evals.analysis import campaign_report_html
+from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.providers import Model
 from threetears.evals.quick.ran import ITSELF, record_of
 from threetears.evals.run import list_runs
@@ -262,7 +263,8 @@ async def test_a_function_whose_code_changed_opens_the_print_and_the_pages_with_
     assert again.changed_since == line
     assert str(again).splitlines()[0] == f"edits: {line}"
     assert again.render(full=True).startswith(f"edits: {line}")
-    assert [block.text for block in (again.page.blocks[0], again.report.blocks[0])] == [line, line]
+    for opening in (again.page.blocks[0], again.report.blocks[0]):
+        assert isinstance(opening, DisclosureBlock) and opening.text == line
     assert 'class="flag report-caveat" id="changed-since"' in campaign_report_html(again.page)
 
     grown = await _run(store, {"v1": steady, "v2": after.answer}, after.right)
@@ -321,6 +323,9 @@ def test_a_functions_code_is_read_as_far_as_it_was_built() -> None:
 
     assert set(record_of(asks)["code"]) == {ITSELF, "model"}
     assert record_of(len) == {"code": None}
+    typed: dict[str, Any] = {}
+    exec("def run(case, prompt='a'):\n    return prompt", typed)  # as at a prompt: no file holds its source
+    assert record_of(functools.partial(typed["run"], prompt="a")) == {"code": None}
 
 
 # --- stored before runs recorded it -----------------------------------------------------------------------------------

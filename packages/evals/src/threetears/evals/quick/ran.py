@@ -44,7 +44,7 @@ def asked_of(value: object) -> dict[str, Any] | None:
 
 def record_of(answerer: object) -> dict[str, Any]:
     """What a run records of what answered or graded it: ``{"asked": ...}`` for a ``Model.prompt`` runner or a judge's
-    ``Model``, else ``{"code": ...}``, ``None`` where none of its code can be read."""
+    ``Model``, else ``{"code": ...}``, ``None`` where its source cannot be read."""
     asked = asked_of(answerer)
     return {"code": _code_digests(answerer)} if asked is None else {"asked": asked}
 
@@ -60,7 +60,7 @@ def log_record(outputs: Mapping[str, Sequence[Answer]], cases: Iterable[str], k:
 
 
 def _code_digests(function: object) -> dict[str, str] | None:
-    """A digest of each piece of ``function``'s code the package can read, by name; ``None`` where it can read none.
+    """A digest of each piece of ``function``'s code the package can read, by name; ``None`` where its own source cannot be read.
 
     Read: the function's own source (:data:`ITSELF`), the constants, classes and helpers of its own file it names, at any
     depth, and the plain values and functions it was built with (a factory's arguments, a ``functools.partial``'s). A
@@ -70,7 +70,7 @@ def _code_digests(function: object) -> dict[str, str] | None:
     """
     reader = _Reader()
     reader.function(ITSELF, function)
-    return reader.pieces or None
+    return reader.pieces if ITSELF in reader.pieces else None
 
 
 def _plain(value: object) -> bool:
@@ -127,7 +127,7 @@ class _Reader:
         try:
             source = inspect.getsource(type(given))
         except OSError, TypeError:
-            return
+            return  # NOSILENT: with no source of its own its code is recorded as not known, which the print says
         self._put(name, ast.unparse(ast.parse(textwrap.dedent(source))))
         for key, value in getattr(given, "__dict__", {}).items():
             if isinstance(value, str) or asked_of(value) is not None:
@@ -161,8 +161,8 @@ class _Reader:
         for key, cell in zip(code.co_freevars, function.__closure__ or (), strict=True):
             try:
                 held = cell.cell_contents
-            except ValueError:  # a name its enclosing function has not bound yet
-                continue
+            except ValueError:
+                continue  # NOSILENT: a name its enclosing function has not bound yet holds nothing to read
             if key not in rebound:
                 self._built_with(key, held)
         if function.__closure__ or "<locals>" in function.__qualname__:

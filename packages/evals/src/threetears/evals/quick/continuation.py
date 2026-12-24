@@ -64,7 +64,7 @@ is still in it. And the bet's error is stated over an order fixed before any ans
 does not start a new comparison by itself: the comparison continues, and :func:`changed_since_sentence` opens its print
 and its page with what changed, how many cases ran before, and how to run it afresh. A record that is missing is neither
 "changed" nor "the same". A run stored before runs recorded their arms never joins a ``Model.prompt`` arm or a log, whose
-content is now known and was not then (:func:`unrecorded_sentence`), as a run that froze no template digest joins no
+content is now known and was not then (:func:`_unrecorded_sentence`), as a run that froze no template digest joins no
 cell; for a function, whose code is only ever partly known, the comparison continues and opens by saying it is not known.
 """
 
@@ -376,7 +376,7 @@ def new_comparison_sentence(changed: str) -> str:
     )
 
 
-def unrecorded_sentence(arms: Sequence[str]) -> str:
+def _unrecorded_sentence(arms: Sequence[str]) -> str:
     """What a comparison's print says when the one run before under its name recorded nothing of what these arms sent
     or were graded on, so nothing shows they are the same: every case ran. The one owner of the sentence."""
     return (
@@ -419,7 +419,7 @@ def runners_changed(
             moved.append(f"{name}'s {what}")
     if moved:
         return new_comparison_sentence(f"{listed(list(dict.fromkeys(moved)))} changed")
-    return unrecorded_sentence(list(dict.fromkeys(unrecorded))) if unrecorded else None
+    return _unrecorded_sentence(list(dict.fromkeys(unrecorded))) if unrecorded else None
 
 
 def changed_since_sentence(
@@ -494,5 +494,4 @@ __all__ = [
     "new_comparison_sentence",
     "runners_changed",
     "same_margin",
-    "unrecorded_sentence",
 ]
