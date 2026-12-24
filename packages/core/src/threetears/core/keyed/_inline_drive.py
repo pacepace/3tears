@@ -9,5 +9,7 @@ from __future__ import annotations
 
 from contextvars import ContextVar
 
+__all__ = ["DRIVEN_INLINE"]
+
 #: true while :func:`~threetears.core.keyed.run_inline` runs its coroutine; false everywhere else
 DRIVEN_INLINE: ContextVar[bool] = ContextVar("threetears_keyed_driven_inline", default=False)
