@@ -1404,7 +1404,7 @@ def test_a_written_page_read_again_with_no_plan_prints_no_level_for_a_family_of_
     assert interval_level(family.level, family, looks) == UNSHOWN_PLAN_LEVEL
     assert joint_level(family, looks) is None and joint_level(family) == (0.95, family.family_size)
 
-    one = _built(*_bundle(launches, stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[arg-type]
+    one = _built(*_bundle(launches, stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
     assert _written_level(one) == {
         "level cell": UNSHOWN_LOOKS_LEVEL,
         "chart head": f"{UNSHOWN_LOOKS_LEVEL} intervals",
@@ -1498,7 +1498,7 @@ def test_a_family_naming_no_aspect_is_read_by_the_looks_of_every_aspect_it_cover
     ]
 
     def held(*families: ContrastFamily, reads: list[Aspect] = aspects) -> ReportInput:
-        return built.model_copy(update={"aspects": reads, "contrast_families": list(families)})
+        return cast(ReportInput, built.model_copy(update={"aspects": reads, "contrast_families": list(families)}))
 
     spans = held(family)
     assert looks_of(spans, None) == past
