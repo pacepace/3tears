@@ -46,6 +46,11 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 
 **Changed.**
 
+- **A difference luck would give over 10% of the time reads "no clear difference"** (owner ruling, 2026-12-24). One phrase,
+  with no direction and its luck figure beside it, replaces "maybe better", "maybe worse" and "no sign of a difference" on
+  every page, chart, key, listing and cost row. It never says the two are the same. A page-one row luck gives at least half
+  the time prints its figure too, and a long table's last line says which rows it left out and why. Outcomes, gates, advice
+  and stored values are unchanged. The analyst's skill says the same (a new ledger entry, unmeasured).
 - **Ranges hold their level near the end of a scale.** A mean on a declared range (a 1 to 5 score, a share) and a count
   reach further on the side a small sample flatters. In simulation a score near its ceiling, stated at 95%, held 86% of
   the time at 20 cases of 6 tries and now holds 97%. An arm at the top of its scale states a range, and a count that was

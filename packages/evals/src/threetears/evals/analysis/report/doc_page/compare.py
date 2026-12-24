@@ -15,7 +15,7 @@ words (:mod:`~threetears.evals.analysis.report.keys.luck`), so the table, a char
 ways.
 
 **How big, beside how sure.** A row holds the range its change likely lies in (``ChangeLuck.range``), which the page draws
-against no change and prints in words, so "no sign of a difference" is never read as "the same": a gap of eleven points
+against no change and prints in words, so "no clear difference" is never read as "the same": a gap of eleven points
 could still be there. A row with none says why. Money holds the two amounts, which the page draws as bars. How sure the
 call is, all told, is counted from these same rows (:func:`~threetears.evals.analysis.report.doc_page.strip.how_sure`).
 
@@ -66,11 +66,11 @@ from threetears.evals.analysis.report.doc_page.words import (
     OVER_SHARED_ARM,
     TOO_FEW_ON,
     ENGINE_VERDICTS,
+    LEFT_OUT_ON,
     LUCK_WITHHELD_ON,
     MISSED_GAP,
     MISSED_ON,
     NO_RANGE,
-    NO_SIGN_ON,
     NOT_COMPARED,
     NOT_READ,
     NOT_READ_ON,
@@ -101,9 +101,9 @@ from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report.luck_words import (
+    HALF_THE_TIME,
     HOW_TO_READ_LUCK,
     LUCK_UNKNOWN,
-    NO_SIGN_FROM,
     luck_band,
     too_few_cases,
 )
@@ -120,7 +120,7 @@ from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
 
 __all__ = ["compare_table", "compared_measures", "compared_with"]
 
-#: The rows past which a table gathers the ones that show no sign of a difference.
+#: The rows past which a table gathers the ones luck alone would give at least half the time.
 _MANY_ROWS = 8
 
 #: The small lines under the table, the document's own among them.
@@ -340,7 +340,7 @@ def _row(
         amounts=_amounts(report_input, place, (control, arm), measure, shared) if spend else None,
         token=look.arm(arm).token,
         too_few=read is not None and read.too_few,
-        quiet=read is not None and read.luck >= NO_SIGN_FROM and not read.too_few and not read.undecided,
+        quiet=read is not None and read.luck >= HALF_THE_TIME and not read.too_few and not read.undecided,
     )
 
 
@@ -488,7 +488,7 @@ def _others_said(
     forms: PageForms,
 ) -> str:
     """What the arms the table leaves out came to on its first measure, those that came to one thing together: ``Pass
-    rate of the others against C: S, no sign of a difference; K, maybe worse.`` Counted, past a few of them."""
+    rate of the others against C: S, no clear difference; K, likely worse.`` Counted, past a few of them."""
     came: dict[str, list[str]] = {}
     for arm in look.ordered(arms):
         said: dict[str, list[str]] = {}
@@ -551,14 +551,14 @@ def _reader_name(report_input: ReportInput, measure: str, look: PageLook) -> str
 
 
 def _quiet_everywhere(groups: Sequence[DocCompareGroup]) -> set[tuple[str, str]]:
-    """The aspects and arms every measure compared shows no sign of a difference on: a page sets one row of them side by
-    side, so a gap clear on one measure keeps its row on the others."""
+    """The aspects and arms on which luck alone would give every measure's gap at least half the time: a page sets one
+    row of them side by side, so a gap clear on one measure keeps its row on the others."""
     rows = [((row.aspect, row.arm), row.quiet) for group in groups for row in group.rows]
     return {key for key, _ in rows} - {key for key, quiet in rows if not quiet}
 
 
 def _gathered(group: DocCompareGroup, gone: Collection[tuple[str, str]], *, several: bool) -> DocCompareGroup:
-    """A measure's rows with the ones showing no sign of a difference named in one line."""
+    """A measure's rows with the ones in ``gone`` named in one line."""
     quiet = [row for row in group.rows if (row.aspect, row.arm) in gone]
     if len(quiet) < 2:
         return group
@@ -567,7 +567,7 @@ def _gathered(group: DocCompareGroup, gone: Collection[tuple[str, str]], *, seve
         arms.setdefault(row.aspect, []).append(row.arm)
     named = listed([f"{aspect} ({listed(those)})" if several else aspect for aspect, those in arms.items()])
     rows = [row for row in group.rows if (row.aspect, row.arm) not in gone]
-    return group.model_copy(update={"rows": rows, "quiet": NO_SIGN_ON.format(places=named)})
+    return group.model_copy(update={"rows": rows, "quiet": LEFT_OUT_ON.format(places=named)})
 
 
 def _pass_head(report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms) -> str:
@@ -614,7 +614,7 @@ def _paired_cases(report_input: ReportInput, aspect: str | None, arm: str, base:
 def _missed_said(
     report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
 ) -> str:
-    """How big a real gap in pass rate the page's own words can miss on this many cases, so that "no sign of a
+    """How big a real gap in pass rate the page's own words can miss on this many cases, so that "no clear
     difference" is not read as "the same". It is the size of a plain paired test at the edge of "likely", so it says
     nothing of the test that decides (:func:`_strict_reach_said`)."""
 

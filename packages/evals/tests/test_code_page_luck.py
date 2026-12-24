@@ -185,7 +185,8 @@ async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -
     ("luck", "spend", "multiple", "said"),
     [
         (0.055, False, None, "v2 likely worse than v1 (luck alone would do this 6% of the time)"),
-        (0.72, False, None, "no sign of a difference between v2 and v1 (luck alone would do this 72% of the time)"),
+        (0.46, False, None, "no clear difference between v2 and v1 (luck alone would do this 46% of the time)"),
+        (0.72, False, None, "no clear difference between v2 and v1 (luck alone would do this 72% of the time)"),
         (0.0004, True, 2.6, "v2 costs 2.6× as much as v1 (luck alone would do this under 0.1% of the time)"),
         (0.06, True, 1.27, "v2 costs 27% more than v1 (luck alone would do this 6% of the time)"),
         (0.3, True, 1.27, "no clear difference between v2 and v1 (luck alone would do this 30% of the time)"),

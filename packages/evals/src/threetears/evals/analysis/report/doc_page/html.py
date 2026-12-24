@@ -179,8 +179,7 @@ _COSTS = "costs "
 
 def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     """What the gap comes to over how often luck alone would give it, in one cell: a verdict and the figure it is read
-    from, but where there is no sign of a difference: how often luck gives nothing is no answer to read, and the full
-    results hold it. A cost's drops the word its column's head says where it has one."""
+    from. A cost's drops the word its column's head says where it has one."""
     words = row.so.removeprefix(_COSTS) if headed else row.so
     if headed and row.strength != "none":
         # The luck under it and its weight say the band, so the tag is not said twice.
@@ -188,7 +187,7 @@ def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), words)
     # A verdict opening on its arm's name keeps the name as it is written; any other opens as a sentence does.
     said = _said(said if row.arm and row.so.startswith(f"{row.arm} ") else label_case(said))
-    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck and not row.quiet else ""
+    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck else ""
     return f'<td class="so" data-luck="{row.strength}">{said}{luck}</td>'
 
 

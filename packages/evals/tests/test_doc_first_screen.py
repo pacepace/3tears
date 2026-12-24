@@ -114,7 +114,7 @@ def _no_control(held: dict[str, Any]) -> None:
     [
         (
             [(0.05, -0.1), (0.9, 0.01), (0.2, 0.07)],
-            "**Quality: undecided.** Likely worse on 1 of 3 tests, maybe better on 1, no sign of a difference on 1.",
+            "**Quality: undecided.** Likely worse on 1 of 3 tests, no clear difference on 2.",
         ),
         ([(0.001, -0.1), (0.002, -0.2), (0.003, -0.1)], "**Quality: clear.** Clearly worse in all 3 tests."),
         ([(0.05, -0.1), (0.04, -0.2)], "**Quality: likely.** Likely worse in both tests."),
@@ -122,7 +122,7 @@ def _no_control(held: dict[str, Any]) -> None:
             [(0.001, -0.1), (0.04, 0.2)],
             "**Quality: partly clear.** Clearly worse on 1 of 2 tests, likely better on 1.",
         ),
-        ([(0.6, 0.0), (0.7, 0.1)], "**Quality: undecided.** No sign of a difference in both tests."),
+        ([(0.6, 0.0), (0.7, 0.1)], "**Quality: undecided.** No clear difference in both tests."),
         ([(0.05, -0.1)], "**Quality: likely.** Likely worse."),
     ],
 )
@@ -574,13 +574,13 @@ def test_two_amounts_of_money_are_drawn_as_two_bars_that_say_themselves() -> Non
     assert "(clear)" not in drawn, "the luck under a cost's verdict says its band once"
 
 
-def test_a_row_with_no_sign_of_a_difference_prints_no_luck_figure_and_the_full_results_hold_it() -> None:
-    page = _page(given=(_tests((0.97, 0.01)),))
+@pytest.mark.parametrize(("luck", "figure"), [(0.46, "46% of the time"), (0.97, "almost always")])
+def test_a_row_with_no_clear_difference_prints_its_luck_beside_it_however_high(luck: float, figure: str) -> None:
+    """The figure is what keeps the words from reading as "the same" (owner, 2026-12-24)."""
+    drawn = _drawn(_page(given=(_tests((luck, -0.01)),)))
 
-    drawn = _drawn(page)
-    assert "No sign of a difference" in drawn and "almost always" not in drawn
+    assert f'No clear difference<span class="luck">luck: {figure}</span>' in drawn
     assert "luck: under 0.1% of the time" in drawn, "its cost, which is clear, keeps its own"
-    assert "97% of the time" in doc_page_html(page) or "almost always" in doc_page_html(page)
 
 
 def test_a_measure_that_is_neither_the_pass_rate_nor_money_is_named_beside_its_figure() -> None:

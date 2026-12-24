@@ -111,8 +111,8 @@ def _said(text: str, held: ReportInput) -> str:
     [
         (0.00000145, "under 0.1%", "under 0.1% of the time", "clear", "clearly worse"),
         (0.055, "6%", "6% of the time", "likely", "likely worse"),
-        (0.17, "17%", "17% of the time", "could be chance", "maybe worse"),
-        (1.0, "100%", "almost always", "could be chance", "no sign of a difference"),
+        (0.17, "17%", "17% of the time", "could be chance", "no clear difference"),
+        (1.0, "100%", "almost always", "could be chance", "no clear difference"),
     ],
 )
 def test_a_luck_key_prints_in_the_luck_words_alone_and_the_verdict_agrees(
@@ -143,7 +143,7 @@ def test_a_verdict_reads_its_measures_better_direction() -> None:
 def test_an_equivalent_contrast_keeps_that_it_is_within_the_margin() -> None:
     held = _held({(_QWEN, _CHARACTER): 0.6}, verdict="equivalent")
     said = _said(f"{{contrast.{_QWEN}.{_CHARACTER}.verdict}}", held)
-    assert said == "no sign of a difference, within the margin"
+    assert said == "no clear difference, within the margin"
 
 
 def test_an_undecided_contrast_with_no_luck_says_no_figure_is_held() -> None:
@@ -200,7 +200,7 @@ def test_a_change_charts_rows_say_their_luck_and_none_is_picked_out(kind: str) -
     for other, verdict, tag in (
         (0.0001, "clearly worse (luck under 0.1%)", "clear"),
         (0.055, "likely worse (luck 6%)", "likely"),
-        (0.4, "maybe worse (luck 40%)", "could be chance"),
+        (0.4, "no clear difference (luck 40%)", "could be chance"),
     ):
         held = _held({**_LUCKS, (_OTHER, _CHARACTER): other})
         row = _rows(_drawn(held, kind, source="contrasts", measures=[_CHARACTER]))[_OTHER]

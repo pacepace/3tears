@@ -163,7 +163,7 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
     # A cent or more a reply reads per 1,000 too, the one unit the page's charts draw.
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
-    assert f"Pass rate of the others against {FIRST}: {LIKE}, no sign of a difference." in small
+    assert f"Pass rate of the others against {FIRST}: {LIKE}, no clear difference." in small
     assert _BEST_OF in small
 
 
@@ -329,8 +329,9 @@ def test_the_check_asks_for_the_table_the_pass_rate_and_an_arm_to_read_against()
         (1.0, 5, "only 5 cases, too few to tell"),
         (0.375, 5, "only 5 cases, too few to tell"),
         (0.0625, 5, "likely worse"),
-        (1.0, 8, "no sign of a difference"),
-        (1.0, None, "no sign of a difference"),
+        (0.375, 8, "no clear difference"),
+        (1.0, 8, "no clear difference"),
+        (1.0, None, "no clear difference"),
     ],
 )
 def test_a_gap_so_few_cases_could_never_have_shown_says_nothing(luck: float, cases: int | None, said: str) -> None:

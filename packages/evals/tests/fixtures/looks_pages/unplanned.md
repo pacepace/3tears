@@ -4,16 +4,16 @@
 
 | Aspect | Cases | ▸ control · pass rate | candidate · pass rate vs control |
 |---|---|---|---|
-| read once | 40 | 65% (26 of 40 cases) | 80% · +15 pts (maybe better (luck 15%)) |
-| read twice | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no sign of a difference (luck 100%)) |
+| read once | 40 | 65% (26 of 40 cases) | 80% · +15 pts (no clear difference (luck 15%)) |
+| read twice | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 100%)) |
 | All aspects (equal weight) | — | 72% (mean of the aspects above, each weighted equally) | 78% · +6 pts (95% interval -6 to +18) |
 
 <details><summary>By aspect, arm by arm</summary>
 
 | Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (pts) | Stricter interval (pts) | Margin (pts) | It calls |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| read once | candidate | 40 | 26 of 40 | 32 of 40 | +15 pts | 15% of the time | maybe better | 0 to +29 | -12 to +37 | — | No call |
-| read twice | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no sign of a difference | -18 to +12 | -29 to +25 | — | No call |
+| read once | candidate | 40 | 26 of 40 | 32 of 40 | +15 pts | 15% of the time | no clear difference | 0 to +29 | -12 to +37 | — | No call |
+| read twice | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -29 to +25 | — | No call |
 
 </details>
 
@@ -32,8 +32,8 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
 | Field accuracy | 60.5% (57.2 to 63.7) | 67.1% (61.8 to 72.0) | +6.6 pts | under 0.1% of the time | clearly better | +4.9 to +8.4 pts | 40 paired |
-| Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
-| Ok check | 65% (50 to 78) | 80% (65 to 90) | +15 pts | 15% of the time | maybe better | 0 to +29 pts | 40 paired |
+| Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
+| Ok check | 65% (50 to 78) | 80% (65 to 90) | +15 pts | 15% of the time | no clear difference | 0 to +29 pts | 40 paired |
 
 <details><summary>Stricter test and statistics</summary>
 
@@ -63,8 +63,8 @@ No interval drawn, none computed: Fields stripped.
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
 | Field accuracy | 0.582 (0.561 to 0.603) | 0.667 (0.639 to 0.694) | +0.085 | under 0.1% of the time | clearly better | +0.067 to +0.103 | 40 paired |
-| Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
-| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no sign of a difference | -18 to +12 pts | 40 paired |
+| Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
+| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no clear difference | -18 to +12 pts | 40 paired |
 
 <details><summary>Stricter test and statistics</summary>
 

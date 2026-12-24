@@ -71,6 +71,7 @@ __all__ = [
     "FOR_AND_AGAINST",
     "LATE_CHOICES",
     "LATE_SENTENCE",
+    "LEFT_OUT_ON",
     "LEVEL_WORDS",
     "LINE_COLOURS",
     "LUCK_WITHHELD_ON",
@@ -82,7 +83,6 @@ __all__ = [
     "NOT_READ",
     "NOT_READ_ON",
     "NO_RANGE",
-    "NO_SIGN_ON",
     "OBSERVED_NAMES",
     "OMITTED_TITLE",
     "ONE_VERSION",
@@ -244,8 +244,12 @@ ENGINE_VERDICTS: Final[dict[str, str]] = {
     "untested": NOT_TESTED_LABEL,
 }
 
-#: The rows of a long table that show no sign of a difference, in one line, which sends to how big one could still be.
-NO_SIGN_ON: Final = "No sign of a difference on {places}: the full results give how big one could still be."
+#: The rows a long table leaves out, in one line that says what is true of them alone: a row it keeps may read "no clear
+#: difference" too. It sends to each one's figure and to how big a difference could still be.
+LEFT_OUT_ON: Final = (
+    "Left out here: {places}, where luck alone would give each gap at least half the time. The full results give each "
+    "figure and how big a difference could still be."
+)
 
 #: Over the pass rate's columns: what a pass is, where the campaign's rules say, and what each rate is over: the cases
 #: and how often each was tried, never their product, which reads as that many separate cases.
