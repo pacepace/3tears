@@ -109,7 +109,7 @@ from threetears.evals.kernel.metrics import (
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import report_rulers
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.blocks import DisclosureBlock
+from threetears.evals.analysis.report.blocks import CHANGED_SINCE_ANCHOR, DisclosureBlock, TableColumn, table_row
 from threetears.evals.analysis.report.aspect.contrasts import (
     aspect_verdict,
     claim_share_plans,
@@ -279,6 +279,8 @@ class Result:
     :ivar labelled_arms: Each arm's name, by the words the report names it by (``baseline``).
     :ivar arm_labels: The name every surface prints each arm named as factors by (:func:`_shown_arm_name`), by its
         variant key; empty for arms named plainly, which every surface names by their variants.
+    :ivar changed_since: What the print and the pages open with where a runner's or a grader's code changed after cases
+        this result reads ran, or where that is not known (:func:`with_changed_since`); ``None`` for neither.
     """
 
     name: str
@@ -310,6 +312,7 @@ class Result:
     grader_readings: tuple[str, ...] = field(default=(), repr=False, compare=False)
     question: str | None = None
     margin: float | None = None
+    changed_since: str | None = None
 
     # --- one arm, or the arm named ----------------------------------------------------------------------------------
 
@@ -612,15 +615,18 @@ class Result:
             (role.cost_usd for summary in self.arms.values() for role in summary.spend if role.counted), per=0
         )
         forms = PageForms.off_page()
+        changed = [] if self.changed_since is None else [f"{self.name}: {self.changed_since}"]
         if full:
             return "\n\n".join(
                 [
+                    *changed,
                     *(self._full_summary(forms, arm, summary, totals, roles) for arm, summary in self.arms.items()),
                     campaign_report_markdown(self.page),
                 ]
             )
         one_arm = len(self.arms) == 1
         lines = [
+            *changed,
             *(stopped := self._stopped_lines()),
             *self._no_answer_line(),
             *([] if stopped else [*self._advice_line(), self._verdict_line(), *self._reread_line()]),
@@ -1295,7 +1301,7 @@ class Result:
                 undo="hard" if campaign.aspects[0].undo == "hard" or undo == "hard" else "easy",
                 undo_ignored=campaign.aspects[0].undo == "hard" and undo == "easy",
             )
-            return with_judge_checks(
+            read = with_judge_checks(
                 replace(
                     again,
                     store=self.store,
@@ -1310,6 +1316,7 @@ class Result:
                 ),
                 self.judge_examples,
             )
+            return read if self.changed_since is None else with_changed_since(read, self.changed_since)
 
         # It reads this result's campaign and files a new one, so it runs off the loop.
         return await run_blocking(self.host.blocking_executor, declared)
@@ -1738,6 +1745,57 @@ def with_judge_checks(result: Result, examples: JudgeExamples | None) -> Result:
     return replace(result, judge_examples=examples, page=page)
 
 
+def with_changed_since(result: Result, line: str) -> Result:
+    """``result`` opening with ``line``, on its print and on both its pages: a runner's or a grader's code is not the
+    code its cases ran on, so nothing below it may be read before it. Set on this result's pages, as
+    :func:`with_judge_checks` sets its lines; a page read again from the store has none, since nothing there holds the code as
+    it is now."""
+    block = DisclosureBlock(section="header", source="caveat", text=line, anchor=CHANGED_SINCE_ANCHOR)
+    report = result.report.model_copy(update={"blocks": [block, *result.report.blocks]})
+    page = result.page.model_copy(update={"blocks": [block, *result.page.blocks]})
+    return replace(result, changed_since=line, report=report, page=page)
+
+
+def with_prompts(result: Result, asked: Mapping[str, Mapping[str, Any]]) -> Result:
+    """``result`` with each version's prompt on its campaign page, in Design & provenance, folded: ``asked`` is what each
+    ``Model.prompt`` arm sends (its ``asked``), by the arm's name; ``result`` itself for none."""
+    if not asked:
+        return result
+    systems = any(sent["system"] for sent in asked.values())
+    rows = [
+        {
+            "arm": _shown_arm_name(arm),
+            "model": sent["model"][1],
+            **({"system": sent["system"] or "none"} if systems else {}),
+            "prompt": sent["template"],
+        }
+        for arm, sent in asked.items()
+    ]
+    table = TableBlock(
+        section="provenance",
+        name="prompts",
+        title="What each version was sent",
+        columns=[
+            TableColumn(key="arm", header="Version"),
+            TableColumn(key="model", header="Model"),
+            *([TableColumn(key="system", header="System message")] if systems else []),
+            TableColumn(key="prompt", header="Prompt"),
+        ],
+        rows=[table_row(row) for row in rows],
+        order="as the eval lists them",
+        total_rows=len(rows),
+        details=True,
+    )
+    return replace(result, page=result.page.model_copy(update={"blocks": _placed(result.page.blocks, table)}))
+
+
+def _placed(blocks: Sequence[Any], line: DisclosureBlock | TableBlock) -> list[Any]:
+    """``blocks`` with ``line`` after the last block of its section, else at the end."""
+    held = list(blocks)
+    at = max((index for index, block in enumerate(held) if block.section == line.section), default=len(held) - 1)
+    return [*held[: at + 1], line, *held[at + 1 :]]
+
+
 def _campaign_name(name: str) -> str:
     """An eval's name as its campaign holds it: whole within :data:`DECLARED_NAME_CHARS`, else cut at a word to fit,
     an ellipsis marking the cut (its first characters where its first word alone runs past)."""
@@ -1953,5 +2011,7 @@ __all__ = [
     "read_blind",
     "refuse_an_unusable_margin",
     "refuse_an_unusable_undo",
+    "with_changed_since",
     "with_judge_checks",
+    "with_prompts",
 ]

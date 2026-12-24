@@ -31,7 +31,7 @@ from threetears.evals.analysis.analyst.price import PriceTradeoff, price_tradeof
 from threetears.evals.analysis.analyst.settle import settle_cases
 from threetears.evals.analysis.analyst.snapshot import analyst_input, report_snapshot
 from threetears.evals.analysis.report.call import every_caveat
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import Precision, Reading, ReportInput
 from threetears.evals.kernel import EvalReportSnapshot
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.kernel.chart_query import ChartQuery
@@ -53,6 +53,7 @@ __all__ = [
     "fixture_snapshots",
     "frontier_widened",
     "widened",
+    "with_case_spreads",
 ]
 
 #: The most characters an analyst action's text may run to at its default limits: what one tool result may take of an
@@ -71,6 +72,34 @@ _FROZEN_BY = "agent:test"
 
 def _first[T](values: Iterable[T]) -> T | None:
     return next(iter(values), None)
+
+
+def with_case_spreads(held: ReportInput, spread: float = 25.0) -> ReportInput:
+    """``held`` as an input built today states it: each reading that holds an interval and no spread of one case's
+    change (an input frozen before readings carried one) given ``spread``, in points. A reading that states its own is
+    left as it is.
+
+    :param held: The input.
+    :ptype held: ReportInput
+    :param spread: One case's spread of the change, in points.
+    :ptype spread: float
+    :return: The input, its readings each stating a case spread.
+    :rtype: ReportInput
+    """
+
+    def stated(reading: Reading) -> Reading:
+        if reading.gain_interval is None:
+            return reading
+        if reading.precision is not None and reading.precision.case_spread is not None:
+            return reading
+        precision = reading.precision if reading.precision is not None else Precision()
+        return reading.model_copy(update={"precision": precision.model_copy(update={"case_spread": spread})})
+
+    aspects = [
+        aspect.model_copy(update={"readings": [stated(reading) for reading in aspect.readings]})
+        for aspect in held.aspects
+    ]
+    return held.model_copy(update={"aspects": aspects})
 
 
 def _read_in(held: ReportInput, key: str) -> list[str]:

@@ -28,8 +28,11 @@ gained, whose low and high ends are read off the gain's interval where a contras
 leaves open is refused as unbounded, never written as a number). ``cost_per_month.<arm>`` and the ``monthly_`` price
 fields read the same at the declared ``meta.volume_per_month``. All are derived and marked so.
 
-**A cost some trials did not report.** ``cost.unreported.<arm>.<field>`` reads the page's cost
-(``cost_per_1k.<arm>``) where some of the arm's trials report no cost: ``missing`` counts them (the trials the arm's
+**A cost some trials do not count.** ``cost.unreported.<arm>.<field>`` reads the page's cost
+(``cost_per_1k.<arm>``) where some of the arm's trials have no cost counted: one is withheld where part of the trial's
+work was seeded or replayed and never paid for (a research delivery;
+:func:`~threetears.evals.kernel.usage_capture.production_replicating_cost`), as well as where none was reported, so a
+page says "no cost counted", never "reported no cost". ``missing`` counts them (the trials the arm's
 scoreboard says ran, less the cost measure's observations), ``free`` is the cost per 1,000 had each of them cost
 nothing (the mean times observations over trials run: the least the arm's mean over every trial can be), and
 ``at_p95`` had each cost the arm's own 95th percentile, a what-if, not a ceiling: the snapshot holds no highest
@@ -46,8 +49,11 @@ from a declared criterion's threshold, a hypothetical line (``settle.hypothetica
 key), or another arm (:mod:`~threetears.evals.analysis.separation`): one-sided against a line, with the two-sided
 size beside it, and two-sided between arms, each ``level`` a text that says which. A size counts cases, each run as
 often as today, with the trials it takes beside it. ``settle.margin.`` and ``settle.floor.`` settle a candidate's
-change from the control against minus an aspect's margin or a floor's, on the reading's own interval. Derived, read
-off stated spreads: a normal approximation, never a test the pipeline ran. ``assumed.<cases>.`` (or
+change from the control against minus an aspect's margin or a floor's. A size read on a reading (those two, and a
+paired ``settle.passed.`` row) is the cases at which the strict test that reads the rerun calls it, from the spread of
+one case's change the reading states and never from its interval's width, and says about what it costs
+(``cost_needed``, beside today's ``cases``). Derived, read off stated spreads: a normal approximation where the
+figure's interval is one, a model of the strict test where it reads the rerun, never a test the pipeline ran. ``assumed.<cases>.`` (or
 ``assumed.share.``) before a spread, compare or settle key reads it as if each slice whose figure states no count held
 that many cases (or the arm's own distinct cases times the slice's traffic share): a what-if the key names, refused overall and
 where the figures state their count.

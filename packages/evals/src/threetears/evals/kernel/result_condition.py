@@ -606,7 +606,7 @@ def trial_exclusion(result: ResultView) -> ExclusionCause | None:
     else ``infra``. A result the harness did not fault is ``cost_cap`` when the run's cost cap set its judging aside,
     which leaves it out of the judged readings alone. pass^k narrows the
     ``judge_cannot_tell`` arm further — a trial a failed check or a sub-bar dim has already decided
-    counts as failed there (``scoring._already_failed``) — which needs the bar and so cannot live
+    counts as failed there (:func:`~threetears.evals.kernel.scoring.trial_verdict`) — which needs the bar and so cannot live
     here; the composite keeps the exclusion, since a mean over fewer dims is not the composite.
 
     :param result: The result.

@@ -253,6 +253,7 @@ _LATE_NOUNS: dict[CriterionKind, str] = {
     "margin": "margin",
     "bar": "bar",
     "primary_reading": "primary reading",
+    "pass_rule": "rule for what counts as a pass",
     "guardrail": "guardrail margin",
     "floor": "floor",
 }
@@ -813,6 +814,8 @@ def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: 
 def _criterion_noun(kind: CriterionKind, what: str) -> str:
     """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``primary reading
     accuracy``, ``guardrail margin on tone``, ``floor that no pass rate drops by more than 10 points``."""
+    if kind == "pass_rule":
+        return "what counts as a pass"
     if kind in ("aspect", "control", "margin") or not what:
         return kind
     return {

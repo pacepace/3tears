@@ -34,6 +34,7 @@ from threetears.evals.analysis.campaign_bundle import (
     build_campaign_bundle,
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.comparison_luck import luck_figured_once
 from threetears.evals.analysis.evidence_moved import evidence_moved
 from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.caveats import call_read, disposition_read
@@ -1132,6 +1133,7 @@ def _with_declaration(campaign: EvalCampaign, declared: CampaignDeclaration) -> 
     return campaign.model_copy(update=_declared(declared))
 
 
+@luck_figured_once()
 def campaign_report(
     host: EvalHost,
     campaign_id: str,
@@ -1221,6 +1223,7 @@ def campaign_report(
     )
 
 
+@luck_figured_once()
 def report_doc_report(
     host: EvalHost, campaign_id: str, scope_id: str, report_doc_id: str, *, trials: TrialDetail = "table"
 ) -> CampaignReport:

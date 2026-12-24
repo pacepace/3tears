@@ -71,6 +71,7 @@ def _example_input() -> ReportInput:
                             "gain_interval": [-7.6, -0.9],
                             "gain_confidence": 0.975,
                             "cases": [300, 300],
+                            "precision": {"case_spread": 27.0},
                         }
                     ],
                     "depth": {

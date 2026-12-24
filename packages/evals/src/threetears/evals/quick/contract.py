@@ -77,6 +77,7 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
+from threetears.evals.quick.ran import asked_of
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -87,7 +88,9 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
+    with_changed_since,
     with_judge_checks,
+    with_prompts,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
 from threetears.evals.quick.tools import RECORD_ENV
@@ -777,7 +780,7 @@ class Eval:
             result = filed()
             closed, _loose = read_blind(judge, host, keyed, control, scope_id, self.name, runs=runs_of)
             drawn.extend([closed.read.id] if closed is not None else [])
-            return with_judge_checks(
+            said_result = with_judge_checks(
                 replace(
                     result,
                     store=where,
@@ -788,6 +791,13 @@ class Eval:
                 ),
                 examples,
             )
+            asked = {
+                name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
+            }
+            said_result = with_prompts(said_result, asked)
+            if launched.changed_since is not None:
+                said_result = with_changed_since(said_result, launched.changed_since)
+            return said_result
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.
         drawn: list[str] = []

@@ -9,7 +9,9 @@ so a cost whose luck is withheld never has it printed for a part.
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any, Literal
 
 from threetears.evals.analysis.bundle.schema import (
@@ -27,12 +29,61 @@ __all__ = [
     "cells_read",
     "comparison_luck",
     "cost_observations",
+    "luck_figured_once",
     "luck_over_rigs",
     "luck_read",
 ]
 
 #: How many trials each per-case value averages, the control's and the arm's; None where not recorded.
 type Observations = tuple[Sequence[int], Sequence[int]] | None
+
+#: One paired gap's luck and likely range, by which of the two it is and its two sides' values.
+type _Figured = dict[tuple[str, tuple[float, ...], tuple[float, ...]], Any]
+
+_FIGURED: ContextVar[_Figured | None] = ContextVar("luck_figured", default=None)
+
+
+@contextmanager
+def luck_figured_once() -> Iterator[None]:
+    """Figure each paired gap's luck once, however many places of one page state it.
+
+    A page states one gap's luck in its tables, its rows, its charts and its sentences, and working it
+    out afresh for each is most of what a page of several arms costs. Each is a pure function of the gap's values, so
+    what a page says does not change, only how often it is worked out. The figures are kept while the context is open
+    and dropped when it closes, an exception's included, so none outlives the page; an inner context shares the outer's.
+
+    :return: A context manager; used as a decorator, one context per call.
+    """
+    if _FIGURED.get() is not None:
+        yield
+        return
+    token = _FIGURED.set({})
+    try:
+        yield
+    finally:
+        _FIGURED.reset(token)
+
+
+def _luck(control: Sequence[float], arm: Sequence[float]) -> float | None:
+    figured = _FIGURED.get()
+    if figured is None:
+        return luck_p(control, arm, paired=True)
+    key = ("luck", tuple(control), tuple(arm))
+    if key not in figured:
+        figured[key] = luck_p(control, arm, paired=True)
+    held: float | None = figured[key]
+    return held
+
+
+def _range(control: Sequence[float], arm: Sequence[float]) -> tuple[float, float] | None:
+    figured = _FIGURED.get()
+    if figured is None:
+        return luck_range(control, arm, paired=True)
+    key = ("range", tuple(control), tuple(arm))
+    if key not in figured:
+        figured[key] = luck_range(control, arm, paired=True)
+    held: tuple[float, float] | None = figured[key]
+    return held
 
 
 def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
@@ -132,7 +183,7 @@ def luck_over_rigs(
     """
     if any(_withheld(counts) for counts in observations):
         return None
-    return luck_p(*sample, paired=True)
+    return _luck(*sample)
 
 
 def luck_read(sample: tuple[Sequence[float], Sequence[float]] | None, observations: Observations) -> dict[str, Any]:
@@ -151,4 +202,4 @@ def luck_read(sample: tuple[Sequence[float], Sequence[float]] | None, observatio
     base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
     if _withheld(observations):
         return {**base, "luck_withheld": "repeats"}
-    return {**base, "luck": luck_p(control, arm, paired=True), "luck_range": luck_range(control, arm, paired=True)}
+    return {**base, "luck": _luck(control, arm), "luck_range": _range(control, arm)}

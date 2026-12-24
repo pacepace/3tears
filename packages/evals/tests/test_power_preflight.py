@@ -203,9 +203,11 @@ class TestARatesStatedDifferenceIsTheLeastItCouldDetect:
         lines = detectable_effect_lines(
             block.model_copy(update={"effects": [stated, stated.model_copy(update={"rate": True})]})
         )
-        assert "paired t-test" in lines[0]
-        assert "bounded interval" not in lines[1]
-        assert lines[2].endswith(
+        # The pass rate's own line leads where the earlier runs give it one (``test_rerun_size.py``); the readings follow.
+        head = next(index for index, line in enumerate(lines) if line.startswith("detectable difference"))
+        assert "paired t-test" in lines[head]
+        assert "bounded interval" not in lines[head + 1]
+        assert lines[head + 2].endswith(
             "; a rate: its bounded interval must exclude zero too, so a difference this size needs more cases"
         )
         assert "the test planned is the paired t-test alone" in lines[-1]
