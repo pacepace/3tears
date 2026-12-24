@@ -230,7 +230,9 @@ def test_a_floor_that_leaves_several_rates_open_is_sized_on_the_one_that_needs_m
     noisier = {"reading": None, "change": -4.0, "case_spread": 60.0}
     both = _sized_from(held, prefix, lambda rate: [rate, rate.model_copy(update=noisier)])
     other = _sized_from(held, prefix, lambda rate: [rate.model_copy(update=noisier)])
-    assert isinstance(one, float) and resolve(key, both).value == resolve(key, other).value > one
+    most = resolve(key, other).value
+    assert isinstance(one, float) and isinstance(most, float) and most > one
+    assert resolve(key, both).value == most
     for field in ("change", "distance", "wrong_side"):
         assert resolve(f"{prefix}.{field}", both).value == resolve(f"{prefix}.{field}", held).value != 0
 
@@ -285,7 +287,7 @@ def test_a_cost_floor_s_count_shows_it_held_in_about_four_reruns_of_five() -> No
     spread = half_width * math.sqrt(cases) / stats.t_critical_two_sided(0.95, cases - 1)
     needed = project_sample(half_width=half_width, cases=cases, margin=0.0, observed=observed).if_observed.cases
     fits = stats.cases_to_clear(half_width, cases, -observed)
-    assert (fits, needed) == (48, 92)
+    assert fits == 48 and needed == 92
 
     def shown(size: int) -> float:
         draws, held = SeededDraws(20261231), 0
