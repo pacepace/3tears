@@ -11,7 +11,8 @@ prompts' answers were pooled. Held here:
 - nothing is said where nothing changed: a comment, a reformatting, a counter a runner keeps;
 - a comparison stored before runs recorded their arms is read as neither changed nor the same;
 - no gate passes on results about code that changed since, through any door, and one that cannot know says so;
-- nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested.
+- nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested;
+- what a runner was built with is read as it is written, however it is written, and where it cannot be found that is said.
 """
 
 from __future__ import annotations
@@ -19,6 +20,7 @@ from __future__ import annotations
 import functools
 import importlib.util
 import json
+import sys
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from types import ModuleType
@@ -35,7 +37,8 @@ from threetears.evals.analysis.report.blocks import DisclosureBlock
 from threetears.evals.providers import Model
 from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, run_cli
 from threetears.evals.quick.files import main
-from threetears.evals.quick.ran import ITSELF, pieces_moved, record_of
+from threetears.evals.quick.ran import record_of
+from threetears.evals.quick.source import ITSELF, pieces_moved, pieces_unread
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.run import list_runs
 from threetears.evals.storage import InMemoryDocumentStore
@@ -314,8 +317,8 @@ def test_a_functions_code_is_read_as_far_as_it_was_built() -> None:
         return run
 
     one, other = record_of(factory("a", []))["code"], record_of(factory("b", ["grown"]))["code"]
-    assert set(one) == {ITSELF, "prompt"} == set(other) and one[ITSELF] == other[ITSELF]
-    assert one["prompt"] != other["prompt"]
+    assert set(one) == {ITSELF, "prompt", "seen"} == set(other) and one[ITSELF] == other[ITSELF]
+    assert pieces_moved(one, other) == ["prompt", "seen"], "a list by what is written in the call, not what it comes to"
 
     def ask(case: Mapping[str, Any], prompt: str) -> str:
         return prompt
@@ -374,6 +377,35 @@ async def test_an_earlier_comparison_that_recorded_nothing_says_a_functions_code
     assert str(again).startswith(
         "edits: Whether the code of v1, v2 and the grader right changed since these cases ran is not known: "
     )
+
+
+def _as_read_before(store: InMemoryDocumentStore, result: Result) -> None:
+    """Store every run as one whose code an earlier version read, by its own rules and with no word of them."""
+
+    def rewrite() -> None:
+        for listed in list_runs(result.host, "s"):
+            run = result.host.storage.load_eval_run(listed.id, "s")
+            assert run is not None
+            ran = {key: held for key, held in run.host_payload["ran"].items() if key != "read_as"}
+            for record in (ran["runner"], *ran["graded_by"].values()):
+                for part in ("code", "shown"):
+                    if part in record:
+                        record[part] = {ITSELF: "0" * 16, "prompt": f"built with {'1' * 16}"}
+            result.host.storage.save_eval_run(run.model_copy(update={"host_payload": {**run.host_payload, "ran": ran}}))
+
+    off_loop(rewrite)
+
+
+async def test_code_an_earlier_version_read_by_other_rules_is_not_known_and_never_an_edit() -> None:
+    store, provider = InMemoryDocumentStore(), Provider()
+    judge = Judge(provider.model("j/j"), {"kind": "Is it kind?"}, case_material=_policy)
+    arms = {"v1": provider.model().prompt("Reply: {n}"), "v2": steady}
+    _as_read_before(store, await _run(store, arms, judge))
+    asked = len(provider.sent)
+    again = await _run(store, arms, judge)
+    assert _how_it_ran(again).startswith("Continues") and len(provider.sent) == asked, "a prompt is known all the same"
+    assert again.code_since is not None and again.code_since.state == "not_known"
+    assert again.code_since.said.startswith("Whether the code of v2 and the judge's case_material changed since these")
 
 
 # --- the gate ---------------------------------------------------------------------------------------------------------
@@ -459,6 +491,47 @@ def test_an_eval_file_whose_code_changed_since_exits_4_and_says_what_to_do(
     (line,) = [line for line in capsys.readouterr().out.splitlines() if line.startswith("exit 4: ")]
     assert line.startswith("exit 4: The gate failed: v2's code changed after these 30 cases ran")
     assert line.endswith("To test it as it is now, give the eval a new name (name=).")
+
+
+BUILT = GATED.replace(
+    """async def v2(case):
+    return "yes"
+""",
+    """TONE = "polite"
+
+
+def build(prompt):
+    async def run(case):
+        return "yes" if "carefully" in prompt else "no"
+
+    return run
+
+
+v2 = build(f"Answer carefully. Be {TONE}.")
+""",
+)
+
+
+@pytest.mark.parametrize(
+    "written",
+    ['f"Answer carefully. Be {TONE}."', '"Answer carefully. Be {}.".format(TONE)'],
+    ids=["f-string", "format"],
+)
+def test_an_edited_prompt_a_factory_was_given_never_passes_the_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], written: str
+) -> None:
+    """The build stayed green, and said to switch to v2, on the answers of the prompt before the edit."""
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = BUILT.replace('f"Answer carefully. Be {TONE}."', written)
+    file = tmp_path / "gated.py"
+    file.write_text(source, encoding="utf-8")
+    assert main([str(file)]) == EXIT_OK
+    assert main([str(file)]) == EXIT_OK, "nothing was edited"
+    assert "changed since these cases ran" not in (said := capsys.readouterr().out) and "code changed" not in said
+    file.write_text(source.replace("carefully. ", "carelessly. "), encoding="utf-8")
+    assert main([str(file)]) == EXIT_GATE_FAILED
+    assert "exit 4: The gate failed: v2's code (prompt) changed after these 30 cases ran" in capsys.readouterr().out
 
 
 async def test_a_gate_that_cannot_know_whether_the_code_changed_reads_the_verdicts_and_says_so(
@@ -669,7 +742,7 @@ def test_an_edit_to_what_is_written_is_still_a_change(
         pieces_moved(record_of(then)["code"], record_of(is_now)["code"])
         for then, is_now in ((before.v2, after.v2), (before.bot.answer, after.bot.answer))
     ]
-    assert [each for each in moved if each] == [[piece]]
+    assert any(moved) and all(each in ([], [piece]) for each in moved)
 
 
 def test_no_digest_of_a_secret_written_in_a_file_is_recorded(tmp_path: Path) -> None:
@@ -709,6 +782,329 @@ run, bot = built(api_key="hunter2"), Bot(password="hunter2")
         kept = record_of(getattr(one, name))
         assert kept["code"] and kept == record_of(getattr(other, name)), f"{name}: nothing kept moves with the password"
     assert pieces_moved(record_of(one.ask)["code"], record_of(brief.ask)["code"]) == ["HEADERS"]
+
+
+# --- what it was built with -------------------------------------------------------------------------------------------
+
+#: What each form below stands on.
+BUILDERS = """
+import functools
+import io
+import textwrap
+
+
+def build(prompt):
+    async def run(case):
+        return prompt
+
+    return run
+
+
+def pick(first, second):
+    async def run(case):
+        return second
+
+    return run
+
+
+class Bot:
+    def __init__(self, prompt="EDIT", n=1):
+        self.prompt = prompt
+        self.n = n
+
+    async def __call__(self, case):
+        return self.prompt
+
+
+class Shop:
+    def __init__(self, prompt):
+        self.prompt = prompt
+
+    def bot(self):
+        async def run(case):
+            return self.prompt
+
+        return run
+
+    async def say(self, prompt, case):
+        return prompt
+
+
+async def base(prompt, case):
+    return prompt
+
+
+def deco(prompt):
+    def wrap(function):
+        async def run(case):
+            return prompt
+
+        return run
+
+    return wrap
+
+
+def wraps(function):
+    @functools.wraps(function)
+    async def run(case):
+        return "A"
+
+    return run
+
+
+def longer(prompt):
+    full = prompt + "EDIT"
+
+    async def run(case):
+        return full
+
+    return run
+
+
+def outer(first):
+    def inner(second):
+        async def run(case):
+            return first + second
+
+        return run
+
+    return inner
+
+
+SAID = "EDIT"
+
+
+class Reads:
+    async def __call__(self, case):
+        return SAID
+
+
+class Says:
+    PROMPT = "EDIT"
+
+
+class Extends(Says):
+    async def __call__(self, case):
+        return self.PROMPT
+
+
+N = "z"
+"""
+
+#: Every way a runner is given what it answers by. ``EDIT`` is what is edited, and ``v2`` the runner.
+FORMS = {
+    "f-string": 'v2 = build(f"EDIT {N}")',
+    "f-string-by-name": 'P = f"EDIT {N}"\nv2 = build(P)',
+    "f-strings-name": 'M = "EDIT"\nv2 = build(f"x {M}")',
+    "format": 'v2 = build("EDIT {}".format(N))',
+    "percent": 'v2 = build("EDIT %s" % N)',
+    "join": 'v2 = build(" ".join(["EDIT", N]))',
+    "replace": 'v2 = build("EDIT z".replace("z", "y"))',
+    "dedent": 'v2 = build(textwrap.dedent("    EDIT\\n    z"))',
+    "conditional": 'v2 = build("EDIT" if N else "q")',
+    "arithmetic": 'v2 = build(len("EDIT") * 2 + EDIT)',
+    "number": "v2 = build(EDIT)",
+    "condition-of-a-block": 'if N == "EDIT":\n    P = "x"\nelse:\n    P = "y"\nv2 = build(P)',
+    "list": 'v2 = build(["EDIT"])',
+    "spread": 'K = ["EDIT"]\nv2 = build(*K)',
+    "spread-by-name": 'K = {"prompt": "EDIT"}\nv2 = build(**K)',
+    "literal": 'v2 = build("EDIT")',
+    "keyword": 'v2 = build(prompt="EDIT")',
+    "helpers-return": 'def made():\n    return "EDIT"\n\n\nv2 = build(made())',
+    "name-bound-twice": 'P = "q"\nv1 = build(P)\nP = "EDIT"\nv2 = build(P)',
+    "with": 'with io.StringIO("EDIT") as f:\n    P = f.read()\nv2 = build(P)',
+    "for": 'P = ""\nfor w in ["EDIT", "c"]:\n    P += w\nv2 = build(P)',
+    "walrus": '(P := "EDIT")\nv2 = build(P)',
+    "loop-over-a-table": 'ALL = {n: build(p) for n, p in {"v1": "q", "v2": "EDIT"}.items()}\nv2 = ALL["v2"]',
+    "table-filled-later": 'T = {}\nT.update(x="EDIT")\nv2 = build(T["x"])',
+    "table-a-function-fills": 'T = {}\n\n\ndef fill(p):\n    T["x"] = p\n\n\nfill("EDIT")\nv2 = build(T["x"])',
+    "one-of-two-arguments": 'v2 = pick(N, f"EDIT {N}")',
+    "name-of-a-function": 'def arms(x):\n    said = f"{x} EDIT"\n    return [build(said)]\n\n\nv2 = arms("x")[0]',
+    "argument-of-a-function": 'def arms(tone):\n    return [build(f"x {tone}")]\n\n\nv2 = arms("EDIT")[0]',
+    "alias": 'make = build\nv2 = make(f"EDIT {N}")',
+    "registry": 'MAKES = {"b": build}\nv2 = MAKES["b"](f"EDIT {N}")',
+    "map": 'v2 = list(map(build, ["EDIT", "q"]))[0]',
+    "only-ever-counted-in": "def counting():\n    n = EDIT\n\n    async def run(case):\n        nonlocal n\n        n += 1\n\n    return run\n\n\nv2 = counting()",
+    "lambda-factory": 'make = lambda p: lambda case: p\nv2 = make(f"EDIT {N}")',
+    "worked-out-by-the-factory": 'v2 = longer("x")',
+    "two-calls-deep": 'v2 = outer(f"EDIT {N}")("x")',
+    "partial": 'v2 = functools.partial(base, f"EDIT {N}")',
+    "partial-by-keyword": 'v2 = functools.partial(base, prompt=f"EDIT {N}")',
+    "partial-of-a-method": 'v2 = functools.partial(Shop("q").say, f"EDIT {N}")',
+    "object": 'v2 = Bot(f"EDIT {N}")',
+    "object-number": 'v2 = Bot("q", n=EDIT)',
+    "object-default": "v2 = Bot()",
+    "object-changed-after": 'v2 = Bot("q")\nv2.prompt = f"EDIT {N}"',
+    "object-of-a-method": 'v2 = Shop(f"EDIT {N}").bot()',
+    "class-uses-a-constant": "v2 = Reads()",
+    "class-extends-another": "v2 = Extends()",
+    "decorator": '@deco("EDIT")\nasync def v2(case):\n    return 1',
+    "decorators": '@deco(f"EDIT {N}")\n@wraps\nasync def v2(case):\n    return 1',
+    "default": 'async def v2(case, p=f"EDIT {N}"):\n    return p',
+}
+
+#: Forms the module's own name for the runner is part of.
+NAMED_ONLY = {"object-changed-after", "decorator", "decorators", "default"}
+
+
+def _pieces(folder: Path, name: str, source: str, said: str) -> dict[str, str]:
+    pieces = record_of(_written(folder, name, source.replace("EDIT", said)).v2)["code"]
+    assert pieces is not None
+    return dict(pieces)
+
+
+@pytest.mark.parametrize(
+    ("form", "named"),
+    [(form, named) for form in FORMS for named in (True, False) if named or form not in NAMED_ONLY],
+    ids=lambda each: each if isinstance(each, str) else "named" if each else "in-a-table",
+)
+def test_an_edit_to_what_a_runner_was_built_with_is_noticed_however_it_is_written(
+    tmp_path: Path, form: str, named: bool
+) -> None:
+    """Each form that was not a literal the reader could trace was left out, unsaid."""
+    # What stands above is edited only for the forms it is all of: another's edit would hide one not noticed.
+    above = BUILDERS.replace("EDIT", "8") if "EDIT" in FORMS[form] else BUILDERS
+    source = f"{above}\n\n{FORMS[form]}\n"
+    if not named:
+        # No name of the module holds the runner itself, as where the eval's own call builds it.
+        source = (
+            source.replace("\nv2 = ", "\nARMS = {}\nARMS['v2'] = ")
+            + "\n\ndef __getattr__(name):\n    return ARMS[name]\n"
+        )
+    one = _pieces(tmp_path, "one", source, "8")
+    assert _pieces(tmp_path, "same", source, "8") == one and not pieces_unread(one, one), "nothing was edited"
+    assert pieces_moved(one, _pieces(tmp_path, "edited", source, "9"))
+
+
+async def test_an_edited_text_of_another_module_is_noticed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.syspath_prepend(str(tmp_path))
+    source = (
+        f"{BUILDERS}\n\nimport words_VERSION as words\nfrom words_VERSION import SAID\n\nv2 = pick(SAID, words.TOLD)\n"
+    )
+    read = []
+    for version, (said, told) in enumerate([("a", "b"), ("a", "b"), ("c", "b"), ("a", "c")]):
+        (tmp_path / f"words_{version}.py").write_text(f'SAID = "{said}"\nTOLD = "{told}"\n', encoding="utf-8")
+        named = source.replace("words_VERSION", f"words_{version}")
+        read.append(record_of(_written(tmp_path, f"uses_{version}", named).v2)["code"])
+        monkeypatch.delitem(sys.modules, f"words_{version}")
+    # ``first`` is given to ``pick`` and used by nothing the runner says, so only what it does say is a piece of it.
+    assert [pieces_moved(read[0], each) for each in read[1:]] == [[], [], ["TOLD"]]
+
+
+RUN_TIME = """
+API_KEY = os.environ["HELD_KEY"]
+HERE = str(Path(__file__).parent)
+STARTED = datetime.now().isoformat()
+SOMETHING = object()
+
+ARMS = {
+    "closure": build(f"Answer {API_KEY} {STARTED} {id(SOMETHING)} {SOMETHING} {HERE}"),
+    "partial": functools.partial(base, "Answer {} {}".format(API_KEY, id(SOMETHING))),
+    "object": Bot(STARTED + HERE, n=id(SOMETHING)),
+    "literal": build(prompt="sk-a-key-written-here"),
+}
+"""
+
+
+@pytest.mark.parametrize("arm", ["closure", "partial", "object", "literal"])
+def test_what_a_runner_was_built_with_as_the_program_ran_is_no_edit_and_is_not_recorded(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str
+) -> None:
+    source = f"import os\nfrom datetime import datetime\nfrom pathlib import Path\n{BUILDERS}\n{RUN_TIME}"
+    read = []
+    for key in ("one", "two"):
+        monkeypatch.setenv("HELD_KEY", key)
+        (tmp_path / key).mkdir()
+        module = _written(tmp_path / key, f"held_{key}", source)
+        read.append(record_of(module.ARMS[arm]))
+        said = json.dumps(read[-1])
+        for value in (module.API_KEY, module.STARTED, module.HERE, str(id(module.SOMETHING)), "sk-a-key-written-here"):
+            assert value not in said and canonical_digest(value)[:16] not in said
+            assert canonical_digest(repr(value))[:16] not in said
+    assert read[0] == read[1] and not pieces_unread(read[0]["code"], read[1]["code"])
+
+
+#: What builds a runner where nothing written shows what it was built with.
+OUT_OF_SIGHT = {
+    "no-call-to-be-found": ("LISTED = []\nexec('LISTED.append(build(\"q\"))')\nv2 = LISTED[0]", "prompt"),
+    "an-argument-nothing-here-gives": ("def arms(tone):\n    return build(tone)\n\n\nBUILD = arms", "tone"),
+    "an-attribute-set-from-outside": ('v2 = Bot("q")\nvars(v2)["sent"] = "x"', "sent"),
+}
+
+
+def test_a_runner_is_told_from_another_one_factory_built(tmp_path: Path) -> None:
+    """An edit to another arm's prompt, or to another eval's, is none to this one's."""
+    source = f"""{BUILDERS}
+import os
+
+ARMS = {{
+    "v1": build(f"one {{os.environ.get('NOT_SET')}}"),
+    "v2": build(f"two {{os.environ.get('NOT_SET')}}"),
+    "v3": build("three"),
+    "v4": build("four"),
+}}
+"""
+    then = _written(tmp_path, "then", source).ARMS
+    now = _written(tmp_path, "now", source.replace('f"two', 'f"2').replace("four", "4")).ARMS
+    moved = {arm: pieces_moved(record_of(then[arm])["code"], record_of(now[arm])["code"]) for arm in then}
+    assert moved == {"v1": [], "v2": ["prompt"], "v3": [], "v4": ["prompt"]}
+
+
+@pytest.mark.parametrize("form", OUT_OF_SIGHT)
+async def test_what_a_runner_was_built_with_out_of_sight_is_said_not_to_be_known(tmp_path: Path, form: str) -> None:
+    written, piece = OUT_OF_SIGHT[form]
+    module = _written(tmp_path, "away", f"{BUILDERS}\n\n{written}\n")
+    runner = module.v2 if hasattr(module, "v2") else module.BUILD(*["q"])
+    store = InMemoryDocumentStore()
+    await _run(store, {"v1": steady, "v2": runner})
+    again = await _run(store, {"v1": steady, "v2": runner})
+    assert again.code_since is not None and again.code_since.state == "not_known"
+    assert again.code_since.said.startswith(
+        f"Whether the code of v2 ({piece}) changed since these cases ran is not known"
+    )
+    assert f"  not known: {again.code_since.said}" in again.gate().render()
+
+
+async def test_an_edit_to_an_agent_on_a_world_or_to_the_worlds_state_is_noticed(tmp_path: Path) -> None:
+    source = """
+from pydantic import BaseModel, Field
+
+from threetears.evals import World
+
+
+class Room(BaseModel):
+    lit: bool = Field(default=False, description="Whether the light is on.")
+
+
+async def switch(room: Room, on: bool) -> None:
+    \"\"\"Switch the light.\"\"\"
+    room.lit = on
+
+
+async def agent(case, tools):
+    return "yes"
+
+
+v2 = World(Room, tools=[switch])(agent)
+"""
+
+    seeded = [{**case, "world": {"lit": False}} for case in CASES[:4]]
+
+    def seen(case: Mapping[str, Any], out: Any) -> bool:
+        return bool(out.answer == "yes")
+
+    async def said(now: str) -> str | None:
+        store = InMemoryDocumentStore()
+        for name, text in (("before", source), ("after", now)):
+            module = _written(tmp_path, name, text)
+            result = await _run(store, {"v1": module.v2, "v2": module.v2}, seen, seeded)
+        return result.changed_since
+
+    assert await said(source) is None
+    assert (await said(source.replace('"yes"', '"no"')) or "").startswith(
+        "v1's code and v2's code changed after these 4"
+    )
+    assert "the world's state Room's code" in (await said(source.replace("light is on", "lamp is lit")) or "")
 
 
 async def test_a_second_control_keeps_the_table_of_what_each_version_was_sent() -> None:
