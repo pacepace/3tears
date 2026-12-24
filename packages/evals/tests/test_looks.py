@@ -762,7 +762,9 @@ def test_the_engine_stamps_a_campaign_it_creates_and_records_each_run_joining_an
     assert created.looks_rule == 1
     assert "looks_rule" in campaigns.CAMPAIGN_SERVER_FIELDS
     assert [(change.run_id, change.change) for change in created.aspects[0].membership] == [("run-1", "joined")]
-    added = campaigns.add_runs_to_campaign(storage, created.id, "scope-a", ["run-2", "run-3"])
+    added = campaigns.add_runs_to_campaign(
+        storage, created.id, "scope-a", ["run-2", "run-3"], profile=toyhost_profile()
+    )
     removed = campaigns.remove_runs_from_campaign(storage, added.id, "scope-a", ["run-2"])
     record = removed.aspects[0].membership
     assert [(change.run_id, change.change) for change in record] == [

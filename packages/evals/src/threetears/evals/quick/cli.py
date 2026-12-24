@@ -46,10 +46,12 @@ then never name the host::
 - ``gate`` is the CI gate: it reads the campaign's typed verdicts as code reaches them on its evidence now
   (:func:`~threetears.evals.analysis.service.campaign_verdicts`, never an analysis's words), prints what it came to and
   every verdict that failed it or was not decided, and exits 4 when a verdict ``--fail-on`` names occurred.
-  ``--fail-on`` takes a comma-separated list of ``regressed``, ``not-separated``, ``untested``, ``breached``,
-  ``undecided-guardrail``, ``missed`` and ``undecided-bar``; the default is ``regressed,breached,undecided-guardrail``
-  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, a breached guardrail, and a guardrail not shown
-  held, since one not known to be safe must not ship as if it were. A verdict left undecided that ``--fail-on``
+  ``--fail-on`` takes a comma-separated list of ``regressed``, ``strong-evidence-worse``, ``not-separated``,
+  ``untested``, ``breached``, ``undecided-guardrail``, ``missed`` and ``undecided-bar``; the default is
+  ``regressed,strong-evidence-worse,breached,undecided-guardrail``
+  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, strong evidence of one where the advice is to
+  keep the control, a breached guardrail, and a guardrail not shown held, since one not known to be safe must not ship
+  as if it were. A verdict left undecided that ``--fail-on``
   does not name exits 0 and is printed as undecided, never as passed. ``--reading`` (repeatable) gates only those
   readings. A campaign with no verdict at all is refused (exit 2): a gate that read nothing passed nothing.
   A campaign holding a run that did not finish (failed, cancelled, stopped by its budget, still running) is never

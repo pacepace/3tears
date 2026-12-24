@@ -305,6 +305,8 @@ class RunMeasureSummary(BaseModel):
         every other.
     :ivar n_faulted: How many results carrying it were left out of ``n`` and the mean as a fault of the rig. Only
         a cost or latency measure leaves any out; 0 for every other.
+    :ivar n_ungraded: How many results carry none because the test setup lost them (a grader raised, a judge's call
+        failed) before one was read, so ``n`` is said beside them and never reads as every result.
     :ivar guardrail: Whether the host declares it a guardrail, something no arm may get worse on. A run alone has no
         control to hold it against, so its level here is no verdict: held, breached or undecided is decided
         only against a control, in a comparison.
@@ -321,6 +323,7 @@ class RunMeasureSummary(BaseModel):
     maximum: float | None
     n_no_turn: int = 0
     n_faulted: int = 0
+    n_ungraded: int = 0
     guardrail: bool = False
     unit: str = ""
 
@@ -409,6 +412,8 @@ class DimensionSummary(BaseModel):
     :ivar minimum: The lowest score; ``None`` when none does.
     :ivar maximum: The highest score; ``None`` when none does.
     :ivar cannot_tell: How many results the judge answered it could not score on it — not failures, and in no mean.
+    :ivar n_ungraded: How many results carry no score on it because the test setup lost them (the judge's call failed),
+        so ``n`` is said beside them and never reads as every result.
     :ivar second_judges: How far each second judge asked about this run agreed with its judge on this dimension
         (:func:`~threetears.evals.analysis.inter_judge_agreement`): n, exact agreement and kappa, beside the score
         it qualifies. Empty when no second judge was asked — agreement between judges is then unmeasured.
@@ -423,6 +428,7 @@ class DimensionSummary(BaseModel):
     minimum: float | None
     maximum: float | None
     cannot_tell: int
+    n_ungraded: int = 0
     second_judges: list[InterJudgeDimension] = []
 
 
@@ -1508,12 +1514,14 @@ def _spend_cap_line(forms: PageForms, summary: EvalSummary) -> str | None:
 
 
 def _left_out(measure: RunMeasureSummary) -> str:
-    """What a cost or latency measure's mean left out, each kind named for what it is — or nothing."""
+    """What a measure's mean does not count: the results nothing graded, then what a cost or latency measure's left
+    out, each kind named for what it is; or nothing."""
+    ungraded = f", {measure.n_ungraded} not graded" if measure.n_ungraded else ""
     parts = [
         *([f"{measure.n_no_turn} refused or errored with no turn taken"] if measure.n_no_turn else []),
         *([f"{measure.n_faulted} excluded as a fault of the rig"] if measure.n_faulted else []),
     ]
-    return f", left out: {' and '.join(parts)}" if parts else ""
+    return ungraded + (f", left out: {' and '.join(parts)}" if parts else "")
 
 
 def _shown(label: str) -> str:
@@ -1553,7 +1561,8 @@ def _dimension_line(forms: PageForms, dimension: DimensionSummary) -> str:
         line += (
             f"mean {forms.lone(dimension.mean, measure=dimension.name, kind='judged').text} (n={dimension.n}, "
             f"min {forms.lone(dimension.minimum, measure=dimension.name, kind='judged').text}, "
-            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text})"
+            f"max {forms.lone(dimension.maximum, measure=dimension.name, kind='judged').text}"
+            f"{f', {dimension.n_ungraded} not graded' if dimension.n_ungraded else ''})"
         )
     if dimension.cannot_tell:
         line += f", the judge could not tell on {dimension.cannot_tell}"
@@ -1827,7 +1836,7 @@ class _Values:
 class _MeasureTally:
     """One measure over results read one at a time, counted as :class:`RunMeasureSummary` reports it."""
 
-    __slots__ = ("carrying", "descriptor", "faulted", "n", "name", "no_turn", "turns_only", "values")
+    __slots__ = ("carrying", "descriptor", "faulted", "n", "name", "no_turn", "turns_only", "ungraded", "values")
 
     def __init__(self, name: str, descriptor: MetricDescriptor) -> None:
         self.name = name
@@ -1835,12 +1844,14 @@ class _MeasureTally:
         # A cost or latency reading is a turn's: a call that took none carries a round trip and an empty spend,
         # and a faulted one measured the rig. `delivered_a_turn` is the one predicate every surface reads.
         self.turns_only = summary_population(descriptor, "all_observed") == "delivered"
-        self.carrying = self.n = self.no_turn = self.faulted = 0
+        self.carrying = self.n = self.no_turn = self.faulted = self.ungraded = 0
         self.values = _Values()
 
     def add(self, result: EvalResult, outcome: ResultOutcome, delivered: bool) -> None:
         value = self._value(result)
         if value is None:
+            # A turn's cost or latency is read, not graded: what it leaves out is its own to say.
+            self.ungraded += outcome is ResultOutcome.INFRA_EXCLUDE and not self.turns_only
             return
         self.carrying += 1
         if self.turns_only and not delivered:
@@ -1873,6 +1884,7 @@ class _MeasureTally:
             maximum=self.values.maximum,
             n_no_turn=self.no_turn,
             n_faulted=self.faulted,
+            n_ungraded=self.ungraded,
             guardrail=self.descriptor.guardrail,
             unit=self.descriptor.unit or "",
         )
@@ -1948,6 +1960,9 @@ class _JudgedTally:
         self._scores: Mapping[str, _Values] = MappingProxyType({})
         self._scales: Mapping[str, RubricScale] = MappingProxyType({})
         self._cannot_tell: Mapping[str, int] = MappingProxyType({})
+        # The results the test setup lost, and how many of them each dimension was answered on all the same.
+        self._lost = 0
+        self._lost_answered: Counter[str] = Counter()
         self._agreement = InterJudgeTally()
 
     def _values_of(self, dim: str) -> _Values:
@@ -1957,7 +1972,10 @@ class _JudgedTally:
             self._scores = MappingProxyType({**self._scores, dim: values})
         return values
 
-    def add(self, result: EvalResult) -> None:
+    def add(self, result: EvalResult, outcome: ResultOutcome) -> None:
+        if outcome is ResultOutcome.INFRA_EXCLUDE:
+            self._lost += 1
+            self._lost_answered.update({*(score.dim for score in result.rubric_scores), *result.judge_cannot_tell})
         for score in result.rubric_scores:
             self._values_of(score.dim).add(float(score.score))
             if score.dim not in self._scales:
@@ -1978,6 +1996,7 @@ class _JudgedTally:
                 minimum=values.minimum,
                 maximum=values.maximum,
                 cannot_tell=self._cannot_tell.get(name, 0),
+                n_ungraded=self._lost - self._lost_answered[name],
                 second_judges=[row for row in agreement.dimensions if row.rubric_dim == name],
             )
             for name, values in self._scores.items()
@@ -2163,7 +2182,7 @@ class _RunTally:
         if isinstance(cell := result.host_measures.get(CONFUSION_CELL_MEASURE), str):
             self.cells[cell] += 1
             self.classifications.append((cell, result.test_case_id))
-        self.judged.add(result)
+        self.judged.add(result, outcome)
         self.units.add(result, outcome)
         self.spend.add(result)
         for check, passed in counted_goal_verdicts(result) or []:

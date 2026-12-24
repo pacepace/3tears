@@ -503,6 +503,7 @@ CEILINGS: dict[str, dict[str, int]] = {
     "harness/writer_turns.py": {},
     "ops/__init__.py": {},
     "ops/analysis.py": {},
+    "ops/analysis_listed.py": {},
     "ops/analyst.py": {},
     "ops/analyst_analyses.py": {},
     "ops/analyst_blocks.py": {},

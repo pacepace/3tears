@@ -122,8 +122,10 @@ class CurationStore(Protocol):
         """Load one analysis within a scope, or ``None``."""
         ...
 
-    def save_analysis(self, analysis: EvalAnalysis, /) -> None:
-        """Write an analysis; raises ``StorageError`` (``ConflictError`` on a lost ``if_match``) rather than returning a flag."""
+    def set_analysis_archived(
+        self, analysis_id: str, scope_id: str, /, *, archived: bool, reason: str | None = None
+    ) -> bool:
+        """Set an analysis's archived flag and reason in place; ``False`` when no such analysis is stored."""
         ...
 
     def delete_analysis(self, analysis_id: str, scope_id: str, /) -> bool:
@@ -388,13 +390,9 @@ def set_analysis_archived(
     Idempotent: when the stored document already carries the requested state and
     reason, nothing is written, so a repeated call cannot lose a concurrent edit.
 
-    **A whole-document write with no optimistic-concurrency guard.** A run has
-    other writers, which is why :func:`set_run_archived` sets its one field in
-    place instead. An analysis is written once, by the generation that produced it,
-    and is never mutated again — this is its only writer, so there is no concurrent
-    field for a blind write to clobber. Storage exposes no ``load_analysis_with_etag`` for the
-    same reason. A second analysis writer would change that and would have to bring
-    one with it.
+    **The two fields are set in place**, as :func:`set_run_archived` sets a run's one, never written back with the
+    analysis read here: the store writes nothing when it holds no such analysis, so an archive racing a delete in
+    another process leaves the analysis deleted and says it is not found.
 
     :param storage: Eval storage backend.
     :param analysis_id: Analysis to curate.
@@ -403,8 +401,8 @@ def set_analysis_archived(
     :param reason: Why, in the operator's words. Recorded when archiving; ignored when
         restoring, which clears whatever reason was there.
     :return: The analysis as persisted.
-    :raises NotFoundError: No analysis with that id in the scope.
-    :raises StorageError: The updated analysis failed to persist.
+    :raises NotFoundError: No analysis with that id in the scope, or it was deleted before the archive reached it.
+    :raises StorageError: The two fields failed to persist.
     """
     current = storage.load_analysis(analysis_id, scope_id)
     if current is None:
@@ -414,10 +412,8 @@ def set_analysis_archived(
     if current.archived == archived and current.archived_reason == target_reason:
         return current
 
-    data = current.to_dict()
-    data["archived"] = archived
-    data["archived_reason"] = target_reason
-    storage.save_analysis(EvalAnalysis.from_dict(data))
+    if not storage.set_analysis_archived(analysis_id, scope_id, archived=archived, reason=target_reason):
+        raise NotFoundError("analysis", analysis_id, remedy=FIND_ANALYSIS)
     log.info(
         "eval.set_analysis_archived analysis=%s campaign=%s archived=%s reason=%s",
         analysis_id,

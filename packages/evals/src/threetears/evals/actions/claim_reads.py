@@ -18,7 +18,8 @@ from pydantic import Field, ValidationError
 from threetears.evals.actions import render
 from threetears.evals.actions.blind_reads import Rater
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage, HappyPathNotApplicable
-from threetears.evals.actions.params import CampaignId, ReadAspect
+from threetears.evals.actions.params import CampaignId, Limit, PageCursor, ReadAspect
+from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
 from threetears.evals.kernel.claims.cuts import cut_of
 from threetears.evals.kernel.claims.grading import claim_evidence_digest, criterion_fingerprint, criterion_steps
 from threetears.evals.kernel.claims.grading import grade_tally
@@ -179,6 +180,8 @@ class ClaimReadsListParams(EvalBaseModel):
     """``claim_reads_list``."""
 
     campaign_id: Annotated[str | None, get_args(CampaignId)[1]] = None
+    cursor: PageCursor = None
+    limit: Limit = LIST_PAGE_SIZE
 
 
 async def _create(host: OpsHost, caller: Caller, params: ClaimReadCreateParams) -> ClaimReadLine:
@@ -290,7 +293,7 @@ async def _list(host: OpsHost, caller: Caller, params: ClaimReadsListParams) -> 
     eval_host = host.eval_host
     return await run_blocking(
         eval_host.blocking_executor,
-        partial(claim_reads_list, campaign_id=params.campaign_id),
+        partial(claim_reads_list, campaign_id=params.campaign_id, cursor=params.cursor, limit=params.limit),
         eval_host,
         caller.scope_id,
     )
@@ -591,6 +594,10 @@ def claim_read_actions(workflow: str) -> tuple[Action, ...]:
             handler=_list,
             render=render.render_model,
             example={"campaign_id": "0193a1b2-campaign"},
+            detail=(
+                "Paged: each call reads limit reads (100 unless named) and returns next, the cursor for the page "
+                "after; call again with cursor=next, and the same filter, until next is None to read every read."
+            ),
         ),
     )
 

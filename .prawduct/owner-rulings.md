@@ -1276,3 +1276,29 @@ titles are not quoted in new instruction text; the page's layout and printed tit
 Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-reversal-1675`. Not ruled by the owner,
 the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
 third revision.
+
+**2026-12-24 (page one's new first screen; money in cents under $100; no low-score line).** Relayed by the Discodon
+session, which showed the owner a mock of the report's first screen and asked three things. The owner: "1. Yes, I like
+that. There's some weird verbosity like "how to read this", where it could just say "The blue line is...". 2. Let's do
+significant digits. $16.23 makes sense. $4576.23 does not make sense. Either include cents or don't, $994.5 also
+doesh't make sense. Let's use cents if under $100, whole dollars otherwise. 3. I'm not sure what "warn" means here.
+won't the user just see low scores? is there a reason to say "warning: all scores are low"?" So: the mock's design is
+approved (a strip of what to do, how sure, what switching costs and what would change this; a likely range drawn in
+each quality row); a caption starts with the fact, with no lead-in label; money prints exactly two decimals under $100
+and whole dollars from $100, which replaces the two-significant-figures ruling of 2026-11-07 for money; no line warns
+that every score is low. The sessions' inferences, not the owner's words: the lead-in rule covers other lead-ins of
+that kind, and an amount under one cent keeps the per-1,000 scaling so none prints as $0.00. Nothing here grants a
+merge or a paid report write; rendered pages go to the owner first.
+
+**2026-12-24 (a pass is the aspect's own checks; the conversation score leaves the switching list; land it).** Relayed by
+the Discodon session, which recorded it in its own rulings file. It asked four things, each recommended yes: (1) the
+checks that make a pass on each of its three aspects, everything else reported on its own row; (2) two sentences for its
+judge's instructions; (3) code instead of the judge for some voice rules; (4) the judge's 1-5 whole-conversation score
+leaves the "what switching would change" list and stays in the full table, which reverses part of what he asked for on
+2026-12-23. The owner: "1. yes, good finds. make this accurate! / 2. yes / 3. yes, be careful of multilingual concerns!
+/ 4. yes", then "please just run and land this!" For this package: an aspect declares its pass checks (goal checks,
+judged criteria and host measures alike), and a build merges into evals/main through the normal gates without stopping
+to ask. The sessions' readings, not the owner's words: a pass rule declared after results is disclosed as set late with
+the every-check figure beside it; with no rule declared nothing changes; a check measure declared a guardrail stops
+failing trials only under a declared rule. Not covered: a paid run or report write, a tag, a merge into develop or
+main, replacing the strict statistical test, or reordering the judge's prompt.

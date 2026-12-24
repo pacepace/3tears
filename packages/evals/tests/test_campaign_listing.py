@@ -53,7 +53,6 @@ import pytest
 from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report, report_doc_report
 from threetears.evals.analysis.report.doc_page.text import doc_page_text
 from threetears.evals.analysis.report.serialize import serialize_report
-from threetears.evals.analysis.campaigns import list_campaigns
 from threetears.evals.analysis.campaign_readings import (
     AspectReading,
     BarStatus,
@@ -675,7 +674,7 @@ def test_one_corrupt_analysis_lists_its_report_as_needing_regeneration_and_fails
     assert listed.needs_regeneration is not None and listed.verdict.startswith("Needs regeneration: ")
 
 
-def test_a_listing_puts_each_frozen_bundle_back_together_once_and_a_declared_write_lists_no_other_campaign(
+def test_a_listing_puts_an_unlisted_bundle_back_together_once_and_a_declared_write_lists_no_other_campaign(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     fixture = ops_fixture()
@@ -693,24 +692,28 @@ def test_a_listing_puts_each_frozen_bundle_back_together_once_and_a_declared_wri
 
     holding = host.storage.declared_campaigns_holding
 
+    whole_scope = host.storage.list_campaigns
+
     def counted_list(*args: Any, **kwargs: Any) -> Any:
         listed.append("listed")
-        return list_campaigns(*args, **kwargs)
+        return whole_scope(*args, **kwargs)
 
     def counted_holding(*args: Any, **kwargs: Any) -> Any:
         listed.append("holding")
         return holding(*args, **kwargs)
 
     monkeypatch.setattr(ops_analysis, "analysis_campaign_bundle", counted_bundle)
-    monkeypatch.setattr(ops_analysis, "list_campaigns", counted_list)
+    monkeypatch.setattr(host.storage, "list_campaigns", counted_list)
     monkeypatch.setattr(host.storage, "declared_campaigns_holding", counted_holding)
 
     campaigns_list(host, TOYHOST_SCOPE)
-    assert built == [analysis.id], "one bundle per analysis, whatever the line reads off it"
+    assert built == [analysis.id], "one bundle per analysis stored before its words were kept, whatever is read off it"
     built.clear()
     listed.clear()
     campaign_update(host, stored.id, CampaignChanges(name="renamed"), TOYHOST_SCOPE, updated_by="op")
-    assert built == [analysis.id] and listed == [], "a declared campaign feeds none, so no other campaign is read"
+    assert listed == [], "a declared campaign feeds none, so no other campaign is read"
+    campaigns_list(host, TOYHOST_SCOPE)
+    assert built == [], "what the first listing kept is read, never the bundle again"
 
 
 async def test_a_run_id_that_never_resolved_does_not_read_as_the_runs_having_moved() -> None:
