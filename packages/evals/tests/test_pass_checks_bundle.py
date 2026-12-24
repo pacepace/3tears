@@ -8,6 +8,9 @@ here, over an assembled bundle:
 - the count with every check held stays beside the pass count, and a check left out is named on the trial it failed;
 - past the bound on stored trials, each case's outcomes still add up to the arm's pass count;
 - a check left out can fail no trial, so no surface reads it as one;
+- the question's contrast, what the floors read and the A/A check count the same passes the scoreboard does;
+- a pass declared to be one check is read once, as that check, so no family counts one hypothesis twice;
+- pass checks set after the first result are one late criterion, however many they name;
 - a bundle whose design declares none holds none of the new fields.
 """
 
@@ -16,6 +19,7 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Sequence
 from dataclasses import replace
+from typing import Any
 
 import pytest
 
@@ -30,10 +34,12 @@ from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
 from threetears.evals.analysis.bundle import trials as trials_module
-from threetears.evals.analysis.bundle.schema import ArmScoreboard
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, ArmScoreboard
 from threetears.evals.analysis.bundle.trials import case_outcomes, declared_kind, holds_a_check
+from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.host.measures import MeasureRegistry
-from threetears.evals.kernel.metrics import MetricDescriptor
+from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.metrics import MetricDescriptor, goal_check_measure
 from threetears.evals.kernel.scoring import pass_hat_k_at
 from threetears.evals.schema.models import EvalResult, EvalRun, GoalStateOutcome, RubricScore
 
@@ -50,6 +56,7 @@ CITED_MEASURE = MetricDescriptor(
     transferability_class="mechanical",
     attribution_scope="end_to_end",
     description="Whether the reply cited its source.",
+    merit_axis="quality",
     reader_name="Source cited",
     higher_is_better=True,
 )
@@ -86,8 +93,12 @@ def _results(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
     return [trial(case) for case in range(CASES)]
 
 
-def _bundle(pass_checks: Sequence[str] = ()) -> AnalysisContextBundle:
-    """``steady`` holding every check beside ``brisk``, under a design declaring ``pass_checks``."""
+def _bundle(
+    pass_checks: Sequence[str] = (), *, asked: bool = False, primary: Sequence[str] = (), late: bool = False
+) -> AnalysisContextBundle:
+    """``steady`` holding every check beside ``brisk``, under a design declaring ``pass_checks``; with ``asked``, under
+    the question whether ``brisk`` is better, decided on ``primary``, its pass checks declared after the results where
+    ``late``."""
     runs = [
         make_eval_run(
             id=f"run-{model}",
@@ -98,15 +109,37 @@ def _bundle(pass_checks: Sequence[str] = ()) -> AnalysisContextBundle:
         for model in ("steady", "brisk")
     ]
     results = {run.id: _results(run, candidate=run.candidate_model == "brisk") for run in runs}
+    at = min(run.created_at for run in runs)
+    question: dict[str, Any] = {
+        "question": "is brisk better?",
+        "asked_at": at,
+        "control": CampaignArm(
+            label="steady",
+            role="control",
+            variant_key=fixture_variant_key("steady"),
+            identity_version=IDENTITY_VERSION,
+            named_at=at,
+        ),
+    }
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(pass_checks=list(pass_checks)),
+        design=minimal_aspect_design(
+            pass_checks=list(pass_checks),
+            merit_axes=["quality"] if asked else None,
+            primary_readings=list(primary),
+        ),
+        **(question if asked else {}),
         scope_id=runs[0].scope_id,
         name="pass checks",
         subject_id=runs[0].subject_snapshot.subject_id,
         subject_kind="s",
     )
+    if late:
+        (aspect,) = campaign.aspects
+        campaign = campaign.model_copy(
+            update={"aspects": [aspect.model_copy(update={"pass_checks_declared_at": "2999-01-01T00:00:00+00:00"})]}
+        )
     profile = toyhost_profile()
     measures = MeasureRegistry((*TOYHOST_MEASURES, CITED_MEASURE), families=profile.measures.families)
     return assemble_context_bundle(
@@ -189,3 +222,43 @@ def test_a_check_left_out_can_fail_no_trial() -> None:
     for name in (CITED, WARM):
         assert (declared_kind(bundle, name), declared_kind(undeclared, name)) == ("number", "check")
     assert holds_a_check(bundle)
+
+
+def test_the_contrast_and_the_floors_count_the_passes_the_scoreboard_does() -> None:
+    bundle = _bundle(RULE, asked=True)
+    steady, brisk = _board(bundle, "steady"), _board(bundle)
+    (tested,) = [one for one in bundle.multiple_comparisons.families[0].comparisons if one.name == TRIAL_PASS_NAME]
+    (floor,) = [one for one in bundle.floor_contrasts if one.name == TRIAL_PASS_NAME]
+
+    for read in (tested, floor):
+        assert [side.mean for side in (read.control, read.contrast)] == [
+            board.passed / board.usable for board in (steady, brisk)
+        ]
+    assert floor.case_passed is not None and [sum(side) for side in floor.case_passed] == [CASES, brisk.passed]
+    assert (brisk.passed, _board(_bundle(asked=True)).passed) == (CASES - 1, 0), "every check held reads otherwise"
+
+
+@pytest.mark.parametrize(
+    ("rule", "reading"),
+    [((FILED,), ("measure", goal_check_measure(FILED))), ((CITED,), ("measure", CITED))],
+    ids=["goal check", "check measure"],
+)
+def test_a_pass_of_one_check_is_read_once_as_that_check(rule: tuple[str, ...], reading: tuple[str, str]) -> None:
+    def names(*pass_checks: str) -> set[tuple[str, str]]:
+        (family,) = _bundle(pass_checks, asked=True).multiple_comparisons.families
+        return {(one.reading, one.name) for one in family.comparisons}
+
+    assert reading in names(*rule) and ("trial", TRIAL_PASS_NAME) not in names(*rule)
+    assert ("trial", TRIAL_PASS_NAME) in names(*rule, RESOLVES), "a pass of two checks is neither of them"
+
+
+def test_a_pass_of_one_judged_dimension_is_read_beside_its_score() -> None:
+    """A 1 to 5 dimension's reading is its mean score, not the share of trials at the bar: two hypotheses."""
+    (family,) = _bundle((WARM,), asked=True).multiple_comparisons.families
+    assert {("judged", WARM), ("trial", TRIAL_PASS_NAME)} <= {(one.reading, one.name) for one in family.comparisons}
+
+
+def test_pass_checks_set_after_the_results_are_named_late_once() -> None:
+    before, after = _bundle((*RULE, CITED), asked=True), _bundle((*RULE, CITED), asked=True, late=True)
+    assert before.reading_scope.late_criteria == []
+    assert [late.criterion for late in after.reading_scope.late_criteria] == ["pass_rule"]

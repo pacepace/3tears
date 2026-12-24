@@ -77,7 +77,6 @@ from threetears.evals.kernel.metrics import (
     MATCH_MEASURE,
     METRIC_DESCRIPTORS,
     RUBRIC_FAMILY,
-    MetricDescriptor,
     reads_as_rate,
 )
 from threetears.evals.kernel.result_condition import (
@@ -296,7 +295,9 @@ def declared_kind(bundle: AnalysisContextBundle, name: str) -> Literal["check", 
     A judged dimension by its axis; a goal check, the classifier's accuracy and its label match by what they are; any
     other measure by its declared description (the host's descriptor the catalog carries, else the engine's core one),
     whether it reads as a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). One the aspect's declared pass
-    leaves out (``AspectDesign.pass_checks``) can fail no trial. ``unstated`` where this evidence holds no description of it: a host measure no trial scored, whose descriptor the catalog does not carry.
+    leaves out (``AspectDesign.pass_checks``) can fail no trial. ``unstated`` where
+    this evidence holds no description of it: a host measure no trial scored, whose descriptor the catalog does not
+    carry.
     """
     judged = next((measure for measure in bundle.judged_measures if measure.name == name), None)
     if judged is not None:
@@ -413,26 +414,16 @@ class TrialReading:
     every_check: TrialState | None = None
 
 
-def read_trial(
-    result: ResultView,
-    *,
-    rubric_threshold: int,
-    catalog: Mapping[str, MetricDescriptor],
-    pass_checks: frozenset[str] = frozenset(),
-) -> TrialReading:
+def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
     """How one trial ended, as :func:`~threetears.evals.kernel.scoring.trial_verdict` decides it: lost, failed or
     passed, and why, each check by its measure's key (a page names it when it is rendered, never the bundle).
 
     :param result: The stored result.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach to pass, as pass^k reads it.
-    :param catalog: The bundle's measure catalog, which names each check and says which scorers are pass/fail.
-    :param pass_checks: The checks the aspect's design declares a pass is made of (``AspectDesign.pass_checks``); empty
-        holds every check.
+    :param standard: What the aspect holds a trial to.
     :return: The trial's reading.
     """
-    standard = PassStandard(threshold=rubric_threshold, catalog=catalog, pass_checks=pass_checks)
     verdict = trial_verdict(result, standard)
-    outside = [check for check in failed_checks(result, catalog) if not standard.holds(check.measure)]
+    outside = [check for check in failed_checks(result, standard.catalog) if not standard.holds(check.measure)]
     return TrialReading(
         state=verdict.state,
         cause=verdict.cause,
@@ -440,7 +431,9 @@ def read_trial(
         # Said of a passed trial alone: one its candidate failed counts against it, graded or not.
         no_criterion=verdict.state == "passed" and verdict.no_criterion,
         outside_checks=_trial_checks(outside),
-        every_check=trial_verdict(result, replace(standard, pass_checks=frozenset())).state if pass_checks else None,
+        every_check=(
+            trial_verdict(result, replace(standard, pass_checks=frozenset())).state if standard.pass_checks else None
+        ),
     )
 
 
@@ -468,9 +461,7 @@ def trials_and_census(
     arm_order: Sequence[str],
     strata: Mapping[str, str | None],
     criteria: Mapping[str, str],
-    rubric_threshold: int,
-    catalog: Mapping[str, MetricDescriptor],
-    pass_checks: frozenset[str],
+    standard: PassStandard,
     load_judge_evidence: Callable[[Sequence[str]], Mapping[str, JudgeEvidence]],
     load_results: Callable[[Sequence[str]], Sequence[EvalResult]],
     rubric_scales: Mapping[str, Mapping[str, RubricScale]],
@@ -491,9 +482,7 @@ def trials_and_census(
         (:attr:`~threetears.evals.analysis.bundle.schema.TrialRow.case_place`), and whether they differ is
         ``case_lists_differ``. Empty carries no place.
     :param criteria: Each judged dimension's rubric criterion as the judge was asked it, by dimension name.
-    :param rubric_threshold: The 1–5 level a judged dimension must reach to pass.
-    :param catalog: The bundle's measure catalog.
-    :param pass_checks: The checks the aspect's design declares a pass is made of; empty holds every check.
+    :param standard: What the aspect holds a trial to.
     :param load_judge_evidence: Reads what each named result's judge was handed, by result id, omitting a result with
         none. Called once, with every kept result that records a trace (``EvalResult.has_trace``), so the trials cost
         one read however many are kept; not called when none does.
@@ -508,10 +497,7 @@ def trials_and_census(
         results under the same declared pass, never counted again here.
     :raises ConflictError: A kept trial's result was no longer stored when it was read whole (409).
     """
-    readings = {
-        result.id: read_trial(result, rubric_threshold=rubric_threshold, catalog=catalog, pass_checks=pass_checks)
-        for result in results
-    }
+    readings = {result.id: read_trial(result, standard) for result in results}
     position = {variant: index for index, variant in enumerate(arm_order)}
     arms = sorted({result.variant_key for result in results}, key=lambda key: (position.get(key, len(position)), key))
     by_arm = {arm: [result for result in results if result.variant_key == arm] for arm in arms}
