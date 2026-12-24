@@ -84,6 +84,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
 - A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
 - An arm with no graded trial prints no pass rate and no change, where it printed 100%.
+- A pass-rate bar that lost trials could turn leads the page with that, and a caveat on lost trials says what to do by what
+  lost them. A proposed bar on a score or a share is set from the narrower t interval, so it catches a real fall.
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
   were shared and asked for far more (1,173 where 376 would do).
 - A campaign with no control: page one says how big a gap its cases could miss and how far an arm run twice read apart, as
