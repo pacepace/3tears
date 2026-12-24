@@ -44,7 +44,13 @@ from threetears.core.backends.git.repo import (
 )
 from threetears.core.backends.git.repos import GitRepos, RoutedGitStore
 from threetears.core.backends.git.store import GitDurableStore
-from threetears.core.backends.git.tail import OpLogLike, OpLogTail, PendingTail, committed_seq_from
+from threetears.core.backends.git.tail import (
+    OpLogLike,
+    OpLogTail,
+    PendingTail,
+    PushedTail,
+    committed_seq_from,
+)
 
 __all__ = [
     "AdvancedListener",
@@ -78,6 +84,7 @@ __all__ = [
     "OpLogTail",
     "PendingTail",
     "PendingWrite",
+    "PushedTail",
     "RepoAdvanced",
     "RepoStatus",
     "RoutedGitStore",

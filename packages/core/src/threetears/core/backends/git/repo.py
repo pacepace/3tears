@@ -69,7 +69,7 @@ from threetears.core.backends.git.errors import (
 )
 from threetears.core.backends.git.git import Author, CommitEntry, FileChange, Git, GitError
 from threetears.core.backends.git.layout import FormatMigration, FormatVersioned, Layout, locate
-from threetears.core.backends.git.tail import PendingTail
+from threetears.core.backends.git.tail import PendingTail, PushedTail
 from threetears.core.backends.git.wire import (
     ForwardedRequest,
     decode_read,
@@ -2505,7 +2505,8 @@ class GitRepo:
 
         A refusal (origin has commits this branch lacks) is checked once against a fresh fetch: when
         origin turns out to be behind after all, the push is tried again. Otherwise pushing stops
-        until someone pushes explicitly, and commits carry on locally.
+        until someone pushes explicitly, and commits carry on locally. A push origin took is announced, and
+        each pending tail whose folder it carried a commit for is told (:meth:`_tell_tails_pushed`).
 
         :param explicit: a person asked for it, so a stop from an earlier refusal does not apply
         :ptype explicit: bool
@@ -2518,6 +2519,7 @@ class GitRepo:
         head = await asyncio.to_thread(self.git.head)
         if head is None:
             return False
+        origin_had = await asyncio.to_thread(self.git.rev_parse, f"origin/{branch}")
         try:
             await asyncio.to_thread(self.git.push, branch)
         except GitError as first:
@@ -2533,7 +2535,46 @@ class GitRepo:
         self._last_push_at = datetime.now(UTC)
         if self._nats is not None:
             await publish_advanced(self._nats, RepoAdvanced(key=self.config.key, branch=branch, head=head))
+        await self._tell_tails_pushed(origin_had, head)
         return True
+
+    async def _tell_tails_pushed(self, origin_had: str | None, head: str) -> None:
+        """after origin took ``head``: tell each tail whose folder the push carried a commit for
+        (:class:`~threetears.core.backends.git.tail.PushedTail`), so it can let go of what no reader needs again.
+        Call under the lock, only after a push that succeeded: a tail trims its log to the newest trailer under its
+        folder, and before origin has that commit a clone taking over would read an older one.
+
+        A tail that fails is logged and left: the push and the commit stand, and the next push tells it again.
+
+        :param origin_had: what origin's branch was, as last fetched, before the push; ``None`` when it had none
+        :ptype origin_had: str | None
+        :param head: the commit origin took
+        :ptype head: str
+        :return: None
+        :rtype: None
+        """
+        told = [(scope, tail) for scope, tail in self._tails.items() if isinstance(tail, PushedTail)]
+        if not told or origin_had == head:
+            return
+        try:
+            paths = [change.path for change in await asyncio.to_thread(self.git.changed, origin_had, head)]
+        except GitError as exc:
+            log.warning(
+                "git_store.tail.trim_failed: the pushed commits' paths could not be read; no op-log was trimmed",
+                extra={"extra_data": {**self._log, "error": str(exc)}},
+            )
+            return
+        for scope, tail in told:
+            if not any(_covers(scope, path) for path in paths):
+                continue
+            try:
+                await tail.pushed(self)
+            except (GitStoreError, GitError, OpLogError) as exc:
+                log.warning(
+                    "git_store.tail.trim_failed: a folder's op-log was not trimmed after the push; the next push "
+                    "tries again",
+                    extra={"extra_data": {**self._log, "scope": scope, "error": f"{type(exc).__name__}: {exc}"}},
+                )
 
     async def _origin_is_behind(self, error: GitError) -> bool:
         """after a failed push: whether origin is only behind, so a second push is worth it.

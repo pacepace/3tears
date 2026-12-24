@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### git-store: a folder's op-log is trimmed once origin has the commit its newest trailer is on
+
+**Fixed:** nothing trimmed a git-store op-log. `OpLog`'s stream sets no `max_age`, `max_msgs` or `max_bytes`, and
+nothing purged it, so every folder's stream grew in broker memory until a restart wiped it. Now, after each push
+origin takes, `GitRepo` tells every pending tail whose folder the push carried a commit for (new protocol
+`PushedTail`, `pushed(repo)`), and `OpLogTail.pushed` drops the logged ops below the one the newest trailer under the
+folder names, keeping that op, through the new `OpLog.trim(keep_from=N)` (a JetStream purge up to, not including,
+`N`: `first_seq` becomes `N`, `last_seq` and the numbering stay). Nothing is trimmed for a push that failed, for a
+folder whose newest trailer is stale, at 0 or absent, or before origin has the commit, so a process taking the
+repository over from origin still reads back the op its trailer names. A trim that fails is logged at WARNING
+(`git_store.tail.trim_failed`, naming the folder) and the commit and the push stand; the next push trims again.
+`OpLogTail` trims only a log with a `trim(keep_from=)` method, so an `OpLogLike` without one keeps every op, as
+before.
+
+**Consumers:** nothing to change. A repository with no origin, or `push="never"` and no explicit push, never trims.
+A stream trimmed this way refuses a replay from below its first op (`OpLogError`, "purged or trimmed") as before, so
+a writer whose own clone could not catch up with origin on takeover (a failed fetch) now raises there instead of
+replaying already-pushed ops onto an older HEAD.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

@@ -34,6 +34,8 @@ design notes
   (``[r async for r in oplog.replay(...)]``) returns rather than hanging
   on a live subscription. A ``from_seq`` past the end yields nothing. A replay that
   cannot reach that head raises :class:`OpLogError` rather than ending as if it had.
+- **Nothing ages out.** The stream sets no ``max_age``, ``max_msgs`` or ``max_bytes``: an op leaves only
+  when its owner says no reader needs it again (:meth:`trim`), never because it is old.
 - Stream names cannot contain dots; the ``(repo, branch)`` segments are
   sanitized (``.`` -> ``-``) and namespace-prefixed, mirroring
   :func:`threetears.nats.subjects.sanitize_subject_segment`.
@@ -461,6 +463,42 @@ class OpLog:
         except _BOUNDED_CALL_FAILURES as exc:  # re-raised as the typed OpLogError
             raise OpLogError(f"op-log last_seq failed (stream_info): stream={self._stream}: {exc!r}") from exc
         return int(info.state.last_seq)
+
+    # ------------------------------------------------------------------
+    # trim (drop what no reader needs again)
+    # ------------------------------------------------------------------
+
+    async def trim(self, *, keep_from: int) -> None:
+        """drop every op below ``keep_from``; ``keep_from`` and every op after it stay.
+
+        One JetStream purge up to, not including, ``keep_from``: the stream's ``first_seq`` becomes ``keep_from``
+        and its ``last_seq`` does not move, so an append's expected-last-sequence is unchanged and the numbering
+        carries on. A :meth:`replay` from below ``keep_from`` is refused after it (:class:`OpLogError`, "purged or
+        trimmed"). Trimming to a sequence the stream has already dropped past changes nothing.
+
+        The caller decides what no reader needs again: a ``keep_from`` past the head (``last_seq + 1`` or more)
+        empties the stream.
+
+        :param keep_from: the first sequence to keep (1-based); 1 keeps everything
+        :ptype keep_from: int
+        :return: None
+        :rtype: None
+        :raises ValueError: if keep_from < 1
+        :raises OpLogError: on transport / purge failure
+        """
+        if keep_from < 1:
+            # nats-py sends no ``seq`` for 0, and a purge without one drops the whole stream
+            raise ValueError(f"keep_from must be >= 1, got {keep_from}")
+        js = self._client.jetstream_context()
+        try:
+            # bounded for the reason last_seq gives: it runs on a live path (after a push, under the caller's lock)
+            await run_bounded(
+                lambda: js.purge_stream(self._stream, seq=keep_from),
+                timeout=DEFAULT_JETSTREAM_PUBLISH_TIMEOUT.total_seconds(),
+                what=f"op-log purge on {self._stream}",
+            )
+        except _BOUNDED_CALL_FAILURES as exc:  # re-raised as the typed OpLogError
+            raise OpLogError(f"op-log trim failed: stream={self._stream} keep_from={keep_from}: {exc!r}") from exc
 
     # ------------------------------------------------------------------
     # replay (ordered, terminating)

@@ -962,3 +962,171 @@ async def test_a_cancelled_commit_finishes_before_the_cancel_gets_out(make_repo:
     assert repo.git.show("HEAD", "a.md") == b"a\n"
     assert repo.git.dirty() == []
     assert not repo.git.git_path("git-store/inflight.json").exists()
+
+
+# trimming the op-log once origin has the commit
+
+
+class TrimmingLog(MemoryLog):
+    """a log that trims as a JetStream stream purged up to a sequence does: the numbering is kept, and a replay
+    from below the first op it still holds is refused. ``fail`` makes every trim raise it."""
+
+    def __init__(self, *, fail: Exception | None = None) -> None:
+        super().__init__()
+        self.first_seq = 1
+        self.trims: list[int] = []
+        self.fail = fail
+
+    async def last_seq(self) -> int:
+        return self.records[-1].seq if self.records else self.first_seq - 1
+
+    async def trim(self, *, keep_from: int) -> None:
+        if keep_from < 1:
+            raise ValueError(f"keep_from must be >= 1, got {keep_from}")
+        self.trims.append(keep_from)
+        if self.fail is not None:
+            raise self.fail
+        self.records = [record for record in self.records if record.seq >= keep_from]
+        self.first_seq = max(self.first_seq, keep_from)
+
+    async def replay(self, from_seq: int) -> AsyncIterator[OpRecord]:
+        if from_seq <= await self.last_seq() and from_seq < self.first_seq:
+            raise OpLogError(f"op-log replay cannot start at {from_seq}: purged or trimmed")
+        async for record in super().replay(from_seq):
+            yield record
+
+
+def held(log: MemoryLog) -> list[int]:
+    return [record.seq for record in log.records]
+
+
+async def test_a_pushed_commit_trims_the_log_to_the_op_its_trailer_names(
+    make_repo: Any, git_cli: Any, layout: Any, origin: Path
+) -> None:
+    """Flips if a push leaves every op in the log (it grows until the broker restarts), or trims the op the newest
+    trailer names: the committed-through check reads that op back, here and in the process that takes over."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin))
+    log = TrimmingLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    for n in range(3):
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"a{n}"), op_id=f"a{n}")
+    result = await repo.commit_intent("stories/one", "edit")
+    assert result.pushed and committed_seq_from(last_message(repo)) == 3
+    assert held(log) == [3]  # op 3 stays: the trailer names it
+    assert await one.committed_through(repo) == 3
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="saved"), op_id="b")  # seq 4, never committed
+    await repo.aclose()
+    again = GitRepo(repo.config, layout, nats=None)
+    taking = tail(log)
+    await again.add_tail(taking)
+    await again.open()  # the takeover reads trailer 3 and replays op 4
+    try:
+        scene = again.config.work_tree / "stories/one/scene.md"
+        assert scene.read_text() == "start\na0\na1\na2\nsaved\n"
+        assert again.pending_paths() == {"stories/one/scene.md"}
+        made = await again.commit_intent("stories/one", "edit")
+        assert made.pushed and committed_seq_from(last_message(again)) == 4
+        assert held(log) == [4]
+        assert again.git.show("HEAD", "stories/one/scene.md") == b"start\na0\na1\na2\nsaved\n"
+    finally:
+        await again.aclose()
+
+
+async def test_a_push_that_fails_trims_nothing_and_the_next_one_does(
+    make_repo: Any, git_cli: Any, origin: Path
+) -> None:
+    """Flips if the log is trimmed for a commit origin never took: a clone taking over from origin would read the
+    older trailer there, whose op the log no longer holds, and every saved edit would be refused."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin))
+    log = TrimmingLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    for n in range(2):
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"a{n}"), op_id=f"a{n}")
+    gone = origin.rename(origin.with_name("gone.git"))
+    result = await repo.commit_intent("stories/one", "edit")
+    assert result.sha is not None and not result.pushed
+    assert held(log) == [1, 2] and log.trims == []
+
+    gone.rename(origin)
+    assert await repo.push()
+    assert held(log) == [2]
+
+
+async def test_a_stale_trailer_trims_nothing(make_repo: Any, git_cli: Any, origin: Path) -> None:
+    """Flips if a push trims to the number a stale trailer names: that trailer was written with a log since made
+    again, so op 1 of this log is a saved edit no commit has, and trimming to 2 would lose it."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin), push="never")
+    old = tail(MemoryLog())
+    await repo.add_tail(old)
+    for n in range(2):
+        await old.save(repo, payload=op("stories/one/scene.md", add=f"old{n}"), op_id=f"old{n}")
+    await repo.commit_intent("stories/one", "edit")  # Op-Seq: 2, not pushed
+    repo.remove_tail("stories/one")
+
+    fresh = TrimmingLog()  # the stream was made again; its ops 1..3 are saved, never committed
+    again = tail(fresh)
+    await repo.add_tail(again)
+    for n in range(3):
+        await again.save(repo, payload=op("stories/one/scene.md", add=f"new{n}"), op_id=f"new{n}")
+    assert await again.committed_through(repo) == 0
+
+    assert await repo.push()
+    assert held(fresh) == [1, 2, 3] and fresh.trims == []
+
+
+async def test_a_folder_with_no_trailer_trims_nothing(make_repo: Any, git_cli: Any, origin: Path) -> None:
+    """Flips if a push of a commit under the folder that carries no trailer (a hand commit) trims the log: nothing
+    of it is in git."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin), push="never")  # the hand commit: no trailer
+    log = TrimmingLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    for n in range(2):
+        await one.save(repo, payload=op("stories/one/scene.md", add=f"a{n}"), op_id=f"a{n}")
+
+    assert await repo.push()
+    assert held(log) == [1, 2] and log.trims == []
+
+
+async def test_a_trim_that_fails_is_logged_and_the_commit_and_push_stand(
+    make_repo: Any, git_cli: Any, origin: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a log refusing the trim fails the commit or the push (both already happened) or goes unlogged."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin))
+    log = TrimmingLog(fail=OpLogError("op-log trim failed: broker gone"))
+    one = tail(log)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await one.save(repo, payload=op("stories/one/scene.md", add="b"), op_id="b")
+
+    with caplog.at_level(logging.WARNING, logger="threetears.core.backends.git.repo"):
+        result = await repo.commit_intent("stories/one", "edit")
+
+    assert result.sha is not None and result.pushed
+    assert git_cli(origin, "rev-parse", "main").strip() == result.sha
+    assert log.trims == [2] and held(log) == [1, 2]
+    failed = [record for record in caplog.records if "git_store.tail.trim_failed" in record.getMessage()]
+    assert [record.extra_data["scope"] for record in failed] == ["stories/one"]  # type: ignore[attr-defined]
+    assert "OpLogError" in failed[0].extra_data["error"]  # type: ignore[attr-defined]
+
+
+async def test_only_the_folders_a_push_carried_a_commit_for_are_trimmed(
+    make_repo: Any, git_cli: Any, origin: Path
+) -> None:
+    """Flips if every folder's log is read and trimmed on every push, whatever it carried: one folder's commit
+    would cost a read of every other folder's log."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin))
+    first, second = TrimmingLog(), TrimmingLog()
+    one, two = tail(first, "stories/one"), tail(second, "stories/two")
+    await repo.add_tail(one)
+    await repo.add_tail(two)
+    await two.save(repo, payload=op("stories/two/scene.md", add="b"), op_id="b")
+    await repo.commit_intent("stories/two", "edit")
+    assert second.trims == [1]
+
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+    assert first.trims == [1] and second.trims == [1]
