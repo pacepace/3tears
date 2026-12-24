@@ -452,7 +452,9 @@ A test belongs in `loop_timing` when its verdict rests on this host's time: a `H
 `best_tree_cpu_interleaved()` on a real clock, a loop-lateness baseline by `bare_loop_lateness_beside()`, or a hand-timed
 ratio or budget. A CPU clock skips the time a process waits for a core, yet the pool's oversubscribed runners stretched the CPU
 of the same work 1.4-3x (2026-11-26). Each of those helpers refuses to start in a test not marked `loop_timing`
-(`tests/timing_suite.py`). A test that times itself on a bare `time.perf_counter()` or `time.monotonic()` is held to it
+(`tests/timing_suite.py`). A hold of a few milliseconds bound by `cpu_gaps_while()` is taken through
+`own_hold()` (`packages/core/tests/own_hold_support.py`): the host's own time charged to one window's gap is not the
+code's, and a hold the code makes is in every window of the same work. A test that times itself on a bare `time.perf_counter()` or `time.monotonic()` is held to it
 by reading its source (`tests/speed_budgets.py`): unmarked, it fails when it asserts a measured time under a multiple
 of another (`large < 2 * small`) or under a budget below a second. A seconds-scale hang cap (`< 2.0` on a timeout path),
 a lower bound and a poll loop's deadline are left alone. Counting the work in place of timing it is right only

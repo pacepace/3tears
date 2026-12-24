@@ -47,9 +47,10 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.testing.kv import FakeNatsClient
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while
 
 from packages.core.tests.optional_support import present
+from packages.core.tests.own_hold_support import own_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -377,7 +378,8 @@ class TestTheLoopRunsWhileARealSizeRefillIsRead:
         # longer than a GIL switch interval, 5 ms. Held is counted in CPU, the loop's turn or the thread it waited on
         # (cpu_gaps_while): a host's load lengthens the wall time of a gap, never what the process spent in it
         bound = 0.005
-        wall, held = longest_hold(await _refill_gaps(hub, kept))
+        # the refill's own: a moment of the host's, charged to one window's gap, is not (own_hold)
+        wall, held = await own_hold(lambda: _refill_gaps(hub, kept), bound=bound)
         assert kept and all(written == _REAL for written in kept)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "

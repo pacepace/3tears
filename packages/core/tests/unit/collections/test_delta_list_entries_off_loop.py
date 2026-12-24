@@ -16,7 +16,9 @@ import pytest
 from threetears.core.collections.delta_list import delta_list_entries
 from threetears.core.collections.epoch_change import ChangedRow, EpochChange
 from threetears.core.testing.delta_lists import delta_list_entry
-from threetears.core.testing.loop_lateness import cpu_gaps_while, longest_hold
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while
+
+from packages.core.tests.own_hold_support import own_hold
 
 #: the most CPU the process may spend in one gap of a ticker on the loop while the entries are made: a GIL switch
 #: interval, as the refill's bound (test_refill_off_loop). On the loop 48,000 entries held one turn 17-20 ms here
@@ -58,13 +60,17 @@ async def test_the_entries_of_tens_of_thousands_hold_the_loop_under_a_switch_int
     async def entries() -> None:
         made.append(await delta_list_entries(1, changes))
 
-    await asyncio.to_thread(gc.collect)
-    gc.disable()
-    try:
-        wall, held = longest_hold(await cpu_gaps_while(entries))
-    finally:
-        gc.enable()
-    assert len(made[0]) == len(changes)
+    async def window() -> list[Gap]:
+        await asyncio.to_thread(gc.collect)
+        gc.disable()
+        try:
+            return await cpu_gaps_while(entries)
+        finally:
+            gc.enable()
+
+    # the entries' own: a moment of the host's, charged to one window's gap, is not (own_hold)
+    wall, held = await own_hold(window, bound=_HOLD_BOUND)
+    assert [len(entry) for entry in made] == [len(changes)] * len(made)
     assert held < _HOLD_BOUND, (
         f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
         f"{len(changes):,} list entries were made"

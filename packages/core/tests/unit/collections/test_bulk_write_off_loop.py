@@ -48,7 +48,9 @@ from threetears.core.collections.schema_backed import (
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.entities.base import BaseEntity
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
-from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, longest_hold, turn_holds
+from threetears.core.testing.loop_lateness import Gap, cpu_gaps_while, turn_holds
+
+from packages.core.tests.own_hold_support import own_hold
 
 #: the 11-03 state that held the loop: 33,786 rows
 _REAL = 33_786
@@ -658,7 +660,8 @@ class TestAListenerHearsEveryKeyOnTheLoop:
 @pytest.mark.loop_timing
 class TestTheLoopRunsWhileARealSizeWriteIsSaved:
     """Each hold is counted in CPU, the loop's own turn or the thread it waited on (``cpu_gaps_while``): a host's load
-    lengthens the wall time of a gap, never what the process spent in it."""
+    lengthens the wall time of a gap, never what the process spent in it. And each is the write's own, in every window
+    of the same write (``own_hold``): a moment of the host's, charged to one window's gap, is not."""
 
     @pytest.mark.parametrize("how", ["save_arrow", "save_rows"])
     async def test_a_ticker_is_never_held_while_33786_rows_are_written(self, how: str) -> None:
@@ -679,7 +682,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
             else:
                 await collection.save_rows(rows, conn=conn)
 
-        wall, held = longest_hold(await _written(save, door=how == "save_arrow"))
+        wall, held = await own_hold(lambda: _written(save, door=how == "save_arrow"), bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} rows were written with {how} (the per-row steps take {one_pass * 1000:.1f} ms of CPU here)"
@@ -696,7 +699,7 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        wall, held = longest_hold(await _written(delete, door=False))
+        wall, held = await own_hold(lambda: _written(delete, door=False), bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} keys were deleted (the per-key steps take {one_pass * 1000:.1f} ms of CPU here)"
@@ -709,17 +712,19 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         # the old write called the listeners a key at a time on the loop, every key in one stretch, as the write
         # evicted it and again as the commit settled it; 5 ms at the least, a GIL switch interval
         bound = max(0.005, one_pass / 2)
-        holders = tuple(_Holder() for _ in range(_HOLDERS))
 
         async def save(collection: Any, conn: Any) -> None:
             await collection.save_arrow(table, conn=conn)
 
-        wall, held = longest_hold(
-            await _written(save, door=True, listeners=tuple(holder.changed for holder in holders))
-        )
-        for holder in holders:
-            await holder.settled()
-            assert holder.heard >= 2 * _REAL, "a holder did not hear every key as written and as settled"
+        async def heard() -> list[Gap]:
+            holders = tuple(_Holder() for _ in range(_HOLDERS))
+            gaps = await _written(save, door=True, listeners=tuple(holder.changed for holder in holders))
+            for holder in holders:
+                await holder.settled()
+                assert holder.heard >= 2 * _REAL, "a holder did not hear every key as written and as settled"
+            return gaps
+
+        wall, held = await own_hold(heard, bound=bound)
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while a "
             f"listened collection wrote {_REAL:,} rows (hearing the keys takes {one_pass * 1000:.1f} ms of CPU here)"
@@ -742,7 +747,9 @@ class TestTheLoopRunsWhileARealSizeWriteIsSaved:
         async def delete(collection: Any, conn: Any) -> None:
             await collection.delete_rows(keys, conn=conn)
 
-        wall, held = longest_hold(await _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept))
+        wall, held = await own_hold(
+            lambda: _written(delete, door=False, hub=_ReturningHub(replies), kind=_Kept), bound=bound
+        )
         assert held < bound, (
             f"the process spent {held * 1000:.1f} ms of CPU with the loop held ({wall * 1000:.1f} ms of wall) while "
             f"{_REAL:,} keys were deleted returning their rows (the per-row steps take {one_pass * 1000:.1f} ms of CPU "
