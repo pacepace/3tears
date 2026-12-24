@@ -6,6 +6,46 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### core: a load runs its transaction again when YugabyteDB refuses its touch with a conflict
+
+**Fixed:** a load on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
+(`SchemaBackedCollection.load_files(replaces=...)`), stopped at the first `asyncpg.SerializationError` YugabyteDB
+answered. Every writer of a scope locks that scope's row just before its COMMIT, each commit wakes the waiters to a
+conflict, and a session that loses the database's own 60 re-runs is refused with one it asks its client to retry: 1 to
+5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such transaction is now run
+again whole, five times at most, 0.1 s before the second. PostgreSQL refuses none of these.
+
+**Consumers:** nothing to change for loads. A `CallerTransaction` cannot run its caller's body again, so it still
+raises the refusal; a caller whose body is safe to run again wraps the block in
+`threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+
+### core: the unusable-index repair runs a statement again on YugabyteDB's schema version mismatch
+
+**Fixed:** `rebuild_unusable_indexes`, which every migrate run calls, raised the serialization conflict YugabyteDB
+answers a statement right after a failed index build ("schema version mismatch for table ...: expected 3, got 2",
+SQLSTATE 40001), so the migrate run failed. Its duplicate check, and each index's drop and build, are run again on it,
+six times at most over 3.1 s. Any other error is still raised at once.
+
+**Consumers:** nothing to change.
+
+### core: a page of composite keys, and a keep record's rows, no longer hold the event loop
+
+**Fixed:** a keyed read bound in Arrow made a page of 100 to 10,000 keys of several columns distinct on the caller's
+event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
+millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
+
+**Consumers:** nothing to change.
+
+### core: the event-loop stall guard works under a pinned wall clock
+
+**Fixed:** `threetears.core.testing.loop_stall` placed each stall in its test by `time.time()`. A suite whose wall
+clock is pinned (`[suites.<name>.pin]` in `.testament.toml`) read every stall as weeks older than its test and dropped
+it, so the guard failed nothing; stalls are now placed by the monotonic clock. An outermost import that raised is no
+longer charged with the modules it had loaded before it raised, which stay loaded (#1557).
+
+**Consumers:** a suite that loads the guard and pins its clock starts judging stalls again, and may show one that was
+hidden.
+
 ## v0.101.0 -- 2026-12-21
 
 ### backup: no dump or restore tool is started with a password on its command line
