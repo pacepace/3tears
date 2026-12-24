@@ -47,6 +47,9 @@ from threetears.evals.analysis.stats import (
     exact_decimal,
     GUARDRAIL_HELD_NEEDS_RANGE,
     guardrail_decision,
+    guardrail_whichever_way,
+    ReadingCounts,
+    unread_samples,
     holm_adjust,
     interval_clears,
     interval_permits_separation,
@@ -531,43 +534,6 @@ def reading_range(
     return next((judged.value_range for judged in measures_judged if judged.name == name), None)
 
 
-class ReadingCounts(NamedTuple):
-    """One cell's trials per case on one reading, as counts: what the reading's per-case values are with its unread trials
-    left out, and with each of them at an end of its scale.
-
-    An unread trial is one the arm answered, that the reading applies to and that holds none of it: on the pass, one
-    whose pass is unknown (:class:`~threetears.evals.analysis.bundle.schema.UnknownPasses`); on any other reading,
-    :func:`~threetears.evals.analysis.bundle.cell_reads.unread_by_case`'s.
-
-    :ivar graded: What each case's read trials add up to (on a pass or a check, how many held it), and how many they are.
-    :ivar unknown: Each case's unread trials, for the cases with one.
-    :ivar ran: Every trial the cell ran.
-    :ivar ends: What an unread trial counts as at the reading's worst and at its best (:func:`unread_ends`).
-    """
-
-    graded: dict[str, tuple[float, int]]
-    unknown: dict[str, int]
-    ran: int
-    ends: tuple[float, float] = (0.0, 1.0)
-
-    def shares(self, *, unknown: bool | None = None) -> dict[str, float]:
-        """Each case's value: over its read trials, or with every unread trial counted at the reading's best (True) or
-        at its worst (False), when a case holding only those has a value too."""
-        if unknown is None:
-            return {case: total / read for case, (total, read) in self.graded.items()}
-        end = self.ends[1] if unknown else self.ends[0]
-        found = {}
-        for case in sorted({*self.graded, *self.unknown}):
-            total, read = self.graded.get(case, (0, 0))
-            unread = self.unknown.get(case, 0)
-            found[case] = (total + unread * end if unread else total) / (read + unread)
-        return found
-
-    def trials(self, case: str) -> int:
-        """A case's trials the reading applies to, read and unread."""
-        return self.graded.get(case, (0, 0))[1] + self.unknown.get(case, 0)
-
-
 def unread_ends(
     reading: tuple[ComparisonReading, str],
     catalog: Mapping[str, MetricDescriptor],
@@ -597,10 +563,10 @@ def unread_ends(
 def unknown_passes_of(control: ReadingCounts, contrast: ReadingCounts) -> UnknownPasses | None:
     """The unread trials of a contrast, and its samples with every one of them at each end; None where there is none
     among the trials the two samples read."""
-    worst_a, worst_b, paired = contrast_samples(control.shares(unknown=True), contrast.shares(unknown=False))
-    best_a, best_b, _ = contrast_samples(control.shares(unknown=False), contrast.shares(unknown=True))
-    if (worst_a, worst_b) == (best_a, best_b):
+    ends = unread_samples(control, contrast)
+    if ends is None:
         return None
+    (worst_a, worst_b, paired), (best_a, best_b, _) = ends
     cases_a, cases_b, _ = contrast_cases(control.shares(unknown=True), contrast.shares(unknown=True))
     return UnknownPasses(
         control=sum(control.unknown.values()),
@@ -3485,10 +3451,8 @@ def _guardrail_check(
     a held the tighter interval does not clear is undecided, and the check carries that interval. A breach still warns
     at the nominal level at every look.
 
-    **Where some trials were not read on it** (``counts``), it is decided three times: over the trials read, with every
-    unread one of the arm at the reading's worst and of the control at its best, and the reverse. It is held, or
-    breached, only where all three say so, and its interval covers all three: an arm whose judge could not tell on its
-    unsafe answers holds nothing by the safe ones alone.
+    **Where some trials were not read on it** (``counts``), it is held, or breached, only whichever way they went
+    (:func:`~threetears.evals.analysis.stats.guardrail_whichever_way`).
 
     The samples are the ones a comparison on the same reading would read (:func:`_test_samples`), so a
     guardrail and a comparison never disagree about which cases were compared. An undecided check says
@@ -3498,22 +3462,11 @@ def _guardrail_check(
     """
     (control_key, control_values), (contrast_key, contrast_values) = control, contrast
     a, b, paired = _test_samples(control_values, contrast_values)
-    graded = verdict = _guardrail_decided(guardrail, (a, b, paired), looks)
     ours, theirs = counts
     unread = None if ours is None or theirs is None else unknown_passes_of(ours, theirs)
-    if unread is not None and graded.interval is not None:
-        each = [
-            graded,
-            *(
-                _guardrail_decided(guardrail, (*samples, unread.paired), looks)
-                for samples in (unread.at_worst, unread.at_best)
-            ),
-        ]
-        agreed = len({one.decision for one in each}) == 1
-        verdict = graded._replace(
-            decision=graded.decision if agreed else "undecided",
-            interval=covering_interval([one.interval for one in each]),
-        )
+    verdict, held_open = guardrail_whichever_way(
+        lambda samples: _guardrail_decided(guardrail, samples, looks), (a, b, paired), counts
+    )
     mean_a = sum(a) / len(a) if a else None
     mean_b = sum(b) / len(b) if b else None
     margin = guardrail.margin or 0.0
@@ -3532,7 +3485,7 @@ def _guardrail_check(
             reason = "fewer than two cases carry it on a side, so no interval on the difference exists"
         elif verdict.refusal is not None:
             reason = verdict.refusal
-        elif unread is not None and graded.decision != "undecided":
+        elif held_open and unread is not None:
             reason = unknown_passes_said(
                 "the control",
                 "the arm",
@@ -3602,7 +3555,6 @@ __all__ = [
     "REREAD_SENTENCE",
     "PlanningReading",
     "IdenticalArmsReadings",
-    "ReadingCounts",
     "gap_way",
     "unread_ends",
     "unknown_passes_of",

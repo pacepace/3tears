@@ -118,7 +118,7 @@ def _version(cases: int, rate: float, *, seed: int, untold: float = 0.0) -> Call
     said = [_RIGHT if right else _UNTOLD if drawn.random() < untold else _WRONG for right in held]
 
     async def answer(case: dict[str, Any]) -> str:
-        return said[case["n"]]
+        return said[int(case["n"])]
 
     return answer
 

@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
-from threetears.evals.analysis.bundle.comparisons import ReadingCounts, gap_way, unknown_passes_of
+from threetears.evals.analysis.bundle.comparisons import gap_way, unknown_passes_of
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
@@ -25,7 +25,7 @@ from threetears.evals.analysis.bundle.schema import (
 )
 from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range
 from threetears.evals.kernel.numbers import round_half_even
-from threetears.evals.analysis.stats import contrast_cases, covering_interval
+from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, covering_interval
 
 __all__ = [
     "Observations",
