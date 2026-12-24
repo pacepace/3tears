@@ -810,6 +810,9 @@ def _plan_lines(
             # prose-canary: allow — UnkeptPlan.why is a Literal code decides (past, uncounted, sized), not a model's
             and (unkept.why != "sized" or comparison.interval_basis in unkept.tests)
         ]
+        if not named:
+            # No comparison of the family draws an interval, so there is no level to state.
+            continue
         # The joint level, or a family of one's: under a plan its 1 − α, never its interval's level at each look.
         joint = family.family_size > 1 or family.look_alpha is None
         level = _joint_text(family, forms) if joint else _level_text(1 - family.alpha, forms)
@@ -906,9 +909,8 @@ def contrast_verdicts(
     outcome is the test's, and the words state no difference, as a rate on so few cases states none. ``arm_labels``
     name the arms as :func:`build_code_only_report` does; ``forms`` are the aspect page's
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.of_bundle`), which state each margin the words name.
-    ``exploratory`` reads the aspect's exploratory family beside its declared primary readings
-    (``MultipleComparisons.exploratory``) instead, for the page's exploratory table alone: no verdict line, first
-    screen or call reads a lead.
+    ``exploratory`` reads the aspect's leads (``MultipleComparisons.exploratory``) instead, for the page's exploratory
+    table alone: no verdict line, first screen or call reads a lead.
 
     A contrast against an arm that answered nothing is ``untested`` in the bundle, whose reason names the side
     (``the arm``); its verdict names the arm as the page does (:func:`_nothing_graded_why`). Its runner's raises are
@@ -1354,9 +1356,8 @@ def _comparison_blocks(
     methods count it. The level the intervals hold at is said once, in the column's header, where every shown row
     holds at one level; where families differ, each cell says its own.
 
-    Where the aspect's design declares its primary readings, the leads (``MultipleComparisons.exploratory``, typed in
-    ``leads_read`` by :func:`contrast_verdicts`) follow in a table of their own, titled as exploratory, with their own
-    level and their family's disclosure: they are corrected apart from the decision and decide nothing.
+    The leads (``MultipleComparisons.exploratory``, typed in ``leads_read`` by :func:`contrast_verdicts`) follow in a
+    table of their own, titled as exploratory, with their own level and their disclosure: they decide nothing.
     """
     comparisons = bundle.multiple_comparisons
     if not comparisons.families:
@@ -1652,7 +1653,7 @@ def _contrasts_tables(
     exploratory: bool = False,
 ) -> list[ReportBlock]:
     """The contrasts table over ``laid``'s rows and its statistics folded beneath it; ``exploratory`` titles them as
-    an aspect's leads, beside its declared primary readings, under names of their own."""
+    an aspect's leads, under names of their own."""
     shown, statistics, levels = laid.shown, laid.statistics, laid.levels
     control = _control_key(bundle)
     guaranteed = [
@@ -1746,7 +1747,7 @@ def contrast_rows(
     arm_labels: Mapping[str, str] | None = None,
 ) -> list[dict[str, CellValue]]:
     """Every contrast the bundle's deciding families tested against the control, one row each, in
-    :func:`contrast_verdicts`' order: never a lead beside declared primary readings (``MultipleComparisons.exploratory``).
+    :func:`contrast_verdicts`' order: never a lead (``MultipleComparisons.exploratory``).
 
     The page shows only the contrasts that can resolve; a program reads them all here. A contrast with a side under
     the case floor states no change, interval, effect size or p: on so few cases a rate states none. Nor does one the

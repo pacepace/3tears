@@ -48,7 +48,7 @@ from threetears.evals.kernel.declaration import (
     decision_readings,
     refuse_an_undeclarable_design,
 )
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MetricDescriptor, goal_check_measure
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MeritAxis, MetricDescriptor, goal_check_measure
 import pytest
 from pydantic import ValidationError
 
@@ -400,15 +400,18 @@ def _margin(floors: Sequence[DecisionClause]) -> float | None:
     return next((c.max_points for c in floors if isinstance(c, RateDrop) and c.reading is None), None)
 
 
-async def _assembled(comparison: Result, floors: Sequence[DecisionClause]) -> AnalysisContextBundle:
-    """``comparison``'s campaign with G2's question asked before its runs and ``floors`` on its aspect, assembled."""
+async def _assembled(
+    comparison: Result, floors: Sequence[DecisionClause], *, asks: Sequence[MeritAxis] = ()
+) -> AnalysisContextBundle:
+    """``comparison``'s campaign with G2's question asked before its runs, about ``asks`` where it names any axis, and
+    ``floors`` on its aspect, assembled."""
     storage = comparison.host.storage
     campaign = off_loop(get_campaign, storage, comparison.campaign_id, comparison.scope_id)
     campaign = redeclared(
         campaign,
         question=G2_QUESTION,
         asked_at=_ASKED_AT,
-        design={"merit_axes": []},
+        design={"merit_axes": list(asks)},
         margin=_margin(floors),
         floors=floors,
     )
@@ -426,8 +429,8 @@ async def _ruled(
 
     The floors are on the campaign before its bundle is assembled, so its family is one a floor can read: the label
     check's pass rate (compared as ``accuracy``), which is the overall pass rate case for case, the eval having one
-    label, so the family holds it once. With ``spread`` each reply's cost varies from case to case, and the family
-    holds the cost too.
+    label, so the family holds it once. With ``spread`` each reply's cost varies from case to case and the question asks
+    about cost, so the family holds the cost too.
     """
     cases = [{"text": f"queue request {index}", "label": "queued"} for index in range(len(control_passes))]
     # Each arm at one cost per reply unless ``spread``: a gap with no spread on a measure with no declared range, which
@@ -438,7 +441,7 @@ async def _ruled(
         "candidate": _passing(candidate_passes, 0.0021, 2 * spread),
     }
     comparison = await Eval(cases, arms, ["label"], k=3, name="ruled").run(store=":memory:")
-    bundle = await _assembled(comparison, floors)
+    bundle = await _assembled(comparison, floors, asks=("quality", "cost") if spread else ())
     assert bundle.design.control_arm is not None
     control = bundle.design.control_arm.variant_key
     (candidate,) = [board.variant_key for board in bundle.scoreboard if board.variant_key != control]

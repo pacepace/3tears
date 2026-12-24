@@ -27,7 +27,8 @@ no verdict (:func:`unfinished_line`, the ``unfinished`` rule): whether there is 
    (``Accuracy: the evidence leaves v2 and v1 undecided.``), then what else the evidence tells apart.
 5. **Exploratory.** ``Exploratory:`` and the same, or with no lead measure ``the evidence leaves v2 and v1 undecided
    on any reading``, never "no difference" and never "not separated", which a first-time reader took for "the same"
-   (:func:`~threetears.evals.analysis.style.left_undecided`).
+   (:func:`~threetears.evals.analysis.style.left_undecided`). Where the aspect holds leads, either line speaks for the
+   readings that decide it alone (:func:`_where_undecided`).
 
 A guardrail an arm is not shown safe on is a second sentence, what it means for the decision first: ``v2 may do worse
 than v1 on the No invented total score guardrail.``
@@ -962,17 +963,15 @@ def verdict_line(
     if said and costs_only and read:
         # A cost is never the lead on its own: what the evidence leaves undecided first, then the cost. Only where
         # some arm is read against the control: an arm never compared with it is not undecided.
-        result = f"{_undecided(bundle, arm, verdicts, ' on every reading but cost')}; " + "; ".join(said)
+        result = f"{_undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))}; " + "; ".join(said)
     elif said:
         result, undecided = "; ".join(said), False
     elif declared_question and not any(family.aspect is not None for family in bundle.multiple_comparisons.families):
         result, undecided = "The declared question is untested", False
     elif read and (leaning := _leaning_costs(bundle, verdicts)):
-        result = f"{_undecided(bundle, arm, verdicts, ' on every reading but cost')}; " + "; ".join(leaning)
+        result = f"{_undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))}; " + "; ".join(leaning)
     elif read:
-        result = _undecided(
-            bundle, arm, verdicts, " on any reading the question asks" if declared_question else " on any reading"
-        )
+        result = _undecided(bundle, arm, verdicts, _where_undecided(bundle))
     else:
         # Every arm is apart from the control: nothing was compared, so nothing is undecided either, and the line is
         # why (an arm's name is never capitalised as a sentence's opening word would be).
@@ -1252,6 +1251,26 @@ def _undecided(
         return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
     said = f"The least likely to be luck is {least.heading}: {least.words}"
     return f"the stricter test calls no difference{where}. {said}"
+
+
+def _where_undecided(bundle: AnalysisContextBundle, *, but_cost: bool = False) -> str:
+    """Which readings a line saying none tells an arm apart speaks of, every one but a cost where ``but_cost``. Where the
+    aspect holds leads, the readings that decide it alone: a lead is called nothing, however clear its gap, so a line
+    that spoke for it would deny the row that shows it."""
+    if bundle.multiple_comparisons.exploratory is not None:
+        decided = [
+            comparison
+            for family in bundle.multiple_comparisons.families
+            for comparison in family.comparisons
+            if not (but_cost and _is_cost(comparison.name, bundle))
+        ]
+        if decided and all(comparison.reading == "trial" or comparison.whole_pass for comparison in decided):
+            return " on the pass rate"
+        if not but_cost:
+            return " on any reading that decides it"
+    if but_cost:
+        return " on every reading but cost"
+    return " on any reading the question asks" if bundle.question_declared else " on any reading"
 
 
 def _left_undecided(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str:

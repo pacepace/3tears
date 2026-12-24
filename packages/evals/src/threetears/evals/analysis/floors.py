@@ -1136,9 +1136,10 @@ def _floor_contrast(
 def _contrast(
     bundle: AnalysisContextBundle, reading: str, name: str, control: str, candidate: str
 ) -> FamilyComparison | None:
-    """The contrast of ``candidate`` against ``control`` on one reading in the aspect's family, carrying the per-case
-    values a floor's interval is computed again from. None when the family tested none, or none carrying them."""
-    for family in bundle.multiple_comparisons.families:
+    """The contrast of ``candidate`` against ``control`` on one reading, among those the aspect is decided on or its
+    leads, carrying the per-case values a floor's interval is computed again from. None when neither tested it, or none
+    carries them."""
+    for family in bundle.multiple_comparisons.stated_families():
         for comparison in family.comparisons:
             if (
                 comparison.reading == reading

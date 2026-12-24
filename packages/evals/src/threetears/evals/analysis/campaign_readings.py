@@ -28,6 +28,11 @@ control across candidates**: with several candidates, one of them is shown bette
 α. Floors are read intersection-union, each at its nominal level with no correction, since a warning that fires less
 often for every floor added is no warning.
 
+**A pass rate the aspect is not decided on is a lead.** Where an aspect declared before its results that other readings
+decide it (:func:`~threetears.evals.analysis.bundle.deciding.what_decides`), its pass rate joins neither family and is
+called neither better nor worse: it keeps its change and its interval, and can still read within the margin, which is a
+claim of its own.
+
 **No worse than the margin is read as a floor is.** A row neither shown better nor shown worse reads ``within_margin``
 where the candidate's drop is shown to stay within the aspect's margin: the floor's own reading
 (:func:`~threetears.evals.analysis.floors.read_floor`) on the pass rate at the nominal level, uncorrected,
@@ -65,8 +70,14 @@ from typing import Final, Literal, Self
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, AnalysisContextBundle, ArmScoreboard
-from threetears.evals.analysis.bundle.trials import pass_count, reads_a_rate
+from threetears.evals.analysis.bundle.deciding import what_decides
+from threetears.evals.analysis.bundle.schema import (
+    FLOOR_COST_MEASURE,
+    TRIAL_PASS_NAME,
+    AnalysisContextBundle,
+    ArmScoreboard,
+)
+from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_a_rate
 from threetears.evals.analysis.cells import MEASURE_DEFINITIONS_DIMENSION, split_arms, unread_arms
 from threetears.evals.analysis.depth import Depth, Precision, precision
 from threetears.evals.analysis.kinds import CampaignKind, campaign_kind
@@ -165,7 +176,7 @@ class AspectReading(EvalDocumentModel):
     direction has its own p values and its own interval, read at the level that direction's step read it at: ``better`` is the
     gain shown (its interval wholly above zero), ``worse`` the drop past the margin shown (its interval wholly below
     minus the margin, or wholly below zero on an asked aspect with no margin: a superiority question). A row that is
-    neither reads ``within_margin`` where its interval at the nominal level, the
+    neither, or a lead (a pass rate its aspect is not decided on, which is called neither), reads ``within_margin`` where its interval at the nominal level, the
     floor's own and uncorrected, lies wholly above minus the margin (``within_interval``): the candidate is shown no
     worse than the control by more than the margin. ``unclear`` is none of these, and a page showing one shows the
     intervals, so a reader sees how far each side is from settling.
@@ -217,7 +228,7 @@ class AspectReading(EvalDocumentModel):
         description=(
             "The gain's p, unadjusted, on its family's grid: `α / k` for the largest `k` at which the gain is shown at "
             "`1 − α/k` and every looser level (its interval above zero, at the case floor, past the lost trials), 1 "
-            "where it is shown at none. None when untested."
+            "where it is shown at none. None when untested, which a pass rate its aspect is not decided on always is."
         )
     )
     gain_p_holm: float | None = Field(
@@ -872,7 +883,8 @@ class _Floors:
 
 @dataclass
 class _Row:
-    """One aspect × candidate row while it is read: its evidence, and its pass rate at each level it was read at."""
+    """One aspect × candidate row while it is read: its evidence, whether its pass rate is one of the readings its aspect
+    is decided on, and its pass rate at each level it was read at."""
 
     aspect: str
     margin: float | None
@@ -887,6 +899,7 @@ class _Row:
     levels: dict[float, RateReading]
     drops: dict[float, tuple[FloorOutcome, Said]]
     depths: Mapping[str, Depth | None]
+    decides: bool = True
 
     def at(self, confidence: float) -> RateReading:
         """The pass rate with its bounded interval at ``confidence``, computed again from the same per-case values a
@@ -1044,6 +1057,27 @@ def _decided(
     return decided
 
 
+def _is_a_lead(bundle: AnalysisContextBundle, arm: str) -> bool:
+    """Whether an arm's pass rate is one of the aspect's leads against the control: the comparison on it, or on the one
+    check that is it case for case, decides nothing."""
+    leads = bundle.multiple_comparisons.exploratory
+    return leads is not None and any(
+        (comparison.reading == "trial" or comparison.whole_pass) and comparison.contrast.variant_key == arm
+        for comparison in leads.comparisons
+    )
+
+
+def _choice_is_a_lead(bundle: AnalysisContextBundle) -> bool:
+    """Whether the pass rate a choice's pairs are compared on is no reading the aspect is decided on: with no control the
+    bundle holds no family, so it is read off the declaration the family would be built from. A primary reading naming
+    the one check the design makes a pass of names the pass rate."""
+    deciding = what_decides(bundle.declared, rated=holds_a_check(bundle), first_result_at=bundle.first_result_at)
+    if deciding.holds(("trial", TRIAL_PASS_NAME), bundle.measure_catalog):
+        return False
+    checks = bundle.declared.design.pass_checks if bundle.declared is not None else []
+    return len(checks) != 1 or checks[0] not in deciding.primaries
+
+
 def _bundle_control(bundle: AnalysisContextBundle) -> str | None:
     """The control's variant key in one aspect's evidence, when it ran there."""
     arm = bundle.design.control_arm
@@ -1192,6 +1226,10 @@ def _level(level: float) -> SaidFigure:
     return SaidFigure(level, "level")
 
 
+#: Why a pass rate the aspect is not decided on is called nothing, for a candidate's change and for a choice's pair.
+_LEAD_SAID = "{what} is a lead: this aspect is not decided on its pass rate, so it is not called {called}"
+
+
 def _row_reason(row: _Row, reading: ShownReading, gain_level: float | None, drop_level: float | None) -> Said:
     """Why ``row`` reads as ``reading``, its gains and its drops read at the levels their families read them at (None
     where a family holds no such row): :func:`_reason` on the floor's own readings at those levels."""
@@ -1242,6 +1280,7 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         levels={},
         drops={},
         depths=_depths(bundle),
+        decides=not _is_a_lead(bundle, reading.arm),
     )
     return _row_reason(row, reading.reading, reading.gain_confidence, reading.drop_confidence)
 
@@ -1341,6 +1380,8 @@ def _reason(
         return Said.of(f"{arm}'s gain over {control} is shown: its whole interval is above zero")
     if reading == "worse":
         return drop_reason or Said.of(f"{arm}'s drop below {control} is shown: its whole interval is below zero")
+    if reading == "within_margin" and not row.decides:
+        return within_reason
     if reading == "within_margin":
         nominal, corrected = row.at(INTERVAL_LEVEL), row.at(gain_level)
         if corrected.interval is not None and corrected.interval[0] > 0:
@@ -1364,6 +1405,8 @@ def _reason(
         return Said.of("the usable cases were not counted on both arms")
     if fewest < _CASE_FLOOR:
         return Said.of(f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases")
+    if not row.decides:
+        return Said.of(_LEAD_SAID.format(what=f"{arm}'s change", called="better or worse"))
     if rate.interval[0] > 0:
         return Said.of(f"{arm}'s gain clears zero, but the lost trials could still take it back")
     if (held_open := rate.held_open(control, arm) or row.at(drop_level).held_open(control, arm)) is not None:
@@ -1537,14 +1580,15 @@ def campaign_readings(
                     levels={},
                     drops={},
                     depths=_depths(bundle),
+                    decides=not _is_a_lead(bundle, arm.variant_key),
                 )
             )
 
     def gain_kept(row: _Row) -> bool:
-        return row.rate.interval is not None
+        return row.decides and row.rate.interval is not None
 
     def drop_kept(row: _Row) -> bool:
-        return row.drop_tested()
+        return row.decides and row.drop_tested()
 
     gains = _decided(rows, gain_kept, lambda index, level: rows[index].gain_shown(level), alpha)
     drops = _decided(rows, drop_kept, lambda index, level: rows[index].drop_shown(level), alpha)
@@ -1555,7 +1599,7 @@ def campaign_readings(
         gain, drop = gains.get(index), drops.get(index)
         gained, dropped = gain is not None and gain.shown, drop is not None and drop.shown
         # The nominal level's reading is the floor's own: held is the drop shown within the margin, uncorrected.
-        within = row.drop_verdict(INTERVAL_LEVEL)[0] if drop_kept(row) else "unclear"
+        within = row.drop_verdict(INTERVAL_LEVEL)[0] if row.drop_tested() else "unclear"
         # A gain and a drop past the margin on one estimate's two intervals would contradict each other; should the
         # two ever both be shown, neither is claimed.
         reading: ShownReading
@@ -1565,7 +1609,8 @@ def campaign_readings(
             reading = "within_margin"
         else:
             reading = "unclear"
-        gain_level = gain.level if gain is not None else None
+        # A lead is in no family: its interval is read on its own, at the level one look is read at.
+        gain_level = gain.level if gain is not None else 1.0 - alpha if row.rate.interval is not None else None
         drop_level = drop.level if drop is not None else None
         gain_rate = row.at(gain_level) if gain_level is not None else None
         drop_rate = row.at(drop_level) if drop_level is not None else None
@@ -1573,7 +1618,7 @@ def campaign_readings(
         # cases projected are read at too, so both are the ones the reading rests on.
         within_rate = (
             row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
-            if drop_kept(row) and row.margin is not None
+            if row.drop_tested() and row.margin is not None
             else None
         )
         run_cases = row.base.run_cases()
@@ -1670,6 +1715,7 @@ class _Pair:
     rigs: list[str]
     levels: dict[float, RateReading]
     depths: Mapping[str, Depth | None]
+    decides: bool
 
     def at(self, confidence: float) -> RateReading:
         """The pass rate's bounded interval at ``confidence``, computed once per level."""
@@ -1715,6 +1761,7 @@ def _pair_readings(
             continue
         ran = {board.variant_key for board in bundle.scoreboard}
         present = [arm for arm in arms if arm.variant_key in ran]
+        decides = not _choice_is_a_lead(bundle)
         for index, first in enumerate(present):
             for second in present[index + 1 :]:
                 flipped = first.variant_key > second.variant_key
@@ -1734,15 +1781,18 @@ def _pair_readings(
                         rigs=_shared_rigs(bundle, low.variant_key, high.variant_key),
                         levels={},
                         depths=_depths(bundle),
+                        decides=decides,
                     )
                 )
-    family = [index for index, pair in enumerate(pairs) if pair.rate.interval is not None]
+    family = [index for index, pair in enumerate(pairs) if pair.decides and pair.rate.interval is not None]
     decided = _step_down(family, lambda index, level: pairs[index].leader(level) is not None, alpha)
     adjusted = _snapped(family, holm_adjust([decided[index].p for index in family]), decided, alpha)
     read: list[PairReading] = []
     for index, pair in enumerate(pairs):
         decision = decided.get(index)
-        rate = pair.at(decision.level) if decision is not None else pair.rate
+        # A lead is in no family: its interval is read on its own, at the level one look is read at.
+        level = decision.level if decision is not None else None if pair.rate.interval is None else 1.0 - alpha
+        rate = pair.rate if level is None else pair.at(level)
         leader = pair.leader(decision.level) if decision is not None and decision.shown else None
         sign = -1.0 if pair.flipped else 1.0
         # The rate reads the arm second in key order minus the first; the pair reads its first arm minus its second.
@@ -1766,7 +1816,7 @@ def _pair_readings(
                 change=-sign * rate.change(),
                 rig=_rig_read(rate, pair.rigs),
                 interval=None if interval is None else (interval[0], interval[1]),
-                confidence=decision.level if decision is not None else None,
+                confidence=level,
                 p=decision.p if decision is not None else None,
                 p_holm=adjusted.get(index),
                 ahead=leader.variant_key if leader is not None else None,
@@ -1801,6 +1851,8 @@ def _pair_reason(pair: _Pair, leader: CampaignArm | None, rate: RateReading) -> 
         return _no_interval(first, second, pair.rigs)
     if fewest is not None and fewest < _CASE_FLOOR:
         return f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases"
+    if not pair.decides:
+        return _LEAD_SAID.format(what=f"the difference between {first} and {second}", called="ahead either way")
     if rate.interval[0] > 0 or rate.interval[1] < 0:
         return f"the interval between {first} and {second} clears zero, but the lost trials could still close it"
     # The rate reads the arm second in key order minus the first.

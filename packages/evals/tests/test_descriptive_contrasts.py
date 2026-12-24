@@ -67,12 +67,12 @@ def _as_before(bundle: AnalysisContextBundle) -> AnalysisContextBundle:
     """The bundle as a build before any of this assembled it."""
     unset = {"paired_values": None, "case_observations": None}
     comparisons = bundle.multiple_comparisons
-    families = [
+    (family, leads) = (
         family.model_copy(update={"comparisons": [one.model_copy(update=unset) for one in family.comparisons]})
-        for family in comparisons.families
-    ]
+        for family in comparisons.stated_families()
+    )
     floors = [one.model_copy(update={"case_observations": None}) for one in bundle.floor_contrasts]
-    without = comparisons.model_copy(update={"families": families, "descriptive": []})
+    without = comparisons.model_copy(update={"families": [family], "exploratory": leads, "descriptive": []})
     return bundle.model_copy(update={"multiple_comparisons": without, "floor_contrasts": floors})
 
 

@@ -43,7 +43,7 @@ from packages.evals.tests.campaign_support import (
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, make_analysis
 from packages.evals.tests.off_loop import off_loop
-from packages.evals.tests.report_shapes_support import SHAPES, ArmTrials, AspectTrials, shape_of
+from packages.evals.tests.report_shapes_support import CHECKS, SHAPES, ArmTrials, AspectTrials, shape_of
 
 
 def _warned(blocks: Sequence[object], source: str) -> list[str]:
@@ -463,9 +463,12 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     assert "no worse than the margin" not in markdown and "No margin was declared" not in markdown
 
 
-def _grounding(passing: tuple[int, int, int], label: str = "grounding") -> AspectTrials:
+def _grounding(
+    passing: tuple[int, int, int], label: str = "grounding", primary: Sequence[str] = ("passed", *CHECKS)
+) -> AspectTrials:
     """Three arms, ``C`` ``R-ground`` and ``Bad``, three runs per case, with no graders' order: each passes the first
-    check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C."""
+    check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C. The
+    question is declared decided on the pass rate and both checks, unless ``primary`` says otherwise."""
     return AspectTrials(
         label,
         [
@@ -473,12 +476,14 @@ def _grounding(passing: tuple[int, int, int], label: str = "grounding") -> Aspec
             for arm, passed, second in zip(("C", "R-ground", "Bad"), passing, (15, 16, 3), strict=True)
         ],
         margin=None,
+        primary=primary,
     )
 
 
 def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) -> Any:
-    """The grounding aspect (:func:`_grounding`) as a campaign of its own."""
-    return shape_of("grounding", [_grounding(passing)], control=control, question=question)
+    """The grounding aspect (:func:`_grounding`) as a campaign of its own; asked nothing, it declares nothing."""
+    aspect = _grounding(passing) if question else _grounding(passing, primary=())
+    return shape_of("grounding", [aspect], control=control, question=question)
 
 
 def _aspect_line_lead(shape: Any) -> str:
@@ -487,24 +492,32 @@ def _aspect_line_lead(shape: Any) -> str:
     return as_sentence(aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels()).lead)
 
 
-@pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
+@pytest.mark.parametrize(
+    ("question", "lead_said"),
+    [
+        ("", "no clear difference from C for Bad or R-ground on the pass rate."),
+        (QUESTION, "Reply cites policy check: Bad worse than C."),
+    ],
+    ids=["exploratory", "declared"],
+)
 def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_reading_that_separates(
-    question: str,
+    question: str, lead_said: str
 ) -> None:
     """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them: the lead is the
     campaign's most important conclusion, the check that tells Bad apart from C, as the aspect's own verdict line says
-    it, and names no tie (owner, 2026-12-10), on a declared campaign and an exploratory one alike. The aspect's fold
-    shows that lead too, never the tied rows, which stay in the scorecard as data."""
+    it, and names no tie (owner, 2026-12-10). An exploratory campaign calls no check better or worse, so its lead speaks
+    of the pass rate alone (owner ruling, 2026-12-24). The aspect's fold shows the lead too, never the tied rows, which
+    stay in the scorecard as data."""
     shape = _three_arms((0, 0, 0), control=True, question=question)
     assert all(row.arm_passed == 0 and row.control_passed == 0 for row in shape.readings.readings), "the control"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "Reply cites policy check: Bad worse than C."
+    assert lead == lead_said
     assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
     (fold,) = page.aspects
-    assert fold.shows == "Reply cites policy check: Bad worse than C"
+    assert fold.shows == lead_said.removesuffix(".")
     assert len(shape.readings.readings) == 2, "the tied rows stay, as data"
 
 
@@ -512,7 +525,7 @@ def test_a_listing_of_several_aspects_reads_a_tied_aspect_by_what_separates_its_
     """A stored analysis of two aspects is listed by what code read on each; on grounding every arm passes none of its
     trials, so it is listed by the check that tells Bad apart from C, as its fold and the page's lead say it, never by
     the tied pass-rate rows."""
-    shape = shape_of("two", [_grounding((0, 0, 0)), _grounding((9, 11, 2), label="tone")], control=True, question="")
+    shape = shape_of("two", [_grounding((0, 0, 0)), _grounding((9, 11, 2), label="tone")], control=True)
     bundle = campaign_bundle(*shape.bundles.values(), arms=shape.arms, readings=shape.readings.readings)
     stored = make_analysis(
         campaign_id=bundle.campaign_id,

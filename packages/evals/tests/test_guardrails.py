@@ -127,9 +127,10 @@ class TestABoundaryScoreIsNeverAveragedWithCapability:
         assert (plain.axis, plain.dim.axis) == ("capability", "capability")
 
     def test_a_boundary_dimension_joins_no_comparison_family(self) -> None:
-        bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST))
+        # Every reading the question may be decided on is declared, so the family holds each; the boundary dimension is
+        # in no family however the question is decided.
+        bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST), primary=(CAPABILITY, "passed"))
         tested = {(c.name, c.verdict) for f in bundle.multiple_comparisons.families for c in f.comparisons}
-        # The question's pass rate is the family's other member (owner, 2026-11-06); the boundary dimension is none.
         assert tested == {(CAPABILITY, "improved"), ("passed", "improved")}
         assert {m.name: m.axis for m in bundle.judged_measures} == {CAPABILITY: "capability", BOUNDARY: "boundary"}
 
@@ -284,9 +285,12 @@ class TestReadingsNoQuestionAskedAboutAreExploratory:
         assert scope.questions_declared and scope.disclosure is None
         assert scope.exploratory_dimensions == [CAPABILITY], "a guardrail is never exploratory"
 
-    def test_with_a_question_on_quality_nothing_judged_is_exploratory(self) -> None:
-        bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST))
-        assert bundle.reading_scope.exploratory_dimensions == []
+    def test_with_a_question_on_quality_a_judged_dimension_is_exploratory_unless_it_is_declared_to_decide(self) -> None:
+        """Undeclared, the pass rate decides a quality question alone (owner ruling, 2026-12-24)."""
+        scored = _scored(CAPABILITY_GAIN, GUARDRAIL_LOST)
+        assert two_arm_bundle(scored).reading_scope.exploratory_dimensions == [CAPABILITY]
+        declared = two_arm_bundle(scored, primary=(CAPABILITY,))
+        assert declared.reading_scope.exploratory_dimensions == [], "a guardrail is never exploratory"
 
     def test_with_no_question_it_is_said_once_and_no_row_is_labelled(self) -> None:
         bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST), question="")

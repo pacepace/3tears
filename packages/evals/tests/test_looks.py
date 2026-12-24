@@ -267,7 +267,8 @@ def _bundle(
     appended, and ``record`` replaces it whole. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
     destructive call a case, read as a guardrail on its declared range at ``guardrail_margin``. With ``second_check``
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
-    family holds it beside the checks. ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
+    family holds it beside the checks. Where the arms pass a check, the design declares every reading they carry primary,
+    so each is in the family (owner ruling, 2026-12-24: undeclared, the pass rate decides alone). ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
     fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``ranged`` leaves accuracy its
     declared range, so every reading is on the bounded test. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
     rng = random.Random(seed)
@@ -378,10 +379,12 @@ def _bundle(
                     )
                 )
             results[run.id] = members
+    carried = ["field_accuracy", *(["fields_stripped"] if stripped else []), "ok", *(["filed"] if second_check else [])]
+    primary = [] if pass_rates is None else [*carried, "passed"]
     campaign = make_aspect_campaign(
         label=label,
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned),
+        design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned, primary_readings=primary),
         question="is the candidate better?",
         asked_at=_stamp(declared),
         control=CampaignArm(

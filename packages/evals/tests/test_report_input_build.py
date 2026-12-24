@@ -151,7 +151,8 @@ def test_every_contrast_reaches_the_input_an_untested_one_with_its_reason(
 
 
 def test_a_contrast_with_no_interval_is_carried(bundles: dict[str, CampaignBundle]) -> None:
-    unbounded = [c for c in report_input(bundles["s4"]).contrasts if c.interval is None]
+    held = report_input(bundles["s4"])
+    unbounded = [c for c in [*held.contrasts, *held.exploratory] if c.interval is None]
     assert [(c.measure, c.verdict, c.delta) for c in unbounded] == [
         ("production_replicating_cost", "not_separated", 0.0)
     ]

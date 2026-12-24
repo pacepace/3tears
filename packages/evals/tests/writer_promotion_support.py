@@ -78,6 +78,20 @@ BETTER: dict[str, Any] = {
 #: The candidate the read is asked about: the arm addressed from the wide batch, by its label.
 CANDIDATE = "1024tok"
 
+#: What the campaign is decided on, declared as a writer eval declares its own (``gated_readings``): each measure with a
+#: better end and a merit axis, the judged layout score and the pass rate. Undeclared, the pass rate alone would decide
+#: (owner ruling, 2026-12-24).
+GATED: list[str] = [
+    "passed",
+    *(
+        measure.name
+        for measure in (*TOYHOST_MEASURES, *WRITER_KIND_MEASURES)
+        if measure.merit_axis is not None and measure.higher_is_better is not None and not measure.guardrail
+    ),
+    "production_replicating_cost",
+    "extraction.layout_fidelity",
+]
+
 #: What a writer run lands on ``host_measures`` for each document, by the writer's measure names: the arm's own.
 WriterMeasures = Mapping[str, Mapping[str, float | bool]]
 
@@ -177,7 +191,7 @@ def promotion_campaign(
         behavior="extract_invoice_fields",
         template_id="",
         run_ids=run_ids,
-        design=toyhost_aspect_design(bars=[]),
+        design=toyhost_aspect_design(bars=[], primary_readings=GATED),
         created_by="test:fixture",
     )
     host.storage.save_campaign(campaign)

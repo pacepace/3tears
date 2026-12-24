@@ -293,7 +293,7 @@ def _paths(node: Any, key: str, path: str = "") -> list[str]:
 
 class TestTheBundleFillsTheJudgesTable:
     def test_each_judged_arm_and_the_paired_judged_contrast_carry_their_figures(self) -> None:
-        bundle = _bundle()
+        bundle = _bundle(primary=(TOYHOST_JUDGED_DIMENSION,))
         (measure,) = bundle.judged_measures
         for arm in measure.arms:
             assert arm.rescore is not None and arm.rescore.state is None
@@ -318,7 +318,7 @@ class TestTheBundleFillsTheJudgesTable:
         assert judged.test == "paired" and judged.rescore_share is not None
 
     def test_the_figures_are_in_the_judge_s_table_only(self) -> None:
-        bundle = _bundle()
+        bundle = _bundle(primary=(TOYHOST_JUDGED_DIMENSION,))
         document = bundle.to_dict()
         rescored = _paths(document, "rescore")
         assert rescored and all(path.startswith("/judged_measures[0]/arms[") for path in rescored), rescored

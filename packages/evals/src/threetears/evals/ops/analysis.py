@@ -394,8 +394,10 @@ ASPECTS_DESCRIPTION = (
     "([{measure_id, threshold, direction}], no looser than the registered ones), guardrail_margins, merit_priority, "
     "intended_repetitions, primary_readings ([reading, ...]: the readings the question is decided on, declared "
     "before the results, each a measure key, a goal-state check's verbatim text, a judged dimension or passed for the "
-    "pass rate, on an asked merit axis; the decision family is then those alone, every other reading is reported as "
-    "exploratory under its own correction, and one declared after the first result is named as set late), and "
+    "pass rate, on an asked merit axis; the decision family is then those alone and every other reading is a lead, "
+    "called nothing; declared after the first result, they are named as set late and every reading they could have been "
+    "picked from decides; omitted, the pass rate decides, with cost, latency and reliability where merit_axes names "
+    "them), and "
     "pass_checks ([check, ...]: what a pass is made of here, each a goal-state check's verbatim text, a judged "
     "dimension or a check measure's key; a trial passes when each of these it was graded on holds, every other check "
     "is reported on its own and fails no trial, and omitted, a pass holds every check). margin, in points of a 0-100 pass rate, is how far a candidate may fall below the control "
@@ -425,10 +427,10 @@ MARGINS_DESCRIPTION = (
 #: What primary readings given at adoption are, said once.
 PRIMARY_READINGS_DESCRIPTION = (
     "An adopted aspect's label to its primary readings ([reading, ...], as an aspect's design names them): set on the "
-    "aspect's design at adoption, so the question is decided on those readings alone and every other reading is "
-    "reported as exploratory, carrying the time they were set. Set after the aspect's first stored result, each is "
-    "named as set late; the adopted aspect keeps its own times. A reading the aspect's asked axes cannot decide on is "
-    "refused, listing the ones offered."
+    "aspect's design at adoption, carrying the time they were set, so the question is decided on those readings alone "
+    "and every other reading is a lead, called nothing. Set after the aspect's first stored result, each is named as "
+    "set late, and the question is decided on every reading they could have been picked from; the adopted aspect keeps "
+    "its own times. A reading the aspect's asked axes cannot decide on is refused, listing the ones offered."
 )
 
 #: What pass checks given at adoption are, said once.

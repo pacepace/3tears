@@ -2150,11 +2150,20 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Whether `name` is a measure, a judged dimension, or `trial`: how each trial ended, with `name` "
             f"`{TRIAL_PASS_NAME}`, the share of a case's usable trials that passed (the scoreboard's passed of usable, "
-            "read per case). A `trial` comparison is in the family exactly when the aspect declares a margin."
+            "read per case)."
         )
     )
     name: str = Field(min_length=1, description="The measure or judged dimension compared, as the bundle spells it.")
     higher_is_better: bool = Field(description="Which way is better on this reading — how `verdict` reads `delta`.")
+    # Left out of the document while false, so a reading that is not the pass reads as it did.
+    whole_pass: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether this is the one check a pass is made of here, case for case: the row is then the overall pass rate "
+            "under its check's name, no `trial` row repeats it, and it decides wherever the pass rate would."
+        ),
+    )
     control: ComparedCell = Field(description="The control arm's cell under this rig.")
     contrast: ComparedCell = Field(description="The contrast arm's cell under the same rig.")
     delta: float | None = Field(
@@ -2289,7 +2298,10 @@ class FamilyComparison(EvalDocumentModel):
     )
     p_adjusted: float | None = Field(
         default=None,
-        description="The Holm-adjusted p within this comparison's family — the one figure a separation rests on.",
+        description=(
+            "The Holm-adjusted p within this comparison's family — the one figure a separation rests on. None on a "
+            "lead, which is corrected with nothing."
+        ),
     )
     equivalence_margin: float | None = Field(
         default=None,
@@ -2332,7 +2344,8 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "improved or regressed when `p_adjusted` is below the family's alpha and `interval` excludes zero, in the "
             "direction `delta` moved on this reading; else equivalent when `equivalence_p_adjusted` is below it; else "
-            "not_separated, which says nothing about whether the arms differ; untested when no test could run."
+            "not_separated, which says nothing about whether the arms differ; untested when no test could run. A lead "
+            "(`MultipleComparisons.exploratory`) is not_separated whatever its figures: it is called nothing."
         )
     )
     untested_reason: str | None = Field(
@@ -2345,7 +2358,7 @@ class FamilyComparison(EvalDocumentModel):
             "each side is constant) on a reading that declares no `value_range`, where no test of the mean can call "
             "the gap, or a value lies outside the declared range; the sentence names the remedy. Set too where "
             "`p_adjusted` is below the family's alpha but `interval` reaches zero, or a rate has none, which "
-            "withholds the separation; the sentence says so. None otherwise."
+            "withholds the separation; the sentence says so. On a lead, that it is one. None otherwise."
         ),
     )
     materiality: Materiality | None = Field(
@@ -2467,26 +2480,23 @@ class FamilyComparison(EvalDocumentModel):
 
 
 class ComparisonFamily(EvalDocumentModel):
-    """Every comparison the aspect's question could draw a verdict from, corrected as one family.
+    """Every comparison the aspect is decided on, corrected as one family; or its leads, corrected with nothing.
 
-    Ten comparisons at α=0.05 find a "difference" by chance more often than not, so the readings a
-    question asks about (each contrast against the control, on every reading on the aspect's merit
-    axes) are adjusted together, and a verdict stands only on the adjusted p.
+    Ten comparisons at α=0.05 find a "difference" by chance more often than not, so the readings an aspect is decided
+    on (each contrast against the control, on each of them) are few, are adjusted together, and a verdict stands only
+    on the adjusted p. Which they are: :func:`~threetears.evals.analysis.bundle.deciding.what_decides`.
     """
 
     aspect: str | None = Field(
         min_length=1,
         description=(
-            "The aspect whose question this family serves, the leads beside its declared primary readings "
-            "(`MultipleComparisons.exploratory`) included. None for the family an aspect asked no "
-            "question gets: every comparison it holds, on every reading on a merit "
-            "axis, corrected as one — so a chance difference is no more a finding for an aspect that asked nothing "
-            "than for one that asked."
+            "The aspect whose question this family serves, its leads (`MultipleComparisons.exploratory`) included. "
+            "None for the families of an aspect asked no question."
         ),
     )
     merit_axes: list[MeritAxis] = Field(
         default_factory=list,
-        description="The axes the aspect's question names. Empty = an unscoped question, whose family covers every axis.",
+        description="The axes the aspect's question names. Empty = an unscoped question, or none.",
     )
     correction: Literal["holm"] = Field(
         default=MULTIPLE_COMPARISON_CORRECTION, description="The family-wise correction applied."
@@ -2516,7 +2526,8 @@ class ComparisonFamily(EvalDocumentModel):
         ge=0,
         description=(
             "How many comparisons carried a separation p and were corrected together — the m the adjustment "
-            "divides by, and the most hypotheses that can be true at once when equivalence tests join them."
+            "divides by, and the most hypotheses that can be true at once when equivalence tests join them. 0 for an "
+            "aspect's leads, which are corrected with nothing."
         ),
     )
     n_equivalence_tests: int = Field(
@@ -2534,7 +2545,8 @@ class ComparisonFamily(EvalDocumentModel):
             "The level of each comparison's `interval`: 1 − alpha / family_size, Bonferroni's, so the family's "
             "intervals hold together at 1 − alpha (under a plan of looks, 1 − look_alpha / family_size, so they hold "
             "together at 1 − alpha over its looks where each look's size was fixed before its data; over "
-            "planner-sized extends, only where `significance.plan_kept` shows it). None when no comparison carried a p."
+            "planner-sized extends, only where `significance.plan_kept` shows it). A lead's interval is read on its own, "
+            "at 1 − alpha, or 1 − look_alpha under a plan. None when no comparison carried a p."
         ),
     )
     n_untested: int = Field(ge=0, description="Comparisons in the family that could run no test, so carry no p.")
@@ -2570,9 +2582,10 @@ class ComparisonFamily(EvalDocumentModel):
         exclude_if=lambda readings: not readings,
         description=(
             "The readings the aspect's design declared its question is decided on (`AspectDesign.primary_readings`), "
-            "as it names them: this family is the contrasts on those alone, corrected together, and every other "
-            "reading it would have held is in `multiple_comparisons.exploratory`. Empty where none is declared, and "
-            "the family is every reading on the asked axes."
+            "as it names them: declared before the first result, this family is the contrasts on those alone; not "
+            "declared before it, on every reading they could have been picked from (`disclosure` says which). Empty "
+            "where none is declared, and the family is the pass rate and the readings on each axis but quality the "
+            "question names, or, with no pass rate, every reading on the asked axes."
         ),
     )
     advice_bar: float | None = Field(
@@ -2737,15 +2750,13 @@ class ArmCases(EvalDocumentModel):
 
 
 class MultipleComparisons(EvalDocumentModel):
-    """The aspect's comparisons: its question's family, or, asked none, one family over every reading; and, where its
-    design declares primary readings, the question's other readings in a family of their own (:attr:`exploratory`)."""
+    """The aspect's comparisons: the family it is decided on, and every other reading as a lead (:attr:`exploratory`)."""
 
     families: list[ComparisonFamily] = Field(
         default_factory=list,
         description=(
-            "The aspect's one deciding family: its question's, where one is asked (with primary readings declared, "
-            "those alone), else one exploratory family over every reading (`aspect` None). Empty only with "
-            "`withheld` set."
+            "The aspect's one deciding family (`aspect` None where no question asks it), which holds no comparison "
+            "where nothing decides the aspect. Empty only with `withheld` set."
         ),
     )
     withheld: str | None = Field(
@@ -2755,16 +2766,15 @@ class MultipleComparisons(EvalDocumentModel):
             "arms is tested and none may be claimed. None when families exist."
         ),
     )
-    # Left out of the document while unset, so a bundle whose design declares no primary readings serializes, and is
-    # fingerprinted, as it did.
+    # Left out of the document while unset, so a bundle with no lead holds no key for one.
     exploratory: ComparisonFamily | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Where the aspect's design declares its primary readings (`families[0].primary_readings`): every other "
-            "reading the question's family would have held, each contrast against the control, corrected by Holm's "
-            "method as a family of its own at the same alpha. Reported as exploratory, a lead and never a decision: "
-            "no verdict, gate or call reads it. None where none are declared."
+            "The aspect's leads: every other reading its question asks about (with none asked, every other reading on a "
+            "merit axis), each contrast against the control with its own figures, corrected with nothing and called "
+            "nothing. No verdict, gate or call reads one. None where every reading decides, and on a quick comparison, "
+            "whose one family holds every reading."
         ),
     )
     # Left out of the document while empty, so a bundle whose measures all have a better end reads as it did.
@@ -2789,8 +2799,8 @@ class MultipleComparisons(EvalDocumentModel):
     )
 
     def stated_families(self) -> list[ComparisonFamily]:
-        """Every family the bundle states, the decision's (:attr:`families`) and then the exploratory one beside
-        declared primary readings (:attr:`exploratory`).
+        """Every family the bundle states, the decision's (:attr:`families`) and then its leads
+        (:attr:`exploratory`).
 
         For what states, formats or fills in a comparison (the page's number forms, the judge's re-score noise, the
         confound catalog), so a lead reads as a decision contrast is read. Never for what decides: a verdict, gate or
@@ -2880,9 +2890,9 @@ def _page_date(instant: datetime) -> str:
 
 
 class ReadingScope(EvalDocumentModel):
-    """Which readings the aspect's question asked about — and which it reads only exploratorily.
+    """Which readings the aspect's question is decided on — and which it reads only exploratorily.
 
-    A reading no question asked about can still be reported, as a lead: it was not looked for, so a
+    A reading that decides nothing can still be reported, as a lead: it was not looked for, so a
     pattern in it is the kind a reader finds in any data. Labelled where a question was asked, on the
     readings outside it only; where none was, the whole aspect is exploratory and that is said once
     (``disclosure``), never on every row — a label that fires on every row is one readers learn to skip.
@@ -2918,7 +2928,7 @@ class ReadingScope(EvalDocumentModel):
     exploratory_measures: list[str] = Field(
         default_factory=list,
         description=(
-            "Measures in `measure_catalog` on no axis the aspect's question names, sorted — exploratory: reportable "
+            "Measures in `measure_catalog` the aspect's question is not decided on, sorted — exploratory: reportable "
             "as leads, never as a confirmed answer. Empty when no question is asked (see `disclosure`). A "
             "guardrail is never listed: it is held because it was declared one."
         ),
@@ -2926,8 +2936,8 @@ class ReadingScope(EvalDocumentModel):
     exploratory_dimensions: list[str] = Field(
         default_factory=list,
         description=(
-            "Capability judged dimensions the aspect's question does not cover (its axes leave out `quality`), "
-            "sorted. Empty when no question is asked."
+            "Capability judged dimensions the aspect's question is not decided on, sorted. Empty when no question is "
+            "asked."
         ),
     )
     disclosure: str | None = Field(

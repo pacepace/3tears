@@ -72,6 +72,7 @@ from threetears.evals.kernel import ValidationFailedError, default_job_timeout
 from threetears.evals.kernel.declaration import AspectDesign, CampaignArm, ControlDeclaration, SweptAxis
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.metrics import goal_check_measure
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.ops import LaunchArguments, OpsHost, job_cancel, job_poll, job_resume, run_launch
 from threetears.evals.ops.jobs import parse_job_id
@@ -815,8 +816,8 @@ def declared_pass_separates(tag: str) -> bool:
     """One seeded null comparison of two identical arms over :data:`FIXED_CASES` cases, read by the engine
     (``assemble_context_bundle``) under a design whose pass is one check of the two each trial is graded on
     (``AspectDesign.pass_checks``) and whose question that pass decides alone: whether the family separates the arms.
-    Each comparison is held first to the declared check: the family is the pass rate alone, and its counts are the
-    trials that held that check, whatever the other did."""
+    Each comparison is held first to the declared check: the family is that check alone, which is the pass case for
+    case, and its counts are the trials that held it, whatever the other did."""
     rng = random.Random(tag)
     runs = [make_eval_run(id=f"{tag}-{arm}", status="completed", candidate_model=arm) for arm in "ab"]
     held = {run.id: [rng.random() < PASS_HOLDS for _ in range(FIXED_CASES)] for run in runs}
@@ -862,7 +863,8 @@ def declared_pass_separates(tag: str) -> bool:
     bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=toyhost_profile())
     (family,) = bundle.multiple_comparisons.families
     (compared,) = family.comparisons
-    assert (compared.reading, compared.basis) == ("trial", "bounded"), (compared.reading, compared.basis)
+    read = (compared.name, compared.whole_pass, compared.basis)
+    assert read == (goal_check_measure(PASS_CHECK), True, "bounded"), read
     assert [side.mean for side in (compared.control, compared.contrast)] == [
         sum(held[run.id]) / FIXED_CASES for run in runs
     ]

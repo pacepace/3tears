@@ -206,6 +206,7 @@ from threetears.evals.ops.report_writer.writer_contract import (
     WriterArm,
     WriterModelFactory,
     WriterModels,
+    gated_readings,
 )
 from threetears.evals.ops.report_writer.loop import MOST_REVISIONS, TurnModel, WriterLimits
 from threetears.evals.ops.report_writer.writer_pairwise import (
@@ -1683,6 +1684,9 @@ class WriterEval:
         control first, its design, question, margin and control dated ``declared_at``, when the arms launched; its id.
         Blocking."""
         control, *candidates = self.arms
+        template = host.storage.load_template(template_id, self.scope_id)
+        if template is None:
+            raise NotFoundError("template", template_id, remedy="restore the template, then run the eval again")
         levels = {arm: _levels(writer) for arm, writer in self.arms.items()}
         axes = []
         for lever in (SKILL_LEVER, _EFFORT_LEVER, _REVISIONS_LEVER, _EDITOR_LEVER, CANDIDATE_MODEL_LEVER):
@@ -1709,6 +1713,8 @@ class WriterEval:
                         "axes": axes,
                         "held_fixed": {"stimulus": "controlled", "apparatus": "commissioned"},
                         "intended_repetitions": self.k,
+                        # What a promotion is held back by when it is shown worse.
+                        "primary_readings": gated_readings(template.rubric),
                     },
                 }
             ],

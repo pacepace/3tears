@@ -105,6 +105,7 @@ def _shape() -> Shape:
                 [ArmTrials("production", passing=18), ArmTrials("v2", passing=8)],
                 expressions=(LONG, SHORT),
                 measure_order=(goal_check_measure(LONG),),
+                primary=("passed", LONG, SHORT),
             )
         ],
         control=True,

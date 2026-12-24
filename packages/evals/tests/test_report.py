@@ -48,6 +48,7 @@ from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.errors import NotFoundError
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.run.curation import set_analysis_archived
+from packages.evals.tests.factories import decided_on
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_bundle
 from packages.evals.tests.report_support import toy_campaign_host, toy_report
 from packages.evals.tests.off_loop import off_loop
@@ -357,6 +358,9 @@ def _controlled() -> tuple[Any, Report]:
     and the page names it as set after its readings were visible (``test_campaign_aspects.py``).
     """
     host, campaign = toy_campaign_host()
+    # Every reading it carries is declared to decide the question, so each is called.
+    readings = ("passed", "field_accuracy >= 0.92", "field_accuracy", "extraction.layout_fidelity", "total_ms")
+    host.storage.save_campaign(decided_on(campaign, *readings, "production_replicating_cost"))
     named = set_campaign_control(
         host.storage, campaign.id, campaign.scope_id, campaign.run_ids[0], set_by="t", profile=host.profile
     )

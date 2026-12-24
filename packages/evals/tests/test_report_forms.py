@@ -348,10 +348,14 @@ def _scaled_markdown() -> str:
 def test_the_p95_time_reads_at_the_places_its_interval_sets_with_each_interval_in_one_form() -> None:
     """A 2.4 s p95 with a ±0.07 s interval reads to the hundredth, its level, its change and both intervals alike, each
     interval ``low to high``, the unit on the figure it follows (``2.42 s (2.35 to 2.49)``): never
-    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``."""
+    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``. The campaign declares nothing to decide it, so its time
+    is a lead (owner ruling, 2026-12-24)."""
     said = _scaled_markdown()
     assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s |" in said
-    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | -0.13 to +0.19 s | No call |" in said
+    assert (
+        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | -0.07 to +0.12 s | No call: a lead,"
+        in said
+    )
 
 
 def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
@@ -360,15 +364,24 @@ def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
     2.5's ``+0.10``."""
     said = _scaled_markdown()
     assert "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time |" in said
-    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | -0.09 to +0.28 | No call |" in said
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | -0.02 to +0.21 | No call: a lead," in said
 
 
 def test_a_pass_rate_change_reads_whole_with_an_end_off_zero_taking_the_digits_that_keep_it_off() -> None:
     """The pass rate's intervals set whole points across the campaign, so a change reads ``-7 pts``; the interval's high
     end, -0.03, would read as zero, so it alone takes the digits that keep it off (owner ruling, 2026-11-09), and the
     unit is written once: never ``-7.4 pts [-15.09, -0.03] pts``."""
-    assert "| Pass rate | candidate-b | 21% | 13% | -7 pts | under 0.1% of the time |" in _scaled_markdown()
-    assert "| Pass rate | candidate-b | 21% | 13% | -15 to -0.03 pts | Worse |" in _scaled_markdown()
+    corpus = hot_path_corpus(scale=1)
+    (aspect,) = service.assemble_campaign_bundle(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE).aspects
+    drawn = _drawn_to(aspect, lambda delta: (delta - 0.077, -0.0003 if delta < 0 else delta + 0.07))
+    page = build_code_only_report(drawn, assembled_at=ASSEMBLED_AT)
+    rows = {
+        block.name: next(row for row in block.rows if row["contrast"].text == "candidate-b")
+        for block in page.blocks
+        if isinstance(block, TableBlock) and block.name in ("comparisons", "comparison_statistics")
+    }
+    assert rows["comparisons"]["change"].text == "-7 pts"
+    assert rows["comparison_statistics"]["interval"].text == "-15 to -0.03 pts"
 
 
 def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
@@ -387,14 +400,13 @@ def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
             assert cell.figure == form(value).text
 
 
-def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
-    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
-    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+def _drawn_to(aspect: AnalysisContextBundle, ends: Callable[[float], tuple[float, float]]) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval drawn to ``ends`` of its change."""
     families = [
         family.model_copy(
             update={
                 "comparisons": [
-                    comparison.model_copy(update={"interval": (comparison.delta - 0.004, comparison.delta + 0.004)})
+                    comparison.model_copy(update={"interval": ends(comparison.delta)})
                     if comparison.reading == "trial" and comparison.delta is not None
                     else comparison
                     for comparison in family.comparisons
@@ -406,6 +418,12 @@ def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
     return aspect.model_copy(
         update={"multiple_comparisons": aspect.multiple_comparisons.model_copy(update={"families": families})}
     )
+
+
+def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
+    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+    return _drawn_to(aspect, lambda delta: (delta - 0.004, delta + 0.004))
 
 
 def _pass_rate_changes(*, together: bool) -> tuple[list[str], list[str]]:

@@ -626,8 +626,7 @@ def _change(report_input: ReportInput, forms: PageForms, contrast: Contrast) -> 
 
 def _level(report_input: ReportInput, forms: PageForms, contrast: Contrast, *, exploratory: bool = False) -> str | None:
     """A comparison's interval level as every surface reads it (:meth:`PageForms.confidence`): its own, else its
-    family's (the family on its aspect). An exploratory comparison is corrected in a family of its own, which the input
-    does not hold, so its own level is stated as it is."""
+    family's (the family on its aspect). An exploratory comparison is in no family, so its own level is stated as it is."""
     if exploratory:
         return forms.confidence(contrast.level).text if contrast.level else None
     family = next(

@@ -709,7 +709,9 @@ def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: s
     factor replacing the earlier one. ``scaled_two_aspects``' ``tpl-support`` holds two, the pool's and the aarch64
     dev container's on glibc 2.39: a version 2 fingerprint reads the platform's ``lgamma`` there, which is why it was
     replaced, and what a platform stored is what that platform reproduces. A mean on a declared range has since taken
-    another interval, so its ends are put back first: they are all that moved."""
+    another interval, and a question that declares nothing to decide it has since been decided on its pass rate alone
+    (owner ruling, 2026-12-24), so the interval's ends and the labels of the readings that are now leads are put back
+    first: they are all that moved."""
     read = subject(name)
     pinned = _pinned_v2()[name]
 
@@ -719,6 +721,7 @@ def test_a_fingerprint_stored_under_version_2_is_reproduced_through_like(name: s
     for aspect in aspects:
         stored = pinned[aspect.aspect]
         document = _with_v2_ranged_ends(aspect.to_dict())
+        document["reading_scope"] |= {"exploratory_measures": ["cost_usd"], "exploratory_dimensions": []}
         assert evidence_digest(document, like=stored[0]) in stored, (name, aspect.aspect)
         assert aspect.fingerprint(like=stored[0]) not in stored, "the control: the ends moved"
         assert aspect.fingerprint(like=stored[0]).startswith("v2:")

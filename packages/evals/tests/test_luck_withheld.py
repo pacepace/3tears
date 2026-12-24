@@ -77,7 +77,12 @@ def _trials(repeats: tuple[int, int]) -> Trials:
     return trials
 
 
-def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = ()) -> ReportInput:
+#: The question asks about both, so the check and the cost each decide it: what decides is called, and a cost nobody
+#: asked about is a lead (owner ruling, 2026-12-24).
+BOTH: tuple[MeritAxis, ...] = ("quality", "cost")
+
+
+def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = BOTH) -> ReportInput:
     return analyst_input(campaign_over(_trials(repeats), merit_axes=merit_axes))
 
 
@@ -194,7 +199,7 @@ def test_with_no_control_a_cost_s_parts_are_held_to_the_same_rule(times: int, st
 
 def _aspect(repeats: tuple[int, int]) -> AnalysisContextBundle:
     """The one aspect's evidence, with the arms run ``repeats`` times a case."""
-    return aspect_bundle(_trials(repeats))[1]
+    return aspect_bundle(_trials(repeats), merit_axes=BOTH)[1]
 
 
 @pytest.mark.parametrize(("repeats", "withheld"), [(UNEVEN, True), (EVEN, False)])

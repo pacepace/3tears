@@ -189,9 +189,11 @@ from threetears.evals.analysis.bundle.comparisons import (
     reading_scope,
 )
 from threetears.evals.analysis.bundle.judges import judge_change
+from threetears.evals.analysis.bundle.deciding import what_decides
 from threetears.evals.analysis.bundle.trials import (
     bet_places,
     declared_pass_checks,
+    holds_a_check,
     redrawn_cells,
     taken_up,
     trials_and_census,
@@ -1108,6 +1110,8 @@ def _assembled(
         looks.planned if looks is not None else declared_design.planned_looks if declared_design is not None else None
     )
     reread_order = bet_places(campaign.created_by, runs, results, planned_looks=planned_looks)
+    # What the aspect is decided on: settled by what was declared and what it grades, before any figure is read.
+    deciding = what_decides(declared, rated=holds_a_check(bundle), first_result_at=first_result_at)
     bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts = multiple_comparisons(
         view.aspect,
         declared,
@@ -1140,6 +1144,7 @@ def _assembled(
         # a reading where a slow answer is a wrong one, whatever reads it.
         redrawn=redrawn_cells(results),
         first_result_at=first_result_at,
+        deciding=deciding,
     )
     pairs: list[AaPair] = []
     if again:
@@ -1196,7 +1201,14 @@ def _assembled(
             }
         )
     bundle.reading_scope = reading_scope(
-        declared, bundle.measure_catalog, bundle.judged_measures, first_result_at=first_result_at, looks=looks
+        declared,
+        bundle.measure_catalog,
+        bundle.judged_measures,
+        first_result_at=first_result_at,
+        looks=looks,
+        deciding=deciding if reread_order is None else None,
+        results=results,
+        standard=standard,
     ).model_copy(update={"untimed_results": untimed_results})
     # The design froze when the campaign's first run joined it (`update_campaign` refuses a design edit from then on).
     bundle.design_frozen_at = first_run_at

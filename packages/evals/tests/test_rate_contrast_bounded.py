@@ -52,17 +52,16 @@ from packages.evals.tests.factories import (
 )
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
-from packages.evals.tests.report_shapes_support import ArmTrials, AspectTrials, Shape, shape_of
+from packages.evals.tests.report_shapes_support import CHECKS, ArmTrials, AspectTrials, Shape, shape_of
 
 
 @pytest.fixture(scope="module")
 def drop() -> Shape:
-    """A control passing eight cases of twenty and a candidate passing one, one trial per case, on one aspect."""
-    return shape_of(
-        "rate drop",
-        [AspectTrials("billing", [ArmTrials("production", passing=8), ArmTrials("v2", passing=1)])],
-        control=True,
-    )
+    """A control passing eight cases of twenty and a candidate passing one, one trial per case, on one aspect, decided
+    on every reading it carries."""
+    arms = [ArmTrials("production", passing=8), ArmTrials("v2", passing=1)]
+    primary = ("passed", *CHECKS, "production_replicating_cost")
+    return shape_of("rate drop", [AspectTrials("billing", arms, primary=primary)], control=True)
 
 
 @pytest.fixture(scope="module")
@@ -80,6 +79,7 @@ def judged() -> Shape:
                     for arm in ("production", "v2")
                 ],
                 checks=False,
+                primary=("answer.correct", "answer.clear", "production_replicating_cost"),
             )
         ],
         control=True,

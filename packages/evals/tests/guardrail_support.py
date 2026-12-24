@@ -62,6 +62,7 @@ def two_arm_bundle(
     failed: Collection[int] = (),
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
+    primary: Sequence[str] = (),
 ) -> AnalysisContextBundle:
     """The control and one contrast over the same cases, each scored on every dimension in ``dimensions``.
 
@@ -82,6 +83,9 @@ def two_arm_bundle(
     :ptype host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None
     :param profile: The host vocabulary; the toy host's when None.
     :ptype profile: HostProfile | None
+    :param primary: The readings the design declares decide the question; with none, its pass rate alone does and every
+        other reading is a lead (owner ruling, 2026-12-24).
+    :ptype primary: Sequence[str]
     :return: The assembled bundle.
     :rtype: AnalysisContextBundle
     """
@@ -121,7 +125,7 @@ def two_arm_bundle(
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=list(merit_axes) if question else None),
+        design=minimal_aspect_design(merit_axes=list(merit_axes) if question else None, primary_readings=list(primary)),
         question=question,
         asked_at=min(run.created_at for run in runs) if question else None,
         control=CampaignArm(

@@ -125,6 +125,9 @@ class AspectTrials:
     expressions: tuple[str] | tuple[str, str] = CHECKS
     #: The measures the aspect's graders list, in order (``AspectDesign.measure_order``), the first the lead reads.
     measure_order: Sequence[str] = ()
+    #: The readings declared to decide the aspect (``AspectDesign.primary_readings``); with none, its pass rate alone
+    #: does and every other is a lead (owner ruling, 2026-12-24).
+    primary: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -255,7 +258,10 @@ def _assembled(
             run_ids=[run.id for run in runs],
             # An empty question asks none: an exploratory campaign, its design scoped to no question and dated never.
             design=minimal_aspect_design(
-                merit_axes=[] if question else None, bars=list(aspect.bars), measure_order=list(aspect.measure_order)
+                merit_axes=[] if question else None,
+                bars=list(aspect.bars),
+                measure_order=list(aspect.measure_order),
+                primary_readings=list(aspect.primary),
             ),
             question=question,
             asked_at=ASKED_AT if question else None,
@@ -322,7 +328,7 @@ def s1_change() -> Shape:
     - ``billing``: v2 falls from eighteen cases to six, breaking the floor on every rate; v3 and v4 hold near it.
     - ``tone``: v2 rises from ten to eighteen; v3 runs twice per case, its second attempt failing on four cases its
       first passes; v4 passes the first check as production does but the second on only eight cases, breaking the
-      floor read on that check alone.
+      floor read on that check alone. Its design declares every reading it carries primary, so each is called.
     - ``refunds``: production passes no case, so no drop past the margin can show; v2 passes five.
     """
     return shape_of(
@@ -347,6 +353,7 @@ def s1_change() -> Shape:
                     ArmTrials("v4", passing=10, second=8, cost=0.001),
                 ],
                 floors=(RateDrop(max_points=15, reading=CHECKS[1]),),
+                primary=("passed", *CHECKS, "production_replicating_cost"),
             ),
             AspectTrials(
                 "refunds",

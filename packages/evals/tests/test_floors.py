@@ -12,7 +12,7 @@ section, and decides nothing.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, get_args
 
@@ -54,6 +54,7 @@ from threetears.evals.analysis.style import lint_prose
 from packages.evals.tests.style_support import unlinked, lint_page
 from threetears.evals.kernel import RefusedInput
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, Floor, RateDrop
+from threetears.evals.kernel.metrics import MeritAxis
 
 from packages.evals.tests.aspect_support import redeclared
 from packages.evals.tests.factories import analysed_aspect, make_analysis
@@ -96,9 +97,11 @@ async def _shape(
     spread: float = 0.0,
     floors: tuple[DecisionClause, ...] = FLOORS,
     asked_at: str = "2000-01-01T00:00:00+00:00",
+    asks: Sequence[MeritAxis] = (),
 ) -> tuple[AnalysisContextBundle, str, str]:
     """The fixture shape with the candidate passing all but its last ``failed`` cases, and ``floors`` declared with
-    the question asked at ``asked_at``; the aspect's margin is the every-rate floor's, as an upgraded aspect's is."""
+    the question asked at ``asked_at``, about ``asks`` where it names any axis; the aspect's margin is the every-rate
+    floor's, as an upgraded aspect's is."""
     cases = [{"text": f"queue request {index}", "label": "queued"} for index in range(CASES)]
     arms = {
         "production": _first_cases(PRODUCTION_PASSES, 0.0031),
@@ -111,7 +114,7 @@ async def _shape(
         campaign,
         question=QUESTION,
         asked_at=asked_at,
-        design={"merit_axes": []},
+        design={"merit_axes": list(asks)},
         margin=next((c.max_points for c in floors if isinstance(c, RateDrop) and c.reading is None), None),
         floors=floors,
     )
@@ -231,9 +234,9 @@ async def test_a_candidate_costing_more_on_its_whole_interval_breaks_the_cost_fl
 
 
 async def test_the_floor_reads_its_interval_at_the_nominal_level_with_no_correction() -> None:
-    # A cost that varies from case to case, so the family holds two comparisons: the label's accuracy, which an eval of
-    # one label passes on exactly (its pass rate, read once), and the cost.
-    bundle, control, candidate = await _shape(7, spread=0.0001)
+    # A question about cost too, and a cost that varies from case to case, so the family holds two comparisons: the
+    # label's accuracy, which an eval of one label passes on exactly (its pass rate, read once), and the cost.
+    bundle, control, candidate = await _shape(7, spread=0.0001, asks=("quality", "cost"))
     (family,) = bundle.multiple_comparisons.families
     assert family.family_size > 1 and family.interval_level is not None and family.interval_level > INTERVAL_LEVEL
     assert not [comparison for comparison in family.comparisons if comparison.reading == "trial"]

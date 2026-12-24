@@ -1,8 +1,10 @@
-"""Multiple comparisons: each declared question's family is corrected as one, and verdicts read the adjusted p.
+"""Multiple comparisons: the readings an aspect is decided on are corrected as one, and verdicts read the adjusted p.
 
 Ten comparisons at α=0.05 find a chance "difference" more often than not, so the bundle tests each
-contrast against the control on every reading a live question asks about, Holm-corrects inside the
-question's family, and reads each verdict off the adjusted p.
+contrast against the control on every reading the aspect is decided on, Holm-corrects inside that
+family, and reads each verdict off the adjusted p. The fixture declares every reading it carries as
+primary, so each is in the family (owner ruling, 2026-12-24: with none declared the pass rate decides
+alone); which readings decide is held by ``test_primary_readings.py``.
 
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
@@ -105,19 +107,24 @@ def _bundle(
     unpaired: int | None = None,
     apparatus: bool = False,
     asked_after_runs: bool = False,
+    primary: Sequence[str] | None = None,
 ) -> AnalysisContextBundle:
     """A control and one contrast, scored on one judged dimension per entry of ``differences``, on each of ``rigs``.
 
     The control scores 3 on every dimension of every case; the contrast scores ``3 + difference``.
-    Results carry no goal check and no cost, so the judged dimensions are the whole family — unless
+    Results carry no goal check and no cost, so the judged dimensions and the pass rate are the whole family — unless
     ``matched`` gives each side's per-case classifier verdicts, landed as ``match``, or ``accuracy`` each side's
     per-case ``field_accuracy``. ``contrast_cases`` names the cases the contrast ran (default: all of them);
     ``unpaired`` instead gives the contrast that many cases of its own, none shared with the control, so the
     comparison is unpaired.
     ``apparatus`` gives every result a judge phase and a blended spend that differ sharply between the arms —
     the rig's own readings, which no family may test.
+    ``primary`` is what the design declares decides the question; by default, every reading the results carry.
     """
     dims = _dims(len(differences))
+    if primary is None:
+        carried = ["accuracy"] if matched is not None else ["field_accuracy"] if accuracy is not None else []
+        primary = [*dims, *carried, "passed"] if questions else []
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for model, rig in ((model, rig) for model in (CONTROL, CONTRAST) for rig in rigs):
@@ -168,7 +175,9 @@ def _bundle(
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=(merit_axes or ["quality"]) if questions else None),
+        design=minimal_aspect_design(
+            merit_axes=(merit_axes or ["quality"]) if questions else None, primary_readings=list(primary)
+        ),
         question="is the contrast better?" if questions else "",
         asked_at=asked if questions else None,
         control=CampaignArm(
@@ -196,8 +205,8 @@ def _family(bundle: AnalysisContextBundle) -> ComparisonFamily:
 
 
 def _judged(family: ComparisonFamily) -> list[FamilyComparison]:
-    """The family's judged comparisons: under a question the aspect's pass rate is a member too (owner, 2026-11-06:
-    every asked question's family holds its pass rate, margin or none), so a judged reading is picked out by kind."""
+    """The family's judged comparisons: the fixture declares the aspect's pass rate primary too, so a judged reading is
+    picked out by kind."""
     return [comparison for comparison in family.comparisons if comparison.reading == "judged"]
 
 
@@ -264,14 +273,14 @@ class TestAFamilyOfTenCorrectsAVerdictAwayAndTheWriterSeesOnlyTheAdjustedP:
         assert "11 comparisons" in family.disclosure and "Holm" in family.disclosure
 
     def test_the_same_reading_alone_is_a_separation_so_the_family_made_the_difference(self) -> None:
-        # Alone means a family of one: asked nothing, the pass rate never joins (it would move every reading's p).
-        family = _family(_bundle([BORDERLINE], questions=False))
+        # Alone means a family of one: the one reading the question is decided on.
+        family = _family(_bundle([BORDERLINE], primary=["extraction.d0"]))
 
         (alone,) = family.comparisons
         assert family.family_size == 1
         assert alone.p_adjusted == pytest.approx(alone.p_raw)
         assert alone.verdict == "improved"
-        # Asked, the question's pass rate is the family's second member, and that alone takes the separation away.
+        # The pass rate declared beside it is the family's second member, and that alone takes the separation away.
         asked = _family(_bundle([BORDERLINE]))
         (judged,) = _judged(asked)
         assert asked.family_size == 2 and judged.p_raw == pytest.approx(alone.p_raw)
@@ -380,23 +389,26 @@ class TestWhatAFamilyCovers:
         assert family.merit_axes == ["cost"]
         assert not [c for c in family.comparisons if c.reading == "judged"]
 
-    def test_no_question_means_one_campaign_wide_family_over_every_reading(self) -> None:
-        """A campaign that asked nothing is not licensed to report chance differences: every comparison is one family."""
+    def test_no_question_means_the_pass_rate_alone_is_tested_and_every_other_reading_is_a_lead(self) -> None:
+        """A campaign that asked nothing is not licensed to report chance differences: it calls its pass rate and
+        nothing else (owner ruling, 2026-12-24: what decides a campaign when nobody says)."""
         bundle = _bundle([CLEAR, *[NOISE] * 9], questions=False)
 
         family = _family(bundle)
         assert bundle.multiple_comparisons.withheld is None
-        assert (family.aspect, family.merit_axes, family.family_size) == (None, [], 10)
-        assert family.disclosure.startswith("This campaign asks no question of this aspect, so every comparison")
+        assert (family.aspect, family.merit_axes, family.family_size) == (None, [], 1)
+        assert family.disclosure.startswith("This campaign asks no question of this aspect, so what it finds is a lead")
+        leads = bundle.multiple_comparisons.exploratory
+        assert leads is not None and {c.verdict for c in leads.comparisons} == {"not_separated"}
 
     def test_a_question_asked_after_the_runs_builds_the_family_one_asked_before_them_builds(self) -> None:
         """Disclosed, never enforced (owner, 2026-10-21): the same question over the same runs reads the same family,
         corrected the same way, whenever it was asked; only the late criteria say the aspect came after them."""
-        timely = _bundle([CLEAR, *[NOISE] * 9])
-        late = _bundle([CLEAR, *[NOISE] * 9], asked_after_runs=True)
+        timely = _bundle([CLEAR, *[NOISE] * 9], primary=())
+        late = _bundle([CLEAR, *[NOISE] * 9], primary=(), asked_after_runs=True)
 
         family = _family(late)
-        assert (family.aspect, family.family_size) == ("b", 11), "ten judged readings and the question's pass rate"
+        assert (family.aspect, family.family_size) == ("b", 1), "the question's pass rate (owner ruling, 2026-12-24)"
         assert late.multiple_comparisons == timely.multiple_comparisons
         assert late.question_declared and timely.question_declared
         (aspect,) = [said for said in late.reading_scope.late_criteria if said.criterion == "aspect"]
@@ -405,15 +417,14 @@ class TestWhatAFamilyCovers:
         assert timely.reading_scope.late_criteria == []
 
     def test_a_chance_difference_in_a_campaign_with_no_question_does_not_separate(self) -> None:
-        """The Done-when case, with no question declared: raw p ≈ 0.026 separates alone and not among ten."""
-        borderline = next(
-            c
-            for c in _family(_bundle([BORDERLINE, *[NOISE] * 9], questions=False)).comparisons
-            if c.name.endswith("d0")
-        )
+        """The Done-when case, with no question declared: raw p ≈ 0.026 separates alone, and among ten readings nobody
+        asked about it is a lead called nothing (owner ruling, 2026-12-24)."""
+        leads = _bundle([BORDERLINE, *[NOISE] * 9], questions=False).multiple_comparisons.exploratory
+        assert leads is not None
+        borderline = next(c for c in leads.comparisons if c.name.endswith("d0"))
         assert borderline.p_raw is not None and borderline.p_raw < 0.05
         assert borderline.verdict == "not_separated"
-        assert borderline.p_adjusted is not None and borderline.p_adjusted >= 0.05
+        assert borderline.p_adjusted is None
 
     def test_no_control_means_no_family(self) -> None:
         bundle = _bundle([CLEAR], control=None)
@@ -653,14 +664,14 @@ def test_the_means_and_counts_are_over_the_cases_the_test_read_and_the_dropped_o
     assert comparison.delta == pytest.approx(sum(accuracy[1][:9]) / 9 - 0.5)
 
 
-def test_the_campaign_wide_family_leaves_out_the_rig_s_own_readings() -> None:
+def test_a_campaign_that_asks_nothing_leaves_out_the_rig_s_own_readings() -> None:
     """With no question, every reading on a merit axis is tested — and judge_ms and cost_usd sit on none.
 
     A judged A/B once reported "judge_ms … improved on the control": the judge phase's time and the blended
     spend that includes the judge's are what it cost to MEASURE an arm, not anything the arm did.
     """
-    family = _family(_bundle([CLEAR], questions=False, apparatus=True))
-    names = {c.name for c in family.comparisons}
+    comparisons = _bundle([CLEAR], questions=False, apparatus=True).multiple_comparisons
+    names = {c.name for family in comparisons.stated_families() for c in family.comparisons}
     assert "extraction.d0" in names
     assert not names & {"judge_ms", "cost_usd", "program_cost", "async_wait_ms"}
 

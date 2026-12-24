@@ -768,10 +768,12 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
             "The readings the campaign's question is decided on, declared before the results: each a measure by its "
             f"key, a goal-state check by its verbatim text, a judged dimension by its name, or `{PASS_RATE_READING}` "
             "for the overall pass rate, each on an axis the question asks about. The aspect's decision family is then "
-            "these readings alone, corrected together; every other reading on those axes is exploratory, read in a "
-            "family of its own with its own correction, and decides nothing. Set with the aspect's question "
-            "(`Aspect.asked_at`), as its bars are, and named as set late where that is after its first result. Empty "
-            "= none declared: every reading on the asked axes, and the pass rate, is in the decision family."
+            "these readings alone, corrected together; every other reading on those axes is a lead, shown with its own "
+            "figures and called nothing. Set with the aspect's question (`Aspect.asked_at`), as its bars are. Not "
+            "declared before the aspect's first result, they are named as set late and the question is decided on every "
+            "reading they could have been picked from, corrected together. Empty = none declared: the pass rate decides, "
+            "with the readings on cost, latency and reliability where `merit_axes` names those axes; an aspect nothing "
+            "can fail a trial on has no pass rate, and every reading on the asked axes decides it."
         ),
     )
     pass_checks: list[str] = Field(

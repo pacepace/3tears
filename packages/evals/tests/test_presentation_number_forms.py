@@ -102,14 +102,16 @@ def scaled() -> CampaignReport:
 
 
 def _with_intervals(blocks: Iterable[object]) -> TableBlock:
-    """The first contrasts table of some blocks, each row with the stricter test's interval its statistics fold holds."""
+    """The first contrasts table of some blocks with the leads' rows under it, each row with the stricter test's interval
+    its statistics fold holds."""
     held = {block.name: block for block in reversed(list(blocks)) if isinstance(block, TableBlock)}
-    table, statistics = held["comparisons"], held["comparison_statistics"]
     rows = [
         {**row, "interval": stats.get("interval", row.get("interval"))}
-        for row, stats in zip(table.rows, statistics.rows, strict=True)
+        for stem in ("", "exploratory_")
+        if f"{stem}comparisons" in held
+        for row, stats in zip(held[f"{stem}comparisons"].rows, held[f"{stem}comparison_statistics"].rows, strict=True)
     ]
-    return table.model_copy(update={"rows": rows})
+    return held["comparisons"].model_copy(update={"rows": rows})
 
 
 def _comparisons(page: CampaignReport) -> TableBlock:
@@ -142,16 +144,14 @@ def test_a_change_in_points_reads_signed_at_its_rate_s_places_and_its_interval_s
     """Field accuracy's candidate-b change of -6.0 points printed ``-6 pts`` beside ``+3.6``'s ``3.6 pts``, and Refund
     amount check's interval ``[-6.9, 11] pts``. Every change reads signed at its rate's places, which its narrowest
     interval sets (Field accuracy's tenth, Refund amount check's tenth), both ends of its interval alike and
-    signed, the unit once; the pass rate's ``-0.03046`` end reads ``-0.03``, never ``-0`` or ``0``. Refund amount
-    check's narrowest interval is 6 points wide, so it reads to a tenth at two significant figures of that width."""
+    signed, the unit once, and no end off zero reads as ``0``. Refund amount check's narrowest interval is 6 points
+    wide, so it reads to a tenth at two significant figures of that width."""
     table = _comparisons(scaled)
     field = {row["contrast"]: row for row in _rows(table, "Field accuracy")}
     assert field["candidate-b"]["change"] == "-6.0 pts"
     assert field["candidate-a"]["change"] == "+3.6 pts"
     refund = {row["contrast"]: row for row in _rows(table, "Refund amount check")}
-    assert refund["candidate-a"]["interval"] == "-6.9 to +11.0 pts"
-    passes = {row["contrast"]: row for row in _rows(table, "Pass rate")}
-    assert passes["candidate-b"]["interval"] == "-15 to -0.03 pts"
+    assert refund["candidate-a"]["interval"] == "-3.9 to +8.2 pts"
     for row in table.rows:
         text = row["interval"].text
         if text.endswith(" pts"):
