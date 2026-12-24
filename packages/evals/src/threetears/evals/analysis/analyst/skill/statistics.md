@@ -10,10 +10,10 @@ A comparison with the control (or, in a campaign with none, with its reference a
 |---|---|---|
 | under 1% | clear | The difference, flatly. |
 | 1% to 10% | likely | The direction, as likely: "likely worse on arrival". |
-| over 10% | could be chance | At most "maybe better"; from about half the time up, "no sign of a difference". |
+| over 10% | could be chance | "No clear difference", naming no direction. |
 
 - **Say what the evidence leans toward, and how strongly.** Hiding a likely difference misleads as much as promoting one that could be chance. A "likely" is never dropped and never written as a fact; no call rests on a "could be chance".
-- **High luck is never "the same".** No sign of a difference is not a sign there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no sign of a difference".
+- **High luck is never "the same".** "No clear difference" says this run can't show one, not that there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no clear difference".
 - **Among many comparisons a few look unlikely by luck alone,** so a tag stands by itself only on what the question is decided on. Any other difference is a **finding** when its luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or when the same measure is likely or clear, in the same direction, on every aspect it was read on, three or more. Otherwise it is a **lead**: kept off page one and said as one ("worth a rerun"), or left in `omitted` for that reason. A finding that spans several comparisons is as strong as the weakest of them.
 - **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval corrected for every comparison in its family, which the appendix prints. A line is cleared, missed or unsettled on that interval alone, whatever the luck.
 - **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
