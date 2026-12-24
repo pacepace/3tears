@@ -24,7 +24,6 @@ from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRule
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock, TableCell
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.kernel.numbers import MoneyForm
 
 
 def test_a_number_without_its_decided_text_is_refused_naming_the_cell() -> None:
@@ -81,8 +80,8 @@ def test_a_level_carries_its_text_and_the_cell_opens_with_it() -> None:
 
 def test_money_writes_its_sign_on_every_end_and_any_other_unit_once() -> None:
     forms = PageForms.off_page()
-    money = forms.money_cell(MoneyForm(decimals=0), 20.0, (16.0, 25.0))
-    assert (money.text, forms.interval_alone(money).text) == ("$20", "$16 to $25")
+    money = forms.money_cell(20.0, (16.0, 125.0))
+    assert (money.text, forms.interval_alone(money).text) == ("$20.00", "$16.00 to $125")
     # A count reads whole and grouped, as every count does.
     assert forms.count_cell(1234).text == "1,234" and forms.count_cell(2.5).text == "2.5"
     rate = TableCell(value=85.0, unit=PERCENT, value_text="85%", low=80.0, high=89.0, low_text="80", high_text="89")

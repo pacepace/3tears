@@ -692,6 +692,7 @@ _SELF_KEYED_PAYLOAD_READERS: dict[str, tuple[tuple[str, str], ...]] = {
     # module's schema, not a host's. Separately, a comparison's plainly named arm states its name on
     # its RUN's payload under the module's arm key, which the module's own arm-lever reader reads back:
     # the run payload is not the case payload, so the arm is not nested under the case key.
+    "quick/ran.py": (("RAN_KEY", "ran_payload"),),
     "quick/one_call.py": (("_CASE_KEY", "_case_payload"), ("_ARM_PAYLOAD_KEY", "_arm_payload")),
     # A world run's kind seeds each cell from the starting state the eval stored beside the case, under
     # the world module's own key, which that module writes and reads.

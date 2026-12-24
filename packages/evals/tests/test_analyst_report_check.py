@@ -583,7 +583,12 @@ def _served(tool: MountedTool) -> list[str]:
 #: before: nothing else moved.
 #: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
 #: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
-_EVALS_BYTES = "9aa423473e3c1dddd58c119cf73c34233e900d1cd2047adfe53c39e3e05c9570"
+#: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
+#: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
+#: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
+#: The evals tool moved again when analyst_gaps_list's detail came to name code's own suspect gaps: a tool that broke, and
+#: an internal id printed on a page.
+_EVALS_BYTES = "501e1aa222810be7ca4a82bd6e407ce81eae16a71e476a2cda239664e053f19b"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -609,7 +614,25 @@ _EVALS_BYTES = "9aa423473e3c1dddd58c119cf73c34233e900d1cd2047adfe53c39e3e05c9570
 #: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
 #: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
 #: the gap. Diffed against the text served before: nothing else moved.
-_EDITOR_BYTES = "41ef543aa9d3d8368f4962f2a168034cb5e7f3686abd80701849863b4469e3a6"
+#: The editor's and the analyst's moved again when a reading's rerun came to be sized for the test that decides it,
+#: with its cost: ``settle_cases``'s page says a margin's and a paired pass-rate row's sizes are the strict test's,
+#: from the spread of one case's change, and that such a row prices each size; and, in the editor's, the grammar's
+#: ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same and list ``cases``, the
+#: ``cost_needed`` fields and the detectable gaps, and ``cost.unreported.``'s says a missing cost is not counted, never
+#: "reported none". Diffed against the text served before: those five lines in the editor's, the one in the analyst's.
+#: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
+#: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
+#: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
+#: The editor's moved again when two arms with no control came to be sized as paired where their pair reading states
+#: the spread of their case differences: the grammar's ``settle.passed.`` line says which basis a row is, and that the
+#: size is the same with a control or without. Diffed against the text served at 7f95a5103: that line alone. That
+#: commit's own text had already left its pin by two money lines, which this pin takes with it and which are the money
+#: rule's to answer for: ``usd_whole``'s example reads "$1,892" (was "$1,900"), in the analyst's too, and
+#: ``cost_per_month.``'s line no longer says "two significant figures from $100".
+#: Moved again when a cost gap over several aspects came to read from the least to the most, and a price to name the
+#: aspect it is read on (#1126): the `cost.gap.` and `price.` lines; and when the cost page came to say
+#: "a substituted delivery", the engine's own term, for a host's.
+_EDITOR_BYTES = "1fedaf77ead42cb71055dad3e042a7cae43b791bf69e5a46d312b1411ab6cf1b"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -639,8 +662,12 @@ _ANALYST_ACTIONS_BEFORE = [
 #: "the examples kept and the trials the pass rule failed".
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
-#: (see _EDITOR_BYTES).
-_ANALYST_BYTES = "3d6a1b0af8b4e63bea8988410e1f07b59cb3350328d9447892ef387657a4454d"
+#: (see _EDITOR_BYTES), and again for money's one rule (see there too).
+#: Moved again for the sizes and cost of a reading's rerun (see _EDITOR_BYTES): ``settle_cases``'s page alone.
+#: Moved again by ``usd_whole``'s example alone, "$1,892" for "$1,900" (see _EDITOR_BYTES): the text served at
+#: 7f95a5103 had left the pin by that line.
+#: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
+_ANALYST_BYTES = "5bb622fcaaf4d507e331c229d5e9ad17f5687950f3679333555f2dcf032220e2"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

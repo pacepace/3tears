@@ -10,7 +10,7 @@ from __future__ import annotations
 import dataclasses
 import math
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from fractions import Fraction
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
@@ -910,6 +910,7 @@ def _frontier_point(
     contestant: ContestantKey,
     k: int,
     rubric_threshold: int,
+    pass_checks: Collection[str],
     cassette_modes_by_run: Mapping[str, str],
     templates_by_run: Mapping[str, str | None],
     degraded_by_run: Mapping[str, str],
@@ -937,6 +938,7 @@ def _frontier_point(
         beside it.
     :param k: The subject's depth, at which ``pass_hat_k`` is read (:attr:`SubjectFrontier.k`).
     :param rubric_threshold: Pass threshold forwarded to pass^k.
+    :param pass_checks: The checks a pass is declared to be made of, forwarded to pass^k; empty holds every check.
     :param cassette_modes_by_run: Every candidate run's recorded ``cassette_mode``, keyed by
         run id; narrowed here to the runs these results came from. **Required and
         deliberately without a default**, for the reason
@@ -979,19 +981,34 @@ def _frontier_point(
     # on the report's census, read off the same descriptions.
     catalog = measure_catalog_of(results, profile.measures if profile is not None else None)
     pooled = pool_pass_hat_k(
-        headline_results, cell_of_run=cells.of_run, k=k, catalog=catalog, rubric_threshold=rubric_threshold
+        headline_results,
+        cell_of_run=cells.of_run,
+        k=k,
+        catalog=catalog,
+        rubric_threshold=rubric_threshold,
+        pass_checks=pass_checks,
     )
     pass_hat_k = pooled["pass_hat_k"]
     pass_hat_1 = pass_hat_k_at(pooled["pass_hat_k_curve"], 1)["pass_hat_k"]
     # The same cases the headline averages, one estimate each: the interval runs over them, and a
     # domination test pairs two contestants on the test cases both measured.
     attempts, _ = pool_pass_hat_k_attempts(
-        headline_results, cell_of_run=cells.of_run, catalog=catalog, rubric_threshold=rubric_threshold
+        headline_results,
+        cell_of_run=cells.of_run,
+        catalog=catalog,
+        rubric_threshold=rubric_threshold,
+        pass_checks=pass_checks,
     )
     readings = [
         reading.model_copy(
             update=_cell_pass_hat_k(
-                results, reading.run_ids, cells.of_run, k=k, catalog=catalog, rubric_threshold=rubric_threshold
+                results,
+                reading.run_ids,
+                cells.of_run,
+                k=k,
+                catalog=catalog,
+                rubric_threshold=rubric_threshold,
+                pass_checks=pass_checks,
             )
         )
         for reading in cells.readings
@@ -1529,6 +1546,7 @@ def _cell_pass_hat_k(
     k: int,
     catalog: Mapping[str, MetricDescriptor],
     rubric_threshold: int,
+    pass_checks: Collection[str],
 ) -> dict[str, float | int | None]:
     """One cell's own pass^k at the point's depth, over its own results.
 
@@ -1541,6 +1559,7 @@ def _cell_pass_hat_k(
         k=k,
         catalog=catalog,
         rubric_threshold=rubric_threshold,
+        pass_checks=pass_checks,
     )
     return {"pass_hat_k": entry["pass_hat_k"], "n_cases_at_k": entry["n_cases_at_k"]}
 
@@ -1956,6 +1975,7 @@ def compute_frontier(
     bar: float | None = None,
     subject_id: str | None = None,
     rubric_threshold: int = 3,
+    pass_checks: Collection[str] = (),
     known_run_ids: set[str] | None = None,
     archived_run_ids: set[str] | None,
     profile: HostProfile | None = None,
@@ -2045,6 +2065,8 @@ def compute_frontier(
         counts as a passing dimension — and recorded on the answer
         (:attr:`FrontierResult.rubric_threshold`). A campaign's bundle passes its
         behavior's declared threshold.
+    :param pass_checks: The checks an aspect's design declares a pass is made of (``AspectDesign.pass_checks``),
+        forwarded to pass^k. Empty, as for a scope read under no aspect, holds an attempt to every check.
     :param known_run_ids: Every run id in the corpus, so a result excluded by the
         caller's own run filter (in ``known_run_ids`` but not ``runs``) is
         counted as filtered-on-request rather than unplaceable. See
@@ -2168,6 +2190,7 @@ def compute_frontier(
                     contestant=key,
                     k=subject_k,
                     rubric_threshold=rubric_threshold,
+                    pass_checks=pass_checks,
                     cassette_modes_by_run=cassette_modes_by_run,
                     templates_by_run=templates_by_run,
                     degraded_by_run=degraded_by_run,

@@ -32,6 +32,7 @@ from threetears.evals.analysis.report.serialize_md import campaign_report_markdo
 from threetears.evals.analysis.service import assemble_campaign_bundle, campaign_report
 from threetears.evals.kernel import EvalCampaign, EvalStorage
 from threetears.evals.kernel.errors import ConflictError, ValidationFailedError
+from threetears.evals.kernel.metrics import MATCH_MEASURE
 from threetears.evals.run.curation import delete_run
 from threetears.evals.schema import EvalRun, SweepableValue
 from threetears.evals.storage import InMemoryDocumentStore
@@ -188,6 +189,55 @@ def test_declared_before_the_first_result_nothing_reads_as_set_late(storage: Eva
     ], "the control first, whichever run joined first, and dated when it was declared"
     assert _late(storage, joined) == []
     assert _SAID_LATE not in _page(storage, joined)
+
+
+def test_what_a_pass_is_made_of_is_declared_in_the_same_create_and_is_not_late(storage: EvalStorage) -> None:
+    aspect = _aspect()
+    aspect["design"]["pass_checks"] = [MATCH_MEASURE]
+    campaign = _create(storage, aspects=[aspect])
+    _run(storage, "run-narrow", TOYHOST_NARROW)
+    _run(storage, "run-wide", TOYHOST_WIDE)
+    joined = _join(storage, campaign, "run-wide", "run-narrow")
+
+    assert joined.aspects[0].design is not None and joined.aspects[0].design.pass_checks == [MATCH_MEASURE]
+    assert joined.aspects[0].pass_checks_declared_at is None, "declared with the aspect, so at its time"
+    assert _late(storage, joined) == []
+
+
+def test_pass_checks_set_on_a_finished_round_are_dated_then_and_nothing_else_is(storage: EvalStorage) -> None:
+    """The one way a finished campaign's stored results are read under another pass: adopted, with nothing run again."""
+    source = _create(storage)
+    after = source.declared_at
+    assert after is not None
+    _run(storage, "run-narrow", TOYHOST_NARROW, scored_at=after)
+    _run(storage, "run-wide", TOYHOST_WIDE, scored_at=after)
+    _join(storage, source, "run-wide", "run-narrow")
+
+    adopted = _create(storage, aspects_from=[source.id], question="", pass_checks={"extract": [MATCH_MEASURE]})
+
+    (aspect,) = adopted.aspects
+    assert aspect.asked_at == source.aspects[0].asked_at and aspect.pass_checks_declared_at is not None
+    assert _late(storage, adopted) == ["pass_rule"]
+    page = _page(storage, adopted)
+    assert "The rule for what counts as a pass on extract was set after the results there existed" in page
+    assert _late(storage, source) == [], "the source reads as it did"
+
+
+@pytest.mark.parametrize(
+    ("given", "said"),
+    [
+        ({"elsewhere": [MATCH_MEASURE]}, "pass_checks names 'elsewhere', which is no adopted aspect"),
+        ({"extract": ["cost_usd"]}, "'cost_usd' is not graded pass or fail"),
+        ({"extract": [MATCH_MEASURE, MATCH_MEASURE]}, "more than once"),
+    ],
+    ids=["no adopted aspect", "no check", "repeated"],
+)
+def test_pass_checks_an_adopted_aspect_cannot_hold_are_refused(
+    storage: EvalStorage, given: dict[str, list[str]], said: str
+) -> None:
+    source = _create(storage)
+    with pytest.raises(ValidationFailedError, match=said):
+        _create(storage, aspects_from=[source.id], question="", pass_checks=given)
 
 
 @pytest.mark.parametrize("ahead", [True, False], ids=["declared ahead", "from runs"])

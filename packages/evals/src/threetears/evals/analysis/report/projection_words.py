@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 from threetears.evals.analysis.floors import CasesNeeded, SampleProjection
 from threetears.evals.analysis.report.unit_once import interval_beside
-from threetears.evals.kernel.numbers import MoneyForm
 
 if TYPE_CHECKING:
     # A page's forms decide over figures a floor's readings hold, so the module that decides them reads those: a page
@@ -22,12 +21,9 @@ if TYPE_CHECKING:
     from threetears.evals.analysis.report.forms import PageForms
 
 
-def projected_cell(
-    projection: SampleProjection, need: CasesNeeded, form: MoneyForm | None = None, *, forms: PageForms
-) -> str:
-    """One side of a projection as a table cell says it, with its cost: ``107 cases, $2.7``, ``this run's 12 cases``,
-    ``re-run the lost trials``, ``more than 10000 cases`` or ``none would``. Handed the form every projected cost the
-    table states reads in (#993), the cost, to two figures, is written in it (``107 cases, $2.70`` beside ``$27.00``).
+def projected_cell(projection: SampleProjection, need: CasesNeeded, *, forms: PageForms) -> str:
+    """One side of a projection as a table cell says it, with its cost: ``107 cases, $2.70``, ``this run's 12 cases``,
+    ``re-run the lost trials``, ``more than 10000 cases`` or ``none would``.
     The page's ``forms`` state the count and the cost
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.projected_money`).
     """
@@ -42,7 +38,7 @@ def projected_cell(
     cost = projection.cost(need)
     if cost is None:
         return f"{need.cases} cases"
-    return f"{need.cases} cases, {forms.projected_money(cost, form).text}"
+    return f"{need.cases} cases, {forms.money_in(cost).text}"
 
 
 def projection_note(

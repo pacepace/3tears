@@ -252,7 +252,7 @@ def test_a_control_level_that_is_not_its_trials_passed_says_what_it_is_a_mean_of
     assert row[f"arm:{page.readings.control}"].text == "21% (mean of 380 cases)"
     # The trials passed stay one step down, in the fold.
     folded = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects")
-    assert {cells["control"].text for cells in folded.rows} == {"167 of 828 trials"}
+    assert {cells["control"].text for cells in folded.rows} == {"167 of 828 graded trials, 8 trials not graded"}
 
 
 def test_a_control_whose_trials_passed_are_its_baseline_states_its_count() -> None:

@@ -170,8 +170,9 @@ def test_an_aspect_is_said_once() -> None:
 # --- the page says them --------------------------------------------------------------------------------------------
 
 
-def _page(tests: list[dict[str, str]], change: _Change | None = _defined) -> DocPage:
-    return build(*_read(tests, change), strict=False)
+def _page(tests: list[dict[str, str]], change: _Change | None = _defined, *, table: bool = True) -> DocPage:
+    doc, report_input = _read(tests, change)
+    return build(doc if table else doc.model_copy(update={"compare": None}), report_input, strict=False)
 
 
 def _forms(page: DocPage) -> list[str]:
@@ -180,12 +181,23 @@ def _forms(page: DocPage) -> list[str]:
     return [plain, doc_page_markdown(page).replace("**", "").replace("\\", ""), above_appendix_text(page)]
 
 
-def test_the_lines_stand_between_the_headline_and_the_table_in_every_form() -> None:
+def test_the_lines_stand_under_the_headline_in_every_form() -> None:
+    # Page one's table says the cases over its columns, so the title says them only where the page draws no table.
+    bare = _page([_LINE], table=False)
+    assert bare.tests_title == "What was tested, on 299 cases"
+    for form in _forms(bare):
+        assert form.index("Keep September") < form.index(bare.tests_title) < form.index(_LINE["text"])
     page = _page([_LINE])
-    assert page.tests_title == "What was tested, on 299 cases"
-    for form in _forms(page):
-        assert form.index("Keep September") < form.index("What was tested") < form.index(_LINE["text"])
-        assert form.index(_LINE["text"]) < form.index("Luck alone")
+    assert page.tests_title == "What was tested"
+    drawn, *plain = _forms(page)
+    # The drawn table says each line in its own test's row, under the headline, with no title over them.
+    assert page.tests_title not in drawn and drawn.count(_LINE["text"]) == 1
+    row = drawn.index("Character adherence (v2)", drawn.index("Keep September"))
+    assert drawn.index("299 cases") < row < drawn.index(_LINE["text"]) < drawn.index("85.3%", row)
+    # The plain forms say them between the headline and the table.
+    for form in plain:
+        assert "299 cases" in form and form.index("Keep September") < form.index(page.tests_title)
+        assert form.index(page.tests_title) < form.index(_LINE["text"]) < form.index("Luck alone")
 
 
 def test_a_line_says_how_many_checks_a_pass_takes_counted_off_the_rule() -> None:
@@ -213,14 +225,14 @@ def test_two_aspects_are_counted_and_a_case_count_is_said_only_where_every_arm_r
         return change
 
     lines = [_LINE, {"aspect": "arrival", "text": "A listener joins a silent room. Does the host greet them?"}]
-    assert _page(lines, another(299)).tests_title == "2 tests, 299 cases each"
-    assert _page(lines, another(20)).tests_title == "2 tests"
+    assert _page(lines, another(299), table=False).tests_title == "2 tests, 299 cases each"
+    assert _page(lines, another(20), table=False).tests_title == "2 tests"
 
     def uncounted(held: dict[str, Any]) -> None:
         another(299)(held)
         held["aspects"][1].pop("depth")
 
-    assert _page(lines, uncounted).tests_title == "2 tests"
+    assert _page(lines, uncounted, table=False).tests_title == "2 tests"
     assert [test.aspect for test in _page(lines, another(20)).tests] == ["Character adherence (v2)", "Arrival"]
 
 

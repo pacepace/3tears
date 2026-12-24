@@ -43,16 +43,20 @@ from threetears.evals.analysis.report.call import (
     every_caveat,
     late_subject,
 )
+from threetears.evals.analysis.report.doc_page.compare import compared_with
 from threetears.evals.analysis.report.doc_page.model import DocCaveatLine
 from threetears.evals.analysis.report.doc_page.words import (
     CAVEAT_LABELS,
     CODE_CONDITIONS,
     CONDITIONS_JOIN,
     DIFFERED,
+    DIFFERED_WHY,
     LATE_CHOICES,
     LATE_SENTENCE,
     MANY_ARMS,
+    OBSERVED_NAMES,
     ONLY_ON,
+    REMARKS_JOIN,
     SHORT_RUNS,
     SMALL_COUNTS,
     TANGLED,
@@ -74,6 +78,8 @@ __all__ = [
     "code_condition",
     "condition_clause",
     "page_order",
+    "reads_as_condition",
+    "says_nothing",
 ]
 
 #: The caveat kinds whose id names something by a reader name, and which kind of name it is.
@@ -91,7 +97,17 @@ _REVERSES, _DECIDES, _REST, _CHECKED = range(4)
 _LEADS = 2
 
 #: What a writer may open a condition on, which the page's own words say already.
-_CONDITION_OPENING = re.compile(r"^(?:only\s+)?if\s+", re.IGNORECASE)
+_CONDITION_OPENING = re.compile(r"^(?:material\s+)?(?:only\s+)?if\b,?\s*", re.IGNORECASE)
+
+#: How a text opens that finishes no "if": it says what the caveat bears on ("only for the lean", "material to any
+#: call"), or states a fact in a sentence of its own ("Every gate but latency is judged").
+_REMARK_OPENING = re.compile(
+    r"^(?:(?i:material\b|only\s+(?:at|for|in|on|to|when|where|with)\b|when(?:ever)?\b|where(?:ver)?\b|(?:the\s+)?high\s+applies\b)"
+    r"|(?:All|Each|Every|No|None|Nothing)\b)"
+)
+
+#: The words a clause opens on in lower case, since the page writes what stands before them.
+_CLAUSE_OPENERS = frozenset(("A", "An", "Another", "Any", "It", "One", "Our", "People", "Some", "That", "The", "This"))
 
 
 @dataclass(frozen=True)
@@ -136,15 +152,29 @@ _KIND_ORDER: Mapping[str, int] = {
 
 
 def condition_clause(text: str) -> str:
-    """A caveat's condition as the clause that finishes ``which matters if``: with no opening ``if`` or ``only if`` and
-    no full stop, which the page's sentence writes.
+    """A caveat's condition as the clause that finishes ``which matters if``: with no opening ``if``, ``only if`` or
+    ``material if`` and no full stop, which the page's sentence writes. A text that finishes none
+    (:func:`reads_as_condition`) is as it stands, with no full stop.
 
     :param text: The condition, its figure keys written out.
     :return: The clause.
     """
     clause = " ".join(text.split())
     opening = _CONDITION_OPENING.match(clause)
-    return (clause[opening.end() :] if opening else clause).rstrip(".")
+    said = (clause[opening.end() :] if opening else clause).rstrip(".")
+    return said[:1].lower() + said[1:] if said.partition(" ")[0] in _CLAUSE_OPENERS else said
+
+
+def reads_as_condition(text: str) -> bool:
+    """Whether a caveat's condition finishes ``which matters if``. A document stored before that sentence was the page's
+    could write a remark there, saying what the caveat bears on (``Only for the lean, whose range reaches the gate.``);
+    after an "if" that says nothing.
+
+    :param text: The condition, as written or with its figure keys written out.
+    :return: Whether it does.
+    """
+    said = " ".join(text.split())
+    return _CONDITION_OPENING.match(said) is not None or _REMARK_OPENING.match(said) is None
 
 
 # --- the order -----------------------------------------------------------------------------------------------------
@@ -177,6 +207,38 @@ def _landed(doc: ReportDoc) -> dict[str, bool]:
     return landed | {named: False for claim in doc.claims for named in claim.caveats if named not in landed}
 
 
+def says_nothing(doc: ReportDoc, report_input: ReportInput) -> frozenset[str]:
+    """The caveats code assigns that the page has nothing to say of, so it prints none and a document need not list them.
+
+    - The best of several is partly the luckiest: only where the document picks one of them, by recommending it or
+      leaning to it.
+    - A setting that differed: with no control nothing declares what is compared, so a setting that is all that moved on
+      each arm that moved it is raised too, and it is the thing the page compares, never what clouds it.
+
+    :param doc: The document.
+    :param report_input: The report input it was written from.
+    :return: Their ids.
+    """
+    against = compared_with(report_input, doc.compare)
+    leans = any(entry.slot == "our_lean" for entry in doc.decision)
+    silent = set()
+    # Where nothing says which arm the others are read against, a setting is what is compared only if it is so from each.
+    bases = [against] if against is not None else [arm.id for arm in report_input.arms]
+    read_from = [caveat_touches(report_input, base) for base in bases] if _uncontrolled(report_input) else []
+    for caveat in every_caveat(report_input):
+        if isinstance(caveat, ImpliedCaveat) and caveat.kind == "best_of_n":
+            if not leans and not set(doc.recommends) & set(caveat.arms):
+                silent.add(caveat.id)
+        elif caveat.kind == "confound" and read_from and all(held[caveat.id].arms == () for held in read_from):
+            silent.add(caveat.id)
+    return frozenset(silent)
+
+
+def _uncontrolled(report_input: ReportInput) -> bool:
+    """Whether the campaign names no control, so nothing in it says which change it tests."""
+    return all(arm.role != "control" for arm in report_input.arms)
+
+
 def page_order(doc: ReportDoc, report_input: ReportInput) -> tuple[list[RankedCaveat], list[RankedCaveat]]:
     """The document's caveats in the page's order, those of one cause together (this module's account).
 
@@ -184,11 +246,14 @@ def page_order(doc: ReportDoc, report_input: ReportInput) -> tuple[list[RankedCa
     :param report_input: The report input it was written from.
     :return: The at most two page one says in full, then the rest.
     """
-    touches = caveat_touches(report_input)
+    touches = caveat_touches(report_input, compared_with(report_input, doc.compare))
+    silent = says_nothing(doc, report_input)
     assigned = {caveat.id: caveat for caveat in every_caveat(report_input)}
     arms, measures = _deciding(doc, report_input)
     groups: dict[tuple[str, bool], _Group] = {}
     for place, (caveat_id, checked) in enumerate(_landed(doc).items()):
+        if caveat_id in silent:
+            continue
         touch = touches.get(caveat_id)
         if touch is None:
             touch = (
@@ -272,10 +337,11 @@ def _unreported_name(observation: str, report_input: ReportInput) -> str:
 def _setting_name(caveat_id: str, report_input: ReportInput) -> str:
     """What a confound's id names, its namespace left off: a setting by its declared name, else in words; a resolved
     setting folded into the one written into it by that one's, since the two are one change."""
-    name = report_input.caveats.knobs.get(caveat_id.partition(":")[2]) or caveat_id.rsplit(":", 1)[-1]
+    dimension = caveat_id.partition(":")[2]
+    name = report_input.caveats.knobs.get(dimension) or caveat_id.rsplit(":", 1)[-1]
     if name in report_input.lever_names:
         return lever_reader_name(name, report_input.lever_names)
-    return humanize("dimension", name)
+    return OBSERVED_NAMES.get(dimension) or humanize("dimension", name)
 
 
 def _confound_fact(
@@ -324,7 +390,12 @@ def _clearing(caveat: Caveat | ImpliedCaveat, look: PageLook) -> tuple[str, str]
 
 
 def _fact(
-    caveats: Sequence[Caveat | ImpliedCaveat], report_input: ReportInput, look: PageLook, *, named_arms: bool = True
+    caveats: Sequence[Caveat | ImpliedCaveat],
+    report_input: ReportInput,
+    look: PageLook,
+    against: str | None,
+    *,
+    named_arms: bool = True,
 ) -> str:
     """The caveats of one cause as one short sentence with no full stop, opening in lower case where it opens on a word
     of its own."""
@@ -333,7 +404,8 @@ def _fact(
     if first.kind == "late":
         return _late_label(ids, report_input, look)
     if first.kind == "confound":
-        return _confound_fact(ids, caveat_touches(report_input)[first.id], report_input, look, named_arms=named_arms)
+        touch = caveat_touches(report_input, against)[first.id]
+        return _confound_fact(ids, touch, report_input, look, named_arms=named_arms)
     if first.kind == "short_run":
         return _short_label(ids, report_input, look, named_arms=named_arms)
     named = _READER_NAMED.get(first.kind)
@@ -348,7 +420,13 @@ def _fact(
 
 
 def caveat_label(
-    caveats: Sequence[Caveat | ImpliedCaveat], report_input: ReportInput, look: PageLook, *, only: Sequence[str] = ()
+    caveats: Sequence[Caveat | ImpliedCaveat],
+    report_input: ReportInput,
+    look: PageLook,
+    *,
+    against: str | None = None,
+    only: Sequence[str] = (),
+    why: bool = False,
 ) -> str:
     """One caveat code assigns, or several said together, as one short sentence with no full stop: the fact, naming what
     its id names as a reader is shown it.
@@ -356,16 +434,20 @@ def caveat_label(
     :param caveats: The caveats, of one cause, or all about ``only``.
     :param report_input: The report input they are assigned on.
     :param look: The page's look, whose names a reader is shown.
+    :param against: The arm the page's table reads the others against, by id, where it holds one.
     :param only: The arms outside the comparison they are all about, which the line then opens on; none otherwise.
+    :param why: Whether to say why something else that differed matters, where the line's condition does not: code's
+        own condition for it does.
     :return: The sentence.
     """
     if not only:
-        return label_case(_fact(caveats, report_input, look))
-    touches = caveat_touches(report_input)
+        said = label_case(_fact(caveats, report_input, look, against))
+        return said + DIFFERED_WHY if why and len(caveats) == 1 and caveats[0].kind == "confound" else said
+    touches = caveat_touches(report_input, against)
     causes: dict[str, list[Caveat | ImpliedCaveat]] = {}
     for caveat in caveats:
         causes.setdefault(touches[caveat.id].cause, []).append(caveat)
-    facts = [_fact(held, report_input, look, named_arms=False) for held in causes.values()]
+    facts = [_fact(held, report_input, look, against, named_arms=False) for held in causes.values()]
     return ONLY_ON.format(arms=_and_list([look.arm(arm).name for arm in only]), facts="; ".join(facts))
 
 
@@ -385,5 +467,7 @@ def caveat_line(label: str, conditions: Sequence[str]) -> DocCaveatLine:
     :param conditions: Its conditions, their keys written out, one per caveat it says.
     :return: The line.
     """
-    clauses = dict.fromkeys(clause for clause in map(condition_clause, conditions) if clause)
-    return DocCaveatLine(label=label, text=CONDITIONS_JOIN.join(clauses), checked=False)
+    clauses = {one: reads_as_condition(one) for one in dict.fromkeys(conditions)}
+    text = dict.fromkeys(clause for one, reads in clauses.items() if reads and (clause := condition_clause(one)))
+    remarks = dict.fromkeys(label_case(condition_clause(one)) for one, reads in clauses.items() if not reads)
+    return DocCaveatLine(label=label, text=CONDITIONS_JOIN.join(text), remark=REMARKS_JOIN.join(remarks), checked=False)

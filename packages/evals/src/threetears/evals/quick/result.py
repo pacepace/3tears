@@ -109,7 +109,7 @@ from threetears.evals.kernel.metrics import (
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.figures import report_rulers
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.blocks import DisclosureBlock
+from threetears.evals.analysis.report.blocks import CHANGED_SINCE_ANCHOR, DisclosureBlock, TableColumn, table_row
 from threetears.evals.analysis.report.aspect.contrasts import (
     aspect_verdict,
     claim_share_plans,
@@ -138,6 +138,7 @@ from threetears.evals.run.blind_review import REVIEWER_PURPOSE, plan_review
 from threetears.evals.quick.claims import ClaimCell, claim_cell
 from threetears.evals.quick.judged import BorrowedJudgeClient, Judge, JudgeExamples, judge_client
 from threetears.evals.quick.one_call import ARM_LEVER, CALLABLE_KIND
+from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.run import get_result_trace, list_results
 from threetears.evals.analysis.style import measure_name, measure_name_of
@@ -279,6 +280,9 @@ class Result:
     :ivar labelled_arms: Each arm's name, by the words the report names it by (``baseline``).
     :ivar arm_labels: The name every surface prints each arm named as factors by (:func:`_shown_arm_name`), by its
         variant key; empty for arms named plainly, which every surface names by their variants.
+    :ivar code_since: Whether a runner's or a grader's code is known to have changed after cases this result reads ran
+        (``state`` is ``changed``, which fails :meth:`gate`), or that is not known (``not_known``), and what the print and
+        the pages open with of it (:func:`with_code_since`); ``None`` for neither.
     """
 
     name: str
@@ -310,6 +314,12 @@ class Result:
     grader_readings: tuple[str, ...] = field(default=(), repr=False, compare=False)
     question: str | None = None
     margin: float | None = None
+    code_since: CodeSince | None = None
+
+    @property
+    def changed_since(self) -> str | None:
+        """What the print and the pages open with of :attr:`code_since`; ``None`` where there is nothing to say."""
+        return None if self.code_since is None else self.code_since.said
 
     # --- one arm, or the arm named ----------------------------------------------------------------------------------
 
@@ -605,22 +615,24 @@ class Result:
         :param full: Every arm's whole summary and the whole report, Methods included, as Markdown.
         :return: The text.
         """
-        # Every arm's total in one form, the page's for its test costs (plain dollars to two significant figures), and
-        # every role's share of one in another.
+        # Every arm's total, and every role's share of one: totals, which count nothing and are never scaled.
         totals = money_ruler((summary.total_cost_usd for summary in self.arms.values()), per=0)
         roles = money_ruler(
             (role.cost_usd for summary in self.arms.values() for role in summary.spend if role.counted), per=0
         )
         forms = PageForms.off_page()
+        changed = [] if self.changed_since is None else [f"{self.name}: {self.changed_since}"]
         if full:
             return "\n\n".join(
                 [
+                    *changed,
                     *(self._full_summary(forms, arm, summary, totals, roles) for arm, summary in self.arms.items()),
                     campaign_report_markdown(self.page),
                 ]
             )
         one_arm = len(self.arms) == 1
         lines = [
+            *changed,
             *(stopped := self._stopped_lines()),
             *self._no_answer_line(),
             *([] if stopped else [*self._advice_line(), self._verdict_line(), *self._reread_line()]),
@@ -1009,7 +1021,8 @@ class Result:
 
     def exit_code(self) -> int:
         """What a command line exits with for this result: 0 when every run completed and no gate failed, 1 when a run
-        did not complete or an arm had no answer graded, 4 when a gate failed.
+        did not complete or an arm had no answer graded, 4 when a gate failed, as it does whenever the code tested is
+        known to have changed since its cases ran.
 
         An arm in which no trial was graded (its runner raised on every case, or every trial was lost to the test
         setup) measured nothing, so the run has not done its job: 1, its first line the reason, whether or not another
@@ -1023,7 +1036,7 @@ class Result:
             return 1
         if any(self._graded_nothing(arm) for arm in self.arms):
             return 1
-        if self.report.verdicts and self._exit_gate().failed:
+        if self._exit_gate().failed:
             return 4
         return 0
 
@@ -1035,11 +1048,14 @@ class Result:
     def why_failed(self) -> str | None:
         """Why :meth:`exit_code` is 4, in one line and the report's words: the result's sentence, as the page leads
         with it and the first line prints it, then ``the gate failed on ...``, naming each verdict it failed on
-        (:meth:`gate`); ``None`` for any other exit code, whose cause the summary already says.
+        (:meth:`gate`); where the code tested changed since its cases ran, that and what to do, before anything the
+        verdicts say. ``None`` for any other exit code, whose cause the summary already says.
         """
         if self.exit_code() != 4:
             return None
         lead, gate = self._verdict().lead, self._exit_gate()
+        if gate.code_changed:
+            return f"The gate {gate.why()}"
         # A gate failing only on what the sentence already says names it once, in the sentence.
         if all(f"{failed.heading}: {failed.words}" in lead for failed in gate.failures):
             return f"{lead} The gate failed on it."
@@ -1103,10 +1119,12 @@ class Result:
             undecided guardrail.
         :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
-            decided and none failed, ``undecided`` otherwise — never a pass.
+            decided and none failed, ``undecided`` otherwise — never a pass. Always ``failed`` where a runner's or a
+            grader's code is known to have changed since cases it reads ran (:attr:`code_since`): run the eval under a new
+            name to test the code as it is.
         :raises ValueError: A ``fail_on`` name that is no outcome, or a reading no verdict is on.
         """
-        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings)
+        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings, code_since=self.code_since)
 
     def strata(self, arm: str | None = None, *, reading: str | None = None) -> list[dict[str, Any]]:
         """The rows of the report's "By stratum" table: each arm's figures over all cases, then per kind of case.
@@ -1294,8 +1312,9 @@ class Result:
                 # is recorded as ignored.
                 undo="hard" if campaign.aspects[0].undo == "hard" or undo == "hard" else "easy",
                 undo_ignored=campaign.aspects[0].undo == "hard" and undo == "easy",
+                code_since=self.code_since,
             )
-            return with_judge_checks(
+            read = with_judge_checks(
                 replace(
                     again,
                     store=self.store,
@@ -1310,6 +1329,11 @@ class Result:
                 ),
                 self.judge_examples,
             )
+            # What each version was sent is this result's own, as its judge's checks are, and stored with neither.
+            for block in self.page.blocks:
+                if isinstance(block, TableBlock) and block.name == _PROMPTS_TABLE:
+                    read = replace(read, page=read.page.model_copy(update={"blocks": _placed(read.page.blocks, block)}))
+            return read if self.code_since is None else with_code_since(read, self.code_since)
 
         # It reads this result's campaign and files a new one, so it runs off the loop.
         return await run_blocking(self.host.blocking_executor, declared)
@@ -1384,7 +1408,7 @@ _FULL_MEASURE = re.compile(
 )
 
 #: A run summary's spend line for one role: ``candidate spend: $0.00175 over 40 call(s)``.
-_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: [<>]? ?\$[\d.,]+(?P<rest> over .*)$")
+_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: (?:under )?\$[\d.,]+(?P<rest> over .*)$")
 
 
 def _aspect_forms(page: CampaignReport, bundle: AnalysisContextBundle) -> PageForms:
@@ -1738,6 +1762,61 @@ def with_judge_checks(result: Result, examples: JudgeExamples | None) -> Result:
     return replace(result, judge_examples=examples, page=page)
 
 
+def with_code_since(result: Result, since: CodeSince) -> Result:
+    """``result`` opening with what ``since`` says, on its print and on both its pages: a runner's or a grader's code is
+    not the code its cases ran on, or that is not known, so nothing below it may be read before it. Set on this result's
+    pages, as :func:`with_judge_checks` sets its lines; the campaign it is filed as holds it for a gate read from the
+    store (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.code_since`)."""
+    block = DisclosureBlock(section="header", source="caveat", text=since.said, anchor=CHANGED_SINCE_ANCHOR)
+    report = result.report.model_copy(update={"blocks": [block, *result.report.blocks]})
+    page = result.page.model_copy(update={"blocks": [block, *result.page.blocks]})
+    return replace(result, code_since=since, report=report, page=page)
+
+
+#: The name of the page's table of what each version was sent.
+_PROMPTS_TABLE = "prompts"
+
+
+def with_prompts(result: Result, asked: Mapping[str, Mapping[str, Any]]) -> Result:
+    """``result`` with each version's prompt on its campaign page, in Design & provenance, folded: ``asked`` is what each
+    ``Model.prompt`` arm sends (its ``asked``), by the arm's name; ``result`` itself for none."""
+    if not asked:
+        return result
+    systems = any(sent["system"] for sent in asked.values())
+    rows = [
+        {
+            "arm": _shown_arm_name(arm),
+            "model": sent["model"][1],
+            **({"system": sent["system"] or "none"} if systems else {}),
+            "prompt": sent["template"],
+        }
+        for arm, sent in asked.items()
+    ]
+    table = TableBlock(
+        section="provenance",
+        name=_PROMPTS_TABLE,
+        title="What each version was sent",
+        columns=[
+            TableColumn(key="arm", header="Version"),
+            TableColumn(key="model", header="Model"),
+            *([TableColumn(key="system", header="System message")] if systems else []),
+            TableColumn(key="prompt", header="Prompt"),
+        ],
+        rows=[table_row(row) for row in rows],
+        order="as the eval lists them",
+        total_rows=len(rows),
+        details=True,
+    )
+    return replace(result, page=result.page.model_copy(update={"blocks": _placed(result.page.blocks, table)}))
+
+
+def _placed(blocks: Sequence[Any], line: DisclosureBlock | TableBlock) -> list[Any]:
+    """``blocks`` with ``line`` after the last block of its section, else at the end."""
+    held = list(blocks)
+    at = max((index for index, block in enumerate(held) if block.section == line.section), default=len(held) - 1)
+    return [*held[: at + 1], line, *held[at + 1 :]]
+
+
 def _campaign_name(name: str) -> str:
     """An eval's name as its campaign holds it: whole within :data:`DECLARED_NAME_CHARS`, else cut at a word to fit,
     an ellipsis marking the cut (its first characters where its first word alone runs past)."""
@@ -1771,6 +1850,7 @@ def declare(
     runs: Mapping[str, Sequence[str]] | None = None,
     undo: Literal["easy", "hard"] = "easy",
     undo_ignored: bool = False,
+    code_since: CodeSince | None = None,
 ) -> Result:
     """File the arms' runs as one campaign, one axis per factor, designate ``control``, and read its report.
 
@@ -1787,6 +1867,8 @@ def declare(
     ``runs`` is each arm's runs, oldest first, where an arm reads more than its summary's one: a comparison continued
     over cases appended to it (:func:`~threetears.evals.quick.one_call.launch_arms`), whose every run the campaign
     holds. ``None`` files each summary's one run.
+
+    ``code_since`` is what is known of the code its cases ran on, filed on the campaign for a gate that reads it there.
 
     ``declared_at`` is when the caller fixed the design and the control, where that was before its arms ran: an eval
     fixes both in the call that launches them, so the campaign filed once they have run is written once, dated then
@@ -1879,6 +1961,7 @@ def declare(
         created_by=created_by,
         profile=host.profile,
         declared_at=declared_at,
+        code_since=code_since,
     )
     page = campaign_report(host, campaign.id, scope_id)
     (fold,) = page.aspects
@@ -1953,5 +2036,7 @@ __all__ = [
     "read_blind",
     "refuse_an_unusable_margin",
     "refuse_an_unusable_undo",
+    "with_code_since",
     "with_judge_checks",
+    "with_prompts",
 ]

@@ -228,7 +228,7 @@ async def _money_pages() -> dict[str, str]:
     pages["under a cent at the cap"] = await _one_arm(0.000000003)
     pages["contrast"] = await _contrasted(1.0)
     pages["contrast under a cent per 1,000"] = await _contrasted(1e-6)
-    # The candidate's cost past $10 per 1,000 replies, the production's under it: one form over both all the same.
+    # The candidate's cost at half a cent, $15.525 per 1,000 replies, summed two ways on one page: it reads one way.
     pages["contrast across $10"] = await _contrasted(1.0, candidate=0.015)
     arms = {PRODUCTION: _priced(0.003, 0.0), CANDIDATE: _priced(0.003, 0.0, frozenset({0}))}
     pages["partly priced"] = report_markdown(
@@ -254,27 +254,13 @@ def _places(amounts: Iterable[str]) -> set[int]:
 
 
 def _two_forms(amounts: Iterable[str]) -> bool:
-    """Whether a set of amounts reads in two forms of money (owner ruling, 2026-11-07: one count of significant
-    figures per set, never one count of decimals): an amount under a dollar to other than two significant figures, or
-    three where it reconciles with a month beside it; one from a dollar to $10 to other than cents; or amounts from $10
-    up both in whole dollars (a rate's) and to cents (a total's)."""
-    whole = cents = False
+    """Whether any amount of a set breaks money's one rule (owner ruling, 2026-12-24): cents under $100, whole dollars
+    from it, each amount alone, so a set may hold both."""
     for amount in amounts:
         digits = re.sub(r"[^\d.]", "", amount.removesuffix("/1000"))
-        if not digits or float(digits) == 0:
-            continue
-        integer, _, fraction = digits.partition(".")
-        if int(integer) == 0:
-            if len(fraction.lstrip("0")) not in (2, 3):
-                return True
-        elif int(integer) < 10:
-            if len(fraction) != 2:
-                return True
-        elif fraction:
-            cents = True
-        else:
-            whole = True
-    return whole and cents
+        if digits and float(digits) and len(digits.partition(".")[2]) != (2 if float(digits) < 100 else 0):
+            return True
+    return False
 
 
 def _tables(page: str) -> list[list[list[str]]]:
@@ -295,8 +281,8 @@ def _tables(page: str) -> list[list[list[str]]]:
 def _money_faults(page: str, arms: set[str]) -> list[str]:
     """Every way a page's money text breaks the one-form rule (#993): an amount carrying the per-1,000 mark in a table
     that names the count it is drawn per (two scales on one amount); a mean's or a change's interval whose ends read
-    to other decimals than it does; one figure type in a table read in two forms (:func:`_two_forms`: a column's, and a
-    row's across the arms where the arms are the columns); an amount to one decimal; and a partly priced total that says nothing of it
+    to other decimals than it does; an amount off money's one rule (:func:`_two_forms`), in a table's column or in its
+    row across the arms; an amount to one decimal; and a partly priced total that says nothing of it
     beside itself."""
     faults: list[str] = []
     for table in _tables(page):
@@ -342,13 +328,13 @@ async def test_a_money_interval_reads_its_ends_on_its_means_ruler() -> None:
     """Every money figure the code-only pages state with its interval reads its ends where its mean is drawn: at the
     same count and to the same decimals, the mean between them. The one-arm page's cost, $0.003 a reply every time,
     reads $3.00 per 1,000 replies, and so does each end; under a cent per 1,000 the ruler moves, and its heading names
-    the count; under a cent even per 1,000,000 it reads there, to the decimals its least amount needs, and never with
-    the per-1,000 mark beside the count."""
+    the count; under a cent even per 1,000,000 it reads there, as under a cent, and never with the per-1,000
+    mark beside the count."""
     pages = await _money_pages()
     assert "| Production cost, per 1,000 replies | $3.00 ($3.00 to $3.00) | 4 |" in pages["page 2"]
     assert "| Production cost, per 1,000,000 replies | $3.00 ($3.00 to $3.00) | 4 |" in pages["under a cent per 1,000"]
     assert (
-        "| Production cost, per 1,000,000 replies | $0.0030 ($0.0030 to $0.0030) | 4 |"
+        "| Production cost, per 1,000,000 replies | under $0.01 (under $0.01 to under $0.01) | 4 |"
         in pages["under a cent at the cap"]
     )
     read = 0
@@ -367,20 +353,20 @@ async def test_a_money_contrasts_interval_reads_in_its_changes_form() -> None:
     in its statistics."""
     pages = await _money_pages()
     # The likely range beside the change, and the stricter test's interval in the fold under the table.
-    assert "| +$0.47 | 0.8% of the time | costs 14% more (clear) | +$0.39 to +$0.56 |" in pages["contrast"]
+    assert "| +$0.48 | 0.8% of the time | costs 14% more (clear) | +$0.39 to +$0.56 |" in pages["contrast"]
     assert "| +$0.35 to +$0.60 | Worse |" in pages["contrast"]
     assert (
-        "| +$0.00047 | 0.8% of the time | costs 14% more (clear) | +$0.00039 to +$0.00056 |"
+        "| +under $0.01 | 0.8% of the time | costs 14% more (clear) | +under $0.01 to +under $0.01 |"
         in (pages["contrast under a cent per 1,000"])
     )
-    assert "| +$0.00035 to +$0.00060 | Worse |" in pages["contrast under a cent per 1,000"]
+    assert "| +under $0.01 to +under $0.01 | Worse |" in pages["contrast under a cent per 1,000"]
 
 
 async def test_a_partly_priced_total_says_so_in_its_own_row() -> None:
     """A run's total that counts only part of its trials' spend is a floor, and its Methods row says so beside it."""
     pages = await _money_pages()
     assert (
-        "| Test cost | production $0.072; cheaper candidate $0.063 (21 of 24 trials priced) |" in pages["partly priced"]
+        "| Test cost | production $0.07; cheaper candidate $0.06 (21 of 24 trials priced) |" in pages["partly priced"]
     )
 
 
@@ -389,6 +375,7 @@ async def test_no_code_only_page_breaks_the_one_form_rule_for_money() -> None:
     figure type in a table in two forms, or states a partly priced total bare."""
     pages = await _money_pages()
     arms = {"production", "cheaper candidate", "v4.1-flash", "v4-flash", "deepseek-v4.1-flash", "deepseek-v4-flash"}
+    assert "$15.53" in pages["contrast across $10"] and "$15.52 " not in pages["contrast across $10"]
     faults = {name: _money_faults(page, arms) for name, page in pages.items()}
     assert not any(faults.values()), {name: found for name, found in faults.items() if found}
 
@@ -817,12 +804,12 @@ async def test_every_colour_is_a_variable_both_schemes_define() -> None:
     assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(", rules), "a hard-coded colour outside :root"
     light, dark_by_preference, dark_by_attribute = roots
     # The kit's faces, type steps and measures are tokens too, set once for both schemes, a table frame sets its
-    # pinned columns' widths on itself (--key, --id1, --id2, --lines1) and a long header its own (--head); the colours
-    # are the rest.
+    # pinned columns' widths on itself (--key, --id1, --id2, --lines1) and a long header its own (--head), and page one's
+    # table sets each range's arm on its cell (--arm), as one of the arm colours; the colours are the rest.
     used = {
         variable
         for variable in re.findall(r"var\((--[\w-]+)", rules)
-        if not re.match(r"--(f|t)-|--(col|wide|one|r|key|id1|id2|lines1|head)$", variable)
+        if not re.match(r"--(f|t)-|--(col|wide|one|r|key|id1|id2|lines1|head|arm)$", variable)
     }
     # A colour the light block sets as another token (``--a: var(--b)``) follows that token, which each dark block sets
     # in its place.

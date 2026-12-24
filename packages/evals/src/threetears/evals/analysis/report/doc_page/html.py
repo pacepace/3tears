@@ -179,7 +179,8 @@ _COSTS = "costs "
 
 def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     """What the gap comes to over how often luck alone would give it, in one cell: a verdict and the figure it is read
-    from. A cost's drops the word its column's head says where it has one."""
+    from, but where there is no sign of a difference: how often luck gives nothing is no answer to read, and the full
+    results hold it. A cost's drops the word its column's head says where it has one."""
     words = row.so.removeprefix(_COSTS) if headed else row.so
     if headed and row.strength != "none":
         # The luck under it and its weight say the band, so the tag is not said twice.
@@ -187,7 +188,7 @@ def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), words)
     # A verdict opening on its arm's name keeps the name as it is written; any other opens as a sentence does.
     said = _said(said if row.arm and row.so.startswith(f"{row.arm} ") else label_case(said))
-    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck else ""
+    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck and not row.quiet else ""
     return f'<td class="so" data-luck="{row.strength}">{said}{luck}</td>'
 
 
@@ -222,7 +223,9 @@ def _cells(row: DocCompareRow | None, group: DocCompareGroup, compare: DocCompar
         extra = _said(row.change or row.value)
         return f'<td class="r first" data-of="{escape(COMPARE_EXTRA)}">{extra}{likely}</td>{_verdict(row, headed=True)}'
     if compare.several:
-        figures = _figure(row.value, label_case(_own(group, "").strip()), first=True)
+        # The candidate heads its own block, so what a figure is of is the measure: the pass rate's word, else its name.
+        named = label_case(_own(group, "").strip()) if group.passes else group.measure
+        figures = _figure(row.value, named, first=True)
     else:
         figures = _figure(row.control_value, _own(group, compare.control), first=True)
         figures += _figure(row.value, _own(group, row.arm))
@@ -337,12 +340,17 @@ def _compare(compare: DocCompare, tests: Sequence[DocTest], tests_title: str) ->
 
 
 def _strip(parts: Sequence[DocStripPart]) -> list[str]:
-    """The answers under the headline, each its question over its answer, side by side; nothing for none."""
+    """The answers under the headline, each its question over its answer, side by side, an answer of several lines (one a
+    candidate) a line each; nothing for none."""
     if not parts:
         return []
+
+    def said(text: str) -> str:
+        lines = text.splitlines()
+        return _prose(text) if len(lines) == 1 else "".join(f"<p>{_prose(line)}</p>" for line in lines)
+
     drawn = "".join(
-        f'<div data-strip="{part.key}"><dt>{escape(part.title)}{_COLON}</dt>'
-        f'<dd dir="auto">{_prose(part.text)}</dd></div>'
+        f'<div data-strip="{part.key}"><dt>{escape(part.title)}{_COLON}</dt><dd dir="auto">{said(part.text)}</dd></div>'
         for part in parts
     )
     return [f'<dl class="strip" data-part="strip">{drawn}</dl>']
@@ -648,6 +656,7 @@ def doc_page_html(page: DocPage, *, static: bool = False, record: Sequence[str] 
         _masthead(page.masthead, page.title),
         *([f'<p class="callout warn" data-part="stopped">{escape(page.stopped)}</p>'] if page.stopped else []),
         *([f'<p class="callout warn" data-part="moved">{escape(page.moved)}</p>'] if page.moved else []),
+        *([f'<p class="callout warn" data-part="awaited">{escape(page.awaited)}</p>'] if page.awaited else []),
         *([f'<p class="callout warn" data-part="draft">{escape(draft_line(page))}</p>'] if page.draft else []),
         *([f'<p class="callout warn" data-part="degraded">{escape(page.degraded)}</p>'] if page.degraded else []),
         '<div class="bluf">',

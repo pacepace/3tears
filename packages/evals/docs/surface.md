@@ -151,7 +151,7 @@ Each line is a name, `threetears.evals.` dropped, and the first sentence of its 
 - `providers.describe_failure`: What the engine may know of a call through the client that raised: the host's `failure_describer`.
 - `providers.Model`: the same as `Model`.
 
-## Functions a host's code calls: 97
+## Functions a host's code calls: 98
 
 Each is `invoked`: your code imports it and calls it. None is an action; the actions follow.
 
@@ -231,12 +231,13 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 - `run.update_template`: Apply a partial update to a template and persist it.
 - `run.WitnessedJudging`: One judged witnessed run's judging in this process: its ceiling checks, one cell at a time, and what it judged unsaved.
 
-### `analysis` (17)
+### `analysis` (18)
 
+- `analysis.add_runs_to_campaign`: Attach runs to one aspect of a campaign each (de-duplicated, order-preserving) and persist.
 - `analysis.campaign_report`: The campaign's page — THE answer to "what is this campaign's report", for every caller and every campaign.
 - `analysis.create_campaign`: Create and persist a campaign: one question, its arms, its aspects and its floors.
 - `analysis.declarable_axes`: The axes a campaign may declare on this host, read off the registry the gate decides with.
-- `analysis.dollars_text`: Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
+- `analysis.dollars_text`: Spend as a person reads it, by the one money rule (`spell_dollars`): cents under $100, whole dollars from it, so a sentence and the table beside it read one amount alike.
 - `analysis.format_number`: Spell a number for a reader, the same way on every analysis surface.
 - `analysis.frontier`: Rank each subject's variants on quality x cost x latency, cheapest above bar.
 - `analysis.humanize`: An identifier as a reader is shown it after its first mention.
@@ -284,7 +285,7 @@ Each is `invoked`: your code imports it and calls it. None is an action; the act
 Each is `action`: the function an action of the catalogue (below) runs, under the same name. An agent or an
 operator invokes the action by name; a host's code may also call the function.
 
-- `ops.campaign_create`: Create a campaign over runs already in the scope, declared as it is created when the definition says so.
+- `ops.campaign_create`: Create a campaign, over runs already in the scope or before any, declared as it is created when the definition says so.
 - `ops.campaign_disposition`: Record what was decided about one arm of a campaign — advanced, not advanced or stopped — why, and who decided.
 - `ops.campaign_record`: Record a call on a campaign — the arm decided, why, who made it, and each broken floor and missed bar it overrides.
 - `ops.campaigns_list`: One page of the scope's campaigns, newest first, and the next page's cursor.
@@ -531,7 +532,7 @@ an operator invokes each by its name, with no Python, and the action does the wo
 - `run.SeedJudgeCase`: One authored judge case a seed corpus writes: `judge_case_author`'s arguments, its templates named by name.
 - `analysis.Verdict`: One verdict the report states, typed: what a program reads instead of the words printed from it.
 - `quick.Grader`: A function or a field with what its reading declares: a margin, a guardrail, or a range.
-- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with a person's labels, and the evidence tier that bears.
+- `quick.JudgeCalibration`: How a judge's scores on one dimension agree with people's labels, as counts (#1208).
 - `ops.JudgeCaseAuthor`: What authoring one judge case by hand names: the judge template, the output, its criterion and its verdict.
 - `ops.JudgeProfilesRecord`: What recording judge profiles names: the judge campaign's runs whose trials make up the measurement.
 - `ops.LabelItem`: One item as a blind page shows it: what to read, what to answer, and the handle to answer it by.
@@ -882,10 +883,10 @@ wave as a trend. The goals are the adopter's, a first eval's names and rung 3's.
 | `typed` | 12 | a newcomer writes it in an eval file |
 | `bound` | 114 | a host implements it or hands it to the engine |
 | `action` | 20 | the function behind a catalogue action, which an agent or operator invokes by name |
-| `invoked` | 111 | a function a host's own code calls, to make the engine act or do one step its way |
+| `invoked` | 112 | a function a host's own code calls, to make the engine act or do one step its way |
 | `received` | 292 | a value someone is handed and reads |
 | `tests` | 19 | a kit, recorder or guard a host runs in its own tests |
-| all | 568 | |
+| all | 569 | |
 
 Of these, 21 await demotion and 3 need a shipped example
 (issue #1199), each listed in its register's section above.

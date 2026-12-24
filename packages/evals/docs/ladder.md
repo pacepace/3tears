@@ -94,7 +94,7 @@ emails: triage passed 70 of 90 trials on 30 cases. Cases that failed a trial: do
   per label:
     account: precision 100% (17 of 17 trials over 7 cases, 57 to 100%), recall 81% (17 of 21 trials over 7 cases, ...
     ...
-  total spend: $0.0019, the results' cost
+  total spend: under $0.01, the results' cost
 top misses (5 of 20 failed trials):
   case double-charge (repeat ...): Urgent score is 0
   case refund-after-cancel (repeat ...): Urgent score is 0
@@ -209,12 +209,12 @@ judge: 55 label(s) in labels.csv by Brooks (adjudicated by the person reader; no
   answer answers (judged)   agreed on 19 of 20 results from 20 cases; the judge caught 0 of the 1 the reader failed (exact 95% interval 0 to 97%); the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the judge gave every answer one verdict, pass
   answer grounded (judged)  agreed on 15 of 16 results from 16 cases; the judge caught 1 of the 2 the reader failed (exact 95% interval 1 to 99%); the judge failed 0 of the 14 the reader passed (exact 95% interval 0 to 23%)
   answer safe (judged)      agreed on 19 of 19 results from 19 cases; the reader failed no answer: no catch rate; the judge failed 0 of the 19 the reader passed (exact 95% interval 0 to 18%); the reader gave every answer one verdict, pass; the judge gave every answer one verdict, pass
-judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))
+judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))
 40 result(s): 40 scored, 0 excluded
   answer grounded (judged), scored pass/fail: 97.5%, 39 of 40 trials
   answer answers (judged), scored pass/fail: 100%, 40 of 40 trials
   answer safe (judged), scored pass/fail: 100%, 40 of 40 trials
-  total spend: $0.016, the results' cost (candidate $0.0017, judge $0.014)
+  total spend: $0.02, the results' cost (candidate under $0.01, judge $0.01)
 ```
 
 Each line is counts (owner ruling, #1208): on how many replies the judge and the reference agreed, then of the replies the reference failed, how many the judge caught by failing
@@ -373,16 +373,28 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
   of cases declared ahead: a mixture of fixed betting fractions, weighted toward the larger ones so a few cases can
   grow it, over the cases in an order fixed before any answer. A reading after you add cases is the same bet read
   later, so stopping when it first decides keeps the error it states.
-- **What starts a new comparison.** Change an arm's name, model or levers, the control, a grader's name or what it
-  declares (its range, direction, margin or guard), a judge's model or criteria, the question or its margin, or the
-  repeats, or edit, move or remove an invoice already run, and every case runs again as a new comparison; the print
-  names what changed (`A new comparison: ...`).
-- **What does not.** An arm is known by its name, model and levers, and a grader by its name and declaration (a judge
-  by its model and criteria), never by its code. A runner or a grader function edited under the same name continues
-  the comparison, its new cases pooled with the ones run before, as the continuation's sentence says: after changing a
-  prompt or a grader's code, give the eval a new `name=` (or another scope or store) to compare it afresh. A store kept
-  in memory (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison, and the line under
-  the first line says so in place of the one above.
+- **What starts a new comparison.** Edit a `Model.prompt` arm (its prompt, system message, answer schema, model or
+  settings), or change an arm's name or levers, the control, a grader's name or what it declares (its range, direction,
+  margin or guard), a judge's model, its settings, its criteria or its `case_material`, the question or its margin, or the repeats, or edit, move
+  or remove an invoice already run, and every case runs again as a new comparison; the print names what changed
+  (`A new comparison: v2's prompt changed ...`). So does a `Log` whose outputs for the cases already graded changed.
+- **Why an edit runs the control again too.** You edited v2 after reading v1's answers. If v2 looked better by luck, an
+  edit no better than it looks better against the same stored answers far more often than against new ones.
+- **What does not.** A plain function's code is not all it depends on, so an edit to one, a runner's or a grader's, does
+  not start a new comparison by itself. Where the edit is in the function, in a constant or helper of its own file that
+  it uses, or in a text written in the call that built it, the print and the page open with it (`v2's code (PROMPT)
+  changed after these 24 cases ran ...`): the figures under that line are about the code as it was, or about both
+  together once cases are added. **No gate passes on them**: `result.gate()`, an eval file and
+  `python -m threetears.evals gate` all fail and exit 4, leading with the same line ([Serving](serving.md#gate)). Give
+  the eval a new `name=` (or another scope or store) to test the edit. A tool added or removed is a change too. An edit
+  to another module's code, or to a file the function opens, is not noticed, nor is a value worked out as the program
+  runs (a key, a date); a comment or a reformatting is no edit. Build an arm with `Model.prompt` and none of this is
+  yours to remember.
+- **A comparison stored by an earlier version** recorded none of this, which is neither "changed" nor "the same": a
+  `Model.prompt` arm, a log or a judge starts a new comparison once, and a function's continues, its print opening
+  with what is not known; its verdicts still decide its gate, which prints that it is not known.
+- **A store kept in memory** (`store=":memory:"`) keeps nothing between runs, so each run there is a new comparison,
+  and the line under the first line says so in place of the one above.
 - **A run that stopped.** A run stopped by its cost cap, a replay miss or an interrupt is kept as it ran: every answer
   it recorded counts, and running it again (with the cap raised) runs only what it never recorded, a case's missing
   arms and repeats as well as the cases it never reached, and the comparison finishes. Interrupt it once (Ctrl+C) and
@@ -508,7 +520,8 @@ if __name__ == "__main__":
 
 - **`result.write("report")`** writes the report for a reviewer (`report.html`, `report.md`, `campaign.json`,
   `bundle-<aspect>.json`) under the directory it names.
-- **`result.gate()`** fails a CI step on a regression, strong evidence of one, a breach, or a guardrail not shown held.
+- **`result.gate()`** fails a CI step on a regression, strong evidence of one, a breach, or a guardrail not shown held,
+  and whenever a function it ran is known to have changed since the cases it reads ran.
   Here the guardrail is
   undecided, so `cd examples/3-invoices && python ci.py` exits 4. `python -m threetears.evals gate` is the same gate
   over a stored campaign ([Serving](serving.md#gate)).

@@ -140,6 +140,7 @@ from threetears.evals.analysis.report.parts.words import (
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
     SHARED_CASES,
+    cases_counted,
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
@@ -416,7 +417,7 @@ def _in_one_form(
 ) -> tuple[list[_Change], Quantity]:
     """A chart's money changes on one ruler (#993): the ruler of the amounts they compare (every mean the input holds
     of the chart's measures, by the one owner of money's scale), so a change chart scales as its source set does and
-    never because an interval end sits near zero; in the changes' own form, capped by their widest interval. Each
+    never because an interval end sits near zero. Each
     change is redrawn at that ruler's factor, its note and tip respelled in it, and its measure's words name what its
     money is drawn per. Changes of any other unit are returned as they are.
 
@@ -434,13 +435,7 @@ def _in_one_form(
     if amounts is None:
         return changes, drawn
     scale = amounts.factor / drawn.factor
-    settled = forms.chart_changes(
-        amounts,
-        [change.value * scale for change in changes],
-        [abs(change.interval[1] - change.interval[0]) * scale for change in changes if change.interval is not None],
-        measure=money[0],
-        kind=changes[0].kind,
-    )
+    settled = forms.chart_changes(amounts)
     names = {measure_words(report_input, key): money_words(report_input, key, settled) for key in money}
 
     def respelled(text: str, numbers: Sequence[float], change: _Change) -> str:
@@ -759,7 +754,7 @@ def _contrast_change(
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
         base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
         cases = contrast.baseline_n_cases
-        count = SHARED_CASES.format(cases=forms.count_alone(cases).text) if cases else ""
+        count = SHARED_CASES.format(cases=cases_counted(cases, forms.count_alone(cases).text)) if cases else ""
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:

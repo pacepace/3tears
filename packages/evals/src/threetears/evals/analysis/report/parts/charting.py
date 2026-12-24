@@ -452,7 +452,7 @@ def money_notes(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]
     """
     lines: list[str] = []
     for key, quantity_drawn in drawn:
-        if quantity_drawn.unit != MONEY or quantity_drawn.money is None or not quantity_drawn.counted:
+        if quantity_drawn.unit != MONEY or not quantity_drawn.counted:
             continue
         if quantity_drawn.counted == quantity_drawn.own:
             continue
@@ -473,7 +473,7 @@ def money_units(report_input: ReportInput, drawn: Iterable[tuple[str, Quantity]]
     """
     found: dict[str, None] = {}
     for key, amount in drawn:
-        if amount.unit == MONEY and amount.money is not None and amount.counted and amount.counted != amount.own:
+        if amount.unit == MONEY and amount.counted and amount.counted != amount.own:
             found[MONEY_UNIT.format(per=per_count(money_noun(report_input, key), amount.counted))] = None
     return list(found)
 
@@ -1047,7 +1047,7 @@ def unit_quantities(context: ChartContext, values: Mapping[str, Sequence[float]]
 def own_fmt(context: ChartContext, key: str, drawn: Quantity) -> str | None:
     """The format a panel that draws one measure alone names: its measure's own, where the measures drawn alike on the
     chart share a finer one (:func:`unit_quantities`), so each panel's axis reads at its measure's precision; None
-    where it is the chart's, for money (one form over every amount) and for a panel of no one measure.
+    where it is the chart's, for money (one rule for every amount) and for a panel of no one measure.
 
     :param context: The chart being resolved.
     :param key: The one measure the panel draws; empty for none.
@@ -1064,7 +1064,7 @@ def own_fmt(context: ChartContext, key: str, drawn: Quantity) -> str | None:
 
 def _finest(candidates: Sequence[Quantity]) -> Quantity:
     """Of the quantities the measures drawn alike would each name, the one whose format names the most decimals
-    (``pct:1`` before ``pct:0``); the first where none names any (money, whose one form is chosen over every amount).
+    (``pct:1`` before ``pct:0``); the first where none names any (money, whose format has one rule).
 
     :param candidates: Each measure's quantity, in the order the chart reads the measures; at least one.
     :return: The quantity the axis is named by.

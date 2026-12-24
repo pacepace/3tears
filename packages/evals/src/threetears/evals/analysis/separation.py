@@ -73,11 +73,30 @@ agreeing), and the snapshot holds no per-case outcomes to say where, so the spre
 as independent, the interval would be the root of the repeats narrower and the size that many times fewer cases)*.
 Where the figure states no distinct cases the size counts what its count counts, and a caller says which.
 
-**A stated difference** (:func:`difference_spread`): a candidate's reading against the control states its change and
-an interval at its own level, from paired cases; its standard error is the interval's half-width over the two-sided
-quantile at that level, and one case's spread that times the root of the harmonic mean of the arms' cases, so a size
-read from it is the cases each arm runs. Against a margin it is settled as any figure against a line (the line minus
-the margin, in points).
+**A stated difference** (:func:`difference_spread`): a candidate's reading against the control states its change, the
+spread of one case's change (``Precision.case_spread``: modelled from the trials, the repeats' noise plus how far the
+arms disagree about a case, :mod:`~threetears.evals.analysis.depth`) and the cases each arm ran. Its standard error is
+that spread over the root of the harmonic mean of the arms' cases, so a size read from it is the cases each arm runs.
+**Never off its interval.** A reading's interval is the bounded test's (:func:`~threetears.evals.analysis.stats.
+bounded_difference_interval`), which is wider than a standard error explains and narrows faster than ``1/sqrt(n)`` at
+first: read as a standard error and scaled so, a reading of 20 cases asked for 219 where its case differences support
+about 100.
+
+**The cases the strict test needs** (:func:`_bounded_cases_to_separate`). A rerun of a reading is judged as the reading
+was: by the bounded test, whose interval must sit wholly on one side of the line. That test needs more cases than a
+normal interval at the same level, by about a half at a hundred cases and far more at a few: at 95% it cannot call
+a gap of ``d`` points of a rate in under about ``400 / d`` cases, however alike the cases read. So a reading's size is the size for
+that test, never the smaller one a plain paired test would need: a size the page's own verdict would not honour is a
+promise the rerun breaks. It is computed from a model of the test, not a formula on its interval: the test bets on
+each case in turn, and the model follows the log of its capital over a rerun whose case changes have today's mean
+and spread (each stake as the test sets it, from the variance it has seen so far and capped; the growth each case
+adds in expectation, and its variance), then reads the chance the capital ever reaches the test's line (a walk with
+drift crossing a barrier). A case's change is read both as normal and, where its mean and spread allow, as a case
+run once reads (pass or fail outright), and the size is the larger of the two. The share of reruns it gives is within about three points of the test's own
+over simulated reruns from 20 to 1,000 cases, at 90% to 98.3%, and a size is read two points above the share asked,
+so a rerun of the size is called about as often as said or a little more (``tests/test_rerun_size.py``).
+:func:`_bounded_detectable_gap` reads the same model the other way: the smallest true gap a run of a given size is
+called on that often, which is what a run of today's size could have shown.
 
 **How often today's design lands on the wrong side** (:func:`wrong_side_share`): if the truth equals today's estimate,
 a fresh run of today's size reads its estimate on the other side of the line (or the other arm ahead) with probability
@@ -93,11 +112,14 @@ here reads what kind of eval a figure came from: every condition is on the numbe
 
 from __future__ import annotations
 
+import functools
 import math
 import re
 from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Literal
+
+from threetears.evals.kernel.numbers import round_half_even, spell_count
 
 __all__ = [
     "POWER",
@@ -107,6 +129,9 @@ __all__ = [
     "difference_spread",
     "independent_difference",
     "level_share",
+    "reading_cases_to_settle",
+    "reading_detectable_gap",
+    "reading_rerun_level",
     "spread_interval",
     "stat_spread",
     "wrong_side_share",
@@ -120,8 +145,27 @@ POWER = 0.8
 
 #: What an arm's standard error was read from: its own interval, half-width or standard error, a rate's binomial
 #: spread, or (``cells``) the standard error derived for an overall that is the plain mean of its target-matrix cells,
-#: which the figure-key module reads off the cells (:mod:`~threetears.evals.analysis.cell_mean`).
-SpreadBasis = Literal["interval", "half_width", "sem", "binomial", "cells"]
+#: which the figure-key module reads off the cells (:mod:`~threetears.evals.analysis.cell_mean`); or (``case_spread``)
+#: a reading's stated spread of one case's change (:func:`difference_spread`).
+SpreadBasis = Literal["interval", "half_width", "sem", "binomial", "cells", "case_spread"]
+
+#: The most cases :func:`_bounded_cases_to_separate` searches: past it a size is no plan.
+_SIZE_CAP = 100_000
+
+#: The largest share of its capital the bounded test stakes on one case, of the most it could without ruin, and the
+#: variance (of a value on the unit range) and count it starts its running variance from: the test's own
+#: (:func:`~threetears.evals.analysis.stats.bounded_mean_p`), restated here because the model follows its stakes.
+#: ``tests/test_rerun_size.py`` holds the model to the test itself, so a change there turns it red.
+_STAKE_CAP = 0.9
+_PRIOR_VARIANCE = 0.25
+
+#: How far above the share asked the model's own share is held when a size is read. On coarse case values (shares over a
+#: few repeats) the test calls up to three points fewer reruns than the model says, so a size read at the model's
+#: share exactly would promise slightly more than it gives.
+_MODEL_MARGIN = 0.02
+
+#: The points one case's change is read at when the model takes its expected growth: equal-probability normal quantiles.
+_QUANTILES = tuple(NormalDist().inv_cdf((index + 0.5) / 31) for index in range(31))
 
 #: A level as the input writes one: a share (``0.95``) or a percent (``95%``, ``99.69%``).
 _LEVEL = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*(%?)\s*$")
@@ -260,31 +304,35 @@ def stat_spread(
 
 
 def difference_spread(
-    change: float, interval: tuple[float, float], level: float | None, counts: tuple[float, ...]
+    change: float, case_spread: float | None, level: float | None, counts: tuple[float, ...]
 ) -> Spread:
-    """The spread of a stated difference between an arm and the control (a reading's change), read from its own
-    interval at its stated level, with the cases each arm ran.
+    """The spread of a stated difference between an arm and the control (a reading's change), read from the spread of
+    one case's change it states and the cases each arm ran, at its interval's stated level.
 
-    One case's spread is the standard error times the root of the harmonic mean of the arms' cases: each arm running
-    that many reads the same standard error where the two arms' spreads are alike, so a size read from it counts the
-    cases each arm runs *(inferred: the reading states no per-arm spread to weigh the two by)*.
+    The standard error is the case spread over the root of the harmonic mean of the arms' cases, so a size read from
+    it counts the cases each arm runs. It is never read off the reading's interval, which is the bounded test's and no
+    multiple of a standard error (this module's A stated difference).
 
     :param change: The difference, in its own units (points for a rate).
-    :param interval: Its interval, low then high, in the same units.
-    :param level: The interval's stated level, as a share; None where none is stated.
+    :param case_spread: The spread of one case's difference at today's repeats, in the same units; None where the
+        reading states none.
+    :param level: The level its interval was stated at, as a share; None where none is stated.
     :param counts: The cases each arm ran; empty where none is stated.
     :return: The spread, its count the harmonic mean of the arms' cases.
-    :raises NoSpread: No level is stated, or the interval reads no spread.
+    :raises NoSpread: No level, no case spread or no cases are stated.
     """
     if level is None:
         raise NoSpread("its interval is at no stated level")
-    se = (float(interval[1]) - float(interval[0])) / 2.0 / _z_two_sided(level)
-    if not math.isfinite(se) or se < 0:
-        raise NoSpread("its interval reads no spread")
+    if case_spread is None or not math.isfinite(case_spread) or case_spread < 0:
+        raise NoSpread(
+            "it states no spread of one case's change (an input built before readings carried one), and its interval, "
+            "the strict test's, is no multiple of a standard error to scale: build the report input again"
+        )
     usable = [float(count) for count in counts if count > 0]
-    cases = len(usable) / sum(1.0 / count for count in usable) if usable else None
-    per_case = se * math.sqrt(cases) if cases is not None else None
-    return Spread(float(change), se, cases, per_case, level, "interval")
+    if not usable:
+        raise NoSpread("it states no cases the arms ran")
+    cases = len(usable) / sum(1.0 / count for count in usable)
+    return Spread(float(change), float(case_spread) / math.sqrt(cases), cases, float(case_spread), level, "case_spread")
 
 
 def spread_interval(spread: Spread, *, rate: Literal["share", "percent"] | None = None) -> tuple[float, float]:
@@ -340,6 +388,226 @@ def cases_to_separate(per_case: float, distance: float, level: float, *, sided: 
         raise NoSpread("every case reads alike (no spread per case), so no design size changes what it reads")
     z = (_z_one_sided(level) if sided == 1 else _z_two_sided(level)) + (_z_one_sided(power) if power != 0.5 else 0.0)
     return math.ceil((z * per_case / abs(distance)) ** 2)
+
+
+def _case_shapes(gap: float, spread: float, null: float) -> list[list[tuple[float, float]]]:
+    """The ways one case's value may fall about the null on the unit range, each as the moves the test bets on and
+    their weights, with the mean ``null + gap`` and the spread given.
+
+    Normal, held to the range and read at :data:`_QUANTILES`: how a case's share over several repeats falls. And,
+    where the mean and spread allow it, all at the range's ends and centre: how a case run once falls, which passes or
+    fails outright. The two grow the test's capital at different rates (against a margin, the model on a normal shape
+    said 82% of reruns of pass/fail cases where the test called 78%), and nothing here says how often a case ran, so
+    a size is read on whichever calls fewer reruns.
+    """
+    mean = null + gap
+    weight = 1.0 / len(_QUANTILES)
+    shapes = [[(min(1.0, max(0.0, mean + spread * quantile)) - null, weight) for quantile in _QUANTILES]]
+    apart = spread**2 + (mean - 0.5) ** 2
+    high, low = 2.0 * apart + (mean - 0.5), 2.0 * apart - (mean - 0.5)
+    if high >= 0.0 and low >= 0.0 and high + low <= 1.0:
+        shapes.append([(1.0 - null, high), (-null, low), (0.5 - null, 1.0 - high - low)])
+    return shapes
+
+
+def _bounded_power(cases: int, gap: float, spread: float, null: float, tail: float) -> float:
+    """The share of reruns of ``cases`` cases the bounded test calls, on the unit range: one case's value about
+    ``null + gap`` with ``spread``, tested one-sided at ``tail`` against ``null``; the lesser share of the shapes a
+    case's value may take (:func:`_case_shapes`).
+
+    The test's log capital is followed in expectation: each case's stake is the test's own (``sqrt(2 ln(1/tail) /
+    (cases * variance so far))``, the variance started at :data:`_PRIOR_VARIANCE`, capped at :data:`_STAKE_CAP` over
+    the null), and each case adds its expected log growth and its variance. The test reads the most its capital ever
+    reached, so the share is the chance a walk with that drift and variance ever reaches ``ln(1/tail)`` by the last
+    case (a Brownian motion's, by reflection), not only that it ends there.
+    """
+    line = math.log(1.0 / tail)
+    cap = _STAKE_CAP / null
+    # Stakes settle as the variance is learned, so they are read to three decimals and each one's growth once.
+    stakes = [
+        float(
+            round_half_even(
+                min(math.sqrt(2.0 * line * (seen + 1) / (cases * (_PRIOR_VARIANCE + seen * spread**2))), cap), 3
+            )
+        )
+        for seen in range(cases)
+    ]
+    shares = []
+    for shape in _case_shapes(gap, spread, null):
+        grown: dict[float, tuple[float, float]] = {}
+        for stake in set(stakes):
+            logs = [(math.log1p(stake * move), weight) for move, weight in shape]
+            mean = math.fsum(one * weight for one, weight in logs)
+            grown[stake] = (mean, math.fsum(weight * (one - mean) ** 2 for one, weight in logs))
+        growth = math.fsum(grown[stake][0] for stake in stakes)
+        variance = math.fsum(grown[stake][1] for stake in stakes)
+        if variance <= 0.0:
+            shares.append(1.0 if growth >= line else 0.0)
+            continue
+        sd = math.sqrt(variance)
+        share = _NORMAL.cdf((growth - line) / sd)
+        reflected = 2.0 * growth * line / variance
+        if growth > 0.0 and reflected < 700.0:
+            share += math.exp(reflected) * _NORMAL.cdf((-line - growth) / sd)
+        shares.append(min(1.0, share))
+    return min(shares)
+
+
+@functools.lru_cache(maxsize=4096)
+def _bounded_cases_to_separate(
+    per_case: float,
+    estimate: float,
+    line: float,
+    level: float,
+    *,
+    value_range: tuple[float, float],
+    sided: Literal[1, 2],
+    power: float,
+) -> int:
+    """The cases at which the bounded test's interval at ``level`` sits wholly on today's side of ``line`` in the
+    share ``power`` of reruns, if the truth is today's estimate and one case's spread (this module's The cases the
+    strict test needs).
+
+    :param per_case: The spread of one case's value (a reading: of one case's change), in the figure's units.
+    :param estimate: Today's estimate, in the same units.
+    :param line: The line it is read against (zero for two arms apart; minus the margin for a margin).
+    :param level: The level the interval is read at, as a share.
+    :param value_range: The inclusive bounds a case's value lies in (a change in points of a rate: -100 to 100).
+    :param sided: 2 for the two-sided interval a reading is read on; 1 for a one-sided bound at ``level``.
+    :param power: The share of reruns the test calls (0.5: the coin-toss size).
+    :return: The cases (each arm, for a paired difference).
+    :raises NoSpread: The estimate sits on its line, one case carries no spread, or no size up to
+        :data:`_SIZE_CAP` cases reaches the share.
+    """
+    low, high = float(value_range[0]), float(value_range[1])
+    distance = estimate - line
+    # A distance of rounding (a change of 10 points read as 9.999999999999998 against a 10-point margin) is on the line.
+    if abs(distance) <= 1e-9 * (high - low) or not math.isfinite(distance):
+        raise NoSpread(
+            "the estimate sits exactly on its line, so no finite number of cases settles it at today's estimate: a "
+            "run of any size centred on the line lands on either side alike"
+        )
+    if per_case <= 0 or not math.isfinite(per_case):
+        raise NoSpread("every case reads alike (no spread per case), so no design size changes what it reads")
+    width = high - low
+    # The test asks whether the mean is above its null: an estimate below its line is read on the range turned over.
+    null = (line - low) / width if distance > 0 else (high - line) / width
+    if not 0.0 < null < 1.0:
+        raise NoSpread("its line sits at an end of the range its values lie in, which no estimate inside it is past")
+    gap, spread = abs(distance) / width, per_case / width
+    tail = (1.0 - level) / (2.0 if sided == 2 else 1.0)
+    asked = power + _MODEL_MARGIN
+    failing, reaching = 1, 2
+    while _bounded_power(reaching, gap, spread, null, tail) < asked:
+        if reaching >= _SIZE_CAP:
+            raise NoSpread(
+                f"the strict test needs more than {spell_count(_SIZE_CAP)} cases to call a change this small against "
+                "its spread, which is no size to plan"
+            )
+        failing, reaching = reaching, min(2 * reaching, _SIZE_CAP)
+    while reaching - failing > 1:
+        middle = (failing + reaching) // 2
+        if _bounded_power(middle, gap, spread, null, tail) >= asked:
+            reaching = middle
+        else:
+            failing = middle
+    return reaching
+
+
+@functools.lru_cache(maxsize=4096)
+def _bounded_detectable_gap(
+    per_case: float, cases: int, level: float, *, value_range: tuple[float, float], sided: Literal[1, 2], power: float
+) -> float | None:
+    """The smallest true gap from the centre of the range (no change, for a paired difference) that the bounded test
+    calls in the share ``power`` of runs of ``cases`` cases: what a run of that size could have shown by the strict
+    test, the other way round from :func:`_bounded_cases_to_separate` and on the same model.
+
+    :param per_case: The spread of one case's value, in the figure's units.
+    :param cases: The cases a run holds (each arm, for a paired difference).
+    :param level: The level the interval is read at, as a share.
+    :param value_range: The inclusive bounds a case's value lies in.
+    :param sided: 2 for the two-sided interval a reading is read on; 1 for a one-sided bound at ``level``.
+    :param power: The share of runs the test calls.
+    :return: The gap, in the figure's units; None where the test calls no gap the range allows that often at so few
+        cases.
+    :raises NoSpread: One case carries no spread to plan from.
+    """
+    if per_case < 0 or not math.isfinite(per_case):
+        raise NoSpread("one case's spread is not a number to plan from")
+    width = float(value_range[1]) - float(value_range[0])
+    spread = per_case / width
+    tail = (1.0 - level) / (2.0 if sided == 2 else 1.0)
+    asked = power + _MODEL_MARGIN
+    missed, called = 0.0, 0.5
+    if cases < 1 or _bounded_power(cases, called, spread, 0.5, tail) < asked:
+        return None
+    for _ in range(40):
+        middle = (missed + called) / 2.0
+        if _bounded_power(cases, middle, spread, 0.5, tail) >= asked:
+            called = middle
+        else:
+            missed = middle
+    return called * width
+
+
+#: The bounds one case's change in a pass rate lies in, in points: failed on one arm and passed on the other.
+_CHANGE_RANGE = (-100.0, 100.0)
+
+
+def reading_cases_to_settle(
+    per_case: float, change: float, line: float, level: float, *, sided: Literal[1, 2], power: float
+) -> int:
+    """The cases each arm runs for a rerun of a reading (a candidate's change in pass rate from the control, in
+    points) to be called against ``line`` by the rule that decides a reading, in the share ``power`` of reruns.
+
+    **The one place that says which rule sizes a reading.** Today a reading is decided by the bounded test, so this
+    is :func:`_bounded_cases_to_separate` on the change's range; every size a page prints for a reading, and the plan
+    of a step that adds cases to one, is read here, so a change of the deciding rule changes them together. The
+    size is the whole of one run read once at ``level``, the level of the family the reading sits in: a top-up of
+    the same campaign is a further read, judged at whatever level that read is given, and its total is sized at
+    that level.
+
+    :param per_case: The spread of one case's change, in points.
+    :param change: Today's change, in points.
+    :param line: The line it is read against, in points (zero for no change; minus the margin for a margin).
+    :param level: The level the reading is read at in its family, as a share.
+    :param sided: 2 for the two-sided interval a reading is read on; 1 for a one-sided bound at ``level``.
+    :param power: The share of reruns called (0.5: the coin-toss size).
+    :return: The cases each arm runs.
+    :raises NoSpread: As :func:`_bounded_cases_to_separate`.
+    """
+    return _bounded_cases_to_separate(
+        per_case, change, line, level, value_range=_CHANGE_RANGE, sided=sided, power=power
+    )
+
+
+def reading_rerun_level(stated: float | None, *, against_margin: bool) -> float:
+    """The level a rerun of a reading is judged at, two-sided: the one rule for every size a page prints for it.
+
+    Against no change, a reading is shown better or worse at the level its family reads it at (the level its interval
+    states, a correction over the candidate's aspects in it). Against a margin, "no worse than the margin" is read on
+    the nominal interval with no correction (:data:`DEFAULT_LEVEL`), as a floor is. Where the reading states no level
+    the nominal one is read.
+
+    :param stated: The level the reading's interval states, as a share; None where it states none.
+    :param against_margin: Whether the rerun is read against a margin's line (or a floor's), not against no change.
+    :return: The level, as a share.
+    """
+    return DEFAULT_LEVEL if against_margin or stated is None else stated
+
+
+def reading_detectable_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:
+    """The smallest true change in pass rate, in points, that the rule deciding a reading calls in the share ``power``
+    of runs of ``cases`` cases each arm: :func:`reading_cases_to_settle` read the other way, by the same rule.
+
+    :param per_case: The spread of one case's change, in points.
+    :param cases: The cases each arm runs.
+    :param level: The level the reading is read at in its family, as a share.
+    :param power: The share of runs called.
+    :return: The gap, in points; None where the rule calls no gap on so few cases.
+    :raises NoSpread: As :func:`_bounded_detectable_gap`.
+    """
+    return _bounded_detectable_gap(per_case, cases, level, value_range=_CHANGE_RANGE, sided=2, power=power)
 
 
 def wrong_side_share(distance: float, se: float) -> float:

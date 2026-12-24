@@ -113,6 +113,9 @@ place in the range, at the sample size its own standard error implies, united wi
   five cases near the ceiling read several times the t interval's width, and 20 cases of one try up to 2.5 times.
   The t interval's narrowness there was the error (it covered 34% to 93%), but a score of fours among fives is
   covered 97% to 100% where 95% is stated.
+  The cap loosens toward the middle of the range and is gone only there, so tight values part of the way up read wide
+  too: field accuracies close together around 78% read 68 to 85%, where the t interval read 75.5 to 80.5%. It errs
+  toward saying less than the cases show.
 - **Cases that all scored alike read as a rate over the cases.** Twenty cases at 5 of 5 read `[4.3, 5]`: at most
   that share of cases could differ, and one that did is taken to fall anywhere in the range. Twenty cases all at 4
   read `[3.1, 4.6]` by the same rule, wider than nineteen at 4 and one at 5.
@@ -152,6 +155,18 @@ moved by one amount. With a true difference on a heavily dispersed count (a shar
 differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
+
+### A count of looks misses two kinds of look (accepted limit)
+
+A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+
+- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
+  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+- **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
+  control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
+  5% was stated.
+
+Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

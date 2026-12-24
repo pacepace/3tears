@@ -354,12 +354,12 @@ def test_the_unchecked_judge_leads_where_a_compared_measure_is_judged_and_sinks_
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(judged))
     late = "One choice was made after the results were in: which aspects to test"
-    assert [line.label for line in leads] == ["No person's check of the judge's scoring is on record"]
+    assert [line.label for line in leads] == ["We have no record of a person checking the judge's scoring"]
     assert [line.label for line in rest] == [late]
 
     leads, rest = (lambda page: (page.confidence.leads, page.confidence.rest))(_page(read_by_code))
     assert [line.label for line in leads] == [late], "nothing could reverse the call"
-    assert [line.label for line in rest] == ["No person's check of the judge's scoring is on record"]
+    assert [line.label for line in rest] == ["We have no record of a person checking the judge's scoring"]
 
 
 def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_line_that_sinks() -> None:
@@ -385,6 +385,17 @@ def test_settings_that_changed_together_on_an_arm_page_one_leaves_out_are_one_li
     (lead,) = page.confidence.leads
     assert lead.label == "Model and routing changed together on qwen3.8-flash"
     assert (page.strip[-1].text, lead.text) == ("If it is weighed.", ""), "said once, as what would change the call"
+
+
+def test_what_differed_unasked_is_said_in_plain_words_with_why_it_matters() -> None:
+    """The input names it ``observed:reasoning_ratio``; a reader is told what that is and what it could do."""
+    landed = _conditions(("confound:observed:reasoning_ratio", "1017 comes back into the choice"))
+
+    held = _page(landed).confidence
+
+    assert [line.label for line in (*held.leads, *held.rest)] == [
+        "The share of output spent reasoning also differed on 1017, so part of any difference may come from that"
+    ]
 
 
 def test_an_analyst_s_caveat_is_ranked_by_the_claim_it_is_named_beside() -> None:
@@ -463,7 +474,7 @@ def test_a_gate_cleared_on_its_line_leads_before_the_judge_and_is_said_as_a_pers
 
     assert [line.label for line in leads] == [
         "September, qwen3.8-flash and 1017 clear the line for “Budget”, but nothing measured how firmly",
-        "No person's check of the judge's scoring is on record",
+        "We have no record of a person checking the judge's scoring",
     ]
 
 
@@ -481,7 +492,7 @@ def test_a_caveat_landed_only_on_a_claim_is_ranked_and_a_claim_repeats_none_page
     (lead,) = page.confidence.leads
 
     assert (lead.label, lead.text) == (
-        "No person's check of the judge's scoring is on record",
+        "We have no record of a person checking the judge's scoring",
         "the judge favours one arm",
     )
     late = "One choice was made after the results were in: which aspects to test"
@@ -519,14 +530,14 @@ def test_a_condition_reads_as_one_sentence_with_its_fact_in_every_form() -> None
         _entries("where_it_flips")(doc)
 
     page = _page(said_apart)
-    said = "o person's check of the judge's scoring is on record, which matters if it favours one arm."
+    said = "e have no record of a person checking the judge's scoring, which matters if it favours one arm."
 
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
     # In a column of its own beside its label on the page, so it opens as a sentence; run in after its bold lead-in in
     # Markdown, where its first word no longer opens one.
-    assert f"Before relying on this:N{said}" in plain
-    assert f"**Before relying on this:** n{said}" in doc_page_markdown(page)
-    assert f"- N{said}" in above_appendix_text(page)
+    assert f"Before relying on this:W{said}" in plain
+    assert f"**Before relying on this:** w{said}" in doc_page_markdown(page)
+    assert f"- W{said}" in above_appendix_text(page)
 
 
 def test_low_confidence_is_said_under_the_headline_and_the_other_forms_with_the_caveats() -> None:
@@ -612,6 +623,101 @@ def _no_control(held: dict[str, Any]) -> None:
     for arm in held["arms"]:
         if arm.get("role") == "control":
             arm.update(role="challenger", reference=True)
+
+
+def _named_by_the_document(change: _Change) -> _Change:
+    """A campaign that names no control and marks no reference, so its document says which arm the table reads against."""
+
+    def unmarked(held: dict[str, Any]) -> None:
+        change(held)
+        for arm in held["arms"]:
+            arm.update(role="challenger", reference=False)
+
+    return unmarked
+
+
+def _against_september(doc: dict[str, Any]) -> None:
+    doc["recommends"] = []
+    doc["compare"] = {"arms": [_OTHER], "measures": ["passed"], "against": _CONTROL}
+
+
+def _caveat_labels(page: DocPage) -> list[str]:
+    return [line.label for line in (*page.confidence.leads, *page.confidence.rest)]
+
+
+def test_with_no_control_the_setting_compared_is_no_caveat_and_one_on_some_arms_names_them() -> None:
+    """1017 runs another model than September, which is the comparison; qwen3.8-flash another model at another host,
+    reasoning far less. Mutation checked: reading the settings against the reference alone prints "Model also differed
+    between the arms"."""
+
+    def held(raw: dict[str, Any]) -> None:
+        _settings(qwen3_8_flash={"routing": "pinned"})(raw)
+        raw["caveats"]["confounds"]["observed:reasoning_ratio"] = "a covariate"
+        shares = {_CONTROL: 0.6, _OTHER: 0.7, _QWEN: 0.3}
+        for arm in raw["arms"]:
+            arm["reasoning_ratio"] = shares[arm["id"]]
+
+    def doc(*settings: str) -> _Change:
+        def change(raw: dict[str, Any]) -> None:
+            _conditions(*((f"confound:{one}", "it is weighed") for one in settings))(raw)
+            _against_september(raw)
+
+        return change
+
+    all_three = _caveat_labels(_page(doc("model", "routing", "observed:reasoning_ratio"), _named_by_the_document(held)))
+    (line,) = all_three
+    assert line.startswith("qwen3.8-flash only: ") and "between the arms" not in line
+    assert "model and routing changed together" in line and "the share of output spent reasoning also differed" in line
+
+
+@pytest.mark.parametrize("compared", [True, False])
+def test_a_model_that_is_all_that_moved_is_never_a_caveat_and_no_document_need_list_it(compared: bool) -> None:
+    """Whether or not the document says which arm the table reads the others against."""
+    model_alone = _named_by_the_document(_settings())
+
+    def doc(*landed: str) -> _Change:
+        def change(raw: dict[str, Any]) -> None:
+            _conditions(*((one, "it is weighed") for one in landed), claim=landed)(raw)
+            _against_september(raw)
+            if not compared:
+                raw["compare"] = None
+
+        return change
+
+    page = _page(doc("confound:model", "no_control"), model_alone)
+    assert _caveat_labels(page) == ["No arm is the control"]
+    assert "Model also differed" not in doc_page_markdown(page)
+    assert not _left_out(doc("no_control"), model_alone, "confound:model")
+
+
+def _left_out(doc_change: _Change, input_change: _Change, caveat: str) -> bool:
+    """Whether the check on a draft asks for the caveat."""
+    raw = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
+    doc = converted_doc(_KAIRO)
+    input_change(raw)
+    doc_change(doc)
+    verdicts = doc_verdicts(ReportDoc.model_validate(doc), ReportInput.model_validate(raw))
+    return any("leaves out the caveat" in verdict.fault and repr(caveat) in verdict.fault for verdict in verdicts)
+
+
+def test_a_pick_is_called_the_best_of_several_only_where_the_page_picks_one() -> None:
+    def picking(arm: str | None, slot: str = "watch", *, landed: bool = True) -> _Change:
+        def change(raw: dict[str, Any]) -> None:
+            _conditions(*([("best_of_n", "it is weighed")] if landed else []))(raw)
+            _against_september(raw)
+            _entries(slot)(raw)
+            raw["recommends"] = [arm] if arm is not None else []
+
+        return change
+
+    none_marked = _named_by_the_document(_settings())
+    said = ["The pick is the best of several candidates"]
+    assert _caveat_labels(_page(picking(_OTHER), none_marked)) == said
+    assert _caveat_labels(_page(picking(None, "our_lean"), none_marked)) == said, "a lean is a pick"
+    assert _caveat_labels(_page(picking(None), none_marked)) == []
+    # What the page would not print, no document is sent back for leaving out.
+    assert _left_out(picking(_OTHER, landed=False), none_marked, "best_of_n")
+    assert not _left_out(picking(None, landed=False), none_marked, "best_of_n")
 
 
 @pytest.mark.parametrize(

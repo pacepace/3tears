@@ -270,14 +270,15 @@ def _analysed(host: EvalHost, campaign_id: str) -> CampaignLine:
 #: ``fixtures/report_inputs/migrate_bundle_shape_66.py``, computes this one and is this build's bundle leaf for leaf,
 #: less ``lever_names``. It was re-pinned at campaign bundle shape 4 the same way as ``test_declared_names``'s: this
 #: build's bundle, read as the build before it fingerprinted a shape-3 frame, computes the old pin. It was re-pinned when
-#: a mean spend or time took the interval that holds its level on skewed data: the ends of those intervals moved, and
-#: the labels and every other figure did not.
+#: a mean spend or time took the interval that holds its level on skewed data, and again when a mean on a declared range
+#: took Wilson's shape (#1183): each time the ends of those intervals moved, and the labels and every other figure did
+#: not.
 _FROZEN_LABELS = [
     "Read every invoice line twice an…endor's own wo…",
     "Read every invoice line once and…ndor's own wor…",
     "(none)",
 ]
-_FROZEN_FINGERPRINT = "v3:34142c7a0a2c00f07883d3b52de93d5402d5686d0a9286f60ef56b08bf3c45b4"
+_FROZEN_FINGERPRINT = "v3:b09f43694b1f3f4b8ad5b0d55b90a575fbc38fc8da6ff41a3718ae23c7d88bf5"
 
 
 def test_the_bundle_freezes_the_labels_and_fingerprint_it_froze_before() -> None:

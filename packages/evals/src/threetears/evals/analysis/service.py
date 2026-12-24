@@ -34,7 +34,9 @@ from threetears.evals.analysis.campaign_bundle import (
     build_campaign_bundle,
 )
 from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.comparison_luck import luck_figured_once
 from threetears.evals.analysis.evidence_moved import evidence_moved
+from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.caveats import call_read, disposition_read
 from threetears.evals.schema.reading_states import Maker
 from threetears.evals.analysis.campaigns import campaign_arms_spelled
@@ -1123,6 +1125,7 @@ def _declared(declared: CampaignDeclaration) -> dict[str, Any]:  # Any: the camp
         "planned_arms": list(declared.planned_arms),
         "aspects": list(declared.aspects),
         "floors": list(declared.floors),
+        "volume_per_month": declared.volume_per_month,
     }
 
 
@@ -1131,6 +1134,7 @@ def _with_declaration(campaign: EvalCampaign, declared: CampaignDeclaration) -> 
     return campaign.model_copy(update=_declared(declared))
 
 
+@luck_figured_once()
 def campaign_report(
     host: EvalHost,
     campaign_id: str,
@@ -1220,6 +1224,7 @@ def campaign_report(
     )
 
 
+@luck_figured_once()
 def report_doc_report(
     host: EvalHost, campaign_id: str, scope_id: str, report_doc_id: str, *, trials: TrialDetail = "table"
 ) -> CampaignReport:
@@ -1288,7 +1293,9 @@ def _doc_page(
     Served as the campaign's report (``observation_refs`` given: the runs its analysis read), the page opens with
     code's line saying so where the campaign's evidence has moved since
     (:func:`~threetears.evals.analysis.evidence_moved.evidence_moved`, the check its listing line reads too). A
-    version read by its id is read as it was written, and says nothing of the campaign since. Blocking."""
+    version read by its id is read as it was written, and says nothing of the campaign since. Either way it names the
+    arms declared ahead that the evidence it was written over held no run of
+    (:func:`~threetears.evals.analysis.planned_arms.awaited_arms_words`). Blocking."""
     try:
         return _doc_laid_out(
             campaign,
@@ -1338,13 +1345,14 @@ def _doc_laid_out(
     )
     # Read against the campaign as it stands, never as the bundle declared it.
     said = evidence_moved(moved[0], moved[1], campaign, bundle).line if moved is not None else ""
+    notices = {"moved": said, "awaited": awaited_arms_words(declared) or ""}
     return CampaignReport.model_validate(
         {
             **dict(page),
             "basis": "analysis",
             "analysis_id": analysis_id,
             "blocks": [],
-            "doc_page": read.page if not said else read.page.model_copy(update={"moved": said}),
+            "doc_page": read.page.model_copy(update={key: line for key, line in notices.items() if line}),
             "report_doc": read.summary(),
             "doc_trials": trials == "all",
         }

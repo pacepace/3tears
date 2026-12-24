@@ -1,0 +1,260 @@
+"""A page read under a declared pass (``AspectDesign.pass_checks``) counts one pass everywhere, and says what it is.
+
+Contracts held here, over whole pages built from stored trials:
+
+- **one pass count**: the scoreboard, pass^k, the reading, the contrast, how often luck gives it, and the floor of one
+  page all read the same trials, so no two figures of "did it pass" on a page can disagree;
+- a page says what the pass is made of, what was graded beside it and what every check would have counted, and that the
+  pass was chosen after the results, where it was;
+- each check outside the pass is on the page once, pooled over the tests that graded it with each weighed alike, and an arm it
+  did not grade on one of them has no pooled rate;
+- a page whose campaign declares no pass checks says none of it;
+- the lists of what a switch would change refuse a judge's one score for the whole conversation.
+"""
+
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+from typing import Any
+
+import pytest
+
+from packages.evals.tests.factories import fixture_variant_key, make_eval_result
+from packages.evals.tests.pass_checks_support import (
+    CASES,
+    FILED,
+    RESOLVES,
+    UNFILED,
+    WARM,
+    Asked,
+    asked_campaign,
+    trials_of,
+)
+from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from threetears.evals.analysis import build_code_only_report, campaign_readings
+from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
+from threetears.evals.analysis.comparison_luck import luck_read
+from threetears.evals.analysis.floors import floor_readings
+from threetears.evals.analysis.report.block_spec import block_look
+from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.doc_page.build import build
+from threetears.evals.analysis.report.doc_page.checks import DocVerdict, check_report_doc
+from threetears.evals.analysis.report.fact_arms import fact_arms
+from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.parts.full_results import every_table
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.kernel.campaign import EvalCampaign
+from threetears.evals.kernel.declaration import CampaignArm, RateDrop
+from threetears.evals.kernel.identity import IDENTITY_VERSION
+from threetears.evals.kernel.report_doc import ReportDoc
+from threetears.evals.kernel.scoring import pass_hat_k_at
+from threetears.evals.schema.models import EvalResult, EvalRun
+
+RULE = (FILED, RESOLVES)
+STEADY, BRISK = "steady", "brisk"
+_KAIRO = "prototype5/kairo"
+
+
+def _warmer(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+    """A second test's trials: four cases, ``brisk`` warm on three of them."""
+    trials = trials_of(run, candidate=False)[:4]
+    if not candidate:
+        return trials
+    cold = [score if score.dim != WARM else score.model_copy(update={"score": 1}) for score in trials[0].rubric_scores]
+    return [trials[0].model_copy(update={"rubric_scores": cold}), *trials[1:]]
+
+
+def _ungraded(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+    """A second test's trials where nobody judged ``brisk``'s warmth."""
+    trials = _warmer(run, candidate=False)
+    if not candidate:
+        return trials
+    return [
+        make_eval_result(
+            id=trial.id,
+            eval_run_id=run.id,
+            scope_id=run.scope_id,
+            model=trial.model,
+            test_case_id=trial.test_case_id,
+            goal_state_outcomes=trial.goal_state_outcomes,
+            host_measures=trial.host_measures,
+            rubric_scores=[score for score in trial.rubric_scores if score.dim != WARM],
+            judge_model="judge-model",
+        )
+        for trial in trials
+    ]
+
+
+def _campaign(*aspects: Asked) -> tuple[EvalCampaign, CampaignBundle]:
+    """The aspects as one campaign, and its bundle."""
+    campaign = aspects[0].campaign.model_copy(
+        update={"aspects": [aspect for one in aspects for aspect in one.campaign.aspects]}
+    )
+    bundles = [replace(one, campaign=one.campaign.model_copy(update={"id": campaign.id})).bundle() for one in aspects]
+    steady, brisk = (
+        CampaignArm(
+            identity_version=IDENTITY_VERSION, label=arm, role="candidate", variant_key=fixture_variant_key(arm)
+        )
+        for arm in (STEADY, BRISK)
+    )
+    arms = [steady.model_copy(update={"role": "control"}), brisk]
+    readings = campaign_readings(campaign, {bundle.aspect: bundle for bundle in bundles}, arms=arms)
+    return campaign, build_campaign_bundle(campaign, bundles, arms=arms, readings=readings)
+
+
+def _tables(held: ReportInput) -> dict[str, list[dict[str, str]]]:
+    """Each appendix table's rows, as it prints."""
+    tables = every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+    return {table.name: [{key: cell.text for key, cell in row.items()} for row in table.rows] for table in tables}
+
+
+def _code_page(campaign: EvalCampaign, bundle: CampaignBundle) -> str:
+    labels = bundle.readings.arm_labels()
+    reports = {
+        aspect.aspect: build_code_only_report(aspect, assembled_at="2026-12-24T00:00:00+00:00", arm_labels=labels)
+        for aspect in bundle.aspects
+    }
+    return campaign_report_markdown(build_campaign_report(campaign, bundle.readings, reports))
+
+
+@pytest.mark.parametrize("rule", [RULE, ()], ids=["declared", "every check"])
+def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[str, ...]) -> None:
+    _, bundle = _campaign(asked_campaign(rule, asked=True, floors=[RateDrop(max_points=10)]))
+    held = report_input(bundle, counted=True)
+    (evidence,), (aspect,) = bundle.aspects, held.aspects
+    boards = {arm: held.scoreboard[arm] for arm in (STEADY, BRISK)}
+    counts = {arm: (row.passed, row.usable) for arm, row in boards.items()}
+    assert counts == {STEADY: (CASES, CASES), BRISK: (CASES - 1, CASES) if rule else (0, CASES - 1)}
+
+    # The reading and the floor.
+    (reading,) = aspect.readings
+    assert (reading.control_passed, reading.arm_passed) == tuple(f"{p} of {n}" for p, n in counts.values())
+    keys = [fixture_variant_key(arm) for arm in (STEADY, BRISK)]
+    (floor,) = [rate for rate in floor_readings(evidence, *keys).rates if rate.measure is None]
+    assert (floor.control_passed, floor.control_n) == counts[STEADY]
+    assert (floor.candidate_passed, floor.candidate_n) == counts[BRISK]
+    # The contrast, and how often luck gives it: over the cases both arms have a graded trial on.
+    (contrast,) = [one for one in held.contrasts if one.kind == "trial"]
+    shared = [case for case in range(CASES) if rule or case != 2]
+    passed = [float(bool(rule) and case != UNFILED) for case in shared]
+    assert contrast.delta == pytest.approx(sum(passed) / len(shared) - 1)
+    assert contrast.luck == luck_read(([1.0] * len(shared), passed), None)["luck"]
+    assert reading.change == pytest.approx(100 * float(contrast.delta or 0))
+    # pass^1 on the frontier.
+    for subject in evidence.frontier.subjects:
+        for point in subject.points:
+            p, n = counts[bundle.label_of(point.variant_key)]
+            assert pass_hat_k_at(point.pass_hat_k_curve, 1)["pass_hat_k"] == pytest.approx((p or 0) / (n or 1))
+
+
+def test_a_page_says_what_its_pass_is_and_what_every_check_would_count() -> None:
+    _, bundle = _campaign(asked_campaign(RULE, asked=True, late=True))
+    (rule,) = _tables(report_input(bundle, counted=True))["pass_rules"]
+    held, _, rest = rule["rule"].partition("Graded too, but never part of a pass: ")
+    left, _, after = rest.partition(". ")
+    assert "resolves the request" in held and "cited" not in held and "warmly" not in held
+    assert left == "Source cited; Support reads warmly"
+    assert after == (
+        "This pass was chosen after the results. Passed with every check counted: steady, 6 of 6; brisk, 0 of 5."
+    )
+
+
+def test_a_pass_declared_before_the_results_is_not_called_late() -> None:
+    _, bundle = _campaign(asked_campaign(RULE, asked=True))
+    (rule,) = _tables(report_input(bundle, counted=True))["pass_rules"]
+    assert "chosen after" not in rule["rule"] and "Passed with every check counted: steady, 6 of 6" in rule["rule"]
+
+
+def test_a_check_outside_the_pass_is_on_the_page_once_with_each_test_weighed_alike() -> None:
+    campaign, bundle = _campaign(
+        asked_campaign(RULE, asked=True, label="arrival"),
+        asked_campaign(RULE, asked=True, label="queue", trials=_warmer),
+    )
+    rows = _tables(report_input(bundle, counted=True))["also_graded"]
+    warm = next(row for row in rows if "warmly" in row["check"])
+    # One of five and three of four: 20% and 75%, averaged; the counts pooled would read 44%.
+    assert warm[f"arm:{BRISK}"] == "48% (4 of 9)" and warm[f"arm:{STEADY}"] == "100% (10 of 10)"
+    assert warm["aspects"] == "Arrival and Queue"
+    assert len(rows) == 2, "a check is one row over every test"
+    page = _code_page(campaign, bundle)
+    assert page.count("48% (4 of 9)") == 1 and "Also graded" in page
+    assert page.count("Graded too, but never part of a pass:") == 2, "one line an aspect"
+
+
+def test_an_arm_a_check_did_not_grade_on_one_test_has_no_pooled_rate() -> None:
+    _, bundle = _campaign(
+        asked_campaign(RULE, asked=True, label="arrival"),
+        asked_campaign(RULE, asked=True, label="queue", trials=_ungraded),
+    )
+    warm = next(row for row in _tables(report_input(bundle, counted=True))["also_graded"] if "warmly" in row["check"])
+    assert warm[f"arm:{BRISK}"] == "1 of 5 (not graded on Queue)"
+
+
+def test_an_arm_whose_results_are_kept_apart_on_a_test_is_said_so_and_never_not_graded() -> None:
+    """The check graded it there: its cells hold two answering models', which make no one count."""
+    campaign, bundle = _campaign(
+        asked_campaign(RULE, asked=True, label="arrival"),
+        asked_campaign(RULE, asked=True, label="queue", trials=_warmer),
+    )
+    arrival, queue = bundle.aspects
+    brisk = fixture_variant_key(BRISK)
+    cells = [
+        cell.model_copy(update={"split_on": ["served_model"]}) if cell.variant_key == brisk else cell
+        for cell in queue.cells
+    ]
+    split = bundle.model_copy(update={"aspects": [arrival, queue.model_copy(update={"cells": cells})]})
+
+    (warm,) = [check for check in report_input(split, counted=True).also_graded if WARM in check.check]
+    assert (warm.arms[BRISK].missing, warm.arms[BRISK].apart, warm.arms[BRISK].rate) == ([], ["queue"], None)
+    row = next(row for row in _tables(report_input(split, counted=True))["also_graded"] if "warmly" in row["check"])
+    assert row[f"arm:{BRISK}"] == "1 of 5 (results kept apart on Queue)" and row[f"arm:{STEADY}"] == "100% (10 of 10)"
+    # An input that keeps no arm apart holds nothing of it, so it digests as it did.
+    whole = report_input(bundle, counted=True).model_dump(mode="json", by_alias=True)
+    assert all("apart" not in arm for check in whole["also_graded"] for arm in check["arms"].values())
+    assert "results kept apart on" not in _code_page(campaign, bundle)
+
+
+def test_with_no_pass_checks_declared_a_page_says_none_of_it() -> None:
+    campaign, bundle = _campaign(asked_campaign(asked=True))
+    held = report_input(bundle, counted=True)
+    document = json.dumps(held.model_dump(mode="json", by_alias=True))
+    assert not any(field in document for field in ("also_graded", "every_check", '"declared"', '"outside"'))
+    said = json.dumps(_tables(held)) + _code_page(campaign, bundle)
+    assert "Graded too" not in said and "every check counted" not in said and "Also graded" not in said
+
+
+def test_the_pass_columns_are_headed_by_a_declared_pass_as_one() -> None:
+    def head(declared: bool) -> str:
+        held = json.loads(ReportInput.model_validate(snapshot_of(_KAIRO).report_input).model_dump_json(by_alias=True))
+        held["aspects"][0]["pass_rule"] |= {"declared": declared}
+        page = build(ReportDoc.model_validate(converted_doc(_KAIRO)), ReportInput.model_validate(held), strict=False)
+        return page.model_dump_json()
+
+    assert "Passed every check" in head(False) and "Passed the checks that count" not in head(False)
+    assert "Passed the checks that count" in head(True) and "Passed every check" not in head(True)
+
+
+# --- the lists of what a switch would change ----------------------------------------------------------------------
+
+
+def _listed(slot: str, axis: str) -> list[DocVerdict]:
+    """What the store says of the committed document with its first entry, filed under ``slot``, citing the judge's score on ``axis``."""
+    held: dict[str, Any] = json.loads(json.dumps(converted_doc(_KAIRO)))
+    entry = held["decision"][0]
+    entry["slot"], entry["text"] = slot, f"It reads {{judged.{axis}.sept.mean}}."
+    read = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
+    return [one for one in check_report_doc(ReportDoc.model_validate(held), read) if "the whole" in one.fault]
+
+
+@pytest.mark.parametrize("axis", ["__transcript__", "__outcome__"])
+@pytest.mark.parametrize("slot", ["in_its_favour", "against_it"])
+def test_a_score_of_the_whole_conversation_is_refused_from_what_a_switch_changes(slot: str, axis: str) -> None:
+    (verdict,) = _listed(slot, axis)
+    assert verdict.invariant == 8 and "full results" in verdict.remedy
+
+
+def test_the_same_list_takes_a_judged_dimension_of_one_thing() -> None:
+    assert _listed("in_its_favour", "character") == []

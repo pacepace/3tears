@@ -45,6 +45,11 @@
    "additionalProperties": {"$ref": "#/$defs/ScoreboardRow"},
    "description": "How each arm's trials came out on the lead aspect, by arm."
   },
+  "also_graded": {
+   "description": "Each check an aspect's declared pass leaves out, pooled over the aspects that do, each weighed alike. Nothing is tested on it here, and it decides nothing.",
+   "items": {"$ref": "#/$defs/AlsoGraded"},
+   "type": "array"
+  },
   "measures": {
    "type": "object",
    "additionalProperties": {"$ref": "#/$defs/Measure"},
@@ -1344,6 +1349,20 @@
      "items": {"type": "string"},
      "description": "Each check in `checks` that is no goal check, as the rule names it: the measure's reader name and the value it must hold for the trial to pass (`Never topped up is false`); the other value fails the trial. Goal checks are named on the page's glossary, so the rule sums them up as every goal check."
     },
+    "declared": {
+     "description": "Whether the aspect's design declares the checks a pass is made of; else a pass holds every check.",
+     "type": "boolean"
+    },
+    "outside": {
+     "description": "The checks and judged dimensions graded too that the declared pass leaves out, by key: they fail no trial, and `also_graded` reads each.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "guardrail_checks": {
+     "description": "The check measures declared guardrails, by key, where the pass is declared: decided apart, so they fail no trial.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
     "no_criterion": {"type": "integer", "description": "Trials that passed with nothing to fail them, across every arm."}
    },
    "additionalProperties": false,
@@ -1394,6 +1413,10 @@
     "means": {
      "type": ["string", "null"],
      "description": "What the decomposition means, in one sentence."
+    },
+    "case_spread": {
+     "type": ["number", "null"],
+     "description": "One case's spread of the change at today's repeats, in points: the repeats' noise plus how far the arms disagree about a case, never below that noise. What a rerun is sized by."
     }
    },
    "additionalProperties": false,
@@ -1597,6 +1620,10 @@
      "description": "Trials that produced a usable measurement."
     },
     "passed": {"type": ["integer", "null"], "description": "Trials that passed."},
+    "every_check": {
+     "anyOf": [{"$ref": "#/$defs/EveryCheck"}, {"type": "null"}],
+     "description": "The count with every check held, where the aspect declares the checks its pass is made of; none where it declares none, and `passed` is that count."
+    },
     "failed": {
      "type": "object",
      "additionalProperties": {"type": "integer"},
@@ -2385,6 +2412,61 @@
     "reach"
    ],
    "title": "CaveatEntry",
+   "type": "object"
+  },
+  "EveryCheck": {
+   "additionalProperties": false,
+   "description": "How many of an arm's trials held every check, beside the count its aspect's declared pass gives.",
+   "properties": {
+    "passed": {"description": "Trials that held every check they were graded on.", "type": "integer"},
+    "usable": {
+     "description": "Trials every check decided: fewer than the pass's own where a judge could not tell on a check it leaves out.",
+     "type": "integer"
+    }
+   },
+   "required": ["passed", "usable"],
+   "type": "object"
+  },
+  "AlsoGraded": {
+   "additionalProperties": false,
+   "description": "One check graded on some aspects that is no part of a pass there.",
+   "properties": {
+    "check": {"description": "The check's measure key, or the judged dimension's.", "type": "string"},
+    "held_as": {
+     "anyOf": [{"type": "string"}, {"type": "null"}],
+     "description": "A check that is no goal check at the value that holds it (`Never topped up is false`); none on a goal check or a judged dimension, which its name says."
+    },
+    "aspects": {
+     "description": "The aspects it was graded on outside the pass, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    },
+    "arms": {
+     "additionalProperties": {"$ref": "#/$defs/AlsoGradedArm"},
+     "description": "Each arm it graded, by id.",
+     "type": "object"
+    }
+   },
+   "required": ["check", "aspects", "arms"],
+   "type": "object"
+  },
+  "AlsoGradedArm": {
+   "additionalProperties": false,
+   "description": "How often one arm held one check no pass is made of.",
+   "properties": {
+    "passed": {"description": "Trials that held it, over the check's aspects.", "type": "integer"},
+    "graded": {"description": "Trials it graded there.", "type": "integer"},
+    "rate": {
+     "anyOf": [{"type": "integer"}, {"type": "number"}, {"type": "null"}],
+     "description": "The aspects' own shares averaged, each weighed alike, 0 to 1; none with `missing`."
+    },
+    "missing": {
+     "description": "The aspects it graded another arm on and not this one, by id.",
+     "items": {"type": "string"},
+     "type": "array"
+    }
+   },
+   "required": ["passed", "graded"],
    "type": "object"
   },
   "FalseSeparation": {

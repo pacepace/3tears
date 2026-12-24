@@ -30,6 +30,7 @@ from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.doc_page.words import (
     CAVEATS_TEMPLATE,
     CONDITION_TEMPLATE,
+    REMARK_SAID,
     DRAFT_OPEN,
     DRAFT_UNCLEARED,
     FINDINGS_OPEN,
@@ -87,6 +88,11 @@ class DocCaveatLine(EvalDocumentModel):
     text: str = Field(
         description="When it matters, as the clause after `which matters if` (the analyst's, keys written out), or "
         "code's checked line."
+    )
+    remark: str = Field(
+        default="",
+        description="What a stored document wrote as its condition that finishes no `if`, said as a sentence of its own "
+        "after the caveat; empty for none.",
     )
     checked: bool = Field(description="Whether code proved it immaterial, so the text is code's checked line.")
 
@@ -204,10 +210,13 @@ class DocCompare(EvalDocumentModel):
     )
     missed: str = Field(
         default="",
-        description="How big a gap this many cases would usually miss, first under the table; empty where nothing "
+        description="How big a real gap may not show on it as likely or clear, first under the table; empty where nothing "
         "supplies it.",
     )
-    aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+    aside: str = Field(
+        description="What those lines had no room for, and how big a gap the stricter test would usually call, which Method "
+        "says; empty for none."
+    )
 
 
 class DocStripPart(EvalDocumentModel):
@@ -360,6 +369,17 @@ class DocPage(EvalDocumentModel):
             "storing, and where nothing moved."
         ),
     )
+    # Left out of the document while empty, so a page of a campaign every declared arm of which ran is the page it was.
+    awaited: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description=(
+            "Code's line naming each arm the campaign declared ahead and holds no run of "
+            "(threetears.evals.analysis.planned_arms.awaited_arms_words), after what moved, before a draft's line: an "
+            "arm that never ran is otherwise nowhere on the page. Set only on a page read for a campaign; empty on one "
+            "built or checked for storing."
+        ),
+    )
     degraded: str = Field(
         default="", description="Code's one note where part of a stored document no longer reads; empty where all does."
     )
@@ -421,19 +441,21 @@ def caveat_parts(line: DocCaveatLine) -> tuple[str, str]:
 
     :param line: The caveat.
     :return: For an open caveat, its sentence and ``, which matters if ...``, which together read as one sentence with
-        its full stop; for a checked one, its sentence with its full stop, then code's checked line.
+        its full stop, then what it says in place of a condition; for a checked one, its sentence with its full stop,
+        then code's checked line.
     """
     if line.checked:
         return f"{one_line(line.label)}.", f" {one_line(line.text)}"
+    remark = REMARK_SAID.format(remark=one_line(line.remark)) if line.remark else ""
     if not line.text:
-        return f"{one_line(line.label)}.", ""
-    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}."
+        return f"{one_line(line.label)}.", remark
+    return one_line(line.label), f"{CONDITION_TEMPLATE.format(condition=one_line(line.text))}.{remark}"
 
 
 #: The words a caveat may open on that are no name, so that after a colon they read in lower case.
 _OPENERS = frozenset(
     "a an another each every few most no nobody none not nothing one only some the these this those two three four five "
-    "six seven eight".split()
+    "six seven eight we".split()
 )
 
 

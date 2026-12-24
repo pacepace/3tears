@@ -117,9 +117,8 @@ from threetears.evals.schema.models import (
 from threetears.evals.kernel.metrics import MetricDescriptor, describe_measure, goal_check_of, summary_population
 from threetears.evals.kernel.host.bars import DEFAULT_PASS_THRESHOLD
 from threetears.evals.analysis.bundle.schema import TrialState
-from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.style import check_held
-from threetears.evals.kernel.scoring import FailedCheck, capability_scores, failed_checks
+from threetears.evals.kernel.scoring import FailedCheck, PassStandard, trial_verdict
 from threetears.evals.kernel.surface import STRATUM_MIN_CASES
 from threetears.evals.kernel.template_content import template_edited_since
 from threetears.evals.kernel.text_block import one_line
@@ -134,30 +133,18 @@ from threetears.evals.kernel.run_pages import RUN_RESULTS_PAGE, iter_run_results
 
 
 def dollars_text(amount: float | None) -> str:
-    """Spend as a person reads it: two significant figures, and dollars and cents from ten cents up.
+    """Spend as a person reads it, by the one money rule (:func:`~threetears.evals.kernel.numbers.spell_dollars`): cents
+    under $100, whole dollars from it, so a sentence and the table beside it read one amount alike. The stored value is
+    never rounded. Public because two surfaces print spend, a run's summary and the agent-facing rendering of its
+    results, and one rule for both is what keeps one amount from reading two ways.
 
-    A cheap model's call costs a few hundred-thousandths of a dollar, so a fixed number of decimals either
-    shows it as $0.000000 or pads every larger amount with noise, and a general format shows it in
-    exponent notation ($3e-05), which no one reads as money; the stored value is never rounded. From ten
-    cents up, two decimals already carry two significant figures or more, and a third digit ($0.500) reads as
-    noise; below, rounding to the cent would erase the difference between two cheap runs ($0.012 and
-    $0.015 are not both $0.01). It is the money form's spelling of a total
-    (:func:`~threetears.evals.kernel.numbers.spell_dollars`), so a sentence and the table beside it read one amount
-    alike. Public because two surfaces print spend — a run's summary and the
-    agent-facing rendering of its results — and one rule for both is what keeps one amount from reading two
-    ways.
-
-    An amount that is not there — a cost no client could price — is :data:`UNPRICED`, never ``$0``, which would say
-    the spend was measured and was nothing. Said here rather than by each caller, so every surface that prints a
-    possibly-unpriced amount says it in one word.
-
-    From a thousand dollars up the whole dollars are grouped (``$7,560.00``), with
-    :func:`~threetears.evals.kernel.numbers.group_thousands`: the package's one spelling of a grouped
-    amount, not a locale setting. A negative amount carries its sign before the dollar sign (``-$1,234.50``).
+    A cheap model's call costs a few hundred-thousandths of a dollar: such an amount reads ``under $0.01``, which says
+    something was spent. An amount that is not there, a cost no client could price, is :data:`UNPRICED`, never ``$0``,
+    which would say the spend was measured and was nothing.
 
     :param amount: Dollars, as stored; ``None`` when the amount went unpriced.
-    :return: The amount with its dollar sign: ``$0`` for zero, two decimals from ten cents up (``$0.50``,
-        ``$1.20``), two significant figures below (``$0.012``, ``$0.00016``); :data:`UNPRICED` for ``None``.
+    :return: The amount: ``$0`` for zero, ``$0.50``, ``$7,560``, ``-$1,235``, ``under $0.01``; :data:`UNPRICED` for
+        ``None``.
     """
     if amount is None:
         return UNPRICED
@@ -194,7 +181,7 @@ def budget_stop_line(stops: Sequence[BudgetStop]) -> str:
     forms = PageForms.off_page()
 
     def money(value: float | None) -> str:
-        return UNPRICED if value is None else forms.money_total(value).text
+        return UNPRICED if value is None else forms.money_limit(value).text
 
     def calls(value: float | None) -> str:
         return forms.lone(value).text
@@ -587,7 +574,7 @@ class CaseResult(BaseModel):
         its value, and a lost trial is never a miss: it says nothing about the candidate.
     :ivar cost_usd: What the result spent, as reported and priced; ``None`` when any of it went unpriced.
     :ivar state: How the trial ended as the report's page reads it
-        (:func:`~threetears.evals.analysis.bundle.trials.read_trial`): ``passed`` when every check the template
+        (:func:`~threetears.evals.kernel.scoring.trial_verdict`): ``passed`` when every check the template
         declares passed, ``failed``, or ``lost`` to the test setup. A case passes, on the console's first line as
         on the page, when it has a repeat not lost and none failed.
     """
@@ -686,18 +673,18 @@ class CaseResult(BaseModel):
         ]
         goal_checks = {check.expression: check.passed for check in result.goal_state_outcomes}
         described = catalog or {}
-        reading = read_trial(result, rubric_threshold=rubric_threshold, catalog=described)
+        verdict = trial_verdict(result, PassStandard(threshold=rubric_threshold, catalog=described))
         missed: list[str] = []
-        if reading.state == "failed" and reading.cause not in ("check", "judged"):
+        if verdict.state == "failed" and verdict.cause not in ("check", "judged"):
             # The candidate's own failure: what its checks and its judge read off a failed turn says nothing more.
             missed.extend(f"failed: {error}" for error in errors or ["the candidate failed"])
-        elif reading.state == "failed":
+        elif verdict.state == "failed":
             missed.extend(
-                _check_missed(check, described, answer=answer, expected=expected)
-                for check in failed_checks(result, described)
+                _check_missed(check, described, answer=answer, expected=expected) for check in verdict.failed_checks
             )
-            under = {score.dim for score in capability_scores(result) if not score.clears(rubric_threshold)}
-            missed.extend(_judged_missed(grade, rubric_threshold) for grade in judged if grade.dimension in under)
+            missed.extend(
+                _judged_missed(grade, rubric_threshold) for grade in judged if grade.dimension in verdict.below_bar
+            )
         return cls(
             case=case,
             case_id=result.test_case_id,
@@ -717,7 +704,7 @@ class CaseResult(BaseModel):
             errors=errors,
             missed_because=missed,
             cost_usd=result.cost_usd,
-            state=reading.state,
+            state=verdict.state,
         )
 
     def render(self) -> str:
@@ -1498,14 +1485,14 @@ def _spend_cap_line(forms: PageForms, summary: EvalSummary) -> str | None:
         ceiling = (
             "none recorded"
             if summary.max_cost_usd is None
-            else f"{forms.money_total(summary.max_cost_usd).text} for this run"
+            else f"{forms.money_limit(summary.max_cost_usd).text} for this run"
         )
         return f"spend cap: {ceiling} (its origin, {origin!r}, is one this build does not know)"
     if origin == "uncapped":
         return f"spend cap: {UNCAPPED_SPEND}"
     if summary.max_cost_usd is None:
         return None
-    line = f"spend cap: {forms.money_total(summary.max_cost_usd).text} for this run"
+    line = f"spend cap: {forms.money_limit(summary.max_cost_usd).text} for this run"
     if summary.cap_checked_on_estimates:
         line += ", checked against estimated rates"
     if not _reported_spend(summary.spend):

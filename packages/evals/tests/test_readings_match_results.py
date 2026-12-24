@@ -60,6 +60,7 @@ from threetears.evals.kernel.result_condition import (
 )
 from threetears.evals.kernel.result_reading import ResultReading, ScoreView, SharedValues
 from threetears.evals.kernel.scoring import (
+    PassStandard,
     capability_scores,
     composite_basis,
     compute_async_delivery_summary,
@@ -69,10 +70,10 @@ from threetears.evals.kernel.scoring import (
     compute_latency_summary,
     compute_pass_hat_k,
     compute_per_case_composites,
-    has_pass_criterion,
     pool_pass_hat_k,
     reconstruct_completeness,
     result_composite,
+    trial_verdict,
 )
 from threetears.evals.kernel.storage import READINGS_PAGE, EvalStorage
 from threetears.evals.kernel.usage_capture import (
@@ -285,7 +286,7 @@ class TestEachRuleReadsReadingsAsResults:
         "judge_score": lambda r: [score_json(r.judge_score(score.dim)) for score in r.judge_scores()],
         "result_composite": result_composite,
         "composite_basis": composite_basis,
-        "has_pass_criterion": lambda r: has_pass_criterion(r, catalog={}),
+        "trial_verdict": lambda r: trial_verdict(r, PassStandard(threshold=3, catalog={})),
         "spend_observed": lambda r: spend_observed(r.usage, r.cost_roles),
         "production_replicating_cost": lambda r: production_replicating_cost(
             r.usage, substituted_deliveries=count_substituted_deliveries(r), candidate_kind=r.candidate_kind

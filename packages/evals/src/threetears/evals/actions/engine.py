@@ -556,9 +556,13 @@ class CampaignCreateParams(EvalBaseModel):
     primary_readings: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["primary_readings"]] = Field(
         default_factory=dict
     )
+    pass_checks: Annotated[dict[str, list[str]], CampaignDefinition.model_fields["pass_checks"]] = Field(
+        default_factory=dict
+    )
     aspects_from: Annotated[list[str | dict[str, str]], CampaignDefinition.model_fields["aspects_from"]] = Field(
         default_factory=list
     )
+    volume_per_month: Annotated[float | None, CampaignDefinition.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignDefinition.model_fields["exploratory"]] = False
 
 
@@ -583,6 +587,7 @@ class CampaignUpdateParams(EvalBaseModel):
     short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["short_names"]] = None
     arm_short_names: Annotated[dict[str, str | None] | None, CampaignChanges.model_fields["arm_short_names"]] = None
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
+    volume_per_month: Annotated[float | None, CampaignChanges.model_fields["volume_per_month"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
     control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"], NullIsAValue()] = (
         None
@@ -2853,7 +2858,7 @@ def _engine_actions() -> tuple[Action, ...]:
             example={"campaign_id": campaign_id, "question": "Is model-b as accurate as model-a, and cheaper?"},
             detail=(
                 "Changes only what it is sent: name, description, question, aspects (replacing them whole, holding "
-                "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
+                "no runs), floors, short_names (what a page prints for each aspect), arm_short_names (for each named arm) and volume_per_month. A declaration it writes is validated and gated as campaign_create's is, and "
                 "dated now. Aspects none of which declares a design withdraw the declaration, only beside "
                 "exploratory: true, which clears the question, floors and arms too; exploratory: true beside a "
                 "design is refused. campaign_arms replaces the campaign's arms whole: an exploratory one's at any time "
@@ -2861,7 +2866,7 @@ def _engine_actions() -> tuple[Action, ...]:
                 "run. control_from_run_id names one of the campaign's runs whose variant becomes the "
                 "control arm, resolved for you; null clears it. Once any aspect holds a run the declaration is "
                 "frozen: question, aspects, arms and floors are refused in any form, and so is re-pointing or clearing a "
-                "control, which may be named once while none is; name, description, short_names and arm_short_names stay editable, and an "
+                "control, which may be named once while none is; name, description, short_names, arm_short_names and volume_per_month stay editable, and an "
                 "amended declaration is a new campaign (campaign_create, adopting the aspects it keeps). Runs join "
                 "and leave through campaign_runs_add and campaign_runs_remove."
             ),
@@ -3257,8 +3262,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Every capability_gap call an analyst or editor made (missing: a capability no tool gave; suspect: a "
                 "result that looked wrong, with the keys and calls that reproduce it), and code's notices from report "
-                "writes (unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 or "
-                "1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
+                "writes (suspect: an analyst tool whose own code broke on a call, or an internal id code printed on a "
+                "stored page; unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 "
+                "or 1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
                 "engine mints and the figure keys it names set aside, and no model reads them. Groups rank suspect "
                 "first, then those a must_fix finding is about (a gap touching a claim it names), then the rest; "
                 "within each, the larger count, then the later last seen. Each group carries a title and a body to "

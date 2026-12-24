@@ -144,10 +144,11 @@ class TestTheSignedFormWithAUnit:
     @pytest.mark.parametrize(
         ("value", "signed", "text"),
         [
-            (0.003092, False, "$0.003092"),
-            (-0.0038, True, "-$0.0038"),
-            (0.0002, True, "+$0.0002"),
-            (-3.6e-7, True, "> -$0.000001"),
+            (1.626, False, "$1.63"),
+            (0.003092, False, "under $0.01"),
+            (-0.0038, True, "-under $0.01"),
+            (0.0002, True, "+under $0.01"),
+            (240.4, True, "+$240"),
             (None, False, "—"),
         ],
     )

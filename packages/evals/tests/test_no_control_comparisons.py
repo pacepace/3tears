@@ -28,6 +28,7 @@ from threetears.evals.analysis.analyst.cited import contrast_key
 from threetears.evals.analysis.analyst.facts import contrasts_list
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME, evidence_digest
+from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.store import doc_verdicts
@@ -145,6 +146,10 @@ def test_the_listing_names_the_arm_each_is_read_against() -> None:
     assert all(row.against is not None and row.figures for row in listing.contrasts)
 
 
+#: What page one says of a best picked from several versions.
+_BEST_OF = "The best of several versions usually looks a little better than it is."
+
+
 # --- page one -------------------------------------------------------------------------------------------------------
 
 
@@ -154,12 +159,28 @@ def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() 
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
     (row,) = passed.rows
-    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} reads likely worse")
+    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} likely worse")
     # A cent or more a reply reads per 1,000 too, the one unit the page's charts draw.
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
     assert f"Pass rate of the others against {FIRST}: {LIKE}, no sign of a difference." in small
-    assert f"Two versions were compared with {FIRST}, so the best is partly the luckiest." in small
+    assert _BEST_OF in small
+
+
+def test_a_best_is_said_to_be_flattered_only_where_several_versions_are_still_in_the_running() -> None:
+    """The first arm fails a check the reference passes: at a luck past any doubt it is out, and one is left."""
+
+    def table(luck: float) -> str:
+        held = analyst_input(no_control_bundle())
+        behind = [
+            one.model_copy(update={"luck": luck}) if (one.arm, one.measure) == (DEAR, TRIAL_PASS_NAME) else one
+            for one in held.exploratory
+        ]
+        found = _table(held.model_copy(update={"exploratory": behind}), arms=[DEAR], measures=[TRIAL_PASS_NAME])
+        assert found is not None
+        return " ".join(found.notes)
+
+    assert _BEST_OF in table(0.05) and _BEST_OF not in table(0.001)
 
 
 def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_marked() -> None:
@@ -169,7 +190,64 @@ def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)
     assert table is not None and table.control == DEAR
     (row,) = table.groups[0].rows
-    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} reads likely better")
+    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} likely better")
+
+
+@pytest.mark.parametrize("reference", [True, False])
+def test_the_table_says_how_big_a_gap_its_cases_could_miss_with_no_control(reference: bool) -> None:
+    """Sized as a control's is, over the cases both arms ran and how far one case's change spreads between those two."""
+    held = analyst_input(no_control_bundle(reference=reference, cases=20))
+
+    def missed(arm: str, against: str) -> str:
+        table = _table(held, arms=[arm], measures=[TRIAL_PASS_NAME], against=against)
+        assert table is not None
+        return table.missed
+
+    said = missed(DEAR, FIRST)
+    assert said.startswith("With this many cases, a real gap in pass rate smaller than about ")
+    assert missed(FIRST, DEAR) == missed(DEAR, LIKE) == said, "whichever of the two the table reads against"
+    assert not missed(LIKE, FIRST), "two arms that never parted on a case have no spread to size one by"
+
+    (aspect,) = held.aspects
+    unread = held.model_copy(update={"aspects": [aspect.model_copy(update={"pairs": []})]})
+    table = _table(unread, arms=[DEAR], measures=[TRIAL_PASS_NAME], against=FIRST)
+    assert table is not None and not table.missed
+
+
+def _run_again(held: ReportInput, **apart: float) -> ReportInput:
+    """The input with each named arm set up twice, its two copies' pass rates that far apart."""
+    keys = {arm.id: arm.variant_key for arm in held.arms}
+    checks = [
+        Check.model_validate(
+            {
+                "instrument": "rig",
+                "against": "identical_arms",
+                "result": "undecided",
+                "delta": delta,
+                "reading": f"trial:{TRIAL_PASS_NAME}",
+                "covers_arms": [keys[arm]],
+            }
+        )
+        for arm, delta in apart.items()
+    ]
+    (aspect,) = held.aspects
+    return held.model_copy(update={"aspects": [aspect.model_copy(update={"aa": checks})]})
+
+
+def test_the_scale_names_the_arm_that_was_run_twice_and_only_one_the_table_holds() -> None:
+    """With no control a check of the rig covers the arm it ran again, and no comparison holds it."""
+    held = analyst_input(no_control_bundle())
+
+    def small(**apart: float) -> str:
+        table = _table(_run_again(held, **apart), arms=[DEAR], measures=[TRIAL_PASS_NAME])
+        assert table is not None
+        return " ".join(table.notes)
+
+    assert f"{FIRST} run twice differed by 5 points." in small(**{FIRST: -0.05})
+    assert f"{DEAR} run twice differed by 7 points." in small(**{DEAR: 0.07})
+    # The arm the others are read against is the scale where both were run twice.
+    assert f"{FIRST} run twice differed by 5 points." in small(**{DEAR: 0.07, FIRST: 0.05})
+    assert "run twice" not in small(**{LIKE: 0.05}) and "run twice" not in small()
 
 
 def test_a_comparison_turned_twice_is_itself() -> None:

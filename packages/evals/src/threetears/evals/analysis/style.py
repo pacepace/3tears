@@ -766,7 +766,7 @@ GLOSSARY: dict[str, str] = {
         "What a contrast came to for the arm against the control: shown better or worse, within the margin, or "
         "undecided."
     ),
-    "passed": "Usable trials that met every check and cleared every judged bar.",
+    "passed": "Usable trials that met every check a pass is made of and cleared every judged bar in it.",
     "answered": (
         "Usable trials the candidate answered in full; where nothing graded can fail a trial, the arms are compared on "
         "how often they answered, never on a pass rate."

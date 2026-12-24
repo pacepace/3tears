@@ -71,7 +71,7 @@ from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MetricDescriptor
 from threetears.evals.kernel.result_condition import resolve_result_condition
 from threetears.evals.kernel.result_reading import ResultView
-from threetears.evals.kernel.scoring import result_composite
+from threetears.evals.kernel.scoring import PassStandard, result_composite
 from threetears.evals.schema import ClaimCriterion, EvalResult, EvalRun, EvalTemplate, PageBudget, RepairBudget
 from threetears.evals.schema.models import ClaimCut, ClaimJudgeCounts, ClaimTally, EvalCaseStratum, RubricDim
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
@@ -416,7 +416,7 @@ def test_a_claim_reading_never_enters_a_trial_s_pass_or_its_composite() -> None:
     lost = result.model_copy(update={"claim_tallies": {}, "claim_failures": {RULES: "deadline", SCOUT: "cost_cap"}})
 
     for rubric_threshold in (1, 3, 5):
-        trials = {read_trial(r, rubric_threshold=rubric_threshold, catalog={}) for r in (result, bare, lost)}
+        trials = {read_trial(r, PassStandard(threshold=rubric_threshold, catalog={})) for r in (result, bare, lost)}
         assert len(trials) == 1, "neither a tally nor a loss moves how the trial ends"
     assert result_composite(result) == result_composite(bare) == result_composite(lost)
 

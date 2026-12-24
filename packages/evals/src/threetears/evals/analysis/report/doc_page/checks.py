@@ -61,7 +61,8 @@ refused, so a revision sees everything at once.
    ``compare`` is set wherever the snapshot compares an arm with a control, names candidates and measures it compares,
    the measure the question is decided on among them, and an arm it leaves out is spoken for in ``also_tested``. Every
    aspect whose definition the snapshot holds has its line in ``tests``, so a reader is never left to ask what one is. What
-   would settle it cites no figure of an aspect with too few cases to read.
+   would settle it cites no figure of an aspect with too few cases to read, and what a switch would change lists no
+   judge's score of the whole conversation, which the full results hold.
 
 Invariant 7 (``check.py`` at 1200, 1104, 688 and 390 px, light and dark) needs a browser, so it is not checked at
 storage; the package's browser tests (the ``browser`` marker) run it.
@@ -88,8 +89,9 @@ from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.call import Caveat, ImpliedCaveat, caveat_materiality, control_arm, every_caveat
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report.doc_page.caveats import condition_clause
+from threetears.evals.analysis.report.doc_page.caveats import condition_clause, says_nothing
 from threetears.evals.analysis.report.doc_page.compare import compared_measures, compared_with
+from threetears.evals.analysis.report.doc_page.words import FOR_AND_AGAINST
 from threetears.evals.analysis.report.doc_page.prose import (
     internal_ids,
     literal_faults,
@@ -118,6 +120,7 @@ from threetears.evals.kernel.report_doc import (
     report_doc_validity,
 )
 from threetears.evals.kernel.chart_query import PlannedChart
+from threetears.evals.schema.models import RESERVED_DIM_IDS
 
 #: The names with a caller outside this module: :func:`check_report_doc`, :class:`DocVerdict` and
 #: :data:`InvariantNumber`, the invariants surface: the store gate (``analysis/report/doc_page/store.py``) calls it, the one
@@ -267,7 +270,8 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     forms = PageForms.of(report_input)
     verdicts += _number_verdicts(doc, prose, forms)
     verdicts += _block_verdicts(doc, forms)
-    verdicts += _coverage_verdicts(doc, report_input, caveats)
+    silent = says_nothing(doc, report_input)
+    verdicts += _coverage_verdicts(doc, report_input, [caveat for caveat in caveats if caveat.id not in silent])
     verdicts += _form_verdicts(doc)
     verdicts += _id_verdicts(doc, prose, report_input, caveats, above_appendix_text)
     verdicts += _method_verdicts(doc)
@@ -275,6 +279,7 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     verdicts += _compare_verdicts(doc, report_input)
     verdicts += _tests_verdicts(doc, report_input)
     verdicts += _settle_verdicts(doc, report_input)
+    verdicts += _switching_verdicts(doc)
     return verdicts
 
 
@@ -309,6 +314,22 @@ def _settle_verdicts(doc: ReportDoc, report_input: ReportInput) -> Iterator[DocV
                         f"rests on {path!r}, and {aspect!r} has too few cases for any comparison on it to say anything"
                     )
                     yield DocVerdict(invariant=8, path=f"decision[{index}].text", fault=fault, remedy=_SETTLES_REMEDY)
+
+
+def _switching_verdicts(doc: ReportDoc) -> Iterator[DocVerdict]:
+    """Each figure the lists of what a switch would change read off a judge's one score for a whole conversation or its
+    outcome (``RESERVED_DIM_IDS``). A score of everything at once says nothing a reader can act on beside readings of
+    one thing each, and moves with all of them; the full results keep it."""
+    for index, entry in enumerate(doc.decision):
+        if entry.slot not in FOR_AND_AGAINST:
+            continue
+        for path in _keys_read(entry.text):
+            if RESERVED_DIM_IDS.intersection(path.split(".")):
+                fault = f"lists {path!r}, the judge's one score for the whole, among what a switch would change"
+                yield DocVerdict(invariant=8, path=f"decision[{index}].text", fault=fault, remedy=_SWITCHING_REMEDY)
+
+
+_SWITCHING_REMEDY = "it is in the full results; list a reading of one thing (a check, a judged dimension, cost, speed)"
 
 
 # --- 1. numbers come through figure keys ---------------------------------------------------------------------------

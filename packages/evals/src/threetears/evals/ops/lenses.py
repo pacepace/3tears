@@ -47,6 +47,10 @@ from threetears.evals.analysis.report.forms import PageForms
 
 from threetears.evals.analysis.bundle.comparisons import PlanningReading, planning_readings
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.bundle.trials import read_trial
+from threetears.evals.analysis.separation import reading_detectable_gap
+from threetears.evals.kernel.scoring import PassStandard, measure_catalog_of
 
 from threetears.evals.analysis.stats import (
     DETECTABLE_POWER,
@@ -83,7 +87,7 @@ from threetears.evals.kernel.campaign import ReadingKind
 
 from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 
-from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost
+from threetears.evals.kernel.host import DEFAULT_PASS_THRESHOLD, EvalHost, HostProfile
 from threetears.evals.kernel.host.bars import pass_threshold_label
 
 from threetears.evals.kernel.metrics import describe_reported_measure, holds_host_measure, measure_title, reads_as_rate
@@ -560,6 +564,10 @@ class DetectableEffect(EvalBaseModel):
     :ivar difference_sd: The planned standard deviation of one case's difference of means at the planned ``k``.
     :ivar n_history_cases: The earlier cases the between-case figure rests on.
     :ivar run_ids: The earlier runs whose values were read.
+    :ivar strict_delta: On the trial pass rate alone (:attr:`DetectableEffects.pass_rate`), the smallest difference
+        the strict test that decides it, its bounded interval at the family's level, calls with the same power
+        (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`); ``None`` where that test calls no
+        difference on so few cases, and on every other reading.
     :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). A family
         separates a rate only where its bounded interval excludes zero as well as its t-test rejecting, and
         ``delta`` plans the t-test alone, so a rate's ``delta`` is the least the launch could detect: at it, 20 to
@@ -572,6 +580,7 @@ class DetectableEffect(EvalBaseModel):
     delta: float | None
     cannot_estimate: str | None
     rate: bool = False
+    strict_delta: float | None = None
     basis: Literal["paired_runs", "unrelated_case_effects"] | None = None
     within_case_sd: float | None = None
     between_case_sd: float | None = None
@@ -623,6 +632,11 @@ class DetectableEffects(EvalBaseModel):
     :ivar run_ids: The earlier runs of the template that were read.
     :ivar cannot_estimate: Why nothing could be estimated for any reading; ``None`` when the readings say.
     :ivar effects: One per reading the earlier runs carried.
+    :ivar pass_rate: The trial pass rate, the reading a question is decided on, planned as its own family: one
+        comparison a candidate, at :attr:`alpha` uncorrected, with the strict test's detectable difference beside the
+        paired t-test's (:attr:`DetectableEffect.strict_delta`). A campaign asking several aspects reads each at
+        ``alpha`` over their count, which finds less. ``None`` where the earlier runs graded no trial.
+    :ivar lead: The pass rate's figure as one plain line, which the block's text leads with; ``None`` with none.
     :ivar assumptions: What every difference here assumes.
     """
 
@@ -635,6 +649,8 @@ class DetectableEffects(EvalBaseModel):
     run_ids: list[str] = Field(default_factory=list)
     cannot_estimate: str | None = None
     effects: list[DetectableEffect] = Field(default_factory=list)
+    pass_rate: DetectableEffect | None = None
+    lead: str | None = None
     assumptions: str = DETECTABLE_EFFECT_ASSUMPTIONS
 
 
@@ -897,8 +913,10 @@ def detectable_effects(
     # at a time, on either path; on the engine's path its key read is one call for every run.
     read_counts: dict[str, int] = {}
     holding: dict[str, list[ResultView]] = {}
+    passes: dict[str, dict[str, list[float]]] = {}
     with host.storage.iter_result_readings([run.id for run in runs], scope_id, in_store_order=True) as read:
-        readings = planning_readings(runs, _counted(read, read_counts, holding), profile=host.profile)
+        counted = _counted(read, read_counts, holding)
+        readings = planning_readings(runs, _passing(counted, passes, host.profile), profile=host.profile)
     hold_to_read_budget(
         _PLANNING_LENS,
         scope_id,
@@ -948,7 +966,95 @@ def detectable_effects(
         ).model_copy(update={"rate": _planned_as_rate(reading, host)})
         for reading in readings
     ]
-    return block.model_copy(update={"effects": effects})
+    pass_rate = _pass_rate_effect(passes, launched, n_cases=n_cases, k_runs=k_runs, alpha=block.alpha)
+    return block.model_copy(
+        update={
+            "effects": effects,
+            "pass_rate": pass_rate,
+            "lead": None if pass_rate is None else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs),
+        }
+    )
+
+
+def _passing(
+    readings: Iterable[ResultView], passes: dict[str, dict[str, list[float]]], profile: HostProfile
+) -> Iterator[ResultView]:
+    """``readings``, each handed on as it is read, its trial's end kept in ``passes`` per run and case: 1 where it
+    passed and 0 where it failed, as the scoreboard reads a trial
+    (:func:`~threetears.evals.analysis.bundle.trials.read_trial`, at the host's pass threshold with no behavior
+    named); a lost trial is in no case's share. A run none of whose trials carried a pass criterion is kept out by
+    :func:`_pass_rate_effect`, which reads only runs that failed or graded something.
+
+    :param readings: The read's readings, walked once.
+    :param passes: Where each run's trials are kept, by run id then case id; ``"__graded__"`` is no case, and holds a
+        value once a trial of the run carried a criterion.
+    :param profile: The host whose checks and threshold a trial is read by.
+    :return: The readings, in their order.
+    """
+    threshold = profile.bars.pass_threshold(None)
+    for reading in readings:
+        catalog = measure_catalog_of([reading], profile.measures)
+        trial = read_trial(reading, PassStandard(threshold=threshold, catalog=catalog))
+        if trial.state != "lost":
+            run = passes.setdefault(reading.eval_run_id, {})
+            run.setdefault(reading.test_case_id, []).append(1.0 if trial.state == "passed" else 0.0)
+            if not trial.no_criterion:
+                run.setdefault(_GRADED, []).append(1.0)
+        yield reading
+
+
+#: The key under which :func:`_passing` records that a run graded a trial: no case id is spelled so.
+_GRADED = "__graded__"
+
+
+def _pass_rate_effect(
+    passes: Mapping[str, Mapping[str, list[float]]],
+    launched: Mapping[str, object],
+    *,
+    n_cases: int,
+    k_runs: int,
+    alpha: float,
+) -> DetectableEffect | None:
+    """The trial pass rate's detectable difference, planned as one comparison at ``alpha``: the paired t-test's, as
+    every reading's (:func:`_detectable_effect`), and the strict test's beside it, since a pass rate is separated
+    only where its bounded interval excludes zero. None where no earlier run graded a trial."""
+    graded = {
+        run_id: {case: values for case, values in by_case.items() if case != _GRADED}
+        for run_id, by_case in passes.items()
+        if _GRADED in by_case
+    }
+    if not graded:
+        return None
+    reading = PlanningReading("measure", TRIAL_PASS_NAME, True, (0.0, 1.0), graded)
+    effect = _detectable_effect(reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=alpha).model_copy(
+        update={"rate": True}
+    )
+    if effect.difference_sd is None or effect.difference_sd <= 0.0:
+        return effect
+    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, 1.0 - alpha, power=DETECTABLE_POWER)
+    return effect.model_copy(update={"strict_delta": None if strict is None else strict / 100.0})
+
+
+def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> str | None:
+    """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure."""
+    if effect.delta is None:
+        return None
+    forms = PageForms.off_page()
+    gap = forms.whole_points(100 * effect.delta).digits
+    tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
+    line = (
+        f"{n_cases} cases, {tries}: a gap in the pass rate of about {gap} points would be found "
+        "about 4 times in 5, and smaller ones could be missed"
+    )
+    if effect.strict_delta is None:
+        return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
+    strict = forms.whole_points(100 * effect.strict_delta).digits
+    if int(strict) > int(gap):
+        return (
+            f"{line}; the stricter test that decides a pass rate would call a gap of about "
+            f"{strict} points about 4 times in 5"
+        )
+    return line
 
 
 def _planned_as_rate(reading: PlanningReading, host: EvalHost) -> bool:
@@ -1115,14 +1221,14 @@ def _band_from_history(forms: PageForms, low: float, centre: float, high: float)
     :return: The words, after "the band from history".
     """
     if low == high:
-        return f"has no width, at {forms.lone(centre, money=True).text}"
+        return f"has no width, at {forms.money_limit(centre).text}"
 
     def share(gap: float) -> str:
         return f"{forms.lone(100 * gap / centre).text}%"
 
     return (
-        f"is {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} ({share(centre - low)} below to "
-        f"{share(high - centre)} above {forms.lone(centre, money=True).text})"
+        f"is {forms.money_limit(low).text}-{forms.money_limit(high).text} ({share(centre - low)} below to "
+        f"{share(high - centre)} above {forms.money_limit(centre).text})"
     )
 
 
@@ -1222,7 +1328,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 basis=(
                     f"{drawn_on}{cell.n_historical} priced past result(s) of {condition} are too few to bound the arm "
                     f"(a band needs {COST_ESTIMATE_MIN_BASIS}; their mean alone puts it at "
-                    f"{forms.lone(predicted.value, money=True).text})"
+                    f"{forms.money_limit(predicted.value).text})"
                 ),
             )
         low, centre, high = predicted.interval_low or 0.0, predicted.value, predicted.interval_high
@@ -1230,15 +1336,15 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
         if floor > high:
             held = (
                 f"the band from history {_band_from_history(forms, low, centre, high)}; the cap reads "
-                f"{forms.lone(floor, money=True).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
+                f"{forms.money_limit(floor).text}, the {forms.share(COST_BAND_SAFETY_MARGIN).text} safety "
                 "margin above the "
-                f"estimate, wider than the band by {forms.lone(floor - high, money=True).text}"
+                f"estimate, wider than the band by {forms.money_limit(floor - high).text}"
             )
         else:
             held = (
-                f"the upper end of the band {forms.lone(low, money=True).text}-{forms.lone(high, money=True).text} "
+                f"the upper end of the band {forms.money_limit(low).text}-{forms.money_limit(high).text} "
                 "around "
-                f"{forms.lone(centre, money=True).text}"
+                f"{forms.money_limit(centre).text}"
             )
         return ArmPrice(
             predicted_usd=max(high, floor),
@@ -1351,7 +1457,7 @@ def history_launch_pricer(host: EvalHost) -> LaunchPricer:
                 f"the {borrowing.n_historical} priced result(s) of sibling templates ({sources}) cover "
                 f"{borrowing.n_cases} case(s), too few to bound an arm whose cases are new (a borrowed band needs "
                 f"{COST_ESTIMATE_MIN_BASIS} cases and {COST_ESTIMATE_MIN_BASIS} results; their mean alone puts it at "
-                f"{forms.lone(predicted.value, money=True).text})"
+                f"{forms.money_limit(predicted.value).text})"
             )
         cell = CostEstimateCell(
             model=quote.candidate_model,
@@ -1850,7 +1956,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
         else (f"{estimate.n_variations} generated case(s)" if estimate.n_variations else "its stored cases")
     )
     cap = (
-        f"each arm capped at {forms.lone(estimate.cap_usd, money=True).text} ({estimate.cap_origin})"
+        f"each arm capped at {forms.money_limit(estimate.cap_usd).text} ({estimate.cap_origin})"
         if estimate.cap_usd is not None
         else "no cap in force"
     )
@@ -1863,8 +1969,8 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     lines += [f"note: {notice}" for notice in estimate.notices if notice not in under_arms]
     for arm in estimate.arms:
         figure = (
-            f"cap figure {forms.lone(arm.predicted_usd, money=True).text}"
-            + (f" (central {forms.lone(arm.central_usd, money=True).text})" if arm.central_usd is not None else "")
+            f"cap figure {forms.money_limit(arm.predicted_usd).text}"
+            + (f" (central {forms.money_limit(arm.central_usd).text})" if arm.central_usd is not None else "")
             if arm.predicted_usd is not None
             else "unpriced"
         )
@@ -1885,7 +1991,7 @@ def estimate_text(estimate: LaunchEstimate) -> str:
     if estimate.total_predicted_usd is None:
         lines.append("total cap figure: none — an arm has no prediction, so no total is the launch's")
     else:
-        lines.append(f"total cap figure: {forms.lone(estimate.total_predicted_usd, money=True).text}")
+        lines.append(f"total cap figure: {forms.money_limit(estimate.total_predicted_usd).text}")
     lines.append("would launch" if estimate.would_launch else "would be refused")
     if estimate.detectable_effect is not None:
         lines += detectable_effect_lines(estimate.detectable_effect)
@@ -1896,12 +2002,18 @@ def detectable_effect_lines(block: DetectableEffects) -> list[str]:
     """A launch's power pre-flight as text: one line per reading, then what every line assumes."""
     forms = PageForms.off_page()
     head = (
-        f"detectable difference ({forms.lone(100 * block.power).text}% power, paired t-test, Holm over {block.family_size} "
-        f"comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
+        f"detectable difference on every other reading ({forms.lone(100 * block.power).text}% power, paired t-test, "
+        f"Holm over {block.family_size} comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
+        if block.lead is not None
+        else f"detectable difference ({forms.lone(100 * block.power).text}% power, paired t-test, Holm over "
+        f"{block.family_size} comparison(s) so α/m = {forms.lone(block.per_comparison_alpha).text}):"
     )
     if block.cannot_estimate is not None:
         return [head, f"- cannot estimate: {block.cannot_estimate}"]
-    lines = [head]
+    lines = [block.lead] if block.lead is not None else []
+    if block.pass_rate is not None and block.pass_rate.delta is None:
+        lines.append(f"pass rate: cannot estimate what it could detect: {block.pass_rate.cannot_estimate}")
+    lines.append(head)
     for effect in block.effects:
         runs = ", ".join(effect.run_ids)
         if effect.delta is None:

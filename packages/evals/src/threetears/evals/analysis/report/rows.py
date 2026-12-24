@@ -93,7 +93,7 @@ from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.keys.levers import arm_settings
 from threetears.evals.analysis.report.level_words import level_of
 from threetears.evals.analysis.report.setting_words import arm_setting_said
-from threetears.evals.analysis.report.keys.prices import price_frontier
+from threetears.evals.analysis.report.keys.prices import price_frontier, priced_by_month
 from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report_input import (
     Aspect,
@@ -413,7 +413,7 @@ def _steps(query: ChartQuery, report_input: ReportInput, gain_key: str) -> Itera
         # checks refuse a query naming a measure the source does not hold.
         return
     arms = _arms(query, report_input)
-    monthly = report_input.meta.volume_per_month is not None
+    monthly = priced_by_month(report_input)
     field = "monthly_per_point" if monthly else "per_point"
     steps = [(first, second) for first, second in frontier.steps if first in arms and second in arms]
 

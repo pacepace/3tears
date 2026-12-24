@@ -480,7 +480,7 @@ async def test_a_judge_whose_calls_at_their_floor_could_pass_a_part_is_refused_b
     if what == "pass":
         # Every amount the refusal weighs is money's one form, the smallest cap it names included: the pass's part of
         # $8 at a hundredth reads to two figures, never cut to the cent.
-        assert "the pass's $0.080 part of max_cost_usd $8.00" in str(refused.value)
+        assert "the pass's $0.08 part of max_cost_usd $8.00" in str(refused.value)
     storage = EvalStorage(SqliteDocumentStore(tmp_path / "evals.sqlite"))
     assert await asyncio.to_thread(storage.query_eval_runs, SCOPE) == [], "no arm was launched"
     assert_no_connects(offline)

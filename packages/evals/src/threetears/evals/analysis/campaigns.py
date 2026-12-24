@@ -59,7 +59,7 @@ from threetears.evals.kernel.host.sweepables import CANDIDATE_KIND_LEVER
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
 from threetears.evals.kernel.authoring_fields import edited_core_document, reject_unknown_authoring_fields
-from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm, VariantIndexEntry
+from threetears.evals.kernel.campaign import CodeSince, EvalCampaign, PlannedArm, VariantIndexEntry
 from threetears.evals.kernel.run_pages import ResultKey, read_results
 from threetears.evals.schema.campaign_upgrade import QUESTION_SEPARATOR, UPGRADED_CONTROL_LABEL
 from threetears.evals.kernel.declaration import (
@@ -173,7 +173,8 @@ class CampaignStore(Protocol):
 #: ``created_by`` is here rather than in the authoring vocabulary because authorship a
 #: caller can type is not authorship: the surface knows who it is talking to and the caller does not have to be
 #: trusted about it, so the surface says. ``declared_at`` and ``declared_by`` are stamped on every write of the
-#: declaration for the same reason; ``call`` is recorded by its own write; ``looks_rule`` is stamped at creation.
+#: declaration for the same reason; ``call`` is recorded by its own write; ``looks_rule`` is stamped at creation;
+#: ``code_since`` is found by the comparison that files the campaign.
 #: The derived ``run_ids`` and ``exploratory`` are not here: a create naming either is refused, since runs belong to
 #: aspects and whether a campaign is exploratory is said beside the definition, never inside it.
 CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
@@ -188,6 +189,7 @@ CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
     "declared_by",
     "call",
     "looks_rule",
+    "code_since",
 )
 
 #: What an operator may change on a campaign after it exists. Membership and the control have their own write paths
@@ -201,12 +203,14 @@ _CAMPAIGN_UPDATABLE_FIELDS: tuple[str, ...] = (
     "short_names",
     "arm_short_names",
     "arms",
+    "volume_per_month",
 )
 
 #: The part of an update that rewrites the declaration: frozen once any aspect holds a run. ``short_names`` and
 #: ``arm_short_names`` are not in it: what a page prints for an aspect or an arm asks nothing of its runs, so each
 #: stays editable, as ``name`` does. Nor is ``arms``, which an update writes only on an exploratory campaign, where an
-#: arm is what its pages call a variant and nothing is read against it.
+#: arm is what its pages call a variant and nothing is read against it. Nor is ``volume_per_month``: a price scale, no
+#: reading is judged by it, so it carries no time and is never a criterion set late.
 _DECLARATION_FIELDS = frozenset({"question", "aspects", "floors"})
 
 
@@ -358,7 +362,7 @@ class AspectSource(EvalBaseModel):
 
 class CampaignAuthoring(EvalBaseModel):
     """What a create may say, as :func:`create_campaign` validates it: the campaign's names, its question, arms,
-    aspects and floors, and the margins and primary readings of the aspects it adopts."""
+    aspects and floors, and the margins, primary readings and pass checks of the aspects it adopts."""
 
     name: str = Field(min_length=1)
     subject_id: str = Field(min_length=1)
@@ -372,6 +376,8 @@ class CampaignAuthoring(EvalBaseModel):
     floors: list[FloorDefinition] = Field(default_factory=list)
     margins: dict[str, Margin] = Field(default_factory=dict)
     primary_readings: dict[str, list[str]] = Field(default_factory=dict)
+    pass_checks: dict[str, list[str]] = Field(default_factory=dict)
+    volume_per_month: float | None = Field(default=None, ge=0)
 
 
 class _AddressedArm(NamedTuple):
@@ -392,14 +398,17 @@ def create_campaign(
     exploratory: bool = False,
     aspects_from: Sequence[str | Mapping[str, Any]] = (),
     declared_at: str | None = None,
+    code_since: CodeSince | None = None,
 ) -> EvalCampaign:
     """Create and persist a campaign: one question, its arms, its aspects and its floors.
 
     ``definition`` names ``name``, ``subject_id`` and ``behavior`` (required), and optionally ``subject_kind``,
     ``description``, ``question``, ``arms`` (:class:`ArmDefinition`), ``aspects`` (:class:`AspectDefinition`),
-    ``floors`` (:class:`FloorDefinition`), ``margins`` (an adopted aspect's label to its margin) and
-    ``primary_readings`` (an adopted aspect's label to its primary readings). A name it does
-    not declare is refused; server-owned fields (:data:`CAMPAIGN_SERVER_FIELDS`) are ignored.
+    ``floors`` (:class:`FloorDefinition`), ``margins`` (an adopted aspect's label to its margin),
+    ``primary_readings`` (an adopted aspect's label to its primary readings), ``pass_checks`` (an adopted aspect's
+    label to the checks its pass is made of) and ``volume_per_month`` (what the subject serves a month; not given, the
+    one every adopted campaign states, where they state one alike). A name it does not declare is refused;
+    server-owned fields (:data:`CAMPAIGN_SERVER_FIELDS`) are ignored.
 
     **Each aspect is a template and its runs.** Its template is the one it names, else the one every run it holds
     ran, else none; its runs must live in ``scope_id`` and may not span two revisions of one template. A declared
@@ -423,7 +432,8 @@ def create_campaign(
     with their floors and arms. An adopted aspect's readings stay as confirmatory as they were: nothing added here
     re-dates it. What is added is dated now, by itself: a margin (``Aspect.margin_declared_at``), primary readings
     (``primary_readings``, an adopted aspect's label to the readings its question is decided on, set on its design and
-    dated in ``Aspect.primary_readings_declared_at``), a floor
+    dated in ``Aspect.primary_readings_declared_at``), pass checks (``pass_checks``, set on its design the same way and
+    dated in ``Aspect.pass_checks_declared_at``), a floor
     (``Floor.declared_at``), a control or candidate arm not already the source's (``CampaignArm.named_at``), and a
     question (the campaign's ``declared_at``). With no question given, the sources' questions are joined, each once.
     Two adopted aspects under one label, or a run two sources hold, are refused naming them. Each criterion's time is
@@ -455,6 +465,9 @@ def create_campaign(
         question, a margin or floor it adds), where that was before now: an eval fixes its design and its control in
         the call that launches its arms, then files them once they have run. ISO-8601 with an offset. None dates them
         now. A server-side keyword, never a field of the ``campaign_create`` action.
+    :param code_since: Whether the code its cases ran on is known to have changed
+        (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.code_since`). None takes an adopted campaign's, one known
+        to have changed first. A server-side keyword too.
     :return: The persisted :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
     :raises NotFoundError: A source campaign, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition fails validation; names no aspect and adopts none; holds a run
@@ -486,7 +499,13 @@ def create_campaign(
     question = authored.question or QUESTION_SEPARATOR.join(
         dict.fromkeys(source.question for source in sources if source.question)
     )
-    adopted = _adopted_aspects(sources, authored.margins, authored.primary_readings, at=now)
+    adopted = _adopted_aspects(
+        sources,
+        authored.margins,
+        primary_readings=authored.primary_readings,
+        pass_checks=authored.pass_checks,
+        at=now,
+    )
     own = [
         _declared_aspect(storage, scope_id, aspect, label=label, at=now)
         for label, aspect in _labelled(authored.aspects, authored.behavior)
@@ -559,10 +578,12 @@ def create_campaign(
             planned_arms=planned,
             aspects=aspects,
             floors=floors,
+            volume_per_month=_volume(authored.volume_per_month, sources),
             declared_at=declared_at if declared else None,
             declared_by=declared_by if declared else "",
             # Created once looks are counted: its looks past its plan, or more than one with none, qualify its report.
             looks_rule=1,
+            code_since=code_since or _code_since(sources),
             created_by=created_by,
         )
     except ValidationError as e:
@@ -570,8 +591,8 @@ def create_campaign(
 
     # A gate, not a page: a declaration this host cannot honour is refused before any run is launched. An adopted
     # aspect's design was gated when its source declared it, so it is gated again only when this create adds a
-    # floor on it, which is read against its template, or primary readings, which name its readings.
-    floored = {floor.aspect for floor in authored.floors} | set(authored.primary_readings)
+    # floor on it, which is read against its template, or primary readings or pass checks, which name what it reads.
+    floored = {floor.aspect for floor in authored.floors} | set(authored.primary_readings) | set(authored.pass_checks)
     own_labels = {aspect.label for aspect in own}
     for aspect in campaign.aspects:
         if aspect.design is not None and (aspect.label in own_labels or aspect.label in floored):
@@ -693,54 +714,63 @@ def _sources(storage: CampaignStore, named: Sequence[AspectSource], scope_id: st
 def _adopted_aspects(
     sources: Sequence[EvalCampaign],
     margins: Mapping[str, float],
-    primary_readings: Mapping[str, list[str]],
     *,
+    primary_readings: Mapping[str, list[str]],
+    pass_checks: Mapping[str, list[str]],
     at: str,
 ) -> list[Aspect]:
-    """Every source's aspects, whole, with a margin or primary readings given at adoption set and dated ``at``.
+    """Every source's aspects, whole, with a margin, primary readings or pass checks given at adoption set and dated
+    ``at``.
 
     Rebuilt through validation, so a margin the caller gave is held to the bounds every stored margin is, and
-    primary readings to a design's rules (each named once, none blank); which readings they may name is the
-    declaration gate's, run on the created campaign.
+    primary readings and pass checks to a design's rules (each named once, none blank); which names they may carry is
+    the declaration gate's, run on the created campaign.
 
-    :raises ValidationFailedError: A margin or primary readings name no adopted aspect, or primary readings name one
+    :raises ValidationFailedError: One of them names no adopted aspect, or primary readings or pass checks name one
         declaring no design.
     """
     adopted = [aspect for source in sources for aspect in source.aspects]
     labels = {aspect.label for aspect in adopted}
     listed = f"adopted aspects: {', '.join(map(repr, sorted(labels))) or 'none'}"
-    for given, noun, on_own in (
-        (margins, "a margin", "declare an own aspect's margin on it"),
-        (primary_readings, "primary readings", "declare an own aspect's primary readings in its design"),
-    ):
-        if stray := sorted(set(given) - labels):
-            field = "margins" if given is margins else "primary_readings"
+    given: tuple[tuple[str, Mapping[str, object], str, str], ...] = (
+        ("margins", margins, "a margin", "declare an own aspect's margin on it"),
+        (
+            "primary_readings",
+            primary_readings,
+            "primary readings",
+            "declare an own aspect's primary readings in its design",
+        ),
+        ("pass_checks", pass_checks, "pass checks", "declare an own aspect's pass checks in its design"),
+    )
+    for field, named, noun, on_own in given:
+        if stray := sorted(set(named) - labels):
             raise ValidationFailedError(
                 f"{field} names {', '.join(map(repr, stray))}, which is no adopted aspect: {noun} given beside aspects "
                 "is for an aspect this create adopts",
                 remedy=f"{on_own}; {listed}",
             )
-    if undesigned := sorted(
-        aspect.label for aspect in adopted if aspect.label in primary_readings and aspect.design is None
-    ):
-        raise ValidationFailedError(
-            f"primary_readings names {', '.join(map(repr, undesigned))}, which declares no design: primary readings "
-            "scope a declared question's decision family",
-            remedy="adopt an aspect that declares a design, or declare one on an own aspect",
-        )
+    of_the_design = (
+        ("primary_readings", primary_readings, "primary readings scope a declared question's decision family"),
+        ("pass_checks", pass_checks, "pass checks say what a declared design counts as a pass"),
+    )
+    for field, names, why in of_the_design:
+        if undesigned := sorted(aspect.label for aspect in adopted if aspect.label in names and aspect.design is None):
+            raise ValidationFailedError(
+                f"{field} names {', '.join(map(repr, undesigned))}, which declares no design: {why}",
+                remedy="adopt an aspect that declares a design, or declare one on an own aspect",
+            )
     amended = []
     for aspect in adopted:
-        if aspect.label not in margins and aspect.label not in primary_readings:
+        on_design = {field: names[aspect.label] for field, names, _ in of_the_design if aspect.label in names}
+        if aspect.label not in margins and not on_design:
             amended.append(aspect)
             continue
         fields = aspect.model_dump()
         if aspect.label in margins:
             fields.update(margin=margins[aspect.label], margin_declared_at=at)
-        if aspect.design is not None and aspect.label in primary_readings:
-            fields.update(
-                design={**aspect.design.model_dump(), "primary_readings": primary_readings[aspect.label]},
-                primary_readings_declared_at=at,
-            )
+        if aspect.design is not None and on_design:
+            fields.update(design={**aspect.design.model_dump(), **on_design})
+            fields.update({f"{field}_declared_at": at for field in on_design})
         try:
             amended.append(Aspect.model_validate(fields))
         except ValidationError as e:
@@ -934,6 +964,20 @@ def _declared_instant(source: EvalCampaign) -> datetime | None:
             str(unordered),
             remedy="correct that campaign's declared_at to an ISO-8601 time with an offset, or leave it out of aspects_from",
         ) from unordered
+
+
+def _volume(stated: float | None, sources: Sequence[EvalCampaign]) -> float | None:
+    """What a created campaign's subject serves a month: as the create states it, else as every campaign it adopts from
+    does, so amending a declaration by adoption keeps the volume; None where they differ or one states none."""
+    adopted = {source.volume_per_month for source in sources}
+    return stated if stated is not None or len(adopted) != 1 else adopted.pop()
+
+
+def _code_since(sources: Sequence[EvalCampaign]) -> CodeSince | None:
+    """What a created campaign holds of the code its adopted cases ran on: what a source holds, one known to have changed
+    before one not known, since the runs it adopts are the ones that was found of."""
+    held = [source.code_since for source in sources if source.code_since is not None]
+    return min(held, key=lambda each: each.state != "changed", default=None)
 
 
 def _when_declared(sources: Sequence[EvalCampaign], *, added: bool, now: str, by: str) -> tuple[str | None, str]:
@@ -1294,16 +1338,17 @@ def update_campaign(
 
     Only ``name``, ``description``, ``question``, ``aspects`` (:class:`AspectDefinition`, replacing the aspects whole),
     ``floors``, ``short_names`` (an aspect's label to what a page prints for it, or null to print the label),
-    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one) and, on an
-    exploratory campaign or one holding no run, ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be
-    named, and an unrecognised key is refused rather than ignored. A write of the declaration —
+    ``arm_short_names`` (a named arm's label to what a page prints for it, or null to compute one),
+    ``volume_per_month`` (what the subject serves a month) and, on an exploratory campaign or one holding no run,
+    ``arms`` (:class:`ArmDefinition`, replacing its named arms whole) may be named, and an unrecognised key is refused
+    rather than ignored. A write of the declaration —
     ``question``, ``aspects`` or ``floors`` — is stamped with ``updated_by`` and dated now, and every aspect it
     declares is dated now too; the declaration gate runs here exactly as it does at creation.
 
     **The declaration is frozen once any aspect holds a run.** It is what those runs were gathered to answer, so once
     the campaign holds a run, ``question``, ``aspects`` and ``floors`` are refused in any form, and so is re-pointing
-    or clearing a control already named. ``name``, ``description``, ``short_names`` and ``arm_short_names`` stay
-    editable, since none asks
+    or clearing a control already named. ``name``, ``description``, ``short_names``, ``arm_short_names`` and
+    ``volume_per_month`` stay editable, since none asks
     anything of the runs, and a control may be named once,
     from a member run, while none is (which is how a comparison names its control after launching its arms). The
     amended declaration is a new campaign (``campaign_create``, which adopts the aspects it keeps with
@@ -1420,7 +1465,9 @@ def _amended(
         clears_control=clear_control,
         names_control=control_from_run_id is not None,
     )
-    changes: dict[str, Any] = {key: updates[key] for key in ("name", "description") if key in updates}
+    changes: dict[str, Any] = {
+        key: updates[key] for key in ("name", "description", "volume_per_month") if key in updates
+    }
     now = utc_now_iso()
     question = updates["question"] if "question" in updates else campaign.question
     if not isinstance(question, str):
@@ -1522,7 +1569,12 @@ def _amended(
         # A declaration written anew is asked anew: before any run, so nothing it re-dates was read yet.
         aspects = [
             aspect.model_copy(
-                update={"asked_at": now, "margin_declared_at": None, "primary_readings_declared_at": None}
+                update={
+                    "asked_at": now,
+                    "margin_declared_at": None,
+                    "primary_readings_declared_at": None,
+                    "pass_checks_declared_at": None,
+                }
             )
             if aspect.design is not None
             else aspect
@@ -1968,6 +2020,7 @@ def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -
         at=at,
         first_result_at=min(scored)[1] if scored and not unordered else None,
         launch=run.launch_group_id if run is not None else None,
+        empty=run is not None and not scored and not unordered,
     )
     return _Departure(change, unordered)
 

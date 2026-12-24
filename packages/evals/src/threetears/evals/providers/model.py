@@ -23,6 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Final, Self, get_args
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -309,6 +310,15 @@ def _provider_of(model_id: str, provider: Provider | None, base_url: str | None)
         f"{model_id!r} names no provider: pass provider='anthropic' or provider='openai' (or base_url= for an "
         "OpenAI-compatible endpoint), or a vendor/model id, which goes to OpenRouter"
     )
+
+
+def _address(base_url: str) -> str:
+    """An endpoint's address as a record may keep it: its scheme, host and port, and a digest of its path, so another path
+    is another address, never the path, user, password or query a URL can carry a credential in."""
+    parts = urlsplit(base_url)
+    host = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+    path = parts.path.rstrip("/")
+    return f"{host} (path {hashlib.sha256(path.encode()).hexdigest()[:16]})" if path else host
 
 
 def _asked(
@@ -1149,6 +1159,15 @@ class Model:
         #: The client handed in that :meth:`aclose` closes, live or replaying: ``http`` when the model owns it.
         self._owned_http = http if own_http else None
         asked = _asked(self.provider, max_tokens, effort, temperature)
+        #: What every request asks beside its text, for whoever records what a call was made with.
+        self.asked: Final[dict[str, Any]] = {  # Any: a JSON object
+            "model": [self.provider, id, None if base_url is None else _address(base_url)],
+            "settings": {
+                "max_tokens": asked.max_tokens,
+                "effort": effort,
+                "temperature": temperature,
+            },
+        }
         self._settings = ClientRequestSettings(
             max_tokens=asked.max_tokens or DEFAULT_MAX_TOKENS,
             reasoning_effort=asked.reasoning_effort,
@@ -1317,7 +1336,10 @@ class Model:
         :param template: The user message, with ``{field}`` placeholders.
         :param schema: The pydantic model each answer must be, or ``None`` for text.
         :param system: A system message, or ``None``.
-        :return: ``async (case) -> answer``, whose docstring is the template's first line.
+        :return: ``async (case) -> answer``, whose docstring is the template's first line, and whose ``asked`` is
+            everything it sends beside the case, as JSON: the template, the system message, the schema, and the
+            model's own ``asked``. An eval records it with each run, so an edit to any of it is never read as the
+            version that ran before.
         :raises ValueError: A placeholder that is not a plain name (``{0}``, ``{a.b}``, ``{a!r}``), or an unbalanced
             brace.
         """
@@ -1339,6 +1361,12 @@ class Model:
             return await self.json(user, schema, system=system)
 
         run.__doc__ = next((line.strip() for line in template.splitlines() if line.strip()), None)
+        run.__dict__["asked"] = {
+            "template": template,
+            "system": system or "",
+            "schema": None if schema is None else [schema.__name__, schema.model_json_schema()],
+            **self.asked,
+        }
         return run
 
     async def turn(
