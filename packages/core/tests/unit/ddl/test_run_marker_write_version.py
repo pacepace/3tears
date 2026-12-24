@@ -9,11 +9,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+from datetime import timedelta
 from pathlib import Path
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-import asyncpg
 import pytest
 
 from threetears.core.backends.sql import SqlL3Backend
@@ -28,7 +28,9 @@ from threetears.core.ddl.run_markers import (
     run_marker_insert_sql,
     table_reset_marker_sql,
 )
+from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.interfaces.keyed.keys import OPERATOR_RESET_VERSION
+from threetears.nats import Subject
 
 from packages.core.tests.arrow_door_support import RecordingHub, collection_of
 from packages.core.tests.unit.ddl.versioned_store_support import held, store_of
@@ -201,35 +203,73 @@ async def test_a_load_s_replaced_prefixes_are_stamped_with_the_load_s_write_vers
     assert plain["prefixes"] == [{"office_key": "sn_NC1"}] and "source_version" not in plain and "epoch" not in plain
 
 
-async def test_a_load_s_replaced_prefixes_delete_refused_with_a_conflict_is_run_again_whole(
-    root: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Flips if the delete of the prefixes a load replaces raises the conflict YugabyteDB asks its client to retry
-    (40001, a scope every writer stamps at once) rather than run its transaction again: the load stopped before its
-    first row. One transaction commits, naming the prefix once."""
-    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
-    hub = RecordingHub(write_arrow=True)
+class _RefusingHub(RecordingHub):
+    """:class:`RecordingHub` whose first ``refusals`` requests at ``door`` are refused as the hub's broker refuses one:
+    a failed reply with the door's ``code`` and, from a hub that sends it, the database's ``sqlstate``."""
+
+    def __init__(self, door: str, code: str, sqlstate: str | None, refusals: int) -> None:
+        super().__init__(write_arrow=True)
+        self.door, self.code, self.sqlstate, self.refusals = door, code, sqlstate, refusals
+
+    async def request_raw(self, *, subject: Subject, payload: bytes, timeout: timedelta | None = None) -> bytes:
+        answered = await super().request_raw(subject=subject, payload=payload, timeout=timeout)
+        if not subject.path.endswith(self.door) or self.refusals == 0:
+            return answered
+        self.refusals -= 1
+        refused = {
+            "success": False,
+            "error_code": self.code,
+            "error_message": "could not serialize access due to concurrent update",
+            **({} if self.sqlstate is None else {"sqlstate": self.sqlstate}),
+        }
+        return json.dumps(refused).encode("utf-8")
+
+    def sent(self, door: str) -> int:
+        """the requests sent to ``door``."""
+        return sum(subject.endswith(door) for subject, _ in self.raw)
+
+
+async def _replacing_load(hub: RecordingHub) -> None:
+    """a pod's load that replaces one prefix and loads no file: its delete is the only transaction."""
     collection = collection_of(_STAMPED)
     collection.l3_pool = hub.proxy()
-    delete_prefixes = collection.delete_prefixes
-    runs: list[int] = []
-
-    async def refused_once(*args: Any, **named: Any) -> int:
-        runs.append(1)
-        if len(runs) == 1:
-            raise asyncpg.SerializationError("could not serialize access due to concurrent update")
-        return int(await delete_prefixes(*args, **named))
-
-    monkeypatch.setattr(collection, "delete_prefixes", refused_once)
     await collection.load_files(
         [],
         columns=["office_key", "geo_id", "votes"],
         delta=LoadDelta(rows=[], replaces=[{"office_key": "sn_NC1"}]),
         write_version=17,
     )
-    assert len(runs) == 2, runs
-    [sent] = _bodies(hub)
-    assert sent["prefixes"] == [{"office_key": "sn_NC1"}] and sent["source_version"] == 17
+
+
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01"])
+@pytest.mark.parametrize(
+    ("door", "code"),
+    [("tx.delete_prefixes", "QUERY_FAILED"), ("tx.commit", "TX_COMMIT_FAILED")],
+    ids=["delete", "commit"],
+)
+async def test_a_pod_s_replaced_prefixes_delete_the_hub_refuses_with_a_conflict_is_run_again_whole(
+    root: Path, monkeypatch: pytest.MonkeyPatch, door: str, code: str, sqlstate: str
+) -> None:
+    """Flips if the delete of the prefixes a pod's load replaces stops at the refusal YugabyteDB asks its client to
+    retry (a scope every writer stamps at once), at its delete or its COMMIT, rather than run its transaction again:
+    through the broker the refusal is a failed reply naming the SQLSTATE, and was raised as an outage at the first.
+    Each run is a transaction of its own, whole."""
+    monkeypatch.setattr(asyncio, "sleep", AsyncMock())
+    hub = _RefusingHub(door, code, sqlstate, refusals=2)
+    await _replacing_load(hub)
+    assert (hub.sent("tx.begin"), hub.sent("tx.delete_prefixes")) == (3, 3)
+    assert hub.sent("tx.commit") == (3 if door == "tx.commit" else 1), "one transaction commits"
+    assert all(body["prefixes"] == [{"office_key": "sn_NC1"}] for body in _bodies(hub))
+    assert all(body["source_version"] == 17 for body in _bodies(hub))
+
+
+async def test_a_refusal_the_hub_names_no_sqlstate_for_stops_the_load(root: Path) -> None:
+    """Flips if a refused request whose reply says nothing of the database's SQLSTATE is run again: it may be an
+    outage or a COMMIT in doubt, and only the SQLSTATE says that nothing landed."""
+    hub = _RefusingHub("tx.commit", "TX_COMMIT_FAILED", None, refusals=1)
+    with pytest.raises(DataLayerUnavailableError, match="TX_COMMIT_FAILED"):
+        await _replacing_load(hub)
+    assert hub.sent("tx.begin") == 1
 
 
 #: a table with no row epoch, opting in to delta files: a load's replaced prefixes are deleted, no run marker written

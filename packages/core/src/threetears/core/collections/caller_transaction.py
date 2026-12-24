@@ -87,7 +87,8 @@ says how often that was measured). The block cannot run its body again, so the r
 transaction rolled back and its keys evicted. A caller whose body is safe to run again (it reads what it decides on
 inside the block) runs the whole block through :func:`~threetears.core.utils.retry_serialization_conflicts`, as a
 load's own transactions do. PostgreSQL under READ COMMITTED raises no such refusal for these writes. A pod whose
-connection is the L3 broker's sees it as the ``DataLayerUnavailableError`` every other refused statement is.
+connection is the L3 broker's sees the same error when the hub's reply names its ``sqlstate``; from a hub that does not,
+it is the ``DataLayerUnavailableError`` every other refused statement is, and nothing runs it again.
 """
 
 from __future__ import annotations
