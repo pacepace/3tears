@@ -6,7 +6,10 @@
    fetched, and every stack ends in a generic family.
    Contrast, in each theme: text at 4.5:1 or more on every ground the page paints, quiet text included, and an axis and
    an arm's colour at 3:1 (WCAG 1.4.3, 1.4.11). The arms' hues (blue, magenta, teal, indigo, violet) stand 40 degrees or more from pass,
-   warn and fail, so a colour means one thing, and each carries its tag's on-fill letter at 4.5:1.
+   warn and fail, so a colour means one thing, and each carries its tag's letter (on-fill or the surface, whichever reads
+   better there) at 4.5:1. Any two arms, and any arm and the control's ink-gray, stay apart for a reader who sees no red or
+   no green: 8 or more in OKLab x100 as those eyes see them, and 15 for the first two, the pair most pages draw. To full
+   colour vision any two arms stand 15 or more apart.
    Type: five steps, 12 px (ticks, captions, chart labels), 14 (tables, notes), 16 (body), 20 (h2, a title that is a
    label) and 28 (the headline); nothing is set between them. */
 :root{
@@ -21,7 +24,7 @@
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
   --shade:color-mix(in srgb,var(--ink) 18%,transparent);
   --ground:var(--bg);
-  --s1:#2874d2; --s2:#b8388f; --s3:#13788a; --s4:#4a4fb8; --s5:#7c4fc0;
+  --s1:#0476dd; --s2:#83177f; --s3:#227068; --s4:#403bb0; --s5:#8e64a3;
   --good:#0a7a0a; --good-wash:#e3f3e3; --warn:#8f5a00; --warn-wash:#fbf0d9; --bad:#c22f2f; --bad-wash:#fbe5e5;
   --seq-0:#eef4fc; --seq-1:#cde2fb; --seq-2:#9ec5f4; --seq-3:#5598e7; --seq-4:#256abf; --seq-5:#104281;
   --seq-t0:#11151b; --seq-t1:#11151b; --seq-t2:#11151b; --seq-t3:#11151b; --seq-t4:#ffffff; --seq-t5:#ffffff;
@@ -45,7 +48,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;
@@ -60,7 +63,7 @@
   --line:color-mix(in srgb,var(--ink) 11%,var(--surface));
   --base:color-mix(in srgb,var(--ink) 22%,var(--surface));
   --accent-wash:color-mix(in srgb,var(--accent) 12%,var(--surface));
-  --s1:#2873d1; --s2:#c23f99; --s3:#147f93; --s4:#676bc3; --s5:#8860c6;
+  --s1:#2794fb; --s2:#b02e9a; --s3:#4a938b; --s4:#5757cf; --s5:#d9a2fb;
   --good:#3cbf3c; --good-wash:#15291a; --warn:#e0a32e; --warn-wash:#2e2512; --bad:#ef6a6a; --bad-wash:#331a1b;
   --seq-0:#18202b; --seq-1:#173252; --seq-2:#1c4b84; --seq-3:#2a6cc0; --seq-4:#5598e7; --seq-5:#a8cdf6;
   --seq-t0:#eef1f5; --seq-t1:#eef1f5; --seq-t2:#eef1f5; --seq-t3:#ffffff; --seq-t4:#0e1115; --seq-t5:#0e1115;

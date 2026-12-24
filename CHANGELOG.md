@@ -134,6 +134,11 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   editor is told of one in a new report.
 - "What switching costs" names the tests whose cost gap is not clear. It no longer says "depending on the test" of gaps
   that are alike, or "about under $0.01".
+- **A report's arm colours stay apart for a colour-blind reader** (owner ruling, 2026-12-24). The first two candidates' blue
+  and magenta read as two like blues to a reader without red cones, and past two candidates several pairs read as one
+  colour. The slots keep their names (blue, magenta, teal, indigo, violet) and take new values in both themes; any two,
+  and any one and the control's gray, are measured apart by a test. On the dark theme a tag's letter is dark where that
+  reads better. A host that copied the values takes the new ones from `kit.css`.
 - On a phone, a judged measure's figure is named where several candidates are compared.
 - A check an aspect graded on an arm whose results are kept apart there says so, where it said "not graded".
 

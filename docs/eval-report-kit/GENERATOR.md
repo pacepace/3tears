@@ -179,7 +179,7 @@ Use it when §1.1 says so. The page prices the trade; it doesn't pretend to deci
 
   A line no criterion gives, or that several give, is refused naming why; the document asks for no line, or for the line a declared criterion gives. Never a line at a value the input does not declare.
 - **Small multiples** (`small_multiples_by`) only on a kind the kit draws as panels: bars and diverging bars, the two scatters, dot intervals, heatmaps and confusion matrices. On any other kind they are refused.
-- **Identity.** One color per arm for the whole page, plus a shape or letter tag, so color is never the only cue. The control is ink-gray; candidates take series colors in fixed order.
+- **Identity.** One color per arm for the whole page, plus a shape or letter tag, so color is never the only cue. The series stay apart for a colour-blind reader too, any two of them and the control's gray (`test_presentation_quiet_look.py` measures every pair), so a change to one is measured, never judged by eye. The control is ink-gray; candidates take series colors in fixed order.
 - **Status colors** (good / borderline / fail) always come with ✓ ! ✕ and a word, and never reuse a series color.
 - **Labels.** Use `placeLabels()`, which avoids other labels, markers and reference text. On phone widths, label only the recommended point and the extremes, and use letter tags.
 - **Hover adds detail but is never the only way to read a value;** Full results carries everything.

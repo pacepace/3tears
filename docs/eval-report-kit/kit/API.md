@@ -10,7 +10,7 @@
 | `--bg --surface --ink --muted --accent --link` | Neutrals and the accent, read from the host tokens. |
 | `--ink-2 --sunk --line --base --accent-wash --shade` | Mixed from those by `color-mix`, so a host's palette carries through: secondary text, the sunken tint, rules, the accent's wash, a scroll shadow. |
 | `--on-fill` `--on-accent` | Text set on a filled mark (an arm's tag square, a count inside a bar), and on the accent (a pressed segment). A tag's letter and a difference cell's figure take whichever of two inks reads better on their own fill (`kInk`): on-fill or the surface on a tag, ink or the surface on a cell. |
-| `--s1 … --s5` | Series colors in fixed order: blue, magenta, teal, indigo, violet, each at 3:1 or more on the page in both themes and 40 degrees or more in hue from the status colours, so an arm never reads as a verdict. The control uses `--ink-2`. |
+| `--s1 … --s5` | Series colors in fixed order: blue, magenta, teal, indigo, violet, each at 3:1 or more on the page in both themes and 40 degrees or more in hue from the status colours, so an arm never reads as a verdict. Any two of them, and any one and the control, stay apart for a colour-blind reader too. The control uses `--ink-2`. |
 | `--good --warn --bad` and `*-wash` | Status. Always shown with ✓ ! ✕ and a word (`pill()`). |
 | `--seq-0 … --seq-5`, `--seq-t0 … --seq-t5` | Sequential ramp and the matching text color for each step. The dark ramp runs light-on-dark. |
 | `--div-neg --div-mid --div-pos` | Diverging ramp for difference heatmaps. |

@@ -7,6 +7,14 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-24 (a chart's colours are safe for a colour-blind reader).** Shown the round B report pages redrawn before the
+truth wave merges, the owner, with a picture of a two-arm cost chart on the dark theme: "The pages you sent look great,
+except color choices on graphs which I think are not colorblind safe". So the pages stand as drawn and the arm colours
+change. The session's reading, not the owner's words: "safe" is every pair of arm colours, the control's gray among
+them, 8 or more apart in OKLab x100 to a reader without red or green cones, and 15 for the first two arms; the arms keep
+clear of the pass, warn and fail hues as before. Landed in the report kit's `kit.css` and measured by
+`test_presentation_quiet_look.py`.
+
 **2026-12-24 (page one's new first screen; money in cents under $100; no low-score line).** Relayed by the Discodon
 session, which showed the owner a mock of the report's first screen and asked three things. The owner: "1. Yes, I like
 that. There's some weird verbosity like "how to read this", where it could just say "The blue line is...". 2. Let's do
