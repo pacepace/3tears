@@ -186,9 +186,13 @@ async def _duplicate_keys(conn: Any, index: UnusableIndex) -> list[tuple[tuple[A
     not_null = " AND ".join(f"({term}) IS NOT NULL" for term in index.key_terms)
     where = f"{where} AND {not_null}" if where else f" WHERE {not_null}"
     rows = await whole_read(
-        conn.fetch(
-            f"SELECT {named}, count(*) AS n FROM {quote_identifier(index.schema)}.{quote_identifier(index.table)}"  # noqa: S608
-            f"{where} GROUP BY {terms} HAVING count(*) > 1 LIMIT {_DUPLICATES_NAMED}"
+        retry_serialization_conflicts(
+            lambda: conn.fetch(
+                f"SELECT {named}, count(*) AS n FROM {quote_identifier(index.schema)}.{quote_identifier(index.table)}"  # noqa: S608
+                f"{where} GROUP BY {terms} HAVING count(*) > 1 LIMIT {_DUPLICATES_NAMED}"
+            ),
+            attempts=_CONFLICT_ATTEMPTS,
+            first_wait=_CONFLICT_FIRST_WAIT,
         ),
         kind="schema_change",
         reason="a unique index a failed build left unusable is built again only once its table holds no duplicate key",
@@ -268,11 +272,7 @@ async def rebuild_unusable_indexes(
             )
             if unique:
                 duplicates = await whole_read(
-                    retry_serialization_conflicts(
-                        lambda index=index: _duplicate_keys(conn, index),
-                        attempts=_CONFLICT_ATTEMPTS,
-                        first_wait=_CONFLICT_FIRST_WAIT,
-                    ),
+                    _duplicate_keys(conn, index),
                     kind="schema_change",
                     reason="an unusable unique index is checked for duplicate keys before any index is dropped and built",
                     ruling="Pace 2026-11-12: a schema change may read whole; coordinator 2026-11-12: schema_change admits unknown-schema",

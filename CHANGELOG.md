@@ -9,7 +9,7 @@ packages (bumped in lock-step).
 ### core: a load runs its transaction again when YugabyteDB refuses its touch with a conflict
 
 **Fixed:** a load on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
-(`SchemaBackedCollection.load_files(replaces=...)`), stopped at the first `asyncpg.SerializationError` YugabyteDB
+(`LoadDelta.replaces`), stopped at the first `asyncpg.SerializationError` YugabyteDB
 answered. Every writer of a scope locks that scope's row just before its COMMIT, each commit wakes the waiters to a
 conflict, and a session that loses the database's own 60 re-runs is refused with one it asks its client to retry: 1 to
 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such transaction is now run
