@@ -347,8 +347,23 @@ magnitude. Off the lognormal with values near zero (uniform, exponential) it sta
 width however many cases there are. The interval reads a case far below the
 rest as skew too, so one near-free case widens the upper end; it errs wide
 ([open problems](open-problems.md#an-interval-on-a-mean-cost-is-wide-and-holds-only-up-to-the-skew-tested-accepted-limit)).
-An interval on a difference between two arms' costs is still the paired t interval, and a count's (tokens, turns,
-calls) still the t interval clipped at zero.
+An interval on a difference between two arms' costs is still the paired t interval.
+
+**A count's interval reaches further up than the t interval's.** Turns, calls, findings and tokens are skewed too,
+the more so the fewer there are: a sample that happens to hold few events has a small mean and a small standard error
+together, so the t interval's upper end stops short. A count keeps the t interval's lower end, and its upper end is
+the largest mean at which the observed one is still within t standard errors, the standard error taken to grow with
+the root of the mean as a count's does (the score bound, which is to a count what Wilson's interval is to a rate).
+One event in five cases reads `[0, 1.9]` where the t interval read `[0, 0.76]`; turns of 3 to 5 over ten cases read
+`[3.5, 4.5]` either way. A count that read zero on every case states no interval, and the page says so
+(`no interval: every case read zero, so nothing shows how far above it a case can be`).
+*Evidence:* in simulation (2026-12), the clipped t interval covered 87% at 50 Poisson cases of mean 0.1 and 78% at 5
+cases of mean 0.3 (22% of those samples are all zeros, and read `[0, 0]`); the engine's covered at least 95%, less
+Monte-Carlo error, from 5 to 50 cases on Poisson counts at mean 0.1 to 10, negative-binomial counts of size 2,
+counts zero in seven cases of ten, and cases repeated three times, at 1.02 to 1.5 times the t interval's width from a
+mean of 1 up (`tests/test_simulated_count_mean.py`, 1,000 replicates each). It covers 88% to 96% where the variance is
+far above the mean, and not where rare large cases dominate
+([open problems](open-problems.md#an-interval-on-a-mean-count-holds-its-level-on-count-like-spreads-only-accepted-limit)).
 *Evidence:* in simulation (2026-11), the clipped t interval covered a lognormal mean 83% of the time at 10 cases and 91% at 50 (log-SD 1.0), and 72% at 10 cases at log-SD 1.5; the engine's interval covered at least 96% from 5 to 50 cases on lognormal values up to log-SD 1.5, on gamma, exponential and normal values, on cases repeated three times with and without lost repeats, and with a fifth of cases free (`tests/test_simulated_floored_mean.py`, 1,000 replicates each, held to 95% less Monte-Carlo error and to 95% pooled); with one case in ten 30 times the rest it covered 40%, 66%, 89% and 94% at 5, 10, 30 and 100 cases, the clipped t interval's own coverage (the same file, a strict xfail).
 
 **A small bank misses whole failure classes.** A hand-picked handful covers the cases its author thought of. See
