@@ -73,7 +73,6 @@ from threetears.evals.analysis.report.keys.vocabulary import (
 )
 from threetears.evals.analysis.report_input import Aspect, Reading, ReportInput, ScoreboardRow, Stat
 from threetears.evals.analysis.report_margins import aspect_board, aspect_of, criterion_figures, on_aspect
-from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.separation import (
     POWER,
     NoSpread,
@@ -83,6 +82,7 @@ from threetears.evals.analysis.separation import (
     level_share,
     reading_cases_to_settle,
     reading_detectable_gap,
+    reading_rerun_level,
     stat_spread,
     wrong_side_share,
 )
@@ -165,15 +165,17 @@ def _unsized_change(reading: Reading, aspect_id: str, line: float, field: str, p
 
 
 def _strict_size(path: str, spread: Spread, line: float, *, sided: Literal[1, 2], power: float) -> int:
-    """The cases each arm runs for the strict test to call a reading's change against ``line``
-    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), refused with why where it has none."""
+    """The cases each arm runs for the strict test to call a reading's change against a margin's or a floor's ``line``
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), refused with why where it has none. The
+    two-sided size, the one the page's interval and a step that adds cases are read by, is at the level a rerun
+    against a margin is judged at (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: the nominal
+    interval's); the one-sided size at the reading's own level, as ``level`` says."""
     per_case = spread.per_case
     if per_case is None:
         raise _unstated(path, "names the cases a design needs, which needs the spread of one case's change")
+    level = reading_rerun_level(spread.level, against_margin=True) if sided == 2 else spread.level
     return int(
-        _settled(
-            path, lambda: reading_cases_to_settle(per_case, spread.mean, line, spread.level, sided=sided, power=power)
-        )
+        _settled(path, lambda: reading_cases_to_settle(per_case, spread.mean, line, level, sided=sided, power=power))
     )
 
 
@@ -639,8 +641,9 @@ def _settle_passed_figure(report_input: ReportInput, values: tuple[str, ...], pa
         raise _unstated(path, "names the cases a design needs, which needs the count each arm's rate rests on")
     power = POWER if field.endswith("_80") else 0.5
     if apart.strict:
+        level = reading_rerun_level(apart.level, against_margin=False)
         cases = _settled(
-            path, lambda: reading_cases_to_settle(per_case, apart.difference, 0.0, apart.level, sided=2, power=power)
+            path, lambda: reading_cases_to_settle(per_case, apart.difference, 0.0, level, sided=2, power=power)
         )
     else:
         cases = _settled(path, lambda: cases_to_separate(per_case, apart.difference, apart.level, sided=2, power=power))
@@ -663,7 +666,7 @@ def _detectable_gap(
     """The smallest true gap in pass rate a run of today's size usually shows, in points, on a paired row: by a plain
     paired test at 95%, four times in five (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`),
     or (``detectable_gap_strict``) by the strict test that decides the reading, at the reading's level
-    (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). Smaller gaps would usually be missed."""
+    (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). Smaller gaps could be missed."""
     if not apart.strict or apart.per_case is None:
         raise _unstated(
             path,
@@ -685,52 +688,6 @@ def _detectable_gap(
             path, f"names the gap the strict test could call on {cases} cases, and it can call none on so few"
         )
     return _number(path, strict, "the smallest gap the strict test calls four times in five at today's size", "points")
-
-
-def missed_gap_line(report_input: ReportInput, aspect_id: str) -> str | None:
-    """One plain line for under an aspect's pass table, as prose with figure keys: how large a gap today's run could
-    have shown, so that "no sign of a difference" is not read as "the same". Read on the aspect's reading whose cases
-    spread widest (the candidate hardest to tell from the control), for a plain paired test at 95% and, where it
-    differs, for the strict test that decides the reading.
-
-    :param report_input: The report input.
-    :param aspect_id: The aspect, by id.
-    :return: The line, to be rendered as a page renders prose (``20 cases, 6 tries each: gaps under about 16 points
-        would usually be missed, and the stricter test would usually not call one under about 37.``); None where the
-        aspect holds no paired reading against the control that states one case's spread.
-    """
-    control = _control(report_input)
-    held = next((aspect for aspect in report_input.aspects if aspect.id == aspect_id), None)
-    if control is None or held is None:
-        return None
-    spreads = {
-        reading.arm: float(reading.precision.case_spread)
-        for reading in held.readings
-        if reading.precision is not None and reading.precision.case_spread is not None
-    }
-    for arm in sorted(spreads, key=lambda arm: -spreads[arm]):
-        prefix = f"settle.{TRIAL_PASS_NAME}.{aspect_id}.{arm}.{control.id}"
-        read: dict[str, float] = {}
-        for field in ("cases", "repeats", "detectable_gap", "detectable_gap_strict"):
-            try:
-                figure = _settle_passed_figure(report_input, (aspect_id, arm, control.id, field), f"{prefix}.{field}")
-            except UnstatedFigure:
-                # NOSILENT: a field the row does not state is left out of the line, which says only what it reads (no
-                # tries where the arms ran cases unevenly, no strict figure where that test calls no gap on so few).
-                continue
-            if isinstance(figure.value, int | float):
-                read[field] = float(figure.value)
-        if "cases" not in read or "detectable_gap" not in read:
-            continue
-        tries = read.get("repeats")
-        each = "" if tries is None else ", one try each" if tries == 1 else f", {{{prefix}.repeats}} tries each"
-        line = f"{{{prefix}.cases}} cases{each}: gaps under about {{{prefix}.detectable_gap|int}} points would usually be missed"
-        if "detectable_gap_strict" not in read:
-            return f"{line}, and the stricter test cannot call a gap of any size on so few cases."
-        if round(read["detectable_gap_strict"]) > round(read["detectable_gap"]):
-            return f"{line}, and the stricter test would usually not call one under about {{{prefix}.detectable_gap_strict|int}}."
-        return f"{line}."
-    return None
 
 
 def passed_aspects(report_input: ReportInput, arms: Sequence[str]) -> list[str]:
@@ -959,7 +916,9 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "reading's change from the control (in points), then what a criterion's settle reads, each arm running the "
         "size in cases. The sizes are for the strict test that reads the rerun (the bounded interval at the level), "
         "from the spread of one case's change the reading states, never its interval's width: a plain test would "
-        "need fewer and would not move the verdict. `cases` the cases each arm ran today, and `cost_needed`, "
+        "need fewer and would not move the verdict. The two-sided sizes are at the nominal level a margin is read "
+        "at (95%, uncorrected), the size a step that adds cases plans toward; the one-sided at `level`. `cases` "
+        "the cases each arm ran today, and `cost_needed`, "
         "`cost_needed_80`, `cost_needed_two_sided` and `cost_needed_two_sided_80` about what each size costs: the "
         "cases, each run as often as today, at each arm's measured spend a case on the aspect, judging included",
         resolve=_settle_margin_figure,
@@ -1004,7 +963,7 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "(the cases, each run as often as today, at each arm's measured spend a case on the aspect, judging "
         "included): a next step that asks for a run states all three; `detectable_gap` the smallest true gap, "
         "in points, a run of today's size usually shows (a plain paired test at 95% finds it four times in five; "
-        "smaller ones would usually be missed) and `detectable_gap_strict` the same for the strict test that "
+        "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test that "
         "decides the reading, each on a paired row; "
         "`repeats` the trials each case ran today; `basis` the count basis: paired where the aspect's reading of a "
         "candidate against the control states its interval and one case's spread, and then the sizes are the cases "
@@ -1222,7 +1181,6 @@ def assumable(report_input: ReportInput, arms: Sequence[str], key: str, where: s
 __all__ = [
     "assumable",
     "criterion_wheres",
-    "missed_gap_line",
     "separation_wheres",
     "passed_aspects",
 ]

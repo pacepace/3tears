@@ -20,7 +20,7 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
   minus the margin, one-sided at the reading's own level, each arm running the size. The size is for the strict test
   that reads the rerun, from the spread of one case's change the reading states
   (:func:`~threetears.evals.analysis.separation.difference_spread`,
-  :func:`~threetears.evals.analysis.separation.bounded_cases_to_separate`), never from its interval's width; a floor
+  :func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), never from its interval's width; a floor
   on another rate than the aspect's reads the candidate's rate on that measure minus the control's, as independent
   arms. With
   one arm and nothing named, every line the arm is judged by: each declared criterion, each margin a reading of it is
