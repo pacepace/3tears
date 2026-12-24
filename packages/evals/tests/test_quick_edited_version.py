@@ -6,31 +6,32 @@ prompts' answers were pooled. Held here:
 
 - where the package holds what an arm is (``Model.prompt``, a ``Log``, a judge's model), an edit starts a new comparison,
   which runs every case on every arm and says what changed;
-- where it cannot know (a plain function), a change it can see opens the print and both pages, and one it cannot is not
-  claimed either way;
-- nothing is said where nothing changed: a comment, a reformatting, a counter a runner keeps;
-- a comparison stored before runs recorded their arms is read as neither changed nor the same;
-- no gate passes on results about code that changed since, through any door, and one that cannot know says so;
-- nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested;
-- what a runner was built with is read as it is written, however it is written, and where it cannot be found that is said;
-- reading it costs a run one look at the caller's own modules, a file is parsed once while its text stands, and nothing a
-  library loads when first used is loaded by it.
+- where it cannot (a plain function), an edit certain to be one to it opens the print and both pages and fails every
+  gate; one that may be is said not to be known, with the name of the file edited, and fails none;
+- nothing is said where nothing changed, or where the edit cannot reach the function: a comment, a reformatting, a
+  counter a runner keeps, a case added, another arm, another file;
+- a comparison stored before runs recorded their arms, or by a version that read code otherwise, is read as neither
+  changed nor the same;
+- nothing a process holds (a key, the hour, what an object came to hold) is ever called an edit, nor is it digested, and
+  what else a process has imported or run is no matter;
+- reading code costs in proportion to its length, and an unchanged file is read through once a process.
 """
 
 from __future__ import annotations
 
-import ast
-import asyncio
 import functools
+import importlib
 import importlib.util
 import json
 import operator
 import os
+import shutil
+import subprocess
 import sys
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
 from types import CodeType, ModuleType
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 import pytest
@@ -40,11 +41,12 @@ from packages.evals.tests.off_loop import off_loop
 from threetears.evals import Eval, Judge, Log, Result, World
 from threetears.evals.analysis import campaign_report_html
 from threetears.evals.analysis.report.blocks import DisclosureBlock
+from threetears.evals.kernel.campaign import CodeSince
 from threetears.evals.providers import Model
 from threetears.evals.quick import EXIT_GATE_FAILED, EXIT_OK, run_cli
 from threetears.evals.quick.files import main
-from threetears.evals.quick.ran import record_of
-from threetears.evals.quick.source import ITSELF, pieces_moved, pieces_unread
+from threetears.evals.quick.ran import moved, record_of
+from threetears.evals.quick.source import ITSELF, Reading
 from threetears.evals.schema.hashing import canonical_digest
 from threetears.evals.run import list_runs
 from threetears.evals.storage import InMemoryDocumentStore
@@ -236,15 +238,31 @@ def right(case, out) -> bool:
 '''
 
 
+#: How the name begins that a file a test writes is imported under.
+WRITTEN = "written_by_a_test_"
+
+
 def _written(folder: Path, name: str, source: str) -> ModuleType:
-    """A file as its author would run it: written, then imported."""
+    """A file as its author would run it: written, over what it held before, then imported."""
     path = folder / f"{name}.py"
     path.write_text(source, encoding="utf-8")
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(f"{WRITTEN}{name}", path)
     assert spec is not None and spec.loader is not None
-    module = importlib.util.module_from_spec(spec)
+    module = sys.modules[spec.name] = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+@pytest.fixture(autouse=True)
+def _nothing_written_stays_imported() -> Iterator[None]:
+    yield
+    for name in [name for name in sys.modules if name.startswith(WRITTEN)]:
+        del sys.modules[name]
+
+
+def _code(function: object, *written_in: str) -> Any:
+    """What a run records of ``function``'s code, for an eval written in those files, or in this one."""
+    return record_of(function, Reading(written_in or (__file__,)))["code"]
 
 
 async def steady(case: Mapping[str, Any]) -> str:
@@ -266,9 +284,10 @@ async def test_a_function_whose_code_changed_opens_the_print_and_the_pages_with_
     tmp_path: Path, was: str, now: str, said: str
 ) -> None:
     store = InMemoryDocumentStore()
-    before, after = _written(tmp_path, "before", SOURCE), _written(tmp_path, "after", SOURCE.replace(was, now))
+    before = _written(tmp_path, "mine", SOURCE)
     await _run(store, {"v1": steady, "v2": before.answer}, before.right, CASES[:4])
 
+    after = _written(tmp_path, "mine", SOURCE.replace(was, now))
     again = await _run(store, {"v1": steady, "v2": after.answer}, after.right, CASES[:4])
     line = (
         f"{said} changed after these 4 cases ran, and they were not run or graded again: the advice and every figure "
@@ -295,7 +314,7 @@ async def test_nothing_is_said_where_nothing_changed(tmp_path: Path) -> None:
     laid_out = SOURCE.replace("def fill(case):", "# How a case is written.\n\n\ndef fill(\n    case,\n):").replace(
         'PROMPT = "Answer: "', "PROMPT = 'Answer: '  # the prompt"
     )
-    before, after = _written(tmp_path, "before", SOURCE), _written(tmp_path, "after", laid_out)
+    before = _written(tmp_path, "mine", SOURCE)
     calls: list[int] = []
     count = 0
 
@@ -306,40 +325,21 @@ async def test_nothing_is_said_where_nothing_changed(tmp_path: Path) -> None:
         return "yes"
 
     await _run(store, {"v1": counting, "v2": before.answer}, before.right)
+    after = _written(tmp_path, "mine", laid_out)
     again = await _run(store, {"v1": counting, "v2": after.answer}, after.right)
     assert count == 6 and _how_it_ran(again).startswith("Continues") and again.changed_since is None
     assert str(again).startswith("edits: Advice: ")
 
 
-def test_a_functions_code_is_read_as_far_as_it_was_built() -> None:
-    """A factory's argument, a partial's, and a model it asks are pieces; what it imports, and what it may change as it
-    runs, are not; and one with no source at all is not known, never unchanged."""
-
-    def factory(prompt: str, seen: list[str]) -> Callable[[Mapping[str, Any]], str]:
-        def run(case: Mapping[str, Any]) -> str:
-            seen.append(prompt)
-            return json.dumps(prompt)
-
-        return run
-
-    one, other = record_of(factory("a", []))["code"], record_of(factory("b", ["grown"]))["code"]
-    assert set(one) == {ITSELF, "prompt", "seen"} == set(other) and one[ITSELF] == other[ITSELF]
-    assert pieces_moved(one, other) == ["prompt", "seen"], "a list by what is written in the call, not what it comes to"
-
-    def ask(case: Mapping[str, Any], prompt: str) -> str:
-        return prompt
-
-    assert set(record_of(functools.partial(ask, prompt="a"))["code"]) == {ITSELF, "prompt"}
-    model = Provider().model()
-
-    async def asks(case: Mapping[str, Any]) -> str:
-        return await model.text("x")
-
-    assert set(record_of(asks)["code"]) == {ITSELF, "model"}
-    assert record_of(len) == {"code": None}
+def test_a_function_whose_source_no_file_holds_is_not_known(tmp_path: Path) -> None:
     typed: dict[str, Any] = {}
-    exec("def run(case, prompt='a'):\n    return prompt", typed)  # as at a prompt: no file holds its source
-    assert record_of(functools.partial(typed["run"], prompt="a")) == {"code": None}
+    exec("def run(case, prompt='a'):\n    return prompt", typed)  # as at a prompt
+    assert _code(typed["run"]) is None and _code(functools.partial(typed["run"], prompt="a")) is None
+    assert _code(len) is None
+
+    # What another call built may depend on where its eval is written, and one typed at a prompt is written in no file.
+    built = _written(tmp_path, "mine", MAKE).make("a")
+    assert record_of(built, Reading())["code"] is None and _code(built) is not None
 
 
 # --- stored before runs recorded it -----------------------------------------------------------------------------------
@@ -349,7 +349,7 @@ def test_what_a_model_was_asked_never_records_a_credential_its_address_carries()
     # prawduct:allow prawduct/credential-shape -- made-up credentials on a reserved example host; the test asserts none is recorded
     def recorded(path: str) -> str:
         address = f"https://user:hunter2@llm.example:8443{path}?api_key=hunter3"
-        return json.dumps(record_of(Model("a-model", base_url=address, api_key="hunter4")))
+        return json.dumps(record_of(Model("a-model", base_url=address, api_key="hunter4"), Reading()))
 
     one, other = recorded("/v1/sk-hunter5/chat"), recorded("/v1/sk-hunter6/chat")
     assert "https://llm.example:8443" in one
@@ -381,7 +381,7 @@ async def test_an_earlier_comparison_that_recorded_nothing_says_a_functions_code
     again = await _run(store, {"v1": steady, "v2": v2})
     assert _how_it_ran(again).startswith("Continues")
     assert str(again).startswith(
-        "edits: Whether the code of v1, v2 and the grader right changed since these cases ran is not known: "
+        "edits: Not known whether v1, v2 and the grader right changed since these cases ran: the code was not recorded"
     )
 
 
@@ -411,7 +411,7 @@ async def test_code_an_earlier_version_read_by_other_rules_is_not_known_and_neve
     again = await _run(store, arms, judge)
     assert _how_it_ran(again).startswith("Continues") and len(provider.sent) == asked, "a prompt is known all the same"
     assert again.code_since is not None and again.code_since.state == "not_known"
-    assert again.code_since.said.startswith("Whether the code of v2 and the judge's case_material changed since these")
+    assert again.code_since.said.startswith("Not known whether v2 and the judge's case_material changed since these")
 
 
 # --- the gate ---------------------------------------------------------------------------------------------------------
@@ -452,13 +452,13 @@ async def test_no_gate_passes_on_results_about_code_that_changed_since(
 ) -> None:
     """The review's fault: v2, proven better, was edited to be wrong everywhere, and its build stayed green."""
     store = InMemoryDocumentStore()
-    before = _written(tmp_path, "before", GATED)
-    after = _written(tmp_path, "after", GATED.replace('return "yes"', 'return "no"'))
+    before = _written(tmp_path, "gated", GATED)
     first = MANY[:28] if graded_again else MANY
     ran = await _run(store, {"v1": before.v1, "v2": before.v2}, before.right, first)
     assert ran.gate().passed and ran.exit_code() == 0 and off_loop(_gate_from_the_store, ran) == EXIT_OK
     capsys.readouterr()
 
+    after = _written(tmp_path, "gated", GATED.replace('return "yes"', 'return "no"'))
     again = await _run(store, {"v1": after.v1, "v2": after.v2}, after.right, MANY)
     assert again.code_since is not None and again.code_since.state == "changed"
     gate = again.gate()
@@ -518,26 +518,22 @@ v2 = build(f"Answer carefully. Be {TONE}.")
 )
 
 
-@pytest.mark.parametrize(
-    "written",
-    ['f"Answer carefully. Be {TONE}."', '"Answer carefully. Be {}.".format(TONE)'],
-    ids=["f-string", "format"],
-)
-def test_an_edited_prompt_a_factory_was_given_never_passes_the_gate(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], written: str
+def test_an_edited_prompt_a_factory_was_given_is_said_not_to_be_known_and_fails_no_gate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    """The build stayed green, and said to switch to v2, on the answers of the prompt before the edit."""
+    """The build said to switch to v2, on the answers of the prompt before the edit, and nothing of the edit."""
     monkeypatch.chdir(tmp_path)
     monkeypatch.syspath_prepend(str(tmp_path))
-    source = BUILT.replace('f"Answer carefully. Be {TONE}."', written)
     file = tmp_path / "gated.py"
-    file.write_text(source, encoding="utf-8")
+    file.write_text(BUILT, encoding="utf-8")
     assert main([str(file)]) == EXIT_OK
     assert main([str(file)]) == EXIT_OK, "nothing was edited"
-    assert "changed since these cases ran" not in (said := capsys.readouterr().out) and "code changed" not in said
-    file.write_text(source.replace("carefully. ", "carelessly. "), encoding="utf-8")
-    assert main([str(file)]) == EXIT_GATE_FAILED
-    assert "exit 4: The gate failed: v2's code (prompt) changed after these 30 cases ran" in capsys.readouterr().out
+    assert "Not known" not in (said := capsys.readouterr().out) and "code changed" not in said
+    file.write_text(BUILT.replace("carefully. ", "carelessly. "), encoding="utf-8")
+    assert main([str(file)]) == EXIT_OK
+    said = capsys.readouterr().out
+    line = "Not known whether v2 changed: gated.py (v2) was edited after these 30 cases ran. If it did, the advice"
+    assert line in said and said.index(line) < said.index("Advice: "), "before the advice"
 
 
 async def test_a_gate_that_cannot_know_whether_the_code_changed_reads_the_verdicts_and_says_so(
@@ -551,9 +547,10 @@ async def test_a_gate_that_cannot_know_whether_the_code_changed_reads_the_verdic
     gate = again.gate()
     assert gate.passed and again.exit_code() == 0 and again.why_failed() is None
     first, second = gate.render().splitlines()
-    assert first.startswith("gate passed: ") and second == f"  not known: {again.changed_since}"
+    assert first.startswith("gate passed: ") and second == f"  {again.changed_since}"
     assert off_loop(_gate_from_the_store, again) == EXIT_OK
-    assert f"  not known: {again.changed_since}" in capsys.readouterr().out
+    assert second.startswith("  Not known whether v1, v2 and the grader right changed since these cases ran")
+    assert second in capsys.readouterr().out
 
 
 # --- what grades it, come or gone -------------------------------------------------------------------------------------
@@ -653,16 +650,16 @@ async def test_reading_what_a_runner_is_never_stops_a_run_that_worked(tmp_path: 
     store, runner = InMemoryDocumentStore(), _built_in_a_function()
     result = await _run(store, {"v1": steady, "v2": runner})
     assert result.arms["v2"].n_results == 6
-    known = record_of(runner)["code"]
-    assert known is not None and record_of(_built_in_a_function())["code"] == known
+    known = _code(runner)
+    assert known is not None and _code(_built_in_a_function()) == known
 
     # A file that does not parse by the time it is read: neither changed nor the same.
     source = "class Bot:\n    async def __call__(self, case):\n        return 'yes'\n\n\nasync def ask(case):\n    return 'yes'\n"
     module = _written(tmp_path, "broken", source)
     bot = module.Bot()
-    assert record_of(bot)["code"] is not None and record_of(module.ask)["code"] is not None
+    assert _code(bot) is not None and _code(module.ask) is not None
     (tmp_path / "broken.py").write_text("class Bot:\n  def (\n", encoding="utf-8")
-    assert record_of(bot) == record_of(module.ask) == {"code": None}
+    assert _code(bot) is None and _code(module.ask) is None
 
 
 HELD = """
@@ -679,14 +676,20 @@ async def v2(case):
     return "yes" if API_KEY and STARTED and REGION else "no"
 
 
-def built(key):
+class Lazy:
+    # A library's stand-in, which loads what it stands for when asked for anything, its class included.
+    def __getattribute__(self, name):
+        raise ImportError(name)
+
+
+def built(key, client):
     async def run(case):
         return "yes" if key else "no"
 
     return run
 
 
-v3 = built(API_KEY)
+v3 = built(API_KEY, Lazy())
 
 
 class Bot:
@@ -724,31 +727,9 @@ async def test_what_a_process_holds_is_never_called_changed_code(
         again = await _run(store, arms(module))
         assert _how_it_ran(again).startswith("Continues") and again.changed_since is None
         assert again.exit_code() == ran.exit_code()
-    said = json.dumps([record_of(arm) for arm in arms(second).values()])
+    said = json.dumps([_code(arm) for arm in arms(second).values()])
     for value in (second.API_KEY, second.STARTED, second.REGION, second.bot.last):
         assert canonical_digest(value)[:16] not in said and canonical_digest(repr(value))[:16] not in said
-
-
-@pytest.mark.parametrize(
-    ("was", "now", "piece"),
-    [
-        ('Bot("Answer: ", STARTED)', 'Bot("Reply: ", STARTED)', "prompt"),
-        ('os.environ["HELD_KEY"] + "-region"', 'os.environ["HELD_KEY"] + "-zone"', "REGION"),
-        ("datetime.now().isoformat()", "datetime.now().ctime()", "STARTED"),
-    ],
-    ids=["a-constructors-text", "a-binding-in-a-block", "a-binding"],
-)
-def test_an_edit_to_what_is_written_is_still_a_change(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, was: str, now: str, piece: str
-) -> None:
-    monkeypatch.setenv("HELD_KEY", "one")
-    before = _written(tmp_path, "before", HELD)
-    after = _written(tmp_path, "after", HELD.replace(was, now))
-    moved = [
-        pieces_moved(record_of(then)["code"], record_of(is_now)["code"])
-        for then, is_now in ((before.v2, after.v2), (before.bot.answer, after.bot.answer))
-    ]
-    assert any(moved) and all(each in ([], [piece]) for each in moved)
 
 
 def test_no_digest_of_a_secret_written_in_a_file_is_recorded(tmp_path: Path) -> None:
@@ -780,264 +761,319 @@ async def ask(case, client=None):
 
 run, bot = built(api_key="hunter2"), Bot(password="hunter2")
 """
+
     # prawduct:allow prawduct/credential-shape -- made-up passwords; the test asserts that neither moves a record
-    one = _written(tmp_path, "one", source)
-    other = _written(tmp_path, "other", source.replace("hunter2", "hunter3"))
-    brief = _written(tmp_path, "brief", source.replace("brief", "long"))
-    for name in ("ask", "run", "bot"):
-        kept = record_of(getattr(one, name))
-        assert kept["code"] and kept == record_of(getattr(other, name)), f"{name}: nothing kept moves with the password"
-    assert pieces_moved(record_of(one.ask)["code"], record_of(brief.ask)["code"]) == ["HEADERS"]
+    def kept(text: str) -> dict[str, Any]:
+        module = _written(tmp_path, "mine", text)
+        return {name: _code(getattr(module, name), str(tmp_path / "mine.py")) for name in ("ask", "run", "bot")}
+
+    one = kept(source)
+    assert all(one.values()) and kept(source.replace("hunter2", "hunter3")) == one, "nothing kept moves with it"
+    brief = kept(source.replace("brief", "long"))
+    assert moved(one["ask"]["pieces"], brief["ask"]["pieces"]) == ["HEADERS"]
+    assert moved(one["run"]["files"]["mine.py"], brief["run"]["files"]["mine.py"]) == ["HEADERS"]
 
 
-# --- what it was built with -------------------------------------------------------------------------------------------
+# --- the caller's files -----------------------------------------------------------------------------------------------
 
-#: What each form below stands on.
-BUILDERS = """
+EVAL = """
 import functools
-import io
-import textwrap
+
+from threetears.evals import Eval
+
+{above}
 
 
-def build(prompt):
-    async def run(case):
-        return prompt
-
-    return run
+async def v1(case):
+    return "no"
 
 
-def pick(first, second):
-    async def run(case):
-        return second
-
-    return run
+CASES = [{{"id": "a"}}, {{"id": "b"}}]
 
 
-class Bot:
-    def __init__(self, prompt="EDIT", n=1):
-        self.prompt = prompt
-        self.n = n
-
-    async def __call__(self, case):
-        return self.prompt
+def right(case, out) -> bool:
+    return out != "no"
 
 
-class Shop:
-    def __init__(self, prompt):
-        self.prompt = prompt
-
-    def bot(self):
-        async def run(case):
-            return self.prompt
-
-        return run
-
-    async def say(self, prompt, case):
-        return prompt
-
-
-async def base(prompt, case):
-    return prompt
-
-
-def deco(prompt):
-    def wrap(function):
-        async def run(case):
-            return prompt
-
-        return run
-
-    return wrap
-
-
-def wraps(function):
-    @functools.wraps(function)
-    async def run(case):
-        return "A"
-
-    return run
-
-
-def longer(prompt):
-    full = prompt + "EDIT"
-
-    async def run(case):
-        return full
-
-    return run
-
-
-def outer(first):
-    def inner(second):
-        async def run(case):
-            return first + second
-
-        return run
-
-    return inner
-
-
-SAID = "EDIT"
-
-
-class Reads:
-    async def __call__(self, case):
-        return SAID
-
-
-class Says:
-    PROMPT = "EDIT"
-
-
-class Extends(Says):
-    async def __call__(self, case):
-        return self.PROMPT
-
-
-N = "z"
+ev = Eval(CASES, {{"v1": v1, "v2": v2}}, right, k=1, name="edits", question="Is v2 better?")
 """
 
-#: Every way a runner is given what it answers by. ``EDIT`` is what is edited, and ``v2`` the runner.
-FORMS = {
-    "f-string": 'v2 = build(f"EDIT {N}")',
-    "f-string-by-name": 'P = f"EDIT {N}"\nv2 = build(P)',
-    "f-strings-name": 'M = "EDIT"\nv2 = build(f"x {M}")',
-    "format": 'v2 = build("EDIT {}".format(N))',
-    "percent": 'v2 = build("EDIT %s" % N)',
-    "join": 'v2 = build(" ".join(["EDIT", N]))',
-    "replace": 'v2 = build("EDIT z".replace("z", "y"))',
-    "dedent": 'v2 = build(textwrap.dedent("    EDIT\\n    z"))',
-    "conditional": 'v2 = build("EDIT" if N else "q")',
-    "arithmetic": 'v2 = build(len("EDIT") * 2 + EDIT)',
-    "number": "v2 = build(EDIT)",
-    "condition-of-a-block": 'if N == "EDIT":\n    P = "x"\nelse:\n    P = "y"\nv2 = build(P)',
-    "list": 'v2 = build(["EDIT"])',
-    "spread": 'K = ["EDIT"]\nv2 = build(*K)',
-    "spread-by-name": 'K = {"prompt": "EDIT"}\nv2 = build(**K)',
-    "literal": 'v2 = build("EDIT")',
-    "keyword": 'v2 = build(prompt="EDIT")',
-    "helpers-return": 'def made():\n    return "EDIT"\n\n\nv2 = build(made())',
-    "name-bound-twice": 'P = "q"\nv1 = build(P)\nP = "EDIT"\nv2 = build(P)',
-    "with": 'with io.StringIO("EDIT") as f:\n    P = f.read()\nv2 = build(P)',
-    "for": 'P = ""\nfor w in ["EDIT", "c"]:\n    P += w\nv2 = build(P)',
-    "walrus": '(P := "EDIT")\nv2 = build(P)',
-    "loop-over-a-table": 'ALL = {n: build(p) for n, p in {"v1": "q", "v2": "EDIT"}.items()}\nv2 = ALL["v2"]',
-    "table-filled-later": 'T = {}\nT.update(x="EDIT")\nv2 = build(T["x"])',
-    "table-a-function-fills": 'T = {}\n\n\ndef fill(p):\n    T["x"] = p\n\n\nfill("EDIT")\nv2 = build(T["x"])',
-    "one-of-two-arguments": 'v2 = pick(N, f"EDIT {N}")',
-    "name-of-a-function": 'def arms(x):\n    said = f"{x} EDIT"\n    return [build(said)]\n\n\nv2 = arms("x")[0]',
-    "argument-of-a-function": 'def arms(tone):\n    return [build(f"x {tone}")]\n\n\nv2 = arms("EDIT")[0]',
-    "alias": 'make = build\nv2 = make(f"EDIT {N}")',
-    "registry": 'MAKES = {"b": build}\nv2 = MAKES["b"](f"EDIT {N}")',
-    "map": 'v2 = list(map(build, ["EDIT", "q"]))[0]',
-    "only-ever-counted-in": "def counting():\n    n = EDIT\n\n    async def run(case):\n        nonlocal n\n        n += 1\n\n    return run\n\n\nv2 = counting()",
-    "lambda-factory": 'make = lambda p: lambda case: p\nv2 = make(f"EDIT {N}")',
-    "worked-out-by-the-factory": 'v2 = longer("x")',
-    "two-calls-deep": 'v2 = outer(f"EDIT {N}")("x")',
-    "partial": 'v2 = functools.partial(base, f"EDIT {N}")',
-    "partial-by-keyword": 'v2 = functools.partial(base, prompt=f"EDIT {N}")',
-    "partial-of-a-method": 'v2 = functools.partial(Shop("q").say, f"EDIT {N}")',
-    "object": 'v2 = Bot(f"EDIT {N}")',
-    "object-number": 'v2 = Bot("q", n=EDIT)',
-    "object-default": "v2 = Bot()",
-    "object-changed-after": 'v2 = Bot("q")\nv2.prompt = f"EDIT {N}"',
-    "object-of-a-method": 'v2 = Shop(f"EDIT {N}").bot()',
-    "class-uses-a-constant": "v2 = Reads()",
-    "class-extends-another": "v2 = Extends()",
-    "decorator": '@deco("EDIT")\nasync def v2(case):\n    return 1',
-    "decorators": '@deco(f"EDIT {N}")\n@wraps\nasync def v2(case):\n    return 1',
-    "default": 'async def v2(case, p=f"EDIT {N}"):\n    return p',
+MAKE = "def make(prompt):\n    async def run(case):\n        return prompt\n\n    return run\n"
+BOT = "class Bot:\n    prompt = None\n\n    async def __call__(self, case):\n        return self.prompt\n"
+ASK = "async def v2(case):\n    return PROMPT\n"
+LAUNCHER = f"{EVAL.split('CASES =')[0].format(above='')}\n\ndef compare(v2):\n    " + (
+    'CASES = [{"id": "a"}, {"id": "b"}]\n    return Eval(\n        CASES, {"v1": v1, "v2": v2}, right, k=1, name="edits", '
+    'question="Is v2 better?"\n    )\n\n\ndef right(case, out) -> bool:\n    return out != "no"\n'
+)
+
+
+#: An eval written, and started, inside a function, which sets what the runner reads first.
+STARTED = {
+    "agent.py": 'TONE = "x"\n\n\ndef be(tone):\n    global TONE\n    TONE = tone\n\n\ndef say():\n    return TONE\n',
+    "ev.py": EVAL.split("CASES =")[0].format(above="import agent\n\n\nasync def v2(case):\n    return agent.say()\n")
+    + 'def right(case, out) -> bool:\n    return out != "no"\n\n\ndef start():\n    tone = "kind"\n    agent.be(tone)\n'
+    '    cases = [{"id": "a"}, {"id": "b"}]\n    return Eval(\n        cases, {"v1": v1, "v2": v2}, right, k=1, name="edits", '
+    'question="Is v2 better?"\n    )\n\n\nev = start()\n',
 }
 
-#: Forms the module's own name for the runner is part of.
-NAMED_ONLY = {"object-changed-after", "decorator", "decorators", "default"}
+
+class Edit(NamedTuple):
+    """A program and one edit to it: what stands above its eval in ``ev.py``, the files beside it, the text edited."""
+
+    above: str
+    #: How the sentence about it starts; ``None`` where nothing is said.
+    says: str | None
+    beside: Mapping[str, str] = {}
+    file: str = "ev.py"
+    was: str = "kind"
+    now: str = "curt"
+
+    def files(self) -> dict[str, str]:
+        return {"ev.py": EVAL.format(above=self.above), **self.beside}
 
 
-def _pieces(folder: Path, name: str, source: str, said: str) -> dict[str, str]:
-    pieces = record_of(_written(folder, name, source.replace("EDIT", said)).v2)["code"]
-    assert pieces is not None
-    return dict(pieces)
+def _changed(piece: str = "") -> str:
+    return f"v2's code{piece and f' ({piece})'} changed after these 2 cases ran"
 
 
-@pytest.mark.parametrize(
-    ("form", "named"),
-    [(form, named) for form in FORMS for named in (True, False) if named or form not in NAMED_ONLY],
-    ids=lambda each: each if isinstance(each, str) else "named" if each else "in-a-table",
-)
-def test_an_edit_to_what_a_runner_was_built_with_is_noticed_however_it_is_written(
-    tmp_path: Path, form: str, named: bool
+def _not_known(files: str, cases: str = "these 2", whose: str = "v2") -> str:
+    return f"Not known whether {whose} changed: {files} was edited after {cases} cases ran. If it did, "
+
+
+EDITS = {
+    # Certain: the definition, and what it reaches by name in its own file.
+    "itself": Edit('async def v2(case):\n    return "kind"\n', _changed()),
+    "a-constant": Edit(f'PROMPT = "kind"\n\n\n{ASK}', _changed("PROMPT")),
+    "a-helper": Edit('def fill():\n    return "kind"\n\n\nasync def v2(case):\n    return fill()\n', _changed("fill")),
+    "an-objects-class": Edit(f"{BOT}\n\nv2 = Bot()\n", _changed(), was="self.prompt", now='"curt"'),
+    "the-function-a-factory-makes": Edit(
+        f'{MAKE}\n\nv2 = make("x")\n', _changed(), was="return prompt", now='return "curt"'
+    ),
+    "a-partials-function": Edit(
+        'async def ask(prompt, case):\n    return prompt + "kind"\n\n\nv2 = functools.partial(ask, "x")\n', _changed()
+    ),
+    "which-file-a-name-is-from": Edit(
+        "from warm import say\n\n\nasync def v2(case):\n    return say()\n",
+        _changed("say"),
+        dict.fromkeys(("warm.py", "cool.py"), 'def say():\n    return "x"\n'),
+        was="warm",
+        now="cool",
+    ),
+    "given-to-its-decorator": Edit(
+        "def told(prompt):\n    def wrap(function):\n        @functools.wraps(function)\n        async def run(case):\n"
+        '            return prompt\n\n        return run\n\n    return wrap\n\n\nTOLD = told("kind")\n\n\n@TOLD\n'
+        "async def v2(case):\n    return None\n",
+        _changed("TOLD"),
+    ),
+    # Not known: built by a call, so by anything in its file, its eval's file, and what those import.
+    "given-to-a-factory": Edit(f'{MAKE}\n\nv2 = make("kind")\n', _not_known("ev.py (v2)")),
+    "given-to-another-files-factory": Edit(
+        'from agent import make\n\nv2 = make("kind")\n', _not_known("ev.py (v2)"), {"agent.py": MAKE}
+    ),
+    "given-in-an-eval-a-helper-writes": Edit(
+        "",
+        _not_known("ev.py (ev)"),
+        {
+            "agent.py": MAKE,
+            "launcher.py": LAUNCHER,
+            "ev.py": 'from agent import make\nfrom launcher import compare\n\nev = compare(make("kind"))\n',
+        },
+    ),
+    "given-to-a-partial": Edit(
+        'async def ask(prompt, case):\n    return prompt\n\n\nv2 = functools.partial(ask, "kind")\n',
+        _not_known("ev.py (v2)"),
+    ),
+    "set-on-an-object-in-a-factory": Edit(
+        f'{BOT}\n\ndef build():\n    bot = Bot()\n    bot.prompt = "kind"\n    return bot\n\n\nv2 = build()\n',
+        _not_known("ev.py (build)"),
+    ),
+    "beside-an-annotation-only-a-checker-reads": Edit(
+        "from dataclasses import dataclass\nfrom typing import TYPE_CHECKING\n\nif TYPE_CHECKING:\n    from agent import Client\n"
+        "\n\n@dataclass\nclass Agent:\n    prompt: str\n    client: Client | None = None\n\n    async def __call__(self, case):"
+        '\n        return self.prompt\n\n\nv2 = Agent("kind")\n',
+        _not_known("ev.py (v2)"),
+        {"agent.py": "class Client: ...\n"},
+    ),
+    "a-case-added-beside-a-built-arm": Edit(
+        f'{MAKE}\n\nv2 = make("x")\n',
+        _not_known("ev.py (CASES)", "2 of these 3"),
+        was='{"id": "b"}',
+        now='{"id": "b"}, {"id": "c"}',
+    ),
+    # Not known: a file that what it reaches imports.
+    "imported": Edit(
+        f"from prompts import PROMPT\n\n\n{ASK}",
+        _not_known("prompts.py"),
+        {"prompts.py": 'PROMPT = "kind"\n'},
+        "prompts.py",
+    ),
+    "imported-inside-the-function": Edit(
+        "async def v2(case):\n    from prompts import PROMPT\n\n    return PROMPT\n",
+        _not_known("prompts.py"),
+        {"prompts.py": 'PROMPT = "kind"\n'},
+        "prompts.py",
+    ),
+    "imported-with-all-of-its-file": Edit(
+        f"from prompts import *\n\n\n{ASK}",
+        _not_known("prompts.py", whose="v1, v2 and the grader right"),  # any name of the file may be one it takes
+        {"prompts.py": 'PROMPT = "kind"\n'},
+        "prompts.py",
+    ),
+    "imported-by-what-it-imports": Edit(
+        "from app import agent\n\n\nasync def v2(case):\n    return agent.say()\n",
+        _not_known("app/words.py"),
+        {
+            "app/__init__.py": "",
+            "app/agent.py": "from .words import (\n    PROMPT,  # (told)\n)\n\n\ndef say():\n    return PROMPT\n",
+            "app/words.py": 'PROMPT = "kind"\n',
+        },
+        "app/words.py",
+    ),
+    # Not known: what may change what it reads as its file is imported, or as its eval is started.
+    "a-setting-made-at-the-top": Edit(
+        'import os\n\nos.environ["TONE"] = "kind"\n\n\nasync def v2(case):\n    return os.environ["TONE"]\n',
+        _not_known("ev.py (os)"),
+    ),
+    "a-setting-made-by-what-starts-the-eval": Edit("", _not_known("ev.py (tone)"), STARTED),
+    "put-in-a-table-by-a-call": Edit(
+        'SAID = {}\nSAID.update(v2="kind")\n\n\nasync def v2(case):\n    return SAID["v2"]\n', _not_known("ev.py")
+    ),
+    "put-in-a-table-by-a-decorator": Edit(
+        "SAID = {}\n\n\ndef said(function):\n    SAID[function.__name__] = function()\n    return function\n\n\n@said\n"
+        'def warm():\n    return "kind"\n\n\nasync def v2(case):\n    return SAID["warm"]\n',
+        _not_known("ev.py (warm)"),
+    ),
+    "set-by-a-function-that-is-called": Edit(
+        f'PROMPT = ""\n\n\ndef start():\n    global PROMPT\n    PROMPT = "kind"\n\n\nstart()\n\n\n{ASK}',
+        _not_known("ev.py (start and PROMPT)"),
+    ),
+    # Silent: no edit to it, or none that can reach it.
+    "a-case-added-to-what-starts-the-eval": Edit("", None, STARTED, was='{"id": "b"}', now='{"id": "b"}, {"id": "c"}'),
+    "a-setting-it-does-not-read": Edit(f'import os\n\nPROMPT = "x"\nos.environ["TONE"] = "kind"\n\n\n{ASK}', None),
+    "a-comment": Edit(f'PROMPT = "x"  # kind\n\n\n{ASK}', None),
+    "a-layout": Edit(f'PROMPT = "x"\n\n\n{ASK}', None, was='PROMPT = "x"', now="PROMPT = (\n    'x'\n)"),
+    "the-order-of-two-functions": Edit(
+        f'PROMPT = "x"\n\n\ndef one(): ...\n\n\n{ASK}',
+        None,
+        was=f"def one(): ...\n\n\n{ASK}",
+        now=f"{ASK}\n\ndef one(): ...\n",
+    ),
+    "a-comment-in-a-file-it-imports": Edit(
+        f"from prompts import PROMPT\n\n\n{ASK}", None, {"prompts.py": '# kind\nPROMPT = "x"\n'}, "prompts.py"
+    ),
+    "a-case-added": Edit(f'PROMPT = "x"\n\n\n{ASK}', None, was='{"id": "b"}', now='{"id": "b"}, {"id": "c"}'),
+    "another-functions-text": Edit(f'PROMPT = "x"\n\n\n{ASK}\n\ndef other():\n    return "kind"\n', None),
+    "a-file-another-function-imports": Edit(
+        f"import prompts\n\nPROMPT = 'x'\n\n\n{ASK}\n\ndef other():\n    return prompts.PROMPT\n",
+        None,
+        {"prompts.py": 'PROMPT = "kind"\n'},
+        "prompts.py",
+    ),
+    "an-installed-file": Edit(
+        f"from library import PROMPT\n\n\n{ASK}",
+        None,
+        {"site-packages/library.py": 'PROMPT = "kind"\n'},
+        "site-packages/library.py",
+    ),
+}
+
+
+def _put(folder: Path, files: Mapping[str, str]) -> None:
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text, encoding="utf-8")
+
+
+@pytest.fixture
+def imported(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Callable[[str], ModuleType]]:
+    """Imports a module of ``tmp_path``, and all it imports from there, as a process that has imported none would."""
+    monkeypatch.setattr(sys, "dont_write_bytecode", True)  # an edit in the same second keeps a file's compiled form
+    for folder in (tmp_path / "site-packages", tmp_path):
+        monkeypatch.syspath_prepend(str(folder))
+
+    def forget() -> None:
+        for name, module in [*sys.modules.items()]:
+            if (getattr(module, "__file__", None) or "").startswith(str(tmp_path)):
+                del sys.modules[name]
+
+    def fresh(name: str) -> ModuleType:
+        forget()
+        importlib.invalidate_caches()
+        return importlib.import_module(name)
+
+    yield fresh
+    forget()
+
+
+@pytest.mark.parametrize("edit", EDITS.values(), ids=EDITS)
+async def test_an_edit_is_certain_not_known_or_none_to_a_runner_by_where_it_is(
+    tmp_path: Path, imported: Callable[[str], ModuleType], edit: Edit
 ) -> None:
-    """Each form that was not a literal the reader could trace was left out, unsaid."""
-    # What stands above is edited only for the forms it is all of: another's edit would hide one not noticed.
-    above = BUILDERS.replace("EDIT", "8") if "EDIT" in FORMS[form] else BUILDERS
-    source = f"{above}\n\n{FORMS[form]}\n"
-    if not named:
-        # No name of the module holds the runner itself, as where the eval's own call builds it.
-        source = (
-            source.replace("\nv2 = ", "\nARMS = {}\nARMS['v2'] = ")
-            + "\n\ndef __getattr__(name):\n    return ARMS[name]\n"
+    store = InMemoryDocumentStore()
+
+    async def said(files: Mapping[str, str]) -> CodeSince | None:
+        _put(tmp_path, files)
+        result = await imported("ev").ev.run(store=store, scope="s")
+        assert isinstance(result, Result)
+        return result.code_since
+
+    files = edit.files()
+    assert await said(files) is None and await said(files) is None, "nothing was edited"
+    assert edit.was in files[edit.file]
+    found = await said({**files, edit.file: files[edit.file].replace(edit.was, edit.now)})
+    if edit.says is None:
+        assert found is None
+    else:
+        assert found is not None and found.said.startswith(edit.says)
+        assert found.state == ("not_known" if edit.says.startswith("Not known") else "changed")
+
+
+def test_a_program_nobody_edited_reads_as_it_did_whatever_its_process_did_before(tmp_path: Path) -> None:
+    """A model made when first asked for, and another eval that calls the same factory, each read as an edit."""
+    arms = (
+        'from agent import make\nfrom threetears.evals import Eval\n\n\ndef right(case, out) -> bool:\n    return out == "yes"\n'
+        '\n\nev = Eval([{{"id": "a"}}, {{"id": "b"}}], {arms}, right, k=1, name="{name}", question="Is v2 better?")\n'
+    )
+    _put(
+        tmp_path,
+        {
+            "agent.py": "_MODEL = None\n\n\ndef model():\n    global _MODEL\n    _MODEL = _MODEL or object()\n    return _MODEL"
+            "\n\n\ndef make(prompt):\n    async def run(case):\n        return model() and prompt\n\n    return run\n",
+            "ev.py": arms.format(name="edits", arms='{"v1": make("no"), "v2": make("yes")}'),
+            "other.py": arms.format(name="other", arms='{"v1": make("yes"), "v2": make("no")}'),
+            "drive.py": "import asyncio\nimport sys\n\nfrom importlib import import_module\n\nfor name in sys.argv[1:]:\n"
+            '    result = asyncio.run(import_module(name).ev.run(store="kept.db", scope="s"))\n'
+            '    print(name, any(each.startswith("Continues") for each in result.disclosures), result.code_since)\n',
+        },
+    )
+
+    def process(*evals: str) -> list[str]:
+        ran = subprocess.run(
+            [sys.executable, "drive.py", *evals], cwd=tmp_path, capture_output=True, text=True, check=True, timeout=300
         )
-    one = _pieces(tmp_path, "one", source, "8")
-    assert _pieces(tmp_path, "same", source, "8") == one and not pieces_unread(one, one), "nothing was edited"
-    assert pieces_moved(one, _pieces(tmp_path, "edited", source, "9"))
+        return ran.stdout.splitlines()
+
+    assert process("ev", "ev") == ["ev False None", "ev True None"]
+    ran_again = ["ev True None", "other True None", "ev True None"]
+    assert process("other", "ev", "other", "ev") == ["other False None", *ran_again]
 
 
-HOME = """
-import functools
-
-
-def wrapped(call):
-    @functools.wraps(call)
-    def inner(*args):
-        return call(*args)
-
-    return inner
-
-
-def build(prompt):
-    async def ask(case):
-        return prompt
-
-    return ask
-
-
-OTHER = build(str(1))
-"""
-
-
-@pytest.mark.parametrize(
-    ("taken", "build"),
-    [
-        ("from shop.home import build", "build"),
-        ("from shop.home import *", "build"),
-        ("from shop import home", "home.build"),
-        ("import shop.home", "shop.home.build"),
-        ("import shop.home as there", "there.build"),
-        ("from shop.home import made", "made"),
-    ],
-)
-def test_a_runner_built_by_another_modules_function_is_read_however_that_was_imported(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, taken: str, build: str
+def test_a_checkout_in_another_folder_is_no_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, imported: Callable[[str], ModuleType]
 ) -> None:
-    """Else the other call the function's own file makes was taken for the one that built it, and no edit was said."""
-    (tmp_path / "shop").mkdir()
-    (tmp_path / "shop" / "__init__.py").write_text("", encoding="utf-8")
-    home = f"{HOME}\n\n@wrapped\ndef made(prompt):\n    async def ask(case):\n        return prompt\n\n    return ask\n"
-    (tmp_path / "shop" / "home.py").write_text(home, encoding="utf-8")
-    monkeypatch.syspath_prepend(str(tmp_path))
-    read: list[dict[str, str]] = []
-    for said in ("a", "a", "b"):
-        name = f"arms_{len(read)}"
-        (tmp_path / f"{name}.py").write_text(f'{taken}\n\nARMS = [{build}("{said}")]\n', encoding="utf-8")
-        read.append(record_of(importlib.import_module(name).ARMS[0])["code"])
-        # Taken out for good: monkeypatch would put it back, and the next form would be given this one's module.
-        del sys.modules[name]
-    del sys.modules["shop.home"], sys.modules["shop"]
-    assert [(pieces_moved(read[0], each), pieces_unread(read[0], each)) for each in read] == [
-        ([], []),
-        ([], []),
-        (["prompt"], []),
-    ]
+    files = EDITS["imported-by-what-it-imports"].files()
+    _put(tmp_path, {**files, "built.py": f"from app import agent\n\n\n{MAKE}\n\nv2 = make(agent.say())\n"})
+
+    def read(folder: Path) -> dict[str, Any]:
+        return {name: _code(imported(name).v2, str(folder / f"{name}.py")) for name in ("ev", "built")}
+
+    here = read(tmp_path)
+    (tmp_path / "elsewhere").mkdir()
+    for each in ("app", "ev.py", "built.py"):
+        shutil.move(tmp_path / each, tmp_path / "elsewhere" / each)
+    monkeypatch.syspath_prepend(str(tmp_path / "elsewhere"))
+    assert read(tmp_path / "elsewhere") == here
+    assert "app/words.py" in here["ev"]["files"] and str(tmp_path) not in json.dumps(here)
 
 
 def _steps(work: Callable[[], object]) -> int:
@@ -1065,195 +1101,47 @@ def _steps(work: Callable[[], object]) -> int:
     return taken
 
 
-VALUES_HELD = 400
+def test_reading_a_prompt_costs_in_proportion_to_its_length(tmp_path: Path) -> None:
+    """A prompt of two hundred lines, an f-string each, was read for minutes, and the run never began."""
+
+    def cost(lines: int) -> int:
+        prompt = "\n".join(f'    f"Rule {n}: be {{TONE}} and {{TONE}}.\\n"' for n in range(lines))
+        source = f'TONE = "kind"\n\n\n{MAKE}\n\nv2 = make(\n{prompt}\n)\n'
+        built = _written(tmp_path, "long", source).v2
+        return _steps(lambda: _code(built, str(tmp_path / "long.py")))
+
+    assert cost(400) < 5 * cost(100)
 
 
-def _loaded(monkeypatch: pytest.MonkeyPatch, folder: Path, name: str, source: str) -> ModuleType:
-    module = _written(folder, name, source)
-    monkeypatch.setitem(sys.modules, name, module)
-    return module
-
-
-def test_reading_a_runs_code_costs_a_look_at_the_callers_own_modules_and_none_at_a_librarys(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_an_unchanged_file_is_read_through_once_a_process_and_an_edit_always_is(
+    tmp_path: Path, imported: Callable[[str], ModuleType]
 ) -> None:
-    """Every value of every module loaded was looked at for each parameter followed, which cost a run seconds."""
-    arms = "\n".join(f'    "v{n}": build(f"{n} {{N}}"),' for n in range(12))
-    module = _loaded(monkeypatch, tmp_path, "an_eval", f"{BUILDERS}\n\nARMS = {{\n{arms}\n}}\n")
-    values = "\n".join(f"def of_{n}(): ..." for n in range(VALUES_HELD))
-
-    async def judged(arms: Mapping[str, Any]) -> None:
-        await _run(InMemoryDocumentStore(), dict(arms))
-
-    def run(count: int) -> int:
-        """The steps of one whole run of ``count`` arms."""
-        return _steps(lambda: asyncio.run(judged(dict([*module.ARMS.items()][:count]))))
-
-    run(12)
-    two, twelve = run(2), run(12)
-
-    installed = tmp_path / "site-packages"
-    installed.mkdir()
-    for n in range(20):
-        _loaded(monkeypatch, installed, f"a_library_{n}", values)
-    assert run(2) - two < 20 * 40, "what a library's modules hold was looked at"
-
-    _loaded(monkeypatch, tmp_path, "of_the_callers", values)
-    # One look, at four lines or so a value, whatever number of functions a run reads.
-    looked = run(2) - two
-    assert VALUES_HELD < looked < 12 * VALUES_HELD
-    assert run(12) - twelve < looked + VALUES_HELD, "the caller's modules were looked through again for another arm"
-
-
-def test_a_file_is_parsed_again_only_where_its_text_changed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """An edit is read whatever the file's size and date say, as an editor or a checkout can leave both as they were."""
-    module = _loaded(monkeypatch, tmp_path, "kept", f'{BUILDERS}\n\nv2 = build(f"8 {{N}}")\n')
-    path = tmp_path / "kept.py"
-    parsed: list[object] = []
-    parse = ast.parse
+    table = "\n".join(f'    "{n}": ["a", "b", "c"],' for n in range(400))
+    files = {f"words_{n}.py": f'SAID = "kind"\nTABLE = {{\n{table}\n}}\n' for n in range(10)}
+    above = "\n".join(f"import words_{n}" for n in range(10))
+    _put(tmp_path, {**files, "arms.py": f'{above}\n\n\n{MAKE}\n\nv2, v3 = make("x"), make("y")\n'})
+    module, written_in = imported("arms"), str(tmp_path / "arms.py")
+    first = _steps(lambda: _code(module.v2, written_in))
+    assert _steps(lambda: _code(module.v3, written_in)) < first / 5
 
-    def counted(source: Any, *args: Any, **kwargs: Any) -> Any:
-        parsed.append(source)
-        return parse(source, *args, **kwargs)
-
-    monkeypatch.setattr(ast, "parse", counted)
-    then = record_of(module.v2)["code"]
-    assert len(parsed) == 1
-    assert record_of(module.v2)["code"] == then and len(parsed) == 1
-
+    then, path = _code(module.v2, written_in), tmp_path / "words_3.py"
     was = path.stat()
-    path.write_text(path.read_text(encoding="utf-8").replace('f"8 ', 'f"9 '), encoding="utf-8")
+    path.write_text(files["words_3.py"].replace("kind", "curt"), encoding="utf-8")
     os.utime(path, ns=(was.st_atime_ns, was.st_mtime_ns))
     assert path.stat().st_size == was.st_size and path.stat().st_mtime_ns == was.st_mtime_ns
-    assert pieces_moved(then, record_of(module.v2)["code"]) == ["prompt"] and len(parsed) == 2
+    assert moved(then["files"], _code(module.v2, written_in)["files"]) == ["words_3.py"]
 
 
-def test_reading_a_runners_code_wakes_nothing_lazy(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """A library's stand-in loads what it stands for when asked for any attribute, ``isinstance`` asking for its class."""
-    woken: list[str] = []
-
-    class Lazy:
-        def __getattribute__(self, name: str) -> Any:
-            woken.append(name)
-            raise ImportError(name)
-
-    class LazyModule(ModuleType):
-        def __getattribute__(self, name: str) -> Any:
-            woken.append(name)
-            raise ImportError(name)
-
-    source = f"""{BUILDERS}
-
-
-def over(client, prompt):
-    async def ask(case):
-        return client, prompt, LIBRARY, CLIENT
-
-    return ask
-
-
-LIBRARY, CLIENT = None, None
-ARMS = []
-
-
-def fill():
-    ARMS.extend([over(CLIENT, f"q {{N}}"), Bot(CLIENT), functools.partial(base, CLIENT), CLIENT])
-"""
-    module = _loaded(monkeypatch, tmp_path, "holds_lazy", source)
-    vars(module).update(LIBRARY=LazyModule("a_lazy_library"), CLIENT=Lazy())
-    monkeypatch.setitem(sys.modules, "a_lazy_library", vars(module)["LIBRARY"])
-    module.fill()
-    assert all(record_of(arm)["code"] for arm in module.ARMS)
-    assert woken == []
-
-
-async def test_an_edited_text_of_another_module_is_noticed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.syspath_prepend(str(tmp_path))
-    source = (
-        f"{BUILDERS}\n\nimport words_VERSION as words\nfrom words_VERSION import SAID\n\nv2 = pick(SAID, words.TOLD)\n"
-    )
-    read = []
-    for version, (said, told) in enumerate([("a", "b"), ("a", "b"), ("c", "b"), ("a", "c")]):
-        (tmp_path / f"words_{version}.py").write_text(f'SAID = "{said}"\nTOLD = "{told}"\n', encoding="utf-8")
-        named = source.replace("words_VERSION", f"words_{version}")
-        read.append(record_of(_written(tmp_path, f"uses_{version}", named).v2)["code"])
-        monkeypatch.delitem(sys.modules, f"words_{version}")
-    # ``first`` is given to ``pick`` and used by nothing the runner says, so only what it does say is a piece of it.
-    assert [pieces_moved(read[0], each) for each in read[1:]] == [[], [], ["TOLD"]]
-
-
-RUN_TIME = """
-API_KEY = os.environ["HELD_KEY"]
-HERE = str(Path(__file__).parent)
-STARTED = datetime.now().isoformat()
-SOMETHING = object()
-
-ARMS = {
-    "closure": build(f"Answer {API_KEY} {STARTED} {id(SOMETHING)} {SOMETHING} {HERE}"),
-    "partial": functools.partial(base, "Answer {} {}".format(API_KEY, id(SOMETHING))),
-    "object": Bot(STARTED + HERE, n=id(SOMETHING)),
-    "literal": build(prompt="sk-a-key-written-here"),
-}
-"""
-
-
-@pytest.mark.parametrize("arm", ["closure", "partial", "object", "literal"])
-def test_what_a_runner_was_built_with_as_the_program_ran_is_no_edit_and_is_not_recorded(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, arm: str
-) -> None:
-    source = f"import os\nfrom datetime import datetime\nfrom pathlib import Path\n{BUILDERS}\n{RUN_TIME}"
-    read = []
-    for key in ("one", "two"):
-        monkeypatch.setenv("HELD_KEY", key)
-        (tmp_path / key).mkdir()
-        module = _written(tmp_path / key, f"held_{key}", source)
-        read.append(record_of(module.ARMS[arm]))
-        said = json.dumps(read[-1])
-        for value in (module.API_KEY, module.STARTED, module.HERE, str(id(module.SOMETHING)), "sk-a-key-written-here"):
-            assert value not in said and canonical_digest(value)[:16] not in said
-            assert canonical_digest(repr(value))[:16] not in said
-    assert read[0] == read[1] and not pieces_unread(read[0]["code"], read[1]["code"])
-
-
-#: What builds a runner where nothing written shows what it was built with.
-OUT_OF_SIGHT = {
-    "no-call-to-be-found": ("LISTED = []\nexec('LISTED.append(build(\"q\"))')\nv2 = LISTED[0]", "prompt"),
-    "an-argument-nothing-here-gives": ("def arms(tone):\n    return build(tone)\n\n\nBUILD = arms", "tone"),
-    "an-attribute-set-from-outside": ('v2 = Bot("q")\nvars(v2)["sent"] = "x"', "sent"),
-}
-
-
-def test_a_runner_is_told_from_another_one_factory_built(tmp_path: Path) -> None:
-    """An edit to another arm's prompt, or to another eval's, is none to this one's."""
-    source = f"""{BUILDERS}
-import os
-
-ARMS = {{
-    "v1": build(f"one {{os.environ.get('NOT_SET')}}"),
-    "v2": build(f"two {{os.environ.get('NOT_SET')}}"),
-    "v3": build("three"),
-    "v4": build("four"),
-}}
-"""
-    then = _written(tmp_path, "then", source).ARMS
-    now = _written(tmp_path, "now", source.replace('f"two', 'f"2').replace("four", "4")).ARMS
-    moved = {arm: pieces_moved(record_of(then[arm])["code"], record_of(now[arm])["code"]) for arm in then}
-    assert moved == {"v1": [], "v2": ["prompt"], "v3": [], "v4": ["prompt"]}
-
-
-@pytest.mark.parametrize("form", OUT_OF_SIGHT)
-async def test_what_a_runner_was_built_with_out_of_sight_is_said_not_to_be_known(tmp_path: Path, form: str) -> None:
-    written, piece = OUT_OF_SIGHT[form]
-    module = _written(tmp_path, "away", f"{BUILDERS}\n\n{written}\n")
-    runner = module.v2 if hasattr(module, "v2") else module.BUILD(*["q"])
-    store = InMemoryDocumentStore()
-    await _run(store, {"v1": steady, "v2": runner})
-    again = await _run(store, {"v1": steady, "v2": runner})
-    assert again.code_since is not None and again.code_since.state == "not_known"
-    assert again.code_since.said.startswith(
-        f"Whether the code of v2 ({piece}) changed since these cases ran is not known"
-    )
-    assert f"  not known: {again.code_since.said}" in again.gate().render()
+def test_a_process_that_read_many_files_reads_an_unedited_one_as_it_did(tmp_path: Path) -> None:
+    """What was kept of a file was let go of in parts, and a function read again no longer knew its own definition."""
+    source = 'SAID = {}\nSAID.update(a="x")\n\n\ndef v2(case):\n    return v2 and SAID\n'
+    v2, written_in = _written(tmp_path, "mine", source).v2, str(tmp_path / "mine.py")
+    then = _code(v2, written_in)
+    for n in range(40):
+        (tmp_path / f"arms_{n}.py").write_text(f"N = {n}\n", encoding="utf-8")
+        _code(_written(tmp_path, f"agent_{n}", f"N = {n}\n{MAKE}").make("x"), str(tmp_path / f"arms_{n}.py"))
+    assert _code(v2, written_in) == then
 
 
 async def test_an_edit_to_an_agent_on_a_world_or_to_the_worlds_state_is_noticed(tmp_path: Path) -> None:
@@ -1286,8 +1174,8 @@ v2 = World(Room, tools=[switch])(agent)
 
     async def said(now: str) -> str | None:
         store = InMemoryDocumentStore()
-        for name, text in (("before", source), ("after", now)):
-            module = _written(tmp_path, name, text)
+        for text in (source, now):
+            module = _written(tmp_path, "mine", text)
             result = await _run(store, {"v1": module.v2, "v2": module.v2}, seen, seeded)
         return result.changed_since
 

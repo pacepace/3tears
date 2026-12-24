@@ -100,16 +100,16 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - A stored report naming an arm its input no longer holds draws its first screen, where it raised a `KeyError`.
 - Over several aspects, `cost.gap.….per_1k` and `.multiple` read from the least to the most, and a price names the aspect
   it is read on (#1126).
-- **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is known
-  to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name. Where
-  that was not recorded, the verdicts decide and the gate prints `not known:`.
+- **A build gate never passes on results about code that has changed since.** Where a runner's or a grader's code is
+  known to have changed after cases the result reads ran, every gate fails (exit 4) and says to run it under a new name.
+  Where that is only not known, the verdicts decide and the gate says so first, naming the file that was edited.
 - A tool or grader added or removed is said as a change; editing, adding or removing a judge's `case_material` starts a new
   comparison, as editing its rubric does.
-- An edit to what a runner was built with is noticed however it is written: an f-string, `.format()`, a joined list, a
-  helper's return, a decorator's argument, a partial's or an object's. So is an edit to a text imported from a module of
-  yours, to an agent on a `World` and to the world's state. Where the package cannot find what a runner was built with, the
-  print, the page and the gate say it is not known, naming the arm. What a program works out as it runs (a key, a date, a
-  path) is never an edit and is never recorded.
+- Whether a runner's or a grader's code changed is read from its files as written. It changed where its definition, or a
+  statement of its own file that it reaches by name, was edited. Where another file of yours that it may depend on was
+  edited, or what an arm was built with (a factory's or an object's argument), the print, the page and the gate say it
+  is not known, naming the file, and the gate is decided by its verdicts. A case added beside a plain function says
+  nothing.
 - A report its last review cleared is stored when the package's own code breaks in the optional revision after it.
 - A second control (`against`) keeps the table of what each version was sent. `gate --help` breaks no outcome at a hyphen.
 - An arm with no graded trial prints no pass rate and no change, where it printed 100%.
