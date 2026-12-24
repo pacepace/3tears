@@ -184,7 +184,9 @@ class TestAChangeRewritesOnlyItsParts:
         """Flips if a change rewrites more than the pack it lands in: a vote in one small state rewrites that state's
         pack, and every other pack and the big state's own part keep their files."""
         small = [_state(n) for n in range(50)]
-        rows = pa.concat_tables([_rows_of(small, 2_600), _rows("BIG", 40_000)])
+        # 51 states' rows made on a thread: the test's setup, never a turn of its loop (0.843 s on brooks-14th-mbp at
+        # host factor 3.15, 2026-12-08: #1445)
+        rows = await asyncio.to_thread(lambda: pa.concat_tables([_rows_of(small, 2_600), _rows("BIG", 40_000)]))
         await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
         before = _parts(store)
         packs = sorted(part for part in before if is_pack(part))
@@ -207,10 +209,10 @@ class TestAChangeRewritesOnlyItsParts:
         """Flips if a pack grows without bound: a packed state given 3 MiB more moves to a part of its own as its
         pack is rewritten, the pack's other states kept in a pack, and no row lost."""
         small = [_state(n) for n in range(20)]
-        rows = _rows_of(small, 1_000)
+        rows = await asyncio.to_thread(_rows_of, small, 1_000)
         await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
         assert all(is_pack(part) for part in _parts(store))
-        grown = _rows(_state(5), 120_000, start=1_000)
+        grown = await asyncio.to_thread(_rows, _state(5), 120_000, start=1_000)
         assert grown.nbytes >= PACK_TARGET_BYTES + TEST_PACK_BELOW_BYTES
         await backend.apply([ChangePage(ROWS, "results", grown)])
         parts = _parts(store)
