@@ -346,9 +346,7 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, p
         level=level,
         intervals="each arm's intervals" if per_arm else "the intervals",
         planned=unkept.planned,
-        clause=clause.format(
-            readings=named, taken=f"at least {unkept.taken}" if unkept.at_least else unkept.taken
-        ),
+        clause=clause.format(readings=named, taken=f"at least {unkept.taken}" if unkept.at_least else unkept.taken),
     )
 
 
@@ -389,7 +387,9 @@ def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
     :return: Its looks, or None.
     """
     named = {family.aspect for family in report_input.contrast_families if family.aspect is not None}
-    reads = [read for read in report_input.aspects if (read.id == aspect if aspect is not None else read.id not in named)]
+    reads = [
+        read for read in report_input.aspects if (read.id == aspect if aspect is not None else read.id not in named)
+    ]
     # A contrast naming no aspect, beside families that name every one, may be read on any of them.
     held = [read.looks for read in (reads if aspect is not None else reads or report_input.aspects) if read.looks]
     return next((looks for looks in held if plan_unshown(looks) is not None), held[0] if held else None)

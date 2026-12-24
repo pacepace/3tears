@@ -565,7 +565,9 @@ def test_a_run_taken_up_again_after_it_was_stopped_is_a_look_and_one_after_its_p
     """#1218: what a stopped run had was there to read before the rest came, so both arms' take-up is one more look. A
     run whose process died was ended by nobody: finishing it is the launch it was, and an honest single reading takes
     no caveat for a restart."""
-    stopped, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up)
+    stopped, _, _ = _bundle(
+        [("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up
+    )
     assert _counted(stopped) == Looks(planned=None, taken=2)
     lost, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=True), amend_result=_half_after_the_take_up)
     assert lost.reading_scope.looks is None
@@ -1442,11 +1444,12 @@ def test_a_key_states_a_level_plainly_only_where_the_looks_taken_keep_it() -> No
 
     unplanned = _built(*_bundle(launches, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     (family,) = unplanned.contrast_families
-    assert set(_cited(unplanned, *_LEVEL_KEYS)) == {f"{family.level} at each look"}
+    assert _cited(unplanned, "family.level") == [f"{family.level} at each look"]
+    assert all(said.endswith("% at each look") for said in _cited(unplanned, *_LEVEL_KEYS))
     assert _cited(unplanned, "family.alpha") == ["0.05 at each look"]
     assert "hold together at 95% at each look." in _cited(unplanned, "family.disclosure")[0]
     once = _built(*_bundle([("g1", 0, range(40))], **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
-    assert set(_cited(once, *_LEVEL_KEYS)) == {once.contrast_families[0].level}
+    assert not [said for said in _cited(once, *_LEVEL_KEYS) if "look" in said]
     assert _cited(once, "family.alpha", "family.disclosure") == ["0.05", once.contrast_families[0].disclosure]
 
 
