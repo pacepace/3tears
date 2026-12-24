@@ -140,7 +140,10 @@ class CauseWords:
     short: str = ""
 
 
-#: Why a trial was lost to the test setup, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
+#: What a trial lost to ``pass_unread`` is short of, before the trials it says it of.
+_UNREAD_ON: Final = "none of the checks a pass is made of here was read on"
+
+#: Why a trial was lost, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
 #: ``truncated``'s words and remedy name the cap the judge was sent, filled in by :func:`loss_words`.
 LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
     "infra": CauseWords(
@@ -186,6 +189,14 @@ LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
         words="the judge's reply was truncated at its output cap ({cap})",
         remedy="raise the judge's max_tokens ({sent}), then rerun {every}",
         short="judge truncated",
+    ),
+    "pass_unread": CauseWords(
+        words=f"{_UNREAD_ON} it",
+        remedy=(
+            "make the test record a check the pass is made of on every trial, or declare a pass made of checks it does"
+            " record, then rerun {every}"
+        ),
+        short="pass not read",
     ),
 }
 
@@ -653,7 +664,8 @@ def ungraded_sentences(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], case_name: Callable[[str], str]
 ) -> str:
     """For each arm of a comparison with trials nothing graded, that its figures are over its graded trials and how
-    many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), then which and why
+    many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), or that it has none, then
+    which and why
     (:func:`ungraded_sentence`); empty where every trial was graded. Every comparison's verdict line and a page's lead
     on a compared aspect say it through this.
 
@@ -665,11 +677,13 @@ def ungraded_sentences(
     said = ""
     for board in bundle.scoreboard:
         count = pass_count(bundle, board)
-        if count.ungraded and count.graded:
+        if count.ungraded:
             lost = count.ungraded
             said += (
                 f" {arm(board.variant_key)}'s figures are over its graded trials: {lost} of {count.ran} "
                 f"{'was' if lost == 1 else 'were'} not graded."
+                if count.graded
+                else f" {arm(board.variant_key)} has no graded trial."
             )
             said += ungraded_sentence(count, case_name, arm=arm(board.variant_key))
     return said
@@ -1305,6 +1319,8 @@ def _one_arm(bundle: AnalysisContextBundle, board: ArmScoreboard, arm: Callable[
     (``graded`` False), how many it ran and that no grader says pass or fail, with no pass count, which would count
     trials nothing judged: its readings carry what was measured."""
     if not board.usable:
+        if set(board.lost) == {"pass_unread"}:
+            return f"{arm(board.variant_key)} ran {board.ran} trials, and {_UNREAD_ON} any of them"
         return f"{arm(board.variant_key)} ran {board.ran} trials, all lost to the test setup"
     count = pass_count(bundle, board)
     if count.none_answered:
@@ -1506,6 +1522,7 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
     # Said once: in the lead when no arm measured anything, else on each arm that measured nothing.
     every_arm = all(nothing(board) for board in boards)
     parts = []
+    causes: set[str] = set()
     remedies: list[str] = []
     for board in named:
         lost = sum(board.lost.values())
@@ -1518,7 +1535,11 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
         )
         most = "all" if board.lost[cause] == lost else "most"
         alone = " Its run failed before it measured a trial." if nothing(board) and not every_arm else ""
-        parts.append(f"{arm(board.variant_key)} lost {lost} of {board.ran} trials, {most} because {said.words}.{alone}")
+        short = "has no pass or fail on" if cause == "pass_unread" else "lost"
+        parts.append(
+            f"{arm(board.variant_key)} {short} {lost} of {board.ran} trials, {most} because {said.words}.{alone}"
+        )
+        causes.add(cause)
         if said.remedy not in remedies:
             remedies.append(said.remedy)
     apart = (
@@ -1527,6 +1548,8 @@ def _setup_gate(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> str
         else ["The arms lost different shares of their trials, so their losses differ too much to compare them."]
     )
     lead = "The test setup failed: it measured the setup instead of the models"
+    if causes == {"pass_unread"}:
+        lead = "Too few trials have a pass or fail to compare the arms on"
     if every_arm:
         lead = "The test setup failed or the provider declined every call, so every trial was lost"
     return " ".join([f"{lead}.", *parts, *apart, f"Fix: {'; '.join(remedies)}."])

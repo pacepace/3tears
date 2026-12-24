@@ -13,7 +13,8 @@ from types import MappingProxyType
 from typing import Final
 
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure
-from threetears.evals.analysis.report.keys.reads import _the_page_s_cost
+from threetears.evals.analysis.report.cost_unit import MoneySet
+from threetears.evals.analysis.report.keys.reads import _the_page_s_cost, cost_set
 from threetears.evals.analysis.report.keys.settle import _ON_ASPECT, _family_of
 from threetears.evals.analysis.report.keys.vocabulary import (
     _Family,
@@ -105,6 +106,25 @@ def set_rate_tools(report_input: ReportInput, aspect: str, arm: str) -> tuple[st
     return priced_at_set_rate(row.pricing.sources, row.pricing.tool_providers)
 
 
+def cost_source_set(report_input: ReportInput) -> MoneySet:
+    """What every surface of the cost sources scales their dollars with
+    (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`): the page's cost, which they add up to, so a
+    source is drawn per the count its whole is, with every source's dollars and change beside it.
+
+    :param report_input: The report input.
+    :return: The set, per reply.
+    """
+    cost = cost_set(report_input).times(1 / 1000)
+    parts = [
+        getattr(split, source)
+        for arms in report_input.cost_sources.values()
+        for split in arms.values()
+        for source in COST_SOURCE_NAMES
+    ]
+    said = [float(one) for part in parts for one in (part.usd, part.change) if one is not None]
+    return MoneySet(cost.amounts or tuple(said), (*cost.beside, *said))
+
+
 def set_rate_said(report_input: ReportInput, aspect: str, arm: str) -> str | None:
     """What an analyst is told beside an arm's cost whose paid tools were priced at a rate the team set.
 
@@ -172,7 +192,15 @@ COST_SOURCE_FAMILY: Final[_Family] = _family_of(
     derived_statistics=(*(f"{source}.gap_share" for source in COST_SOURCE_NAMES), _TIMES_WITHOUT),
     # A source's dollars are a part of the page's cost, held under its measure as the results table holds them.
     ledger_as=_the_page_s_cost(*COST_SOURCE_NAMES),
+    scaled_with=lambda ri, _values: cost_source_set(ri),
     example="aspects.answers.cost_source.fast.v2.tools.gap_share",
 )
 
-__all__ = ["COST_SOURCE_FAMILY", "COST_SOURCE_NAMES", "cost_source_keys", "set_rate_said", "set_rate_tools"]
+__all__ = [
+    "COST_SOURCE_FAMILY",
+    "COST_SOURCE_NAMES",
+    "cost_source_keys",
+    "cost_source_set",
+    "set_rate_said",
+    "set_rate_tools",
+]

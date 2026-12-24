@@ -76,21 +76,20 @@ from threetears.evals.analysis.report.keys.prices import (
     _aspect_unanswered,
     _aspect_unanswered_arms,
     _cost_gap,
-    _cost_gap_compares,
+    _cost_gap_scaled_with,
     _cost_gap_seconds,
     _cost_per_month,
     _frontier_count,
     _gain_arms,
     _gain_axes,
-    _gap_compares,
-    _means_of,
+    _gap_scaled_with,
     _overall_interval,
     _pooled,
     _pooled_arms,
     _pooled_keys,
     _price,
     _slice_arms,
-    _slice_compares,
+    _slice_scaled_with,
     _slice_price,
     _slice_seconds,
     _steps_count,
@@ -101,6 +100,8 @@ from threetears.evals.analysis.report.keys.prices import (
     _unspread_keys,
 )
 from threetears.evals.analysis.report.keys.reads import (
+    cost_set,
+    money_set,
     _ARM_FIELDS,
     _ASPECT_FIELDS,
     _A_REPLY_COST,
@@ -274,7 +275,7 @@ _FAMILIES: tuple[_Family, ...] = (
         "test's, which gates and margins are read on); "
         "`aa_delta` and `aa_luck` are how far two copies of one arm read apart on it, where one was run twice",
         resolve=_contrast,
-        compares=lambda ri, values: _means_of(ri, values[1]),
+        scaled_with=lambda ri, values: money_set(ri, values[1]),
     ),
     _family_of(
         _Word("judged"),
@@ -446,7 +447,7 @@ _FAMILIES: tuple[_Family, ...] = (
         what="where the campaign names no control and marks no reference arm, one arm against another on one aspect: "
         "`<to>` minus `<from>`, untested, as contrasts_list lists the pairs",
         resolve=_pair_contrast,
-        compares=lambda ri, values: _means_of(ri, values[3]),
+        scaled_with=lambda ri, values: money_set(ri, values[3]),
     ),
     _family_of(
         *_ON_ASPECT,
@@ -459,7 +460,7 @@ _FAMILIES: tuple[_Family, ...] = (
         "against its reference arm, untested",
         resolve=_aspect_contrast,
         example="aspects.answers.contrast.fast.v2.tone.kept.delta|pts",
-        compares=lambda ri, values: _means_of(ri, values[2]),
+        scaled_with=lambda ri, values: money_set(ri, values[2]),
     ),
     _family_of(
         *_ON_ASPECT,
@@ -754,7 +755,7 @@ _FAMILIES: tuple[_Family, ...] = (
         derived=True,
         derived_note=_PRICE_NOTE,
         example="price.base.fast.v2.latency_ms.monthly_per_point",
-        compares=lambda ri, values: _gap_compares(ri, costs_per_thousand(ri).values(), values[-1]),
+        scaled_with=lambda ri, values: _gap_scaled_with(cost_set(ri), values[-1]),
     ),
     _family_of(
         _Word("task"),
@@ -770,7 +771,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("task"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("task"),
+        scaled_with=_slice_scaled_with("task"),
     ),
     _family_of(
         *_STRATUM,
@@ -783,7 +784,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("strata"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("strata"),
+        scaled_with=_slice_scaled_with("strata"),
     ),
     _family_of(
         _Word("cells"),
@@ -797,7 +798,7 @@ _FAMILIES: tuple[_Family, ...] = (
         resolve=_slice_price("cells"),
         derived=True,
         derived_note=_PRICE_NOTE,
-        compares=_slice_compares("cells"),
+        scaled_with=_slice_scaled_with("cells"),
     ),
     _family_of(
         _Word("pooled"),
@@ -1036,7 +1037,7 @@ _FAMILIES: tuple[_Family, ...] = (
         derived=True,
         ledger_as=_the_page_s_cost_change,
         example="cost.gap.fast.v2.base.multiple",
-        compares=_cost_gap_compares,
+        scaled_with=_cost_gap_scaled_with,
     ),
     _family_of(
         _Word("cost.unreported"),

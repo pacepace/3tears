@@ -385,8 +385,10 @@ def cost_contrast(report_input: ReportInput, first: str, second: str, *, aspect:
 def printed_change(report_input: ReportInput, contrast: Contrast) -> float | None:
     """The change a surface prints for a contrast: the difference of the two levels the page prints for its arms, so a
     reader who subtracts one from the other gets it. That is the contrast's own delta, over the cases both arms ran,
-    wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no other; else the
-    difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
+    wherever those levels are printed (:func:`contrast_levels`), and wherever the input holds no figure of an arm's own;
+    else the difference of the arms' own figures, which can part from the delta by a few trials that returned nothing.
+    So it is too where the contrast states no level of its own (an input frozen before it held one), whichever way the
+    two figures differ: the page prints them alone, so no other gap is one a reader can find.
 
     :param report_input: The report input.
     :param contrast: The contrast.
@@ -395,12 +397,14 @@ def printed_change(report_input: ReportInput, contrast: Contrast) -> float | Non
     if contrast.delta is None:
         return None
     delta, control = float(contrast.delta), read_against(report_input, contrast)
-    if control is None or contrast.baseline is None or contrast_levels(report_input, contrast) is not None:
+    if control is None or contrast_levels(report_input, contrast) is not None:
         return delta
     base, own = (_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm))
-    if base is None or own is None or own[0] == base[0]:
+    if base is None or own is None:
         return delta
     apart = own[0] - base[0]
+    if apart == 0 and contrast.baseline is not None:
+        return delta
     return delta if abs(apart - delta) <= 1e-9 * max(abs(own[0]), abs(base[0])) else apart
 
 

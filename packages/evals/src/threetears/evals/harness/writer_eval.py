@@ -165,8 +165,7 @@ from threetears.evals.analysis.report.blocks import (
     Verdict,
     table_row,
 )
-from threetears.evals.analysis.bundle.surface import bundle_decision_surface
-from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, report_rulers
+from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.printed import PreferenceShares
 from threetears.evals.analysis.report.number_forms.sets import EVEN_SHARE
@@ -728,7 +727,7 @@ class WriterResult:
         aspects = PageForms.of_aspects(bundles, self.page.readings)
         on_page: dict[str, tuple[PageForms, MeasureRuler, ContrastPlaces]] = {}
         for bundle in bundles:
-            rulers = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog)
+            rulers = bundle_rulers(bundle)
             for family in bundle.multiple_comparisons.families:
                 for comparison in family.comparisons:
                     places = aspects[bundle.aspect].contrast_places(comparison.name, comparison.reading)

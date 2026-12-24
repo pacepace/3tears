@@ -236,11 +236,11 @@ def test_per_reply_cost_reads_per_1000_replies_and_totals_read_plain_dollars(
         heads = {column.key: column.header for column in block.columns}
         for row in block.rows:
             for key, cell in row.items():
-                # A money measure's cell in a scorecard table reads per 1,000 replies, as its header says, or in one
+                # A money measure's cell in a scorecard table reads per 1,000 replies, or per 1,000,000 of a cheap model's, as its header says, or in one
                 # arm's turned matrix, as its row's measure says.
                 if cell.is_number and cell.unit == "usd" and block.name == "scorecard":
                     named = row["measure"].text if "measure" in row else heads[key]
-                    assert named.endswith(", per 1,000 replies"), named
+                    assert re.search(r", per 1,000(,000)? replies$", named), named
     markdown = campaign_report_markdown(rung.page)
     (test_cost,) = [line for line in markdown.splitlines() if line.startswith("| Test cost |")]
     for found in _MONEY.finditer(test_cost):

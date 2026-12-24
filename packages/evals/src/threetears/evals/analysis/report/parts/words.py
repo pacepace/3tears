@@ -138,6 +138,7 @@ __all__ = [
     "LUCK_WITHHELD_NOTE",
     "NO_RANGE_NOTE",
     "explains_strict_intervals",
+    "cases_counted",
     "change_words",
     "luck_status",
     "reading_words",
@@ -170,7 +171,7 @@ __all__ = [
 NOT_RUN = "not run"
 
 #: Beside figures read over the cases both arms ran, in place of the arms' own.
-SHARED_CASES = "over the {cases} cases both ran"
+SHARED_CASES = "over the {cases} both ran"
 
 #: The same as a change chart's caption, where its rows' levels differ, so its zero line can state none.
 SHARED_CHANGES_NOTE = "Each change is over the cases both arms ran."
@@ -204,7 +205,7 @@ ALL_PRICED_TEMPLATE = "all {calls} calls priced"
 AT_LEAST_COUNT_TEMPLATE = "at least {count}"
 
 #: Code's line under a chart whose money is drawn per more of what it counts than its figures state: money per reply
-#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where one is under a cent (#993).
+#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where cents say too little of one (#993).
 MONEY_DRAWN_NOTE = "{name}, in dollars."
 
 #: The same as a chart's unit, where everything it draws is in one: printed once in its head.
@@ -541,6 +542,18 @@ STATISTIC_NOTE = "Each bar is the arm's {statistic}."
 #: GENERATOR §3: which way a change with no luck figure reads, by the direction of the change, never by the margin. An
 #: interval across zero is undecided, which the chart's caption says no luck figure is held for (:data:`NO_LUCK_NOTE`).
 _CHANGE_WORDS: dict[str, str] = {"worse": "worse", "better": "better", "": UNDECIDED}
+
+
+def cases_counted(count: int | None, spelled: str) -> str:
+    """Cases as a page counts them.
+
+    :param count: How many; None where the input does not say.
+    :param spelled: The count as the page prints it.
+    :return: ``1 case``, ``20 cases``, or ``cases``.
+    """
+    if count is None:
+        return "cases"
+    return f"{spelled} {'case' if count == 1 else 'cases'}"
 
 
 def change_words(direction: str) -> str:

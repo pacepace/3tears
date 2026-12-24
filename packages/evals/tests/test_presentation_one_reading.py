@@ -593,6 +593,8 @@ def test_a_per_reply_cost_reads_one_spelling_wherever_a_code_page_names_it(rungs
     # measures so.
     for name in ("Measuring spend, all roles", "Production cost"):
         assert f"| {name}, per 1,000 replies |" in surfaces["kairo.md"], name
+    # Rung 2's replies cost four cents per 1,000, so its page counts that measure per 1,000,000; its judged trials cost
+    # more than ten, and each row says its own count.
     scorecard = surfaces["rung2 campaign.md"].split("## Scorecard", 1)[1].split("## Design", 1)[0]
-    for name in ("Measuring spend, all roles", "Production cost"):
-        assert f"| {name}, per 1,000 replies |" in scorecard, name
+    for name in ("Measuring spend, all roles, per 1,000 replies", "Production cost, per 1,000,000 replies"):
+        assert f"| {name} |" in scorecard, name

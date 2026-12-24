@@ -79,10 +79,10 @@ from threetears.evals.analysis.report.blocks import LANDS_AT, CellValue, TableCe
 from threetears.evals.analysis.report.campaign.measure_kinds import money_rulers, rate_measures, shown_measures
 from threetears.evals.analysis.report.charts import KitChart
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
-from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
+from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, bundle_rulers
 from threetears.evals.analysis.report.keys.figure import _COUNT_WORDS, Figure
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT
-from threetears.evals.analysis.report.keys.reads import criterion_ruler, held_means
+from threetears.evals.analysis.report.keys.reads import criterion_ruler, money_set
 from threetears.evals.analysis.report.keys.resolve import (
     figure_unit,
     format_figure,
@@ -305,7 +305,7 @@ class PageForms(FixedForms):
                 for family in bundle.multiple_comparisons.stated_families()
                 for comparison in family.comparisons
             ]
-            held = _contrast_places(bundle, surface, report_rulers(surface, bundle.measure_catalog), compared, campaign)
+            held = _contrast_places(bundle, surface, bundle_rulers(bundle), compared, campaign)
             forms._contrast_places = {**held, **forms._contrast_places}
         return forms
 
@@ -345,7 +345,7 @@ class PageForms(FixedForms):
         forms = cls("aspect", {})
         forms._bundle = bundle
         surface = bundle_decision_surface(bundle)
-        rulers = report_rulers(surface, bundle.measure_catalog)
+        rulers = bundle_rulers(bundle)
         compared = [
             comparison for family in bundle.multiple_comparisons.stated_families() for comparison in family.comparisons
         ]
@@ -1681,11 +1681,20 @@ class PageForms(FixedForms):
     # of no measure names neither. The flip re-decides them by measure here.
 
     @overload
-    def chart_quantity(self, unit: str, values: Sequence[float] = (), *, change: bool = False) -> Quantity: ...
+    def chart_quantity(
+        self, unit: str, values: Sequence[float] = (), *, change: bool = False, beside: Sequence[float] = ()
+    ) -> Quantity: ...
 
     @overload
     def chart_quantity(
-        self, unit: str, values: Sequence[float] = (), *, change: bool = False, measure: str, kind: _MeasureKind
+        self,
+        unit: str,
+        values: Sequence[float] = (),
+        *,
+        change: bool = False,
+        measure: str,
+        kind: _MeasureKind,
+        beside: Sequence[float] = (),
     ) -> Quantity: ...
 
     def chart_quantity(
@@ -1696,22 +1705,37 @@ class PageForms(FixedForms):
         change: bool = False,
         measure: str = "",
         kind: _MeasureKind = None,
+        beside: Sequence[float] = (),
     ) -> Quantity:
         """How a chart draws a quantity in ``unit`` (:func:`~threetears.evals.analysis.report.parts.look.quantity`):
         its factor, the kit's format, its unit, and money's one form from the values it draws.
 
         :param unit: The figures' unit, as the page reads it.
-        :param values: The drawn values, after the unit's own factor; money's form is chosen from them today.
+        :param values: The drawn values, after the unit's own factor, from which money's count is chosen: the page's own
+            for its measure at least.
         :param change: Whether the values are changes, read signed.
         :param measure: The measure the quantity draws figures of, by key; omitted for a figure of no measure (a
             preference, how often a rerun settles a line, a price per point, an empty chart's axis, a fallback
             format), whose ledger key is ``("", "")``.
         :param kind: The measure's kind (None reads as ``measure``), required with a measure.
+        :param beside: The changes and range ends drawn beside money's values, after the unit's own factor.
         :return: The quantity, its format naming its measure's decimals (``pct:0``), so a value the kit writes with no
             text beside it reads as the page prints it.
         """
-        drawn = quantity(unit, values, change=change)
+        drawn = quantity(unit, values, change=change, beside=beside)
+        if drawn.unit == MONEY and values:
+            return self._on_the_page(drawn, measure, kind)
         return quantity(unit, values, change=change, places=self._named_places(drawn, values, measure, kind))
+
+    def _on_the_page(self, drawn: Quantity, measure: str, kind: _MeasureKind) -> Quantity:
+        """A chart's money per the count the page's tables state its measure per, where that is more than its own
+        amounts ask for (a table prints changes and other aspects' costs a chart may leave out); as it is for money of
+        no measure the page holds."""
+        held = self._measures.get((measure, _measure_kind(kind)))
+        levels = held.levels if held is not None else None
+        if levels is None or levels.unit != MONEY or not drawn.own or levels.counted <= drawn.counted:
+            return drawn
+        return replace(drawn, factor=levels.counted / drawn.own, counted=levels.counted)
 
     @overload
     def chart_quantity_of(self, unit: str, figures: Iterable[float], *, change: bool = False) -> Quantity: ...
@@ -1743,20 +1767,26 @@ class PageForms(FixedForms):
         """
         figures = tuple(figures)
         drawn = quantity_of(unit, figures, change=change)
+        if drawn.unit == MONEY and figures:
+            return self._on_the_page(drawn, measure, kind)
         named = self._named_places(drawn, [figure * drawn.factor for figure in figures], measure, kind)
         return quantity_of(unit, figures, change=change, places=named)
 
     def chart_amounts(self, report_input: ReportInput, keys: Sequence[str]) -> Quantity:
-        """The one ruler a change chart's money is drawn on: money's scale over every mean the input holds of every
-        money measure the chart draws (``keys``, the measures themselves, each a measure's own), read in the first
-        one's unit.
+        """The one ruler a change chart's money is drawn on: money's scale over everything the page prints of
+        every money measure the chart draws (``keys``, the measures themselves, each a measure's own;
+        :func:`~threetears.evals.analysis.report.keys.reads.money_set`), read in the first one's unit.
 
         :param report_input: The report input the chart reads.
         :param keys: The money measures the chart draws, at least one.
         :return: The quantity their amounts are drawn as.
         """
-        means = [mean for key in keys for mean in held_means(report_input, key)]
-        return quantity_of(figure_unit(report_input, keys[0]), means)
+        held = [money_set(report_input, key) for key in keys]
+        return quantity_of(
+            figure_unit(report_input, keys[0]),
+            [amount for one in held for amount in one.amounts],
+            beside=[near for one in held for near in one.beside],
+        )
 
     def chart_changes(self, amounts: Quantity) -> Quantity:
         """How a chart draws changes between money amounts: on the amounts' own ruler, signed, so a change chart scales
@@ -1992,7 +2022,9 @@ class PageForms(FixedForms):
         """
         return self._money(amount, spell_dollars(amount), "", None)
 
-    def money_ruler_of(self, amounts: Iterable[float | None], *, per: int, start: int = 0) -> MoneyRuler:
+    def money_ruler_of(
+        self, amounts: Iterable[float | None], *, per: int, start: int = 0, beside: Iterable[float | None] = ()
+    ) -> MoneyRuler:
         """The ruler a table's column of money is stated on (a price per point, every price and open end of the column
         together), by the one owner of money's scale (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`):
         the scale its amounts are drawn at, and the count its head names. Its amounts print through :meth:`money_cell`
@@ -2001,9 +2033,10 @@ class PageForms(FixedForms):
         :param amounts: Every amount the column holds, as stored; None for an absent one.
         :param per: How many of what it counts one stored amount is per: 1,000 for a price per 1,000; 0 for a total.
         :param start: The least count to state it per.
+        :param beside: The changes and range ends the column prints beside them, as stored.
         :return: The ruler.
         """
-        return money_ruler(amounts, per=per, start=start)
+        return money_ruler(amounts, per=per, start=start, beside=beside)
 
     @staticmethod
     def unit_on(digits: str, unit: str) -> str:
@@ -2284,7 +2317,8 @@ class PageForms(FixedForms):
     ) -> tuple[str, str]:
         """A money figure on its family's ruler (#993), and the words of the count it is stated per: over the family's
         whole set (:attr:`~threetears.evals.analysis.report.figure_keys.Figure.amounts`), never the figure alone, its
-        count moved per 1,000 more where the set is under a cent; a change on the ruler of the amounts it compares. A
+        count moved per 1,000 more where cents say too little of the set; a change on the ruler of the costs it is
+        between. A
         figure made without its set is a set of its own numbers.
 
         :param figure: What the key resolved to.

@@ -3,9 +3,9 @@
 A **trial** is one case run once on one arm: one stored result. It ends in exactly one of three states, decided here
 once for every reader:
 
-- **lost** — the test setup failed, so it says nothing about the candidate: the harness faulted it, the judge could
-  not tell on a dimension it needs, or the judge's reply was cut off at its output cap
-  (:func:`~threetears.evals.kernel.result_condition.trial_exclusion` names which);
+- **lost** — it says nothing about the candidate: the harness faulted it, the judge could not tell on a dimension it
+  needs, the judge's reply was cut off at its output cap, or none of the checks its aspect declares its pass is made of
+  was read on it (:data:`~threetears.evals.kernel.result_condition.ExclusionCause` names which);
 - **failed** — the candidate failed: its own model or budget failed it
   (:func:`~threetears.evals.kernel.result_condition.candidate_failure_cause`), a check it was graded on failed (a goal
   check, or a pass/fail scorer on the wrong side), or a judged dimension scored under the bar;
@@ -39,7 +39,7 @@ import re
 from collections import Counter
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import TYPE_CHECKING, Literal, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple, Protocol
 
 from threetears.evals.analysis.cells import unread_arms
 from threetears.evals.analysis.bundle.caps import (
@@ -78,6 +78,8 @@ from threetears.evals.kernel.metrics import (
     MATCH_MEASURE,
     METRIC_DESCRIPTORS,
     RUBRIC_FAMILY,
+    goal_check_measure,
+    goal_check_of,
     reads_as_rate,
 )
 from threetears.evals.kernel.result_condition import (
@@ -101,6 +103,7 @@ from threetears.evals.kernel.usage_capture import (
     production_rows,
 )
 from threetears.evals.kernel.provider import sum_optional_tokens
+from threetears.evals.schema.goal_grammar import speaks_the_goal_language
 from threetears.evals.schema.models import USAGE_ROLES, rubric_dim_scale
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
@@ -239,9 +242,12 @@ def holds_a_check(bundle: AnalysisContextBundle) -> bool:
     The readings are those its design lists (``AspectDesign.measure_order``, its graders' measures) and those the
     catalog describes, with every judged dimension. A reading whose kind this evidence does not state is no check, and
     the aspect's verdict line says so: it is never guessed to be one. Never by the eval's kind: a measure no trial can
-    fail on (a number) decides no pass, nor does a claim reading, which never enters a trial's pass. Where this is
+    fail on (a number) decides no pass, nor does a claim reading, which never enters a trial's pass. An aspect that
+    declares the checks its pass is made of has one, read on a trial or not. Where this is
     False no surface states a pass rate: every trial the setup kept and the candidate answered reads as passed, so the
     rate would count nothing."""
+    if declared_pass_checks(bundle.declared):
+        return True
     readings = [*declared_readings(bundle), *bundle.measure_catalog]
     return any(declared_kind(bundle, name) == "check" for name in readings) or any(
         _counts(bundle, measure) for measure in bundle.judged_measures
@@ -357,7 +363,7 @@ class PassCount:
 
     @property
     def ungraded(self) -> int:
-        """Trials that ran and were not graded: lost to the test setup (a grader that raised, a declined call)."""
+        """Trials that ran and were not graded: lost (a grader that raised, a declined call, no check of the pass read)."""
         return self.ran - self.graded
 
     @property
@@ -414,6 +420,7 @@ class TrialReading:
         where none are declared, when ``state`` is that.
     :ivar outside_held: Each check that pass leaves out and whether it held it, by name, guardrails aside
         (:func:`~threetears.evals.kernel.scoring.outside_checks`).
+    :ivar graded_on: What of its pass graded it, by the name each is read under, whatever each read.
     """
 
     state: TrialState
@@ -423,6 +430,7 @@ class TrialReading:
     outside_checks: tuple[TrialCheck, ...] = ()
     every_check: TrialState | None = None
     outside_held: tuple[tuple[str, bool], ...] = ()
+    graded_on: tuple[str, ...] = ()
 
 
 def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
@@ -446,6 +454,7 @@ def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:
             trial_verdict(result, replace(standard, pass_checks=frozenset())).state if standard.pass_checks else None
         ),
         outside_held=tuple(outside_checks(result, standard).items()),
+        graded_on=verdict.graded_on,
     )
 
 
@@ -513,7 +522,7 @@ def trials_and_census(
     position = {variant: index for index, variant in enumerate(arm_order)}
     arms = sorted({result.variant_key for result in results}, key=lambda key: (position.get(key, len(position)), key))
     by_arm = {arm: [result for result in results if result.variant_key == arm] for arm in arms}
-    scoreboard = [_census(arm, by_arm[arm], readings) for arm in arms]
+    scoreboard = [_census(arm, by_arm[arm], readings, standard) for arm in arms]
     places = case_places(case_lists)
     order = trial_order(places, {result.test_case_id for result in results})
     ordered = sorted(
@@ -803,7 +812,9 @@ def _whole(
     return whole
 
 
-def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, TrialReading]) -> ArmScoreboard:
+def _census(
+    arm: str, results: Sequence[ResultView], readings: Mapping[str, TrialReading], standard: PassStandard
+) -> ArmScoreboard:
     """One arm's census over its trials, with what they cost."""
     states = [readings[result.id] for result in results]
     lost = Counter(reading.cause or "unknown" for reading in states if reading.state == "lost")
@@ -833,6 +844,7 @@ def _census(arm: str, results: Sequence[ResultView], readings: Mapping[str, Tria
         failed=dict(failed),
         held_every_check=_held_every_check(states),
         outside_checks=_outside_counts(states),
+        unread_pass_checks=_unread_pass_checks(states, standard),
         cases=len({result.test_case_id for result in results}),
         usable_cases=len({result.test_case_id for result in usable}),
         no_criterion=sum(1 for reading in states if reading.state == "passed" and reading.no_criterion),
@@ -852,6 +864,50 @@ def _held_every_check(states: Sequence[TrialReading]) -> EveryCheckCount | None:
     if not ended:
         return None
     return EveryCheckCount(passed=ended.count("passed"), usable=len(ended) - ended.count("lost"))
+
+
+def _unread_pass_checks(states: Sequence[TrialReading], standard: PassStandard) -> list[str]:
+    """The declared pass checks read on none of an arm's trials, by the name each is read under; none where its
+    candidate answered no trial the setup kept, which left nothing to read them on."""
+    if not any(reading.state == "passed" or reading.cause in ("check", "judged", "pass_unread") for reading in states):
+        return []
+    read = {goal_check_of(name) or name for reading in states for name in reading.graded_on}
+    return sorted(
+        goal_check_measure(name)
+        if goal_check_measure(name) in standard.catalog or speaks_the_goal_language(name)
+        else name
+        for name in standard.pass_checks - read
+    )
+
+
+class _PassRow(Protocol):
+    """An arm's row as a scoreboard holds it, in a bundle or a report's input: how its trials came out under the pass."""
+
+    @property
+    def passed(self) -> int | None: ...
+
+    @property
+    def failed(self) -> Mapping[str, int]: ...
+
+    @property
+    def unread_pass_checks(self) -> Sequence[str]: ...
+
+
+def arms_short_of_a_check(board: Mapping[str, _PassRow]) -> list[str]:
+    """The arms of one aspect whose passes are not made of what another arm's are: a check the aspect declares its pass
+    is made of was read on none of their trials, and on some of another arm's. One read on no arm leaves their passes
+    alike.
+
+    :param board: Each arm's scoreboard row on the aspect.
+    :return: The arms, in the board's order.
+    """
+    # An arm with no trial decided on a check was read on none, whether or not its row lists any.
+    read = [row for row in board.values() if row.passed or {"check", "judged"} & set(row.failed)]
+    return [
+        arm
+        for arm, row in board.items()
+        if any(set(row.unread_pass_checks) - set(other.unread_pass_checks) for other in read)
+    ]
 
 
 def _outside_counts(states: Sequence[TrialReading]) -> list[OutsideCheckCount]:

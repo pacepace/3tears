@@ -6,14 +6,14 @@ from __future__ import annotations
 
 import dataclasses
 import math
-from collections.abc import Callable, Collection, Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Literal
 
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, cost_measures, costs_per_thousand
 from threetears.evals.analysis.cell_mean import CellMeanInterval, NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report.cost_unit import per_noun
+from threetears.evals.analysis.report.cost_unit import MoneySet, per_noun
 from threetears.evals.analysis.report.keys.counts import _spelled_cell
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure, Scale, _count
 from threetears.evals.analysis.report.keys.names import _measure_reader_name, reader_name
@@ -22,6 +22,8 @@ from threetears.evals.analysis.report.keys.reads import (
     _one_stratum,
     _scale_of,
     aspect_costs_per_thousand,
+    cost_set,
+    money_set,
     comparable_costs,
     cost_basis,
     costs_apart,
@@ -612,8 +614,12 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
     # The options' overall costs are one aspect's; a slice's own cost is the slice the key names.
     read_on = "" if basis.cost_key else priced_on(report_input)
     field = field.removeprefix(_MONTHLY_PREFIX)
+
+    def money_figure(amount: float) -> Figure:
+        return Figure(path=path, kind="number", value=amount, scale=money, per=per, read_on=read_on, total=monthly)
+
     if field == "cost_gap":
-        return Figure(path=path, kind="number", value=stated(gap), scale=money, change=True, per=per, read_on=read_on)
+        return replace(money_figure(stated(gap)), change=True)
     points = 100.0 if scale == "share" else 1.0
     if gain == 0 or gap * gain <= 0:
         raise _refuse(
@@ -622,13 +628,11 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
             "more, so one is at least as good on both and the move has no price per point",
         )
     if field == "per_point":
-        return Figure(
-            path=path, kind="number", value=stated(gap / (gain * points)), scale=money, per=per, read_on=read_on
-        )
+        return money_figure(stated(gap / (gain * points)))
     if interval is None:
         raise _unstated(path, f"names an end of the price's interval, which the input does not state: {unstated}")
     bound = _price_bounds(path, gap, gain * points, (interval[0] * points, interval[1] * points), field)
-    return Figure(path=path, kind="number", value=stated(bound), scale=money, per=per, read_on=read_on)
+    return money_figure(stated(bound))
 
 
 def _price(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -706,29 +710,17 @@ def _slice_seconds(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...]], 
     return arms
 
 
-def _means_of(report_input: ReportInput, key: str) -> list[float] | None:
-    """The amounts a change on a measure compares: each arm's mean on it; None for a key that names no measure."""
-    measure = report_input.measures.get(key)
-    if measure is None:
-        return None
-    return [float(stat.mean) for stat in measure.per_arm.values() if stat.mean is not None]
+def _gap_scaled_with(cost: MoneySet, field: str) -> MoneySet | None:
+    """What a cost gap is scaled with: the costs per 1,000 it is read from and what the page prints beside them; None
+    for a field that is no cost gap, which reads its family's own amounts, and for a month's, a total."""
+    return cost if field in ("cost_gap", "per_1k") else None
 
 
-def _gap_compares(report_input: ReportInput, costs: Collection[float], field: str) -> list[float] | None:
-    """The amounts a cost gap compares: each option's cost per 1,000 (per month for a ``monthly`` gap, where a volume is
-    declared); None for a field that is no cost gap, which reads its family's own amounts."""
-    if field in ("cost_gap", "per_1k"):
-        return list(costs)
-    if field in ("monthly_cost_gap", "monthly") and report_input.meta.volume_per_month is not None:
-        factor = float(report_input.meta.volume_per_month) / 1000.0
-        return [cost * factor for cost in costs]
-    return None
+def _slice_scaled_with(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...]], MoneySet | None]:
+    """What a cost gap within a slice is scaled with: everything the page prints of the cost its price reads
+    (:func:`_slice_basis`), the slice's own measure or the page's."""
 
-
-def _slice_compares(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...]], list[float] | None]:
-    """The amounts a cost gap within a slice compares: the options' costs its price reads (:func:`_slice_basis`)."""
-
-    def compares(report_input: ReportInput, values: tuple[str, ...]) -> list[float] | None:
+    def scaled_with(report_input: ReportInput, values: tuple[str, ...]) -> MoneySet | None:
         slice_id, _first, _second, key, field = values
         try:
             basis = _slice_basis(report_input, kind, slice_id, key, f"{kind}.{slice_id}.price")
@@ -736,9 +728,12 @@ def _slice_compares(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...]],
             # NOSILENT: a slice that bases no price leaves its gap unread by resolve, which raises that refusal itself;
             # here it only means no compared amounts, so the family's own are read.
             return None
-        return _gap_compares(report_input, basis.costs.values(), field)
+        if not basis.cost_key:
+            return _gap_scaled_with(cost_set(report_input), field)
+        factor = PER_THOUSAND_FACTORS[report_input.measures[basis.cost_key].unit or ""]
+        return _gap_scaled_with(money_set(report_input, basis.cost_key).times(factor), field)
 
-    return compares
+    return scaled_with
 
 
 def _over_aspects(path: str, held: Sequence[float], scale: Scale, *, unit: str = "", change: bool = False) -> Figure:
@@ -754,7 +749,8 @@ def _cost_per_month(report_input: ReportInput, values: tuple[str, ...], path: st
     factor = _monthly_factor(report_input, path)
     costs = [aspect_costs_per_thousand(report_input, aspect) for aspect in _costed_aspects(report_input)]
     # The key is offered for an arm the page's own cost holds, so the lead aspect always gives one.
-    return _over_aspects(path, [held[values[0]] * factor for held in costs if values[0] in held], "usd")
+    held = [one[values[0]] * factor for one in costs if values[0] in one]
+    return replace(_over_aspects(path, held, "usd"), total=True)
 
 
 # --- the price frontier: the options best at some price per point --------------------------------------------------
@@ -1068,16 +1064,17 @@ def _cost_gap(report_input: ReportInput, values: tuple[str, ...], path: str) -> 
     pairs = [pair for pair in apart if pair is not None]
     if field != "multiple":
         gaps = [(one - other) * factor for one, other in pairs]
-        return _over_aspects(path, gaps, "usd" if field == "monthly" else "usd_per_1k", change=True)
+        monthly = field == "monthly"
+        return replace(_over_aspects(path, gaps, "usd" if monthly else "usd_per_1k", change=True), total=monthly)
     if any(other <= 0 or one < 0 for one, other in pairs):
         raise _unstated(path, f"names {first}'s cost as a multiple of {second}'s, and {second} costs nothing")
     return _over_aspects(path, [one / other for one, other in pairs], "plain", unit=MULTIPLE_UNIT)
 
 
-def _cost_gap_compares(report_input: ReportInput, values: tuple[str, ...]) -> list[float] | None:
-    """The amounts two arms' costs apart compare: every arm's cost on every aspect the gap is read over."""
-    held = [aspect_costs_per_thousand(report_input, aspect) for aspect in _costed_aspects(report_input)]
-    return _gap_compares(report_input, [cost for costs in held for cost in costs.values()], values[-1])
+def _cost_gap_scaled_with(report_input: ReportInput, values: tuple[str, ...]) -> MoneySet | None:
+    """What a cost gap between two arms is scaled with: everything the page prints of its cost
+    (:func:`~threetears.evals.analysis.report.keys.reads.cost_set`), as its tables are."""
+    return _gap_scaled_with(cost_set(report_input), values[-1])
 
 
 # --- a cost some trials did not report -----------------------------------------------------------------------------

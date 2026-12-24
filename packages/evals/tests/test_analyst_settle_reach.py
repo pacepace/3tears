@@ -36,7 +36,7 @@ from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigu
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.call import dominant_options
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.separation import level_share, reading_cases_to_settle
+from threetears.evals.analysis.separation import level_share, reading_cases_to_settle, reading_rerun_level
 from threetears.evals.kernel.errors import RefusedInput
 
 _NORMAL = NormalDist()
@@ -172,13 +172,17 @@ def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(
                 with pytest.raises(UnstatedFigure):
                     resolve(f"{prefix}.cases_needed", held)
                 continue
-            # One-sided at the reading's own level; two-sided at the nominal level a margin is read at, uncorrected,
-            # which is the size a step that adds cases plans toward (``test_rerun_size.py``).
-            sides: tuple[tuple[str, Literal[1, 2], float], ...] = (
-                ("cases_needed", 1, level),
-                ("cases_needed_two_sided", 2, 0.95),
+            # Both at the one level the rerun is judged at (``test_rerun_size.py``): inside the margin the nominal
+            # one, tighter under a plan of looks; past it the reading's family level.
+            at = reading_rerun_level(
+                level,
+                change=float(reading.change),
+                line=-float(margin),
+                planned_looks=None if aspect.looks is None else aspect.looks.planned,
             )
-            for field, sided, at in sides:
+            assert resolve(f"{prefix}.level", held).value == pytest.approx(at)
+            sides: tuple[tuple[str, Literal[1, 2]], ...] = (("cases_needed", 1), ("cases_needed_two_sided", 2))
+            for field, sided in sides:
                 assert resolve(f"{prefix}.{field}", held).value == reading_cases_to_settle(
                     spread,
                     float(reading.change),
