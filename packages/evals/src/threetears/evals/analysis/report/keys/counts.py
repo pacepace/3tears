@@ -303,7 +303,9 @@ def _pair(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figu
         raise _refuse(path, f"names the pair {first} and {second}, which aspect {aspect_id} holds {len(held)} times")
     pair = held[0]
     if statistic == "change":
-        return _number(path, pair.change, "the pair's change", "points", change=True)
+        # As a reading's: no figure where an arm had no graded trial to read one on.
+        read = None if 0 in (pair.cases or ()) else pair.change
+        return _number(path, read, "the pair's change", "points", change=True)
     if statistic == "interval":
         return _interval(path, pair.interval, "the pair's interval", "points", change=True)
     if statistic in ("low", "high"):

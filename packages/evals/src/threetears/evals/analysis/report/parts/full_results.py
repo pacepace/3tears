@@ -88,7 +88,6 @@ from threetears.evals.analysis.report.luck_words import (
     LuckBand,
     luck_band,
     luck_said,
-    luck_verdict,
 )
 from threetears.evals.analysis.report.parts import appendix_words as words
 from threetears.evals.analysis.report.parts.appendix_words import counted, listed
@@ -928,9 +927,9 @@ def _configs(report_input: ReportInput, look: PageLook, forms: PageForms) -> lis
 # --- what a pass is --------------------------------------------------------------------------------------------------
 
 
-def _pass_said(report_input: ReportInput, rule: PassRule) -> str:
+def _pass_said(report_input: ReportInput, aspect: Aspect, rule: PassRule, look: PageLook, forms: PageForms) -> str:
     """One aspect's pass rule in a reader's words: what code checks, what must and must not happen, and what the judge
-    has to say yes to or score, each by the name the page's tables use."""
+    has to say yes to or score, each by the name the page's tables use, and what of a declared pass was never read."""
     checks = [name for key in rule.checks if (name := input_check_name(key, report_input)) is not None]
     must = [name.removesuffix(" is true") for name in rule.named_checks if name.endswith(" is true")]
     never = [name.removesuffix(" is false") for name in rule.named_checks if name.endswith(" is false")]
@@ -950,6 +949,16 @@ def _pass_said(report_input: ReportInput, rule: PassRule) -> str:
         outside=[_check_said(report_input, key) for key in rule.outside],
         boundary=[judged[key] for key in rule.boundary],
         guardrails=[_check_said(report_input, key) for key in rule.guardrail_checks],
+        gaps=[
+            words.PassGap(
+                arm=look.arm(arm).name,
+                unread=forms.count(unread).text if (unread := row.lost.get("pass_unread", 0)) else "",
+                ran=forms.count(row.ran).text if row.ran is not None else NO_FIGURE,
+                checks=tuple(_check_said(report_input, key) for key in row.unread_pass_checks),
+            )
+            for arm, row in aspect_board(report_input, aspect.id).items()
+            if arm in look.arms
+        ],
     )
 
 
@@ -990,7 +999,12 @@ def _also_graded(report_input: ReportInput, look: PageLook, forms: PageForms) ->
         }
         for arm, held in check.arms.items():
             row[f"arm:{arm}"] = also_graded_cell(
-                held.passed, held.graded, held.rate, [names[aspect] for aspect in held.missing], forms=forms
+                held.passed,
+                held.graded,
+                held.rate,
+                [names[aspect] for aspect in held.missing],
+                apart=[names[aspect] for aspect in held.apart],
+                forms=forms,
             )
         rows.append(row)
     arms = [column for column in _arm_columns(report_input, look) if any(column.key in row for row in rows)]
@@ -1015,7 +1029,7 @@ def _pass_rules(report_input: ReportInput, look: PageLook, forms: PageForms) -> 
                     filter(
                         None,
                         (
-                            _pass_said(report_input, aspect.pass_rule),
+                            _pass_said(report_input, aspect, aspect.pass_rule, look, forms),
                             _every_check_said(report_input, aspect, look, forms),
                         ),
                     )

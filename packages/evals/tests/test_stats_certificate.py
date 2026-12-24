@@ -257,6 +257,7 @@ NOT_RECERTIFIED = {
         "kernel/evidence_tiers.py",
         "kernel/numbers.py",
         "kernel/run_pages.py",
+        "schema/goal_grammar.py",  # by which name a declared check no trial was read on is listed
         "schema/logs.py",
     ),
     "a time, a token or a price, which no certified claim counts": (

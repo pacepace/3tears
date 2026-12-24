@@ -28,6 +28,11 @@ equivalent.
 separated or untested, a guardrail or bar undecided — leaves the gate ``undecided``, not ``passed``; it does not
 fail the build, because the caller did not name it, and the gate says how many it is. ``passed`` means every
 verdict gated was decided and none failed. A gate over no verdict at all is ``undecided``: nothing was shown.
+
+**Results about other code are never a pass.** Where a runner's or a grader's code is known to have changed after cases
+the verdicts read ran (:class:`~threetears.evals.kernel.campaign.CodeSince`, ``changed``), the gate is ``failed``
+whatever the verdicts and whatever ``fail_on`` names: they say nothing of the code as it is. Where it is only not known,
+the verdicts decide, and the gate says it is not known.
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ from dataclasses import dataclass
 from typing import Literal, get_args
 
 from threetears.evals.analysis.report.model import Verdict
+from threetears.evals.kernel.campaign import CodeSince
 
 #: An outcome a gate can fail on; see the module docstring.
 GateToken = Literal[
@@ -57,7 +63,7 @@ GATE_TOKENS: tuple[GateToken, ...] = get_args(GateToken)
 #: guardrail not shown held.
 DEFAULT_FAIL_ON: tuple[GateToken, ...] = ("regressed", "strong-evidence-worse", "breached", "undecided-guardrail")
 
-#: What a gate came to: ``failed`` (a verdict named in ``fail_on``), ``undecided`` (none failed, and some verdict
+#: What a gate came to: ``failed`` (a verdict named in ``fail_on``, or code known to have changed since its cases ran), ``undecided`` (none failed, and some verdict
 #: was not decided, or there was none), ``passed`` (every verdict decided, none failing).
 GateOutcome = Literal["passed", "failed", "undecided"]
 
@@ -127,17 +133,25 @@ class GateResult:
     :ivar gated: Every verdict it read, after any filter by reading.
     :ivar failures: The verdicts a token of ``fail_on`` names.
     :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide.
+    :ivar code_since: What is known of the code the verdicts' cases ran on, where it is known to have changed since, which
+        fails the gate, or is not known; ``None`` where there is nothing to say of it.
     """
 
     fail_on: tuple[GateToken, ...]
     gated: tuple[Verdict, ...]
     failures: tuple[Verdict, ...]
     undecided: tuple[Verdict, ...]
+    code_since: CodeSince | None = None
+
+    @property
+    def code_changed(self) -> bool:
+        """Whether the code its verdicts are about is known to have changed since, so that it fails whatever they are."""
+        return self.code_since is not None and self.code_since.state == "changed"
 
     @property
     def outcome(self) -> GateOutcome:
         """``failed``, ``undecided`` or ``passed``; see :data:`GateOutcome`."""
-        if self.failures:
+        if self.failed:
             return "failed"
         if self.undecided or not self.gated:
             return "undecided"
@@ -145,8 +159,8 @@ class GateResult:
 
     @property
     def failed(self) -> bool:
-        """Whether a verdict named in ``fail_on`` occurred — what a build fails on."""
-        return bool(self.failures)
+        """Whether a verdict named in ``fail_on`` occurred, or the code it is about has changed: what a build fails on."""
+        return bool(self.failures) or self.code_changed
 
     @property
     def passed(self) -> bool:
@@ -154,14 +168,27 @@ class GateResult:
         return self.outcome == "passed"
 
     def render(self) -> str:
-        """The gate as a few lines for a terminal: the outcome, then each failure and each undecided verdict.
+        """The gate as a few lines for a terminal: the outcome, then each failure and each undecided verdict. One that
+        fails on code that changed since its cases ran leads with that and what to do; one where that is not known says
+        so under its outcome.
 
         :return: The text, without a trailing newline.
         """
+        lines = [self._outcome_line()]
+        if self.code_since is not None and not self.code_changed:
+            lines.append(f"  not known: {self.code_since.said}")
+        lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
+        lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
+        return "\n".join(lines)
+
+    def _outcome_line(self) -> str:
+        """The first line :meth:`render` prints."""
         named = ", ".join(self.fail_on)
+        if self.code_since is not None and self.code_changed:
+            return f"gate FAILED: {self.code_since.said}"
         if not self.gated:
             return f"gate undecided: no verdict to read (fail on {named}), so nothing was shown either way"
-        head = {
+        return {
             "failed": f"gate FAILED: {len(self.failures)} of {len(self.gated)} verdict(s) are ones it fails on ({named})",
             "undecided": (
                 f"gate undecided: none of {len(self.gated)} verdict(s) is one it fails on ({named}), and "
@@ -169,19 +196,19 @@ class GateResult:
             ),
             "passed": f"gate passed: all {len(self.gated)} verdict(s) decided, none it fails on ({named})",
         }[self.outcome]
-        lines = [head]
-        lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
-        lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
-        return "\n".join(lines)
 
     def why(self) -> str | None:
-        """Why the gate failed, in one line and the report's words: each failing verdict, ``; `` between them.
+        """Why the gate failed, in one line and the report's words: the code that changed, where it did, then each
+        failing verdict, ``; `` between them.
 
         :return: ``failed on guardrail No invented total score, v2 vs v1: undecided: ...``; None when it did not fail.
         """
-        if not self.failures:
+        if not self.failed:
             return None
-        return "failed on " + "; ".join(_line(verdict) for verdict in self.failures)
+        verdicts = "; ".join(_line(verdict) for verdict in self.failures)
+        if self.code_since is not None and self.code_changed:
+            return f"failed: {self.code_since.said}" + (f" It also failed on {verdicts}" if verdicts else "")
+        return f"failed on {verdicts}"
 
 
 def _line(verdict: Verdict) -> str:
@@ -201,6 +228,7 @@ def gate_verdicts(
     *,
     fail_on: Iterable[str] = DEFAULT_FAIL_ON,
     readings: Iterable[str] | None = None,
+    code_since: CodeSince | None = None,
 ) -> GateResult:
     """Gate a report's typed verdicts: fail on the outcomes named, and never pass one the evidence left undecided.
 
@@ -208,6 +236,8 @@ def gate_verdicts(
     :param fail_on: The tokens to fail on (:data:`GATE_TOKENS`); the default is :data:`DEFAULT_FAIL_ON`.
     :param readings: Only the verdicts on these readings, by key (``"accuracy"``) or as the report heads them
         (``"Accuracy"``); ``None`` gates every verdict.
+    :param code_since: What is known of the code the verdicts' cases ran on, as their campaign holds it
+        (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.code_since`): known to have changed, it fails.
     :return: The gate's result.
     :raises ValueError: A ``fail_on`` name that is no token, or a ``readings`` name no verdict carries.
     """
@@ -228,7 +258,9 @@ def gate_verdicts(
         for verdict in gated
         if (held := _verdict_tokens(verdict)) & _UNDECIDED_TOKENS and not held & set(tokens)
     ]
-    return GateResult(fail_on=tokens, gated=tuple(gated), failures=tuple(failures), undecided=tuple(undecided))
+    return GateResult(
+        fail_on=tokens, gated=tuple(gated), failures=tuple(failures), undecided=tuple(undecided), code_since=code_since
+    )
 
 
 __all__ = [

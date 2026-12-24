@@ -301,7 +301,9 @@ _READING_STATISTICS = (
 def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, statistic: str, path: str) -> Figure:
     reading = _reading(aspect, arm_id)
     if statistic == "change":
-        return _number(path, reading.change, "the change", "points", change=True)
+        # Stored as no change where an arm had no graded trial to read one on, which is not a change of none.
+        read = None if 0 in (reading.cases or ()) else reading.change
+        return _number(path, read, "the change", "points", change=True)
     if statistic == "interval":
         return _interval(path, reading.within_interval, "the interval", "points", change=True)
     if statistic in ("low", "high"):

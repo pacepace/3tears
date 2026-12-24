@@ -586,7 +586,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
 #: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
-_EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa"
+#: The evals tool moved again when analyst_gaps_list's detail came to name code's own suspect gaps: a tool that broke, and
+#: an internal id printed on a page.
+_EVALS_BYTES = "501e1aa222810be7ca4a82bd6e407ce81eae16a71e476a2cda239664e053f19b"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -630,7 +632,12 @@ _EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa
 #: Moved again when a cost gap over several aspects came to read from the least to the most, and a price to name the
 #: aspect it is read on (#1126): the `cost.gap.` and `price.` lines; and when the cost page came to say
 #: "a substituted delivery", the engine's own term, for a host's.
-_EDITOR_BYTES = "1fedaf77ead42cb71055dad3e042a7cae43b791bf69e5a46d312b1411ab6cf1b"
+#: The editor's moved again when a rerun came to be levelled by the claim it would be read as, and a size to have one
+#: account: the note every separation family carries (``spread.``, ``compare.`` and the six ``settle.`` families) says
+#: which sizes are a normal approximation and which the strict test's; ``settle.margin.``'s line says its sizes are at
+#: the one level the rerun is judged at; ``settle.passed.``'s says why two candidates beside a control are not paired.
+#: Diffed against the text served before: those eight lines.
+_EDITOR_BYTES = "ed852966a9f2a0160a4b2f6c3631428c2e334422aebc60ee9c07498d2f66e642"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

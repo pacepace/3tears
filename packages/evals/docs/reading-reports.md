@@ -305,6 +305,8 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
   made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
   graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
+  A trial none of them was read on is counted lost (`pass_unread`), never passed; the line gives those by arm, and names
+  a check read on no trial of an arm, which that arm's passes say nothing of.
   A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
@@ -436,7 +438,7 @@ page's first line is the warning.
 
 The page draws two marks, as inline SVG with no dependency. The **outcome bar**, under the scoreboard, is the page's
 one chart: a census, so it is always drawn, one bar per arm, each its arm's trials as shares from 0 to 100% so arms
-with unequal trials read alike, passed, failed and lost to the test setup cause by cause, the share passed and its
+with unequal trials read alike, passed, failed and lost cause by cause, the share passed and its
 counts written beside the bar (`20% passed · 167 of 836`), and a key naming only the states that occur. A
 failure's causes share the fail colour and differ in texture alone (hatched, crossed, dotted, then rows and columns),
 each alike on every bar, and the key names each (`failed: check`, `failed: judge`); a lost cause is a neutral grey,
@@ -810,7 +812,8 @@ out, truncated ones included; `exclusions` says which cause each was.
 
 The report's "lost to the test setup" is this classification, trial by trial: the scoreboard, the trials and the
 verdict line read `trial_exclusion`, and the cap a truncated judge was sent comes from `exclusions`, never from the
-run's asked settings. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
+run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial none of the checks the aspect declares
+a pass is made of was read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
 check or a sub-bar dimension already decided is counted failed, though the judge could not tell on another
 dimension, while `exclusions` counts it under `judge_cannot_tell` because the measures needing every dimension
 leave it out.
@@ -939,7 +942,7 @@ Top to bottom, simplest first:
 |---|---|---|
 | Masthead | code's | what kind of eval it is, the system under test, its counts and when it ran |
 | Moved line | code's | only where the campaign's evidence has moved since the report was written: what moved and to regenerate |
-| Declared, and not measured | code's | only where an arm the campaign declared ahead had no run when the report was written: each by name |
+| Declared, and not measured | code's | only where an arm the campaign declared ahead had no run when the report was written: each by name, and that the campaign holds runs on no arm it declares, where it does |
 | Draft line | code's | on a draft only: that its editor's review left findings open, and how many |
 | Headline | the analyst's | the call and its one reason, in at most 90 characters; "Low confidence" under it where the evidence is thin, and a lede or a flag of one sentence where one is needed |
 | The strip | both | four answers under the headline: what to do; how sure, counted from the table's own verdicts; what switching costs, per the same count as the table's cost; what would change this. With no control, how sure opens by saying a rerun has to confirm any difference |

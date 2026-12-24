@@ -192,6 +192,8 @@ the document, so extending one is a major. Each, and why:
 - ``Aspect.undo``, ``Aspect.undo_ignored`` — the bar the advice on a question switches at, and a lowering of it that
   was ignored; a value an older build cannot name would be read at a bar it does not know, so the promise it states
   would not be the one it keeps.
+- ``CodeSince.state`` — whether the code a comparison's cases ran on is known to have changed, over which no gate
+  passes; a state an older build cannot name would be gated as nothing to say.
 - ``MembershipChange.change`` — the engine records it, never a host, and the looks at a contrast are counted by it
   (a join after the results is a look, a departure keeps the look the run made); a change an older build cannot name
   would be counted as neither, and a look erased.
@@ -1441,9 +1443,12 @@ DURABLE_SCHEMA_VERSION: int = 17
 #:   coordinates (#1517). ``AspectDesign.pass_checks`` (default empty, written only when stated) names the checks a
 #:   trial must hold to pass, and ``Aspect.pass_checks_declared_at`` (default None, written only when set) dates checks
 #:   set on an aspect a create adopts; None reads as declared with the aspect (``asked_at``). ``MembershipChange.empty``
-#:   (default false, written only when true) says a run that left held no result, so it is no look (#1218). None is in a
+#:   (default false, written only when true) says a run that left held no result, so it is no look (#1218).
+#:   ``EvalCampaign.code_since`` (default None, written only when set) says a runner's or a grader's code is known to have
+#:   changed since cases it reads ran, or that this is not known: a v17.23 build's gate over such a campaign reads its
+#:   verdicts alone, as it did before the field, and may pass it. None is in a
 #:   variant key or a measurement context, and a campaign stating none is stored as v17.23 stored it. A v17.23 build
-#:   reading a campaign at this minor keeps all four opaquely and writes them back: it lists no arm that has not run,
+#:   reading a campaign at this minor keeps all five opaquely and writes them back: it lists no arm that has not run,
 #:   counts an empty run's departure as a look, and reads the aspect's pass as every check a trial was graded on, as it
 #:   did before the field, so its pass rate can be lower than this build's until it is upgraded.
 #:   An older build that ignores this field reads the document correctly, and its writes leave it true.

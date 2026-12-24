@@ -59,7 +59,7 @@ from threetears.evals.kernel.host.sweepables import CANDIDATE_KIND_LEVER
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
 from threetears.evals.kernel.authoring_fields import edited_core_document, reject_unknown_authoring_fields
-from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm, VariantIndexEntry
+from threetears.evals.kernel.campaign import CodeSince, EvalCampaign, PlannedArm, VariantIndexEntry
 from threetears.evals.kernel.run_pages import ResultKey, read_results
 from threetears.evals.schema.campaign_upgrade import QUESTION_SEPARATOR, UPGRADED_CONTROL_LABEL
 from threetears.evals.kernel.declaration import (
@@ -173,7 +173,8 @@ class CampaignStore(Protocol):
 #: ``created_by`` is here rather than in the authoring vocabulary because authorship a
 #: caller can type is not authorship: the surface knows who it is talking to and the caller does not have to be
 #: trusted about it, so the surface says. ``declared_at`` and ``declared_by`` are stamped on every write of the
-#: declaration for the same reason; ``call`` is recorded by its own write; ``looks_rule`` is stamped at creation.
+#: declaration for the same reason; ``call`` is recorded by its own write; ``looks_rule`` is stamped at creation;
+#: ``code_since`` is found by the comparison that files the campaign.
 #: The derived ``run_ids`` and ``exploratory`` are not here: a create naming either is refused, since runs belong to
 #: aspects and whether a campaign is exploratory is said beside the definition, never inside it.
 CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
@@ -188,6 +189,7 @@ CAMPAIGN_SERVER_FIELDS: tuple[str, ...] = (
     "declared_by",
     "call",
     "looks_rule",
+    "code_since",
 )
 
 #: What an operator may change on a campaign after it exists. Membership and the control have their own write paths
@@ -396,6 +398,7 @@ def create_campaign(
     exploratory: bool = False,
     aspects_from: Sequence[str | Mapping[str, Any]] = (),
     declared_at: str | None = None,
+    code_since: CodeSince | None = None,
 ) -> EvalCampaign:
     """Create and persist a campaign: one question, its arms, its aspects and its floors.
 
@@ -462,6 +465,9 @@ def create_campaign(
         question, a margin or floor it adds), where that was before now: an eval fixes its design and its control in
         the call that launches its arms, then files them once they have run. ISO-8601 with an offset. None dates them
         now. A server-side keyword, never a field of the ``campaign_create`` action.
+    :param code_since: Whether the code its cases ran on is known to have changed
+        (:attr:`~threetears.evals.kernel.campaign.EvalCampaign.code_since`). None takes an adopted campaign's, one known
+        to have changed first. A server-side keyword too.
     :return: The persisted :class:`~threetears.evals.kernel.campaign.EvalCampaign`.
     :raises NotFoundError: A source campaign, or a template an aspect names, is not in the scope.
     :raises ValidationFailedError: The definition fails validation; names no aspect and adopts none; holds a run
@@ -577,6 +583,7 @@ def create_campaign(
             declared_by=declared_by if declared else "",
             # Created once looks are counted: its looks past its plan, or more than one with none, qualify its report.
             looks_rule=1,
+            code_since=code_since or _code_since(sources),
             created_by=created_by,
         )
     except ValidationError as e:
@@ -964,6 +971,13 @@ def _volume(stated: float | None, sources: Sequence[EvalCampaign]) -> float | No
     does, so amending a declaration by adoption keeps the volume; None where they differ or one states none."""
     adopted = {source.volume_per_month for source in sources}
     return stated if stated is not None or len(adopted) != 1 else adopted.pop()
+
+
+def _code_since(sources: Sequence[EvalCampaign]) -> CodeSince | None:
+    """What a created campaign holds of the code its adopted cases ran on: what a source holds, one known to have changed
+    before one not known, since the runs it adopts are the ones that was found of."""
+    held = [source.code_since for source in sources if source.code_since is not None]
+    return min(held, key=lambda each: each.state != "changed", default=None)
 
 
 def _when_declared(sources: Sequence[EvalCampaign], *, added: bool, now: str, by: str) -> tuple[str | None, str]:
@@ -1788,15 +1802,16 @@ def add_runs_to_campaign(
     run no aspect or several aspects could take is refused, naming the run, its template and the aspects; so is a run
     of another template joining an aspect that names one, routed or named.
 
-    A run the campaign already holds in the aspect it would join is ignored; one it holds in another aspect is
-    refused, since a run belongs to one aspect. A run that does not resolve in the campaign's scope is refused, as at
+    A run the campaign already holds in the aspect it would join is ignored, but for its arm (below); one it holds in
+    another aspect is refused, since a run belongs to one aspect. A run that does not resolve in the campaign's scope is refused, as at
     creation, and so is an aspect that would hold runs of two revisions of one template. Every refusal is
     all-or-nothing.
 
     **On a campaign that declares arms by coordinates, each run joins the arm whose levels it carries too**, and the
     first run of an arm fixes its stack (:func:`~threetears.evals.analysis.planned_arms.join_arm`). A run at no declared
     arm is refused, naming the arms; one carrying another stack than its arm's is refused, naming each lever that
-    differs.
+    differs. A run the campaign holds on no arm, as one added by a process that knew of none, joins its arm when it is
+    added again, by the same rules.
 
     :param storage: The campaign store.
     :param campaign_id: Campaign to attach to.
@@ -1874,7 +1889,14 @@ def _with_runs(
                 what=f"aspect {joined.label!r} of campaign {campaign.name!r}",
             )
     _refuse_another_template(storage, campaign, routed)
-    return _with_runs_joined_to_arms(storage, campaign.model_copy(update={"aspects": aspects}), fresh, profile=profile)
+    # An arm keeps the id of a run that left the campaign, so a run is on its arm only where the campaign holds it too.
+    placed = {run_id for arm in campaign.planned_arms for run_id in arm.run_ids} - set(fresh)
+    return _with_runs_joined_to_arms(
+        storage,
+        campaign.model_copy(update={"aspects": aspects}),
+        [run_id for run_id in requested if run_id not in placed],
+        profile=profile,
+    )
 
 
 def _with_runs_joined_to_arms(

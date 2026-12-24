@@ -9,6 +9,8 @@ Contracts held here, over whole pages built from stored trials:
 - each check outside the pass is on the page once, pooled over the tests that graded it with each weighed alike, and an arm it
   did not grade on one of them has no pooled rate;
 - a page whose campaign declares no pass checks says none of it;
+- a trial none of the declared checks was read on is no pass and no failure on any reading, and the page counts those by
+  arm; a declared check read on no trial of an arm is named, and is a caveat where another arm was read on it;
 - the lists of what a switch would change refuse a judge's one score for the whole conversation.
 """
 
@@ -23,17 +25,20 @@ import pytest
 from packages.evals.tests.factories import fixture_variant_key, make_eval_result
 from packages.evals.tests.pass_checks_support import (
     CASES,
+    CITED,
     FILED,
     RESOLVES,
     UNFILED,
     WARM,
     Asked,
     asked_campaign,
+    cited_on,
     trials_of,
 )
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
 from threetears.evals.analysis import build_code_only_report, campaign_readings
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
+from threetears.evals.analysis.caveats import caveat_list
 from threetears.evals.analysis.comparison_luck import luck_read
 from threetears.evals.analysis.floors import floor_readings
 from threetears.evals.analysis.report.block_spec import block_look
@@ -150,6 +155,93 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
             assert pass_hat_k_at(point.pass_hat_k_curve, 1)["pass_hat_k"] == pytest.approx((p or 0) / (n or 1))
 
 
+@pytest.mark.parametrize(
+    ("checks", "read", "steady", "brisk", "said", "kinds"),
+    [
+        (
+            (CITED,),
+            {STEADY: 0, BRISK: 0},
+            (0, 0, 6),
+            (0, 0, 6),
+            "Never read on any trial: Source cited. Trials none of these checks was read on, which no pass rate counts: "
+            "steady, 6 of 6; brisk, 6 of 6.",
+            set(),
+        ),
+        (
+            (CITED,),
+            {BRISK: 0},
+            (6, 6, 0),
+            (0, 0, 6),
+            "Never read on brisk, whose passes say nothing of it: Source cited. Trials none of these checks was read "
+            "on, which no pass rate counts: brisk, 6 of 6.",
+            {"pass_check_unread"},
+        ),
+        (
+            (CITED,),
+            {BRISK: 2},
+            (6, 6, 0),
+            (1, 2, 4),
+            "Trials none of these checks was read on, which no pass rate counts: brisk, 4 of 6.",
+            {"trials_lost"},
+        ),
+        (
+            (FILED, CITED),
+            {BRISK: 0},
+            (6, 6, 0),
+            (5, 6, 0),
+            "Never read on brisk, whose passes say nothing of it: Source cited.",
+            {"pass_check_unread"},
+        ),
+        ((FILED, CITED), {STEADY: 0, BRISK: 0}, (6, 6, 0), (5, 6, 0), "Never read on any trial: Source cited.", set()),
+    ],
+    ids=["never read", "unread on one arm", "read on some trials", "one check unread on one arm", "one check never"],
+)
+def test_a_trial_no_declared_check_was_read_on_is_no_pass_and_no_failure(
+    checks: tuple[str, ...],
+    read: dict[str, int],
+    steady: tuple[int, int, int],
+    brisk: tuple[int, int, int],
+    said: str,
+    kinds: set[str],
+) -> None:
+    """Each arm's ``(passed, usable, unread)``, on every reading of its pass rate and in the page's own words."""
+    campaign, bundle = _campaign(
+        asked_campaign(checks, asked=True, floors=[RateDrop(max_points=10)], trials=cited_on(**read))
+    )
+    held = report_input(bundle, counted=True)
+    (evidence,), (aspect,) = bundle.aspects, held.aspects
+    arms = {STEADY: steady, BRISK: brisk}
+    keys = {arm: fixture_variant_key(arm) for arm in arms}
+
+    boards = {board.variant_key: board for board in evidence.scoreboard}
+    excluded = {arm.variant_key: arm for arm in evidence.exclusions}
+    curves = {point.variant_key: point for subject in evidence.frontier.subjects for point in subject.points}
+    for arm, (passed, usable, unread) in arms.items():
+        board, lost = boards[keys[arm]], {"pass_unread": unread} if unread else {}
+        assert (board.passed, board.usable, board.lost) == (passed, usable, lost)
+        assert (excluded[keys[arm]].n_usable, excluded[keys[arm]].by_cause) == (usable, lost)
+        curve = curves[keys[arm]].pass_hat_k_curve
+        assert (pass_hat_k_at(curve, 1)["pass_hat_k"] if curve else None) == (passed / usable if usable else None)
+    (reading,) = aspect.readings
+    assert (reading.control_passed, reading.arm_passed) == (f"{steady[0]} of {steady[1]}", f"{brisk[0]} of {brisk[1]}")
+    (floor,) = [rate for rate in floor_readings(evidence, *keys.values()).rates if rate.measure is None]
+    assert (floor.control_passed, floor.control_n, floor.control_remaining) == steady
+    assert (floor.candidate_passed, floor.candidate_n, floor.candidate_remaining) == brisk
+    contrasts = [one for one in held.contrasts if one.kind == "trial"]
+    assert not contrasts or (brisk[1] and contrasts[0].delta == pytest.approx(brisk[0] / brisk[1] - 1))
+
+    (row,) = _tables(held)["pass_rules"]
+    page = _code_page(campaign, bundle)
+    assert said in row["rule"] and said in page
+    raised = {caveat.kind: caveat for caveat in caveat_list(held)}
+    assert kinds <= set(raised) and not ({"pass_check_unread", "trials_lost"} - kinds) & set(raised)
+    if "pass_check_unread" in kinds:
+        assert raised["pass_check_unread"].arms == [BRISK] and "not made of the same checks" in page
+    # An arm with no graded trial has no rate and no change, never one of 0 points.
+    if not brisk[1]:
+        assert "brisk has no graded trial" in page and "· 0 pts" not in page and "| 0 pts" not in page
+
+
 def test_a_page_says_what_its_pass_is_and_what_every_check_would_count() -> None:
     _, bundle = _campaign(asked_campaign(RULE, asked=True, late=True))
     (rule,) = _tables(report_input(bundle, counted=True))["pass_rules"]
@@ -191,6 +283,30 @@ def test_an_arm_a_check_did_not_grade_on_one_test_has_no_pooled_rate() -> None:
     )
     warm = next(row for row in _tables(report_input(bundle, counted=True))["also_graded"] if "warmly" in row["check"])
     assert warm[f"arm:{BRISK}"] == "1 of 5 (not graded on Queue)"
+
+
+def test_an_arm_whose_results_are_kept_apart_on_a_test_is_said_so_and_never_not_graded() -> None:
+    """The check graded it there: its cells hold two answering models', which make no one count."""
+    campaign, bundle = _campaign(
+        asked_campaign(RULE, asked=True, label="arrival"),
+        asked_campaign(RULE, asked=True, label="queue", trials=_warmer),
+    )
+    arrival, queue = bundle.aspects
+    brisk = fixture_variant_key(BRISK)
+    cells = [
+        cell.model_copy(update={"split_on": ["served_model"]}) if cell.variant_key == brisk else cell
+        for cell in queue.cells
+    ]
+    split = bundle.model_copy(update={"aspects": [arrival, queue.model_copy(update={"cells": cells})]})
+
+    (warm,) = [check for check in report_input(split, counted=True).also_graded if WARM in check.check]
+    assert (warm.arms[BRISK].missing, warm.arms[BRISK].apart, warm.arms[BRISK].rate) == ([], ["queue"], None)
+    row = next(row for row in _tables(report_input(split, counted=True))["also_graded"] if "warmly" in row["check"])
+    assert row[f"arm:{BRISK}"] == "1 of 5 (results kept apart on Queue)" and row[f"arm:{STEADY}"] == "100% (10 of 10)"
+    # An input that keeps no arm apart holds nothing of it, so it digests as it did.
+    whole = report_input(bundle, counted=True).model_dump(mode="json", by_alias=True)
+    assert all("apart" not in arm for check in whole["also_graded"] for arm in check["arms"].values())
+    assert "results kept apart on" not in _code_page(campaign, bundle)
 
 
 def test_with_no_pass_checks_declared_a_page_says_none_of_it() -> None:

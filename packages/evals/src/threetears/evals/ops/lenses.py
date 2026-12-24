@@ -632,7 +632,8 @@ class DetectableEffects(EvalBaseModel):
     :ivar run_ids: The earlier runs of the template that were read.
     :ivar cannot_estimate: Why nothing could be estimated for any reading; ``None`` when the readings say.
     :ivar effects: One per reading the earlier runs carried.
-    :ivar pass_rate: The trial pass rate, the reading a question is decided on, planned as its own family: one
+    :ivar pass_rate: The trial pass rate with every check counted, planned as its own family: a template is read, not
+        a campaign's aspect, so the checks an aspect declares its pass is made of are not known here. One
         comparison a candidate, at :attr:`alpha` uncorrected, with the strict test's detectable difference beside the
         paired t-test's (:attr:`DetectableEffect.strict_delta`). A campaign asking several aspects reads each at
         ``alpha`` over their count, which finds less. ``None`` where the earlier runs graded no trial.
@@ -1043,7 +1044,7 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> s
     gap = forms.whole_points(100 * effect.delta).digits
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
     line = (
-        f"{n_cases} cases, {tries}: a gap in the pass rate of about {gap} points would be found "
+        f"{n_cases} cases, {tries}: a gap in the pass rate, every check counted, of about {gap} points would be found "
         "about 4 times in 5, and smaller ones could be missed"
     )
     if effect.strict_delta is None:

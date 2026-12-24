@@ -2884,7 +2884,8 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Each run joins the aspect named, or the one aspect gathered on the template it ran; a run no aspect "
                 "or several aspects could take is refused, naming them, and then none is added. A run already in "
-                "that aspect is not added twice; one in another aspect, or outside the caller's scope, is refused. "
+                "that aspect is not added twice, and is put on its arm if it is on none; one in another aspect, or "
+                "outside the caller's scope, is refused. "
                 "On a campaign that declares its arms by coordinates, each run also joins the arm at its levels: one "
                 "at no arm's levels, or set up otherwise than that arm's first run, is refused, naming the arms or "
                 "the levers that differ. Where no control is declared, campaign_update can name one from a run."
@@ -3262,8 +3263,9 @@ def _engine_actions() -> tuple[Action, ...]:
             detail=(
                 "Every capability_gap call an analyst or editor made (missing: a capability no tool gave; suspect: a "
                 "result that looked wrong, with the keys and calls that reproduce it), and code's notices from report "
-                "writes (unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 or "
-                "1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
+                "writes (suspect: an analyst tool whose own code broke on a call, or an internal id code printed on a "
+                "stored page; unresolved_key: a figure key that sent a draft back; editor_score: a rubric item scored 0 "
+                "or 1). Gaps group by kind and need, the need compared with its case, spacing, punctuation, the ids the "
                 "engine mints and the figure keys it names set aside, and no model reads them. Groups rank suspect "
                 "first, then those a must_fix finding is about (a gap touching a claim it names), then the rest; "
                 "within each, the larger count, then the later last seen. Each group carries a title and a body to "

@@ -140,6 +140,7 @@ from threetears.evals.analysis.report.parts.words import (
     PAIRED_BASIS_TEMPLATE,
     PAIRED_CASES,
     SHARED_CASES,
+    cases_counted,
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     STRICT_READ_ON,
@@ -753,7 +754,7 @@ def _contrast_change(
         level = forms.chart_quantity("share", measure=key, kind=kind) if share else _level_quantity(context, key, keys)
         base: str | None = forms.chart_level(levels[0] * level.factor, level, measure=key, kind=kind).text
         cases = contrast.baseline_n_cases
-        count = SHARED_CASES.format(cases=forms.count_alone(cases).text) if cases else ""
+        count = SHARED_CASES.format(cases=cases_counted(cases, forms.count_alone(cases).text)) if cases else ""
     elif kind == "trial":
         base, count = _passes(context, contrast.aspect)
     else:
