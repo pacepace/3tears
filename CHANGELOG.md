@@ -20,19 +20,57 @@ packages (bumped in lock-step).
   (`stored_with_findings`) on it. Any other `must_fix` still makes a draft. Code checks only that the id names one of
   the editor's own findings, first raised in an earlier round and no longer open; an answer that names any other is
   asked for again. Only the review that first raises a finding says what it reverses: a finding already open cannot
-  become a reversal, and one that continues a reversal keeps it unless the review writes `null`.
+  become a reversal, and one that continues a reversal keeps it.
 - The writer eval's "Must-fix findings open" leaves out a `must_fix` that names what it reverses, so a writer is not
   marked down for doing what its editor asked.
 - A finished report (`ending` `stored`) may therefore carry a `must_fix` finding, where it names what it reverses.
   A host that reads `EvalReportDoc.findings` to decide what to show keeps reading `draft`.
 - The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
   to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
-  on what the question is decided on, over every measure of it, as well as the cost. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
+  on what the question is decided on, over every measure of it, as well as the cost; with several candidates, of the
+  one the call picks or of all; with no control, the call as each option reads against the reference arm or its gates,
+  as a lead, never that one came out on top. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
   "cost about the same" wording the editor then refused; both are corrected. The skill's digest moves; its
   ledger entry is unmeasured.
 
 **Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
 before this one refuses that record on read, since a finding is a closed object: upgrade every reader before a writer.
+### evals: a written report says what each aspect tests
+
+**Added.**
+
+- `ReportDoc.tests`: a line for each aspect saying what it tests, for a reader who has never seen the eval, printed between
+  the headline and the table with how many checks a trial has to meet (code's count, off the aspect's pass rule). The report
+  writer writes it from the eval's own intent and description, so an eval of any kind gets one with nothing filled in for it.
+- A new report that leaves out the line of an aspect whose eval states a definition is refused by the page's check, naming the
+  aspect. A snapshot frozen before this build holds no definition, and asks for none.
+- `AnalysisContextBundle.definition`, `ReportInput`'s `Aspect.definition` and `campaign_overview`'s aspect row carry the
+  definition. It is in no bundle fingerprint. It is part of a report input's digest, so a campaign frozen before this build,
+  or before its eval's words were corrected, freezes as a new snapshot, and a report written again says what was tested.
+
+**Upgrade order.** `REPORT_DOC_SCHEMA_VERSION` stays 15: a report stored before this build reads and draws as it did, without
+the lines, where a bump would have dropped every one. The report document has no minor version, so a build before this one
+refuses a report that carries the lines, and a snapshot that carries a definition, as an extra field, without naming a
+version. Upgrade every process that reads reports or snapshots before the first snapshot is frozen on this build; after one
+is, a rollback past this build cannot read it.
+
+### evals: page one of a written report reads at a glance
+
+**Changed.**
+
+- Page one's entries are a label column and a text column with a rule between two, in place of same-size paragraphs, and the
+  caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
+- The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
+  candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
+  is code's, read off the comparison, so a stored report shows it without being written again (`DocPage.decision_title`,
+  empty where no entry says a gain or a loss).
+- The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
+  no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
+- Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
+  readers saw squeezed headings.
+- On the script-free page, one of two panels is drawn for the half row it fills, where it was a quarter-row drawing enlarged.
+- A row of chart panels fills its width: three panels no longer leave room for a fourth. A panel per aspect is titled with a
+  capital, as the tables name it.
 
 ### evals: a recording refuses a client asking for another temperature (#1659)
 

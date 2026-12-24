@@ -39,7 +39,8 @@ facts) reads it through :func:`report_doc_prose`, which walks this tuple, never 
   ``analyst:<slug>``. It is a precondition of the invariants, not one of them.
 - **The invariants** (``analysis/report/doc_page/checks.py``) refuse what code can prove wrong about a valid document on its
   snapshot: a number not given by a key, a block that does not render, a caveat landing short, a confidence form its
-  caveats contradict, an internal id above the appendix, a page one past its caps or comparing what was not compared.
+  caveats contradict, an internal id above the appendix, a page one past its caps, comparing what was not compared, or
+  silent on what an aspect tests.
 
 **Caveats** are named by the id code assigns
 (:func:`~threetears.evals.analysis.report.call.report_caveats` and
@@ -59,13 +60,16 @@ session. Both are derived and regenerable like the snapshot: writing the report 
 ``EvalStorage.drop_derived`` sweeps them, and a bump of their own version
 (:data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`) refuses them on read.
 
-**Reads are strict, so every change to the stored report's shape ships with a bump of its version.** A stored document
-is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole. That is safe only because a
-change to :class:`ReportDoc` (or to anything it holds), to the generation record or to a stored session always moves
+**Reads are strict, so a change this build could not read an older document through ships with a bump of its
+version.** A stored document is never half-read: one this build's :class:`ReportDoc` does not accept is refused whole.
+That is safe only because a change that makes an older document unreadable (a field removed, renamed, required or
+given another meaning, in :class:`ReportDoc` or anything it holds, the generation record or a stored session) moves
 :data:`~threetears.evals.schema.versioning.REPORT_DOC_SCHEMA_VERSION`, so a stale document is refused by its version
 first, before its body is read, with the remedy to drop it and write the report again; and a document at the current
-version always reads. A stored document that no longer validates therefore reaches a reader only as that version
-refusal, never as a page read in part.
+version always reads. A field added with a default, and left out of the stored document while unset
+(``ReportDoc.tests``, ``ReportFinding.raised_as`` and ``reverses``), moves no version: every older document still
+reads. The other direction is refused, since every object is closed: a build before the field refuses a document
+that carries it, which the release's migration note says, so readers are upgraded before writers.
 """
 
 from __future__ import annotations
@@ -123,6 +127,7 @@ LEDE_CHARS: Final = 180
 FLAG_CHARS: Final = 180
 ALSO_TESTED_CHARS: Final = 180
 ENTRY_CHARS: Final = 180
+TEST_CHARS: Final = 130
 CONDITION_CHARS: Final = 140
 
 #: The most characters a claim's heading (its first sentence) may print: a heading a reader takes in at a glance.
@@ -162,6 +167,7 @@ _PROSE_FIELDS: Final[tuple[str, ...]] = (
     "headline",
     "lede",
     "flag",
+    "tests[].text",
     "also_tested",
     "confidence.caveats[].label",
     "confidence.caveats[].material_if",
@@ -296,6 +302,19 @@ class DecisionEntry(_Doc):
         min_length=1,
         description=f"What the entry says: one or two sentences, at most {ENTRY_CHARS} characters as printed, figures "
         "by key.",
+    )
+
+
+class AspectTest(_Doc):
+    """What one aspect tests, for a reader who has never seen the eval."""
+
+    aspect: _DocId = Field(description="The aspect, by id.")
+    text: ModelProse = Field(
+        min_length=1,
+        max_length=300,
+        description=f"The situation, then what is asked of it, at most {TEST_CHARS} characters as printed, in at most two "
+        "short sentences: `A customer asks for a refund past the deadline. Does the agent refuse and say why?` From the "
+        "aspect's `definition` in campaign_overview; no result, no figure, and no count of checks, which code prints.",
     )
 
 
@@ -439,6 +458,13 @@ class ReportDoc(_Doc):
         description=f"One sentence, at most {FLAG_CHARS} characters as printed, for what a reader must know before "
         "the table; null for none, which is usual: a caveat goes in confidence.",
     )
+    # Left out of the document while empty, so one stored before the field reads, draws and digests as it did.
+    tests: list[AspectTest] = Field(
+        default_factory=list,
+        exclude_if=lambda value: not value,
+        description="What each aspect tests, one line each, printed under the headline: every aspect campaign_overview "
+        "states a `definition` for, in its order.",
+    )
     compare: PageCompare | None = Field(
         default=None,
         description="What page one's table compares with the control, or with no control another arm. Null only where the "
@@ -458,7 +484,8 @@ class ReportDoc(_Doc):
     decision: list[DecisionEntry] = Field(
         min_length=1,
         max_length=_ENTRIES,
-        description="Page one's entries, in page order: what explains the result, then what favours each side.",
+        description="Page one's entries. Code prints what favours each side first, under a heading that names what "
+        "they are about, then the rest in the order given.",
     )
     claims: list[Claim] = Field(min_length=1, max_length=12, description="The story's claims, in page order.")
     explore: list[ExploreRow] = Field(max_length=3, description="What a reader could change; may be empty.")
@@ -470,13 +497,16 @@ class ReportDoc(_Doc):
     def _ids_hold_together(self) -> Self:
         """Refuse two claims of one id, an arm recommended twice, and an analyst caveat named but not declared.
 
-        :raises ValueError: A claim id repeats; an arm is recommended twice; a claim or method item names an
+        :raises ValueError: A claim id repeats; an aspect's test is said twice; an arm is recommended twice; a claim or method item names an
             ``analyst:`` caveat the confidence does not carry.
         """
         claims = [claim.id for claim in self.claims]
         repeated = sorted({claim for claim in claims if claims.count(claim) > 1})
         if repeated:
             raise ValueError(f"each claim has its own id; repeated: {repeated}")
+        tested = [test.aspect for test in self.tests]
+        if again := sorted({aspect for aspect in tested if tested.count(aspect) > 1}):
+            raise ValueError(f"tests says what each aspect tests once; repeated: {again}")
         twice = sorted({arm for arm in self.recommends if self.recommends.count(arm) > 1})
         if twice:
             raise ValueError(f"recommends names each arm once; repeated: {twice}")
@@ -851,6 +881,7 @@ __all__ = [
     "PageCompare",
     "ReportDoc",
     "ReportFinding",
+    "TEST_CHARS",
     "TITLE_CHARS",
     "is_analyst_caveat",
     "new_report_doc_id",

@@ -99,6 +99,7 @@ from threetears.evals.analysis.report.parts.words import (
 from threetears.evals.analysis.analyst.settle import SettleRow
 from threetears.evals.analysis.report.parts.cost_sources import cost_source_bars
 from threetears.evals.analysis.report.rows import PriceStep
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import humanize
 from threetears.evals.analysis.report_input import (
     Measure,
@@ -522,7 +523,7 @@ def _panels(
         mine = own_fmt(context, rows[0].key, own) if len(alone) == 1 else None
         panels.append(
             BarsPanel(
-                title=title,
+                title=label_case(title) if by == "aspect" else title,
                 rows=[_bar_row(context, bar, drawn) for bar in rows],
                 domain=spans[own] if spans is not None else None,
                 fmt=own.fmt if spans is not None else mine,

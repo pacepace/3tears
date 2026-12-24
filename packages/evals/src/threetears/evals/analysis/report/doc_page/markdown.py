@@ -193,12 +193,25 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
         yield paragraphs(page.lede)
     if page.flag:
         yield [inert(f"**{one_line(page.flag)}**")]
+    if page.tests:
+        yield [
+            inert(f"{page.tests_title}:"),
+            "",
+            *(
+                inert(
+                    f"- **{one_line(test.aspect)}:** {one_line(test.text)}{f' ({test.checks})' if test.checks else ''}"
+                )
+                for test in page.tests
+            ),
+        ]
     if page.compare is not None:
         yield markdown_table(*compare_rows(page.compare))
         for note in page.compare.notes:
             yield [inert(f"_{note}_")]
     if page.also_tested:
         yield [inert(one_line(page.also_tested))]
+    if page.decision_title:
+        yield [f"## {escaped(one_line(page.decision_title))}"]
     for entry in page.decision:
         yield [inert(f"**{one_line(entry.title)}:** {one_line(entry.text)}")]
     if caveats := _confidence(page.confidence):

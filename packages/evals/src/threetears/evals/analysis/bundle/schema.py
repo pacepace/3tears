@@ -3667,6 +3667,15 @@ class AnalysisContextBundle(EvalDocumentModel):
             "naming an aspect leaves every analysis of it reproducing."
         ),
     )
+    definition: str | None = Field(
+        default=None,
+        exclude_if=lambda said: said is None,
+        description=(
+            "What the aspect's eval says it tests, in its author's words: its template's intent, then its description "
+            "(`EvalTemplate.intent`, `.description`), whatever its kind. A report's writer says from it what the aspect "
+            "tests. None where the template no longer resolves. No part of the bundle's fingerprint."
+        ),
+    )
     goal_check_names: dict[str, str] = Field(
         default_factory=dict,
         exclude_if=lambda names: not names,

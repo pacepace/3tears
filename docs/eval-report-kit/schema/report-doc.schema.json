@@ -1,5 +1,30 @@
 {
   "$defs": {
+    "AspectTest": {
+      "additionalProperties": false,
+      "description": "What one aspect tests, for a reader who has never seen the eval.",
+      "properties": {
+        "aspect": {
+          "description": "The aspect, by id.",
+          "minLength": 1,
+          "title": "Aspect",
+          "type": "string"
+        },
+        "text": {
+          "description": "The situation, then what is asked of it, at most 130 characters as printed, in at most two short sentences: `A customer asks for a refund past the deadline. Does the agent refuse and say why?` From the aspect's `definition` in campaign_overview; no result, no figure, and no count of checks, which code prints.",
+          "maxLength": 300,
+          "minLength": 1,
+          "title": "Text",
+          "type": "string"
+        }
+      },
+      "required": [
+        "aspect",
+        "text"
+      ],
+      "title": "AspectTest",
+      "type": "object"
+    },
     "ChartQuery": {
       "additionalProperties": false,
       "description": "What a chart reads from the report input, structured so code can check it names things that exist.\n\nPlanner-written. An empty list or string means no filter there: every arm, every measure, every stratum, no\naspect, no limit (``limit`` 0).",
@@ -588,6 +613,14 @@
       "description": "One sentence, at most 180 characters as printed, for what a reader must know before the table; null for none, which is usual: a caveat goes in confidence.",
       "title": "Flag"
     },
+    "tests": {
+      "description": "What each aspect tests, one line each, printed under the headline: every aspect campaign_overview states a `definition` for, in its order.",
+      "items": {
+        "$ref": "#/$defs/AspectTest"
+      },
+      "title": "Tests",
+      "type": "array"
+    },
     "compare": {
       "anyOf": [
         {
@@ -628,7 +661,7 @@
       "$ref": "#/$defs/DocConfidence"
     },
     "decision": {
-      "description": "Page one's entries, in page order: what explains the result, then what favours each side.",
+      "description": "Page one's entries. Code prints what favours each side first, under a heading that names what they are about, then the rest in the order given.",
       "items": {
         "$ref": "#/$defs/DecisionEntry"
       },

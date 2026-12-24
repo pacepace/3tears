@@ -417,6 +417,13 @@ class AspectRow(_Fact):
 
     aspect: str = Field(description="The aspect's id, as every `aspects.<aspect>.` key names it.")
     asked: bool | None = Field(description="Whether the campaign's question asks about it.")
+    # Left out where the input states none, so an older snapshot's overview reads as it did.
+    definition: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="What its eval says it tests, in its author's words: what the document's `tests` line for it is "
+        "written from.",
+    )
     graded_by: str | None = Field(description="judged (a judge, with any checks beside it) or checked (checks alone).")
     # The five below are left out where the input states no pass rule, so an older snapshot's overview reads as it did;
     # the rule's sentence is `aspects.<aspect>.description` and its level `.pass_threshold`, cited where written.
@@ -926,6 +933,7 @@ def campaign_overview(
         AspectRow(
             aspect=aspect.id,
             asked=aspect.asked,
+            definition=aspect.definition,
             graded_by=aspect.graded_by,
             pass_rule=cite_if(f"aspects.{aspect.id}.pass_rule", report_input),
             no_criterion=cite_if(f"aspects.{aspect.id}.no_criterion", report_input),

@@ -157,6 +157,7 @@ from threetears.evals.analysis.report.parts.words import (
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said, likely_range_level
 from threetears.evals.analysis.report.setting_words import arm_setting_said
+from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
     arms_contrast,
@@ -1673,7 +1674,7 @@ def _diverging(context: ChartContext) -> Drawn:
         by_aspect: dict[str, list[_Change]] = {}
         for change in changes:
             by_aspect.setdefault(change.panel or "", []).append(change)
-        panels = [_Panel(title=name, color=None, rows=rows) for name, rows in by_aspect.items()]
+        panels = [_Panel(title=label_case(name), color=None, rows=rows) for name, rows in by_aspect.items()]
     # Contrasts corrected together print the family's level in the head, as a forest of them does.
     ranged = any(change.likely for change in changes)
     level = (

@@ -445,7 +445,12 @@ _PRINTED = [
     "compare.groups[0].rows[0].aspect",
     "compare.groups[0].rows[0].so",
     "compare.notes[0]",
+    "tests_title",
+    "tests[0].aspect",
+    "tests[0].text",
+    "tests[0].checks",
     "also_tested",
+    "decision_title",
     "decision[0].title",
     "decision[0].text",
     "claims[0].text",
@@ -465,10 +470,20 @@ def _hostile_doc_page() -> DocPage:
     """Kairo's written report with a marked hostile string before every free-text field, and a goal check whose name
     and expression carry markup."""
     name = "prototype3/kairo"
+    held = ReportInput.model_validate(snapshot_of(name).report_input)
     with frozen_clock():
         page = build(
-            ReportDoc.model_validate({**converted_doc(name), "also_tested": "Another arm was also tested."}),
-            ReportInput.model_validate(snapshot_of(name).report_input),
+            ReportDoc.model_validate(
+                {
+                    **converted_doc(name),
+                    "also_tested": "Another arm was also tested.",
+                    "tests": [
+                        {"aspect": held.aspects[0].id, "text": "A listener chats. Does the reply stay in character?"}
+                    ],
+                    "decision": [{"slot": "against_it", "text": "It wanders."}],
+                }
+            ),
+            held,
             strict=True,
         )
     dump = _marked(page.model_dump(mode="json"))

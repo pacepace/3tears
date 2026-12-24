@@ -1089,6 +1089,7 @@
 "threetears.evals.analysis.DocOmitted": "provisional",
 "threetears.evals.analysis.DocPage": "provisional",
 "threetears.evals.analysis.DocTerm": "provisional",
+"threetears.evals.analysis.DocTest": "provisional",
 "threetears.evals.analysis.dollars_text": "stable",
 "threetears.evals.analysis.DotIntervalChart": "provisional",
 "threetears.evals.analysis.DotIntervalPanel": "provisional",

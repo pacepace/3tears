@@ -681,7 +681,7 @@ function kMount(host){const st=host._kit;kUnmount(st);host.innerHTML="";const ki
     if(d.panels==null){const box=H("div");host.appendChild(box);one(box,d);return;}
     // small multiples: each panel is the chart's own fields overlaid with the panel's
     kList(d,"panels");const {panels,legend,panel_min_rem,...shared}=d;const grid=H("div",{class:"mult"});
-    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fill,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
+    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fit,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
     for(const p of panels){const fig=H("div",{class:"fig"});grid.appendChild(fig);const h4=H("h4");if(p.tag)h4.appendChild(kArmChip(p.tag,p.title||"",p.color));else h4.textContent=p.title||"";fig.appendChild(h4);
       if(p.subtitle)fig.appendChild(kTxt("div","sub",p.subtitle));
       if(Object.keys(p).some(k=>!K_PANEL_TEXT.includes(k))){const box=H("div",{class:"chart"});fig.appendChild(box);one(box,{...shared,...p});}}}

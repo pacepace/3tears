@@ -436,6 +436,14 @@ class Aspect(_Part):
         "else the first), whose scoreboard is the input's own.",
     )
     description: str | None = Field(default=None, description="How the aspect is graded, in a sentence or two.")
+    # Left out of the document when unset, so an input built before the field digests as it did. Set, it is part of the
+    # digest: the writer reads it, so a snapshot frozen without it, or over words since corrected, is another snapshot,
+    # and a freeze never hands back one that would leave the report silent on what was tested.
+    definition: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="What the aspect's eval says it tests, in its author's words; none where the input does not say.",
+    )
     graded_by: Literal["judged", "checked"] | None = Field(
         default=None,
         description="Whether a judge grades the aspect (with any checks beside it) or checks in code alone do.",

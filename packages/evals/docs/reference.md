@@ -1233,6 +1233,7 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `behavior` | `str` | required | The campaign's behavior under test, e.g. 'extraction'. |
 | `aspect` | `str` | required | The label of the campaign's aspect this bundle reads: one template's runs, its design and its floors. |
 | `short_name` | `str \| None` | `None` | What a page prints for this aspect in place of its label, as the campaign declares it. |
+| `definition` | `str \| None` | `None` | What the aspect's eval says it tests, in its author's words: its template's intent, then its description (`EvalTemplate.intent`, `.description`), whatever its kind. |
 | `goal_check_names` | `dict[str, str]` | `{}` | What a page prints for a goal check, by its expression, as the member runs' templates declare it (`EvalTemplate.goal_check_names`). |
 | `stratum_names` | `dict[str, str]` | `{}` | What a page prints for a stratum, by the stratum id a case declares, as the member runs' templates declare it (`EvalTemplate.stratum_names`). |
 | `lever_names` | `dict[str, str]` | `{}` | What every page calls each lever this bundle names, by its id, by one rule across the campaign: the name the first of the campaign's declared axes to name it stores (`SweptAxis.reader_name`, in aspect order), else the one the host declares for it (`Sweepable.reader_name`, a kind field's title, an open family's member name), so every aspect of a campaign names a lever alike. |

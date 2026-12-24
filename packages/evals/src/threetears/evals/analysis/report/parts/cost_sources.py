@@ -204,7 +204,7 @@ def cost_source_bars(context: ChartContext) -> Drawn:
     rows = {aspect: [_row(context, part) for part in parts if part.aspect == aspect] for aspect in aspects}
     data = BarsChart(
         rows=rows[aspects[0]] if len(aspects) == 1 else None,
-        panels=[BarsPanel(title=aspect, rows=rows[aspect]) for aspect in aspects] if len(aspects) > 1 else None,
+        panels=[BarsPanel(title=label_case(aspect), rows=rows[aspect]) for aspect in aspects] if len(aspects) > 1 else None,
         domain=magnitude_domain([part.value for part in parts]),
         fmt=drawn.fmt,
         tick_fmt=drawn.tick_fmt,

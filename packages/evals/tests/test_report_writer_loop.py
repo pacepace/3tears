@@ -616,10 +616,11 @@ async def test_a_reversal_raised_while_a_revision_remains_is_sent_back_named_and
     assert result.stored is not None and not result.stored.draft
 
 
-async def test_a_finding_already_open_cannot_become_a_reversal_and_null_makes_a_reversal_block_again() -> None:
+async def test_a_finding_already_open_cannot_become_a_reversal_and_a_continued_reversal_stays_one() -> None:
     """Only the review that first raises a finding says what it reverses: said later, on a must_fix still open, it
-    would stop that finding blocking with nothing on the page changed. A continued reversal the editor writes null
-    for is an ordinary finding again."""
+    would stop that finding blocking with nothing on the page changed, and the answer is asked for again with that
+    one fault. A continued reversal stays one though the answer writes null for it, as a model does for a field it
+    is not using."""
     plain = {"claim": "c1", "severity": "must_fix", "finding": "The first claim's block contradicts it."}
     nulled: Any = {**REVERSAL, "continues": "f2.2", "reverses": None}  # Any: a JSON null where an id goes
     third = FakeToolTurnClient(
@@ -637,12 +638,13 @@ async def test_a_finding_already_open_cannot_become_a_reversal_and_null_makes_a_
 
     result = await written(model)
 
-    assert "findings[0].reverses is 'f1.1' on a finding that continues f2.1" in _texts(
-        {"messages": [third.requests[1]["messages"][-1]]}
-    )
+    again = _texts({"messages": [third.requests[1]["messages"][-1]]})
+    assert "findings[0].reverses is 'f1.1' on a finding that continues f2.1" in again
+    assert "neither continued nor resolved" not in again, "the refused finding was still read as continuing f2.1"
     assert "- f2.2 [must_fix, reverses f1.1] c2:" in _texts(third.requests[0]), "the editor sees what it reversed"
     assert [finding.id for finding in result.outcome.reviews[1].blocking] == ["f2.1"]
-    assert [finding.id for finding in result.outcome.reviews[2].blocking] == ["f2.1", "f2.2"]
+    assert [finding.id for finding in result.outcome.reviews[2].blocking] == ["f2.1"]
+    assert result.outcome.reviews[2].findings[1].reverses == "f1.1"
     assert result.ending == "stored_with_findings", result.outcome.reason
 
 

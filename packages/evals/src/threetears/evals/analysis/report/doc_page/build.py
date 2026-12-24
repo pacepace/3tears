@@ -19,7 +19,9 @@ the page has or their order.
   (:func:`~threetears.evals.analysis.report.figure_keys.render`).
 - *Comparison*: page one's table of what the document's ``compare`` names, every value code's
   (:mod:`~threetears.evals.analysis.report.doc_page.compare`).
-- *Decision*: each entry in the document's order, opened by its own lead-in, else its slot word's title.
+- *Tests*: what each aspect tests, in the document's order, with code's count of the checks a pass takes.
+- *Decision*: what is gained, what is lost, then the other entries in the document's order, each opened by its own
+  lead-in, else its slot word's title, under code's heading saying what they are read about.
 - *Confidence*: the form in code's words, then the caveats in code's order, those of one cause in one line
   (:mod:`~threetears.evals.analysis.report.doc_page.caveats`): each its sentence (code's for a caveat code assigns, the
   analyst's for an ``analyst:`` one), then the analyst's condition, or code's checked line where code proved it
@@ -78,6 +80,7 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocOmitted,
     DocPage,
     DocTerm,
+    DocTest,
 )
 from threetears.evals.analysis.report.doc_page.words import (
     RUNS_TERM,
@@ -89,10 +92,18 @@ from threetears.evals.analysis.report.doc_page.words import (
     DEGRADED_TABLE,
     EXPLORE_HEADERS,
     EXPLORE_TITLE,
+    FOR_AND_AGAINST,
+    OPTIONS_DIFFER,
     PAGE_WORD,
     SEVERITY_WORDS,
     SLOT_TITLES,
+    SLOT_TITLES_NO_CONTROL,
     SURE_SAID,
+    SWITCH_FROM,
+    SWITCH_TO,
+    TESTS_CASES,
+    TESTS_CHECKS,
+    TESTS_SAID,
     UNRESOLVED,
 )
 from threetears.evals.analysis.report.keys.names import input_check_name
@@ -120,7 +131,7 @@ from threetears.evals.analysis.report.call import (
     caveat_touches,
     every_caveat,
 )
-from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.report_input import Aspect, ReportInput
 from threetears.evals.analysis.report.doc_page.prose import reads_as_a_tag, split_sentences
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.words import label_case
@@ -413,10 +424,78 @@ def _still_unsaid(caveats: Sequence[Sequence[str]], leads: Sequence[RankedCaveat
     return left
 
 
-def _lead_in(entry: DecisionEntry, index: int, reader: _Reader) -> str:
+def _tests_title(doc: ReportDoc, report_input: ReportInput, forms: PageForms) -> str:
+    """How many tests, and on how many cases, where every arm ran as many of each; empty where the document says none."""
+    if not doc.tests:
+        return ""
+    form = "one" if len(doc.tests) == 1 else "many"
+    held = {aspect.id: aspect for aspect in report_input.aspects}
+    depths = [(held[test.aspect].depth if test.aspect in held else None) or {} for test in doc.tests]
+    # Said for every test or for none: one whose cases the input does not count could have run any number.
+    ran = {depth.cases for by_arm in depths for depth in by_arm.values()} if all(depths) else set()
+    title = TESTS_SAID[form].format(count=forms.count(len(doc.tests)).text)
+    return title + (TESTS_CASES[form].format(cases=forms.count(ran.pop()).text) if len(ran) == 1 else "")
+
+
+def _tests(doc: ReportDoc, report_input: ReportInput, reader: _Reader, forms: PageForms) -> list[DocTest]:
+    held = {aspect.id: aspect for aspect in report_input.aspects}
+    return [
+        DocTest(
+            aspect=label_case(held[test.aspect].name or test.aspect if test.aspect in held else test.aspect),
+            text=reader.written(test.text, f"tests[{index}].text"),
+            checks=_checks_met(held.get(test.aspect), forms),
+        )
+        for index, test in enumerate(doc.tests)
+    ]
+
+
+def _checks_met(aspect: Aspect | None, forms: PageForms) -> str:
+    """How many checks a trial on the aspect has to meet: each check code runs and each judged dimension a pass counts."""
+    rule = aspect.pass_rule if aspect is not None else None
+    count = len(rule.checks) + len(rule.dimensions) if rule is not None else 0
+    if not count:
+        return ""
+    return TESTS_CHECKS["one" if count == 1 else "many"].format(count=forms.count(count).text)
+
+
+def _entries_title(doc: ReportDoc, report_input: ReportInput, look: PageLook) -> str:
+    """The heading over page one's entries, which names what they are read about; empty where none says what is gained or
+    lost, since a heading that promises a change over "What is tangled" promises what is not there."""
+    if not any(entry.slot in FOR_AND_AGAINST for entry in doc.decision):
+        return ""
+    if len(report_input.arms) < 2:
+        return ""  # one arm: nothing to switch to, and no options to differ
+    base = report_input.base_arm
+    if base is None or base.role != "control":
+        return OPTIONS_DIFFER
+    arms = doc.compare.arms if doc.compare is not None else [arm.id for arm in report_input.arms if arm.id != base.id]
+    if len(arms) == 1:
+        return SWITCH_TO.format(arm=look.arm(arms[0]).name)
+    return SWITCH_FROM.format(control=look.arm(base.id).name)
+
+
+def _entries(doc: ReportDoc, report_input: ReportInput, reader: _Reader) -> list[DocEntry]:
+    """Page one's entries, what is gained and what is lost first: the headline's own reasons, straight under it."""
+    base = report_input.base_arm
+    titles = SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+    said = [
+        DocEntry(
+            key=entry.slot,
+            title=_lead_in(entry, index, reader, titles),
+            text=reader.written(entry.text, f"decision[{index}].text"),
+        )
+        for index, entry in enumerate(doc.decision)
+    ]
+    return sorted(
+        said,
+        key=lambda entry: FOR_AND_AGAINST.index(entry.key) if entry.key in FOR_AND_AGAINST else len(FOR_AND_AGAINST),
+    )
+
+
+def _lead_in(entry: DecisionEntry, index: int, reader: _Reader, titles: Mapping[str, str]) -> str:
     """An entry's bold lead-in: the analyst's own, less a colon it wrote (the page writes it), else its slot word's."""
     if entry.title is None:
-        return SLOT_TITLES[entry.slot]
+        return titles[entry.slot]
     return reader.written(entry.title, f"decision[{index}].title").rstrip(" :.")
 
 
@@ -715,17 +794,13 @@ def build(
         headline=reader.written(doc.headline, "headline"),
         lede=reader.written(doc.lede, "lede") if doc.lede is not None else "",
         flag=reader.written(doc.flag, "flag") if doc.flag is not None else "",
+        tests_title=_tests_title(doc, report_input, forms),
+        tests=_tests(doc, report_input, reader, forms),
         compare=compared,
         also_tested=reader.written(doc.also_tested, "also_tested") if doc.also_tested is not None else "",
         confidence=_confidence(doc, reader, labels, order, luck=compared is not None and compared.luck),
-        decision=[
-            DocEntry(
-                key=entry.slot,
-                title=_lead_in(entry, index, reader),
-                text=reader.written(entry.text, f"decision[{index}].text"),
-            )
-            for index, entry in enumerate(doc.decision)
-        ],
+        decision_title=_entries_title(doc, report_input, look),
+        decision=_entries(doc, report_input, reader),
         claims=_explained_once(claims),
         explore=_explore(doc, reader),
         next=[

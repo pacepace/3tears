@@ -525,8 +525,9 @@ def test_a_condition_reads_as_one_sentence_with_its_fact_in_every_form() -> None
     said = "o person has checked the judge's scoring yet, which matters if it favours one arm."
 
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page)))
-    # Run in after its bold lead-in, as an entry is, so its first word is no longer a sentence's.
-    assert f"Before relying on this: n{said}" in plain
+    # In a column of its own beside its label on the page, so it opens as a sentence; run in after its bold lead-in in
+    # Markdown, where its first word no longer opens one.
+    assert f"Before relying on this:N{said}" in plain
     assert f"**Before relying on this:** n{said}" in doc_page_markdown(page)
     assert f"- N{said}" in above_appendix_text(page)
 
@@ -568,8 +569,10 @@ def test_a_writer_s_line_takes_its_own_direction() -> None:
     """A report may be written in a script read right to left; each line of prose sets its own direction."""
     drawn = doc_page_html(_page())
 
-    assert re.search(r'<h1 dir="auto">', drawn) and re.search(r'<p dir="auto" data-slot=', drawn)
-    assert re.search(r'<p dir="auto"><b>Before relying on this:</b>', drawn) and re.search(r'<h2 dir="auto">', drawn)
+    assert re.search(r'<h1 dir="auto">', drawn) and re.search(r'<h2 dir="auto">', drawn)
+    entries = re.findall(r"<div data-slot=.*?</div>", drawn)
+    assert entries and all('<dt dir="auto">' in entry and '<dd dir="auto">' in entry for entry in entries)
+    assert re.search(r'<dt dir="auto">Before relying on this<.*?</dt><dd dir="auto">', drawn)
 
 
 def test_page_one_reads_in_one_order_in_every_form() -> None:
@@ -582,13 +585,93 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
         ]
 
     page = _page(said)
-    order = ["Keep September", LUCK_HEADER, HOW_TO_READ_LUCK, "Another arm was also tested", "Why it costs more:"]
-    order += ["Against it:", "Before relying on this", "smaller caveat", page.claims[0].text]
+    order = ["Keep September", LUCK_HEADER, HOW_TO_READ_LUCK, "Another arm was also tested"]
+    # What is lost comes before what explains it, whatever order the document names them in: it is the headline's reason.
+    order += [
+        "What switching from September would change",
+        "What gets worse:",
+        "Why it costs more:",
+        "Before relying on this",
+        "smaller caveat",
+        page.claims[0].text,
+    ]
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page).split("<body>")[1]))
     for form in (plain, doc_page_markdown(page).replace("**", ""), above_appendix_text(page)):
         places = [form.index(part) for part in order]
         assert places == sorted(places)
         assert "Why it costs more::" not in form
+
+
+def _entries(*slots: str) -> _Change:
+    def change(doc: dict[str, Any]) -> None:
+        doc["decision"] = [{"slot": slot, "text": f"It says {slot.replace('_', ' ')}."} for slot in slots]
+
+    return change
+
+
+def _no_control(held: dict[str, Any]) -> None:
+    for arm in held["arms"]:
+        if arm.get("role") == "control":
+            arm.update(role="challenger", reference=True)
+
+
+@pytest.mark.parametrize(
+    ("arms", "input_change", "heading", "better", "worse"),
+    [
+        ([_QWEN], None, f"What switching to {_QWEN} would change", "What gets better", "What gets worse"),
+        ([_QWEN, _OTHER], None, f"What switching from {_CONTROL} would change", "What gets better", "What gets worse"),
+        ([_QWEN, _OTHER], _no_control, "How the options differ", "In favour", "Against"),
+    ],
+)
+def test_the_entries_say_what_they_are_read_about_in_every_campaign_shape(
+    arms: list[str], input_change: _Change | None, heading: str, better: str, worse: str
+) -> None:
+    """Mutation checked: heading any control's campaign as one candidate's switch turns the second red; reading a
+    reference arm as a control, the third."""
+
+    def said(doc: dict[str, Any]) -> None:
+        _comparing(arms, ["passed"])(doc)
+        _entries("watch", "against_it", "in_its_favour")(doc)
+
+    page = _page(said, input_change)
+
+    assert page.decision_title == heading
+    assert [entry.title for entry in page.decision] == [better, worse, "Watch"], "gains, losses, then the rest"
+    assert f"<h2>{heading}</h2><dl>" in re.sub(r'<span class="id">(.*?)</span>', r"\1", _body(page))
+    assert f"## {heading}\n" in doc_page_markdown(page) and f"## {heading}\n" in above_appendix_text(page)
+
+
+def test_entries_that_name_no_gain_or_loss_promise_no_change() -> None:
+    page = _page(_entries("what_is_tangled", "next"))
+
+    assert page.decision_title == "" and "would change" not in _body(page)
+    assert '<div class="points" data-part="decision"><dl>' in _body(page)
+
+
+def test_one_arm_alone_has_nothing_to_switch_to() -> None:
+    name = "prototype2/s3"
+    doc = converted_doc(name)
+    _entries("against_it")(doc)
+    held = ReportInput.model_validate(snapshot_of(name).report_input)
+    assert len(held.arms) == 1, "the control: one arm ran"
+
+    page = build(ReportDoc.model_validate(doc), held, strict=False)
+    assert [entry.key for entry in page.decision] == ["against_it"] and page.decision_title == ""
+
+
+def test_an_entry_of_the_analyst_s_own_title_keeps_it_under_the_heading() -> None:
+    def said(doc: dict[str, Any]) -> None:
+        doc["decision"] = [{"slot": "against_it", "title": "What listeners lose:", "text": "It wanders."}]
+
+    (entry,) = _page(said).decision
+    assert entry.title == "What listeners lose"
+
+
+def test_a_row_of_panels_fills_its_width() -> None:
+    """Three panels in a grid that keeps an empty fourth column are drawn a quarter narrower than their room."""
+    page = doc_page_html(_page())
+    grids = re.findall(r"repeat\(auto-(fill|fit),minmax\(min\(100%,[^)]*rem\),1fr\)\)", page)
+    assert len(grids) >= 3 and set(grids) == {"fit"}
 
 
 def test_a_claim_s_first_sentence_heads_it_and_the_rest_is_text_under_it() -> None:
