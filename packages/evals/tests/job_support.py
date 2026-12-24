@@ -8,12 +8,13 @@ end is observed through ``is_active``, never through the manager's own bookkeepi
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
 import pytest
 
 from threetears.evals.schema.models import EvalRun
+from threetears.evals.schema.stamps import Clock, system_clock
 from threetears.evals.kernel.storage import JobStore
 from threetears.evals.run.jobs import EvalJobManager, WorkFn
 
@@ -23,8 +24,13 @@ __all__ = ["InMemoryRunStore", "blocked_work", "cancelled", "settled", "start_tr
 class InMemoryRunStore(JobStore):
     """In-memory storage covering the EvalRun surface the job manager touches."""
 
-    def __init__(self) -> None:
+    def __init__(self, clock: Clock = system_clock) -> None:
         self.runs: dict[str, EvalRun] = {}
+        self._clock = clock
+
+    @property
+    def clock(self) -> Clock:
+        return self._clock
 
     def save_eval_run(self, run: EvalRun, *, if_match: str | None = None) -> None:
         self.runs[run.id] = run
@@ -52,7 +58,10 @@ def blocked_work() -> tuple[Any, asyncio.Event]:
 
 
 async def start_tracked(
-    manager: EvalJobManager, members: Sequence[tuple[EvalRun, WorkFn, float | None]]
+    manager: EvalJobManager,
+    members: Sequence[tuple[EvalRun, WorkFn, float | None]],
+    *,
+    drains: Mapping[str, Callable[[], object]] | None = None,
 ) -> set[asyncio.Task[Any]]:
     """Start a launch group and return the job tasks it added to the loop.
 
@@ -63,11 +72,13 @@ async def start_tracked(
     :ptype manager: EvalJobManager
     :param members: ``(run, work, job_timeout_s)`` per run, as ``start_group`` takes them.
     :ptype members: Sequence[tuple[EvalRun, WorkFn, float | None]]
+    :param drains: By run id, what its first cancel calls, as ``start_group`` takes it.
+    :ptype drains: Mapping[str, Callable[[], object]] | None
     :return: The group's job tasks.
     :rtype: set[asyncio.Task[Any]]
     """
     before = asyncio.all_tasks()
-    await manager.start_group(members)
+    await manager.start_group(members, drains=drains)
     tasks = asyncio.all_tasks() - before
     assert len(tasks) == len(members), f"expected one task per member, found {len(tasks)} for {len(members)}"
     return tasks

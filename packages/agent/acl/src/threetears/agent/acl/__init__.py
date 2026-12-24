@@ -91,6 +91,11 @@ public surface — persistence:
   rbac tables, GENERATED from the Collection schemas above. every
   process that evaluates locally needs it, and the hand-written
   copies drifted; see :mod:`threetears.agent.acl.tables`.
+- :func:`threetears.agent.acl.l3_tables.register_acl_tables` -- the five
+  tables as the migrations leave them, for a consumer whose database is
+  held to its SQLAlchemy metadata. imported from its module, not from
+  here: it reads the migrations' frozen stamping, which this package's
+  import should not pull in.
 - :func:`row_scope_for_customer` -- the ``row_scope`` rule ``groups``
   and ``namespaces`` share, stated once. ``groups`` is keyed on the
   composite ``(row_scope, group_id)``, so a caller addressing a group

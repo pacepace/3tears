@@ -304,7 +304,7 @@ def test_no_src_roots_fails(tmp_path: Path) -> None:
 
 def test_the_runner_fails_on_a_planted_violation(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """strict mode, the default, turns a violation into a test failure naming the site."""
-    monkeypatch.delenv("AUDIT_ROW_DELETES_ENFORCEMENT_MODE", raising=False)
+    monkeypatch.delenv("THREETEARS_AUDIT_ROW_DELETES_ENFORCEMENT_MODE", raising=False)
     source = """
         async def erase_person(db, person):
             await db.execute("DELETE FROM audit_events WHERE actor = $1", person)

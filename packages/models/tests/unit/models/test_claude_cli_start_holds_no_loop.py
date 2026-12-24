@@ -120,21 +120,25 @@ def _options(cli: Path, **more: Any) -> Any:
 
 
 def test_the_sdk_starts_its_cli_through_its_module_global_anyio() -> None:
-    """The premise of the fix, true of claude_agent_sdk 0.2.163: the transport calls ``open_process`` on
-    its module's ``anyio``. An SDK that spawns some other way must fail here, not freeze workers again."""
+    """The premise of the fix, true of claude_agent_sdk 0.2.163 and 0.2.201: every process the transport
+    starts, it starts with ``open_process`` on its module's ``anyio``. An SDK that spawns some other way
+    must fail here, not freeze workers again. 0.2.201 dropped the ``claude -v`` probe 0.2.163 spawned: it
+    reads the version from the CLI's init message, so the CLI is the one spawn left."""
     # read as text: the transport module is the SDK's own private module
     spec = importlib.util.find_spec("claude_agent_sdk")
     assert spec is not None and spec.origin is not None
     source = (Path(spec.origin).parent / "_internal" / "transport" / "subprocess_cli.py").read_text(encoding="utf-8")
     assert "\nimport anyio\n" in source
     assert "self._process = await anyio.open_process(" in source  # the CLI
-    assert "version_process = await anyio.open_process(" in source  # its `claude -v` probe, when not skipped
+    # no spawn but through that global: not another anyio name, not asyncio's, not the stdlib's
+    assert source.count("open_process(") == source.count("anyio.open_process(")
+    for other_spawn in ("create_subprocess_exec(", "create_subprocess_shell(", "Popen(", "subprocess.run("):
+        assert other_spawn not in source, f"the transport spawns through {other_spawn}"
 
 
 async def test_a_pooled_start_keeps_the_loop_running_while_the_spawn_blocks(
-    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]]
 ) -> None:
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     async with _LoopStall() as stall:
         session = await PooledCliSession.start(_options(stand_in_cli), key="k")
     try:
@@ -157,9 +161,8 @@ async def test_a_missing_cli_is_a_start_failure_and_not_a_hang(tmp_path: Path) -
 
 
 async def test_a_start_cancelled_while_spawning_kills_the_child_it_started(
-    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]], monkeypatch: pytest.MonkeyPatch
+    stand_in_cli: Path, slow_spawn: list[subprocess.Popen[bytes]]
 ) -> None:
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     starting = asyncio.create_task(PooledCliSession.start(_options(stand_in_cli), key="k"))
     await asyncio.sleep(_SPAWN_BLOCKS / 5)
     starting.cancel()
@@ -178,7 +181,6 @@ async def test_a_start_given_up_after_a_pipe_is_joined_leaves_no_fd_with_the_loo
 ) -> None:
     """Cancelled while joining the child's stderr (its third pipe): stdin and stdout are already joined
     to the loop. Neither fd may stay registered, and a new pipe given the same fd number must work."""
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
     cli = tmp_path / "claude"
     cli.write_text(_STAND_IN_CLI_WITH_A_GRANDCHILD, encoding="utf-8")
     cli.chmod(0o755)
@@ -247,12 +249,9 @@ async def test_a_start_given_up_after_a_pipe_is_joined_leaves_no_fd_with_the_loo
             os.close(w)
 
 
-def test_a_cli_whose_loop_closed_is_still_reaped_when_it_exits(
-    stand_in_cli: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_a_cli_whose_loop_closed_is_still_reaped_when_it_exits(stand_in_cli: Path) -> None:
     """A pooled session can outlive the loop that started it (the pool abandons such sessions by
     signal). Its CLI must still be collected when it exits, not left a zombie for the worker's life."""
-    monkeypatch.setenv("CLAUDE_AGENT_SDK_SKIP_VERSION_CHECK", "1")
 
     async def start() -> int | None:
         return (await PooledCliSession.start(_options(stand_in_cli), key="k")).pid

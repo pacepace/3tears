@@ -2,7 +2,7 @@
 
 Two prompts read 30 invoices (clean, multi-currency, noisy OCR); the first is the control.
 ``python -m threetears.evals examples/3-invoices/compare.py`` replays ``recordings/invoices.jsonl`` offline, and
-``RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. As recorded on deepseek/deepseek-v4-flash:
+``THREETEARS_EVALS_RECORD=1`` with ``OPENROUTER_API_KEY`` set records it again. As recorded on deepseek/deepseek-v4-flash:
 180 calls, $0.0105 (the recording's own cost_usd fields, summed).
 """
 

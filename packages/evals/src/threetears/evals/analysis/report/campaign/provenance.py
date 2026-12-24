@@ -14,7 +14,9 @@ Six disclosures are report-wide:
 - **latency read under concurrency**, which every comparison leaves out;
 - **request settings not confirmed**, for the judge or the simulated user;
 - **a judge not yet calibrated** against people's labels, whose scores are then directional
-  (``AnalysisContextBundle.judge_evidence_tiers``): a state with its next step, never a failure.
+  (``AnalysisContextBundle.judge_evidence_tiers``): a state with its next step, never a failure; and a claims judge
+  whose verdicts no person has checked, whose claim readings are then directional (each claim reading's arms'
+  ``evidence_tier``).
 
 Each of these has its line on the first screen (:func:`caveat_blocks`) and its detail one step down
 (:func:`provenance_blocks`, :func:`aspect_provenance_blocks`, :func:`setup_disclosure`, :func:`calibration_blocks`).
@@ -29,15 +31,22 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Mapping, Sequence
-from typing import Literal
+from typing import Final, Literal
 
-from threetears.evals.analysis.arms import short_digest
+from threetears.evals.analysis.arms import arm_names, short_digest
 from threetears.evals.analysis.contention import reader_latency_sentence
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, CriterionKind, LateCriterion
+from threetears.evals.analysis.report.campaign.aa_words import (
+    aa_checks_of,
+    aa_opens,
+    aa_replayed,
+    aa_sentences,
+    aa_separated,
+)
 from threetears.evals.analysis.report.campaign.common import named_arms
-from threetears.evals.analysis.report.campaign.names import AspectNames, measure_name_of
+from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
-from threetears.evals.analysis.report.decision import floor_statement
+from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
@@ -49,14 +58,17 @@ from threetears.evals.analysis.report.model import (
     TableCell,
     TableColumn,
 )
-from threetears.evals.analysis.report.words import judged_name, label_case
+from threetears.evals.analysis.report.words import label_case
+from threetears.evals.analysis.style import judged_name
 from threetears.evals.analysis.style import ArmName
 from threetears.evals.kernel.campaign import EvalCampaign
+from threetears.evals.analysis.style import measure_name_of
 
 __all__ = [
     "aspect_provenance_blocks",
     "calibration_blocks",
     "caveat_blocks",
+    "calibration_sentences",
     "for_the_campaign",
     "provenance_blocks",
     "question_blocks",
@@ -69,7 +81,7 @@ __all__ = [
 _EXPLORATORY = "Exploratory comparison."
 
 #: A report-wide disclosure's kind, each with a line on the first screen.
-_Kind = Literal["late", "untimed", "latency", "settings", "judge"]
+_Kind = Literal["late", "untimed", "latency", "settings", "judge", "aa"]
 
 #: The id each report-wide caveat line carries, by its kind: the mark a fold leaves it out by.
 _CAVEAT_ANCHORS: dict[_Kind, str] = {
@@ -78,6 +90,7 @@ _CAVEAT_ANCHORS: dict[_Kind, str] = {
     "latency": "caveat-latency",
     "settings": "caveat-settings",
     "judge": "caveat-judge",
+    "aa": "caveat-aa",
 }
 
 #: What each report-wide caveat line speaks for, by its kind. A judge's is said as how its scores were measured;
@@ -88,25 +101,29 @@ _CAVEAT_SOURCES: dict[_Kind, DisclosureSource] = {
     "latency": "measurement",
     "settings": "measurement",
     "judge": "measurement",
+    "aa": "apparatus",
 }
 
 #: A disclosure whose detail is stated in full one step down: on an aspect's own page in its methods (the judge's in
 #: what was not tested), on a campaign's page as a row of Design & provenance.
-_SetupKind = Literal["latency", "settings", "judge", "cost"]
+_SetupKind = Literal["latency", "settings", "judge", "judge_checked", "cost", "aa"]
 
 #: The id an aspect's own line stating a disclosure in full carries, by its kind.
 _SETUP_ANCHORS: dict[_SetupKind, str] = {
     "latency": "setup-latency",
     "settings": "setup-settings",
     "judge": "setup-judge",
+    "judge_checked": "setup-judge-checked",
     "cost": "setup-cost",
+    "aa": "setup-aa",
 }
 
 #: What an aspect's own methods line stating a disclosure in full speaks for, by its kind.
-_SETUP_SOURCES: dict[Literal["latency", "settings", "cost"], DisclosureSource] = {
+_SETUP_SOURCES: dict[Literal["latency", "settings", "cost", "aa"], DisclosureSource] = {
     "latency": "measurement",
     "settings": "measurement",
     "cost": "cost",
+    "aa": "apparatus",
 }
 
 #: Each disclosure's name in the Design & provenance table, in the order its rows are laid out.
@@ -114,7 +131,9 @@ _SETUP_NAMES: tuple[tuple[_SetupKind, str], ...] = (
     ("latency", "latency read under concurrency"),
     ("settings", "request settings not confirmed"),
     ("judge", "judge scores directional"),
+    ("judge_checked", "judge checked against people"),
     ("cost", "cost as routed"),
+    ("aa", "A/A check"),
 )
 
 #: The tables stating the report-wide disclosures' detail, on a campaign's page and an aspect's own.
@@ -127,11 +146,8 @@ def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlo
     asks none of one arm measured, nothing: the lead says what the page is, the arm's figure and its count.
 
     :param campaign: The campaign.
-    :ptype campaign: EvalCampaign
     :param compares: Whether the page compares arms (a change or a choice), not one arm measured.
-    :ptype compares: bool
     :return: The question's line, the line saying the page is exploratory, or nothing.
-    :rtype: list[ReportBlock]
     """
     if not campaign.question.strip():
         if not compares:
@@ -170,9 +186,39 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
         lines.append(("latency", _LATENCY_LINE.format(where=where(contended, total))))
     if unconfirmed := [named(bundle.aspect) for bundle in bundles if bundle.request_settings_disclosure]:
         lines.append(("settings", _SETTINGS_LINE.format(where=where(unconfirmed, total))))
-    if directional := [named(bundle.aspect) for bundle in bundles if _calibration_sentences(bundle)]:
+    if directional := [named(bundle.aspect) for bundle in bundles if _directional_sentences(bundle)]:
         lines.append(("judge", _JUDGE_LINE.format(where=where(directional, total))))
+    if opened := [bundle for bundle in bundles if aa_opens(bundle)]:
+        lines.append(("aa", _aa_line(opened, [named(bundle.aspect) for bundle in opened], total)))
     return lines
+
+
+def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
+    """The first screen's one line on the A/A checks that did not show the setup level: the aspects where one separated
+    (the setup alone moves a reading there), then those where none could be made because both set-ups replayed a
+    recording, then those where one came out undecided or does not speak for every arm."""
+    separated: list[str] = []
+    replayed: list[str] = []
+    rest: list[str] = []
+    for bundle, name in zip(opened, names, strict=True):
+        short = [check for check in aa_checks_of(bundle) if check.result != "met"]
+        if any(aa_separated(check) for check in short):
+            separated.append(name)
+        elif all(aa_replayed(check) for check in short):
+            replayed.append(name)
+        else:
+            rest.append(name)
+    said = []
+    if separated:
+        said.append(
+            f"The A/A check separated on {where(separated, total)}: an arm set up twice read differently from itself, "
+            "so the test setup alone moves those readings."
+        )
+    if rest:
+        said.append(f"The A/A check does not show the test setup level for every arm on {where(rest, total)}.")
+    if replayed:
+        said.append(f"The A/A check could not be made on {where(replayed, total)}: both set-ups replayed a recording.")
+    return " ".join(said)
 
 
 #: What a late criterion of each kind is called where the late line names what was set late.
@@ -181,6 +227,7 @@ _LATE_NOUNS: dict[CriterionKind, str] = {
     "control": "control",
     "margin": "margin",
     "bar": "bar",
+    "primary_reading": "primary reading",
     "guardrail": "guardrail margin",
     "floor": "floor",
 }
@@ -232,11 +279,8 @@ def timing_caveats(bundles: Sequence[AnalysisContextBundle], names: AspectNames 
     can be ordered. An analysis's listing line says these after its warnings.
 
     :param bundles: Each aspect's evidence, in the campaign's order; one for an aspect's own page.
-    :ptype bundles: Sequence[AnalysisContextBundle]
     :param names: What the page calls each aspect; None names each by :func:`aspect_name`.
-    :ptype names: AspectNames | None
     :return: The lines; none where every criterion came before its readings and every result is timed.
-    :rtype: list[str]
     """
     return [line for kind, line in _lines(bundles, names) if kind in ("late", "untimed")]
 
@@ -249,14 +293,10 @@ def caveat_blocks(
     whole page, naming where it holds; each carries the id its kind marks it by.
 
     :param bundles: Each aspect's evidence, in the campaign's order; one for an aspect's own page.
-    :ptype bundles: Sequence[AnalysisContextBundle]
     :param section: The first-screen section they sit in: ``warnings`` on a campaign's page, ``header`` on an
         aspect's.
-    :ptype section: ReportSection
     :param names: What the page calls each aspect; None names each by :func:`aspect_name`.
-    :ptype names: AspectNames | None
     :return: The lines; none where nothing holds.
-    :rtype: list[ReportBlock]
     """
     return [
         DisclosureBlock(
@@ -284,9 +324,7 @@ def priced_aspects(bundles: Sequence[AnalysisContextBundle]) -> list[str]:
     figure and the writer's view hands one.
 
     :param bundles: Each aspect's evidence, in the campaign's order.
-    :ptype bundles: Sequence[AnalysisContextBundle]
     :return: The labels; none where no arm on any aspect was priced.
-    :rtype: list[str]
     """
     return [
         bundle.aspect
@@ -296,7 +334,7 @@ def priced_aspects(bundles: Sequence[AnalysisContextBundle]) -> list[str]:
 
 
 def setup_disclosure(
-    kind: Literal["latency", "settings", "cost"],
+    kind: Literal["latency", "settings", "cost", "aa"],
     bundle: AnalysisContextBundle,
     arm: Callable[[str], str],
     *,
@@ -307,15 +345,10 @@ def setup_disclosure(
     is its runs' provider routing's; None where it does not hold.
 
     :param kind: Which disclosure.
-    :ptype kind: Literal['latency', 'settings', 'cost']
     :param bundle: The aspect's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param arm: An arm's name on the page, by its variant key.
-    :ptype arm: Callable[[str], str]
     :param forms: The page's forms, which print the counts a stored sentence holds.
-    :ptype forms: PageForms
     :return: The line, folded in the methods' disclosures, or None.
-    :rtype: DisclosureBlock | None
     """
     text = _setup_detail(kind, bundle, arm, forms)
     if text is None:
@@ -325,17 +358,17 @@ def setup_disclosure(
     )
 
 
-def calibration_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
-    """An aspect's own line on each judge not yet calibrated against people's labels, in what was not tested: where
-    each judge stands and what to do next, the detail its first screen's caveat line points at; nothing where every
-    judge is calibrated or has met or missed its criterion.
+def calibration_blocks(bundle: AnalysisContextBundle, arm: Callable[[str], str] | None = None) -> list[ReportBlock]:
+    """An aspect's own line on where each judge stands against people, in what was not tested: each judge not yet
+    calibrated and what to do next, the detail its first screen's caveat line points at, and each claims judge as its
+    claim read's check left it; nothing where every rubric judge is calibrated or has met or missed its criterion and
+    no claim criterion was read.
 
     :param bundle: The aspect's evidence.
-    :ptype bundle: AnalysisContextBundle
+    :param arm: Names an arm by its variant key, as the page does; None names it by its variant.
     :return: The line, or nothing.
-    :rtype: list[ReportBlock]
     """
-    said = _calibration_sentences(bundle)
+    said = calibration_sentences(bundle, arm)
     if not said:
         return []
     return [
@@ -349,12 +382,31 @@ def calibration_blocks(bundle: AnalysisContextBundle) -> list[ReportBlock]:
     ]
 
 
-def _calibration_sentences(bundle: AnalysisContextBundle) -> list[str]:
-    """Each judge not yet calibrated against people, as a state and its next step, never as a failure.
+def calibration_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], str] | None = None) -> list[str]:
+    """Where each judge stands against people, as a state and its next step, never as a failure: each rubric judge not
+    yet calibrated, then each claim criterion's judge in the state its claim read's check left it in (calibrated, not
+    met, not yet decided, or with no read at all), with the arms a lean test could not read.
 
     A new judge has no labels, so on a first campaign this is said on every report: where the judge stands and what
     to do next, one sentence per judge and state, every dimension it holds for named once.
+
+    :param bundle: The aspect's evidence.
+    :param arm: Names an arm by its variant key, as the surface does; None names it by its variant.
+    :return: The sentences.
     """
+    return _rubric_sentences(bundle) + [said for said, _ in _claim_calibration_sentences(bundle, arm)]
+
+
+def _directional_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], str] | None = None) -> list[str]:
+    """The calibration sentences that leave a judge's readings directional: every one but a claims judge's met check,
+    and the arms its lean test could not read, which say what holds rather than what is still to do."""
+    return _rubric_sentences(bundle) + [
+        said for said, directional in _claim_calibration_sentences(bundle, arm) if directional
+    ]
+
+
+def _rubric_sentences(bundle: AnalysisContextBundle) -> list[str]:
+    """Each rubric judge not yet calibrated against people's labels, by judge and state."""
     by_judge: dict[tuple[str, bool, int], list[str]] = {}
     for tier in bundle.judge_evidence_tiers:
         criterion = tier.calibration
@@ -366,7 +418,9 @@ def _calibration_sentences(bundle: AnalysisContextBundle) -> list[str]:
             criterion.results_needed or criterion.min_results,
         )
         dims = by_judge.setdefault(key, [])
-        if (dim := judged_name(tier.rubric_dim)) not in dims:
+        # A unit dimension's says so: the same dimension asked of whole outputs is calibrated apart.
+        dim = judged_name(tier.rubric_dim) + (" (each unit)" if tier.per_unit else "")
+        if dim not in dims:
             dims.append(dim)
     said = []
     for (judge, none_yet, more), dims in by_judge.items():
@@ -379,6 +433,112 @@ def _calibration_sentences(bundle: AnalysisContextBundle) -> list[str]:
     return said
 
 
+#: What a claim read's check against people names each question it asked by.
+_QUESTION_WORDS: Final[dict[str, str]] = {"true": "truth", "grounded": "groundedness", "is_claim": "what is a claim"}
+
+#: Each state a claim read's check can leave a question in, worded as a rubric judge's calibration is: the state, why,
+#: and whether the readings stay directional.
+_CHECK_WORDS: Final[dict[str, tuple[str, str, bool]]] = {
+    "met": ("is calibrated", "people's checks of its claim verdicts met the calibration bar", False),
+    "not_met": (
+        "is not calibrated",
+        "people's checks of its claim verdicts fell short of the calibration bar, so its readings are directional",
+        True,
+    ),
+    "undecided": (
+        "is not yet calibrated",
+        "too few of its claim verdicts checked by people so far to decide, so its readings are directional",
+        True,
+    ),
+    "insufficient": (
+        "is not yet calibrated",
+        "too few of its claim verdicts checked by people so far to decide, so its readings are directional",
+        True,
+    ),
+}
+
+
+#: Said of a claims judge whose groundedness no claim read has checked: the grounded share is the grader's own
+#: judgement that the text it cites supports a claim (code checks a citation's provenance, never its support), so it
+#: screens until people check that judgement (owner, 2026-12-11, provenance only).
+_SUPPORT_SCREEN: Final = (
+    "Its grounded share is its own judgement that the text it cites supports each claim, which code does not check, so "
+    "it reads as a screen until a claim read closes on it."
+)
+
+
+def _claim_calibration_sentences(
+    bundle: AnalysisContextBundle, arm: Callable[[str], str] | None = None
+) -> list[tuple[str, bool]]:
+    """Each claim criterion's judge as its check against people left it, in a rubric dimension's words, each sentence
+    with whether it leaves the readings directional. A criterion its campaign has a closed claim read of
+    (``AnalysisContextBundle.claim_checks``) is said in that read's state, question by question: calibrated (met), not
+    calibrated (not met), or not yet calibrated (undecided, or too little to decide), and each question whose lean test
+    could not read some arm names those arms. One with no closed read is uncalibrated: no person has checked its
+    verdicts. People check a claims judge's verdicts, never its scores, so no count of labels to rate is named. A
+    criterion with a grounded share whose groundedness no closed read asked about says that share is the grader's own
+    judgement of support, a screen until a claim read closes on it.
+
+    :param bundle: The aspect's evidence.
+    :param arm: Names an arm by its variant key, as the surface does; None names it by its variant.
+    :return: The sentences, criterion by criterion in name order; none where no claim criterion was read.
+    """
+    criteria = sorted({measure.instrument for measure in bundle.judged_measures if measure.instrument is not None})
+    if not criteria:
+        return []
+    judges = list(dict.fromkeys(level.judge_model for level in bundle.judge_change.levels)) or ["an unnamed judge"]
+    judge = " and ".join(judges)
+    checks = {check.criterion: check for check in bundle.claim_checks}
+    claimed = {measure.name for measure in bundle.judged_measures if measure.instrument is not None}
+    variants = arm_names(bundle.variant_index)
+    name = arm if arm is not None else (lambda key: variants.get(key) or key)
+    said: list[tuple[str, bool]] = []
+    for criterion in criteria:
+        check = checks.get(criterion)
+        screen = f"{criterion}_grounded_share" in claimed
+        if check is None or not check.questions:
+            said.append(
+                (
+                    f"Judge {judge} is uncalibrated on {criterion}: no person has checked its claim verdicts yet, so "
+                    "its readings are directional." + (f" {_SUPPORT_SCREEN}" if screen else ""),
+                    True,
+                )
+            )
+            continue
+        by_result: dict[str, list[str]] = {}
+        for question in check.questions:
+            by_result.setdefault(question.result, []).append(_QUESTION_WORDS.get(question.question, question.question))
+        for result in ("met", "not_met", "undecided", "insufficient"):
+            if result not in by_result:
+                continue
+            state, why, directional = _CHECK_WORDS[result]
+            on = " and ".join(by_result[result])
+            said.append(
+                (f"Judge {judge} {state} on {criterion} {on}: {why} (claim read {check.read_id}).", directional)
+            )
+        if screen and not any(question.question == "grounded" for question in check.questions):
+            # A read that asked truth alone leaves the grader's judgement of support unchecked.
+            said.append(
+                (
+                    f"No claim read on {criterion} has asked whether the cited text supports a claim. "
+                    f"{_SUPPORT_SCREEN}",
+                    True,
+                )
+            )
+        for question in check.questions:
+            if question.lean_untested:
+                arms = ", ".join(name(key) for key in question.lean_untested)
+                words = _QUESTION_WORDS.get(question.question, question.question)
+                said.append(
+                    (
+                        f"Its lean across arms on {criterion} {words} was not tested on {arms}: too few answered "
+                        "claims there.",
+                        False,
+                    )
+                )
+    return said
+
+
 def _setup_detail(
     kind: _SetupKind, bundle: AnalysisContextBundle, arm: Callable[[str], str], forms: PageForms
 ) -> str | None:
@@ -388,9 +548,16 @@ def _setup_detail(
     if kind == "settings":
         return _settings_in_words(forms.stored_counts((bundle.request_settings_disclosure or "").strip())) or None
     if kind == "judge":
-        return " ".join(_calibration_sentences(bundle)) or None
+        return " ".join(_directional_sentences(bundle, arm)) or None
+    if kind == "judge_checked":
+        # A claims judge's met check, and the arms a lean test could not read: what holds, said beside what is still
+        # to do, so the page names every judge's state.
+        checked = [said for said, directional in _claim_calibration_sentences(bundle, arm) if not directional]
+        return " ".join(checked) or None
     if kind == "cost":
         return COST_ROUTING_CAVEAT if priced_aspects([bundle]) else None
+    if kind == "aa":
+        return " ".join(aa_sentences(bundle, arm)) or None
     sentence = reader_latency_sentence((bundle.latency_contended or "").strip())
     if not sentence:
         return None
@@ -439,16 +606,11 @@ def provenance_blocks(
     time, latency, request settings, each judge not yet calibrated, cost as routed); nothing where none holds.
 
     :param bundles: Each aspect's evidence, in the campaign's order.
-    :ptype bundles: Sequence[AnalysisContextBundle]
     :param labels: The campaign's label for each arm, by variant key, which the detail names arms by.
-    :ptype labels: Mapping[str, str]
     :param names: What the page calls each aspect, and where each one's fold is, which a cell of one aspect links.
-    :ptype names: AspectNames
     :param forms: The page's forms, which state each floor's margin, the counts a stored sentence holds, and a count a
         detail states (results with no ordered time).
-    :ptype forms: PageForms
     :return: The tables, each only where it has a row.
-    :rtype: list[ReportBlock]
     """
 
     def aspects(held: Sequence[str]) -> TableCell:
@@ -508,11 +670,8 @@ def aspect_provenance_blocks(bundle: AnalysisContextBundle, *, forms: PageForms)
     methods: the detail its first screen's one line on them points at.
 
     :param bundle: The aspect's evidence.
-    :ptype bundle: AnalysisContextBundle
     :param forms: The page's forms, which state each floor's margin.
-    :ptype forms: PageForms
     :return: The table, or nothing where every criterion came before its readings.
-    :rtype: list[ReportBlock]
     """
     names = AspectNames.of([bundle])
     return _criteria_table(
@@ -583,11 +742,8 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     the judge, its dimensions or how many of its outputs to rate.
 
     :param report: The aspect's own page.
-    :ptype report: Report
     :param alone: Whether the fold is laid out without the campaign's own blocks.
-    :ptype alone: bool
     :return: The page without them.
-    :rtype: Report
     """
     marks = {*_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - ({_SETUP_ANCHORS["judge"]} if alone else set())
     kept = [
@@ -605,10 +761,13 @@ def _aspects_cell(names: Sequence[str], total: int) -> str:
 
 
 def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: PageForms) -> str:
-    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a guardrail by its dimension,
-    a floor by what it says, in the page's forms."""
+    """Which criterion of its kind ``late`` is, as a row names it: a bar by its measure, a primary reading as its
+    design names it (a measure by its name), a guardrail by its dimension, a floor by what it says, in the page's
+    forms."""
     if late.criterion == "bar" and late.name is not None:
         return measure_name_of(bundle, late.name)
+    if late.criterion == "primary_reading" and late.name is not None:
+        return measure_name_of(bundle, late.name) if late.name in bundle.measure_catalog else late.name
     if late.criterion == "guardrail" and late.name is not None:
         return judged_name(late.name)
     if late.criterion == "floor" and bundle.declared is not None:
@@ -619,8 +778,13 @@ def _criterion_words(bundle: AnalysisContextBundle, late: LateCriterion, forms: 
 
 
 def _criterion_noun(kind: CriterionKind, what: str) -> str:
-    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``guardrail margin on
-    tone``, ``floor that no pass rate drops by more than 10 points``."""
+    """A criterion as its row names it: ``aspect``, ``control``, ``margin``, ``bar on cost``, ``primary reading
+    accuracy``, ``guardrail margin on tone``, ``floor that no pass rate drops by more than 10 points``."""
     if kind in ("aspect", "control", "margin") or not what:
         return kind
-    return {"bar": f"bar on {what}", "guardrail": f"guardrail margin on {what}", "floor": f"floor that {what}"}[kind]
+    return {
+        "bar": f"bar on {what}",
+        "primary_reading": f"primary reading {what}",
+        "guardrail": f"guardrail margin on {what}",
+        "floor": f"floor that {what}",
+    }[kind]

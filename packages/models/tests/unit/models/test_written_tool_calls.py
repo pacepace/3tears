@@ -16,6 +16,7 @@ from langchain_core.tools import tool
 
 from threetears.models.written_tool_calls import (
     WRITTEN_CALL_OPENERS,
+    WRITTEN_CALLS_DROPPED,
     bound_tool_names,
     has_written_tool_call,
     match_bound_tool_name,
@@ -55,6 +56,17 @@ _DSML = (
     "</｜DSML｜ parameter>\n"
     "</｜DSML｜ invoke>\n"
     "</｜DSML｜ calls>"
+)
+
+#: DeepSeek's native block, V3: ``function<sep>NAME`` then fenced JSON (scriob's production incident, 2026-07-22).
+_DEEPSEEK_V3 = (
+    "<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>function<｜tool▁sep｜>read_story_overview\n"
+    '```json\n{"section": "all"}\n```<｜tool▁call▁end｜><｜tool▁calls▁end｜>'
+)
+#: DeepSeek V3.1: ``NAME<sep>{json}``.
+_DEEPSEEK_V31 = (
+    '<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>read_story_overview<｜tool▁sep｜>{"section": "all"}'
+    "<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
 )
 
 _GLM = (
@@ -182,6 +194,42 @@ class TestDeepSeekAndGlm:
     def test_dsml(self) -> None:
         assert _calls(_DSML) == [("conversation_recall", {"conversation_id": "01a0c7a6-2018-70d1-b28b-056a5a4dbf78"})]
 
+    @pytest.mark.parametrize("text", [_DEEPSEEK_V3, _DEEPSEEK_V31])
+    def test_deepseek_native_v3_and_v31(self, text: str) -> None:
+        assert _calls(text) == [("read_story_overview", {"section": "all"})]
+        assert strip_written_tool_calls(f"Reading.\n\n{text}\n\nDone.") == "Reading.\n\nDone."
+
+    def test_deepseek_native_several_calls_in_one_block(self) -> None:
+        text = (
+            "<｜tool▁calls▁begin｜>"
+            '<｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}<｜tool▁call▁end｜>'
+            '<｜tool▁call▁begin｜>function<｜tool▁sep｜>look_up\n```json\n{"q": "tide"}\n```<｜tool▁call▁end｜>'
+            "<｜tool▁calls▁end｜>"
+        )
+        assert _calls(text) == [("look_up", {"q": "ferry"}), ("look_up", {"q": "tide"})]
+
+    def test_deepseek_native_unclosed_runs_to_the_end(self) -> None:
+        text = 'Checking.\n<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}'
+        assert _calls(text) == [("look_up", {"q": "ferry"})]
+        assert strip_written_tool_calls(text) == "Checking."
+
+    @pytest.mark.parametrize(
+        "body",
+        [
+            "look_up<｜tool▁sep｜>not json",
+            'look_up<｜tool▁sep｜>["a list"]',
+            "look_up",
+            'two words<｜tool▁sep｜>{"q": 1}',
+            'function<｜tool▁sep｜>\n```json\n{"q": 1}\n```',
+        ],
+    )
+    def test_deepseek_native_arguments_that_are_no_object_make_no_call(self, body: str) -> None:
+        """Flips if a block whose name or arguments cannot be read without guessing becomes a call."""
+        text = f"<｜tool▁calls▁begin｜><｜tool▁call▁begin｜>{body}<｜tool▁call▁end｜><｜tool▁calls▁end｜>"
+        assert has_written_tool_call(text)
+        assert _calls(text) == []
+        assert strip_written_tool_calls(text) == ""
+
     def test_glm_unclosed(self) -> None:
         assert _calls(_GLM) == [
             ("personality_prompt_update", {"text": "I am sarcastic by default.\n\nI do not pad answers."})
@@ -226,6 +274,8 @@ _ONE_OF_EACH = {
     r"tool_use\b": '<tool_use id="t1" name="web_search">{"query": "ferry"}</tool_use>',
     r"function_calls\b": '<function_calls>\n<invoke name="web_search"></invoke>\n</function_calls>',
     "｜DSML｜": _DSML,
+    "｜tool▁calls▁begin｜": _DEEPSEEK_V31,
+    "｜tool▁call▁begin｜": '<｜tool▁call▁begin｜>look_up<｜tool▁sep｜>{"q": "ferry"}<｜tool▁call▁end｜>',
 }
 
 #: The rows that carry no call of their own: a Hermes value, read with its <function=>, and the
@@ -247,10 +297,25 @@ class TestTheDetectorTheStripperAndTheParserAgree:
         assert strip_written_tool_calls(sample) == ""
         assert strip_written_tool_calls(f"Checking now.\n\n{sample}") == "Checking now."
 
+    @pytest.mark.parametrize("opener", sorted(_ONE_OF_EACH))
+    def test_a_reply_cut_off_inside_its_opening_tag_is_stripped_too(self, opener: str) -> None:
+        """Flips if a tag the reply ended inside, before its ``>``, is detected but left for the person to read."""
+        sample = _ONE_OF_EACH[opener]
+        cut_off = sample[: sample.index(">")]
+        assert has_written_tool_call(cut_off)
+        assert strip_written_tool_calls(cut_off) == ""
+        assert strip_written_tool_calls(f"Checking now.\n\n{cut_off}") == "Checking now."
+
     @pytest.mark.parametrize("opener", sorted(set(_ONE_OF_EACH) - _STRIP_ONLY))
     def test_every_syntax_that_carries_a_call_parses_into_one(self, opener: str) -> None:
         calls = parse_written_tool_calls(_ONE_OF_EACH[opener])
         assert calls and all(call["name"] for call in calls)
+
+    @pytest.mark.parametrize("newline", ["\n", "\r\n"], ids=["lf", "crlf"])
+    def test_a_cut_closes_up_to_one_blank_line_in_the_replys_own_line_breaks(self, newline: str) -> None:
+        """Flips if a CRLF reply keeps the extra blank lines a cut block leaves, where an LF one closes them up."""
+        text = f"One second.{newline * 2}{_DSML}{newline}{_DSML}{newline * 2}Back in a moment."
+        assert strip_written_tool_calls(text) == f"One second.{newline * 2}Back in a moment."
 
     def test_strip_keeps_what_was_said_around_a_call(self) -> None:
         assert strip_written_tool_calls("One second.\n\n" + _DSML + "\n\nBack in a moment.") == (
@@ -433,3 +498,105 @@ class TestARunawayReply:
     def test_at_the_cap_every_call_runs(self) -> None:
         text = "".join(self._invoke("look_up", q=str(i)) for i in range(_CAP))
         assert len(promote_written_tool_calls(AIMessage(content=text), ["look_up"])) == _CAP
+
+
+class TestDroppingUnpromotedMarkup:
+    def test_markup_echoed_beside_a_made_call_is_cut_and_the_call_kept(self) -> None:
+        """Flips if a reply that made its call keeps an echo of it as text when the host asked for markup to go."""
+        message = AIMessage(
+            content="Looking.\n\n" + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        assert promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True) == []
+        assert message.content == "Looking."
+        assert [call["id"] for call in message.tool_calls] == ["c1"]
+
+    def test_off_the_echo_stays(self) -> None:
+        message = AIMessage(
+            content="Looking.\n\n" + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        promote_written_tool_calls(message, ["conversation_recall"])
+        assert message.content == "Looking.\n\n" + _DSML
+
+
+class TestACutCallThatCannotRunIsNamed:
+    """``drop_unpromoted`` names the calls it cut in ``response_metadata``, prose left or not, so a reader still sees
+    that the model wrote a call that did not run; not for an echo beside a call the model made, whose call runs."""
+
+    @pytest.mark.parametrize(
+        ("text", "names", "prose"),
+        [
+            ('<invoke name="delete_everything">\n<parameter name="all">yes</parameter>\n', ["delete_everything"], ""),
+            (_INVOKE, ["tool_search", "tool_search"], ""),
+            ('<invoke name="look_u', [], ""),
+            (_UNCLOSED_INVOKE, ["look_test"], "Running the look test now."),
+            ('Sure.\n\n<invoke name="look_u', [], "Sure."),
+        ],
+        ids=[
+            "an unbound call",
+            "two unbound calls",
+            "a tag cut off",
+            "prose and an unbound call",
+            "prose and a cut tag",
+        ],
+    )
+    def test_the_cut_calls_are_named(self, text: str, names: list[str], prose: str) -> None:
+        message = AIMessage(content=text)
+        assert promote_written_tool_calls(message, ["look_up"], drop_unpromoted=True) == []
+        assert message.content == prose
+        assert message.response_metadata[WRITTEN_CALLS_DROPPED] == names
+
+    @pytest.mark.parametrize("prose", ["", "Looking.\n\n"], ids=["echo alone", "prose and echo"])
+    def test_markup_echoed_beside_a_made_call_is_not_flagged(self, prose: str) -> None:
+        """Flips if a reply whose own call runs is marked as a call that did not."""
+        message = AIMessage(
+            content=prose + _DSML,
+            tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}],
+        )
+        promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True)
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+        assert message.content == prose.strip()
+        assert [call["id"] for call in message.tool_calls] == ["c1"]
+
+    def test_drop_off_flags_nothing(self) -> None:
+        text = '<invoke name="delete_everything">\n'
+        message = AIMessage(content=text)
+        promote_written_tool_calls(message, ["look_up"])
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+        assert message.content == text
+
+    def test_a_promoted_reply_carries_no_flag(self) -> None:
+        message = AIMessage(content=_INVOKE)
+        assert promote_written_tool_calls(message, ["tool_search"], drop_unpromoted=True)
+        assert WRITTEN_CALLS_DROPPED not in message.response_metadata
+
+
+class TestACutIsLogged:
+    """An operator chasing a reply that said "Sure." and then did nothing finds the cut call in the log, by name."""
+
+    def test_a_cut_call_that_cannot_run_is_logged_at_warning_with_its_names(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        with caplog.at_level(logging.INFO, logger="threetears.models.written_tool_calls"):
+            promote_written_tool_calls(AIMessage(content="Sure.\n\n" + _INVOKE), ["look_up"], drop_unpromoted=True)
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith("written tool calls that could not run")]
+        assert record.levelno == logging.WARNING
+        assert record.__dict__["extra_data"] == {
+            "count": 2,
+            "tool_names": ["tool_search", "tool_search"],
+            "beside_a_made_call": False,
+        }
+
+    def test_an_echo_beside_a_made_call_is_logged_at_info(self, caplog: pytest.LogCaptureFixture) -> None:
+        message = AIMessage(
+            content=_DSML, tool_calls=[{"name": "conversation_recall", "args": {}, "id": "c1", "type": "tool_call"}]
+        )
+        with caplog.at_level(logging.INFO, logger="threetears.models.written_tool_calls"):
+            promote_written_tool_calls(message, ["conversation_recall"], drop_unpromoted=True)
+
+        [record] = [r for r in caplog.records if r.getMessage().startswith("written tool calls that could not run")]
+        assert record.levelno == logging.INFO
+        assert record.__dict__["extra_data"]["beside_a_made_call"] is True
+        assert record.__dict__["extra_data"]["tool_names"] == ["conversation_recall"]

@@ -49,7 +49,7 @@ pytestmark = [pytest.mark.integration, pytest.mark.docker]
 #: The image the sidecar's own compose file and bake target both write. Overridable, because a
 #: verification run against a stale image is a verification run against code that is not the code
 #: under test.
-_IMAGE = os.environ.get("SCRAPE_SIDECAR_IMAGE", "aibots/nodriver-sidecar:latest")
+_IMAGE = os.environ.get("THREETEARS_SCRAPE_SIDECAR_IMAGE", "aibots/nodriver-sidecar:latest")
 
 #: The sidecar's API port, which is what mints sessions and starts the display.
 _API_PORT = 8088
@@ -113,7 +113,7 @@ def _docker_or_skip() -> None:
         pytest.skip(
             f"the sidecar image {_IMAGE!r} is not present ({exc}). Build it with "
             f"`docker compose -f packages/scrape/sidecar/docker-compose.yml build`, or point "
-            f"SCRAPE_SIDECAR_IMAGE at one."
+            f"THREETEARS_SCRAPE_SIDECAR_IMAGE at one."
         )
 
 
@@ -127,7 +127,7 @@ async def display_address() -> AsyncIterator[tuple[str, int]]:
     """
     _docker_or_skip()
     container = DockerContainer(_IMAGE).with_exposed_ports(_API_PORT, _FORWARD_PORT)
-    # The API binds LOOPBACK by default (entrypoint.sh, BIND_HOST), which is right for the
+    # The API binds LOOPBACK by default (entrypoint.sh, THREETEARS_SCRAPE_SIDECAR_BIND_HOST), which is right for the
     # shipping shape -- Kubernetes, where the front-door container shares the pod's network
     # namespace. A testcontainer has its OWN namespace, so loopback makes the published port
     # unreachable and the health wait below fails with "Server disconnected without sending a
@@ -135,7 +135,7 @@ async def display_address() -> AsyncIterator[tuple[str, int]]:
     # and says so; this must too. Without it this test could not pass at all after the
     # 2026-08-18 change to a loopback default, and nothing noticed because it skips for want
     # of the image on any machine that has not built one.
-    container.with_env("BIND_HOST", "0.0.0.0")
+    container.with_env("THREETEARS_SCRAPE_SIDECAR_BIND_HOST", "0.0.0.0")
     # Chromium is started by the entrypoint whatever this test does with it, and the Docker
     # default of 64 MB of shared memory crashes its renderer on a real page.
     container.with_kwargs(shm_size="1g")

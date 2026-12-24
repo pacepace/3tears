@@ -92,16 +92,16 @@ _POLL_INTERVAL_SECONDS = 0.1
 #: target holds its slot from the moment it is opened until a human says it is done, including
 #: while it sits in the background being slow, so this is a real ceiling on concurrent tabs
 #: rather than a number that is usually not reached.
-DEFAULT_MAX_SLOTS = int(os.environ.get("HITL_MAX_SLOTS", "4"))
+DEFAULT_MAX_SLOTS = int(os.environ.get("THREETEARS_SCRAPE_SIDECAR_HITL_MAX_SLOTS", "4"))
 
 #: Hard session lifetime. A ceiling rather than an idle timeout, because an operator who walks
 #: away mid-solve leaves a live browser holding a target's authenticated session, and "idle"
 #: cannot tell that apart from "reading carefully".
-DEFAULT_SESSION_TTL_SECONDS = float(os.environ.get("HITL_SESSION_TTL_SECONDS", "1800"))
+DEFAULT_SESSION_TTL_SECONDS = float(os.environ.get("THREETEARS_SCRAPE_SIDECAR_HITL_SESSION_TTL_SECONDS", "1800"))
 
 #: How often the reaper checks. Well under the TTL, and not so often that an unattended
 #: container spends its life waking up.
-REAPER_INTERVAL_SECONDS = float(os.environ.get("HITL_REAPER_INTERVAL_SECONDS", "30"))
+REAPER_INTERVAL_SECONDS = float(os.environ.get("THREETEARS_SCRAPE_SIDECAR_HITL_REAPER_INTERVAL_SECONDS", "30"))
 
 #: Budget for replaying a target's nav steps when pulling it into a session. Generous: a human
 #: is already waiting by this point, and failing the replay costs them the whole target.
@@ -153,7 +153,7 @@ class VncLifecycle:
         start_timeout_seconds: float = _START_TIMEOUT_SECONDS,
     ) -> None:
         """
-        :param display_num: X display to share; defaults to ``DISPLAY_NUM``, then 99. The
+        :param display_num: X display to share; defaults to ``THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM``, then 99. The
             same display ``entrypoint.sh`` started Xvfb on and Chromium is drawing to
         :ptype display_num: int | None
         :param rfb_port: loopback port ``x11vnc`` listens on. The default is the port the MIT
@@ -164,7 +164,11 @@ class VncLifecycle:
             connection before calling the launch a failure
         :ptype start_timeout_seconds: float
         """
-        self._display_num = display_num if display_num is not None else int(os.environ.get("DISPLAY_NUM", "99"))
+        self._display_num = (
+            display_num
+            if display_num is not None
+            else int(os.environ.get("THREETEARS_SCRAPE_SIDECAR_DISPLAY_NUM", "99"))
+        )
         self._rfb_port = rfb_port
         self._start_timeout_seconds = start_timeout_seconds
         self._x11vnc: asyncio.subprocess.Process | None = None

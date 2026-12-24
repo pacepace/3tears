@@ -16,7 +16,7 @@ allowlist (always-permitted import sites):
   require a ``# rationale: <specific reason>`` line on the immediately
   preceding line
 
-mode is controlled by the ``NATS_ENFORCEMENT_MODE`` env var:
+mode is controlled by the ``THREETEARS_NATS_ENFORCEMENT_MODE`` env var:
 
 - ``strict`` (default after nats-migration-agents-task-01 closeout):
   violations fail the test. enabled once the migration sweep
@@ -46,7 +46,7 @@ resolved by walking up four parents from this test file:
 enforcement -> tests -> nats -> packages -> repo root.
 """
 
-ENFORCEMENT_MODE = os.environ.get("NATS_ENFORCEMENT_MODE", "strict")
+ENFORCEMENT_MODE = os.environ.get("THREETEARS_NATS_ENFORCEMENT_MODE", "strict")
 
 
 # wrapper modules that LEGITIMATELY consume nats-py
@@ -277,7 +277,7 @@ def test_no_direct_nats_imports_in_3tears_packages(
     elif violations:
         # report mode — log and pass
         print(  # noqa: T201 — diag
-            f"NATS_ENFORCEMENT_MODE=report: {len(violations)} violation(s) "
+            f"THREETEARS_NATS_ENFORCEMENT_MODE=report: {len(violations)} violation(s) "
             f"would fail in strict mode.\n" + "\n".join(violations)
         )
 

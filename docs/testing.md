@@ -38,7 +38,7 @@ package run stays a path, which also works locally.
 Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, which runs
 `./scripts/test.sh` and the suites below that it does not), and on the integration branch before it
 merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
-changed). CI runs everything on every PR as well, except a draft: a draft PR runs no suite, so push to it
+changed). CI runs on every PR as well, except a draft (the YugabyteDB suites run on the merge instead): a draft PR runs no suite, so push to it
 freely, and marking it ready for review runs CI once. On a draft the required `check` is red, saying so
 (never skipped, which would read as a pass), until that run. check-all sends the unit and integration
 suites to the pool first and runs lint, typecheck and the local suites while they run: they wait on the
@@ -91,11 +91,14 @@ runners instead (testament 0.113.0 or later: a client older than 0.113.0 refuses
 whose `[cache] memo` it does not know, and runs nothing; upgrade with
 `uv tool install --force --python 3.14 git+ssh://git@github.com/brookstalley/testament@v<version>`,
 where `testament status --json` names the pool's `coordinator_version`), and none of the above applies. Testament distributes the tests itself, and a run
-there leaves out the integration and `loop_timing` tests, and the `docker` and `secrets` ones
-(`.testament.toml` selects `-m "not integration and not loop_timing and not docker and not
-secrets and not release_tags"`; the `loop_timing` tests have their own suite, one batch a runner, which `test.sh` runs after
-a whole package's unit run, and CI runs them serially on its own runner; the `release_tags` tests have theirs too,
-below). `docker` marks a test that drives a
+there leaves out the integration and `loop_timing` tests, the `docker` and `secrets` ones, and the
+`long_simulation` shards (`.testament.toml` selects `-m "not integration and not loop_timing and not
+docker and not secrets and not long_simulation and not release_tags"`; the `loop_timing` tests have their own suite,
+one batch a runner, which `test.sh` runs after a whole package's unit run;
+the `release_tags` tests have theirs too, below).
+A `long_simulation` test is one shard of the statistics certification
+(`packages/evals/tests/test_certified_simulations.py`), which only the certification command runs, as the
+manifest's `simulation` suite ("Statistical simulations" below). `docker` marks a test that drives a
 Docker daemon itself, which the pool's image has none of, and `secrets` one that reads a
 credential, which never ships to a runner; both run on this machine
 (`tests/enforcement/test_docker_marker.py` and `test_secrets_marker.py` hold them to it). A
@@ -107,7 +110,7 @@ can't take a run, it exits 2 naming the key instead of running the suite on your
 `--capture=no`, `--pdb` and `--trace` need this terminal (testament runs those here whatever the
 manifest says), so the pool can't take them either. With only named test files (`.py` files or
 node ids) the run goes local with them; any wider run (a package, a directory) is refused, exit 2,
-with how to run it. A run gated by an environment variable (`RECORD`, `THREETEARS_LIVE_*`,
+with how to run it. A run gated by an environment variable (`THREETEARS_EVALS_RECORD`, `THREETEARS_LIVE_*`,
 `TAVILY_API_KEY`) stays local, since its tests would skip on runners without it; that is how the
 live Tavily test runs: `TAVILY_API_KEY=... ./scripts/test.sh search packages/search/tests/test_embedded_smoke.py`. Any other run goes local only with
 `TESTAMENT=off` and a stated reason, `TESTAMENT_OFF_REASON="..."`, which `test.sh` prints; without
@@ -227,7 +230,6 @@ The jobs, and what `check` (the one required status) reads:
 | `unit` (the shards) | `route` and `unit-pool` | the whole suite, when route chose the shards or the pool was lost | reads its verdict then |
 | `static` | nothing | lint, typecheck, the CHANGELOG check, the OpenTelemetry and MCP floors | red unless it succeeded |
 | `check` | all of the above | the verdicts, then the attribution check on a pull request | |
-| `yugabyte` | `route`, on the pool route, a pull request into develop or main | the integration suite and its speed tests on YugabyteDB | not read: reported only |
 | `integration` | nothing | the integration tests against service containers | not read: reported only |
 
 `static` and the unit route start together, so a lint or type error reaches a pull request in
@@ -277,9 +279,9 @@ against each row.
 **What the pool runs.** `testament run --suite default --fresh --no-cache --no-fallback -- -m "not
 loop_timing"`. `.testament.toml`'s unit suite, `default` (the manifest is version 3, one table per
 suite; `test.sh` names it too), selects `packages/` and `tests/` with `-m "not integration and not loop_timing
-and not docker and not secrets and not release_tags"`: the tests `ci-unit-tests.sh` partitions, less the `loop_timing`
-ones and the `release_tags` ones (both below), which their own pool suites run; this `-m`
-names `loop_timing` again. `--fresh` runs every batch in a container started cold from the project's image (one
+and not docker and not secrets and not long_simulation and not release_tags"`: the tests `ci-unit-tests.sh`
+partitions, less the `loop_timing` ones, the `long_simulation` shards and the `release_tags` ones (all below), which
+their own pool suites run; this `-m` names `loop_timing` again. `--fresh` runs every batch in a container started cold from the project's image (one
 per runner, removed when the run ends), so nothing an earlier run left in a warm container reaches
 the required check; it costs a cold start and a full `[setup]` (`uv sync`) on each runner it
 reaches. `--fresh` does not turn off the cache, so `--no-cache` makes every test run rather than
@@ -311,6 +313,10 @@ serving an earlier passing result on the same tree. Every difference from the sh
   `loop-timing`'s. It is a shared runner, so a bound can miss there for the runner's sake. `check` is red
   unless the suite passed on the pool or its fallback passed; a suite that never ran is red, never a
   pass.
+- **`long_simulation`** tests are left out of the unit suite, on the pool and on CI's shards. Each is one shard
+  of the statistics certification, which its command sends to the pool as the manifest's `simulation` suite and
+  reads back ("Statistical simulations" below); a `default` run never starts it, and a shard run alone certifies
+  nothing.
 - **`release_tags`** runs in its own pool suite, `release`, the one that ships the release tags (above):
   `testament run --suite release --fresh --no-cache --no-fallback`, after the unit suite's verdict, passed or failed.
   `run`'s outcome is both suites': failed when either failed, `unreachable` when the unit suite passed and the release
@@ -358,20 +364,31 @@ lint, typecheck, the MCP-floor and OpenTelemetry-floor suites and the attributio
 GitHub either way.
 
 **YugabyteDB at the boundary.** The per-merge gate leaves the YugabyteDB suites out (owner ruling
-2026-12-15, test speed). CI runs them in two places, both on the pool and neither part of `check`'s
-verdict, since GitHub's runners have no YugabyteDB to stand in when the pool cannot take the run:
+2026-12-15, test speed), and no push to a pull request starts them in CI (owner ruling 2026-12-23:
+a run per push holds the shared pool, and several at once hold it for hours).
+They run in three places, all on the pool:
 
-- ci.yml's `yugabyte` job, on a pull request into `develop` or `main` (on the pool route only, and
-  skipping its steps for a doc-only change);
+- `./scripts/check-all.sh --boundary`, run by a change's author before a pull request into `develop`
+  or `main`;
+- `.github/workflows/yugabyte-on-merge.yml`, on a merge into `develop` or `main` (a push to either).
+  A newer merge into the same branch cancels the run still going, and contains its commit. A merge
+  that changed only documentation runs neither suite (`scripts/ci-scope.sh`) and cancels nothing: it
+  is decided in a job outside the suites' concurrency group, so the run of the code merge before it
+  goes on. A release
+  merge into `main` runs the tree `develop`'s run already ran, whole again: the suites are declared
+  uncacheable;
 - `.github/workflows/yugabyte-nightly.yml`, every night over `develop` and `evals/main`, one matrix
   entry a ref, each checked out by name (a schedule runs against the default branch, and runs the
-  workflow file as the default branch holds it). `TESTAMENT_CI=off` keeps it off the pool, and with
-  nothing to fall back to it does not run. GitHub reads a schedule only from the default branch, so
-  the nightly does not run until this file reaches `develop`. Until then, a change outside the
-  database paths reaches YugabyteDB only through `check-all.sh --boundary` or a pull request into
-  `develop` or `main`.
+  workflow file as the default branch holds it). GitHub reads a schedule only from the default branch,
+  so the nightly does not run until this file reaches `develop`.
 
-Each runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
+So a break on YugabyteDB is found after the merge, on the branch's own run. Before the merge only
+`./scripts/check-all.sh --boundary` finds it (`test-integration.sh` also sends the suites for a change
+on a database path). Neither workflow is part of `check`'s verdict, since GitHub's runners have no
+YugabyteDB to stand in when the pool cannot take the run. `TESTAMENT_CI=off` keeps both off the pool,
+and with nothing to fall back to they do not run.
+
+Each workflow runs `./scripts/ci-unit-pool.sh run integration_yugabyte` and then
 `run integration_yugabyte_timing` whatever the first ended: `testament run --suite <suite> --fresh
 --no-cache --no-fallback`, the suite's own expression over `packages/` and `tests/`, which selects what
 `test-integration.sh`'s paths do, every area of it (no `--changed-since`). Each run is the suites'
@@ -496,6 +513,90 @@ Two things break under a parallel run that a serial one hides. A fixed `asyncio.
 waits for background work loses the race on a loaded machine: wait for the event itself. And a
 `conftest.py` fixture named like the root one replaces it rather than adding to it, which drops
 the root's per-test reset of process-wide state.
+
+## Statistical simulations
+
+A statistical claim (a comparison continued to five reads separates at most α; an interval covers what it states; an
+engine comparison its operator interrupts does not lean) needs tens of thousands of simulated newcomers to bound. They
+are not run on every build. Instead:
+
+- **Fast guards** run in the unit suite, each in seconds, and fail for a wrong formula: the bet's reading of every
+  sequence of up to twelve pass/fail signs, enumerated and pinned, with the exact single-read error rate it gives;
+  golden p values, e-values and intervals for fixed samples, through the statistics functions and through `Eval.run`'s
+  primary; the first shard of each claim, restated, pinned at the count the product gave it; the engine's exact
+  uninterrupted rates; and smoke runs holding a few newcomers, through the product, read for read to the restatement
+  (`packages/evals/tests/test_stats_guards.py`, `test_small_n_read.py`, `test_rereadable_bet.py`,
+  `test_engine_take_up_null.py`).
+- **Certified claims** are counted by the certification and written to
+  `packages/evals/tests/fixtures/stats_certificate.json`: each claim, its count, its Clopper-Pearson 95% bounds and
+  its seeds, and the digest of every file that decides them. That digest is no list anyone keeps: it is the import
+  closure of the certification's entry points (`stats_certificate.closure()`), every repository file they import, at
+  module level, inside a function, under `TYPE_CHECKING` or by name for a lazy export, computed from the code at
+  certify time; `test_stats_certificate.py` also runs a few simulations in a fresh interpreter and
+  checks every repository file they load is in it. Most claims are counted on the reading restated over the bet alone
+  (`null_newcomers.py`: the package's own statistics functions over the same seeded answers, no `Eval.run`), which
+  the `restated-as-product` claims hold read for read to several hundred newcomers through `Eval.run`. The claims
+  that depend on time (which cells an interrupt finds in flight) run through the product: a drained stop draws
+  nothing afresh, so each drained engine comparison is held exactly to the uninterrupted reading of its first draws
+  and each drained quick-path watcher to the bet over its whole committed path, whose rate the `horizon` claims
+  bound; a stop that cuts is counted. Every one runs at the simulation's full size (engine 800 or 500 a cell,
+  watchers 300 or 1,000). The trade against the simulations they replace: each comparison is held to equality, not
+  to a rate that cannot reject, so one drain race in a checked comparison fails the claim; and as many comparisons
+  run as before, so a race once in a thousand would be seen with chance 26% at 300 newcomers, 63% at 1,000, and
+  above 99.9% over the engine's 7,800 drained comparisons together. Each end of the primary's interval is certified
+  on 4,000 newcomers: a count passes at most 172 misses, so an end that missed 6% of the time (one point past the 5%
+  it states) would pass with chance about one in a million.
+- **`test_stats_certificate.py`**, in the unit suite, fails when a file that computes a reading or states a claim
+  (`stats_certificate.DECIDES`: the statistics, what a family is made of, and the simulations themselves) has changed
+  since the certificate was written, naming the files, each stale claim and the command; and fails on any claim whose
+  count does not clear its target. A change anywhere else in the closure needs no certification of its own. Every
+  package module a deciding file imports is in `DECIDES` or has its reason to be held at a tag in that test, so a
+  module split out of one, or newly imported by one, has to be placed.
+- **A tag is held to the whole closure.** `scripts/check-stats-certificate.py <commit>` refuses a commit where any file
+  the certification imported is not the one it counted, or a claim does not hold. The release workflow runs it on the
+  commit it publishes, and the pre-push hook (`./scripts/install-hooks.sh`, once per clone) on every commit a tag is
+  pushed for, a consumer's pin among them; a tag under `archive/` is not checked. **So certify once before tagging**,
+  on the code being tagged, whatever changed. A runner or engine change that skewed a comparison is found there (owner
+  ruling, 2026-12-01: the closure is some 500 files, and most of what made it stale could move no count).
+
+**Re-certify** from the repository's root when that test says the certificate is stale, and before every tag, and commit the certificate it
+writes:
+
+```bash
+uv run python packages/evals/scripts/certify_stats.py
+```
+
+Every shard runs on the testament pool, in one request of the `simulation` suite: the restated shards (pure
+arithmetic over seeded answers) and the product shards (through `Eval.run` or the engine's operator path) alike, each
+an xdist group of its own so the pool spreads them. Nothing runs on this machine but the request, so the certification
+does not load it. Each shard records the counts its claims read as metrics named by the run's key, which the command
+reads back, asking again for up to ten minutes while the pool's metrics catch up with a request that has passed, and
+naming any shard still missing a count at that limit. A shard that fails fails the command. It exits 1 if a claim
+fails its target, and the certificate it wrote then fails `test_stats_certificate.py` too: a claim that fails is
+reported with its evidence, never re-run until it passes. With the pool down, `--local` runs every shard here, each in a
+process of its own (an hour or more, and it loads this machine).
+
+The command never hangs silently. It prints, flushed as it goes: a start line with its pid; the pool request's id once
+testament accepts it; where the request stands every minute (its state, and how many shards are done, passed and
+failed); each round of the metrics read-back; and each phase's start and end. A `testament run` past an hour, a
+`testament metrics` past two minutes, or under `--local` a shard past 25 minutes, is stopped and fails the run, naming
+which and how long it ran. A request the coordinator lists counts as alive, queued or running, up to the run's one-hour
+limit, which stops a queued request too. The run stalls when the coordinator stops answering for ten minutes
+(`--stall-minutes`), when the request is gone from the coordinator with no verdict for as long, when the request has
+batches running and none finishes for thirty minutes, or, before the request is accepted, under `--local` and while its
+modules load, when nothing moves for ten minutes. A stall writes every thread's stack to its log, names the phase
+(`loading`, `pool request`, `metrics read-back` or `local shards`) and which of those it was (the coordinator's own
+error, when it stopped answering), stops its subprocesses, removes its key file and exits 3. A signal (`timeout`'s
+SIGTERM, a hang-up) stops it with its last line written and its key file removed. A key file left by a killed run is
+replaced at the next run's start, and said so.
+
+**On a stall**, before stopping the run, take its stacks and attach them to the report: `kill -USR1 <pid>` (the pid is
+on its first line, and the signal is caught from then on) writes every thread's stack into its log, and `py-spy dump --pid <pid>` shows the same from
+outside; under `--local`, also `py-spy dump --pid <worker>` on each worker (`pgrep -f 'certify_stats.py --shard'`).
+Then look at the pool's side: `testament status` shows whether its request reached the coordinator.
+
+A claim added to the certification is a `Claim` and its shards in `stats_certificate.py`, with a fast guard beside it
+that fails for a wrong formula.
 
 ## testament's instructions for agents
 
@@ -729,8 +830,8 @@ module, the database test harness, an integration test or a test helper one impo
 package: asyncpg, SQLAlchemy, pgvector or testcontainers; `scripts/gate_scope.py` holds the list and reads the branch
 against the nearest of `origin/develop`, `origin/evals/main` and `origin/main`), when asked (`--yugabyte`), and at the
 boundary (`check-all.sh --boundary`, before a PR into develop or main). It says which, and why, on every run. SQL
-composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's nightly
-YugabyteDB run over develop and evals/main take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
+composed inside a package's collection or store modules outside those paths is not seen; the boundary and CI's YugabyteDB
+runs (on a merge into develop or main, and nightly) take it. They set `THREETEARS_TEST_ENGINE=yugabyte`, and each test
 process's `db_container` is then a one-node YugabyteDB cluster of its own, started as child processes by
 `threetears.core.testing.services.running_yugabyte`:
 
@@ -795,7 +896,7 @@ YugabyteDB alone does (a plan, a budget) is marked `yugabyte_only`, and a run th
 
 This is not hypothetical: `test_a_real_display_is_driven_through_the_pipe` was unpassable on
 every machine for three weeks after the 2026-08-18 change that defaulted the sidecar's
-`BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
+`THREETEARS_SCRAPE_SIDECAR_BIND_HOST` to loopback (correct for the shipping Kubernetes shape, wrong for a testcontainer with
 its own network namespace). Nobody saw it, because the test skips when the sidecar image is absent
 and CI never runs the suite at all -- the skip that hid the breakage was also the reason nobody
 noticed. It surfaced only when a release stopped to ask why 35 tests were skipping.
@@ -854,8 +955,8 @@ golden holds.
 
 **Goldens move only when a change to a page is intended** (owner ruling, 2026-11-06):
 
-1. Regenerate with `HOT_PATH_ORACLE_REGEN=1`, locally and on one process:
-   `TESTAMENT=off TESTAMENT_OFF_REASON="regenerating the hot-path goldens" HOT_PATH_ORACLE_REGEN=1
+1. Regenerate with `THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1`, locally and on one process:
+   `TESTAMENT=off TESTAMENT_OFF_REASON="regenerating the hot-path goldens" THREETEARS_EVALS_HOT_PATH_ORACLE_REGEN=1
    ./scripts/test.sh evals -k hot_path_oracle`. Each
    regenerating test fails, naming the entries it moved with their sizes before and after.
 2. Review the golden diff line by line (`git diff packages/evals/tests/fixtures/hot_path_oracle`).
@@ -899,6 +1000,6 @@ marker on the class moves with the class.
 
 `tests/enforcement/test_fake_protocol_parity.py` enforces this. It is a thin shell over the
 canonical walker in `packages/enforcement/src/threetears/enforcement/fake_parity/`.
-`FAKE_PARITY_ENFORCEMENT_MODE` defaults to `strict`. It catches the drift class where production
+`THREETEARS_FAKE_PARITY_ENFORCEMENT_MODE` defaults to `strict`. It catches the drift class where production
 protocols evolve while test fakes rot silently, until some downstream test happens to call the
 missing method.

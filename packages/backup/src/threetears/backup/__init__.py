@@ -45,6 +45,7 @@ from threetears.backup.selective import (
     SelectiveRestore,
     SelectiveRestorePlan,
 )
+from threetears.backup.store import EngineClosedError
 from threetears.backup.verify import (
     RestoreVerifier,
     VerificationResult,
@@ -67,6 +68,7 @@ __all__ = [
     "DbDumpDriver",
     "DeleteNotAllowedError",
     "DriftComparator",
+    "EngineClosedError",
     "GfsRetention",
     "ManifestNotFoundError",
     "PlannedRow",

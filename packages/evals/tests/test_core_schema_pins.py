@@ -84,21 +84,29 @@ from threetears.evals.schema.versioning import (
 PINNED_CORE_SCHEMA_VERSION = 15
 
 #: The ``CORE_SCHEMA_MINOR`` every digest below was taken under.
-PINNED_CORE_SCHEMA_MINOR = 17
+PINNED_CORE_SCHEMA_MINOR = 38
 
 #: Each core type's validation JSON schema, normalised (:func:`core_shape_digest`), by ``doc_type``.
 CORE_SHAPE_DIGESTS: dict[str, str] = {
-    "eval_action_job": "8604635eddceade0fa625c55c54367f0f42730e751b6631125d422779740910c",
-    "eval_analysis_attempt": "cccec46b874cee468ad550391c61f3111870b4be58de8c527b745ea3b1931762",
-    "eval_generation_slot": "9508399a1c4794a104f73bb2a42757a8ef36f6f51dfbb4fb05fd7faaf2f18fc0",
-    "eval_judge_temperature_check": "6894744c1d99ef9d7fcbb9c428b6273ba15d7e3f4b2b7eb9a1eb6710dcae6394",
-    "eval_launch": "f67f85fde741cab25245601c143025468d1f3759b11db6cd4432670b6f5ce669",
-    "eval_out_of_run_spend": "a95b5e007167b7abbae14f4b0e760586675bcb7122795fe9910073babfd82d58",
-    "eval_result": "0ef690066647c90c8f646bc387cf0a3bb06de67f90216af62dd7675398ab6cc5",
-    "eval_run": "549c75d4d7031041fb27fad0c625a1b576e3a696219b350612246e7e2d851804",
-    "eval_second_judge_pass": "03727ca245877747d673cafdcd838553f4864d43337213925a17120e38ebe5e7",
-    "eval_sweep": "4498d3f92e829ea0dca0707be0a2a39e7a34885c4ba142966098b01cb48290e9",
-    "eval_trace": "981088f15618f3979e42a3c0e0fdd361c657c7cd9f249ac9b73792654a7065ca",
+    # Re-taken at 15.38, which lets a cell's claim evidence carry what its unit dimensions' judge must know beside the
+    # case material (``ClaimEvidence.unit_material``), after 15.37 recorded what each unit-scoped rubric dimension's
+    # judge left on each unit (``EvalResult.unit_scores``), 15.36 let an out-of-run ledger row be a search
+    # (``OutOfRunSpend.provider_unit``) and 15.35 recorded how a cell's web budget reached its units
+    # (``ClaimTally.web_units``); every type's ``schema_minor`` default moved with each. (At 15.34 a sweep's arm gained
+    # ``SweepArmArguments.replicate``.)
+    "eval_action_job": "51df3cb7138922899eb93dda9fa10c50c07a0d63f970fc1ae35b0ef435518d02",
+    "eval_analysis_attempt": "af2bc1547336cedb93e8cc96905bb26a8cdccaac661f2202fd1fc8a7668f73c5",
+    "eval_generation_slot": "85ba0ab71d3135835583347aece1afcfea868df8f722516a08999604d187ccb6",
+    "eval_judge_temperature_check": "b52a62e21295bf914a29ddb8b21e520fedc710710dd663b8d194394dc2860f4d",
+    "eval_launch": "2ea91a2d348b2aaf57d70e7d3a57769c9e79c6808b0d5de1cabf863bb1a2cebc",
+    "eval_out_of_run_spend": "f946104951353d2c36ca3ceb82009be97c54984565d17cab3676b24357bb5c93",
+    "eval_regrade_guard": "04d5508c1f6d4afee039ba291ccb32c7d83aad81e057d0ae393a4df27b466f83",
+    "eval_result": "75fa7423ae14a1f33214deb605c7829aea1554c7585127c401ad3d96ee39ce47",
+    "eval_run": "78b7e3846acf5aaba3f66c1593dc45e0c21e8ff58cf709f496803a7f1271f424",
+    "eval_schedule_fire": "9d5f806b3c6b44d27a72096a0529d82795263e63e19ff15d4bfed212c5a63b71",
+    "eval_second_judge_pass": "7832c8ed814b8edf29e32f50148089ca5f29f37e3f63462b4621f3df681c56ff",
+    "eval_sweep": "9efe76b05ebef18a2a469380536d5c41d7f3a9164357f1a21fd57e5eccd97e21",
+    "eval_trace": "e9c929b719431136c857e31f08514bf56545b54973aece9a9662f65ff487e3f4",
 }
 
 #: The fields the store addresses each core type by, pinned: a step may never touch one, so the set moving
@@ -128,6 +136,7 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "eval_run_id",
             "judge_evidence",
             "judged_artifact",
+            "claim_evidence",
             "schema_minor",
         }
     ),
@@ -138,6 +147,7 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
         {"id", "doc_type", "schema_version", "scope_id", "cancel_requested_at", "cancel_request_reason"}
     ),
     "eval_generation_slot": frozenset({"id", "doc_type", "schema_version", "scope_id", "campaign_id", "attempt_id"}),
+    "eval_regrade_guard": frozenset({"id", "doc_type", "schema_version", "scope_id", "result_id", "holding"}),
     **{
         job_record: frozenset(
             {"id", "doc_type", "schema_version", "scope_id", "cancel_requested_at", "cancel_request_reason"}
@@ -155,6 +165,9 @@ PINNED_ADDRESSING_FIELDS: dict[str, frozenset[str]] = {
             "cancel_requested_at",
             "cancel_request_reason",
         }
+    ),
+    "eval_schedule_fire": frozenset(
+        {"id", "doc_type", "schema_version", "scope_id", "schedule_id", "state", "day", "due_at"}
     ),
 }
 
@@ -174,8 +187,12 @@ FIXTURE_DIGESTS: dict[str, str] = {
     "v15/eval_judge_temperature_check.json": "8a10da2dd4533731e201eb4f72a651e0b82b849e97edb4f709e809abe5975563",
     "v15/eval_launch.json": "e747653cad60721d6990e48625b511f4ec35ae532828364fa1ff635e3e148c70",
     "v15/eval_out_of_run_spend.json": "824e42313cdc4e5cc75cf3b5cf03215b42dd69be441c6471023d90b4ac5f94ef",
+    # A result's re-grade guard as core 15.30 first stores one: held, its lease a minute from when it was taken.
+    "v15/eval_regrade_guard.json": "632e1019d47873c6b260467d1bd26405366bdbda20c3fd09fb7046f8c6eb3f6e",
     "v15/eval_result.json": "667b8ceb1b0971c5a1550bedc2b16c0be976ba96e66ed63bcd3f3dd81ddbff15",
     "v15/eval_run.json": "3d9e6cebeb61e9915790c39553b2f84b5c0377445a61d54e1da43f31b4c7064d",
+    # A schedule's slot as core 15.25 first stores one: a daily slot whose launch completed, handed on.
+    "v15/eval_schedule_fire.json": "6a2ced73429e4734fd4a16fbb4c9665895378eec8471e1217068e57df21c7965",
     "v15/eval_second_judge_pass.json": "9109dc2d7ba6af78d70e159d4905fc9cb6b1272309bdaa7e7969d74e1f769ca6",
     "v15/eval_sweep.json": "bdc1dbb6e5149fe179b54e87de9707f1d84017aef01610c3d2619290b35dea92",
     "v15/eval_trace.json": "3ae2ac356dbf61a3c651713e95cf04a795c8479a028fc52f3a82ed7d74cb5927",

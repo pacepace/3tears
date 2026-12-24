@@ -4,8 +4,8 @@
 (``[suites.integration_yugabyte]`` and its timing suite) to the pool. Those suites cost about three times the whole
 unit suite a run, and a change that never reaches SQL, a migration or a database backend cannot behave differently on
 YugabyteDB than on PostgreSQL, which the integration suite always runs. So the per-merge gate runs them only for a
-change that touches a database path; the boundary (a pull request into develop or main, ``check-all.sh --boundary``)
-and CI's nightly run take them whatever changed.
+change that touches a database path; the boundary (``check-all.sh --boundary``, before a pull request into develop or
+main) and CI's runs on a merge into either and nightly take them whatever changed.
 
 It prints two lines: ``yes`` or ``no``, then why. With ``--base`` it prints only the nearest long-lived branch (below),
 which the gate hands ``testament run --changed-since`` so the integration suites run only the areas the same changes
@@ -31,8 +31,8 @@ What reaches the database:
   base's lock): commits touch the lock dozens of times a month, so its change alone is not enough.
 
 What it cannot see: SQL composed inside a package's collection or store modules outside those paths. The boundary run
-catches those, and CI's nightly over develop and evals/main once its workflow is on develop (docs/testing.md,
-"YugabyteDB at the boundary").
+catches those, as do CI's run on a merge into develop or main and its nightly over develop and evals/main once that
+workflow is on develop (docs/testing.md, "YugabyteDB at the boundary").
 
 Standard library only, and no syntax newer than Python 3.11: the script runs whatever ``python3`` is on PATH.
 """

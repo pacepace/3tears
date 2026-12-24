@@ -63,6 +63,10 @@ FIRST_HOST = "discodon"
 IMPORT_ROOTS_BY_DEPENDENCY: dict[str, tuple[str, ...]] = {
     "httpx": ("httpx",),
     "pydantic": ("pydantic",),
+    # Unicode's own classes no stdlib module reads: the default word boundaries (UAX #29) an extractor's excerpt match
+    # starts and ends on, and the Sentence_Terminal and Quotation_Mark properties the claims kernel splits and folds
+    # text on (owner ruling 2026-12-11)
+    "regex": ("regex",),
     # the family's dependency-free vocabulary and pure builders, the one 3tears package the engine may name: the
     # SQLite store's statements are its keyed builders'. It depends on nothing, so a host gains no closure by it
     "3tears-interfaces": ("threetears.interfaces",),
@@ -275,8 +279,8 @@ def test_the_root_extras_walk_finds_a_module_named_past_the_base_install() -> No
 
 #: A probe's preamble: makes every import root named in ``sys.argv[1]`` (a JSON list) unimportable, as an install
 #: without the extras that provide them is, and defines ``importable(root)``: whether a public root imports and serves
-#: every name of its ``__all__`` (a lazy root imports alone whatever its names need), and, when it does not, the root
-#: it could not import, which must be one of the blocked ones.
+#: every name in its ``__all__`` (a lazy root fails on the first name read, not at import, so import alone proves
+#: nothing), and, when it does not, the root it could not import, which must be one of the blocked ones.
 _WITHOUT_ROOTS = """
 import importlib, json, sys
 

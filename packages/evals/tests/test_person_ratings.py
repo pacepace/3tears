@@ -46,7 +46,8 @@ from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standa
 from threetears.evals.analysis import judge_agreement
 from threetears.evals.ops import OpsHost, result_rate_person
 from threetears.evals.kernel import ConflictError, ValidationFailedError
-from threetears.evals.run import judge_case_labels, rate_result
+from threetears.evals.run import rate_result
+from threetears.evals.run.judge_kind import judge_case_labels
 from threetears.evals.schema import CalibrationRating, EvalResult, JudgeEvidence, RubricDim, RubricScore, label_key_of
 from packages.evals.tests.factories import make_calibration_rating, make_eval_result, memory_storage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
@@ -74,8 +75,8 @@ class _Attests:
     names: dict[str, str]
     asked: list[dict[str, str]] = field(default_factory=list)
 
-    def __call__(self, *, scope_id: str, caller: str, person: str) -> str | None:
-        self.asked.append({"scope_id": scope_id, "caller": caller, "person": person})
+    def __call__(self, *, scope_id: str, caller: str, person: str, operation: str) -> str | None:
+        self.asked.append({"scope_id": scope_id, "caller": caller, "person": person, "operation": operation})
         return self.names.get(person) if caller == self.caller else None
 
 
@@ -127,7 +128,9 @@ async def test_an_attested_persons_rating_is_recorded_as_theirs_with_its_source_
     outcome = await _evals().call(_relay(judged.id), host=_host(fixture, attests), caller=CALLER)
 
     assert not outcome.is_error, outcome.text
-    assert attests.asked == [{"scope_id": TOYHOST_SCOPE, "caller": CALLER.identity, "person": PERSON}]
+    assert attests.asked == [
+        {"scope_id": TOYHOST_SCOPE, "caller": CALLER.identity, "person": PERSON, "operation": "result_rate_person"}
+    ]
     (rating,) = off_loop(fixture.host.eval_host.storage.query_calibration_ratings, TOYHOST_SCOPE, result_id=judged.id)
     assert (rating.rater, rating.rater_kind, rating.score) == (PERSON, "person", 4)
     assert (rating.source, rating.collected_by) == (SOURCE, CALLER.identity)
@@ -237,7 +240,7 @@ async def test_a_host_check_that_raises_propagates_and_nothing_is_written() -> N
     fixture = off_loop(ops_fixture)
     judged = _judged(fixture)
 
-    def broken(*, scope_id: str, caller: str, person: str) -> str | None:
+    def broken(*, scope_id: str, caller: str, person: str, operation: str) -> str | None:
         raise RuntimeError("the host's account directory is down")
 
     with pytest.raises(RuntimeError, match="account directory is down"):
@@ -250,7 +253,7 @@ async def test_a_host_check_that_answers_other_than_a_name_is_a_defect_and_nothi
     """A bare yes, or a blank name, is the host's defect, raised before the result is read, never the caller's."""
     fixture = off_loop(ops_fixture)
 
-    def answers(*, scope_id: str, caller: str, person: str) -> Any:
+    def answers(*, scope_id: str, caller: str, person: str, operation: str) -> Any:
         return answer
 
     with pytest.raises(TypeError, match=f"attests_person returned {answer!r}"):

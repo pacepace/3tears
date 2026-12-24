@@ -35,13 +35,18 @@ Kinds, each the start of a finding's symbol:
 - ``non-key-where``: a ``WHERE`` with bound values, none of them a key (a), purposed index (b) or keyset page (c);
 - ``unknown-schema``: a predicate on a table whose key the walk cannot find;
 - ``unknown-predicate``: a predicate interpolated at run time (``FROM t {where}``, ``WHERE {}``) the walk cannot
-  see, on a read nothing it can see keys: a read the rule cannot judge is never a pass;
+  see, on a read nothing it can see keys; or a FROM item or CTE body that is only an interpolation the walk did not
+  resolve (``FROM ({sub}) AS d``, ``x AS ({helper()})``), whose rows no level sees: a read the rule cannot judge is
+  never a pass;
 - ``truncate``, ``whole-delete``, ``whole-update``: a write to every row;
 - ``whole-maintenance``: ``ANALYZE`` / ``VACUUM`` of a table, which reads it whole;
 - ``whole-copy-out``: ``COPY <table> TO``.
 
 A ``SELECT ... FROM <table>`` with nothing after the table is a *head* (:data:`HEAD`): the caller adds the
-predicate (a keyset pager does), so a head is judged where it is run, not where it is written. Text interpolated
+predicate (a keyset pager does), so a head is judged where it is run, not where it is written. A FROM item or CTE body
+that is only an interpolation (``FROM ({sub}) AS d``) is ``unknown-predicate`` unless the walk wrote
+:data:`JUDGED_STATEMENT` (a builder's statement, judged where it is written) or :data:`CALLER_JUDGED` (a parameter's
+text, judged where the caller writes it, a lone fragment where it is handed to the call) for it. Text interpolated
 between a table and its clauses (``FROM t {where}``), or a whole predicate that is one interpolation, may or may not
 hold the key: unless what the walk can see keys the read, it is ``unknown-predicate``. An interpolated conjunct beside
 what the walk sees counts only as a whole conjunct in its own parentheses (``k = $1 AND ({extra})``, ``NOT
@@ -64,6 +69,7 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, field, replace
 from typing import Final
 
+from threetears.enforcement.no_whole_reads.partitioned import bounded_table
 from threetears.enforcement.no_whole_reads.placeholders import without_hidden_dollars
 from threetears.enforcement.no_whole_reads.schema import (
     COPY_PREFIX,
@@ -80,7 +86,9 @@ from threetears.enforcement.no_whole_reads.schema import (
 )
 
 __all__ = [
+    "CALLER_JUDGED",
     "HEAD",
+    "JUDGED_STATEMENT",
     "condition_shape",
     "KEYED_COUNT",
     "Reader",
@@ -126,10 +134,24 @@ _STATEMENT: Final[re.Pattern[str]] = re.compile(
     re.IGNORECASE | re.DOTALL,
 )
 
+#: a data-modifying ``WITH`` that ends in a write and reads nothing at its top level (``WITH x AS (DELETE FROM t
+#: RETURNING id) DELETE FROM u USING x ...``): read on the masked text, so the CTE bodies' own verbs are blanked, its
+#: CTE list then an ``INSERT``, ``UPDATE`` or ``DELETE`` in the shape :data:`_STATEMENT` gives each. The write's
+#: words are upper case, as a statement's verb is (``with care (some) delete from the list`` is prose). A ``WITH``
+#: ending in a ``SELECT`` is :data:`_STATEMENT`'s
+_WITH_WRITE: Final[re.Pattern[str]] = re.compile(
+    r"^\s*(?i:WITH)\b.*\)\s*(?:"
+    r"(?:INSERT\s+(?:OR\s+\w+\s+)?INTO\s)|(?:UPDATE\s+[\w.\"{}]+(?:\s+(?:AS\s+)?\w+)?\s+SET\s)|(?:DELETE\s+FROM\s)"
+    r")",
+    re.DOTALL,
+)
+
 _NAME: Final[str] = r"((?:\"[^\"]+\"|[\w{}]+)(?:\.(?:\"[^\"]+\"|[\w{}]+))*)"
 _SELECT: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b", re.IGNORECASE)
 _SET_OPERATOR: Final[re.Pattern[str]] = re.compile(r"\b(UNION|INTERSECT|EXCEPT)\b", re.IGNORECASE)
-_FROM: Final[re.Pattern[str]] = re.compile(r"\bFROM\b", re.IGNORECASE)
+#: a clause's ``FROM``, never the comparison ``IS [NOT] DISTINCT FROM`` (an expression's ``EXTRACT(x FROM y)`` sits in
+#: parentheses, which a level's masked text blanks)
+_FROM: Final[re.Pattern[str]] = re.compile(r"(?<!DISTINCT )\bFROM\b", re.IGNORECASE)
 _WHERE: Final[re.Pattern[str]] = re.compile(r"\bWHERE\b", re.IGNORECASE)
 _AFTER_WHERE: Final[re.Pattern[str]] = re.compile(
     r"\b(GROUP\s+BY|ORDER\s+BY|LIMIT|OFFSET|HAVING|WINDOW|RETURNING|FOR\s+(?:UPDATE|SHARE|NO\s+KEY)|ON\s+CONFLICT|"
@@ -158,6 +180,27 @@ _BARE_INTERPOLATION: Final[re.Pattern[str]] = re.compile(r"(?:NOT\s+)?\{\}", re.
 
 #: the same in its own parentheses (``({})``, ``NOT ({})``): whatever text it holds stays inside them
 _OWN_INTERPOLATION: Final[re.Pattern[str]] = re.compile(r"(?:NOT\s*)?\(\s*\{\}\s*\)", re.IGNORECASE)
+
+#: what the walk writes for a placeholder it resolved to a statement judged where that statement is written (a
+#: builder returning ``SELECT ...``, spliced as ``FROM ({helper()}) AS d`` or ``x AS ({helper()})``). Cleaned, it is an
+#: interpolation like any other; only :func:`_unseen_bodies` tells it apart, so such a body is never unseen
+JUDGED_STATEMENT: Final[str] = "{judged}"
+
+#: what the walk writes for a whole parenthesised body whose text is its caller's (a parameter of the function, an
+#: attribute of one, a ``str.join`` of pieces): a statement judged where the caller writes it, and a lone fragment
+#: judged where it is handed to the call. Cleaned, an interpolation like any other; never unseen
+CALLER_JUDGED: Final[str] = "{caller}"
+
+#: every token the walk writes into a statement's text to mark how it read a placeholder. Source text arrives on the
+#: same channel, so the walk escapes each one the code spells (``walker._unspelled_tokens``): a template's field name
+#: never decides how its read is judged
+WALK_TOKENS: Final[tuple[str, ...]] = (PK_TOKEN, JUDGED_STATEMENT, CALLER_JUDGED)
+
+#: a parenthesised body holding only an interpolation, cleaned: a FROM item's or a CTE's whose text the walk never saw
+_ONLY_INTERPOLATED: Final[re.Pattern[str]] = re.compile(r"\(\s*\{(?:pk)?\}\s*\)")
+#: what opens a FROM item that is a parenthesised body besides ``FROM`` and a comma of a FROM list (``_LISTED``):
+#: ``JOIN`` or ``LATERAL``
+_ITEM_OPENED: Final[re.Pattern[str]] = re.compile(r"\b(?:JOIN|LATERAL)\s*$", re.IGNORECASE)
 #: an operand compared in an explicit collation: ``<operand> COLLATE "C"``
 _COLLATE: Final[re.Pattern[str]] = re.compile(r"(.+?)\s+COLLATE\s+(\"[^\"]+\"|\w+)", re.IGNORECASE | re.DOTALL)
 #: a predicate no row passes: a part that only types a ``UNION``'s columns
@@ -181,6 +224,10 @@ _UPDATE: Final[re.Pattern[str]] = re.compile(
     rf"(?<!FOR )(?<!DO )\bUPDATE\s+(?:ONLY\s+)?{_NAME}(?:\s+(?:AS\s+)?(\w+))?\s+SET\b", re.I
 )
 _MAINTENANCE: Final[re.Pattern[str]] = re.compile(rf"^\s*(ANALYZE|VACUUM)(?:\s+\(?[A-Z, ]*\)?)?\s+{_NAME}", re.I)
+#: the relation list a ``DELETE``'s ``USING`` or an ``UPDATE``'s ``FROM`` names, up to its ``WHERE`` or later clause
+_WRITE_SOURCES: Final[re.Pattern[str]] = re.compile(
+    r"\b(?:USING|(?<!DISTINCT )FROM)\b(.*?)(?=\bWHERE\b|\b(?:RETURNING|ORDER\s+BY|LIMIT)\b|$)", re.IGNORECASE
+)
 _COPY_OUT: Final[re.Pattern[str]] = re.compile(rf"^\s*COPY\s+{_NAME}(?:\s*\([^)]*\))?\s+TO\b", re.I)
 
 #: a join keyword or a comma: where one item of a ``FROM`` list ends
@@ -249,6 +296,10 @@ class Reader:
         ``FROM stage0{}`` reads a CTE the function writes as ``WITH stage0 AS``), never a table the catalog knows
     :ivar stated: the statement judged, its literals kept (:func:`_stated`): what a partial index's literal predicate
         (``WHERE status = 'open'``) is matched against, the judged text holding every literal as ``'_'``
+    :ivar partitioned: the tables a sound partition bound declares (``NoWholeReadsConfig.partition_bounds``,
+        lower-case and bare, :mod:`~threetears.enforcement.no_whole_reads.partitioned`): each holds one partition's rows,
+        so a read of one counts as keyed and keys what joins it by key, as bound rows do; the judge still reports the
+        read the bound let through, naming that one table, and goes on to the statement's other relations
     """
 
     schema: SchemaCatalog = field(default_factory=SchemaCatalog)
@@ -262,6 +313,38 @@ class Reader:
     view_keys: tuple[tuple[str, ...], ...] = ()
     local: bool = False
     stated: str = ""
+    partitioned: frozenset[str] = frozenset()
+
+
+def _partition_bounded(relation: _Relation, reader: Reader) -> bool:
+    """whether a relation is a data table a sound partition bound declares (:attr:`Reader.partitioned`).
+
+    :param relation: the relation
+    :ptype relation: _Relation
+    :param reader: the judgement's context
+    :ptype reader: Reader
+    :return: whether it is
+    :rtype: bool
+    """
+    return relation.kind == "data" and bounded_table(relation.name, reader.partitioned) is not None
+
+
+def _unbounded(level: _Level, reader: Reader, judged: tuple[list[bool], list[bool]]) -> tuple[list[bool], list[bool]]:
+    """a level's relations judged as if no partition bound held: which are read by key on their own. The same as
+    ``judged`` when the level reads no bounded table.
+
+    :param level: the level
+    :ptype level: _Level
+    :param reader: the judgement's context
+    :ptype reader: Reader
+    :param judged: :func:`_keyed` of the level under the bounds
+    :ptype judged: tuple[list[bool], list[bool]]
+    :return: ``(keyed, known)``, one flag each per relation
+    :rtype: tuple[list[bool], list[bool]]
+    """
+    if not any(_partition_bounded(relation, reader) for relation in level.relations):
+        return judged
+    return _keyed(level, replace(reader, partitioned=frozenset()))
 
 
 def _interpolation(match: re.Match[str]) -> str:
@@ -285,19 +368,72 @@ def _clean(sql: str) -> str:
     return " ".join(_BRACED.sub(_interpolation, text).split())
 
 
-def is_sql(text: str) -> bool:
+def is_sql(text: str, *, run: bool = False) -> bool:
     """whether ``text`` starts as a SQL statement this rule judges: its verb upper case (``select`` and ``with`` may be
-    lower case; ``Select ...`` and ``delete from ...`` are prose) and the shape that verb has in SQL.
+    lower case; ``Select ...`` and ``delete from ...`` are prose) and the shape that verb has in SQL. A query written
+    in parentheses is a statement when more follows its parentheses (``(SELECT ...) UNION (SELECT ...)``, ``(SELECT
+    ...) ORDER BY k LIMIT 9``), or when ``run`` says the text is run as written (``conn.execute("((SELECT ...))")``);
+    one group alone, or with an alias, is otherwise a fragment another statement splices in (a scalar subquery, a
+    derived table's body), judged where that statement is.
 
     :param text: the text
     :ptype text: str
+    :param run: whether the text is run as written, by the call it is handed to
+    :ptype run: bool
     :return: whether it does
     :rtype: bool
     """
     cleaned = _clean(text)
-    verb = cleaned.split(" ", 1)[0] if cleaned else ""
+    opened = _first_query(cleaned)
+    verb = opened.split(" ", 1)[0] if opened else ""
     cased = verb.isupper() or (verb.islower() and verb in {"select", "with"})
-    return cased and _STATEMENT.match(cleaned) is not None
+    # only a query may be written in parentheses
+    query = opened is cleaned or (verb.upper() in {"SELECT", "WITH"} and (run or not _one_group(cleaned)))
+    return cased and query and (_STATEMENT.match(opened) is not None or _WITH_WRITE.match(_mask(opened)) is not None)
+
+
+def _one_group(text: str) -> bool:
+    """whether text opening with a parenthesis is that one group alone, or with an alias: an expression (a scalar
+    subquery, a derived table's body), not a statement.
+
+    :param text: cleaned SQL opening with ``(``
+    :ptype text: str
+    :return: whether it is
+    :rtype: bool
+    """
+    body = text.lstrip()
+    depth = 0
+    close = len(body)
+    for index, char in enumerate(body):
+        depth += {"(": 1, ")": -1}.get(char, 0)
+        if depth == 0:
+            close = index
+            break
+    return re.fullmatch(r"(?:(?:AS\s+)?(?:\"[^\"]+\"|\w+))?\s*;?", body[close + 1 :].strip(), re.IGNORECASE) is not None
+
+
+def _first_query(text: str) -> str:
+    """the statement's first query with every parenthesis wrapping it taken off: ``(SELECT a FROM t) UNION (...)`` is
+    judged as ``SELECT a FROM t`` is classified, ``((SELECT ...))`` as its ``SELECT``. The text itself when it opens
+    with no parenthesis.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :return: the first query, or ``text``
+    :rtype: str
+    """
+    opened = text
+    while opened.lstrip().startswith("("):
+        body = opened.lstrip()
+        depth = 0
+        close = len(body)
+        for index, char in enumerate(body):
+            depth += {"(": 1, ")": -1}.get(char, 0)
+            if depth == 0:
+                close = index
+                break
+        opened = body[1:close].strip()
+    return opened
 
 
 def _statement_start(text: str) -> int:
@@ -925,7 +1061,10 @@ class _Level:
     :ivar order: the column it orders by first, ``(qualifier, name)``
     :ivar limited: whether a ``LIMIT`` bounds it
     :ivar outer: columns an outer ``WHERE`` binds, pushed into a derived table
-    :ivar correlated: whether it is a subquery, where a column of a relation it does not name is an outer row's
+    :ivar correlated: whether it is a subquery with an outer row (:func:`_has_outer_row`): in a predicate, a lone
+        relation's column compared with an unqualified column it may not hold may be compared with the outer row's.
+        Never a statement's top level, a derived table (``FROM (SELECT ...)``), a CTE's body, or a write: none has an
+        outer row, so an unqualified column-to-column condition there is a join of its own relations, as an ``ON`` is
     :ivar nearest: the column it orders by a distance from first (``ORDER BY embedding <=> $1``), ``(qualifier,
         name)``: with a LIMIT, the k nearest rows, which an approximate-nearest-neighbour index of that column serves
     :ivar enclosing: for a subquery, whether the relation an outer row's qualifier names is read by key at the level
@@ -1027,7 +1166,7 @@ def _outer_keyed(level: _Level, qualifier: str) -> bool:
     :return: whether it binds
     :rtype: bool
     """
-    if not level.correlated or level.enclosing is None:
+    if level.enclosing is None:
         return True
     keyed = level.enclosing(qualifier)
     return keyed is None or keyed
@@ -1172,10 +1311,25 @@ def _keyed(level: _Level, reader: Reader) -> tuple[list[bool], list[bool]]:
                         eq[i].add(name)
                     else:
                         other[i] += 1
-            elif not qualifier and not oq and level.correlated:
+            elif not qualifier and not oq and level.correlated and len(level.relations) == 1:
+                # a lone relation's column compared with an unqualified one it may not hold: the outer row's, by which
+                # the subquery reads one value per outer row. Anywhere else (two relations, or no outer row) the
+                # condition joins the level's own relations, judged as an ``ON`` is
                 for i in mine:
                     eq[i].add(name)
                     eq[i].add(oname)
+            elif not qualifier and not oq and name == oname == PK_TOKEN and count > 1:
+                # one declared key compared with another (``({_key_row(t, key)}) = ({_key_row(k, key)})``): each side
+                # is a key list the code qualifies inside its own interpolation, which the walk reads as ``{pk}``, so
+                # it cannot tell which relation each names. A relation's key equal to itself is no condition anyone
+                # writes, so over exactly two relations the sides are those two's keys, and a bound or keyed one (a
+                # stage's rows, bound keys) keys the other. Over three or more it cannot say which two it joins, so it
+                # joins none: it filters the data relations, and keys none of them
+                if count == 2:
+                    joins.append((0, name, 1, oname))
+                else:
+                    for i in _owner(level, ""):
+                        other[i] += 1
             else:
                 joins.extend((a, name, b, oname) for a in mine for b in theirs if a != b)
         elif atom.kind in {"eq", "range"} and _known(level, qualifier):
@@ -1204,8 +1358,9 @@ def _keyed(level: _Level, reader: Reader) -> tuple[list[bool], list[bool]]:
     for index, relation in enumerate(level.relations):
         for column in relation.using:
             joins.extend((index, column, earlier, column) for earlier in range(index))
-    # bound rows key what joins them; a catalog, an unbound CTE or a function of nothing bound keys nothing
-    keyed = [relation.kind == "source" for relation in level.relations]
+    # bound rows key what joins them; a catalog, an unbound CTE or a function of nothing bound keys nothing. A table
+    # bounded by one partition holds that partition's rows alone, and keys what joins it as bound rows do
+    keyed = [relation.kind == "source" or _partition_bounded(relation, reader) for relation in level.relations]
     known = [True] * count
     grew = True
     while grew:
@@ -1884,7 +2039,8 @@ def _bound_ctes(text: str, depths: list[int], ctes: set[str], reader: Reader) ->
             )
         )
         keyed = placeholder is not None and (not reads or where is not None)
-        if keyed and _judge_select(text, depths, seed.start(), ctes, frozenset(bound), reader) is None:
+        judged = _judge_select(text, depths, seed.start(), ctes, frozenset(bound), reader) if keyed else []
+        if keyed and all(bounded for _, bounded in judged):
             name = match.group(1).strip('"')
             bound |= {name, name.lower()}
     return bound
@@ -1921,15 +2077,14 @@ def _level(
     :return: the level, or None when it reads from nothing
     :rtype: _Level | None
     """
-    opening = _FROM.search(masked)
-    if opening is None:
+    span = _from_span(masked)
+    if span is None:
         return None
-    closing = _FROM_END.search(masked, opening.end())
-    list_end = closing.start() if closing else len(masked)
+    list_start, list_end = span
     relations = _relations(
-        text[start + opening.end() : start + list_end], masked[opening.end() : list_end], ctes, bound_ctes, reader
+        text[start + list_start : start + list_end], masked[list_start:list_end], ctes, bound_ctes, reader
     )
-    where_match = _WHERE.search(masked, opening.end())
+    where_match = _WHERE.search(masked, list_start)
     where: str | None = None
     if where_match is not None:
         after = _AFTER_WHERE.search(masked, where_match.end())
@@ -1944,7 +2099,7 @@ def _level(
         where,
         _order(masked, text[start : start + len(masked)]),
         _LIMITED.search(masked) is not None,
-        correlated=depth > 0,
+        correlated=_has_outer_row(text, depths, start),
     )
     level.outer = _outer_columns(text, depths, start, depth)
     level.nearest = _nearest_order(masked, text[start : start + len(masked)])
@@ -1952,6 +2107,90 @@ def _level(
     if depth > 0:
         level.enclosing = lambda qualifier: _enclosing_keyed(text, depths, start, ctes, bound_ctes, reader, qualifier)
     return level
+
+
+#: what a parenthesised ``SELECT`` follows when its parentheses only group it: a part of a set operation, another
+#: parenthesis, or the statement's start
+_GROUPED: Final[re.Pattern[str]] = re.compile(r"(?:^|\(|\b(?:UNION(?:\s+ALL)?|INTERSECT|EXCEPT))\s*$", re.IGNORECASE)
+#: what a CTE's body (``AS (``, ``AS [NOT] MATERIALIZED (``) or a ``CREATE ... AS (`` follows: never an expression
+_DEFINED_AS: Final[re.Pattern[str]] = re.compile(r"\bAS(?:\s+NOT)?(?:\s+MATERIALIZED)?\s*$", re.IGNORECASE)
+#: what a parenthesised FROM item follows: ``JOIN``, or, inside a FROM list, ``FROM`` or a comma (never ``LATERAL``)
+_JOIN_ITEM: Final[re.Pattern[str]] = re.compile(r"\bJOIN\s*$", re.IGNORECASE)
+_LISTED: Final[re.Pattern[str]] = re.compile(r"(?:\bFROM|,)\s*$", re.IGNORECASE)
+#: the statements whose level may hold a FROM list: a ``SELECT``, a ``DELETE``'s ``USING``, an ``UPDATE``'s ``FROM``
+_LEVEL_HEAD: Final[re.Pattern[str]] = re.compile(r"\bSELECT\b|\bDELETE\s+FROM\b|\bUPDATE\b", re.IGNORECASE)
+
+
+def _from_span(masked: str) -> tuple[int, int] | None:
+    """where a level's FROM list runs, from after its clause ``FROM`` to its ``WHERE``, later clause or end.
+
+    :param masked: the level with deeper text blanked
+    :ptype masked: str
+    :return: ``(start, end)`` in ``masked``; None when it has no ``FROM``
+    :rtype: tuple[int, int] | None
+    """
+    opening = _FROM.search(masked)
+    if opening is None:
+        return None
+    closing = _FROM_END.search(masked, opening.end())
+    return opening.end(), closing.start() if closing else len(masked)
+
+
+def _in_from_list(text: str, depths: list[int], at: int) -> bool:
+    """whether a position is in the FROM list of the statement level holding it: a ``SELECT``'s (:func:`_from_span`,
+    as :func:`_level` reads it), a ``DELETE``'s ``USING`` or an ``UPDATE``'s ``FROM`` (:data:`_WRITE_SOURCES`, as
+    :func:`_judge_write` reads it). A ``FROM`` anywhere else (``IS DISTINCT FROM``, ``EXTRACT(x FROM ...)``) is an
+    expression's.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :param depths: :func:`_depths` of it
+    :ptype depths: list[int]
+    :param at: the position
+    :ptype at: int
+    :return: whether it is
+    :rtype: bool
+    """
+    depth = depths[at]
+    for head in reversed([found for found in _LEVEL_HEAD.finditer(text, 0, at) if depths[found.start()] == depth]):
+        end, masked = _own_level(text, depths, head.start(), depth)
+        if end <= at:
+            continue
+        if head.group(0).upper() == "SELECT":
+            span = _from_span(masked)
+        else:
+            sources = _WRITE_SOURCES.search(masked, head.end() - head.start())
+            span = sources.span(1) if sources is not None else None
+        return span is not None and span[0] <= at - head.start() < span[1]
+    return False
+
+
+def _has_outer_row(text: str, depths: list[int], start: int) -> bool:
+    """whether a ``SELECT`` is a subquery with an outer row: one in a predicate, a select list, an expression
+    (``IS DISTINCT FROM (SELECT ...)``, ``EXTRACT(x FROM (SELECT ...))``) or a ``LATERAL`` item. Never a statement's top
+    level, a derived table (a FROM item: after ``JOIN``, or after the clause ``FROM`` or a comma of a FROM list), a
+    CTE's body, or a part of a set operation where the group has none.
+
+    :param text: cleaned SQL
+    :ptype text: str
+    :param depths: :func:`_depths` of it
+    :ptype depths: list[int]
+    :param start: where the ``SELECT`` (or a parenthesised group of it) starts
+    :ptype start: int
+    :return: whether it has
+    :rtype: bool
+    """
+    depth = depths[start]
+    opening = next((i for i in range(start - 1, -1, -1) if text[i] == "(" and depths[i] == depth - 1), None)
+    if depth == 0 or opening is None:
+        return False
+    before = text[:opening]
+    if _GROUPED.search(before):
+        # only grouped (a set operation's part, a doubled parenthesis): as the group is placed
+        return _has_outer_row(text, depths, opening)
+    if _DEFINED_AS.search(before) or _JOIN_ITEM.search(before):
+        return False
+    return not (_LISTED.search(before) and _in_from_list(text, depths, opening))
 
 
 def _outer_columns(text: str, depths: list[int], start: int, depth: int) -> set[str]:
@@ -2088,7 +2327,7 @@ def _judge_select(
     ctes: set[str],
     bound_ctes: frozenset[str],
     reader: Reader,
-) -> _SqlFinding | None:
+) -> list[tuple[_SqlFinding, bool]]:
     """judge one ``SELECT`` at its own level.
 
     :param text: cleaned SQL
@@ -2103,14 +2342,16 @@ def _judge_select(
     :ptype bound_ctes: frozenset[str]
     :param reader: the judgement's context
     :ptype reader: Reader
-    :return: the finding, or None when every table it reads is read by key, or it reads none
-    :rtype: _SqlFinding | None
+    :return: its findings, each with whether a partition bound is what lets it through (:attr:`Reader.partitioned`):
+        at most one not so, the first table read neither by key nor by a bound; empty when every table it reads is
+        read by key, or it reads none
+    :rtype: list[tuple[_SqlFinding, bool]]
     """
     depth = depths[start]
     end, masked = _own_level(text, depths, start, depth)
     level = _level(text, depths, start, end, masked, ctes, bound_ctes, reader)
     if level is None or not any(relation.kind == "data" for relation in level.relations):
-        return None
+        return []
     first = next(relation for relation in level.relations if relation.kind == "data")
     opening = _FROM.search(masked)
     table_end = masked.find(first.name, opening.end() if opening else 0) + len(first.name)
@@ -2128,9 +2369,8 @@ def _judge_select(
         re.search(r"\bGROUP\s+BY\b", masked, re.IGNORECASE)
     )
     table = first.name
-    finding: _SqlFinding | None = None
     if (level.where is not None and _NO_ROWS.fullmatch(f"WHERE {level.where.strip()}")) or _LIMIT_ZERO.search(masked):
-        return None
+        return []
     if (
         not unseen
         and not masked[table_end:].strip()
@@ -2138,16 +2378,24 @@ def _judge_select(
         and start == _statement_start(text)
         and not aggregate
     ):
-        return _SqlFinding(HEAD, table)
+        return [(_SqlFinding(HEAD, table), False)]
     bare = any(atom.kind == "unseen" and atom.bare for atom in level.atoms)
     if bare:
         # an interpolation written bare beside the predicates the walk sees: its text may hold a top-level OR that
         # unbinds them, so they key nothing (Pace 2026-11-21: one counts only in its own parentheses), and no index
         # is read for them
-        keyed = [relation.kind == "source" for relation in level.relations]
         known = [_known_schema(relation, reader) for relation in level.relations]
+        judged = (
+            [relation.kind == "source" or _partition_bounded(relation, reader) for relation in level.relations],
+            known,
+        )
+        alone = ([relation.kind == "source" for relation in level.relations], known)
     else:
-        keyed, known = _keyed(level, reader)
+        judged = _keyed(level, reader)
+        alone = _unbounded(level, reader, judged)
+    keyed, known = alone
+    found: list[tuple[_SqlFinding, bool]] = []
+    unbounded_found = False
     for index, relation in enumerate(level.relations):
         if relation.kind != "data" or keyed[index]:
             continue
@@ -2159,7 +2407,7 @@ def _judge_select(
             and not any(atom.kind != "join" for atom in level.atoms)
         )
         if probe and len(level.relations) == 1 and not unseen:
-            return None
+            return []
         # a static input read whole by its mark (``source_change_read(unit="table")``) cannot be widened by an OR in
         # its text; one by the ids its runs record is, so beside a bare interpolation those ids key nothing
         admitted = reader.source_unit if bare else _source_read(level, reader)
@@ -2167,10 +2415,19 @@ def _judge_select(
             continue
         kind = "unknown-predicate" if unseen else _unkeyed_kind(level, known[index], aggregate)
         shown = table if relation is first else relation.name
-        return _SqlFinding(kind, (shown.removesuffix("{}") or shown) if unseen else shown)
-    if _VERIFY.search(masked[: opening.start() if opening else 0]) is not None:
-        finding = _SqlFinding(KEYED_COUNT, table)
-    return finding
+        finding = _SqlFinding(kind, (shown.removesuffix("{}") or shown) if unseen else shown)
+        if judged[0][index]:
+            # read by key only through a partition bound: the bounded table's own read is reported as the bound's,
+            # and a table joined to it by its key reads one row per partition row (its bound reported with it)
+            if _partition_bounded(relation, reader):
+                found.append((finding, True))
+        elif not unbounded_found:
+            # the level's first table read neither by key nor by a bound; each other is reported once this one is keyed
+            found.append((finding, False))
+            unbounded_found = True
+    if not found and _VERIFY.search(masked[: opening.start() if opening else 0]) is not None:
+        found.append((_SqlFinding(KEYED_COUNT, table), False))
+    return found
 
 
 def _judge_write(
@@ -2234,40 +2491,89 @@ def _judge_write(
             if where is not None and _NO_ROWS.fullmatch(f"WHERE {where.strip()}"):
                 # a predicate no row passes: the statement touches no row, as a read of it reads none
                 continue
-            if unseen and where is None:
-                findings.append(_SqlFinding("unknown-predicate", table.removesuffix("{}") or table))
-                continue
-            if where is None:
-                findings.append(_SqlFinding(kind, table))
-                continue
             alias_text = masked[relative:] if kind == "whole-delete" else ""
             alias_match = re.match(r"\s*(?:AS\s+)?(\w+)", alias_text, re.IGNORECASE)
             alias = match.group(2) if kind == "whole-update" and match.group(2) else table
             if alias_match is not None and alias_match.group(1).upper() not in _NOT_ALIAS:
                 alias = alias_match.group(1)
             target = _Relation(table, alias.strip('"').lower(), "data")
-            sources = re.search(r"\b(?:USING|FROM)\b(.*?)(?=\bWHERE\b)", masked[relative:], re.IGNORECASE)
+            # the relations a DELETE's USING or an UPDATE's FROM names: each is read, and judged as a read is (never
+            # the FROM of a SET's ``IS DISTINCT FROM``)
+            sources = _WRITE_SOURCES.search(masked[relative:])
             others: list[_Relation] = []
             if sources is not None:
                 offset = match.start() + relative + sources.start(1)
                 others = _relations(
                     text[offset : offset + len(sources.group(1))], sources.group(1), ctes, bound_ctes, reader
                 )
-            atoms = [atom for predicate in _conjuncts(where) for atom in _atoms(predicate)]
+            atoms = [atom for predicate in _conjuncts(where or "") for atom in _atoms(predicate)]
+            for relation in others:
+                atoms.extend(atom for predicate in _conjuncts(relation.on) for atom in _atoms(predicate))
             unseen = unseen or any(atom.kind == "unseen" for atom in atoms)
-            if any(atom.kind == "unseen" and atom.bare for atom in atoms):
-                # an interpolation written bare beside the predicates the walk sees: they key nothing (as a read's)
-                findings.append(_SqlFinding("unknown-predicate", table.removesuffix("{}") or table))
-                continue
-            # a write narrowed by a column of a relation it does not name reads by an outer row's key
-            level = _Level([target, *others], atoms, where, None, False, correlated=True)
-            keyed, known = _keyed(level, reader)
-            if not keyed[0]:
-                written = table.removesuffix("{}") or table if unseen else table
-                findings.append(
-                    _SqlFinding("unknown-predicate" if unseen else _unkeyed_kind(level, known[0], False), written)
-                )
+            bare = any(atom.kind == "unseen" and atom.bare for atom in atoms)
+            written = table.removesuffix("{}") or table if unseen else table
+            # a write has no outer row: an unqualified column-to-column condition joins its target and its sources (a
+            # qualified column of a relation it does not name is judged by :func:`_outer_keyed`)
+            level = _Level([target, *others], atoms, where, None, False)
+            if where is None or bare:
+                # no predicate: the target is written whole; an interpolation written bare beside the predicates the
+                # walk sees: they key nothing (as a read's), so only bound rows key a relation, and nothing joins it to
+                # a bounded one (a bounded relation's own read is reported, and let through as the bound's)
+                findings.append(_SqlFinding("unknown-predicate" if unseen else kind, written))
+                known = [_known_schema(relation, reader) for relation in level.relations]
+                judged = alone = ([relation.kind == "source" for relation in level.relations], known)
+            else:
+                judged = _keyed(level, reader)
+                alone = _unbounded(level, reader, judged)
+                if not alone[0][0] and (not judged[0][0] or _partition_bounded(target, reader)):
+                    # the target's own whole write, or the bounded table's (reported as the bound's); one keyed only
+                    # through a bounded relation it names is reported by that relation's read below
+                    findings.append(
+                        _SqlFinding(
+                            "unknown-predicate" if unseen else _unkeyed_kind(level, alone[1][0], False), written
+                        )
+                    )
+            findings.extend(_source_reads(level, judged, alone, reader, unseen=unseen))
     return findings
+
+
+def _source_reads(
+    level: _Level,
+    judged: tuple[list[bool], list[bool]],
+    alone: tuple[list[bool], list[bool]],
+    reader: Reader,
+    *,
+    unseen: bool,
+) -> list[_SqlFinding]:
+    """the reads of the relations an ``UPDATE ... FROM`` or a ``DELETE ... USING`` names beside its target, each judged
+    as a ``SELECT``'s relation is (Pace 2026-12-23): one read by no key of its own, no join to a keyed relation and no
+    partition bound is reported; a bounded one keyed by nothing else is reported as the bound's; bound rows
+    (``unnest($1::uuid[]) AS u(id)``) read no table.
+
+    :param level: the write's level, its target first
+    :ptype level: _Level
+    :param judged: :func:`_keyed` of it under the partition bounds
+    :ptype judged: tuple[list[bool], list[bool]]
+    :param alone: the same with no bound held (:func:`_unbounded`)
+    :ptype alone: tuple[list[bool], list[bool]]
+    :param reader: the judgement's context
+    :ptype reader: Reader
+    :param unseen: whether a predicate of the statement is interpolated where the walk cannot see it
+    :ptype unseen: bool
+    :return: the findings, in the order the relations are named
+    :rtype: list[_SqlFinding]
+    """
+    found: list[_SqlFinding] = []
+    keyed, known = alone
+    for index, relation in enumerate(level.relations):
+        if not index or relation.kind != "data" or keyed[index]:
+            continue
+        finding = _SqlFinding(
+            "unknown-predicate" if unseen else _unkeyed_kind(level, known[index], False), relation.name
+        )
+        if not judged[0][index] or _partition_bounded(relation, reader):
+            found.append(finding)
+    return found
 
 
 def holds_bare_interpolation(predicate: str) -> bool:
@@ -2327,12 +2633,41 @@ def _judged(sql: str, reader: Reader) -> list[_SqlFinding]:
         findings.extend(_judge_view_part(text, reader))
     elif _VIEW.match(text) is None:
         for match in _SELECT.finditer(text):
-            judged = _judge_select(text, depths, match.start(), ctes, bound_ctes, reader)
-            if judged is not None:
-                findings.append(judged)
+            findings.extend(
+                finding for finding, _ in _judge_select(text, depths, match.start(), ctes, bound_ctes, reader)
+            )
     else:
         findings.extend(_judge_view(text, reader))
+    findings.extend(_unseen_bodies(sql))
     return findings
+
+
+def _unseen_bodies(sql: str) -> list[_SqlFinding]:
+    """each FROM item and CTE body that is only an interpolation the walk did not resolve (``FROM ({sub}) AS d``,
+    ``JOIN LATERAL ({}) l ON true``, ``x AS ({helper()})``): no level of the judgement sees the rows it reads, so each
+    is ``unknown-predicate``, never a pass. A placeholder the walk resolved to a statement judged where it is written
+    (:data:`JUDGED_STATEMENT`), or one whose text is its caller's (:data:`CALLER_JUDGED`), is no such body.
+
+    :param sql: the statement, each interpolation as ``{}``
+    :ptype sql: str
+    :return: one finding per body, named by its CTE or alias (``({})`` when it has none), in text order
+    :rtype: list[_SqlFinding]
+    """
+    text = _clean(sql.replace(JUDGED_STATEMENT, "judged").replace(CALLER_JUDGED, "caller"))
+    depths = _depths(text)
+    bodies = {match.end() - 1: match.group(1).strip('"') for match in _CTE.finditer(text)}
+    found: list[_SqlFinding] = []
+    for match in _ONLY_INTERPOLATED.finditer(text):
+        before = text[: match.start()]
+        if match.start() in bodies:
+            found.append(_SqlFinding("unknown-predicate", bodies[match.start()]))
+        elif _ITEM_OPENED.search(before) or (_LISTED.search(before) and _in_from_list(text, depths, match.start())):
+            # its alias, as written: ``AS d`` or ``d``; an interpolated one (``AS {}``) names nothing
+            alias = re.match(r"\s*(?:AS\s+(\w+)|(?!AS\b)(\w+))", text[match.end() :], re.IGNORECASE)
+            written = (alias.group(1) or alias.group(2)) if alias is not None else None
+            named = written if written is not None and written.upper() not in _NOT_ALIAS else "({})"
+            found.append(_SqlFinding("unknown-predicate", named))
+    return found
 
 
 _VIEW_NAME: Final[re.Pattern[str]] = re.compile(
@@ -2544,7 +2879,8 @@ def statement_shape(sql: str) -> str | None:
     :return: the shape, or None
     :rtype: str | None
     """
-    text = _clean(sql)
+    # a parenthesised query (``(SELECT ...) UNION (SELECT ...)``) is shaped as its first query is
+    text = _first_query(_clean(sql))
     masked = _mask(text)
     head = text.lstrip()[:16].upper()
     shape: str | None = None
@@ -2577,8 +2913,5 @@ def _from_list(masked: str) -> str:
     :return: the list, empty when the statement has no outer ``FROM``
     :rtype: str
     """
-    opening = _FROM.search(masked)
-    if opening is None:
-        return ""
-    end = _FROM_END.search(masked, opening.end())
-    return masked[opening.end() : end.start() if end is not None else len(masked)]
+    span = _from_span(masked)
+    return masked[span[0] : span[1]] if span is not None else ""

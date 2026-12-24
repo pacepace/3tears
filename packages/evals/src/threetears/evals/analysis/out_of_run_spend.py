@@ -13,11 +13,11 @@ import math
 from collections.abc import Sequence
 
 
-from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.schema.base import EvalBaseModel
 
 
 from threetears.evals.kernel.host import EvalHost
+from threetears.evals.kernel.numbers import spell_ledger_dollars
 
 
 from threetears.evals.schema.out_of_run_spend import KnownOutOfRunPurpose, OutOfRunSpend
@@ -30,9 +30,11 @@ class OutOfRunSpendTotals(EvalBaseModel):
     ``priced_usd``, so ``priced_usd`` is a floor whenever ``n_unpriced`` is not 0. A call that raised (a one-call row
     whose ``outcome`` is ``raised``, or a report's turn whose reply never came, ``OutOfRunSpend.raised_calls``) is
     counted in ``n_raised`` alone: it reported no usage and adds nothing (owner, 2026-10-27). A row that ledgers
-    several calls (a report's turns, ``OutOfRunSpend.calls``) counts each of them.
+    several calls (a report's turns, ``OutOfRunSpend.calls``) counts each of them. A search (a row of a provider's
+    ``query`` unit, ``OutOfRunSpend.provider_unit``: a claims re-check's) is counted in ``n_searches``, never as a
+    call; the counts of raised, unpriced and unbounded, and the sums, take it as they take a call.
 
-    :ivar n_calls: The calls.
+    :ivar n_calls: The model calls.
     :ivar n_raised: Those that raised rather than returning.
     :ivar n_unpriced: Those that returned and reported no cost; a raised call is never one.
     :ivar priced_usd: The reported cost of the priced calls, summed.
@@ -40,6 +42,7 @@ class OutOfRunSpendTotals(EvalBaseModel):
     :ivar n_unbounded: Those admitted with no ceiling (the client could not price them and no cap was enforced).
     :ivar n_budgeted: Those a report's budget admitted (``OutOfRunSpend.admitted_by``), each turn on its own price
         ceiling, which the ledger does not hold.
+    :ivar n_searches: The searches sent to a web search port.
     """
 
     n_calls: int
@@ -49,24 +52,24 @@ class OutOfRunSpendTotals(EvalBaseModel):
     ceiling_usd: float
     n_unbounded: int
     n_budgeted: int = 0
+    n_searches: int = 0
 
     @classmethod
     def of(cls, rows: Sequence[OutOfRunSpend]) -> OutOfRunSpendTotals:
         """Sum ``rows``.
 
         :param rows: Ledger rows.
-        :ptype rows: Sequence[OutOfRunSpend]
         :return: Their totals.
-        :rtype: OutOfRunSpendTotals
         """
         return cls(
-            n_calls=sum(_calls(row) for row in rows),
+            n_calls=sum(_calls(row) for row in rows if row.provider_unit is None),
             n_raised=sum(_raised(row) for row in rows),
             n_unpriced=sum(_unpriced(row) for row in rows),
             priced_usd=math.fsum(_priced(row) for row in rows),
             ceiling_usd=math.fsum(row.priced_ceiling_usd for row in rows if row.priced_ceiling_usd is not None),
             n_unbounded=sum(_calls(row) for row in rows if row.priced_ceiling_usd is None and row.admitted_by is None),
             n_budgeted=sum(_calls(row) for row in rows if row.admitted_by is not None),
+            n_searches=sum(1 for row in rows if row.provider_unit is not None),
         )
 
 
@@ -135,17 +138,11 @@ def scope_out_of_run_spend(
     """What the engine spent outside any run in a scope, call by call and summed, optionally narrowed.
 
     :param host: The host whose store holds the ledger.
-    :ptype host: EvalHost
     :param scope_id: The scope to read.
-    :ptype scope_id: str
     :param purpose: Only calls made for this purpose (``variation``, ``proposer`` or ``analysis``).
-    :ptype purpose: KnownOutOfRunPurpose | None
     :param launch_group_id: Only the calls one launch's case generation made; its runs carry the same group id.
-    :ptype launch_group_id: str | None
     :param template_id: Only calls made for this template.
-    :ptype template_id: str | None
     :return: The report.
-    :rtype: OutOfRunSpendReport
     """
     rows = host.storage.query_out_of_run_spend(
         scope_id, purpose=purpose, launch_group_id=launch_group_id, template_id=template_id
@@ -168,9 +165,9 @@ def scope_out_of_run_spend(
     )
 
 
-def _totals_line(totals: OutOfRunSpendTotals, forms: PageForms) -> str:
+def _totals_line(totals: OutOfRunSpendTotals) -> str:
     """One line of totals, saying when the sum is a floor, then how the calls were admitted, each way counted, its
-    amounts as ``forms`` states them.
+    amounts as a ledger states one (:func:`~threetears.evals.kernel.numbers.spell_ledger_dollars`).
 
     The ceiling sum is said of the calls it was summed over alone (those admitted at a priced ceiling), and left out
     where none was: a call a report budget admitted, each turn on a ceiling the ledger does not hold, and a call
@@ -178,10 +175,11 @@ def _totals_line(totals: OutOfRunSpendTotals, forms: PageForms) -> str:
     """
     floor = f", {totals.n_unpriced} unpriced (so at least)" if totals.n_unpriced else ""
     raised = f", {totals.n_raised} raised" if totals.n_raised else ""
-    reported = f"{totals.n_calls} call(s): {forms.money_ledger(totals.priced_usd).text} reported{floor}{raised}"
-    ceilinged = totals.n_calls - totals.n_unbounded - totals.n_budgeted
+    searches = f", {totals.n_searches} search(es)" if totals.n_searches else ""
+    reported = f"{totals.n_calls} call(s){searches}: {spell_ledger_dollars(totals.priced_usd)} reported{floor}{raised}"
+    ceilinged = totals.n_calls + totals.n_searches - totals.n_unbounded - totals.n_budgeted
     admitted = [
-        *([f"{ceilinged} admitted at up to {forms.money_ledger(totals.ceiling_usd).text}"] if ceilinged else []),
+        *([f"{ceilinged} admitted at up to {spell_ledger_dollars(totals.ceiling_usd)}"] if ceilinged else []),
         *([f"{totals.n_budgeted} admitted by a report budget"] if totals.n_budgeted else []),
         *([f"{totals.n_unbounded} admitted unbounded"] if totals.n_unbounded else []),
     ]
@@ -192,9 +190,7 @@ def out_of_run_spend_text(report: OutOfRunSpendReport) -> str:
     """The scope's out-of-run spend as an operator reads it: the totals, per purpose and launch, then each call.
 
     :param report: What :func:`scope_out_of_run_spend` returned.
-    :ptype report: OutOfRunSpendReport
     :return: The text.
-    :rtype: str
     """
     narrowed = ", ".join(
         f"{name} {value}"
@@ -209,21 +205,22 @@ def out_of_run_spend_text(report: OutOfRunSpendReport) -> str:
     if not report.rows:
         lines.append("no out-of-run call is ledgered here")
         return "\n".join(lines)
-    forms = PageForms.off_page()
-    lines.append(f"total: {_totals_line(report.totals, forms)}")
-    lines += [f"purpose {name}: {_totals_line(totals, forms)}" for name, totals in report.by_purpose.items()]
-    lines += [f"launch {name}: {_totals_line(totals, forms)}" for name, totals in report.by_launch.items()]
+    lines.append(f"total: {_totals_line(report.totals)}")
+    lines += [f"purpose {name}: {_totals_line(totals)}" for name, totals in report.by_purpose.items()]
+    lines += [f"launch {name}: {_totals_line(totals)}" for name, totals in report.by_launch.items()]
     for row in report.rows:
-        cost = forms.money_ledger(row.cost_usd).text if row.cost_usd is not None else "unpriced"
-        ceiling = forms.money_ledger(row.priced_ceiling_usd).text if row.priced_ceiling_usd is not None else "unbounded"
+        cost = spell_ledger_dollars(row.cost_usd) if row.cost_usd is not None else "unpriced"
+        ceiling = spell_ledger_dollars(row.priced_ceiling_usd) if row.priced_ceiling_usd is not None else "unbounded"
         admitted = f"admitted by {row.admitted_by}" if row.admitted_by is not None else f"ceiling {ceiling}"
         if row.calls is not None:
             # A row of several calls: how many, and the priced share beside the unpriced, never one figure for both.
             unpriced = f", {row.unpriced_calls} unpriced (so at least)" if row.unpriced_calls else ""
-            cost = f"{row.calls} calls: {forms.money_ledger(_priced(row)).text} reported{unpriced}"
+            cost = f"{row.calls} calls: {spell_ledger_dollars(_priced(row))} reported{unpriced}"
         failed = f" {row.failure}" if row.failure else ""
+        # A search's row names the port where a call's names its model: said, so it never reads as a call.
+        made = f"{row.model} {row.provider_unit}" if row.provider_unit is not None else row.model
         lines.append(
-            f"  {row.created_at}  {row.purpose}  {row.model}  {row.outcome}{failed}  {cost} ({admitted})"
+            f"  {row.created_at}  {row.purpose}  {made}  {row.outcome}{failed}  {cost} ({admitted})"
             f"  template {row.template_id}  launch {row.launch_group_id}"
             + (f"  campaign {row.campaign_id}" if row.campaign_id is not None else "")
         )

@@ -66,7 +66,7 @@ class NatsWrapperConfig:
         ``# rationale: <reason>`` line. listed files are exempted
         whole-file (every direct nats import inside is allowed).
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``NATS_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_NATS_ENFORCEMENT_MODE``.
     :ivar forbidden_module: top-level module name forbidden from
         direct import. defaults to ``"nats"``. matches the literal
         name and any dotted submodule (``nats.aio``, ``nats.errors``);
@@ -78,5 +78,5 @@ class NatsWrapperConfig:
     src_roots: tuple[Path, ...] | None = None
     tests_root: Path | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "NATS_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_NATS_ENFORCEMENT_MODE"
     forbidden_module: str = "nats"

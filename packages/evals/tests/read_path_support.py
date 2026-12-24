@@ -84,16 +84,22 @@ class EngineOnlyStore(DocumentStore):
 
 
 class CountingStore(InMemoryDocumentStore):
-    """The reference store, naming each read it is asked for, in order (``calls``)."""
+    """The reference store, naming each read it is asked for, in order (``calls``), and the runs each read of results
+    over several runs names, in order: each grouped read's ``eval_run_id`` predicate, or ``None`` for a read of the
+    whole scope (``grouped_runs``), and each key read's (``result_key_runs``), as the engine's path groups them."""
 
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[str] = []
+        self.grouped_runs: list[list[str] | None] = []
+        self.result_key_runs: list[list[str]] = []
 
     def by_doc_type(
         self, doc_type: str, scope_id: str, *, field_in: Mapping[str, Sequence[Any]] | None = None, **kwargs: Any
     ) -> list[dict[str, Any]]:
         self.calls.append("by_doc_type")
+        if doc_type == "eval_result" and field_in is not None and "eval_run_id" in field_in:
+            self.result_key_runs.append([str(run) for run in field_in["eval_run_id"]])
         return super().by_doc_type(doc_type, scope_id, field_in=field_in, **kwargs)
 
     def get_many(self, doc_type: str, doc_ids: Sequence[str], scope_id: str, **kwargs: Any) -> list[dict[str, Any]]:
@@ -127,6 +133,7 @@ class CountingStore(InMemoryDocumentStore):
         **field_eq: Any,
     ) -> list[dict[str, Any]]:
         self.calls.append("grouped")
+        self.grouped_runs.append(None if field_in is None else [str(run) for run in field_in.get("eval_run_id", [])])
         return super().grouped(
             doc_type,
             scope_id,
@@ -153,9 +160,11 @@ class HookedDocuments(dict[tuple[str, str], dict[str, Any]]):
 def hook_reads(store: InMemoryDocumentStore) -> HookedDocuments:
     """Hook each pass ``store``'s reads make over its documents; set the hook on what this returns.
 
-    The store reads its documents through its own read-only :attr:`~InMemoryDocumentStore.documents`, so ``store``
-    becomes an instance of a subclass of its own class whose ``documents`` hands each pass a hooked copy: every
-    other method, its own or a fault's, stays as it was.
+    A typed read walks the store's index of one type through its own :meth:`~InMemoryDocumentStore.iter_by_doc_type`,
+    and any other read of the documents goes through its read-only :attr:`~InMemoryDocumentStore.documents`, so
+    ``store`` becomes an instance of a subclass of its own class whose ``iter_by_doc_type`` calls the hook once per
+    sweep and whose ``documents`` hands each pass a hooked copy: every other method, its own or a fault's, stays as
+    it was.
     """
     hooks = HookedDocuments()
 
@@ -164,5 +173,14 @@ def hook_reads(store: InMemoryDocumentStore) -> HookedDocuments:
         seen.hook = hooks.hook
         return seen
 
-    store.__class__ = type(f"Hooked{type(store).__name__}", (type(store),), {"documents": property(documents)})
+    def iter_by_doc_type(self: InMemoryDocumentStore, doc_type: str, scope_id: str) -> Iterator[str]:
+        if hooks.hook is not None:
+            hooks.hook()
+        return InMemoryDocumentStore.iter_by_doc_type(self, doc_type, scope_id)
+
+    store.__class__ = type(
+        f"Hooked{type(store).__name__}",
+        (type(store),),
+        {"documents": property(documents), "iter_by_doc_type": iter_by_doc_type},
+    )
     return hooks

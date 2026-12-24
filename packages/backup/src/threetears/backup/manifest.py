@@ -108,6 +108,11 @@ class BackupManifest:
     #: databases this set tried and failed to dump. Empty is the normal case and
     #: the only one that makes the set complete.
     failed_databases: tuple[DatabaseFailure, ...] = field(default_factory=tuple)
+    #: databases left out on purpose, by name (``BackupConfig.excluded_databases``), that were
+    #: present in the cluster when the set was taken. They do not make the set incomplete --
+    #: leaving them out was the configured choice -- but the set records them, so a reader can
+    #: see that the set does not hold a database the cluster had.
+    excluded_databases: tuple[str, ...] = field(default_factory=tuple)
 
     @property
     def is_complete(self) -> bool:
@@ -147,6 +152,9 @@ class BackupManifest:
             "driver": self.driver,
             "globals_key": self.globals_key,
             "failed_databases": [{"database": f.database, "error": f.error} for f in self.failed_databases],
+            # No version bump: an exclusion is a choice the host made, not a failure, so a reader
+            # unaware of the field reads the set as complete, which is what it is.
+            "excluded_databases": list(self.excluded_databases),
             "databases": [
                 {
                     "database": dump.database,
@@ -190,6 +198,8 @@ class BackupManifest:
             failed_databases=tuple(
                 DatabaseFailure(database=f["database"], error=f["error"]) for f in payload.get("failed_databases", ())
             ),
+            # absent in every manifest written before the field existed: nothing was excluded then
+            excluded_databases=tuple(payload.get("excluded_databases", ())),
             databases=tuple(
                 DatabaseDump(
                     database=dump["database"],

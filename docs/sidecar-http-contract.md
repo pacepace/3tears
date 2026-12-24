@@ -169,14 +169,14 @@ issued one, and the sidecar honours it as a bearer capability and nothing more.
 `entrypoint.sh` bound `0.0.0.0` unconditionally, so "everything on this network is trusted"
 was an assumption nothing stated and nothing enforced.
 
-**The bind address is now `BIND_HOST`, defaulting to `127.0.0.1`.**
+**The bind address is now `THREETEARS_SCRAPE_SIDECAR_BIND_HOST`, defaulting to `127.0.0.1`.**
 
 - **On Kubernetes** — the shipping shape since `SCR-7VD2` — the front-door container shares
   the pod's network namespace, so the loopback default is exactly right and nothing outside
   the pod can reach 8088 at all. A real reduction in exposure, taken by default.
 - **Under compose**, each container has its own namespace, so a loopback bind makes the port
   unreachable even through a published port. `docker-compose.yml` therefore sets
-  `BIND_HOST=0.0.0.0` explicitly, with a comment naming what that admits: any other container
+  `THREETEARS_SCRAPE_SIDECAR_BIND_HOST=0.0.0.0` explicitly, with a comment naming what that admits: any other container
   on the network reaches a port that mints session tokens and returns raw cookie jars.
 
 Binding loopback unconditionally was considered and rejected. It does not merely restrict

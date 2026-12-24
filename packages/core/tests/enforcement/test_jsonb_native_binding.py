@@ -14,7 +14,7 @@ literal OR a ``json.dumps(`` call is a reintroduced hand-rolled jsonb encode and
 FAILS THE BUILD. The canonical mechanism (``encode_jsonb`` + native ``$N`` bind)
 needs neither.
 
-Mode: ``JSONB_ENFORCEMENT_MODE`` (default ``strict``). AST-only, no dynamic
+Mode: ``THREETEARS_JSONB_ENFORCEMENT_MODE`` (default ``strict``). AST-only, no dynamic
 execution, well under 15s. Exemptions in ``_jsonb_native_binding_exemptions.txt``
 with mandatory specific rationales.
 """
@@ -47,7 +47,7 @@ def _mode() -> str:
     :return: ``"strict"`` (default) or ``"report"``
     :rtype: str
     """
-    return os.environ.get("JSONB_ENFORCEMENT_MODE", "strict").strip().lower()
+    return os.environ.get("THREETEARS_JSONB_ENFORCEMENT_MODE", "strict").strip().lower()
 
 
 def parse_jsonb_exemptions(text: str) -> set[str]:

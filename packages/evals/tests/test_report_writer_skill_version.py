@@ -31,7 +31,7 @@ from threetears.evals.ops.report_writer.tally import ReportBudget
 
 #: A rule only the candidate's analyst text holds, and one only its editor's does.
 _ANALYST_RULE = "Candidate rule: lead with the arm a reader would ship."
-_EDITOR_RULE = "Candidate rule: score First screen 0 when the lead names no arm."
+_EDITOR_RULE = "Candidate rule: score Most important takeaway 0 when the lead names no arm."
 
 
 def _candidate() -> AnalystSkill:

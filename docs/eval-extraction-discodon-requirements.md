@@ -3,7 +3,7 @@
 **Status:** Requirements -- 2026-08-19; R8, R9 and the evidence section added 2026-08-20; R10 the same day; R11 and per-requirement status added 2026-08-20 (evening); R9 and R11 reconciled against the discodon Wave 2 rulings 2026-08-20; every per-requirement status re-checked against discodon's tree 2026-08-24; **re-checked again 2026-09-05** -- **R12 is built** (so R10 has three axes of four, not two), R5 is built, and R2, R7, R4 and R10's `observable` axis are the entire remainder. R2, R3, R4 and R7 gained statuses they had never carried, which is why three of them read as new problems and are not. **No requirement has ever changed; only what is true of the consumer has.**
 **For:** discodon, next release
 **Why now:** the eval packages
-([`family-convergence.md` §4.2](family-convergence.md#42-evals--3tears-eval-contractsrungenanalysis-new-from-discodon))
+([`family-convergence.md` §4.2](family-convergence.md#42-evals----3tears-eval-contractsrungenanalysis-new-from-discodon))
 are extracted *from* discodon, and **there are no eval consumers yet**. The
 contracts are unbound, so discodon's in-production shapes get to define them
 rather than be migrated onto shapes nobody has run. This asks discodon to put

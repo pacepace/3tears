@@ -51,10 +51,8 @@ packages/evals/tests/test_pricing_port.py::pricing-port tests: the Claude id (an
 packages/evals/tests/test_examples.py::pins the owner's ruling that every evals example calls claude-haiku-5-5 and no other model
 packages/evals/tests/fixtures/writer_cases/writer_smoke.py::#1009 chunk 06 live smoke; names the writer its record (report_docs/writer_smoke) was made on, the owner-ruled build-and-test ceiling; not a default
 
-# the evals completion client's per-model facts table (_DECLARED_FACTS): patterns for the Claude ids that refuse a
-# temperature, a thinking budget or disabled thinking, matched against whatever id a caller passes; it selects a
-# request shape, never a default model.
-packages/evals/src/threetears/evals/providers/wire.py::per-model facts table for Claude ids that refuse a temperature, a thinking budget or disabled thinking; matches caller-supplied ids, picks no default model
+# the evals completion client's price tables and run citations: each names the Claude id it prices or was recorded
+# on, never a default model.
 packages/evals/src/threetears/evals/providers/pricing.py::the default pricer's table of Anthropic's published per-token rates, keyed by the Claude ids it prices; prices caller-supplied ids, picks no default model
 packages/evals/src/threetears/evals/harness/writer_eval.py::names the model the recorded writer acceptance runs wrote on, so their figures are cited only for it; picks no default model
 packages/evals/tests/fixtures/writer_cases/writer_acceptance.py::the acceptance trial's writer, Sonnet 5.5, which the owner's spend rule runs candidate trials on and the recorded acceptance runs and their budgets were made on; a trial pin, not a framework default
@@ -72,6 +70,17 @@ packages/evals/tests/test_report_writer_pricing.py::drives the shipped client on
 packages/evals/tests/test_writer_acceptance_dry.py::the 2026-11-06 acceptance incident's writer, whose published rates price the launch refusal under test; the subject under test, not a default
 packages/evals/tests/test_report_budget_fewest_turns.py::the 2026-11-06 acceptance incident's writer, a dearer editor and a model no acceptance run was recorded on, whose published rates price the writer eval's launch refusal and warning under test; the subject under test, not a default
 
+# evals rung 2 (examples/2-replies): the test pins facts of the shipped recordings and reads, which a constant would
+# break the moment the default model moved: the judge stronger_eval's recording was made on, and the model reader
+# named on the shipped adjudication read.
+packages/evals/tests/test_rung_two_replies.py::rung 2 pins the recorded judge its stronger_eval replays were made on (claude-sonnet-5-5) and the model reader named on the shipped adjudication read (claude-fable-5-2); recorded-run facts under test, not a default
+
 # the capability registry's priced entries for the current models, checked by id: the ids are the registry keys
 # under test (each must resolve with its price), not a model a caller picks, and none has a DEFAULT_* constant.
 packages/models/tests/unit/models/test_current_model_prices.py::registry keys under test: each current model id must resolve with its OpenRouter price
+
+# the live Claude CLI batch's thinking-off case: it proves, on the release tag, that a no-thinking call through the
+# pool answers on a model that refuses a disabled thinking parameter. The model is the subject under test, and an
+# environment variable overrides it; no DEFAULT_* constant names such a model, by the owner ruling of 2026-12-22 that
+# #1639 adds to .prawduct/owner-rulings.md: "we don't want to track every model in 3tears, we want to support them".
+packages/models/tests/live/test_claude_cli_structured_output_live.py::the thinking-off case's subject: a model that refuses disabled thinking, overridable by env; not a default

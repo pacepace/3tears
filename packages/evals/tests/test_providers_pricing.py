@@ -4,7 +4,7 @@ The engine cannot know what a host pays, so a :class:`~threetears.evals.provider
 handed, and by OpenRouter's catalogue for any call the pricer leaves to it. The default pricer,
 :class:`~threetears.evals.providers.AnthropicPublishedRates`, is for standalone and development use: a model handed
 neither a pricer nor a catalogue gets it. Its rates are pinned here as Anthropic's pricing page states them (read
-2026-10-28, https://platform.claude.com/docs/en/about-claude/pricing). Every call goes through
+2026-12-21, https://platform.claude.com/docs/en/about-claude/pricing). Every call goes through
 ``httpx.MockTransport``, and a catalogue that must not be read fails the test if it is fetched.
 """
 
@@ -33,6 +33,8 @@ from threetears.evals.schema.turns import TurnMessage
 
 #: Per model, dollars a million tokens: base input, five-minute cache write, one-hour cache write, cache read, output.
 PAGE: Final[dict[str, tuple[str, str, str, str, str]]] = {
+    "claude-fable-5-2": ("8", "10", "16", "0.20", "40"),
+    "claude-mythos-5-2": ("8", "10", "16", "0.20", "40"),
     "claude-fable-5-1": ("10", "12.50", "20", "0.25", "50"),
     "claude-mythos-5-1": ("10", "12.50", "20", "0.25", "50"),
     "claude-fable-5": ("10", "12.50", "20", "1", "50"),
@@ -54,7 +56,7 @@ PAGE: Final[dict[str, tuple[str, str, str, str, str]]] = {
 #: Haiku 5.5 for prompts over 100,000 tokens.
 HAIKU_LONG: Final = ("0.50", "0.625", "1", "0.05", "2.50")
 
-SOURCE: Final = "anthropic-published:2026-10-28"
+SOURCE: Final = "anthropic-published:2026-12-21"
 
 
 def never_read() -> Catalogue:
@@ -167,6 +169,28 @@ async def test_a_reply_with_cache_tokens_is_priced_share_by_share_as_by_hand() -
     assert not catalogue.loaded
 
 
+@pytest.mark.parametrize("model_id", ["claude-fable-5-2", "claude-mythos-5-2"])
+async def test_fable_5_2_and_mythos_5_2_price_a_direct_call_as_guaranteed_with_the_cheaper_cache_read(
+    model_id: str,
+) -> None:
+    usage = {
+        "input_tokens": 1_000,
+        "output_tokens": 100,
+        "cache_read_input_tokens": 10_000,
+        "cache_creation_input_tokens": 3_000,
+        "cache_creation": {"ephemeral_5m_input_tokens": 2_000, "ephemeral_1h_input_tokens": 1_000},
+    }
+    model, catalogue = published(model_id, usage)
+
+    completion = await model.generate(system="", user="x")
+
+    # 1,000 fresh x $8 + 10,000 read x $0.20 + 2,000 five-minute writes x $10 + 1,000 one-hour writes x $16
+    # + 100 output x $40, a million tokens: 8,000 + 2,000 + 20,000 + 16,000 + 4,000 = 50,000.
+    assert completion.cost_usd == pytest.approx(0.05)
+    assert completion.price_source == SOURCE
+    assert not catalogue.loaded
+
+
 async def test_cache_writes_not_split_by_lifetime_are_priced_at_the_five_minute_rate() -> None:
     model, _ = published(
         "claude-opus-5-5", {"input_tokens": 100, "output_tokens": 4, "cache_creation_input_tokens": 500}
@@ -235,8 +259,8 @@ async def test_a_model_the_default_rates_do_not_list_is_refused_before_a_run_sta
         "and the price catalogue it leaves the call to cannot bound it ("
     )
     assert "could not be read" in why, "the catalogue the default left it to was asked, and could not say"
-    assert "read 2026-10-28 from https://platform.claude.com/docs/en/about-claude/pricing" in why
-    assert "do not list 'claude-opus-9': use a model they list (claude-fable-5-1, " in why
+    assert "read 2026-12-21 from https://platform.claude.com/docs/en/about-claude/pricing" in why
+    assert "do not list 'claude-opus-9': use a model they list (claude-fable-5-2, " in why
     assert "hand the model a pricer with the host's own rates" in why
 
 

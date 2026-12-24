@@ -7,8 +7,10 @@ These exercise the real streaming/error paths (a subprocess is spawned) without 
 from __future__ import annotations
 
 import asyncio
+import errno
+import importlib
 import os
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from pathlib import Path
 
 import pytest
@@ -327,3 +329,133 @@ class TestPipeThrough:
         with pytest.raises(RuntimeError, match="object store read failed"):
             await asyncio.wait_for(gen.aclose(), timeout=5)
         assert _open_pipes() - before == set()
+
+
+def _uvloop_factory() -> Callable[[], asyncio.AbstractEventLoop] | None:
+    # imported by name: uvloop is not a dependency of this repo, only of some that run it
+    try:
+        uvloop = importlib.import_module("uvloop")
+    except ImportError:
+        return None
+    factory: Callable[[], asyncio.AbstractEventLoop] = uvloop.new_event_loop
+    return factory
+
+
+#: the loops a spawn is proven under: uvloop is the one whose spawn error carries no filename
+_LOOPS = [
+    pytest.param(None, id="asyncio"),
+    pytest.param(
+        _uvloop_factory(),
+        id="uvloop",
+        marks=pytest.mark.skipif(_uvloop_factory() is None, reason="uvloop is not installed"),
+    ),
+]
+
+
+def _start_stream_stdout(argv: list[str], env: dict[str, str]) -> Awaitable[object]:
+    return _collect(stream_stdout(argv, env=env))
+
+
+def _start_feed_stdin(argv: list[str], env: dict[str, str]) -> Awaitable[object]:
+    return feed_stdin(argv, _emit(b"SELECT 1;"), env=env)
+
+
+def _start_pipe_through(argv: list[str], env: dict[str, str]) -> Awaitable[object]:
+    return _collect(pipe_through(argv, _emit(b"archive"), env=env))
+
+
+#: every primitive that spawns a child
+_SPAWNS = [
+    pytest.param(_start_stream_stdout, id="stream_stdout"),
+    pytest.param(_start_feed_stdin, id="feed_stdin"),
+    pytest.param(_start_pipe_through, id="pipe_through"),
+]
+
+
+def _raised_by(
+    start: Callable[[list[str], dict[str, str]], Awaitable[object]],
+    argv: list[str],
+    env: dict[str, str],
+    loop_factory: Callable[[], asyncio.AbstractEventLoop] | None,
+) -> OSError:
+    async def run() -> None:
+        await start(argv, env)
+
+    with asyncio.Runner(loop_factory=loop_factory) as runner:
+        with pytest.raises(OSError) as excinfo:
+            runner.run(run())
+    return excinfo.value
+
+
+class TestAToolThatCannotBeStartedIsNamed:
+    """uvloop's spawn error carries no filename, so "[Errno 2] No such file or directory" reached the
+    operator's status, alert and catalogue with nothing saying which tool was missing."""
+
+    @pytest.mark.parametrize("loop_factory", _LOOPS)
+    @pytest.mark.parametrize("start", _SPAWNS)
+    def test_a_program_missing_from_path_is_named_with_the_path_searched(
+        self,
+        start: Callable[[list[str], dict[str, str]], Awaitable[object]],
+        loop_factory: Callable[[], asyncio.AbstractEventLoop] | None,
+        tmp_path: Path,
+    ) -> None:
+        env = {"PATH": f"{tmp_path / 'bin'}{os.pathsep}{tmp_path / 'sbin'}", "PGPASSWORD": "not-for-the-message"}
+
+        error = _raised_by(start, ["ysqlsh", "--dbname", "postgresql://u@h/db"], env, loop_factory)
+
+        assert isinstance(error, FileNotFoundError), "a caller catching FileNotFoundError still catches it"
+        assert str(error) == f"[Errno 2] ysqlsh not found on PATH ({env['PATH']})"
+        assert isinstance(error.__cause__, FileNotFoundError), "the spawn's own error is chained"
+
+    @pytest.mark.parametrize("loop_factory", _LOOPS)
+    def test_a_program_found_but_not_executable_is_named(
+        self, loop_factory: Callable[[], asyncio.AbstractEventLoop] | None, tmp_path: Path
+    ) -> None:
+        (tmp_path / "ysql_dump").write_text("#!/bin/sh\n")
+        (tmp_path / "ysql_dump").chmod(0o644)
+        env = {"PATH": str(tmp_path)}
+
+        error = _raised_by(_start_stream_stdout, ["ysql_dump"], env, loop_factory)
+
+        assert isinstance(error, PermissionError)
+        assert str(error) == f"[Errno 13] ysql_dump cannot be executed: permission denied (PATH: {tmp_path})"
+
+    @pytest.mark.parametrize("loop_factory", _LOOPS)
+    def test_a_program_whose_interpreter_is_missing_is_not_called_missing_itself(
+        self, loop_factory: Callable[[], asyncio.AbstractEventLoop] | None, tmp_path: Path
+    ) -> None:
+        tool = tmp_path / "pg_restore"
+        tool.write_text(f"#!{tmp_path / 'no-such-interpreter'}\n")
+        tool.chmod(0o755)
+
+        error = _raised_by(_start_pipe_through, ["pg_restore"], {"PATH": str(tmp_path)}, loop_factory)
+
+        assert isinstance(error, FileNotFoundError)
+        assert str(error) == f"[Errno 2] pg_restore is at {tool} but cannot start: its interpreter or loader is missing"
+
+    @pytest.mark.parametrize("loop_factory", _LOOPS)
+    def test_a_missing_program_given_as_a_path_names_the_path(
+        self, loop_factory: Callable[[], asyncio.AbstractEventLoop] | None, tmp_path: Path
+    ) -> None:
+        tool = tmp_path / "yb" / "bin" / "ysqlsh"
+
+        error = _raised_by(_start_feed_stdin, [str(tool)], {"PATH": "/usr/bin"}, loop_factory)
+
+        assert isinstance(error, FileNotFoundError)
+        assert str(error) == f"[Errno 2] {tool} does not exist", "a path is not looked up on PATH"
+
+    async def test_a_spawn_error_without_a_filename_still_names_the_program(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        """the shape uvloop raises, reproduced without uvloop: errno and strerror, no filename."""
+
+        async def spawn_as_uvloop_does(*_argv: str, **_kwargs: object) -> asyncio.subprocess.Process:
+            raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT))
+
+        monkeypatch.setattr(asyncio, "create_subprocess_exec", spawn_as_uvloop_does)
+
+        with pytest.raises(FileNotFoundError) as excinfo:
+            await feed_stdin(["ysqlsh"], _emit(b"SELECT 1;"), env={"PATH": str(tmp_path)})
+
+        assert str(excinfo.value) == f"[Errno 2] ysqlsh not found on PATH ({tmp_path})"
+        assert str(excinfo.value.__cause__) == "[Errno 2] No such file or directory"

@@ -7,7 +7,7 @@ import which:
 from          schema  kernel  run    analysis  gen  storage  testing  quick  third-party
 ============  ======  ======  =====  ========  ===  =======  =======  =====  ===========
 schema        yes     --      --     --        --   --       --       --     pydantic
-kernel        yes     yes     --     --        --   --       --       --     pydantic
+kernel        yes     yes     --     --        --   --       --       --     pydantic, regex
 run           yes     yes     yes    --        --   --       --       --     pydantic
 analysis      yes     yes     --     yes       --   --       --       --     pydantic
 gen           yes     yes     --     --        yes  --       --       --     pydantic
@@ -20,6 +20,10 @@ harness       yes     yes     yes    yes       --   yes      yes      yes    pyd
 ``schema`` is the stored shapes and the ports a host implements; ``kernel`` is the behaviour every
 other package runs on, with the host contract under ``kernel.host``. The schema reaches nothing of the
 engine, so a stored shape never depends on behaviour.
+
+The kernel's ``regex`` is Unicode's own classes, which no stdlib module reads: the default word boundaries
+(UAX #29) an extractor's excerpt match starts and ends on, and the Sentence_Terminal and Quotation_Mark properties the
+claims kernel splits and folds text on (owner ruling 2026-12-11).
 
 The package carries no charting library: a report draws its two charts as inline SVG of its own
 (``analysis.report.svg``), so no package's third-party column names one.
@@ -161,7 +165,8 @@ ALLOWED_PACKAGES: dict[str, frozenset[str]] = {
 #: leading segments, since the namespace itself is shared by the whole family).
 ALLOWED_THIRD_PARTY: dict[str, frozenset[str]] = {
     "schema": frozenset({"pydantic"}),
-    "kernel": frozenset({"pydantic"}),
+    # Unicode's word boundaries (the excerpt match) and sentence and quotation classes, which the claims kernel reads.
+    "kernel": frozenset({"pydantic", "regex"}),
     "run": frozenset({"pydantic"}),
     "analysis": frozenset({"pydantic"}),
     "gen": frozenset({"pydantic"}),
@@ -174,10 +179,12 @@ ALLOWED_THIRD_PARTY: dict[str, frozenset[str]] = {
     "ops": frozenset({"pydantic"}),
     "actions": frozenset({"pydantic"}),
     "transports": frozenset({"pydantic"}),
-    # The client's own HTTP, and the pydantic its `json` validates a reply with: no SDK, no other 3tears package.
-    "providers": frozenset({"httpx", "pydantic"}),
-    # The stdlib alone: what a host's own client of raw HTTP imports beside its own transport.
-    "negotiation": frozenset(),
+    # The client's own HTTP, the pydantic its `json` validates a reply with, and the family's request facts (the
+    # dependency-free interfaces package): no SDK, no other 3tears package.
+    "providers": frozenset({"httpx", "pydantic", "threetears.interfaces"}),
+    # The family's negotiation, which lives in the dependency-free interfaces package (owner ruling 2026-11-11): what
+    # a host's own client of raw HTTP imports beside its own transport.
+    "negotiation": frozenset({"threetears.interfaces"}),
 }
 
 #: The module-level third-party exceptions, one per extra: the FastMCP transport and nothing else may import

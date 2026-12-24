@@ -68,7 +68,7 @@ class SingleReturnConfig:
     :ivar exemptions_path: path to ``_single_return_exemptions.txt``;
         ``None`` means "no exemptions file".
     :ivar mode_env_var: environment variable controlling strict vs
-        report mode. defaults to ``SINGLE_RETURN_ENFORCEMENT_MODE``.
+        report mode. defaults to ``THREETEARS_SINGLE_RETURN_ENFORCEMENT_MODE``.
     :ivar excluded_function_names: function names skipped entirely.
         defaults to the comparison / truthiness / repr dunders.
     :ivar exempt_files: relative-posix-path -> rationale mapping.
@@ -78,7 +78,7 @@ class SingleReturnConfig:
     repo_root: Path
     src_roots: tuple[Path, ...] | None = None
     exemptions_path: Path | None = None
-    mode_env_var: str = "SINGLE_RETURN_ENFORCEMENT_MODE"
+    mode_env_var: str = "THREETEARS_SINGLE_RETURN_ENFORCEMENT_MODE"
     excluded_function_names: frozenset[str] = field(
         default_factory=lambda: _DEFAULT_EXCLUDED_FUNCTIONS,
     )

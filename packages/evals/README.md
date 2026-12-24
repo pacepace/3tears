@@ -44,7 +44,7 @@ and effort: [the keys a TOML file takes](examples/README.md#the-keys-a-toml-file
 | [1](docs/ladder.md#rung-1-your-own-function) | [`1-triage/triage.py`](examples/1-triage/triage.py) | Point it at your own function: 15 lines of Python. |
 | [2](docs/ladder.md#rung-2-a-judge-checked-against-a-person) | [`2-replies/`](examples/2-replies/replies.py) | When no code can grade the answer, let a model judge it, and check that the judge is right. |
 | [3a](docs/ladder.md#rung-3a-two-prompts-compared) | [`3-invoices/compare.py`](examples/3-invoices/compare.py) | Changing a prompt? Compare it against the current one, and read the verdict. |
-| [3b](docs/ladder.md#rung-3b-a-margin-so-a-reading-can-be-equivalent) | [`3-invoices/margin.py`](examples/3-invoices/margin.py) | Is it good enough? Declare a margin, so a reading can come out equivalent. |
+| [3b](docs/ladder.md#rung-3b-a-margin-on-a-reading-the-question-does-not-decide) | [`3-invoices/margin.py`](examples/3-invoices/margin.py) | Is it good enough? Declare a margin, on a reading the question does not decide. |
 | [3c](docs/ladder.md#rung-3c-a-guardrail-decided-on-its-own) | [`3-invoices/guardrail.py`](examples/3-invoices/guardrail.py) | Must it not get worse somewhere? A guardrail, decided on its own. |
 | [3d](docs/ladder.md#rung-3d-the-gate-in-ci) | [`3-invoices/ci.py`](examples/3-invoices/ci.py) | Gate CI on it, with a report you can hand to a reviewer. |
 | [3e](docs/ladder.md#rung-3e-two-levers-at-once) | [`3-invoices/grid.py`](examples/3-invoices/grid.py) | Two levers at once? A grid of factors, read by one lever. |
@@ -84,17 +84,20 @@ since only the host knows what it pays ([who sets the prices](docs/cost-and-budg
 pip install, fetch the examples from the repository first
 ([how](examples/README.md#running-them)).
 
-> **The public API is still changing.** From 0.70.0 only its host contract is promised: a name on it moves with a
-> deprecation cycle, and any other declared name may change in any release, recorded in `MIGRATIONS.toml`. The declared
-> names are [mapped by rung](docs/surface.md); the rest a root exports are provisional
+> **The public API is still changing.** From 0.70.0 only its host contract is promised: a name on it moves only with a
+> `MIGRATIONS.toml` record naming its replacement, in a single cut-over, and any other declared name may change in any
+> release, recorded there too. The declared
+> names are [mapped by role and rung](docs/surface.md); the rest a root exports are provisional
 > ([stability tiers](docs/adopting-a-host.md#stability-tiers)).
 
 ## What is different
 
-- **A verdict, not a mean.** Every version is run over the same frozen cases and tested case by case against a control,
-  and evidence that cannot tell two versions apart says so ("the evidence cannot tell v2 and v1 apart"), never "no
-  difference"
-  ([why](docs/design.md#numbers)).
+- **Advice, then a verdict, not a mean.** Every version is run over the same frozen cases and tested case by case
+  against a control. The first line says what to do ("Advice: switch to v2"), once the evidence reaches moderate (strong
+  where the switch is hard to undo); if v2 is not really better (with a margin: worse by more than it), it says switch
+  at most one time in three, however often anyone looks. Then a small test still gets a fair read of what is proven: where the candidate stands, by how
+  much, the interval, and how strong the evidence is ("v2 ahead of v1, proof pending ... the evidence that v2 is better
+  is moderate"), never "no difference" ([why](docs/design.md#numbers)).
 - **Guardrails apart from capability.** What a version must never do is decided on its own, so a gain cannot pay for
   a breach ([why](docs/design.md#guardrails-are-a-pillar-apart-from-capability)).
 - **A judge is measured, not trusted.** Every judged reading carries the evidence tier its judge's agreement with
@@ -131,7 +134,8 @@ this README is the package's description, they do not resolve, so read the docs 
 
 - [Design](docs/design.md): the principles the engine keeps, why each concept is shaped as it is, and the prior art.
 - [Open problems](docs/open-problems.md): known gaps.
-- [The surface](docs/surface.md): the declared names on one page, by rung.
+- [The surface](docs/surface.md): the declared names on one page, by role and rung, generated.
+- [`llms.txt`](llms.txt): what an AI agent adopting the package reads first, generated from the same names.
 - [Reference](docs/reference.md): every declared name, setting, report field, goal-check builtin and action, generated
   from the code.
 
@@ -148,6 +152,7 @@ this README is the package's description, they do not resolve, so read the docs 
 | Campaigns: one question over aspects, with floors that warn | `create_campaign` (`question`, `arms`, `aspects`, `floors`, `aspects_from`), `add_runs_to_campaign`, `set_campaign_control`, `exploratory` | [Declare the campaign](docs/measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects) | |
 | One page per campaign, read by its kind (measurement, choice, change) | `campaign_report`, `Result.page`, `CampaignReport.write`, `campaign_readings` | [The campaign's first screen](docs/reading-reports.md#the-campaigns-first-screen) | [`3-invoices/compare.py`](examples/3-invoices/compare.py) |
 | A person's call, recorded against code's readings | `campaign_record` (`floors_overridden`, `bars_overridden`) | [Recording the call](docs/adopting-a-host.md#recording-the-call) | |
+| What was decided about each arm, with its evidence flag | `campaign_disposition` (`disposition`, `disposition_reason`) | [Recording what was decided about each arm](docs/adopting-a-host.md#recording-what-was-decided-about-each-arm) | |
 | Cost against quality | `Answer`, `max_cost_usd=`, the frontier | [Cost and budgets](docs/cost-and-budgets.md), [the frontier](docs/measuring-soundly.md#the-frontier-passk-against-cost) | |
 | Judge calibration and evidence tiers | `Judge(labels=...)`, `rate_result`, `judge_agreement`, `JudgeEvidenceTier` | [Judges and calibration](docs/judges-and-calibration.md) | [`2-replies/`](examples/2-replies/replies.py) |
 | A report an analyst model writes over frozen evidence, checked by code and reviewed by an editor | `python -m threetears.evals.harness FILE --write-report MODEL`; on a host, `analysis_generate`, `report_read` and the `evals_analyst` tool | [The analyst's report](docs/reading-reports.md#the-analysts-report-written-over-frozen-evidence) | [`3-invoices/compare.py`](examples/3-invoices/compare.py), with `--write-report` |

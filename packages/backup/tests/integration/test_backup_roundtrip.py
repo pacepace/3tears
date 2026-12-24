@@ -25,6 +25,7 @@ from threetears.core.testing.services import require_services, running_postgres
 from threetears.backup.config import BackupConfig
 from threetears.backup.drivers import PostgresDriver, detect_driver
 from threetears.backup.engine import BackupEngine
+from threetears.backup.process import stream_stdout
 from threetears.backup.verify import (
     RestoreVerifier,
     count_tables,
@@ -233,7 +234,11 @@ async def test_default_table_count_assertion_and_subprocess_hook(backup_database
 
     hook_output = tmp_path / "hook-count.txt"
     hook = make_subprocess_hook(
-        ["sh", "-c", f'psql "$RESTORED_DATABASE_URL" -tAc "SELECT count(*) FROM widgets" > {hook_output}']
+        [
+            "sh",
+            "-c",
+            f'psql "$THREETEARS_BACKUP_RESTORED_DATABASE_URL" -tAc "SELECT count(*) FROM widgets" > {hook_output}',
+        ]
     )
     verifier = RestoreVerifier(
         engine,
@@ -312,6 +317,38 @@ async def test_a_role_that_does_not_own_an_extension_can_restore_a_database_hold
                     "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = $1", database
                 )
                 await admin.execute(f'DROP DATABASE IF EXISTS "{database}"')
+            await admin.execute(f"DROP ROLE IF EXISTS {role}")
+        finally:
+            await admin.close()
+
+
+@pytest.mark.usefixtures("psql_on_path")
+@pytest.mark.asyncio
+async def test_a_password_holding_url_delimiters_reaches_a_real_psql_off_its_command_line(
+    backup_container: str,
+) -> None:
+    """Flips if a DSN whose password holds ``?``, ``#``, ``[`` and ``]`` unencoded is cut other than libpq cuts
+    it: the password is taken out of ``--dbname`` and handed as ``PGPASSWORD``, so a split that disagreed with
+    libpq's would leave psql a DSN naming another host, user or database, or a wrong password, and the server
+    (scram for TCP) would refuse it."""
+    parsed = urlsplit(backup_container)
+    role = f"delim_{uuid4().hex[:8]}"
+    password = "pa?ss#w[o]r:d"
+    superuser = urlunsplit(parsed._replace(path="/postgres"))
+    admin = await asyncpg.connect(superuser)
+    try:
+        await admin.execute(f"CREATE ROLE {role} LOGIN PASSWORD '{password}'")
+    finally:
+        await admin.close()
+    try:
+        dsn = f"postgresql://{role}:{password}@{parsed.hostname}:{parsed.port}/postgres"
+        out = b"".join(
+            [chunk async for chunk in stream_stdout(["psql", "--dbname", dsn, "-tAc", "SELECT current_user"])]
+        )
+        assert out.decode().strip() == role
+    finally:
+        admin = await asyncpg.connect(superuser)
+        try:
             await admin.execute(f"DROP ROLE IF EXISTS {role}")
         finally:
             await admin.close()

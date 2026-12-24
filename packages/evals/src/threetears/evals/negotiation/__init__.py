@@ -25,7 +25,11 @@ alike, so the next "this model can't be a judge" bug is fixed once:
   own request settings (:data:`~threetears.evals.run.JUDGE_REQUEST_SETTINGS` and the simulator's) and a temperature,
   so a host never hand-copies either.
 
-It imports nothing but the package's schema: no SDK, no HTTP client, no LangChain, so it is on the base install.
+The rules are :mod:`threetears.interfaces.negotiation`'s, the family's one implementation, which every chat model
+``threetears.models`` builds applies to its request bodies too; this root re-exports them under the names evals
+hosts import, with the evals-shaped report (:meth:`WireSettings.reported`, ``Negotiated.sent_settings``) on top. It
+imports nothing but the package's schema and the dependency-free interfaces package: no SDK, no HTTP client, no
+LangChain, so it is on the base install.
 ``docs/adopting-a-host.md`` ("A client of your own that never fails a request") is a worked client of a router
 over raw HTTP, and :func:`~threetears.evals.testing.check_refusal_negotiation` the check a host runs over its own.
 
@@ -40,9 +44,7 @@ from threetears.evals.negotiation.loop import MAX_RESENDS, LearnedSettings, Nego
 from threetears.evals.negotiation.readers import read_anthropic_refusal, read_openai_refusal, read_router_refusal
 from threetears.evals.negotiation.refusals import RefusedSetting, SettingRefusal
 from threetears.evals.negotiation.settings import (
-    ANTHROPIC_MIN_THINKING_BUDGET,
     BUDGET_SHARES,
-    EFFORT_LADDER,
     ProviderFamily,
     SettingFacts,
     WireSettings,
@@ -50,11 +52,11 @@ from threetears.evals.negotiation.settings import (
     closest_settings,
     wire_settings_for,
 )
+from threetears.evals.negotiation.settings import ANTHROPIC_MIN_THINKING_BUDGET
+from threetears.evals.negotiation.settings import EFFORT_LADDER
 
 __all__ = [
-    "ANTHROPIC_MIN_THINKING_BUDGET",
     "BUDGET_SHARES",
-    "EFFORT_LADDER",
     "MAX_RESENDS",
     "LearnedSettings",
     "Negotiated",
@@ -71,4 +73,6 @@ __all__ = [
     "read_openai_refusal",
     "read_router_refusal",
     "wire_settings_for",
+    "ANTHROPIC_MIN_THINKING_BUDGET",
+    "EFFORT_LADDER",
 ]

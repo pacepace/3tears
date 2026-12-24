@@ -5,6 +5,12 @@ template has neither, and read ``unpriced`` even while a sibling of the same kin
 same subject, model, judges, simulator and apparatus: a host then priced it from an unrelated battery, ten times too
 high. The pricer now borrows from such a sibling, labelled ``borrowed-history`` with a wider band, and stays unpriced,
 naming what is missing, when no sibling matches exactly. A borrowed figure budgets a launch and nothing else.
+
+What a borrowing arm reads is bounded by its answer, not by its siblings' history. The siblings are read in one batch
+(#1317). Which of their unmatched runs hold a priced result is a grouped count, asked a bounded batch of runs at a time,
+closest first, and stopping at the batch holding the closest priced run: one count over every such run read every
+result of the scope's sibling history and ran past a host's statement timeout. Five unpriced siblings and fifty read
+out the same price, or the same reason there is none.
 """
 
 from __future__ import annotations
@@ -17,7 +23,6 @@ import pytest
 from threetears.evals.analysis.lenses.cost_estimate import (
     BORROWED_PREDICTION_METHOD,
     COST_BAND_SAFETY_MARGIN,
-    COST_PREDICTION_METHOD,
     CostObservation,
     compute_borrowed_cost,
 )
@@ -32,6 +37,7 @@ from packages.evals.tests.fixtures.toyhost.launch import toyhost_launch_host
 from packages.evals.tests.fixtures.toyhost.run import RUN_MODELS, toyhost_template
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import launched_runs, ops_fixture, settled
+from packages.evals.tests.read_path_support import CountingStore, EngineOnlyStore
 
 MODEL = "m-priced"
 
@@ -118,7 +124,7 @@ def test_a_template_with_no_history_borrows_from_a_matching_sibling_and_says_so(
 
     # Once the new template has priced results of its own, they price it, and nothing is borrowed.
     _ran(storage, new.id, SIBLING_CASES)
-    assert history_launch_pricer(host)(_quote(new.id)).method_id == COST_PREDICTION_METHOD
+    assert history_launch_pricer(host)(_quote(new.id)).method_id == "usage-history"
 
 
 def test_siblings_that_cost_alike_give_a_band_no_nearer_its_centre_than_the_margin_and_say_why() -> None:
@@ -158,7 +164,7 @@ def test_a_borrowed_band_is_wider_than_the_band_the_same_results_give_as_the_tem
 
     borrowed, direct = pricer(_quote(new.id)), pricer(_quote(sibling.id))
 
-    assert direct.method_id == COST_PREDICTION_METHOD
+    assert direct.method_id == "usage-history"
     assert borrowed.central_usd == pytest.approx(direct.central_usd), "one point estimate from one set of results"
     assert borrowed.low_usd is not None and direct.low_usd is not None
     assert borrowed.band_high_usd is not None and direct.band_high_usd is not None
@@ -341,3 +347,255 @@ async def test_a_new_template_launched_after_borrowing_lands_its_own_spend_insid
     )
     assert spent > 0.0, "the toy's calls report what they cost"
     assert arm.low_usd <= spent <= arm.band_high_usd, (arm.low_usd, spent, arm.band_high_usd)
+
+
+# =============================================================================
+# What finding the closest priced run reads is bounded by the answer, not by history
+# =============================================================================
+
+#: The most runs the pricer names in one grouped count of which runs hold a priced result. A host's store may read every
+#: result of every run a count names (a store that reads each path out of each result's whole document does), so one count over
+#: a scope's whole history passed a host's statement timeout, and both ``launch_estimate`` and ``run_launch`` failed.
+PROBE_BATCH = 8
+
+
+class _PointCountingStore(CountingStore):
+    """The reference store naming every read it is asked for, a read of one document by id among them: a template
+    read per sibling is a read per sibling."""
+
+    def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
+        self.calls.append("get")
+        return super().get(doc_id, scope_id)
+
+
+def _unpriced_run(storage: EvalStorage, template_id: str, model: str, **run_fields: Any) -> str:
+    """A sibling's finished run on ``model``, launched as ``run_fields`` say, its two results run unpriced."""
+    fields: dict[str, Any] = {"status": "completed", "subject_snapshot": TOYHOST_SUBJECT, **run_fields}
+    run = make_eval_run(scope_id=TOYHOST_SCOPE, template_id=template_id, candidate_model=model, **fields)
+    storage.save_eval_run(run)
+    for k in (1, 2):
+        storage.save_eval_result(
+            make_eval_result(scope_id=TOYHOST_SCOPE, eval_run_id=run.id, model=model, k_iteration=k, cost_usd=None)
+        )
+    return run.id
+
+
+def _probes(counting: CountingStore, *, engine_only: bool = False) -> list[list[str]]:
+    """The runs each grouped count named, in order, refusing a count over the whole scope. On the engine's path a count
+    is a key read of its runs' results, then their rows a page at a time, so its key read names what it counts."""
+    if engine_only:
+        return [list(runs) for runs in counting.result_key_runs]
+    assert None not in counting.grouped_runs, "a grouped count read every result in the scope"
+    return [list(runs or []) for runs in counting.grouped_runs]
+
+
+def _counted_once_each_in_bounded_batches(probes: list[list[str]]) -> list[str]:
+    """Every run the probes named, checking each count named at most a batch and no run was asked about twice."""
+    assert all(0 < len(batch) <= PROBE_BATCH for batch in probes), [len(batch) for batch in probes]
+    named = [run for batch in probes for run in batch]
+    assert len(named) == len(set(named)), "a run was asked about twice"
+    return named
+
+
+def _among_unpriced_siblings(
+    n_unpriced: int, *, engine_only: bool, with_a_match: bool
+) -> tuple[Any, _PointCountingStore, EvalTemplate]:
+    """A new template with no history of its own, among ``n_unpriced`` sibling templates each with one run that ran
+    unpriced, and a sibling whose one priced run differs from the arm in two conditions while ``n_unpriced`` unpriced
+    runs of it differ in one: the closest run it has PRICED is the one a basis names, the farthest of every candidate.
+    ``with_a_match``, a sibling launched as the arm will be prices the arm too."""
+    counting = _PointCountingStore()
+    storage = EvalStorage(EngineOnlyStore(counting) if engine_only else counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    closest = _template(storage, "persona_closest")
+    _ran_on(storage, closest.id, "m-other", cassette_mode="replay")
+    for index in range(n_unpriced):
+        _unpriced_run(storage, closest.id, "m-other")
+        _unpriced_run(storage, _template(storage, f"persona_{index:03d}").id, "m-other")
+    if with_a_match:
+        _ran(storage, _template(storage, "persona_match").id, SIBLING_CASES)
+    return host.eval_host, counting, new
+
+
+def _priced_among(
+    *, engine_only: bool, with_a_match: bool
+) -> tuple[dict[int, ArmPrice], dict[int, list[str]], dict[int, list[list[str]]]]:
+    """The arm's price among 5 unpriced siblings and among 50, the reads each made, in order, and the runs each grouped
+    count named."""
+    priced: dict[int, ArmPrice] = {}
+    reads: dict[int, list[str]] = {}
+    probes: dict[int, list[list[str]]] = {}
+    for n_unpriced in (5, 50):
+        host, counting, new = _among_unpriced_siblings(n_unpriced, engine_only=engine_only, with_a_match=with_a_match)
+        counting.calls.clear()
+        counting.grouped_runs.clear()
+        counting.result_key_runs.clear()
+        priced[n_unpriced] = history_launch_pricer(host)(_quote(new.id))
+        reads[n_unpriced] = list(counting.calls)
+        probes[n_unpriced] = _probes(counting, engine_only=engine_only)
+    return priced, reads, probes
+
+
+@pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
+def test_an_unpriced_arm_names_its_closest_priced_sibling_run_alike_among_5_or_50_reading_each_closer_run_once(
+    engine_only: bool,
+) -> None:
+    """Each unpriced sibling run had its results read in search of a priced one, a read of results per run per arm:
+    about 53 ms a sibling run on a host's document store. Which runs hold a priced result is a grouped count, asked a bounded
+    batch at a time, closest first, and the reason the arm is unpriced, closest priced run and all, reads as it did.
+
+    Every candidate is an unpriced run differing in one condition (one per unpriced sibling, one more per unpriced
+    sibling on the closest) but the priced one, which differs in two: each is asked about once, a batch at a time, the
+    priced one last, on either path. On the store's path nothing but those counts grows with the siblings; on the
+    engine's a count is a key read and a read per page of its rows, so its reads grow with the batches too."""
+    priced, reads, probes = _priced_among(engine_only=engine_only, with_a_match=False)
+
+    launched = f"on {MODEL!r} at cassette mode 'off', judged by None, simulator None and apparatus settings {{}}"
+    kind = toyhost_template().candidate_kind
+    assert (
+        priced[5]
+        == priced[50]
+        == ArmPrice(
+            predicted_usd=None,
+            basis=(
+                f"no priced past result of template 'persona_new' {launched} is in scope {TOYHOST_SCOPE!r}; nor has any "
+                f"other template of kind {kind!r} a priced result on subject {TOYHOST_SUBJECT.subject_id!r} {launched}; "
+                "template 'persona_closest' ('persona_closest')'s priced runs differ in candidate model ('m-other' "
+                f"there, {MODEL!r} here), cassette mode ('replay' there, 'off' here)"
+            ),
+        )
+    ), priced[5].basis
+    for n_unpriced, batches in probes.items():
+        assert len(_counted_once_each_in_bounded_batches(batches)) == 2 * n_unpriced + 1, n_unpriced
+    if not engine_only:
+        assert [call for call in reads[5] if call != "grouped"] == [call for call in reads[50] if call != "grouped"], (
+            "what the arm reads beside its bounded counts grew with its unpriced siblings"
+        )
+
+
+@pytest.mark.parametrize("engine_only", [False, True], ids=["store-path", "engine-path"])
+def test_a_borrowed_price_reads_out_alike_among_5_or_50_unpriced_siblings_and_asks_nothing_of_their_runs(
+    engine_only: bool,
+) -> None:
+    """Which unmatched sibling runs are priced only names the closest for an arm nothing prices: an arm a sibling
+    prices asks nothing of them, and reads the same however many unpriced siblings the scope holds."""
+    priced, reads, probes = _priced_among(engine_only=engine_only, with_a_match=True)
+
+    assert priced[5] == priced[50], (priced[5], priced[50])
+    assert priced[5].method_id == BORROWED_PREDICTION_METHOD
+    assert priced[5].basis.startswith(
+        f"borrowed from template 'persona_match' ('persona_match'), {2 * len(SIBLING_CASES)} result(s): "
+    ), priced[5].basis
+    assert probes == {5: [], 50: []}, "an arm a sibling prices counted the runs that do not match it"
+    assert reads[5] == reads[50], "what the arm reads grew with its unpriced siblings"
+
+
+def _a_near_priced_run_among_a_far_history(n_far: int) -> tuple[Any, CountingStore, EvalTemplate, str]:
+    """A new template with no history of its own, a sibling whose one priced run differs from the arm in its candidate
+    model alone, and ``n_far`` siblings each with a priced and an unpriced run differing in that and the cassette
+    mode: a host's shape, hundreds of runs of same-kind siblings, none launched as the arm will be."""
+    counting = CountingStore()
+    storage = EvalStorage(counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    _ran_on(storage, _template(storage, "persona_near").id, "m-other")
+    [near_run] = [run.id for run in storage.query_eval_runs(TOYHOST_SCOPE) if run.template_id == "persona_near"]
+    for index in range(n_far):
+        far = _template(storage, f"persona_far_{index:03d}")
+        _ran_on(storage, far.id, "m-other", cassette_mode="replay")
+        _unpriced_run(storage, far.id, "m-other", cassette_mode="replay")
+    return host.eval_host, counting, new, near_run
+
+
+def test_the_closest_priced_sibling_run_is_found_in_one_bounded_count_however_long_the_scopes_history() -> None:
+    """One count over every candidate run named every result of a scope's sibling history, and on a host's document store ran
+    past its statement timeout. The closest priced run is asked about first, so the count that finds it is the only
+    one, its size the batch's however many siblings the scope holds."""
+    priced: dict[int, ArmPrice] = {}
+    for n_far in (5, 50):
+        host, counting, new, near_run = _a_near_priced_run_among_a_far_history(n_far)
+        counting.grouped_runs.clear()
+        priced[n_far] = history_launch_pricer(host)(_quote(new.id))
+        [batch] = _probes(counting)
+        assert near_run in batch and len(batch) == PROBE_BATCH, (n_far, len(batch))
+
+    basis = _unpriced(priced[5], new)
+    assert priced[5] == priced[50], (priced[5].basis, priced[50].basis)
+    assert basis.endswith(
+        f"template 'persona_near' ('persona_near')'s priced runs differ in candidate model ('m-other' there, {MODEL!r} "
+        "here)"
+    ), basis
+    assert "persona_far" not in basis, "only the closest priced run is named"
+
+
+def test_the_closest_of_several_siblings_priced_runs_is_the_one_named_the_first_sibling_among_as_close() -> None:
+    """Siblings priced under other launch conditions: the basis names the run differing in the fewest, and among as
+    few the first in the siblings' order, as the closest run within one sibling always was."""
+    host, storage = _priced_host()
+    new = _template(storage, "persona_new")
+    _ran_on(storage, _template(storage, "persona_a").id, "m-other", cassette_mode="replay")
+    _ran_on(storage, _template(storage, "persona_b").id, "m-other")
+    _ran_on(storage, _template(storage, "persona_c").id, MODEL, cassette_mode="replay")
+
+    basis = _unpriced(history_launch_pricer(host)(_quote(new.id)), new)
+
+    assert basis.endswith(
+        f"; template 'persona_b' ('persona_b')'s priced runs differ in candidate model ('m-other' there, {MODEL!r} "
+        "here)"
+    ), basis
+    assert "'persona_a'" not in basis and "'persona_c'" not in basis, basis
+
+
+def test_the_search_stops_at_the_middle_batch_holding_the_closest_priced_run_and_asks_about_no_later_batch() -> None:
+    """Two batches of runs differing in one condition, all unpriced; then the closest priced run, differing in two,
+    first in the third; then two batches of priced runs differing in three. The third count finds it, and no run of
+    the last two batches is asked about, priced though each is."""
+    counting = CountingStore()
+    storage = EvalStorage(counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    nearer = _template(storage, "persona_a").id
+    for _run in range(2 * PROBE_BATCH):
+        _unpriced_run(storage, nearer, "m-other")
+    _ran_on(storage, _template(storage, "persona_b").id, "m-other", cassette_mode="replay")
+    for _run in range(PROBE_BATCH - 1):
+        _unpriced_run(storage, _template(storage, "persona_c").id, "m-other", cassette_mode="replay")
+    for _run in range(2 * PROBE_BATCH):
+        _ran_on(storage, _template(storage, "persona_d").id, "m-other", cassette_mode="replay", overlays={"x": 1})
+    runs = storage.query_eval_runs(TOYHOST_SCOPE)
+    [closest] = [run.id for run in runs if run.template_id == "persona_b"]
+    farther = {run.id for run in runs if run.template_id == "persona_d"}
+    counting.grouped_runs.clear()
+
+    basis = _unpriced(history_launch_pricer(host.eval_host)(_quote(new.id)), new)
+
+    probes = _probes(counting)
+    assert [len(batch) for batch in probes] == [PROBE_BATCH] * 3, [len(batch) for batch in probes]
+    assert closest in probes[2] and not farther & set(_counted_once_each_in_bounded_batches(probes))
+    assert basis.endswith(
+        f"; template 'persona_b' ('persona_b')'s priced runs differ in candidate model ('m-other' there, {MODEL!r} "
+        "here), cassette mode ('replay' there, 'off' here)"
+    ), basis
+
+
+def test_with_no_priced_sibling_run_every_run_is_asked_about_once_in_bounded_batches_and_none_is_named() -> None:
+    counting = CountingStore()
+    storage = EvalStorage(counting)
+    host, _client = toyhost_launch_host(storage=storage)
+    new = _template(storage, "persona_new")
+    unpriced = [
+        _unpriced_run(storage, _template(storage, f"persona_{index:03d}").id, "m-other")
+        for index in range(7)
+        for _repeat in range(3)
+    ]
+    counting.grouped_runs.clear()
+
+    basis = _unpriced(history_launch_pricer(host.eval_host)(_quote(new.id)), new)
+
+    assert sorted(_counted_once_each_in_bounded_batches(_probes(counting))) == sorted(unpriced)
+    launched = f"on {MODEL!r} at cassette mode 'off', judged by None, simulator None and apparatus settings {{}}"
+    assert basis.endswith(
+        f"nor has any other template of kind {new.candidate_kind!r} a priced result on subject "
+        f"{TOYHOST_SUBJECT.subject_id!r} {launched}"
+    ), basis

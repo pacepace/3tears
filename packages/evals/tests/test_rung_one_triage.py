@@ -20,6 +20,7 @@ import pytest
 from packages.evals.tests.style_support import lint_page
 
 from threetears.evals.kernel import strict_response_format
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.files import main
 from threetears.evals.testing import RecordedCompletions, RecordedPrompt
 from packages.evals.tests.example_loader import EXAMPLES
@@ -32,7 +33,7 @@ from packages.evals.tests.rung_support import (
     root_only_imports,
 )
 from packages.evals.tests.ladder_support import offline_copy
-from packages.evals.tests.offline_support import refuse_connects
+from packages.evals.tests.offline_support import assert_no_connects, refuse_connects
 from packages.evals.tests.test_package_matrix import REPO_ROOT, SOURCE_ROOT, public_root_violations
 
 RUNG = EXAMPLES / "1-triage"
@@ -90,7 +91,7 @@ def test_each_recording_covers_every_call_its_file_makes(triage_dir: Path) -> No
         path = triage_dir / "recordings" / recording
         directive = strict_response_format(schema_name, module.Triage.model_json_schema() | {"title": schema_name})
         calls = [RecordedPrompt("", prompt, directive) for prompt in prompts for _ in range(3)]
-        RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord="RECORD=1")
+        RecordedCompletions.check_covers(path, calls, settings=recorded_settings(path), rerecord=f"{RECORD_ENV}=1")
         assert {json_at(line, "result", "model") for line in recorded(path)} == {"deepseek/deepseek-v4-flash"}
 
 
@@ -233,7 +234,7 @@ def test_an_email_the_recording_does_not_hold_fails_the_run_naming_its_call_and_
     assert main(["triage.py"]) == 1
 
     printed = capsys.readouterr().out
-    assert attempts == []
+    assert_no_connects(attempts)
     # The print leads with the failure, naming the call that missed, and prints no verdict: what the cells that
     # finished first came to is no reading of the eval, so the next line says the readings cover only those.
     first, second, *_ = printed.splitlines()

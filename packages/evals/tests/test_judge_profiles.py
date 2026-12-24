@@ -13,28 +13,26 @@ from typing import Any
 import pytest
 
 
-from threetears.evals.actions import engine_actions
-from threetears.evals.analysis import (
-    JudgeKey,
-    assemble_context_bundle,
-    judge_kind_readings,
-    judge_profiles_of,
-    judged_criteria,
-)
+from packages.evals.tests.catalogue_support import engine_actions_in_catalogue
+from threetears.evals.analysis import JudgeKey, assemble_context_bundle, judge_kind_readings
+from threetears.evals.analysis.judge_profiles import judge_profiles_of
+from threetears.evals.analysis.judge_profiles import judged_criteria
 from threetears.evals.analysis.report import DisclosureBlock, build_code_only_report
 from threetears.evals.kernel import (
     CALIBRATION_MIN_RESULTS,
     JUDGE_KIND,
     EvalJudgeProfile,
     JudgeCaseLabel,
-    JudgeTrial,
     NotFoundError,
     ValidationFailedError,
-    judge_criterion_digest,
 )
+from threetears.evals.kernel.judge_cases import JudgeTrial
+from threetears.evals.kernel.judge_cases import judge_criterion_digest
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.ops import JudgeProfilesRecord, judge_profiles_list, judge_profiles_record
-from threetears.evals.run import rate_result
+from threetears.evals.analysis import summarize_run
+from threetears.evals.run import rate_result, update_template
+from threetears.evals.run.rejudge import judged_template
 from threetears.evals.schema import DEFAULT_JUDGE_TEMPERATURE, EvalResult, EvalTemplate, RubricDim, RubricScore
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.kernel.storage import EvalStorage
@@ -163,7 +161,9 @@ def _second_campaign(
     campaign, toy = toyhost_campaign()
     template = template or _template()
     runs = [
-        run.model_copy(update={"template_id": template.id})
+        run.model_copy(
+            update={"template_id": template.id, "judge_model": _JUDGE, "judge_temperature": DEFAULT_JUDGE_TEMPERATURE}
+        )
         for run in toy.load_eval_runs(campaign.run_ids, TOYHOST_SCOPE)
     ]
     results_by_run = {
@@ -263,7 +263,7 @@ def test_a_profile_survives_a_round_trip_through_the_store_and_refuses_an_id_its
 def test_the_actions_record_and_list_profiles_and_render_their_receipts() -> None:
     host = toyhost_host()
     run_id = _judge_campaign(host)
-    actions = {action.name: action for action in engine_actions()}
+    actions = {action.name: action for action in engine_actions_in_catalogue()}
     record, listing = actions["judge_profiles_record"], actions["judge_profiles_list"]
     assert (record.permission, listing.permission) == ("write", "read")
 
@@ -395,3 +395,44 @@ def test_the_criterion_of_each_judge_is_read_off_the_template_its_runs_were_judg
     criteria = judged_criteria(runs, results_by_run, {"toy-judged": _template()})
     assert criteria[key] == judge_criterion_digest(TOYHOST_JUDGED_DIMENSION, "ordinal", _CRITERION)
     assert judged_criteria(runs, results_by_run, {})[key] is None, "a template that did not load says nothing"
+
+
+def test_archiving_a_template_leaves_its_judged_runs_rejudgeable_with_their_intent_and_criteria() -> None:
+    """Archiving changes no content, so it leaves ``updated_at``: an earlier run still re-judges, its summary keeps
+    the template's intent, and its judges' criteria still read; editing the rubric still ends all three."""
+    campaign, toy = toyhost_campaign()
+    host = toyhost_host()
+    store = host.storage
+    template = _template().model_copy(update={"intent": "Keep the invoice's layout."})
+    store.save_template(template)
+    runs = [
+        run.model_copy(
+            update={"template_id": template.id, "judge_model": _JUDGE, "judge_temperature": DEFAULT_JUDGE_TEMPERATURE}
+        )
+        for run in toy.load_eval_runs(campaign.run_ids, TOYHOST_SCOPE)
+    ]
+    results_by_run: dict[str, list[EvalResult]] = {}
+    for run in runs:
+        store.save_eval_run(run)
+        results_by_run[run.id] = [_scored_by(result) for result in toy.query_eval_results_by_run(run.id, TOYHOST_SCOPE)]
+        for result in results_by_run[run.id]:
+            store.save_eval_result(result)
+    key = JudgeKey(TOYHOST_JUDGED_DIMENSION, "ordinal", _JUDGE, None, DEFAULT_JUDGE_TEMPERATURE)
+    digest = judge_criterion_digest(TOYHOST_JUDGED_DIMENSION, "ordinal", _CRITERION)
+
+    archived = update_template(host, template.id, TOYHOST_SCOPE, {"archived": True})
+
+    assert archived.archived and archived.updated_at == template.updated_at
+    for run in runs:
+        assert judged_template(store, run, TOYHOST_SCOPE).id == template.id, "a re-judge reads the archived template"
+        assert summarize_run(host, run.id, TOYHOST_SCOPE).intent == "Keep the invoice's layout."
+    assert judged_criteria(runs, results_by_run, {template.id: archived})[key] == digest
+    unarchived = update_template(host, template.id, TOYHOST_SCOPE, {"archived": False})
+    assert unarchived.updated_at == template.updated_at
+
+    edited = update_template(host, template.id, TOYHOST_SCOPE, {"intent": "Something else."})
+    assert edited.updated_at > template.updated_at
+    with pytest.raises(ValidationFailedError, match="was edited at"):
+        judged_template(store, runs[0], TOYHOST_SCOPE)
+    assert summarize_run(host, runs[0].id, TOYHOST_SCOPE).intent is None
+    assert judged_criteria(runs, results_by_run, {template.id: edited})[key] is None

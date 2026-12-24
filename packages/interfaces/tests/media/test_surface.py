@@ -2,6 +2,10 @@
 
 from __future__ import annotations
 
+import dataclasses
+
+import pytest
+
 import threetears.interfaces.media as media
 
 
@@ -28,3 +32,10 @@ class TestPublicSurface:
                 return media.GeneratedImage(data=b"", mime_type="image/png")
 
         assert isinstance(_Backend(), media.ImageGenerationBackend)
+
+    def test_a_presigned_upload_keeps_its_url_out_of_the_repr_and_is_frozen(self) -> None:
+        signed = media.PresignedUpload(url="https://signed.example/secret-signature", headers={"x-signed": "1"})
+        assert "secret-signature" not in repr(signed)
+        assert signed.headers == {"x-signed": "1"}
+        with pytest.raises(dataclasses.FrozenInstanceError):
+            signed.url = "https://elsewhere.example/"  # type: ignore[misc]

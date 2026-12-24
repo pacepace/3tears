@@ -1253,7 +1253,7 @@ def test_the_download_driver_is_named_even_though_it_defers_to_the_sidecar(caplo
 
     Every other unproxied backend builds its own client and reaches the target on the
     container's own address. This one posts to the sidecar's `/v1/download`, which accepts no
-    per-request exit, so its fetch leaves by the CONTAINER's `EGRESS_PROXY`. Still not the exit
+    per-request exit, so its fetch leaves by the CONTAINER's `THREETEARS_SCRAPE_SIDECAR_EGRESS_PROXY`. Still not the exit
     this tool was configured with, which is why the warning is right to name it.
 
     Pinned because the README makes a claim about this driver specifically and the split-egress

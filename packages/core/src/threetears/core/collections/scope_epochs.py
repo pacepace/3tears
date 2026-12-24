@@ -1079,15 +1079,15 @@ class ScopeEpochs:
         l3 = self._collection.required_l3_pool
         since = int(self._since)
         columns = ", ".join(quote_identifier(column) for column in _COLUMNS)
-        later = quote_identifier("later")
-        pending, epoch, scope = (quote_identifier(column) for column in ("pending", "epoch", "scope"))
         half = max(1, (self._page_size - 1) // 2)
+        # the legs' columns written as they are named (scope_epochs_schema's), so the no-whole-reads rule reads each
+        # leg's key and index as the database does
         found = await l3.fetch(
-            f"(SELECT 0 AS {later}, {columns} FROM {self._table} WHERE {self._key_column} = $1) "  # noqa: S608 - the owner's table name
-            f"UNION ALL (SELECT 1 AS {later}, {columns} FROM {self._table} WHERE {pending} IS NOT NULL "
-            f"ORDER BY {scope} LIMIT $3) "
-            f"UNION ALL (SELECT 2 AS {later}, {columns} FROM {self._table} WHERE {epoch} > $2 "
-            f"AND {self._key_column} <> $1 ORDER BY {epoch}, {scope} LIMIT $3)",
+            f'(SELECT 0 AS "later", {columns} FROM {self._table} WHERE {self._key_column} = $1) '  # noqa: S608 - the owner's table name
+            f'UNION ALL (SELECT 1 AS "later", {columns} FROM {self._table} WHERE "pending" IS NOT NULL '
+            'ORDER BY "scope" LIMIT $3) '
+            f'UNION ALL (SELECT 2 AS "later", {columns} FROM {self._table} WHERE "epoch" > $2 '
+            f'AND {self._key_column} <> $1 ORDER BY "epoch", "scope" LIMIT $3)',
             WHOLE,
             since,
             half,

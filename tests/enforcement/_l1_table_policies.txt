@@ -5,7 +5,13 @@ packages/agent/acl/src/threetears/agent/acl/collections.py:impersonation_gates E
 packages/agent/acl/src/threetears/agent/acl/collections.py:namespaces EVICTABLE
 packages/agent/acl/src/threetears/agent/acl/collections.py:role_assignments EVICTABLE
 packages/agent/acl/src/threetears/agent/acl/collections.py:roles EVICTABLE
+packages/agent/acl/src/threetears/agent/acl/l3_tables.py:group_members PASSED_ON
+packages/agent/acl/src/threetears/agent/acl/l3_tables.py:groups PASSED_ON
+packages/agent/acl/src/threetears/agent/acl/l3_tables.py:namespaces PASSED_ON
+packages/agent/acl/src/threetears/agent/acl/l3_tables.py:role_assignments PASSED_ON
+packages/agent/acl/src/threetears/agent/acl/l3_tables.py:roles PASSED_ON
 packages/agent/acl/src/threetears/agent/acl/shape_answers.py:table_name EVICTABLE
+packages/agent/audit/src/threetears/agent/audit/l3_tables.py:audit_events PASSED_ON
 packages/agent/identity/src/threetears/agent/identity/collections.py:identity_versions EVICTABLE
 packages/agent/intention/src/threetears/agent/intention/collections.py:intentions EVICTABLE
 packages/agent/knowledge/src/threetears/agent/knowledge/collections.py:concepts EVICTABLE
@@ -20,6 +26,7 @@ packages/agent/skills/src/threetears/agent/skills/tables.py:agent_skill_invocati
 packages/agent/skills/src/threetears/agent/skills/tables.py:agent_skills EVICTABLE
 packages/agent/tools/src/threetears/agent/tools/collections.py:context_items EVICTABLE
 packages/agent/tools/src/threetears/agent/tools/l1_cache.py:OBJECT_RESOLUTIONS_TABLE EVICTABLE
+packages/agent/tools/src/threetears/agent/tools/namespace_columns.py:namespaces PASSED_ON
 packages/agent/wake/src/threetears/agent/wake/tables.py:agent_wake_schedules EVICTABLE
 packages/agent/wake/src/threetears/agent/wake/tables.py:wake_fires EVICTABLE
 packages/agent/wake/src/threetears/agent/wake/tables.py:webhook_refusals EVICTABLE
@@ -62,6 +69,8 @@ packages/datasources/src/threetears/datasources/collections.py:datasource_schema
 packages/datasources/src/threetears/datasources/collections.py:datasource_tables EVICTABLE
 packages/datasources/src/threetears/datasources/collections.py:datasources EVICTABLE
 packages/datasources/src/threetears/datasources/collections.py:table_templates EVICTABLE
+packages/langgraph/src/threetears/langgraph/l3_tables.py:checkpoint_writes PASSED_ON
+packages/langgraph/src/threetears/langgraph/l3_tables.py:checkpoints PASSED_ON
 packages/mcp/src/threetears/mcp/rbac.py:mcp_tool_grants EVICTABLE
 packages/registry/src/threetears/registry/l1_cache.py:pod_heartbeats KEEP
 packages/scheduled-jobs/src/threetears/scheduled_jobs/collections.py:job_fires EVICTABLE

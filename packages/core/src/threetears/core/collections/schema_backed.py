@@ -1185,6 +1185,34 @@ class UniqueConstraintDef:
             )
 
 
+@dataclass(frozen=True)
+class CheckDef:
+    """check-constraint descriptor for :class:`TableSchema`: a named ``CHECK (<expression>)``, as the table's
+    migration adds it (``ALTER TABLE ... ADD CONSTRAINT <name> CHECK (...)``).
+
+    WHY on the schema: a consumer's SQLAlchemy metadata is built from :meth:`TableSchema.to_sqlalchemy_table`, and a
+    check the schema cannot say is one the consumer's drift guard reports against the migrated table.
+
+    :cvar name: constraint name (matches the L3 DDL exactly; required, as a unique constraint's is)
+    :cvar expression: the boolean expression, raw Postgres, inlined verbatim with no parameter binding
+    """
+
+    name: str
+    expression: str
+
+    def __post_init__(self) -> None:
+        """validate the constraint shape after construction.
+
+        :return: nothing
+        :rtype: None
+        :raises ValueError: when ``name`` or ``expression`` is empty
+        """
+        if not self.name:
+            raise ValueError("CheckDef: name must be non-empty")
+        if not self.expression.strip():
+            raise ValueError(f"CheckDef(name={self.name!r}): expression must be non-empty")
+
+
 def UniqueConstraint(  # noqa: N802 -- factory function intentionally named like a class
     name: str,
     *columns: str,
@@ -1300,6 +1328,9 @@ class Column:
     # NUMERIC(precision, scale); both required together with NUMERIC_TYPE
     precision: int | None = None
     scale: int | None = None
+    # VARCHAR(max_length) in the DDL; only valid with STRING_TYPE. a declaration only: a write is not checked
+    # against it here (the database refuses a longer value), and the caches keep the column as text
+    max_length: int | None = None
 
     def __post_init__(self) -> None:
         """validate cross-field constraints introduced in v0.8.0.
@@ -1389,6 +1420,15 @@ class Column:
                 f"trigger-maintained server-side and must be declared immutable=True "
                 f"to exclude them from Collection UPDATE generators",
             )
+        # 11. max_length only with STRING_TYPE, and positive.
+        if self.max_length is not None:
+            if self.column_type != STRING_TYPE:
+                raise ValueError(
+                    f"Column(name={self.name!r}): max_length only valid with "
+                    f"column_type=STRING_TYPE; got column_type={self.column_type!r}",
+                )
+            if self.max_length < 1:
+                raise ValueError(f"Column(name={self.name!r}): max_length must be positive; got {self.max_length}")
 
 
 def l2_order_columns() -> list[Column]:
@@ -1654,6 +1694,8 @@ class TableSchema:
     # ``pg_indexes`` rows; see :class:`UniqueConstraintDef` docstring.
     # v0.8.1+
     unique_constraints: tuple[UniqueConstraintDef, ...] = ()
+    # named CHECK constraints, as the migration adds them (CheckDef: WHY)
+    checks: tuple[CheckDef, ...] = ()
     # NULL-safe CAS fence opt-in. declared LAST among the init fields so
     # every existing positional construction keeps its argument
     # positions, and defaulted False so no existing schema changes the
@@ -1854,6 +1896,9 @@ class TableSchema:
                         f"name={uc.name!r} references col={col_name!r} which "
                         f"is not declared in columns",
                     )
+        check_names = [check.name for check in self.checks]
+        if len(check_names) != len(set(check_names)):
+            raise ValueError(f"TableSchema(name={self.name!r}): duplicate check names in {check_names!r}")
         uc_names = [u.name for u in self.unique_constraints]
         if len(uc_names) != len(set(uc_names)):
             raise ValueError(
@@ -2883,7 +2928,7 @@ class TableSchema:
         # parameters thread through cleanly without a second lookup.
         type_mapping: dict[str, Callable[[Column], Any]] = {
             UUID_TYPE: lambda col: PgUUID(as_uuid=True),
-            STRING_TYPE: lambda col: Text(),
+            STRING_TYPE: lambda col: Text() if col.max_length is None else sa.String(col.max_length),
             DATETIMETZ_TYPE: lambda col: DateTime(timezone=True),
             JSONB_TYPE: lambda col: JSONB(),
             BYTES_TYPE: lambda col: BYTEA(),
@@ -2999,6 +3044,7 @@ class TableSchema:
             *(() if not live_only else (self._live_check(),)),
             *sa_fk_constraints,
             *sa_unique_constraints,
+            *(sa.CheckConstraint(check.expression, name=check.name) for check in self.checks),
             info={} if self.l1_eviction is None else {L1_EVICTION_INFO: self.l1_eviction},
         )
 

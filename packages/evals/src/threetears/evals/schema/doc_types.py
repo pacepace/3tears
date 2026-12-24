@@ -1,6 +1,6 @@
 """What each stored document type is: where it comes from, whether it is kept, and what it suppresses.
 
-The engine stores twenty-nine document types through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
+The engine stores every document type it keeps through one :class:`~threetears.evals.schema.store_port.DocumentStore`,
 and three questions about each one decide how it may be kept: **where it comes from** (an input a run reads as given,
 a record of what happened, or a document computed from other stored documents), **whether a later release reads it**
 (kept, until a core baseline reset deletes it; durable, read forever and upgraded across durable versions; or
@@ -26,7 +26,7 @@ reading.
 
 **Lifecycle follows from whether the document can be made again, and from who made it**, not from its origin. A
 ``derived`` document is always regenerable. What a person authored — a template, a rubric dim, a judge config and
-their tombstones, a case set, a test case, a calibration rating, a campaign — is ``durable``: nothing can make it again, and it
+their tombstones, a case set, a test case, a calibration rating, a unit rating, a campaign — is ``durable``: nothing can make it again, and it
 must outlive every core baseline reset. So is an analyst's gap note (``eval_analyst_gap``), which a model said in a paid
 session or code saw during one, and which no later read can make again. Neither kind's version space ever resets
 (:mod:`threetears.evals.schema.versioning`). Every other input or record is kept unless the engine can make it
@@ -39,7 +39,8 @@ shape change refuses analyses, never a corpus or a report. All three are the ``r
 routing by it places them together. A campaign's
 generation slot is kept though nothing is lost without it: a build that could not read it would either block every
 generation of the campaign or, reading it as free, start a second beside a live one (see
-:mod:`threetears.evals.schema.versioning`).
+:mod:`threetears.evals.schema.versioning`). A result's re-grade guard is kept for the same reason: a build that could
+not read it would refuse every re-grade of the result, and one reading it as free would apply beside a live holder.
 """
 
 from __future__ import annotations
@@ -108,29 +109,45 @@ DOC_TYPE_FACTS: Final[Mapping[str, DocTypeFacts]] = MappingProxyType(
         "case_set": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_test_case": DocTypeFacts(origin="input", lifecycle="durable"),
         "eval_campaign": DocTypeFacts(origin="input", lifecycle="durable"),
+        # A schedule: the launch a host's trigger re-runs, which a person declared and versions.
+        "eval_schedule": DocTypeFacts(origin="input", lifecycle="durable"),
         # What happened.
         "eval_run": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_result": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_trace": DocTypeFacts(origin="record", lifecycle="kept"),
         "calibration_rating": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A person's label of one unit of a result, as a unit dimension's judge read it. Authored, like a rating.
+        "unit_rating": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A blind read: the drawn order and what people (and a declared model) answered of it. Authored, like a rating.
+        "blind_read": DocTypeFacts(origin="record", lifecycle="durable"),
+        # A claim read: one claim criterion's graded claims drawn by stratum, and what people answered of them.
+        "claim_read": DocTypeFacts(origin="record", lifecycle="durable"),
         "eval_out_of_run_spend": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_sweep": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_analysis_attempt": DocTypeFacts(origin="record", lifecycle="kept"),
         # Re-captured, not migrated, under its own CASSETTE_SCHEMA_VERSION: an analysis bump leaves corpora readable.
         "eval_cassette": DocTypeFacts(origin="record", lifecycle="regenerable"),
         "eval_generation_slot": DocTypeFacts(origin="record", lifecycle="kept"),
+        # Which re-grade is applying to a result now; kept, as the generation slot is, so no build reads it as free.
+        "eval_regrade_guard": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_launch": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_second_judge_pass": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_judge_temperature_check": DocTypeFacts(origin="record", lifecycle="kept"),
         "eval_action_job": DocTypeFacts(origin="record", lifecycle="kept"),
+        # What one tick decided for one slot of a schedule, and how its launch ended.
+        "eval_schedule_fire": DocTypeFacts(origin="record", lifecycle="kept"),
         # What an analyst said it lacked, or code noticed, while a report was written: nothing makes it again, so it
         # outlives every reset and drop_derived never sweeps it.
         "eval_analyst_gap": DocTypeFacts(origin="record", lifecycle="durable"),
         # Computed from the documents above.
         "eval_analysis": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # An analysis larger than one stored row holds, in parts beside its head (kernel/stored_parts.py).
+        "eval_analysis_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_insight": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_plan": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         "eval_report_snapshot": DocTypeFacts(origin="derived", lifecycle="regenerable"),
+        # A snapshot larger than one stored row holds, in parts beside its head, as an analysis's are.
+        "eval_report_snapshot_part": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # Written from a snapshot by the analyst loop; writing the report again makes another.
         "eval_report_doc": DocTypeFacts(origin="derived", lifecycle="regenerable"),
         # One session of the loop that wrote a report document, stored beside it and swept with it.

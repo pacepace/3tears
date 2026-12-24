@@ -2,7 +2,7 @@
 
 ``World(tools=[...])(agent)`` hands the agent the case and its tools. With no recording every call is live. With
 ``recording=``, a file that is not there is recorded — every call live, its first answer kept — and a file that is
-there is replayed, the tool never called; ``RECORD=1`` records it again. An ask the recording does not hold, or holds
+there is replayed, the tool never called; ``THREETEARS_EVALS_RECORD=1`` records it again. An ask the recording does not hold, or holds
 fewer times, is a replay miss — even when the agent catches the miss itself: its cell is recorded as the rig's failure,
 never scored, and the run fails, since the next cell reads the same recording (owner ruling, #1162). Graders read the
 agent's answer, and the calls it made, on the :class:`~threetears.evals.quick.world.WorldOutcome`. Every arm of a
@@ -19,6 +19,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, World
+from threetears.evals.kernel import RECORD_ENV
 from threetears.evals.quick.tools import ToolRecordingMiss
 from packages.evals.tests.unchecked import unchecked
 
@@ -27,8 +28,8 @@ CASES = [{"n": 1}, {"n": 2}, {"n": 3}]
 
 @pytest.fixture(autouse=True)
 def _replay_unless_told(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Every test starts with RECORD unset: a recording that is there is replayed."""
-    monkeypatch.delenv("RECORD", raising=False)
+    """Every test starts with THREETEARS_EVALS_RECORD unset: a recording that is there is replayed."""
+    monkeypatch.delenv(RECORD_ENV, raising=False)
 
 
 class Dice:
@@ -104,11 +105,11 @@ async def test_record_set_to_one_records_the_file_again_live(tmp_path: Path, mon
     dice = Dice()
     world = World(tools=[dice.roll], recording=tmp_path / "rolls.jsonl")
     first = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
-    monkeypatch.setenv("RECORD", "1")
+    monkeypatch.setenv(RECORD_ENV, "1")
     again = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
     assert dice.calls == 6
     assert again.summary.measures[0].mean != first.summary.measures[0].mean
-    monkeypatch.delenv("RECORD")
+    monkeypatch.delenv(RECORD_ENV)
     replay = await Eval(CASES, world(adds_a_roll), [total], k=1).run(store=":memory:")
     assert dice.calls == 6 and replay.summary.measures[0].mean == again.summary.measures[0].mean
 
@@ -133,7 +134,7 @@ async def test_an_ask_the_recording_does_not_hold_on_one_case_fails_the_run_nami
     assert (replay.status, replay.n_scored, replay.n_candidate_failed, replay.n_excluded) == ("failed", 2, 0, 1)
     # The cell's record and the run's failure, each naming the call that missed.
     cell, failed = replay.errors
-    assert cell.startswith("case 1: apparatus: ToolRecordingMiss: ")
+    assert cell.startswith("case 2: apparatus: ToolRecordingMiss: ")
     assert 'roll({"sides": 100}) asked 1 time(s)' in cell and 'roll({"sides": 100}) asked 1 time(s)' in failed
 
 
