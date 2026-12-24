@@ -50,7 +50,7 @@ from threetears.evals.analysis.bundle.observations import measure_definition_lev
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.bundle.trials import read_trial
 from threetears.evals.analysis.separation import reading_detectable_gap
-from threetears.evals.kernel.scoring import measure_catalog_of
+from threetears.evals.kernel.scoring import PassStandard, measure_catalog_of
 
 from threetears.evals.analysis.stats import (
     DETECTABLE_POWER,
@@ -993,7 +993,8 @@ def _passing(
     """
     threshold = profile.bars.pass_threshold(None)
     for reading in readings:
-        trial = read_trial(reading, rubric_threshold=threshold, catalog=measure_catalog_of([reading], profile.measures))
+        catalog = measure_catalog_of([reading], profile.measures)
+        trial = read_trial(reading, PassStandard(threshold=threshold, catalog=catalog))
         if trial.state != "lost":
             run = passes.setdefault(reading.eval_run_id, {})
             run.setdefault(reading.test_case_id, []).append(1.0 if trial.state == "passed" else 0.0)

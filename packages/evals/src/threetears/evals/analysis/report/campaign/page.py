@@ -38,6 +38,7 @@ from threetears.evals.analysis.campaign_title import arms_line, title_arm_names
 from threetears.evals.analysis.depth_reading import PAIRING_METHOD
 from threetears.evals.analysis.planned_arms import awaited_arms_words
 from threetears.evals.analysis.report.campaign.aggregate import aggregate_blocks
+from threetears.evals.analysis.report.campaign.also_graded import also_graded_blocks
 from threetears.evals.analysis.report.campaign.depth_blocks import depth_blocks, depth_provenance_blocks
 from threetears.evals.analysis.report.campaign.answer_blocks import (
     NO_LONGER_READS,
@@ -257,6 +258,7 @@ def build_campaign_report_in_aspect_forms(
     else:
         blocks += measure_blocks(campaign, readings, reports, names=names, forms=forms)
     blocks += aggregate_blocks(campaign, readings, reports, forms=forms)
+    blocks += also_graded_blocks(bundles, readings.arm_labels(), names=names, forms=forms)
     blocks += depth_blocks(campaign, readings, reports, names=names, forms=forms)
     blocks += bar_blocks(readings, reports, names=names, forms=forms)
     blocks += call_blocks(campaign, readings, call, names=names, reports=reports, forms=forms)

@@ -44,7 +44,6 @@ __all__ = [
     "PRICED_TRIALS_TEMPLATE",
     "MoneyRuler",
     "money_ruler",
-    "month_dollars",
     "REPLIES",
     "CostBasis",
     "per_count",
@@ -199,23 +198,6 @@ def money_ruler(amounts: Iterable[float | None], *, per: int, start: int = 0) ->
     while stated and min(stated) * count / per < CENT and count < _MOST_COUNTED:
         count *= 1000
     return MoneyRuler(scale=count / per, counted=count)
-
-
-def month_dollars(amount: float) -> float:
-    """A month's money as every reader states it: the eval's cost times a volume somebody estimated, so from $100 it
-    keeps two significant figures (``$1,208`` reads ``$1,200``), which is all such an estimate holds. Under $100 it is
-    left as it is, since money reads cents there. Rounded where the figure is made, so a key, a table and the strip
-    under the headline state one amount.
-
-    :param amount: Dollars a month, or a change in them.
-    :return: The amount to state.
-    """
-    size = abs(amount)
-    # What reads $100 or more to the cent.
-    if not math.isfinite(amount) or size < 99.995:
-        return amount
-    step = 10.0 ** (math.floor(math.log10(size)) - 1)
-    return math.copysign(math.floor(size / step + 0.5) * step, amount)
 
 
 def per_one(noun: str) -> str:

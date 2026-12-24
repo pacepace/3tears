@@ -22,6 +22,7 @@ from functools import cache
 
 from packages.evals.tests.factories import make_eval_result
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
+from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis.analyst.facts import campaign_overview
 from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.schema import TrialCheck
@@ -97,8 +98,8 @@ def test_a_trial_whose_goal_checks_and_judge_pass_fails_on_the_check() -> None:
     passing = make_eval_result(host_measures={CHECK: False})
     failing = make_eval_result(host_measures={CHECK: True})
     catalog = {CHECK: DESCRIPTOR}
-    assert read_trial(passing, rubric_threshold=3, catalog=catalog).state == "passed", "the control"
-    read = read_trial(failing, rubric_threshold=3, catalog=catalog)
+    assert read_trial(passing, PassStandard(threshold=3, catalog=catalog)).state == "passed", "the control"
+    read = read_trial(failing, PassStandard(threshold=3, catalog=catalog))
     assert (read.state, read.cause) == ("failed", "check")
     assert [check.expression for check in read.failed_checks] == [f"{CHECK} is True"]
 

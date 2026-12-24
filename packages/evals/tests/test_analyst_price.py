@@ -55,7 +55,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.keys.luck import cost_contrast
 from threetears.evals.kernel.numbers import spell_dollars
-from threetears.evals.analysis.report.cost_unit import REPLIES, month_dollars, per_count, per_noun
+from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
     cost_basis,
@@ -105,7 +105,7 @@ def _r4_expected(first: str, second: str) -> dict[str, Any]:
     place = {arm: contrasts[arm]["delta"] if arm in contrasts else 0.0 for arm in cost}
     gain = place[second] - place[first]
     gap = cost[second] - cost[first]
-    expected: dict[str, Any] = {"gain": gain, "cost_gap": gap, "monthly_cost_gap": month_dollars(gap * volume / 1000)}
+    expected: dict[str, Any] = {"gain": gain, "cost_gap": gap, "monthly_cost_gap": gap * volume / 1000}
     candidate = next((arm for arm in (first, second) if arm != "prod"), None)
     if "prod" in (first, second) and candidate is not None:
         low, high = contrasts[candidate]["interval"]
@@ -113,15 +113,15 @@ def _r4_expected(first: str, second: str) -> dict[str, Any]:
         expected["gain_interval"] = interval
     if gain * gap > 0:
         expected["per_point"] = gap / gain
-        expected["monthly_per_point"] = month_dollars(gap / gain * volume / 1000)
+        expected["monthly_per_point"] = gap / gain * volume / 1000
         if "gain_interval" in expected:
             low, high = expected["gain_interval"]
             far, near = (high, low) if gain > 0 else (low, high)
             expected["per_point_low"] = gap / far
-            expected["monthly_per_point_low"] = month_dollars(gap / far * volume / 1000)
+            expected["monthly_per_point_low"] = gap / far * volume / 1000
             if near * gain > 0:
                 expected["per_point_high"] = gap / near
-                expected["monthly_per_point_high"] = month_dollars(gap / near * volume / 1000)
+                expected["monthly_per_point_high"] = gap / near * volume / 1000
     return expected
 
 
@@ -208,7 +208,7 @@ def test_a_price_per_1m_replies_is_priced_per_1000() -> None:
     gap = _value(f"price.{first}.{second}.macro_f1.cost_gap", held)
     assert gap == pytest.approx((per_million[second] - per_million[first]) / 1000)
     assert _value(f"cost_per_month.{first}", held) == pytest.approx(
-        month_dollars(per_million[first] / 1000 * data["meta"]["volume_per_month"] / 1000)
+        per_million[first] / 1000 * data["meta"]["volume_per_month"] / 1000
     )
 
 
@@ -282,9 +282,7 @@ def test_cost_per_month_is_cost_per_1000_at_the_declared_volume() -> None:
     data = reference_data("r4")
     for arm in _R4_ARMS:
         cost = data["measures"]["cost_per_1k"]["per_arm"][arm]["mean"]
-        assert _value(f"cost_per_month.{arm}", held) == pytest.approx(
-            month_dollars(cost * data["meta"]["volume_per_month"] / 1000)
-        )
+        assert _value(f"cost_per_month.{arm}", held) == pytest.approx(cost * data["meta"]["volume_per_month"] / 1000)
 
 
 def test_a_price_names_both_arms_and_is_derived() -> None:

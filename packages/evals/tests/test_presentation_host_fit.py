@@ -51,6 +51,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.analysis import (
+    AnalysisContextBundle,
     DisclosureBlock,
     Report,
     TableBlock,
@@ -551,9 +552,16 @@ def test_a_pinned_first_column_wraps_at_its_words_between_a_floor_and_a_third_of
 
 
 @cache
+def _kairo_aspect() -> AnalysisContextBundle:
+    """Kairo's frozen aspect, read as the whole of its trials: it lists 500 of 2,691 and was frozen before a bundle held
+    every case's outcome, so its own page draws no cases table, and what is tested here is how one is drawn."""
+    return kairo_bundle().aspects[0].model_copy(update={"trials_omitted": 0})
+
+
+@cache
 def _kairo_page() -> str:
-    """Kairo's code page as served: three arms, so its contrasts hold a row per reading on each arm."""
-    return report_html(build_code_only_report(kairo_bundle().aspects[0], assembled_at="2026-11-08T00:00:00+00:00"))
+    """Kairo's code page: three arms, so its contrasts hold a row per reading on each arm."""
+    return report_html(build_code_only_report(_kairo_aspect(), assembled_at="2026-11-08T00:00:00+00:00"))
 
 
 #: Three more arms for Kairo's cases table, hyphenated as a model id is.
@@ -565,7 +573,7 @@ def _kairo_six_arm_page() -> str:
     """Kairo's code page with its cases table as six arms draw it: each case's marks on the three arms again under
     three more. Three arms' marks wrap to fit a host's 1104 px frame; six do not, so the table scrolls at both of a
     host's frames with its case ids pinned."""
-    report = build_code_only_report(kairo_bundle().aspects[0], assembled_at="2026-11-08T00:00:00+00:00")
+    report = build_code_only_report(_kairo_aspect(), assembled_at="2026-11-08T00:00:00+00:00")
     blocks: list[ReportBlock] = []
     for block in report.blocks:
         if isinstance(block, TableBlock) and block.name == "cases":
