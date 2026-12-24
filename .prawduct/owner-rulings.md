@@ -1263,3 +1263,16 @@ suite passed on the final version." The owner, answering three numbered question
 "in its favor" table isn't clear about what "it" is." The exception is about the report's layout. The whole unit suite
 passed on f578c25f2, the commit merged (76,922 passed, 0 failed). Not covered: a tag, a release, or a merge into develop
 or main.
+
+**2026-12-23 (a decision headline says quality as well as cost; #1675's limits).** Relayed by the Discodon session and
+quoted on #1675. On the first production report written on `evals/main`, the owner: the judge's higher conversation
+scores seem "to indicate that quality is better on 1214, but this wasn't reflected in the initial heading", and
+"Marginal quality gain for signifcantly higher price" is a fair call "but the heading is only price". For that report,
+saying "1214's quality is mixed" beside the cost in the headline was approved. On the shapes a rule must cover:
+"please keep in mind what it would look like with more than control + one experiment. What if there were control, two
+experiments? Or just 3 options, none of which are the control. We don't  have to solve all of this now, but don't
+over-optimize for this one report". The slot keys `in_its_favour` and `against_it` are kept, and their old printed
+titles are not quoted in new instruction text; the page's layout and printed titles are the Discodon session's branch.
+Landed in `writing.md` (the headline) and `editor.md` on `evals/report-editor-reversal-1675`. Not ruled by the owner,
+the session's own reading of #1675's "Done when": a finding that reverses an earlier one blocks nothing, in place of a
+third revision.

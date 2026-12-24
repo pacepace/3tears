@@ -6,6 +6,30 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a report is not made a draft by its editor's change of mind (#1675)
+
+**Changed.**
+
+- Every review after the first is now also sent the findings its earlier reviews resolved, with their words. A review
+  was sent the previous review's findings only, so by the third it could not see what the first had asked the analyst
+  to write, and raised a `must_fix` against its own prescribed wording as a new finding.
+- A finding may name the resolved finding it reverses (`reverses` in the editor's answer, `ReportFinding.reverses` in
+  the stored record and in each review of the generation record). Such a finding blocks nothing, at either severity:
+  it is sent back while a revision remains, the analyst told which finding it reverses, and after the last revision
+  the report is stored finished with the finding listed open. A report was stored as a draft
+  (`stored_with_findings`) on it. Any other `must_fix` still makes a draft. Code checks only that the id names one of
+  the editor's own findings, first raised in an earlier round and no longer open; an answer that names any other is
+  asked for again.
+- A finished report (`ending` `stored`) may therefore carry a `must_fix` finding, where it names what it reverses.
+  A host that reads `EvalReportDoc.findings` to decide what to show keeps reading `draft`.
+- The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
+  to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
+  on what the question is decided on, over every measure of it, as well as the cost. The skill's digest moves; its
+  ledger entry is unmeasured.
+
+**Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
+before this one refuses that record on read, since a finding is a closed object: upgrade every reader before a writer.
+
 ### evals: a recording refuses a client asking for another temperature (#1659)
 
 **Changed.**

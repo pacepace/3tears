@@ -7,7 +7,8 @@
    bounce, which costs no editor call.
 2. The editor reviews the document in a session of its own
    (:func:`~threetears.evals.ops.report_writer.editor.review_report`), given the page, ``omitted``, the computed facts
-   and its earlier findings, and nothing of the analyst's session.
+   and its earlier findings (the previous review's, and the ones earlier reviews resolved), and nothing of the
+   analyst's session.
 3. A review that passes with no finding open
    (:attr:`~threetears.evals.ops.report_writer.editor.Review.settles`) ends the loop ``stored``. Otherwise the analyst
    revises in its own conversation, sent the review (each item's score and reason, and every finding, the blocking
@@ -17,7 +18,9 @@
    open, and any other ends it ``stored_with_findings``. Every ``must_fix`` blocks, and so does a finding first raised
    in round 1 as a ``must_fix`` that a review carries at ``should_fix``; any other ``should_fix`` never does, a
    round-1 one included (owner rulings 2026-10-29, 2026-10-31 and 2026-11-09): it is given a revision while one
-   remains, and alone it never makes the report a draft.
+   remains, and alone it never makes the report a draft. Nor does a finding the editor names as reversing one of its
+   own that the analyst answered (``ReportFinding.reverses``), at either severity: the editor's change of mind is
+   sent back while a revision remains, and never makes a draft of a report that did what it was asked.
 
 **Endings**, each a value the caller stores or reports, so every way a write can end is named and none is silent:
 
@@ -200,9 +203,11 @@ class WritingOutcome:
 
 @dataclass
 class _Rounds:
-    """What the loop has seen so far: each review read, the document each was of, and each review round's session."""
+    """What the loop has seen so far: each review read, the document each was of, each review round's session, and
+    every finding a review has resolved, by id."""
 
     reviews: list[Review] = field(default_factory=list)
+    answered: dict[str, ReportFinding] = field(default_factory=dict)
     reviewed: list[ReportDoc] = field(default_factory=list)
     editors: dict[str, dict[str, Any]] = field(default_factory=dict)  # Any: each editor session's JSON
     analyst_rounds: int = 0
@@ -269,6 +274,7 @@ async def write_rounds(
                 round=drafted.round,
                 snapshot=snapshot,
                 earlier=seen.reviews[-1].findings if seen.reviews else (),
+                answered=tuple(seen.answered.values()),
                 model=editor.model_name,
                 client=editor.turn_session(editor_session(drafted.round), snapshot=snapshot),
                 mount=editor_mount,
@@ -281,6 +287,9 @@ async def write_rounds(
             if reviewed.ending != "reviewed" or reviewed.review is None:
                 return _kept_if_cleared(_not_reviewed(reviewed, seen, analyst), seen, analyst)
             review = reviewed.review
+            if seen.reviews:
+                was = {finding.id: finding for finding in seen.reviews[-1].findings}
+                seen.answered.update((each, was[each]) for each in review.resolved)
             seen.reviews.append(review)
             seen.reviewed.append(doc)
             if review.settles:
@@ -396,7 +405,8 @@ def _revision_request(review: Review) -> str:
     blocking = {finding.id for finding in review.blocking}
     findings = (
         "\n".join(
-            f"- {finding.id} [{finding.severity}{', blocking' if finding.id in blocking else ''}] "
+            f"- {finding.id} [{finding.severity}{', blocking' if finding.id in blocking else ''}"
+            f"{f', reverses {finding.reverses}' if finding.reverses else ''}] "
             f"{finding.claim or 'report'}: {one_line(finding.finding)}"
             for finding in review.findings
         )
@@ -407,6 +417,12 @@ def _revision_request(review: Review) -> str:
         f"{verdict}.\n\nScores:\n{scores}\n\nFindings:\n{findings}\n\nRevise the report: resolve every finding, "
         "must_fix and should_fix alike, and every item scored 0 or 1 you can, and say in the document what you weighed "
         "and kept. A report stored with a blocking finding open is marked a draft."
+        + (
+            " A finding marked as reversing an earlier one asks you to undo what that earlier finding asked for: do "
+            "what it says now."
+            if any(finding.reverses for finding in review.findings)
+            else ""
+        )
     )
 
 

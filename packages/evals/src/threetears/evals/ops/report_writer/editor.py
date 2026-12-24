@@ -11,11 +11,19 @@ one user message holds what :func:`review_report` builds from the document and t
 - the document's ``omitted``, what the analyst saw and left out, with why;
 - the computed facts code finds for the editor to weigh
   (:func:`~threetears.evals.analysis.report.doc_page.facts.editor_facts`), labelled as facts and never as verdicts;
-- from the second round, the editor's own earlier findings, each with code's stable id (``f<round>.<n>``).
+- from the second round, the editor's own earlier findings, each with code's stable id (``f<round>.<n>``): the
+  previous review's, to check against the revised page, and the ones earlier reviews resolved, so it can see what it
+  asked the analyst for.
 
 **Nothing of the analyst's session reaches the editor.** :func:`review_report` takes the document, the snapshot's
 report input and the earlier findings, and no message, thinking block or tool result of the analyst's: its signature
 has no parameter that could carry one, so the editor judges the page as a reader would, not the reasoning behind it.
+
+**A reversal is named, by structure.** A finding may name the resolved finding it reverses (``reverses``): the
+analyst changed the page as that finding asked, and this one asks it to change it back or otherwise. Code checks only
+that the id is one of the editor's own findings, raised in an earlier round than the finding that names it and no
+longer open, and never reads what either says. A finding that reverses one blocks nothing (:attr:`Review.blocking`):
+a report is not made a draft by its editor's change of mind. A continued finding keeps what it reverses.
 
 **Code scores the review.** The editor's answer is its last fenced JSON block (prose may come before it): every
 rubric item, each keyed by ``n`` and named as the rubric names it, scored 0, 1 or 2 with a reason; and findings,
@@ -205,11 +213,13 @@ class Review:
         2026-11-09): every ``must_fix``, whenever it was raised, and every finding first raised in round 1 as a
         ``must_fix`` that a review carries at ``should_fix``, since downgraded is not resolved. Any other
         ``should_fix`` blocks nothing, a round-1 one included: it sends the report back while revisions remain
-        (:attr:`settles`), and then it is stored listed open, never a draft."""
+        (:attr:`settles`), and then it is stored listed open, never a draft. Nor does a finding that reverses one of
+        the editor's own (``ReportFinding.reverses``), at either severity: the analyst did what the editor asked."""
         return tuple(
             finding
             for finding in self.findings
-            if finding.severity == "must_fix" or (finding.since <= 1 and finding.raised_as == "must_fix")
+            if finding.reverses is None
+            and (finding.severity == "must_fix" or (finding.since <= 1 and finding.raised_as == "must_fix"))
         )
 
     @property
@@ -290,6 +300,7 @@ async def review_report(
     tally: Tally,
     budget: ReportBudget,
     limits: EditorLimits | None = None,
+    answered: Sequence[ReportFinding] = (),
 ) -> EditorOutcome:
     """Review a report document in a fresh editor session: the page, ``omitted``, the facts and earlier findings.
 
@@ -300,6 +311,8 @@ async def review_report(
     :param round: The round reviewed: the analyst's round that submitted the document.
     :param snapshot: The snapshot's id, which every tool call names.
     :param earlier: The previous round's findings; empty in round 1.
+    :param answered: The editor's findings that reviews before this one resolved, which a finding of this review may
+        name as the one it reverses; empty until a review has resolved one.
     :param model: The model id the client sends to.
     :param client: The client this round's session goes through (``turn_session(editor_session(round), ...)``).
     :param mount: The ``evals_analyst`` tool on the editor's cut, bound to its host and caller.
@@ -330,7 +343,15 @@ async def review_report(
     session.open_round(round, calls=held.calls)
     try:
         ended = await _reviewed(
-            session, doc, report_input, rubric, round=round, snapshot=snapshot, earlier=earlier, limits=held
+            session,
+            doc,
+            report_input,
+            rubric,
+            round=round,
+            snapshot=snapshot,
+            earlier=earlier,
+            answered=answered,
+            limits=held,
         )
     except Exception as exc:
         # Reported as this round's `failed` ending, so the session is kept beside it, and told apart by where it was
@@ -357,18 +378,21 @@ async def _reviewed(
     round: int,
     snapshot: str,
     earlier: Sequence[ReportFinding],
+    answered: Sequence[ReportFinding],
     limits: EditorLimits,
 ) -> EditorOutcome:
     """The round run in its session: the request, the answer, and the one answer asked for again."""
     claims = frozenset(claim.id for claim in doc.claims)
-    stop = await session.send(_request(doc, report_input, snapshot=snapshot, earlier=earlier, calls=limits.calls))
+    stop = await session.send(
+        _request(doc, report_input, snapshot=snapshot, earlier=earlier, answered=answered, calls=limits.calls)
+    )
     faults: tuple[str, ...] = ()
     for answer in range(1, EDITOR_ANSWERS + 1):
         if stop.kind == "over_budget" and stop.reply is None:
             return EditorOutcome(ending="over_budget", round=round, reason=stop.reason)
         if stop.kind == "failed":
             return EditorOutcome(ending="failed", round=round, reason=stop.reason)
-        read = _answer(stop, rubric, claims, round, earlier, limits)
+        read = _answer(stop, rubric, claims, round, earlier, answered, limits)
         if isinstance(read, Review):
             return EditorOutcome(ending="reviewed", round=round, review=read)
         faults = read
@@ -383,7 +407,13 @@ async def _reviewed(
 
 
 def _request(
-    doc: ReportDoc, report_input: ReportInput, *, snapshot: str, earlier: Sequence[ReportFinding], calls: int
+    doc: ReportDoc,
+    report_input: ReportInput,
+    *,
+    snapshot: str,
+    earlier: Sequence[ReportFinding],
+    answered: Sequence[ReportFinding],
+    calls: int,
 ) -> str:
     """The editor's one user message: built from the document and the snapshot's input alone."""
     # A draft's page, as the analyst's report_check shows it: no made line (a draft has no generation record until it
@@ -402,6 +432,12 @@ def _request(
             "Your findings from the previous round, each by its id, to check against the revised page. Mark each "
             "finding of this review with the id it continues, or new, and list the ids now resolved under resolved, "
             "as editor.md says:\n" + _listed(earlier)
+        )
+    if answered:
+        parts.append(
+            "Findings of yours that earlier reviews marked resolved: the analyst changed the page to answer each. "
+            "They are not open and take no mark. Where a finding of this review asks the analyst to undo what one of "
+            "them asked for, name it under reverses, as editor.md says:\n" + _listed(answered)
         )
     parts.append(
         "Your final message, with no tool call in it, is the review: one fenced JSON object, as editor.md says."
@@ -453,6 +489,7 @@ def _answer(
     claims: frozenset[str],
     round: int,
     earlier: Sequence[ReportFinding],
+    answered: Sequence[ReportFinding],
     limits: EditorLimits,
 ) -> Review | tuple[str, ...]:
     """The review a stop carries, or what kept it from being read."""
@@ -464,11 +501,17 @@ def _answer(
     if stop.kind == "over_budget":
         return (f"this review's {limits.calls} tool calls are used up, and you called a tool again",)
     text = stop.reply.text if stop.reply is not None else ""
-    return _read_review(text, rubric, claims=claims, round=round, earlier=earlier)
+    return _read_review(text, rubric, claims=claims, round=round, earlier=earlier, answered=answered)
 
 
 def _read_review(
-    text: str, rubric: EditorRubric, *, claims: frozenset[str], round: int, earlier: Sequence[ReportFinding] = ()
+    text: str,
+    rubric: EditorRubric,
+    *,
+    claims: frozenset[str],
+    round: int,
+    earlier: Sequence[ReportFinding] = (),
+    answered: Sequence[ReportFinding] = (),
 ) -> Review | tuple[str, ...]:
     """The review an editor's answer holds: its last fenced JSON block, read against the session's rubric.
 
@@ -477,6 +520,7 @@ def _read_review(
     :param claims: The claim ids of the document reviewed, which a finding may name.
     :param round: The round reviewed.
     :param earlier: The previous review's findings, which each finding continues or the review resolves.
+    :param answered: The findings reviews before this one resolved, which a finding may name as the one it reverses.
     :return: The review, or every fault that keeps it from being read.
     """
     blocks = [match["body"] for match in _FENCE.finditer(text)]
@@ -493,6 +537,7 @@ def _read_review(
     items = _items(value.get("items"), names, faults)
     findings = _findings(value.get("findings"), claims, faults, round=round, earlier=earlier)
     resolved = _resolved(value, findings, earlier, faults)
+    _reversals_hold(findings, earlier, answered, resolved, faults)
     if faults:
         return tuple(faults)
     return Review(round=round, items=items, findings=findings, resolved=resolved, pass_total=_pass_total(len(names)))
@@ -568,6 +613,11 @@ def _findings(
         if not isinstance(said, str) or not said.strip():
             faults.append(f"{where}.finding is empty; say what to change, where, and what would fix it")
         mark = _continues(finding.get("continues", _NEW if not held else None), where, held, continued, faults)
+        reverses = finding.get("reverses")
+        if reverses is not None and (not isinstance(reverses, str) or not reverses):
+            faults.append(
+                f"{where}.reverses is {reverses!r}: name the earlier finding it reverses by its id, or leave it out"
+            )
         if len(faults) > fault_count:
             continue
         assert isinstance(claim, str) and isinstance(said, str)
@@ -579,6 +629,8 @@ def _findings(
             identity, since = mark, held[mark].since
             first = held[mark].raised_as or held[mark].severity
             raised_as = first if first != severity else None
+            # A continued finding is the one it continues, so it reverses what that one did unless it says otherwise.
+            reverses = reverses if reverses is not None else held[mark].reverses
         read.append(
             ReportFinding.model_validate(
                 {
@@ -588,6 +640,7 @@ def _findings(
                     "id": identity,
                     "since": since,
                     "raised_as": raised_as,
+                    "reverses": reverses,
                 }
             )
         )
@@ -648,3 +701,30 @@ def _resolved(
             "and list each now resolved under resolved"
         )
     return tuple(each for each in held if each in given)
+
+
+def _reversals_hold(
+    findings: Sequence[ReportFinding],
+    earlier: Sequence[ReportFinding],
+    answered: Sequence[ReportFinding],
+    resolved: Sequence[str],
+    faults: list[str],
+) -> None:
+    """Fault each finding whose ``reverses`` names no finding it could reverse: one of the editor's own, resolved by
+    this review or one before it, and first raised in an earlier round than the finding that names it."""
+    rounds = {finding.id: finding.since for finding in answered}
+    rounds.update((finding.id, finding.since) for finding in earlier if finding.id in resolved)
+    for finding in findings:
+        if finding.reverses is None:
+            continue
+        if finding.reverses not in rounds:
+            known = ", ".join(rounds) or "none"
+            faults.append(
+                f"finding {finding.id} reverses {finding.reverses!r}, which is not a resolved earlier finding "
+                f"({known}): a finding still open is continued, not reversed; name a resolved one or leave reverses out"
+            )
+        elif rounds[finding.reverses] >= finding.since:
+            faults.append(
+                f"finding {finding.id} reverses {finding.reverses!r}, which was first raised no earlier than it was: "
+                "a finding reverses one from an earlier round"
+            )

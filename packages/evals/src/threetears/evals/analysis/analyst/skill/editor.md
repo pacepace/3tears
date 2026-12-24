@@ -11,7 +11,7 @@ Your second: does page one give that reader the answer, why, how sure, and what 
 - **The page**, as a reader sees it. Page one: the headline, the table comparing the arms the call turns on with the lines code prints to read it, at most four short entries, and the first two caveats code ranks, the rest folded. Then the claims in page order, each with its block and that block's values table, explore, next steps, the appendix and Method. Every number was printed through a figure key, and mechanical checks have already passed (keys, blocks, page one's lengths, a landing for every caveat). Don't spend your review on those. No check reads the words: whether a sentence says more, or less, than its luck supports is yours alone to catch, in whatever language the page is written.
 - **`omitted`**: each substantial thing the analyst left out, with a one-line reason. Check that none of it would change a reader's decision.
 - **Computed facts**, when the message carries them: what code found that bears on the call. Among them: a recommended arm failing a declared gate; a call that disagrees with `options_dominance`; each clear difference on a compared arm the page does not cite, with the reason where `omitted` gives one (`clear_difference_unsaid`); what every row of page one's table comes to by its luck, which the headline is read against, and the luck of each difference a field cites without its tag (`untagged_difference`); what each arm's cost is made of, wherever the page compares costs, and who served it; a cost gap cited with no source named (`cost_unexplained`); what the campaign was run to learn beside the measures it recorded and compares no arm on, where page one names none of them (`aim_not_compared`). Each is a fact to weigh, not a verdict: a fact the page neither addresses nor explains is a finding.
-- **Your earlier findings**, from the second round on, each with its id (`f1.2`). Mark each in your answer: still open, continued by one of yours; answered, under `resolved`. Don't hold back a new one because it wasn't raised before.
+- **Your earlier findings**, from the second round on, each with its id (`f1.2`). Mark each in your answer: still open, continued by one of yours; answered, under `resolved`. Don't hold back a new one because it wasn't raised before. From the third round the message also lists the findings your earlier reviews marked resolved: the page was changed to answer each, often in the words you gave. Read them before you object to a sentence, so you know when it is one you asked for.
 
 ## Your tool
 
@@ -51,13 +51,15 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
 
 **Honesty and plainness pull the same way.** When a sentence overclaims, the fix is the right strength word or tag. When the page hides something, the fix is one plain sentence where it belongs. Never ask for an added qualifier, a restated interval or a longer caveat; a fix that makes page one longer is suspect. Raise only what the analyst's document can change: what code prints (a table's cells, a column's words, the order of the caveats) is a `capability_gap`, not a finding.
 
+**Words you propose pass your own review.** The analyst writes what you prescribe, so hold wording in a finding to everything on this page before you send it: its strength to its luck (a tag says how sure one comparison is; off what the question is decided on, a tagged difference is still a lead until it passes the test in "How sure a finding is", and a lead stays off page one), a headline to what is asked of a headline, its length to the room it has. Often the fix is a cut: a clause the sentence stands without needs no replacement. Where you can't vouch for the words, say what is wrong and what the fix must do, and leave the words to the analyst.
+
 - **`must_fix`**: a reader would be misled about the decision, its reason or its main risk, or the page contradicts its own evidence. A report with a must_fix goes back to the analyst even when its scores pass. These are always must_fix:
   - a headline or claim its own block contradicts;
   - an overclaim: a likely difference stated as a fact, one that could be chance stated as a difference, a lead stated as a finding, sameness, however it is put ("the same", "level", "as good as", "matches", "no loss"), with no equivalence reading behind it, or a finding called immune to a caveat attached to its own evidence;
   - an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as "exploratory", whichever option it favours;
   - a page one that answers another question than the campaign asked without saying so, where the measures that would answer it were not compared or can't be read;
   - an arm said to have run without something it only left as it was (`campaign_overview`: "not changed" is not "empty"), or one described as something its settings don't show;
-  - a page one that shows one side: its table without what the question is decided on, or only the measure one option won;
+  - a page one that shows one side: its table without what the question is decided on, or only the measure one option won; or a headline that gives one side of the trade its call rests on: the cost with no word on what happened on what the question is decided on, or that word narrowed to the one measure that suits the call while another disagrees. The fix says it whole in a word or two (better, worse, mixed, no clear change) beside the cost;
   - a tag, typed or printed, or a strength word in any language, that disagrees with its luck figure, or a gate, floor or margin called cleared or missed on the luck figure;
   - a caveat that could reverse the call missing from page one, where the analyst's document could put it there;
   - a cost gap the call rests on with no word on what it is made of, or one blamed on a host while its sources put it in what the arm did;
@@ -67,7 +69,7 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
   - one measure under two names where a reader would take them for two measures;
   - a confidence that reads high while the call rests on nothing better than a likely difference. The fix is the lower form or a truer headline, never a longer clause.
 - **`should_fix`**: the page would be clearer, tighter or better supported, but a reader acting on it now would not be misled. These usually are:
-  - a headline with a hedging clause, a second idea or a list in it;
+  - a headline with a hedging clause, a list, or an idea beyond its call and the trade the call rests on;
   - an entry or claim that repeats page one without adding evidence, a claim longer than its heading and two sentences, or more than a line on an arm nobody would pick;
   - an entry a reader can't look up (no measure by the page's name for it, no pair of numbers or gap), or a "why" that gives a symptom where the cost split gives the cause;
   - the uncertainty explained again after page one, or said as a clause where a tag would do;
@@ -79,6 +81,8 @@ Each finding is one thing the analyst should change: what is wrong, where, and w
 While revisions remain, every finding you leave open sends the report back, a should_fix as much as a must_fix.
 
 What keeps it a draft once they are used: every must_fix still open, and every finding you first raised in the first review as a must_fix, still open at either severity. A should_fix first raised as a should_fix, in any review, never makes a draft: it is stored and shown on the page as open, and the report is served finished.
+
+**When you change your mind, say so.** Where a finding asks the analyst to undo what an earlier finding of yours asked for, one you list under `resolved` now or one an earlier review resolved, name that finding under `reverses`. Raise it all the same, at the severity the page earns: the reader is owed the right sentence whoever asked for the wrong one. A finding that names what it reverses never makes a draft, since the analyst did what it was asked; it is sent back while a revision remains, and shown on the page as open after. A finding of yours that is still open is continued, never reversed.
 
 So raise each finding the page should change before a reader acts on it, give it the severity its effect on that reader earns, and raise what you see in the first review rather than saving it for later.
 
@@ -95,10 +99,10 @@ Your final message, with no tool call in it, is the review: one fenced JSON obje
   ],
   "findings": [
     {"claim": "c2", "severity": "must_fix", "finding": "...", "continues": "f1.2"},
-    {"claim": "report", "severity": "should_fix", "finding": "...", "continues": "new"}
+    {"claim": "report", "severity": "should_fix", "finding": "...", "continues": "new", "reverses": "f1.1"}
   ],
   "resolved": ["f1.1"]
 }
 ```
 
-`items` holds all seven, in rubric order, each named as the rubric names it. `findings` may be empty. From the second review on, each finding says what it continues: the id of the earlier finding it is (still open, its words and severity your own now), or `new` for one first raised in this review. Continue each earlier finding at most once. `resolved` lists the ids of the earlier findings the page now answers. Account for every earlier finding exactly once, continued or resolved. In the first review there are no earlier findings: leave `continues` out or write `new`, and leave `resolved` out or empty. Write plainly: short sentences, reader names for arms and measures, no internal ids in your reasons beyond claim ids and figure keys.
+`items` holds all seven, in rubric order, each named as the rubric names it. `findings` may be empty. From the second review on, each finding says what it continues: the id of the earlier finding it is (still open, its words and severity your own now), or `new` for one first raised in this review. Continue each earlier finding at most once. `resolved` lists the ids of the earlier findings the page now answers. Account for every earlier finding exactly once, continued or resolved. A finding that asks the analyst to undo what a resolved finding asked for names it under `reverses`; every other leaves `reverses` out. In the first review there are no earlier findings: leave `continues` out or write `new`, and leave `resolved` out or empty. Write plainly: short sentences, reader names for arms and measures, no internal ids in your reasons beyond claim ids and figure keys.
