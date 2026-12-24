@@ -129,7 +129,10 @@ async def test_a_writer_that_touches_no_scope_still_has_every_scope_its_rows_nam
 
     # a restore of a lost log hears both states' versions, through last_epoch alone
     _bus, source, lost = await _lost_log()
-    now = datetime.now(UTC)
+    # the restore runs a second after the write by the write's own stamp, never by this test's clock: the process's epoch
+    # clock never goes back, so an earlier test that ran on a later clock, or observed a later stamp, leaves it ahead
+    written = datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
+    now = written + timedelta(seconds=1)
     mark_at = now - timedelta(minutes=1)
     pool = _Pool(lost, now, [{"log_incarnation": lost, "seq": 0, "at": mark_at, "id": 1}])
     pool.scopes = sorted(l3.last_epoch.items())
@@ -146,7 +149,6 @@ async def test_a_writer_that_touches_no_scope_still_has_every_scope_its_rows_nam
     [record] = records
     assert record.keys_unknown and record.restored and record.noted_between is not None, record
     since, until = record.noted_between
-    written = datetime.fromtimestamp(epoch_wall_ms(epoch) / 1000, UTC)
     assert since <= written <= until, "its bracket holds the write's stamp, so a follower pages the write's keys"
     assert l3.last_epoch == {"state:CA": epoch, "state:NV": epoch}, "every scope the rows name, at the highest stamp"
     assert l3.commits == [["rows", "touch"]], "touched in the rows' own transaction, before its COMMIT"
