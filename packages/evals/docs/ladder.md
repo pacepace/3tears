@@ -508,7 +508,8 @@ if __name__ == "__main__":
 
 - **`result.write("report")`** writes the report for a reviewer (`report.html`, `report.md`, `campaign.json`,
   `bundle-<aspect>.json`) under the directory it names.
-- **`result.gate()`** fails a CI step on a regression, a breach, or a guardrail not shown held. Here the guardrail is
+- **`result.gate()`** fails a CI step on a regression, strong evidence of one, a breach, or a guardrail not shown held.
+  Here the guardrail is
   undecided, so `cd examples/3-invoices && python ci.py` exits 4. `python -m threetears.evals gate` is the same gate
   over a stored campaign ([Serving](serving.md#gate)).
 - **Only the question's own reading can fail it as a regression.** With a question asked, the first grader's reading

@@ -311,6 +311,15 @@ class Verdict(EvalDocumentModel):
             "case, or ran too different numbers of repeats, and for a bar or guardrail."
         ),
     )
+    strong_evidence_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
+            "worse than the control (10 or more), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. An arm identical to the control reads so at most one time in ten."
+        ),
+    )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
     threshold: float | None = Field(default=None, description="A bar's threshold; None otherwise.")
     margin: float | None = Field(

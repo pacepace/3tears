@@ -521,7 +521,9 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   is a new comparison.
 - **An agent reads it typed.** `Result.contrasts()` rows carry `advice` (`switch` or `keep` on the first grader's
   reading, None elsewhere) beside `outcome`, and a stored analysis carries it on the family's comparison (`advice`)
-  with the bar it read (`advice_bar`). `gate()` reads the proof, never the advice.
+  with the bar it read (`advice_bar`). `gate()` reads the proof,
+  and by default also fails where the advice is to keep the control on strong evidence that the candidate is worse, so
+  a build never passes under it ([`gate`](serving.md#gate)).
 - **A margin is read on the reading's own scale.** 5 points are 0.05 of a pass rate and 0.2 of a 1 to 5 score, and the
   line says so where the reading is no rate: `past the 0.20 you allow (5% of its 1 to 5 scale)`.
 - **A page of several aspects advises on each.** Each aspect's advice opens its sentence of the lead, at its own bar:

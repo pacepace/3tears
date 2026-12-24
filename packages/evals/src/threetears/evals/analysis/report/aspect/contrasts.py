@@ -943,10 +943,24 @@ def contrast_verdicts(
                     margin_source=comparison.margin_source,
                     materiality=None if nothing else comparison.materiality,
                     luck=luck.luck if luck is not None else None,
+                    strong_evidence_worse=small is None and _strong_evidence_worse(comparison),
                     words=words,
                 )
             )
     return verdicts
+
+
+def _strong_evidence_worse(comparison: FamilyComparison) -> bool:
+    """Whether an undecided contrast is advised against on strong evidence: its advice is to keep the control, and its
+    evidence that the arm is worse reads strong, by the step the page's own word is
+    (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`), so a gate on it and the sentence never disagree. A reading
+    no advice is on is never one: of a page of readings, some would read strong by chance."""
+    return (
+        comparison.verdict == "not_separated"
+        and comparison.advice == "keep"
+        and comparison.evidence_worse is not None
+        and comparison.evidence_worse >= EVIDENCE_STEPS[1]
+    )
 
 
 def _on_its_bet(family: ComparisonFamily, comparison: FamilyComparison) -> bool:
