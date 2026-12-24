@@ -326,7 +326,16 @@ def documents() -> dict[str, str]:
                         # field added; less it each bundle is written as before.
                         # `lever_facts`, `unreported_names`: words a page says of a lever and of a measure not
                         # compared, declared by the host beside `lever_names`.
-                        if k not in ("package_version", "lever_names", "lever_facts", "unreported_names", "evidence")
+                        # `definition`: the template's own words, carried so a report's writer can say what is tested.
+                        if k
+                        not in (
+                            "package_version",
+                            "lever_names",
+                            "lever_facts",
+                            "unreported_names",
+                            "evidence",
+                            "definition",
+                        )
                     }
                 ).encode()
             ).hexdigest()
