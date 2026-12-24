@@ -228,7 +228,7 @@ async def test_a_nearest_read_orders_by_the_distance_alone_under_its_limit() -> 
     assert sql == (
         f'SELECT n."memory_id", n."similarity" FROM (SELECT t."memory_id", 1 - ({distance}) AS "similarity", '
         f'{distance} AS "_nearest_distance" FROM "recalled" AS t WHERE t."agent_id" = $1 AND t."user_id" = $2 AND '
-        f'(t.salience >= $3) ORDER BY {distance} LIMIT $5) AS n ORDER BY n."_nearest_distance"'
+        f'(t.salience >= $3) ORDER BY {distance} LIMIT $5) AS n ORDER BY n."_nearest_distance" + 0'
     )
     assert params == ("a", "u", 0.5, "[1,0]", 4)
     conn.calls.clear()
@@ -247,10 +247,10 @@ async def test_a_nearest_read_orders_by_the_distance_alone_under_its_limit() -> 
     distance = 't."embedding" OPERATOR(public.<=>) $2::text::public.vector'
     assert whole == (
         f'SELECT (n."_nearest_row").* FROM (SELECT t AS "_nearest_row", {distance} AS "_nearest_distance" FROM '
-        f'"recalled" AS t WHERE t."agent_id" = $1 ORDER BY {distance} LIMIT $3) AS n ORDER BY n."_nearest_distance"'
+        f'"recalled" AS t WHERE t."agent_id" = $1 ORDER BY {distance} LIMIT $3) AS n ORDER BY n."_nearest_distance" + 0'
     )
     assert named.startswith('SELECT n."embedding" FROM (SELECT embedding::text AS "embedding", ')
-    assert named.endswith('LIMIT $3) AS n ORDER BY n."_nearest_distance"')
+    assert named.endswith('LIMIT $3) AS n ORDER BY n."_nearest_distance" + 0')
 
 
 async def test_a_text_ranked_read_orders_by_the_rank_best_first_under_its_limit() -> None:
@@ -512,7 +512,7 @@ async def test_a_ranked_read_with_a_left_join_is_one_statement_joining_each_rank
         'SELECT n."chunk_id", n."agent_id", n."memory_id", n."similarity" FROM (SELECT t."chunk_id", t."agent_id",'
         f' t."memory_id", 1 - ({distance}) AS "similarity", {distance} AS "_nearest_distance" FROM "joined_chunks_probe"'
         f' AS t WHERE t."agent_id" = $1 AND t."user_id" = $2 ORDER BY {distance} LIMIT $4) AS n'
-        ' ORDER BY n."_nearest_distance"'
+        ' ORDER BY n."_nearest_distance" + 0'
     )
     assert sql == (
         f'SELECT r.*, j1."media_id" AS "media_id" FROM ({ranked}) AS r LEFT JOIN LATERAL (SELECT "media_id" FROM'
