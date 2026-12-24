@@ -437,12 +437,11 @@ class TrialReading:
 
 def _with_every_check(result: ResultView, standard: PassStandard, verdict: TrialVerdict) -> TrialState | None:
     """How a trial would have ended with every check held; None where none are declared, whose pass holds every one. One
-    lost for a declared check it is missing did not hold every check: it is lost here too, unless one it was read on
-    failed it."""
+    lost for a declared check it is missing is lost here too, whatever its others read, as it is to the pass."""
     if not standard.pass_checks:
         return None
     every = trial_verdict(result, replace(standard, pass_checks=frozenset())).state
-    return "lost" if every == "passed" and verdict.cause == "pass_unread" else every
+    return "lost" if verdict.cause == "pass_unread" else every
 
 
 def read_trial(result: ResultView, standard: PassStandard) -> TrialReading:

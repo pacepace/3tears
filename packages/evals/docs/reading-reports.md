@@ -306,7 +306,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
   graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
   A trial missing one of them that applies to its case (one any arm's trial of the case was read on) is counted lost
-  (`pass_unread`), never passed, unless another failed it. The line gives those by arm, how many trials each arm was read
+  (`pass_unread`), even where another failed it; one the arm never answered fails. The line gives those by arm, how many trials each arm was read
   on, and the cases a check applies to where that is not all of them.
   A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;

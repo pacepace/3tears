@@ -507,9 +507,10 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
       being asked), unless a failed check or a dimension under the bar has already decided it: no answer could rescue
       it, and dropping it would raise the pass rate by exactly the trials it failed. Judging outside the declared pass
       checks is not needed, so its absence loses nothing.
-    - **A trial missing a declared pass check that applies to its case is lost** (``pass_unread``;
-      :attr:`PassStandard.case_checks`), unless a check it was read on failed it: its candidate answered, and nothing
-      says whether the answer holds the one it is missing. So is one none of the declared checks was read on.
+    - **An answered trial missing a declared pass check that applies to its case is lost** (``pass_unread``;
+      :attr:`PassStandard.case_checks`), whether or not a check it was read on failed it. Keeping its failures while
+      losing its passes biases the arm that was read less: two arms that pass alike would read far apart. So is one
+      none of the declared checks was read on. A judged dimension missing for want of judging is the rule above's.
 
     :param result: The trial.
     :param standard: What it is held to.
@@ -527,12 +528,11 @@ def trial_verdict(result: ResultView, standard: PassStandard) -> TrialVerdict:
     )
     decided: Literal["check", "judged"] | None = "check" if failed else "judged" if below else None
     exclusion = trial_exclusion(result)
-    if exclusion in _JUDGING_ONLY and (
-        decided is not None or not _judging_is_missed(result, exclusion, graded_on, standard)
-    ):
+    unjudged = _unjudged(result, exclusion, graded_on, standard)
+    if exclusion in _JUDGING_ONLY and (decided is not None or (standard.pass_checks and not unjudged)):
         exclusion = None
-    if standard.pass_checks and exclusion is None and failure is None and decided is None:
-        if not graded_on or not _applying(result, standard) <= _checks_read(graded_on):
+    if standard.pass_checks and exclusion is None and failure is None:
+        if not graded_on or _applying(result, standard) - _checks_read(graded_on) - unjudged:
             exclusion = "pass_unread"
     if exclusion is not None:
         return TrialVerdict("lost", exclusion, failed_checks=(), below_bar=(), graded_on=graded_on, asked=asked)
@@ -617,20 +617,18 @@ def _judge_was_asked(result: ResultView) -> bool:
     return bool(_capability_cannot_tell(result)) or result.judge_model is not None
 
 
-def _judging_is_missed(
+def _unjudged(
     result: ResultView, exclusion: ExclusionCause | None, graded_on: Sequence[str], standard: PassStandard
-) -> bool:
-    """Whether the judging a trial lacks (``exclusion``, one of :data:`_JUDGING_ONLY`) is judging its pass reads: any of
-    it where no pass checks are declared; under declared ones, a dimension among them the judge could not tell on, or,
-    where the cost cap kept the judge from being asked, any of them the trial carries no reading of, but for a code
-    check that does not apply to its case."""
-    if not standard.pass_checks:
-        return True
+) -> frozenset[str]:
+    """The declared pass checks a trial lacks for want of judging (``exclusion``, where it is one of
+    :data:`_JUDGING_ONLY`): the dimensions among them the judge could not tell on, or, where the cost cap kept the judge
+    from being asked, each it carries no reading of that no code grades. None where no pass checks are declared."""
     if exclusion == "cost_cap":
         unread = standard.pass_checks - _checks_read(graded_on)
-        code = {name for name in unread if name in standard.catalog or goal_check_measure(name) in standard.catalog}
-        return bool(unread - (code - _applying(result, standard)))
-    return bool(standard.pass_checks & _capability_cannot_tell(result))
+        return frozenset(
+            name for name in unread if name not in standard.catalog and goal_check_measure(name) not in standard.catalog
+        )
+    return standard.pass_checks & _capability_cannot_tell(result) if exclusion == "judge_cannot_tell" else frozenset()
 
 
 #: The exclusions that leave only a trial's judging unread — the judge could not tell, or the cost cap kept it from

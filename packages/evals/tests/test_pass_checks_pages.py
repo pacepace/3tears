@@ -9,9 +9,9 @@ Contracts held here, over whole pages built from stored trials:
 - each check outside the pass is on the page once, pooled over the tests that graded it with each weighed alike, and an arm it
   did not grade on one of them has no pooled rate;
 - a page whose campaign declares no pass checks says none of it;
-- a trial missing a declared check that any arm's trial of its case was read on is no pass on any reading, and the page
-  counts those by arm; a check two arms were read on unlike shares of their trials is a caveat, and one about some cases
-  only loses nothing and is said on how many;
+- a trial missing a declared check that any arm's trial of its case was read on is no pass and no failure on any reading,
+  so two like arms read alike however much less one was read, and the page counts those by arm; a check two arms were
+  read on unlike shares of their trials is a caveat, and one about some cases only loses nothing and is said on how many;
 - the lists of what a switch would change refuse a judge's one score for the whole conversation.
 """
 
@@ -25,16 +25,19 @@ import pytest
 
 from packages.evals.tests.factories import fixture_variant_key, make_eval_result
 from packages.evals.tests.pass_checks_support import (
+    BRISK,
     CASES,
     CITED,
     FILED,
     RESOLVES,
+    STEADY,
     UNFILED,
     WARM,
     Asked,
     asked_campaign,
     cited_on,
     cited_unlike,
+    read_alike,
     trials_of,
 )
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
@@ -61,7 +64,6 @@ from threetears.evals.kernel.scoring import pass_hat_k_at
 from threetears.evals.schema.models import EvalResult, EvalRun
 
 RULE = (FILED, RESOLVES)
-STEADY, BRISK = "steady", "brisk"
 _KAIRO = "prototype5/kairo"
 
 
@@ -191,10 +193,10 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
             (FILED, CITED),
             {BRISK: 0},
             (6, 6, 0),
-            (0, 1, 5),
+            (0, 0, 6),
             "Read on fewer trials than it applies to: Source cited, 0 of 6 on brisk. Trials missing a check their pass "
-            "needs, which no pass rate counts: brisk, 5 of 6.",
-            {"pass_check_unread", "trials_lost"},
+            "needs, which no pass rate counts: brisk, 6 of 6.",
+            {"pass_check_unread"},
         ),
         ((FILED, CITED), {STEADY: 0, BRISK: 0}, (6, 6, 0), (5, 6, 0), "Never read on any trial: Source cited.", set()),
     ],
@@ -264,6 +266,45 @@ def test_an_arm_barely_read_on_a_check_is_never_better_for_it() -> None:
     assert "**Pass rate: brisk against steady unclear." in page
     assert "brisk's figures are over its graded trials: 39 of 40 were not graded" in page
     assert "Source cited, 1 of 40 on brisk" in page and "no pass rate counts: brisk, 39 of 40" in page
+
+
+@pytest.mark.parametrize("short", [STEADY, BRISK])
+@pytest.mark.parametrize(("cases", "share"), [(160, 1.0), (160, 0.3), (400, 0.3)])
+def test_an_arm_read_less_on_a_check_reads_no_better_and_no_worse_for_it(cases: int, share: float, short: str) -> None:
+    """Both arms hold their pass on three cases in four. Lost only where nothing else had failed them, the unread trials
+    left ``short`` with its failures: 0 of 40 against 120 of 160 where it was never read, "clearly better"."""
+    trials = read_alike(cases, short=short, share=share, seed=7)
+    campaign, bundle = _campaign(asked_campaign((FILED, CITED), asked=True, trials=trials))
+    held = report_input(bundle, counted=True)
+
+    (whole,) = {STEADY, BRISK} - {short}
+    unread, row = round(cases * share), held.scoreboard[short]
+    assert (held.scoreboard[whole].passed, held.scoreboard[whole].usable) == (cases * 3 // 4, cases)
+    assert (row.usable, row.lost, row.failed.get("check", 0)) == (
+        cases - unread,
+        {"pass_unread": unread},
+        cases - unread - (row.passed or 0),
+    )
+    every = bundle.aspects[0].scoreboard[[STEADY, BRISK].index(short)].held_every_check
+    assert every is not None and (every.passed, every.usable) == (row.passed or 0, row.usable)
+    contrasts = [one for one in held.contrasts if one.kind == "trial"]
+    assert all(one.delta == 0 and one.verdict == "not_separated" for one in contrasts) and bool(contrasts) == (
+        share < 1
+    )
+    assert [reading.reading for reading in held.aspects[0].readings] == ["unclear"]
+    headline = next(line for line in _code_page(campaign, bundle).splitlines() if line.startswith("**Pass rate: "))
+    said = "is level with steady, no sign of a difference" if share < 1 else "against steady unclear."
+    assert headline.startswith(f"**Pass rate: brisk {said}")
+
+
+def test_a_noisy_draw_of_two_like_arms_is_not_called_for_the_one_read_more() -> None:
+    """Each trial drawn at three in four, the control not read on whether it cited on 30%: this draw read ``better``."""
+    trials = read_alike(160, short=STEADY, share=0.3, seed=13, drawn=True)
+    _, bundle = _campaign(asked_campaign((FILED, CITED), asked=True, trials=trials))
+    held = report_input(bundle, counted=True)
+
+    assert (held.scoreboard[STEADY].passed, held.scoreboard[STEADY].usable) == (80, 112)
+    assert [reading.reading for reading in held.aspects[0].readings] == ["unclear"]
 
 
 def test_a_check_about_some_cases_only_loses_nothing_and_the_rule_says_on_how_many() -> None:

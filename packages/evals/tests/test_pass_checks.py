@@ -17,8 +17,11 @@ carries those names. Contracts held here:
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
 - ``PassStandard.holds``: returning True whatever is declared; matching a goal check by its minted key alone.
-- ``_judging_is_missed``: returning True, or False, whatever is declared; reading the boundary dimensions too.
-- ``trial_verdict``: reading ``decided`` before the candidate's own failure; leaving ``asked`` False under a declaration.
+- ``_unjudged``: returning every declared check, or none; reading the boundary dimensions too; counting a code check.
+- ``trial_verdict``: reading ``decided`` before the candidate's own failure; leaving ``asked`` False under a declaration;
+  keeping a trial that is missing a check where another failed it; losing one the candidate never answered; losing a
+  trial a failed check decided where only its judging is missing.
+- ``case_pass_checks``: every declared check applying to every case.
 - ``pool_pass_hat_k``: not handing ``pass_checks`` on.
 - ``_refuse_unread_pass_checks``: dropping the call from the gate, the boundary filter or the guardrail filter.
 """
@@ -302,25 +305,49 @@ class TestADeclaredPass:
         assert _verdict(_trial(infra_error="the sandbox died"), MATCH_MEASURE).cause == "infra"
         assert _verdict(_trial()).state == "passed", "with none declared nothing is left unread"
 
-    def test_a_trial_missing_a_check_its_case_has_is_lost_unless_another_failed_it(self) -> None:
-        """One arm's trial of a case is read on a check, so every arm's is short without it."""
-        case = [_trial(id="read"), _trial(id="missing", without=(CITED,))]
-        failed = _trial(id="failed", without=(CITED,), goals={FILED: False})
-        elsewhere = _trial(id="elsewhere", test_case_id="another case", without=(CITED,))
+    def test_a_trial_missing_a_check_its_case_has_is_lost_whatever_its_others_read(self) -> None:
+        """One arm's trial of a case is read on a check, so every arm's is short without it. Keeping the ones another
+        check failed, while the rest are lost, would leave the arm read less with its failures alone."""
+        trials = [
+            _trial(id="read"),
+            _trial(id="missing", without=(CITED,)),
+            _trial(id="failed", without=(CITED,), goals={FILED: False}),
+            _trial(id="unanswered", without=(CITED,), candidate_error="the model refused"),
+            _trial(id="elsewhere", test_case_id="another case", without=(CITED,)),
+        ]
 
-        ended = [(one.state, one.cause) for one in _verdicts([*case, failed, elsewhere], FILED, CITED)]
-        assert ended == [("passed", None), ("lost", "pass_unread"), ("failed", "check"), ("passed", None)]
-        assert [one.state for one in _verdicts([*case, failed, elsewhere], FILED)] == [
-            "passed",
-            "passed",
-            "failed",
-            "passed",
+        assert [(one.state, one.cause) for one in _verdicts(trials, FILED, CITED)] == [
+            ("passed", None),
+            ("lost", "pass_unread"),
+            ("lost", "pass_unread"),
+            ("failed", "model_failed"),
+            ("passed", None),
+        ]
+        assert [one.state for one in _verdicts(trials[:3], FILED)] == ["passed", "passed", "failed"]
+
+    def test_judging_a_pass_lacks_is_no_check_the_trial_is_missing(self) -> None:
+        """A failed check decides a trial its judge could not tell on or was kept from, though the same case was judged
+        elsewhere; a code check missing beside it loses the trial."""
+        judged, unfiled = _trial(id="judged"), {FILED: False}
+        untold = _trial(id="untold", goals=unfiled, cannot_tell=(RESOLVES,))
+        capped = _trial(id="capped", goals=unfiled, judge_error="the cap was reached", judging_set_aside=True)
+        capped = capped.model_copy(update={"rubric_scores": []})
+        unread = _trial(id="unread", goals=unfiled, cannot_tell=(RESOLVES,), without=(CITED,))
+
+        ended = _verdicts([judged, untold, capped, unread], FILED, RESOLVES, CITED)
+        assert [(one.state, one.cause) for one in ended] == [
+            ("passed", None),
+            ("failed", "check"),
+            ("failed", "check"),
+            ("lost", "pass_unread"),
         ]
 
     def test_a_trial_the_judge_was_kept_from_needs_no_check_that_is_not_about_its_case(self) -> None:
-        read = _trial(id="read", test_case_id="another case")
         capped = _trial(without=(CITED,), judge_error="the cap was reached", judging_set_aside=True)
-        assert [one.state for one in _verdicts([read, capped], FILED, CITED)] == ["passed", "passed"]
+        elsewhere, here = _trial(id="read", test_case_id="another case"), _trial(id="read")
+
+        assert [one.state for one in _verdicts([elsewhere, capped], FILED, CITED)] == ["passed", "passed"]
+        assert _verdicts([here, capped], FILED, CITED)[1].cause == "pass_unread", "no judge would have read it"
         assert _verdicts([capped.model_copy(update={"rubric_scores": []})], FILED, WARM)[0].cause == "cost_cap"
 
     def test_a_standard_that_was_not_read_over_a_case_decides_no_trial_of_it(self) -> None:

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
+from random import Random
 from typing import Any
 
 from packages.evals.tests.factories import (
@@ -47,6 +48,7 @@ CITED_MEASURE = MetricDescriptor(
     higher_is_better=True,
 )
 
+STEADY, BRISK = "steady", "brisk"
 CASES = 6
 #: The candidate's cases: one whose request was never filed, one that cited nothing, one the judge could not tell the
 #: warmth of, and warmth under the bar on every other. Only the first fails the declared pass.
@@ -93,11 +95,45 @@ def cited_on(**read: int) -> Callable[..., list[EvalResult]]:
     return trials
 
 
+def read_alike(
+    cases: int, *, short: str, share: float, seed: int, drawn: bool = False
+) -> Callable[..., list[EvalResult]]:
+    """``cases`` cases both arms file on three in four of, each on its own, and cite on all of: the arm ``short`` is not
+    read on whether it cited on ``share`` of them, whatever else it did. ``drawn`` draws each trial rather than holding
+    each arm to three in four exactly."""
+    rng = Random(seed)
+
+    def spread(rate: float, *, exact: bool) -> list[bool]:
+        held = [case < cases * rate for case in range(cases)]
+        rng.shuffle(held)
+        return held if exact else [rng.random() < rate for _ in range(cases)]
+
+    filed = {arm: spread(0.75, exact=not drawn) for arm in (STEADY, BRISK)}
+    missing = spread(share, exact=True)
+    return _paired(
+        cases,
+        filed=lambda arm, case: filed[arm][case],
+        cited=lambda arm, case: None if arm == short and missing[case] else True,
+    )
+
+
 def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
     """``cases`` cases both arms file on: ``steady`` read on whether it cited on each and failing half, ``brisk`` read on
     it once."""
+    return _paired(
+        cases,
+        filed=lambda _arm, _case: True,
+        cited=lambda arm, case: case % 2 == 0 if arm == STEADY else True if case == 0 else None,
+    )
+
+
+def _paired(
+    cases: int, *, filed: Callable[[str, int], bool], cited: Callable[[str, int], bool | None]
+) -> Callable[..., list[EvalResult]]:
+    """A trial of each case on each arm: whether it filed, and whether it cited, None where that was not read."""
 
     def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        arm = BRISK if candidate else STEADY
         return [
             make_eval_result(
                 id=f"{run.candidate_model}-{case}",
@@ -105,8 +141,8 @@ def cited_unlike(cases: int) -> Callable[..., list[EvalResult]]:
                 scope_id=run.scope_id,
                 model=run.candidate_model,
                 test_case_id=f"tc-{case}",
-                goal_state_outcomes=[GoalStateOutcome(expression=FILED, passed=True)],
-                host_measures={CITED: candidate or case % 2 == 0} if case == 0 or not candidate else {},
+                goal_state_outcomes=[GoalStateOutcome(expression=FILED, passed=filed(arm, case))],
+                host_measures={} if (read := cited(arm, case)) is None else {CITED: read},
             )
             for case in range(cases)
         ]
