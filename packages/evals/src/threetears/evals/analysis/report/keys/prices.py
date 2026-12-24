@@ -41,7 +41,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
 )
 from threetears.evals.analysis.report_input import Contrast, Judged, Measure, ReportInput, Stat, Unanswered
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, surviving_arms, undecided_arms
-from threetears.evals.kernel.numbers import group_thousands
+from threetears.evals.kernel.numbers import group_thousands, month_dollars
 
 
 # --- prices: one option priced in another, on one gain axis -------------------------------------------------------
@@ -584,11 +584,15 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
         )
     factor = _monthly_factor(report_input, path) if monthly else 1.0
     money: Scale = "usd" if monthly else "usd_per_1k"
+
+    def stated(amount: float) -> float:
+        return month_dollars(amount * factor) if monthly else amount
+
     # Money read off a slice's own cost measure is per what that measure counts, not the page's cost basis.
     per = per_noun(report_input.measures[basis.cost_key]) if basis.cost_key and not monthly else ""
     field = field.removeprefix(_MONTHLY_PREFIX)
     if field == "cost_gap":
-        return Figure(path=path, kind="number", value=gap * factor, scale=money, change=True, per=per)
+        return Figure(path=path, kind="number", value=stated(gap), scale=money, change=True, per=per)
     points = 100.0 if scale == "share" else 1.0
     if gain == 0 or gap * gain <= 0:
         raise _refuse(
@@ -597,11 +601,11 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
             "more, so one is at least as good on both and the move has no price per point",
         )
     if field == "per_point":
-        return Figure(path=path, kind="number", value=gap / (gain * points) * factor, scale=money, per=per)
+        return Figure(path=path, kind="number", value=stated(gap / (gain * points)), scale=money, per=per)
     if interval is None:
         raise _unstated(path, f"names an end of the price's interval, which the input does not state: {unstated}")
     bound = _price_bounds(path, gap, gain * points, (interval[0] * points, interval[1] * points), field)
-    return Figure(path=path, kind="number", value=bound * factor, scale=money, per=per)
+    return Figure(path=path, kind="number", value=stated(bound), scale=money, per=per)
 
 
 def _price(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -718,8 +722,8 @@ def _a_month(path: str, amounts: Sequence[float], *, change: bool = False) -> Fi
     """A month's money read on each aspect: from the least to the most, one figure where one aspect holds one. Never a
     sum, since the volume is the whole campaign's and is not split over them."""
     if len(amounts) == 1:
-        return Figure(path=path, kind="number", value=amounts[0], scale="usd", change=change)
-    ends = (min(amounts), max(amounts))
+        return Figure(path=path, kind="number", value=month_dollars(amounts[0]), scale="usd", change=change)
+    ends = (month_dollars(min(amounts)), month_dollars(max(amounts)))
     return Figure(path=path, kind="interval", value=ends, scale="usd", change=change)
 
 

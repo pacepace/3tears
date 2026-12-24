@@ -114,7 +114,7 @@ fail and one that looks like it and must pass. The run grades each one twice, th
 replies with, and the recorded judge gets all four right:
 
 ```text
-judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))
+judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))
 ```
 
 Telling four written pairs apart is not grading the run's replies right, so the judge is checked against a reference,

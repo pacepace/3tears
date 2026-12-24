@@ -172,9 +172,21 @@ def test_what_switching_costs_is_per_a_round_number_where_no_volume_is_set_and_s
 def test_what_switching_costs_a_month_is_an_estimate_at_the_volume_set() -> None:
     _, text = _strip(_page(given=(_volume(40_000),)))["cost"]
 
-    assert re.fullmatch(r"\*\*\$[\d.]+ more\*\* a month: an estimate at 40,000 replies a month\.", text), text
+    said = (
+        r"\*\*About \$[\d.]+ more\*\* a month: this eval's cost per reply times the team's estimate of 40,000 replies a "
+        r"month\."
+    )
+    assert re.fullmatch(said, text), text
     ten, month = _amount(_strip(_page())["cost"][1]), _amount(text)
-    assert month == pytest.approx(4 * ten, rel=0.01), "four times the 10,000 replies the other page states"
+    assert month == pytest.approx(4 * ten, rel=0.05), "four times the 10,000 replies the other page states"
+
+
+def test_method_says_once_what_a_figure_a_month_multiplies_and_nothing_where_no_volume_is_set() -> None:
+    (said,) = [item.text for item in _page(given=(_volume(7_500),)).method if item.term == "Costs a month"]
+
+    assert said.startswith("Each is an estimate: this eval's cost per reply times 7,500 replies a month, the volume")
+    assert "never added up over the tests" in said
+    assert "Costs a month" not in [item.term for item in _page().method]
 
 
 def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:

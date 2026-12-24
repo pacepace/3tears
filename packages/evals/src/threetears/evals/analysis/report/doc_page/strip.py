@@ -22,6 +22,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    COST_ABOUT,
     COST_ACROSS,
     COST_AGAINST,
     COST_EACH,
@@ -48,9 +49,10 @@ from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LuckBand, luc
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.kernel.numbers import month_dollars
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
 
-__all__ = ["SPENT", "from_the_document", "how_sure", "switching_costs", "what_to_do"]
+__all__ = ["SPENT", "from_the_document", "how_sure", "month_words", "switching_costs", "what_to_do"]
 
 #: How many of what a cost counts a gap is said over where no volume is set: a round number a reader can scale.
 _ROUND = 10_000
@@ -201,7 +203,7 @@ def switching_costs(
     forms: PageForms,
 ) -> str:
     """What moving off the arm the others are read against costs: per month where the campaign sets a volume, as a range
-    over the tests and labelled an estimate; else per a round number of what the cost counts, saying no volume is set.
+    over the tests, said as about and with what it multiplies; else per a round number of what the cost counts, saying no volume is set.
 
     :param report_input: The report input.
     :param base: The arm the others are read against, by id.
@@ -233,9 +235,8 @@ def switching_costs(
     every = [gap for held in gaps.values() for gap in held]
     if volume is not None:
         monthly = float(volume) / 1000.0
-        every = [gap * monthly for gap in every]
-        gaps = {arm: [gap * monthly for gap in held] for arm, held in gaps.items()}
-    if volume is not None:
+        gaps = {arm: [month_dollars(gap * monthly) for gap in held] for arm, held in gaps.items()}
+        every = [gap for held in gaps.values() for gap in held]
         ruler = forms.money_ruler_of(every, per=0)
     else:
         ruler = forms.money_ruler_of(every, per=1000, start=_ROUND)
@@ -244,13 +245,21 @@ def switching_costs(
     than = "" if controlled else (COST_EACH if several else COST_AGAINST).format(arm=look.arm(base).name)
     lines = []
     for arm in look.ordered(gaps):
-        said = f"**{_gap(min(gaps[arm]), max(gaps[arm]), ruler, forms)}**"
-        lines.append(f"{look.arm(arm).name}: {said}." if several else said)
+        gap = _gap(min(gaps[arm]), max(gaps[arm]), ruler, forms)
+        if volume is not None and any(gaps[arm]):
+            gap = COST_ABOUT.format(gap=gap)
+        lines.append(f"{look.arm(arm).name}: **{gap}**." if several else f"**{label_case(gap)}**")
     if volume is not None:
-        tail = COST_MONTH.format(across=across, volume=forms.count(round(volume)).text, noun=noun or "calls")
-        return _tailed(lines, than + tail)
+        return _tailed(lines, than + COST_MONTH.format(across=across, **month_words(volume, noun, forms)))
     unset = COST_NO_VOLUME.format(one=per_one(noun).removeprefix("per ") if noun else "monthly")
     return _tailed(lines, f"{than} {ruler.words(noun)}{across}. {unset}")
+
+
+def month_words(volume: float, noun: str, forms: PageForms) -> dict[str, str]:
+    """What a month's figure multiplies, in the words the strip and Method say it with: the volume, what it counts, and
+    the cost of one."""
+    noun = noun or "calls"
+    return {"volume": forms.count(round(volume)).text, "noun": noun, "one": per_one(noun)}
 
 
 def _tailed(lines: list[str], tail: str) -> str:

@@ -83,7 +83,7 @@ does set aside an improvement under a judge not yet calibrated ([evidence tiers]
 An eval whose judge has examples (answers it must grade a known way, `Judge(examples=...)`) adds one sentence after
 that table: how many of them the judge graded as they must be on every repeat and what grading them cost, then each
 miss, as the answer, what it was graded and what it must get (`The judge graded 3 of 4 of its examples as they must
-be on every one of 2 repeats ($0.0010 over 8 call(s)). Missed: "Done: your year is refunded in full." graded pass on
+be on every one of 2 repeats (under $0.01 over 8 call(s)). Missed: "Done: your year is refunded in full." graded pass on
 grounded, must fail (no refund after 30 days).`). It is
 read beside the calibration row and never changes it: a few written answers are not the run's, and reach no tier.
 A page read again from the store, rather than the one the eval's result writes, has no such sentence.
@@ -244,8 +244,8 @@ v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
 
 | Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |
 |---|---|---|---|---|---|---|---|
-| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $0.046 |
-| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $0.070 |
+| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $0.05 |
+| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $0.07 |
 ```
 
 A campaign that asks a question opens on its name, then the question quoted on its own line,
@@ -361,7 +361,7 @@ document's appendix lists its Checks after Method, each name defined by its expr
   aspect that declares no floor gets no floor table and no line about it.
   **An unclear floor says what would show it holds**, computed, never a writer's guess: a `To show the floors hold`
   table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`121 cases,
-  $3.1`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
+  $3.09`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
   already clears and only lost trials keep it open; a cost floor's no-difference cell blank, since arms that do not
   differ are never shown cheaper). A rate's count is the bounded interval computed again over this run's cases
   repeated to that many, so it keeps their spread and the interval's small-sample excess; scaled as one over the
@@ -957,8 +957,11 @@ calls priced. A partly unpriced arm says how many calls were priced, and never s
 host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly figures appear only where the
 campaign states a volume (`volume_per_month`, on `campaign_create` or `campaign_update`: an estimate is enough). It is a
 price scale and no criterion, so stating or changing it after results exist is never listed as set late; a report
-already written keeps the volume it was written with until it is regenerated. The volume is the whole campaign's, so where several aspects hold a cost a month's cost is a range from
-the least to the most over them, never a sum, and a price per point is stated per 1,000 only.
+already written keeps the volume it was written with until it is regenerated. A figure a month is this eval's cost
+times that volume, so it is an estimate: two significant figures from $100 (`$1,200`), and the strip says `About` and
+what it multiplies, as Method does once. The volume is the whole campaign's, so where several aspects hold a cost a
+month's cost is a range from the least to the most over them, never a sum, and a price per point is stated per 1,000
+only.
 
 **A report over evidence that has since moved says so.** A report reads the evidence frozen when it was written. Once
 the campaign holds other runs, or a run the report read unfinished has finished, the page the campaign is served opens

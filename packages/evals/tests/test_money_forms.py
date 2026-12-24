@@ -347,13 +347,12 @@ def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() 
 
 def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
     """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls: its key and every table read ``$0.30``, exactly two decimals
-    under $100 (owner ruling, 2026-12-24), though 4,000,000 calls a month at $0.30 is $1,200 beside its month's
-    ``$1,208``."""
+    under $100 (owner ruling, 2026-12-24), and 4,000,000 calls a month at $0.30 is the ``$1,200`` its month reads."""
     held = INPUTS["r2"]
     said = format_figure(resolve("cost_per_1k.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
     assert said == "$0.30"
     month = format_figure(resolve("cost_per_month.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
-    assert month == "$1,208"
+    assert month == "$1,200"
     found = [
         text
         for table in _engine_tables(held)
@@ -494,7 +493,8 @@ def test_a_cost_per_1000_times_the_volume_reaches_the_monthly_figure_within_the_
         price, month = _AMOUNT.search(price_text), _AMOUNT.search(month_text)
         assert price is not None and month is not None
         a_month = volume / 1000 / per
-        rounding = 10.0 ** -_written_places(price) / 2 * a_month + 10.0 ** -_written_places(month) / 2
+        # A month's figure is an estimate: two significant figures from $100.
+        rounding = 10.0 ** -_written_places(price) / 2 * a_month + 0.05 * _amount(month_text) + 0.005
         assert abs(_amount(price_text) * a_month - _amount(month_text)) <= rounding, arm
         checked += 1
     assert checked

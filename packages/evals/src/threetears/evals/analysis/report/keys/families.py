@@ -747,7 +747,8 @@ _FAMILIES: tuple[_Family, ...] = (
         "1,000 of what the cost counts; `per_point` the cost gap per point gained (per unit off a points scale), its "
         "`_low` and `_high` ends read off `gain_interval`, the contrast's interval where the move is between the "
         "control and a candidate; an end the interval leaves open is refused as unbounded; `monthly_` fields at the "
-        "declared monthly volume, refused where several aspects hold a cost. Cost is read as exact",
+        "declared monthly volume, an estimate (write `about`), refused where several aspects hold a cost. Cost is read "
+        "as exact",
         resolve=_price,
         derived=True,
         derived_note=_PRICE_NOTE,
@@ -830,7 +831,8 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         _Word("cost_per_month"),
         _keyed("<arm>", costs_per_thousand),
-        what="an arm's cost per month at the declared monthly volume; from the least to the most over the aspects where "
+        what="an arm's cost per month at the declared monthly volume, an estimate, so two significant figures from $100: "
+        "write `about` before it; from the least to the most over the aspects where "
         "several hold a cost, since the volume is the whole campaign's: a range, never a sum",
         resolve=_cost_per_month,
         derived=True,
@@ -1026,8 +1028,8 @@ _FAMILIES: tuple[_Family, ...] = (
         _Statistic(_COST_GAP_FIELDS, "<field>"),
         what="two arms' costs apart, the first's minus the second's (over the cases both ran where their own costs cover "
         "different ones, as the table and the chart read it): `per_1k` per 1,000 of what the cost counts, "
-        "`monthly` per month at the declared monthly volume (from the least to the most over the aspects where several "
-        "hold a cost), `multiple` the first's cost over the second's, read with its "
+        "`monthly` per month at the declared monthly volume, an estimate (write `about`; from the least to the most over "
+        "the aspects where several hold a cost), `multiple` the first's cost over the second's, read with its "
         "unit under every filter (`21 times`, `2.4 times`: whole from ten up, one decimal below)",
         resolve=_cost_gap,
         derived=True,

@@ -102,6 +102,8 @@ __all__ = [
     "RUNS_ENDED",
     "RUNS_LISTED",
     "RUNS_REMEDY",
+    "MONTH_SAID",
+    "MONTH_TERM",
     "RUNS_TERM",
     "RUN_ENDED",
     "SCALE_ON",
@@ -298,6 +300,14 @@ NOTHING_MISSING: Final = "all {planned} planned results were recorded, so nothin
 #: Method's entry on the same runs: its term, each run by id, and what to do.
 RUNS_TERM: Final = "Runs that stopped"
 
+#: Method's entry on every figure a month: what it multiplies, and what it is not.
+MONTH_TERM: Final = "Costs a month"
+MONTH_SAID: Final = (
+    "Each is an estimate: this eval's cost {one} times {volume} {noun} a month, the volume the team gave for all its "
+    "traffic together, so it is never added up over the tests. This eval's cost can count calls production does not "
+    "make, or leave out some it does."
+)
+
 #: What page one's table is read with and had no line for.
 TABLE_TERM: Final = "Page one's table"
 RUNS_LISTED: Final = "By id: {runs}."
@@ -362,7 +372,8 @@ SURE_FELL: Final[dict[str, tuple[str, str]]] = {
 }
 SURE_LEADS: Final = "**Leads only**, to confirm in a rerun."
 
-#: What switching costs: the gap over the tests, a range and never a sum; then a month of it, where a volume is set.
+#: What switching costs: the gap over the tests, a range and never a sum; then a month of it, where a volume is set,
+#: saying what it multiplies.
 COST_GAP: Final[dict[str, str]] = {
     "more": "{amount} more",
     "less": "{amount} less",
@@ -373,7 +384,8 @@ COST_AGAINST: Final = " than {arm}"
 #: The same under several arms' lines, which share it.
 COST_EACH: Final = "Each against {arm},"
 COST_ACROSS: Final = ", depending on the test"
-COST_MONTH: Final = " a month{across}: an estimate at {volume} {noun} a month."
+COST_ABOUT: Final = "about {gap}"
+COST_MONTH: Final = " a month{across}: this eval's cost {one} times the team's estimate of {volume} {noun} a month."
 COST_NO_VOLUME: Final = "Per month: not known, no {one} volume is set."
 
 #: How sure the call is, by its form, where no luck figure in the table says how sure each gap is.

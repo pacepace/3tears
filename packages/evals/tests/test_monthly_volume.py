@@ -7,6 +7,7 @@ a month. Held here, on campaigns built from a store and never on an input writte
 - the create and the update take it, at any time, and it freezes with no declaration, carries no time and is never
   listed as a criterion set late;
 - a campaign adopting another's aspects keeps the volume they all state;
+- a month's figure is an estimate, two significant figures from $100, and the page says about and what it multiplies;
 - the input, the keys and the price facts read one volume and agree; over several aspects a month's cost is a range,
   never a sum, and no price per point is stated a month;
 - a campaign stating none reads as it did.
@@ -28,6 +29,7 @@ from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
+from threetears.evals.kernel.numbers import month_dollars, spell_dollars
 from threetears.evals.ops.analysis import CampaignChanges, campaign_update
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, TOYHOST_SUBJECT, OpsFixture, ops_fixture
@@ -95,6 +97,16 @@ async def test_a_volume_stated_after_the_results_reaches_every_monthly_figure() 
     assert held.caveats.late_criteria == []
 
 
+@pytest.mark.parametrize(
+    ("a_month", "reads"),
+    [(1208.0, "$1,200"), (4576.23, "$4,600"), (994.5, "$990"), (137.0, "$140"), (99.996, "$100"), (36.146, "$36.15")],
+)
+def test_a_months_money_keeps_what_its_volume_supports(a_month: float, reads: str) -> None:
+    """The volume is somebody's estimate, so from $100 a month's cost keeps two significant figures; under it, cents."""
+    assert spell_dollars(month_dollars(a_month)) == reads
+    assert spell_dollars(month_dollars(-a_month)) == f"-{reads}"
+
+
 async def test_a_campaign_stating_no_volume_states_no_monthly_figure() -> None:
     held = await _measured(None)
     assert held.meta.volume_per_month is None
@@ -113,7 +125,7 @@ async def test_over_several_aspects_a_month_is_a_range_and_never_a_sum() -> None
     trade = price_tradeoff(held, "match")
     assert [option.monthly_cost.value for option in trade.frontier if option.monthly_cost] == [
         pytest.approx((400, 800)),
-        pytest.approx((520, 1560)),
+        pytest.approx((520, 1600)),
     ]
     assert all(step.monthly_cost_gap is None and step.monthly_per_point is None for step in trade.steps)
     assert any("never a sum" in note for note in trade.notes)

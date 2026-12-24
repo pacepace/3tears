@@ -70,7 +70,8 @@ from threetears.evals.analysis.report.doc_page.caveats import (
 )
 from threetears.evals.analysis.report.doc_page.compare import compare_table, compared_with
 from threetears.evals.analysis.report.doc_page.stopped import stopped_method, stopped_said
-from threetears.evals.analysis.report.doc_page.strip import from_the_document, switching_costs, what_to_do
+from threetears.evals.analysis.report.keys.reads import cost_basis
+from threetears.evals.analysis.report.doc_page.strip import from_the_document, month_words, switching_costs, what_to_do
 from threetears.evals.analysis.report.doc_page.model import (
     DocCaveatLine,
     DocCheck,
@@ -88,6 +89,8 @@ from threetears.evals.analysis.report.doc_page.model import (
     DocTest,
 )
 from threetears.evals.analysis.report.doc_page.words import (
+    MONTH_SAID,
+    MONTH_TERM,
     RUNS_TERM,
     TABLE_TERM,
     CHANGE_IF,
@@ -489,6 +492,17 @@ def _slot_titles(report_input: ReportInput) -> Mapping[str, str]:
     """The title each slot prints where the analyst wrote none: with no control, the words for options that differ."""
     base = report_input.base_arm
     return SLOT_TITLES if base is not None and base.role == "control" else SLOT_TITLES | SLOT_TITLES_NO_CONTROL
+
+
+def _month_method(report_input: ReportInput, forms: PageForms) -> list[DocTerm]:
+    """What every figure a month on the page multiplies, said once in Method; nothing where the campaign states no
+    volume or the input no cost, which leaves the page no such figure."""
+    volume, basis = report_input.meta.volume_per_month, cost_basis(report_input)
+    if volume is None or not basis.source:
+        return []
+    return [
+        DocTerm(term=MONTH_TERM, text=MONTH_SAID.format(**month_words(volume, basis.noun, forms)), caveats=[]),
+    ]
 
 
 def _strip_titles(doc: ReportDoc, report_input: ReportInput) -> dict[int, str]:
@@ -959,6 +973,7 @@ def build(
             if compared is not None and compared.aside
             else []
         )
+        + _month_method(report_input, forms)
         + ([DocTerm(term=RUNS_TERM, text=method, caveats=[])] if method else []),
         findings=_findings(findings, {claim.id: claim.place for claim in claims}, reader),
         made=made,

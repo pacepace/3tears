@@ -209,6 +209,20 @@ def spell_limit_dollars(amount: float) -> str:
     return f"{'-' if amount < 0 else ''}${whole}.{decimals.rstrip('0').ljust(2, '0')}"
 
 
+def month_dollars(amount: float) -> float:
+    """A month's money as every reader states it: the eval's cost times a volume somebody estimated, so from $100 it
+    keeps two significant figures (``$1,208`` reads ``$1,200``), which is all such an estimate holds. Under $100 it is
+    left as it is, since money reads cents there. Rounded where the figure is made, so a key, a table and the strip
+    under the headline state one amount.
+
+    :param amount: Dollars a month, or a change in them.
+    :return: The amount to state.
+    """
+    if not math.isfinite(amount) or round(abs(amount), 2) < WHOLE_DOLLARS_FROM:
+        return amount
+    return float(f"{amount:.1e}")
+
+
 #: What an amount no client could price reads as. Never ``$0``: an unpriced call may have been billed.
 UNPRICED = "unpriced"
 

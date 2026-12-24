@@ -551,8 +551,8 @@ amount is under a cent there; the heading says so (`Cost per 1,000 replies`, `Pr
 
 **Money reads by one rule everywhere** (owner ruling, 2026-12-24): cents under $100 (`$16.23`, `$5.00`), whole dollars
 from $100 (`$4,576`), never one decimal. Each amount is decided by its own size, by what it reads as once rounded, so
-$99.996 reads `$100` and `$4.69` can sit beside `$135`. An interval's ends, a difference and a price a month read by it
-too, a difference with its sign (`+$0.49`). An amount cents would write as nothing reads `under $0.01`, and only an
+$99.996 reads `$100` and `$4.69` can sit beside `$135`. An interval's ends, a difference and a price a month (first
+rounded to two significant figures from $100, since its volume is an estimate) read by it too, a difference with its sign (`+$0.49`). An amount cents would write as nothing reads `under $0.01`, and only an
 exact zero reads `$0`; a cost of something is stated per 1,000 more of it before it comes to that. What somebody sets
 or a call is quoted at, a cap, a budget, the most a turn can cost, keeps two significant figures under ten cents
 (`$0.012`), since it is typed back; a price per token or per million tokens is the provider's figure as given.

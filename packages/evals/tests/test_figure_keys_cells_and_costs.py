@@ -31,7 +31,7 @@ from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
-from threetears.evals.kernel.numbers import spell_multiple
+from threetears.evals.kernel.numbers import month_dollars, spell_multiple
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
     cost_basis,
@@ -99,7 +99,7 @@ def test_two_arms_costs_apart_read_the_pages_own_costs(name: str) -> None:
                 resolve(f"{key}.monthly", held)
         else:
             monthly = resolve(f"{key}.monthly", held)
-            assert monthly.value == pytest.approx((costs[first] - costs[second]) * float(volume) / 1000)
+            assert monthly.value == pytest.approx(month_dollars((costs[first] - costs[second]) * float(volume) / 1000))
         if costs[second]:
             assert resolve(f"{key}.multiple", held).value == pytest.approx(costs[first] / costs[second])
         else:
@@ -159,8 +159,8 @@ VOLUMED = [name for name in sorted(INPUTS) if INPUTS[name].meta.volume_per_month
 @pytest.mark.parametrize("name", VOLUMED)
 def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(name: str) -> None:
     """A price reads to the cent (owner ruling, 2026-12-24), so a reader who multiplies it by the volume lands within
-    half a cent per 1,000 of the month printed beside it: r2's "$0.30 per 1,000 calls" at 4,000,000 calls is $1,200
-    beside "$1,208 a month"."""
+    half a cent per 1,000 of the month beside it, itself an estimate to two figures: r2's "$0.30 per 1,000 calls" at
+    4,000,000 calls is the "$1,200 a month" it prints."""
     held = INPUTS[name]
     volume = held.meta.volume_per_month
     assert volume is not None
@@ -170,7 +170,9 @@ def test_a_price_per_1000_times_the_volume_reaches_the_monthly_figure_beside_it(
         price = _price(render(f"{{cost_per_1k.{arm}|usd_per_1k}}", {}, forms=PageForms.of(held)))
         month = resolve(f"cost_per_month.{arm}", held).value
         assert isinstance(month, float)
-        assert price * float(volume) / 1000 == pytest.approx(month, abs=0.005 * float(volume) / 1000 + 0.5), arm
+        assert price * float(volume) / 1000 == pytest.approx(month, abs=0.005 * float(volume) / 1000 + 0.05 * month), (
+            arm
+        )
         checked += 1
     assert checked, "the control: a declared volume and a cost"
 
