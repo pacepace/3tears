@@ -586,7 +586,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when an aspect came to declare what its pass is made of: ``pass_checks`` in campaign_create,
 #: and in the aspects' description there and in campaign_update. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
-_EVALS_BYTES = "73fb5f243405af52b5406e27ec7540ec8c531f940bca1556ecd94e14df63c8aa"
+#: The evals tool moved again when analyst_gaps_list's detail came to name code's own suspect gaps: a tool that broke, and
+#: an internal id printed on a page.
+_EVALS_BYTES = "501e1aa222810be7ca4a82bd6e407ce81eae16a71e476a2cda239664e053f19b"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

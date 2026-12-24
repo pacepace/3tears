@@ -6,7 +6,8 @@ submission check, the review's reading). The two are told apart by where they we
 
 - **one broken tool does not lose a paid report** (#1635, owner ruling 2026-12-22): the first time a tool action breaks,
   the model is answered that it did and goes on, and the log, a gap and the stored report's made line name it; the
-  second time in the report ends the loop on the defect. A model that was not told yet never spends that second time;
+  second time in the report ends the loop on the defect, storing the report its last review cleared, where the break
+  was in the revision that review did not need. A model that was not told yet never spends that second time;
 - **an id code prints on the page does not either** (#1632): the report is stored, and the log and a gap name the part
   that printed it;
 - **a defect is an internal error**: the loop's outcome carries it as ``defect`` (``failure`` stays ``None``), its
@@ -231,6 +232,50 @@ async def test_a_tool_raising_in_package_code_twice_ends_the_loop_on_an_internal
     text = _formatted(record)
     assert "Traceback (most recent call last)" in text and ", in _price_fails" in text, text
     assert "_price_tradeoff" in record.getMessage(), "the message alone names where it was raised"
+
+
+#: A finding that sends a cleared report back for a revision it does not need.
+_OPEN = {"claim": "c1", "severity": "should_fix", "finding": "Name the margin in the first claim."}
+
+
+@pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into the loop")
+async def test_a_report_its_review_cleared_is_stored_when_a_tool_breaks_again_in_the_optional_revision(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Paid for and cleared, it was lost to our own code breaking in a revision it did not need."""
+    _with_a_broken_price(monkeypatch)
+    analyst = FakeToolTurnClient(
+        reply(call(1, "price_tradeoff", kairo_id(), **PRICED)),
+        reply(submitted()),
+        reply(call(2, "price_tradeoff", kairo_id(), **PRICED)),
+    )
+    with caplog.at_level(logging.WARNING, logger=LOOP_LOGGER):
+        result = await written(
+            FakeTurnModel(analyst=analyst, editor_1=FakeToolTurnClient(reply(review(findings=[_OPEN]))))
+        )
+
+    assert result.outcome.reviews[0].clears and len(result.outcome.reviews) == 1
+    assert result.ending == "stored" and result.stored is not None, result.outcome.reason
+    assert not result.stored.draft and [finding.finding for finding in result.outcome.findings] == [_OPEN["finding"]]
+    assert result.outcome.reason.startswith(
+        "the revision after the review of round 1, which cleared the report, ended failed: an internal error, not the "
+        "provider's: TypeError raised in "
+    ), result.outcome.reason
+    broke = [record for record in caplog.records if record.name == LOOP_LOGGER and record.levelno == logging.ERROR]
+    assert len(broke) == 1 and ", in _price_fails" in _formatted(broke[0]), "an operator reads the defect all the same"
+
+
+@pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into the loop")
+async def test_a_report_no_review_cleared_is_still_lost_to_a_second_break(monkeypatch: pytest.MonkeyPatch) -> None:
+    _with_a_broken_price(monkeypatch)
+    analyst = FakeToolTurnClient(
+        reply(call(1, "price_tradeoff", kairo_id(), **PRICED)),
+        reply(submitted()),
+        reply(call(2, "price_tradeoff", kairo_id(), **PRICED)),
+    )
+    blocked = review(findings=[{**_OPEN, "severity": "must_fix"}])
+    result = await written(FakeTurnModel(analyst=analyst, editor_1=FakeToolTurnClient(reply(blocked))))
+    assert (result.ending, result.stored) == ("failed", None) and result.outcome.defect is not None
 
 
 @pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into a review")
