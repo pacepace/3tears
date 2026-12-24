@@ -1,8 +1,9 @@
 """A capability gap the analyst reasoned around, or a notice code wrote about a report's writing: ``eval_analyst_gap``.
 
 The analyst and its editor call ``capability_gap`` when no tool gave what they needed (kind ``missing``) or a result
-looked wrong (kind ``suspect``, carrying the figure keys and the tool calls that reproduce it). Code writes two notices
-of its own into the same store, from what a report's writing already knows: a figure key that did not resolve on its
+looked wrong (kind ``suspect``, carrying the figure keys and the tool calls that reproduce it). Code writes notices of
+its own into the same store, from what a report's writing already knows: a tool call the package's own code broke on
+(``suspect`` too, with the call that reproduces it), a figure key that did not resolve on its
 snapshot and sent a draft back (``unresolved_key``, with the key and the bounce's verdicts at its field), and a rubric
 item the editor scored 0 or 1 (``editor_score``, with the item, its score and reason, and whether the review held a
 ``must_fix`` finding). Each is one :class:`EvalAnalystGap`, what was said and where, deciding nothing.
@@ -47,7 +48,7 @@ from threetears.evals.schema.models import DurableSchemaVersion, utc_now_iso
 from threetears.evals.schema.versioning import DURABLE_SCHEMA_VERSION
 
 #: What a stored gap records: ``missing``, a capability the analyst needed and no tool gave; ``suspect``, a result
-#: that looked wrong, with what reproduces it; ``unresolved_key``, code's notice of a figure key that did not resolve
+#: that looked wrong or a tool that broke, with what reproduces it; ``unresolved_key``, code's notice of a figure key that did not resolve
 #: and sent a draft back; ``editor_score``, code's notice of a rubric item the editor scored below 2. An open vocabulary
 #: (:mod:`~threetears.evals.schema.versioning`): a kind a newer minor adds is read from that minor's document, and the
 #: gap digest groups and ranks it by its own name, beside the kinds it knows.
@@ -59,7 +60,7 @@ KnownGapKind = Literal["missing", "suspect", "unresolved_key", "editor_score"]
 #: The values of :data:`GapKind` this build knows, in the order the digest names them.
 GAP_KINDS: Final[tuple[str, ...]] = get_args(KnownGapKind)
 
-#: The kinds a model's ``capability_gap`` call names; the other two are code's notices.
+#: The kinds a model's ``capability_gap`` call names; the other two are code's notices alone.
 CallGapKind = Literal["missing", "suspect"]
 
 #: The type of a stored gap's ``kind``: one of :data:`GAP_KINDS`, or a newer minor's.

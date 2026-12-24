@@ -204,7 +204,8 @@ def made_line(record: EvalReportDoc) -> str:
 
     The cost is the dollars spent, or ``unpriced`` when no turn was priced (a model nothing prices, written under a
     token and turn budget), or not known when some turns were unpriced; never ``$0``. A report whose dollar budget
-    admitted turns on prices the host's pricer does not guarantee says its budget was checked against estimates.
+    admitted turns on prices the host's pricer does not guarantee says its budget was checked against estimates. One
+    written on after a tool of its writer broke names the tool, for the operator.
 
     :param record: The stored document, its ``generation`` as :func:`generation_record` wrote it.
     :return: The line.
@@ -237,9 +238,11 @@ def made_line(record: EvalReportDoc) -> str:
     if isinstance(estimated, int) and not isinstance(estimated, bool) and estimated:
         spent += f" (its budget checked against estimated rates on {estimated} of {sent} turns)"
     served_as = f", served as {', '.join(served)}" if served else ""
+    broken = list(dict.fromkeys(str(failure["action"]) for failure in generation["tally"].get("tool_failures", ())))
+    without = f" The writer went on after a tool broke on a call: {', '.join(broken)}." if broken else ""
     return (
         f"Written by {', '.join(models)}{served_as}, {spent}, with analyst skill {skill[:_DIGEST_SHOWN]}, on "
-        f"{record.created_at[:10]}."
+        f"{record.created_at[:10]}.{without}"
     )
 
 

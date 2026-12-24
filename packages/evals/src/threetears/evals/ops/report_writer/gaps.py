@@ -1,4 +1,4 @@
-"""The gaps a report write noted: each ``capability_gap`` call its sessions made, and code's two notices.
+"""The gaps a report write noted: each ``capability_gap`` call its sessions made, and code's own notices.
 
 A write's sessions call ``capability_gap`` through the report writer's own mount, which stores nothing
 (``analyst_actions(gaps_kept_by="write")``), so the write stores them itself when it ends, whatever the ending, from
@@ -8,6 +8,9 @@ what it already holds (:func:`write_gaps`):
   arguments exactly as the model sent them, its result's error flag), with the session's role and name, the model and
   the session's transcript digest as the tally holds it; it is linked to a ``must_fix`` finding when any review's
   ``must_fix`` finding names one of the claims it touches;
+- **a tool that broke** (``suspect``): each tool call the package's own code raised on, as the tally holds it
+  (``tool_failures``), with what was raised and where, and the call as the model sent it, which reproduces it; a call
+  whose arguments are longer than a gap keeps is named by its action alone, its arguments in the session;
 - **an unresolved key** (``unresolved_key``): each figure key a checked draft wrote that does not resolve on the
   snapshot, at a field where that draft's check found a verdict, with the key and those verdicts. The drafts and
   their verdicts are the write's own checker's (:class:`CheckedDrafts`, wrapping the checker the write hands the loop),
@@ -41,6 +44,7 @@ from threetears.evals.analysis.report.doc_page.checks import DocVerdict
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.kernel.analyst_gap import (
+    GAP_TEXT_MAX_CHARS,
     EvalAnalystGap,
     GapBounce,
     GapEditorItem,
@@ -59,10 +63,11 @@ __all__ = ["CheckedDrafts", "write_gaps"]
 #: The action a gap call names.
 _GAP_ACTION: Final = "capability_gap"
 
-#: Each notice's need, in code's words: what the digest groups notices by. ``{key}`` and ``{n}`` / ``{name}`` are
-#: filled from the notice; the digest reads a key as a key, so every key notice is one group, and each rubric item's
+#: Each notice's need, in code's words: what the digest groups notices by. ``{action}``, ``{key}`` and ``{n}`` /
+#: ``{name}`` are filled from the notice, so a tool's failures are one group; the digest reads a key as a key, so every key notice is one group, and each rubric item's
 #: low scores another.
 _NOTICE_NEEDS: Final[Mapping[str, str]] = {
+    "suspect": "the analyst tool's {action} action broke while a report was written",
     "unresolved_key": "a draft cited a figure key that does not resolve on its snapshot: {key}",
     "editor_score": "the editor scored rubric item {n}, {name}, below 2",
 }
@@ -140,8 +145,8 @@ def write_gaps(
     :param tally: The write's tally as JSON, whose ``transcripts`` hold each session's digest.
     :param drafts: The write's checker, holding every draft it checked.
     :param report_input: The snapshot's report input, which a key is read against.
-    :return: The records, the calls first (session by session, in call order), then the key notices, then the low
-        scores; each id once.
+    :return: The records, the calls first (session by session, in call order), then the tools that broke, the key
+        notices and the low scores; each id once.
     """
     provenance = _Provenance(
         scope_id=scope_id,
@@ -153,6 +158,7 @@ def write_gaps(
     )
     records = [
         *_calls(outcome.sessions, outcome.reviews, provenance),
+        *_broken_tools(tally.get("tool_failures", ()), outcome.sessions, provenance),
         *_unresolved_keys(drafts, report_input, provenance),
         *_low_scores(outcome.reviews, provenance),
     ]
@@ -171,9 +177,8 @@ def _calls(
     must_fix_claims = {
         finding.claim for review in reviews for finding in review.findings if finding.severity == "must_fix"
     }
-    for name, stored in sessions.items():
-        session = stored["session"] if name == ANALYST_SESSION else stored
-        messages = [json.loads(text) for text in session["messages"]]
+    for name in sessions:
+        session, messages = _session(name, sessions)
         refused = {
             block["tool_use_id"]
             for message in messages
@@ -194,6 +199,46 @@ def _calls(
                 if arguments.get("action") != _GAP_ACTION:
                     continue
                 yield _called(arguments, must_fix_claims, provenance.of(name, str(session["role"])))
+
+
+def _session(
+    name: str,
+    sessions: Mapping[str, Mapping[str, Any]],  # Any: each session's JSON
+) -> tuple[Mapping[str, Any], list[dict[str, Any]]]:  # Any: JSON objects
+    """One session's stored value and its messages, read back from their text."""
+    session = sessions[name]["session"] if name == ANALYST_SESSION else sessions[name]
+    return session, [json.loads(text) for text in session["messages"]]
+
+
+def _broken_tools(
+    failures: Sequence[Mapping[str, Any]],  # Any: the tally's JSON
+    sessions: Mapping[str, Mapping[str, Any]],  # Any: each session's JSON
+    provenance: _Provenance,
+) -> Iterator[EvalAnalystGap]:
+    """Each tool call the package's own code broke on, in the order they broke, with the call that reproduces it."""
+    kind = "suspect"
+    for failure in failures:
+        session, action = failure["session"], failure["action"]
+        sent: dict[str, Any] = next(  # Any: the call's JSON arguments
+            block["input"]
+            for message in _session(session, sessions)[1]
+            for block in message["content"]
+            if block.get("type") == "tool_use" and block["id"] == failure["call"]
+        )
+        arguments = {key: value for key, value in sent.items() if key != "action"}
+        why = f"{failure['error']} raised in {failure['raised_in']}, in round {failure['round']}"
+        if len(json.dumps(arguments, ensure_ascii=False)) > GAP_TEXT_MAX_CHARS:
+            arguments, why = {}, f"{why}; the call's arguments are in its session, call {failure['call']}"
+        yield EvalAnalystGap(
+            id=analyst_gap_id(
+                provenance.snapshot_id, kind, session, provenance.transcripts.get(session, ""), failure["call"]
+            ),
+            kind=kind,
+            need=_NOTICE_NEEDS[kind].format(action=action),
+            why=why,
+            calls=[GapToolCall(action=action, arguments=arguments)],
+            **provenance.of(session, failure["role"]),
+        )
 
 
 def _called(
