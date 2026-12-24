@@ -257,8 +257,12 @@ def identities(*, named: bool) -> dict[str, str]:
         )
     campaign_bundle = built["campaign_bundle"]
     # Every reading as 00107a5b7 read it; the figures across aspects came later, read off these readings and the
-    # bundles pinned above, and the campaign fingerprint below leaves them out.
-    found["readings"] = _sha(built["readings"].model_dump(mode="json", exclude={"aggregate"}))
+    # bundles pinned above, and the campaign fingerprint below leaves them out. So did one case's spread of the
+    # difference, a figure beside the readings that moves none of them.
+    readings = built["readings"].model_dump(mode="json", exclude={"aggregate"})
+    for reading in readings["readings"]:
+        (reading["precision"] or {}).pop("case_spread", None)
+    found["readings"] = _sha(readings)
     # Version 3, the one computed (no earlier version is: what was taken in one is regenerated), leaves the
     # campaign's name out.
     # In version 3 of the campaign's numbering, which every pin below was taken in: the digest of its frame,
