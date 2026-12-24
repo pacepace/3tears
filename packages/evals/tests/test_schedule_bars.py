@@ -218,6 +218,8 @@ class _Slot:
     faulted: int = 0
     #: How many of its last cases nothing recorded the field accuracy of.
     unread: int = 0
+    #: How many of its last cases the candidate failed, with nothing read of them.
+    failed: int = 0
     missed: bool = False
     #: The judged dimension's score on every case, served by the profiled judge; None scores the default tone alone.
     layout: tuple[int, int] | None = None
@@ -232,11 +234,12 @@ def _results(
     model: str,
     faulted: int,
     unread: int = 0,
+    failed: int = 0,
     layout: tuple[int, int] | None = None,
     served: str | None = None,
 ) -> list[EvalResult]:
-    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted, and the
-    last ``unread`` with no field accuracy recorded. With ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
+    """One result per case: the first ``passed`` cases right, the rest wrong; the last ``faulted`` faulted, the last
+    ``unread`` with no field accuracy recorded, and the last ``failed`` refused with nothing read. With ``layout``, each case is also scored on the judged layout dimension by the profiled judge, the two scores in
     turn."""
     return [
         make_eval_result(
@@ -245,7 +248,9 @@ def _results(
             scope_id=_SCOPE,
             test_case_id=case,
             model=model,
-            host_measures={"fields_stripped": 0.0}
+            host_measures={}
+            if index >= len(_CASES) - failed
+            else {"fields_stripped": 0.0}
             | ({} if index >= len(_CASES) - unread else {"field_accuracy": 1.0 if index < passed else 0.0}),
             rubric_scores=[RubricScore(dim=_TONE, score=4, scale="ordinal", axis="capability", judge_temperature=0.0)]
             if layout is None
@@ -260,6 +265,7 @@ def _results(
                 )
             ],
             infra_error="the rig dropped the document" if index >= len(_CASES) - faulted else None,
+            candidate_error="the model refused" if index >= len(_CASES) - failed else None,
             usage=[] if served is None else [RoleUsage(role="candidate", model=model, served_model=served)],
         )
         for index, case in enumerate(_CASES)
@@ -313,6 +319,7 @@ def _store_window(
                 model=model,
                 faulted=slot.faulted,
                 unread=slot.unread,
+                failed=slot.failed,
                 layout=slot.layout,
                 served=slot.served,
             ):
@@ -637,6 +644,21 @@ def test_results_the_measure_was_not_read_on_are_counted_at_both_ends_before_a_b
     assert (verdict.n, verdict.value, verdict.decision) == (18, 1.0, "undecided")
     assert verdict.ci_low is not None and verdict.ci_low < 0.6
     assert verdict.reason.endswith("straddles 0.7 (12 trials were not read on it, counted at both ends)")
+
+
+def test_a_document_the_model_refused_is_counted_at_both_ends_of_a_bar_and_left_out_where_nothing_bounds_it() -> None:
+    """Twelve of thirty refused, every other read right: nothing says how the refused ones would have come out, and the
+    fields stripped, a count with no range, say how many they are read without, though the bar is missed."""
+    slots = [_Slot(passed=10), _Slot(passed=4, failed=6), _Slot(passed=4, failed=6)]
+    none_allowed = replace(_STRIPPED, threshold=-1.0)
+    _, outcomes = _settled(slots, bars=_GATED, profile=_profile(_ACCURACY, none_allowed))
+
+    accuracy, stripped = outcomes[0].bars
+    assert (accuracy.n, accuracy.value, accuracy.decision) == (18, 1.0, "undecided")
+    assert accuracy.reason.endswith("straddles 0.7 (12 trials were not read on it, counted at both ends)")
+    assert (stripped.n, stripped.decision) == (18, "missed")
+    left_out = "(12 trials were not read on it and are left out, since the measure declares no range)"
+    assert stripped.reason.endswith(f"wholly on the bad side of -1 {left_out}")
 
 
 def test_the_window_is_prepared_as_the_assembly_prepares_a_campaign_then_each_result_read_as_its_own_case() -> None:

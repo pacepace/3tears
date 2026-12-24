@@ -498,19 +498,25 @@ def case_readings(results: Iterable[ResultView]) -> dict[str, frozenset[CaseRead
 
 
 def unread_readings(result: ResultView, applying: Mapping[str, frozenset[CaseReading]]) -> set[CaseReading]:
-    """What a trial its candidate answered was not read on, though it applies: a dimension its judge could not tell on,
-    and whatever else its case was read on elsewhere that it holds no reading of (a check nothing recorded, a score its
-    judge was never asked for).
+    """What a trial was not read on, though it applies: a dimension its judge could not tell on, and whatever else its
+    case was read on elsewhere that it holds no reading of (a check nothing recorded, a score its judge was never asked
+    for, anything its candidate failed before it could be read).
 
     The one statement of it for every reading but the pass, whose own is :attr:`TrialVerdict.unknown`. The trial would
-    have read one way or the other and nothing says which, so a claim about the reading is read with it at each end. A
-    trial the rig lost whole answered nothing, and one its candidate failed is counted as a failure, so neither is one.
+    have read one way or the other and nothing says which, so a claim about the reading is read with it at each end.
+
+    **A trial its candidate failed is one on each reading it holds nothing of.** Only the pass, and the goal checks the
+    runner fills in as failed, count a failure by themselves; left out of the rest, a version that fails on the cases it
+    would have got wrong is read on its right answers alone. A reading the failed trial does hold is read, and counts as
+    it does everywhere (:func:`~threetears.evals.kernel.result_condition.counted_score`,
+    :func:`~threetears.evals.kernel.result_condition.counted_goal_verdicts`). A trial the rig lost whole says nothing of
+    its arm, so it is none.
 
     :param result: The trial.
     :param applying: What each case was read on (:func:`case_readings`).
     :return: The readings, empty for a trial read on everything that applies.
     """
-    if classify_result(result) is not ResultOutcome.OK:
+    if classify_result(result) is ResultOutcome.INFRA_EXCLUDE:
         return set()
     lacking = applying.get(result.test_case_id, frozenset()) - _read_on(result)
     return {*lacking, *(("judged", dim) for dim in result.judge_cannot_tell)}

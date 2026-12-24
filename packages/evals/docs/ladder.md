@@ -437,7 +437,7 @@ Where its runs are kept in a store that outlives the run (a file, or a host's), 
 What its report said of `total`:
 
 ```text
-| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |
+| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | — (not read) | v2 level with v1, undecided (a secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of ±20 pts on Total score, which does not show the true difference is that small | -4 to +3 pts | 30 paired; 1 of the arm's 90 trials not read |
 ```
 
 **The lesson: a margin comes from the decision, and equivalence costs cases.** The margin is the largest difference
@@ -445,7 +445,7 @@ that would not change what you do, fixed before the readings from what the decis
 every total before it is paid, so a prompt worse on `total` by less than 20 points would still ship on its other
 fields. It is never read off the interval a run produced: a margin chosen to fit the readings it judges is criterion
 selection ([Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)), and it makes
-"equivalent" a foregone conclusion. The cost is honest too: 30 invoices narrow v2's interval on `total` to 13 points
+"equivalent" a foregone conclusion. The cost is honest too: 30 invoices narrow v2's interval on `total` to 14 points
 either side, inside this margin, and a question asked of `total` could read equivalent on them; a decision
 that needs a 5-point margin needs many more invoices, and with too few the reading is undecided, never
 equivalent.
@@ -481,7 +481,7 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
   ...
   error: case c02: the candidate raised ValidationError: 1 validation error for Invoice Invalid JSON: expected `:` at line 1 column 7 ...
 ...
-exit 4: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it).
+exit 4: Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2. The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends).
 ```
 
 And what the report (`.evals/reports/invoices/report.md`, the same page as `report.html`) said: its first screen's
@@ -495,8 +495,8 @@ v1 vs v2
 **Advice: keep v1. v2 is behind it. Accuracy: v2 behind v1, proof pending. Over 30 paired cases, v2 is 1 point behind v1. The interval allows v2 to be as much as 14 points worse or 12 better. The evidence that v2 is worse is weak (1.2). Of 90 trials each, Accuracy was right on 90 for v1 and 89 for v2.**
 **v2 may do worse than v1 on the No invented total score guardrail on invoices, by more than its 2-point margin. Of the 30 cases that could fail it, v2 failed 1 and v1 failed 1, too few to settle it.**
 | invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 2% of the time | likely better | +6 to +27 | -1 to +26 | — | No call |
-| Number score | 83% (67 to 93) | 100% (88 to 100) | +17 pts | 3% of the time | v2 ahead of v1, undecided (a secondary reading, which the question leaves open) | +6 to +28 pts | 30 paired |
-| No invented total score | v2 | 99% | 99% | 30 paired | 0 pts | -13 to +13 pts | 2 pts | undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it) |
+| Number score | 83% (67 to 93) | 100% (88 to 100) | +17 pts | 5% of the time | v2 ahead of v1, undecided (a secondary reading, which the question leaves open) | +4 to +28 pts | 30 paired; 1 of the arm's 90 trials not read |
+| No invented total score | v2 | 99% | 99% | 30 paired | 0 pts | -15 to +13 pts | 2 pts | undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends) |
 180 trials ran. Of them 161 passed and 19 failed.
 ```
 
@@ -505,10 +505,11 @@ undecided.
 
 **The lesson: a report that cannot decide says which question it could not answer, and what would answer it.** The
 guardrail is the question the first screen's warning names as unanswered: each arm stated a total once on a noisy
-invoice that prints none, the interval on the difference is ±13 points against a margin of 2, and an undecided
-guardrail is never read as held, so the gate fails and the run exits 4. What would answer it is a narrower interval on
-that guardrail, and only an invoice that prints no amount due can fail it (7 of the 30 do): more of those
-hard-negative cases.
+invoice that prints none, the interval on the difference runs from 15 points worse to 13 better against a margin of 2,
+and an undecided guardrail is never read as held, so the gate fails and the run exits 4. One of v2's replies was no
+JSON, so the guardrail never read it, and the interval allows for its passing or failing. What would answer it is a
+narrower interval on that guardrail, and only an invoice that prints no amount due can fail it (7 of the 30 do): more
+of those hard-negative cases.
 
 ## Rung 3d: the gate in CI
 

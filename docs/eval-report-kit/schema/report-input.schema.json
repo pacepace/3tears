@@ -745,7 +745,21 @@
     },
     "unknown_passes": {
      "anyOf": [{"$ref": "#/$defs/UnknownTrials"}, {"type": "null"}],
-     "description": "The answered trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends."
+     "description": "The trials that were not read on it, which the luck and its range allow for; none where every one was, and where its scale has no ends (`unread_left_out`)."
+    },
+    "unread_left_out": {
+     "anyOf": [
+      {
+       "type": "array",
+       "prefixItems": [{"type": "integer"}, {"type": "integer"}],
+       "minItems": 2,
+       "maxItems": 2
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "On a measure that declares no range, the control's trials and the arm's that were not read on it, and that the contrast leaves out, since nothing bounds them; none where every one was read."
     },
     "delta_note": {
      "anyOf": [

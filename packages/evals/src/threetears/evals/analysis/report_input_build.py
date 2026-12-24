@@ -105,6 +105,7 @@ from threetears.evals.kernel.numbers import format_number
 from threetears.evals.schema.reading_states import Coordinate, StateOf
 from threetears.evals.analysis.comparison_luck import (
     Observations,
+    cells_left_out,
     cells_read,
     cells_unknown,
     comparison_luck,
@@ -1200,6 +1201,7 @@ class _Builder:
             paired=paired,
             aa=_aa_check(aspect.checks, check_reading(kind, name), arm.variant_key),
             **luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends)),
+            unread_left_out=cells_left_out(cells, kind, name) if ends is None else None,
         )
 
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
@@ -1300,6 +1302,7 @@ class _Builder:
             reason=comparison.untested_reason or comparison.not_separated_reason,
             **_analyst_only(ANALYST_CONTRAST_FIELDS, counted, partial(_test_counts, comparison)),
             **(comparison_luck(aspect, comparison) if counted else {}),
+            unread_left_out=comparison.unread_left_out,
             aa=aa,
             state=_set_aside_by(aa, comparison),
         )

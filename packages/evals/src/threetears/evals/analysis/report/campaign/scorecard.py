@@ -147,9 +147,9 @@ from threetears.evals.analysis.style import (
     UNDECIDED_TERM,
     all_left_undecided,
     as_clause,
-    counted_both_ends,
     left_undecided,
     unknown_passes_said,
+    unread_trials_said,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import RateDrop
@@ -1807,8 +1807,8 @@ def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> s
         said.append('A "re-run the lost trials" means only the lost trials keep the interval open.')
     if any(need.kind == "unread" for need in needs):
         said.append(
-            'A "record the checks" means only the trials not read on every check keep it open: more cases alike would '
-            "leave it open too."
+            'A "record the checks" means only the trials not read on every check keep it open, those that failed before '
+            "they could be read among them: more cases alike would leave it open too."
         )
     said += [
         "A count is rough: it assumes new cases vary as these did and lose no trial, and it would not show an arm "
@@ -2823,7 +2823,7 @@ def bar_blocks(
                     said
                     for said in (
                         BAR_WORDS[status.status],
-                        counted_both_ends(bar_unread(status, reports[status.aspect].bundle)),
+                        unread_trials_said(*bar_unread(status, reports[status.aspect].bundle)),
                     )
                     if said
                 ),

@@ -153,22 +153,23 @@ async def test_3a_offline_it_replays_two_arms_against_the_control_and_leads_on_t
 
 async def test_3b_a_margin_lets_total_read_equivalent(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     """compare.py's runs with a 20-point margin on total. The question is decided on its own reading, currency's
-    accuracy, alone; total is a secondary reading, shown with its interval against the margin (13 points either
-    side, at the 90% the question's family reads at) and decided on nothing, so it reads no verdict of equivalence
-    however tight its interval."""
+    accuracy, alone; total is a secondary reading, shown with its interval against the margin (14 points either
+    side, at the 90% the question's family reads at, v2's one reply that was no JSON counted both ways) and decided
+    on nothing, so it reads no verdict of equivalence however tight its interval."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
     module = load(Path("margin.py"), "margin", monkeypatch)
 
     result = await module.within_margin.run(store=":memory:")
     (total,) = result.contrasts("total")
-    assert (total["outcome"], total["interval"]) == ("not_separated", "-13 to +13 pts at 90%")
+    assert (total["outcome"], total["interval"]) == ("not_separated", "-14 to +13 pts at 90%")
     assert {row["outcome"] for grader in ("accuracy", "number", "due") for row in result.contrasts(grader)} == {
         "not_separated"
     }
     assert (
-        "| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | almost always | v2 level with v1, undecided (a "
+        "| Total score | 99% (88 to 99.9) | 99% (88 to 99.9) | 0 pts | — (not read) | v2 level with v1, undecided (a "
         "secondary reading, which the question leaves open); immaterial: the observed delta is inside the margin of "
-        "±20 pts on Total score, which does not show the true difference is that small | -3 to +3 pts | 30 paired |"
+        "±20 pts on Total score, which does not show the true difference is that small | -4 to +3 pts | 30 paired; 1 of the "
+        "arm's 90 trials not read |"
     ) in campaign_report_markdown(result.page).splitlines()
 
 
@@ -215,10 +216,11 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # The guardrail's Decision cell is on its row's ruler, points for a rate, beside the interval and margin columns
     # that state it so; the interval is its own column's, the level in that column's header.
     (guarded,) = result.guardrails()
-    assert (guarded["interval"], guarded["margin"]) == ("-13 to +13 pts", "2 pts")
+    assert (guarded["interval"], guarded["margin"]) == ("-15 to +13 pts", "2 pts")
     assert guarded["decision"] == (
         "undecided: v2 may be worse than v1 by more than the margin (the interval reaches both sides of -2 pts, the "
-        "declared margin, so the arm is shown neither within it nor beyond it)"
+        "declared margin, so the arm is shown neither within it nor beyond it; 1 trial was not read on it, counted at "
+        "both ends)"
     )
     # In a comparison each arm's guardrail line says what the comparison decided, never that it takes one.
     printed = str(result)
@@ -305,7 +307,7 @@ def test_3c_run_from_the_command_line_it_says_why_it_exits_4_in_one_line(
     assert out[-1] == (
         f"exit 4: {_LEAD} The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse "
         "than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is "
-        "shown neither within it nor beyond it)."
+        "shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends)."
     )
 
 

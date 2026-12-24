@@ -1185,17 +1185,29 @@ def _compared_as(name: str) -> str:
     return ACCURACY_MEASURE if name == MATCH_MEASURE else name
 
 
+def _turned(sides: tuple[list[float], list[float]]) -> tuple[list[float], list[float]]:
+    """Two arms' shares per case with the other end better: ``1 - v`` for each."""
+    ours, theirs = sides
+    return [1.0 - v for v in ours], [1.0 - v for v in theirs]
+
+
 def _read_on(
     rate: RateReading, comparison: FamilyComparison | FloorContrast | None, *, confidence: float
 ) -> RateReading:
     """``rate`` with what its contrast carries: its per-case values with higher better (each ``1 - v`` where lower is
-    better, on the rate's 0-1 range), whether they are paired, and the bounded interval on them computed again at
-    ``confidence``, uncorrected."""
+    better, on the rate's 0-1 range), the same values with its unread trials at each end, turned with them, whether they
+    are paired, and the bounded interval on them computed again at ``confidence``, uncorrected."""
     if comparison is None or comparison.case_values is None:
         return rate
     control, contrast = comparison.case_values
+    unknown = comparison.unknown_passes
     if isinstance(comparison, FamilyComparison) and not comparison.higher_is_better:
-        control, contrast = [1.0 - v for v in control], [1.0 - v for v in contrast]
+        control, contrast = _turned((control, contrast))
+        if unknown is not None:
+            # The ends are named by which is better, so they keep their names: only their values turn.
+            unknown = unknown.model_copy(
+                update={"at_worst": _turned(unknown.at_worst), "at_best": _turned(unknown.at_best)}
+            )
     paired = comparison.test == "paired"
     trials = comparison.case_trials if isinstance(comparison, FloorContrast) else None
     passes = comparison.case_passed if isinstance(comparison, FloorContrast) else None
@@ -1206,7 +1218,7 @@ def _read_on(
         rate,
         samples=(tuple(control), tuple(contrast)),
         paired=paired,
-        unknown=comparison.unknown_passes,
+        unknown=unknown,
         confidence=confidence,
         rig=comparison.control.apparatus_class_id,
         trials=None if trials is None else (tuple(trials[0]), tuple(trials[1])),
