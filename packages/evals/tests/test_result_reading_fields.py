@@ -2110,6 +2110,7 @@ PROSE_SITES: dict[str, dict[str, frozenset[str]]] = {
                 "analysis/reporting.py project_score_records",
                 "kernel/result_condition.py judged_on_every_dim",
                 "kernel/scoring.py _capability_cannot_tell",
+                "kernel/scoring.py unread_readings",
             }
         ),
         "judge_repeats[].scores[].cannot_tell": frozenset(

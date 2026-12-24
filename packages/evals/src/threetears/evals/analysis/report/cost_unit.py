@@ -285,15 +285,16 @@ def per_count(noun: str, count: int = 1_000) -> str:
     return _PER_TEMPLATE.format(count=group_thousands(format_number(float(count))), noun=noun or _UNSTATED)
 
 
-#: One part of a quantity as prose types it: digits with any separators, or a number's word.
+#: One part of a quantity as prose types it: digits with any separators, or a number's word. An alternative that ends in
+#: ``?`` comes last in these two patterns: ``?|`` is Postgres's any-key operator to the gate that reads SQL literals.
 _QUANTITY_PART = (
-    r"(?:\d(?:[,.'’\s]?\d)*(?:\s?[km](?!\w))?|(?:an?|one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|"
-    r"forty|fifty|sixty|seventy|eighty|ninety|half|dozen|hundred|thousand|million|billion)(?!\w))"
+    r"(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|half|"
+    r"dozen|hundred|thousand|million|billion|an?)(?!\w)|\d(?:[,.'’\s]?\d)*(?:\s?[km](?!\w))?)"
 )
 #: A whole quantity a cost may be per, behind what opens it (``per 1k``, ``a thousand``, ``/1k``, ``per ten thousand``).
 #: It is read whole or not at all (the group is atomic), so no part of a longer number passes for the number.
 _TYPED = (
-    rf"(?:(?:per|an?|every|each|for\s+every)\s+|/\s?)(?P<quantity>(?>{_QUANTITY_PART}(?:[\s-]+{_QUANTITY_PART})*"
+    rf"(?:(?:per|every|each|for\s+every|an?)\s+|/\s?)(?P<quantity>(?>{_QUANTITY_PART}(?:[\s-]+{_QUANTITY_PART})*"
     r"(?:\s+and\s+a\s+half)?))(?!\w|[^\w\s]\d)"
 )
 #: What prose may write between an amount and its count: ``more per thousand``, ``a point per 1,000``.
