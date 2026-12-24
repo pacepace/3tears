@@ -85,6 +85,7 @@ __all__ = [
 #: The caveat kinds whose id names something by a reader name, and which kind of name it is.
 _READER_NAMED: Mapping[str, NamedKind] = {
     "unsettled": "aspect",
+    "pass_check_unread": "aspect",
     "point_estimate": "criterion",
     "borderline": "criterion",
 }

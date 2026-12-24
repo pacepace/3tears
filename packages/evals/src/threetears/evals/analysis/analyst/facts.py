@@ -563,7 +563,8 @@ class LateRow(_Fact):
 #: What a caveat's kind is, as a row's field describes it: the kinds the input states, then the kinds its figures imply.
 _CAVEAT_KINDS = (
     "stated: late, judge_uncalibrated, confound, apparatus, short_run, unsettled, latency or unreported; implied: "
-    "judge_unstated, judge_partly_uncalibrated, no_control, nothing_declared, point_estimate, borderline or best_of_n."
+    "judge_unstated, judge_partly_uncalibrated, no_control, nothing_declared, pass_check_unread, "
+    "point_estimate, borderline or best_of_n."
 )
 
 #: Where a caveat comes from, as a row's field describes it.
@@ -2054,7 +2055,8 @@ def _implied_touch(report_input: ReportInput, caveat: ImpliedCaveat) -> _Touch:
             place = task if cell is None else f"{report_input.cells[cell].row}.{report_input.cells[cell].column}"
             single = sum(held == arm for held, _task, _cell in caveat.at) == 1 and place is None
             keys.append(f"criteria.{criterion}.{arm}.gap" if single else f"criteria.{criterion}.{arm}.{place}.gap")
-    return _Touch(arms=list(caveat.arms), measures=list(caveat.measures), keys=keys)
+    aspects = [caveat.id.partition(":")[2]] if caveat.kind == "pass_check_unread" else []
+    return _Touch(arms=list(caveat.arms), aspects=aspects, measures=list(caveat.measures), keys=keys)
 
 
 def caveats_list(report_input: ReportInput, *, limit: int | None = None, offset: int = 0) -> CaveatListing:

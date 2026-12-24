@@ -390,6 +390,7 @@ def test_an_arm_set_up_twice_is_declared_and_both_set_ups_are_one_stack(storage:
     bundle = assemble_campaign_bundle(_host(storage), campaign.id, TOYHOST_SCOPE)
     assert [arm.label for arm in bundle.arms] == ["narrow", "wide"]
     assert _late(storage, held) == []
+    assert "on no arm it declares" not in _page(storage, held), "an arm set up twice is on an arm"
 
 
 # --------------------------------------------------------------------------- an arm no run joined
@@ -416,8 +417,52 @@ def test_a_control_no_run_joined_is_said_and_its_margin_waits(storage: EvalStora
     page = _page(storage, campaign)
 
     assert "Declared, and not measured: narrow (the control)." in page
-    assert "No run of the control, narrow, has joined the campaign, so a margin of 5 points" in page
+    assert "The control, narrow, has no run on it yet, so a margin of 5 points" in page
     assert "names no control" not in page
+
+
+# --------------------------------------------------------------------------- runs held on no arm
+
+
+def _added_by_an_earlier_version(storage: EvalStorage, *run_ids: str) -> EvalCampaign:
+    """A campaign whose runs a process that knew of no arm declared ahead added: its aspect holds them, no arm does."""
+    campaign = _create(storage)
+    (aspect,) = campaign.aspects
+    held = aspect.model_copy(update={"run_ids": list(run_ids)})
+    storage.save_campaign(campaign.model_copy(update={"aspects": [held]}))
+    return campaign
+
+
+def test_runs_held_on_no_arm_are_said_and_join_their_arms_when_added_again(storage: EvalStorage) -> None:
+    _run(storage, "run-narrow", TOYHOST_NARROW)
+    _run(storage, "run-wide", TOYHOST_WIDE)
+    campaign = _added_by_an_earlier_version(storage, "run-narrow", "run-wide")
+
+    page = _page(storage, campaign)
+    assert "Declared, and no run is on them yet: narrow (the control), wide (a candidate)." in page
+    assert "holds runs that are on no arm it declares" in page and "Add them again (campaign_runs_add)" in page
+    assert "holds no run of them" not in page
+
+    placed = _join(storage, campaign, "run-narrow", "run-wide")
+    assert {arm.label: arm.run_ids for arm in placed.planned_arms} == {"narrow": ["run-narrow"], "wide": ["run-wide"]}
+    assert placed.run_ids == ["run-narrow", "run-wide"], "a run held already is not held twice"
+    page = _page(storage, campaign)
+    assert "on no arm it declares" not in page and "Declared, and no" not in page
+    assert _join(storage, campaign, "run-narrow").planned_arms == placed.planned_arms
+
+
+@pytest.mark.parametrize(
+    ("levers", "said"), [({"width": 4096}, "is a run of no arm"), ({"extraction_schema": "v2"}, "extraction_schema")]
+)
+def test_a_run_held_on_no_arm_is_refused_one_as_a_new_run_is(
+    storage: EvalStorage, levers: dict[str, Any], said: str
+) -> None:
+    _run(storage, "run-narrow", TOYHOST_NARROW)
+    _run(storage, "stray", **{"width": TOYHOST_NARROW, **levers})
+    campaign = _added_by_an_earlier_version(storage, "run-narrow", "stray")
+    _join(storage, campaign, "run-narrow")
+    with pytest.raises(ValidationFailedError, match=said):
+        _join(storage, campaign, "stray")
 
 
 # --------------------------------------------------------------------------- runs that leave

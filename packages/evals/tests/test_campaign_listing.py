@@ -192,7 +192,10 @@ async def test_a_written_report_names_the_arm_declared_ahead_that_nothing_ran() 
         coordinates={TOYHOST_AXIS: SweepableValue.of(4096, display="4096")},
         named_at="2026-10-01T00:00:00+00:00",
     )
-    campaign = fixture.campaign.model_copy(update={"planned_arms": [awaited]})
+    measured = await run_blocking(
+        host.blocking_executor, lambda: assemble_campaign_bundle(host, fixture.campaign.id, TOYHOST_SCOPE).arms
+    )
+    campaign = fixture.campaign.model_copy(update={"arms": measured, "planned_arms": [awaited]})
     await run_blocking(host.blocking_executor, host.storage.save_campaign, campaign)
     (job,) = (await generate(fixture.host, campaign.id, TOYHOST_SCOPE)).jobs
     await settled(fixture.host, job.job_id)

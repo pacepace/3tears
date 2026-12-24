@@ -1345,7 +1345,7 @@ def _doc_laid_out(
     )
     # Read against the campaign as it stands, never as the bundle declared it.
     said = evidence_moved(moved[0], moved[1], campaign, bundle).line if moved is not None else ""
-    notices = {"moved": said, "awaited": awaited_arms_words(declared) or ""}
+    notices = {"moved": said, "awaited": awaited_arms_words(declared, bundle.readings.arm_labels()) or ""}
     return CampaignReport.model_validate(
         {
             **dict(page),

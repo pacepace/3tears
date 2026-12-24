@@ -6,8 +6,8 @@ cases of one arm, so every reading states each arm's (:class:`Depth`).
 
 **The common depth.** pass^k at depth ``k`` asks that ``k`` attempts at a case all pass, so two arms are compared at
 one ``k``: the fewest times any arm ran any case they all share (owner, 2026-10-24: compare at the minimum depth),
-over every shared case, so no shared case is left out for depth and a case some arm never ran is left out and counted
-(:func:`common_depth`). A deeper arm is read at that ``k`` over all its runs,
+over every shared case, so no shared case is left out for depth and a case some arm has no scored trial of is left out
+and counted (:func:`common_depth`). A deeper arm is read at that ``k`` over all its runs,
 ``C(c, k) / C(n, k)`` per case, the exact mean over every ``k``-subset of its attempts, so its extra runs tighten its
 own estimate with no model. A depth an arm never ran any case to is unmeasured for that arm, and said so. At depth 1 the
 comparison is of pass rates, not of reliability.
@@ -146,9 +146,9 @@ COMMON_DEPTH_ONE = (
 #: The common depth above 1.
 COMMON_DEPTH = "On {where}, pass^k is compared at depth {k}, the fewest runs any arm gave a shared case, over all runs."
 
-#: The cases some arm never ran, which the comparison leaves out: one, or a count.
-LEFT_OUT_ONE = "1 case some arm never ran is left out."
-LEFT_OUT = "{count} cases some arm never ran are left out."
+#: The cases some arm has no scored trial of, which the comparison leaves out: one, or a count.
+LEFT_OUT_ONE = "1 case that some arm has no scored trial of is left out."
+LEFT_OUT = "{count} cases that some arm has no scored trial of are left out."
 
 #: pass^k at the planned depth is unmeasured for the arms that ran no case that deep.
 UNMEASURED = "On {where}, pass^{k} is unmeasured for {arms}, which ran no case {times}."
@@ -299,7 +299,7 @@ class CommonDepth(NamedTuple):
     k: int | None
     #: The cases every arm ran, which the comparison counts.
     cases: frozenset[str]
-    #: Each arm's measured cases the comparison leaves out: some arm never ran them.
+    #: Each arm's measured cases the comparison leaves out: some arm has no scored trial of them.
     left_out: dict[str, int]
 
 

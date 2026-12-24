@@ -12,7 +12,8 @@ something to qualify adds a raiser and one row of :data:`CLASS_OF_KIND`, and ren
   by (``late:<criterion>``, ``judge_uncalibrated``, ``confound:<id>``, ``apparatus:<dimension>``, ``short_run:<run>``,
   ``unsettled:<aspect>``, ``latency``, ``unreported:<observation>``). How a stored input with no list is given one.
 - *Implied* (:func:`implied`): what the input holds implies (``judge_unstated``, ``judge_partly_uncalibrated``,
-  ``no_control``, ``nothing_declared``, ``point_estimate:<criterion>``, ``borderline:<criterion>``, ``best_of_n``).
+  ``no_control``, ``nothing_declared``, ``pass_check_unread:<aspect>``, ``point_estimate:<criterion>``,
+  ``borderline:<criterion>``, ``best_of_n``).
 - *Typed* (:func:`from_states`): every reading, contrast, pair and figure the input holds in a state other than
   counted, every arm whose identity is not one cell, and, where the builder holds the bundle, what only the bundle
   holds of an arm not being one cell (an arm read per answering model, an arm holding several cells of one rig), all
@@ -116,6 +117,7 @@ from threetears.evals.analysis.answer import (
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.cells import NextExperiment, split_arms
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
+from threetears.evals.analysis.bundle.trials import arms_short_of_a_check
 from threetears.evals.analysis.completeness import GateRule, gate_rule
 from threetears.evals.analysis.criteria import criterion_reads
 from threetears.evals.analysis.first_screen import first_screen
@@ -186,6 +188,8 @@ CLASS_OF_KIND: Final[Mapping[str, CaveatClass | None]] = MappingProxyType(
         "short_run": "B",  # default
         "no_control": "B",  # default
         "nothing_declared": "B",  # default
+        # Two arms' passes are not made of the same checks: one was never read on one of them.
+        "pass_check_unread": "B",
         "untimed": "B",  # default: the code page's "no ordered time"
         "claims_lost": "B",  # a claim criterion lost some cells: the reading rests on fewer than were run
         "claims_pending": "B",  # some cells' claim tallies wait on their stored grade: not yet known
@@ -266,6 +270,7 @@ _REMEDY_OF_KIND: Final[Mapping[str, Remedy]] = MappingProxyType(
         "short_run": "resume_or_rerun",
         "no_control": "name_control",
         "nothing_declared": "declare_criteria",
+        "pass_check_unread": "record_and_rerun",
         "untimed": "record_and_rerun",
         "claims_lost": "resume_or_rerun",
         "claims_pending": "resume_or_rerun",
@@ -766,13 +771,31 @@ def _cleared(
             )
 
 
+def _pass_checks_unread(report_input: ReportInput) -> Iterator[CaveatEntry]:
+    """A caveat per aspect where a check its declared pass is made of was read on no trial of some arm and on another
+    arm's (:func:`~threetears.evals.analysis.bundle.trials.arms_short_of_a_check`): a pass on the one says nothing of a
+    check that a pass on the other held. One no arm was read on is said where the page says what a pass is."""
+    asked = {aspect.id for aspect in asked_aspects(report_input)}
+    for aspect in report_input.aspects:
+        if short := arms_short_of_a_check(aspect_board(report_input, aspect.id)):
+            yield _entry(
+                report_input,
+                f"pass_check_unread:{aspect.id}",
+                "pass_check_unread",
+                "report" if not asked or aspect.id in asked else "scoped",
+                arms=[arm.id for arm in report_input.arms if arm.id in short],
+                readings=[f"{aspect.id}/{_PASSED}"],
+            )
+
+
 def implied(report_input: ReportInput, stated: Iterable[CaveatEntry] = ()) -> list[CaveatEntry]:
     """The caveats what the report input holds implies, beyond the ones it states.
 
     :param report_input: The report input.
     :param stated: The caveats it states (:func:`from_legacy`), which one implied caveat defers to.
-    :return: The judge's, then no control, nothing declared, each gate cleared on a point estimate, each gate cleared
-        on a borderline figure, then a pick among many; each once, in that order.
+    :return: The judge's, then no control, nothing declared, each aspect whose arms were not read on the same checks of
+        its declared pass, each gate cleared on a point estimate, each gate cleared on a borderline figure, then a pick
+        among many; each once, in that order.
     """
     found: list[CaveatEntry] = []
     unstated = unstated_judges(report_input)
@@ -795,6 +818,7 @@ def implied(report_input: ReportInput, stated: Iterable[CaveatEntry] = ()) -> li
     superiority = bool(asked_aspects(report_input)) and control_arm(report_input) is not None
     if not deciding and not margins and not report_input.floors and not superiority:
         found.append(_entry(report_input, "nothing_declared", "nothing_declared", "report"))
+    found += _pass_checks_unread(report_input)
     found += _cleared(report_input, "point_estimate", cleared_on_point_estimate)
     found += _cleared(report_input, "borderline", cleared_borderline)
     candidates = [arm.id for arm in report_input.arms if arm.role == "challenger"]
@@ -1190,14 +1214,25 @@ def from_states(report_input: ReportInput, bundle: CampaignBundle | None = None)
 _BAR_CLAIMS: Final = frozenset({"met", "missed"})
 
 
-def _lost_arms(report_input: ReportInput, aspect_id: str | None) -> set[str]:
-    """The arms that lost trials on an aspect (None: an input that holds none, on its one scoreboard): each whose
-    scoreboard row there counts a trial lost to the test setup, and each a run came up short for
+#: The claims a trial its aspect's declared pass checks were never read on (``pass_unread``) is lost to: the pass's
+#: own. Every other reading counts it as measured.
+_READS_THE_PASS: Final = frozenset({_PASSED, FRONTIER_RANKING_MEASURE})
+
+
+def _lost_to(row: ScoreboardRow, measure: str) -> int:
+    """How many of an arm's trials a claim on ``measure`` lost."""
+    unread = 0 if measure in _READS_THE_PASS else row.lost.get("pass_unread", 0)
+    return sum(row.lost.values()) - unread
+
+
+def _lost_arms(report_input: ReportInput, aspect_id: str | None, measure: str) -> set[str]:
+    """The arms a claim on ``measure`` lost trials of, on an aspect (None: an input that holds none, on its one
+    scoreboard): each whose scoreboard row there counts one lost to it (:func:`_lost_to`), and each a run came up short for
     (``caveats.short_runs``: cells that never started are in no row's lost count, and are lost all the same). A short
     run names no aspect, so it counts on every aspect its arm has a row on; one that names no arm counts for every
     arm."""
     board = aspect_board(report_input, aspect_id)
-    lost = {arm for arm, row in board.items() if sum(row.lost.values()) > 0}
+    lost = {arm for arm, row in board.items() if _lost_to(row, measure) > 0}
     for short in report_input.caveats.short_runs:
         lost |= set(board) if short.arm is None else {short.arm} & set(board)
     return lost
@@ -1237,7 +1272,7 @@ def _could_flip(
     measure: str,
     arm: str,
     control: str | None,
-    uncounted: Collection[str] = (),
+    losing: Collection[str],
     *,
     rate: tuple[int, int, float] | None = None,
 ) -> bool:
@@ -1254,7 +1289,7 @@ def _could_flip(
     :param measure: The claim's measure, by key.
     :param arm: The arm the claim is about.
     :param control: The arm it is read against; None for a claim about one arm alone.
-    :param uncounted: The arms that lost trials no row counts.
+    :param losing: The arms the claim lost trials of (:func:`_lost_arms`).
     :param rate: For a bar on a rate, what the arm held, the observations counted and the line as a share.
     :return: True where the lost trials could change the claim's side.
     """
@@ -1263,11 +1298,11 @@ def _could_flip(
         row = board.get(key)
         if row is None or row.ran is None:
             return None
-        return row.passed, row.ran, sum(row.lost.values())
+        return row.passed, row.ran, _lost_to(row, measure)
 
     named = [key for key in (arm, control) if key is not None]
     held = [counts(key) for key in named]
-    if any(found is None for found in held) or any(key in uncounted for key in named):
+    if any(found is None or (key in losing and not found[2]) for key, found in zip(named, held, strict=True)):
         return True
     known = [found for found in held if found is not None]
     (passed, ran, lost), theirs = known[0], known[1] if len(known) > 1 else None
@@ -1290,13 +1325,15 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     lost trials or against one that did), and a comparison of pass^k. Each of those on the aspect is named in the
     caveat's readings, with the arms that lost; a verdict that claims nothing (unclear, not separated, untested) is
     not, since no lost trial could overturn it. The reason is ``trials_lost``, so it ranks with the evidence that is
-    not whole and its remedy is the rig's repair.
+    not whole and its remedy is the rig's repair. A trial none of its aspect's declared pass checks was read on is
+    lost to the pass rate and pass^k alone (:func:`_lost_to`).
 
     **It leads only where the lost trials could change a claim** (:func:`_could_flip`): one cell lost of nine
     hundred changes no claim's side, and a caveat that led every such page would be read past on the page where a
     third of an arm's trials were lost. A bar on a rate is read on its own counts, so forty trials lost of nine
-    hundred lead where the bar is 90% and the arm held 800 of the 860 left: all failed, it is at 88.9%. Where no claim could change, the caveat reaches the method only, a note
-    that trials were lost and which readings read past them; the count is the scoreboard's.
+    hundred lead where the bar is 90% and the arm held 800 of the 860 left: all failed, it is at 88.9%. Where no
+    claim could change, the caveat reaches the method only, a note that trials were lost and which readings read
+    past them; the count is the scoreboard's.
 
     :param report_input: The report input.
     :return: The caveats, in the aspects' order.
@@ -1307,31 +1344,29 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     places: list[Aspect | None] = list(report_input.aspects) or [None]
     for aspect in places:
         here = aspect.id if aspect is not None else None
-        lost = _lost_arms(report_input, here)
-        if not lost:
+        # Every lost trial is lost to the pass, whatever lost it.
+        if not _lost_arms(report_input, here, _PASSED):
             continue
         board = aspect_board(report_input, here)
-        uncounted = {arm for arm in lost if not sum(board[arm].lost.values())}
         touched: dict[str, set[str]] = {}
         flips = False
         for bar in report_input.bars:
+            lost = _lost_arms(report_input, here, bar.measure)
             if (aspect is None or bar.aspect == here) and bar.arm in lost and bar.status in _BAR_CLAIMS:
                 touched.setdefault(bar.measure, set()).add(bar.arm)
-                flips = flips or _could_flip(
-                    board, bar.measure, bar.arm, None, uncounted, rate=_bar_rate(report_input, bar)
-                )
+                flips = flips or _could_flip(board, bar.measure, bar.arm, None, lost, rate=_bar_rate(report_input, bar))
         for contrast in report_input.contrasts:
             if (contrast.aspect or lead) != (here or lead) or contrast.verdict not in _CLAIMS:
                 continue
+            lost = _lost_arms(report_input, here, contrast.measure)
             if sides := {contrast.arm, contrast.control} & lost:
                 touched.setdefault(contrast.measure, set()).update(side for side in sides if side is not None)
-                flips = flips or _could_flip(board, contrast.measure, contrast.arm, contrast.control, uncounted)
+                flips = flips or _could_flip(board, contrast.measure, contrast.arm, contrast.control, lost)
         for compared in (aspect.pass_k if aspect is not None else None) or ():
+            lost = _lost_arms(report_input, here, FRONTIER_RANKING_MEASURE)
             if measured := lost - set(compared.unmeasured_for):
                 touched.setdefault(FRONTIER_RANKING_MEASURE, set()).update(measured)
-                flips = flips or any(
-                    _could_flip(board, FRONTIER_RANKING_MEASURE, arm, None, uncounted) for arm in measured
-                )
+                flips = flips or any(_could_flip(board, FRONTIER_RANKING_MEASURE, arm, None, lost) for arm in measured)
         if not touched:
             continue
         arms = set().union(*touched.values())

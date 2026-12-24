@@ -772,6 +772,7 @@ class _Builder:
                 every_check=EveryCheck(passed=held.passed, usable=held.usable)
                 if (held := row.held_every_check) is not None and row.variant_key not in split
                 else None,
+                unread_pass_checks=row.unread_pass_checks,
                 # The typed fact a reader withholds the row's counts by: never the counts' absence, which an input
                 # that never stated them shares.
                 state=_split_state(split[row.variant_key]) if row.variant_key in split else None,

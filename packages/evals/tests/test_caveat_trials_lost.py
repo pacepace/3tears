@@ -256,3 +256,4 @@ def test_a_bar_on_a_score_has_no_count_to_bound_it_and_is_read_by_the_share() ->
     """A 1-to-5 score's lost trials have no best and worst outcome a count gives: under one in twenty, a note."""
     (caveat,) = _raised(_changed("r5", _bar(_SCORE, 4.4)))
     assert (caveat.reach, caveat.readings) == ("method", [f"{_ASPECT}/{_SCORE}"])
+

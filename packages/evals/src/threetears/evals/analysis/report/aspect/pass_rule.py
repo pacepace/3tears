@@ -10,7 +10,12 @@ from threetears.evals.analysis.bundle.trials import declared_pass_checks
 from threetears.evals.analysis.cells import split_arms
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.model import DisclosureBlock
-from threetears.evals.analysis.report.parts.appendix_words import PASS_RULE_HEADER, every_check_said, pass_said
+from threetears.evals.analysis.report.parts.appendix_words import (
+    PASS_RULE_HEADER,
+    PassGap,
+    every_check_said,
+    pass_said,
+)
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import judged_name, measure_name_of
 from threetears.evals.kernel.metrics import MATCH_MEASURE, RUBRIC_FAMILY, goal_check_of
@@ -22,7 +27,8 @@ __all__ = ["pass_rule_blocks"]
 def pass_rule_blocks(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], *, forms: PageForms
 ) -> list[DisclosureBlock]:
-    """What a trial passes on, what was graded beside it, and each arm's count with every check held.
+    """What a trial passes on, what of it was never read, what was graded beside it, and each arm's count with every
+    check held.
 
     :param bundle: The aspect's evidence.
     :param arm: What the page calls an arm, by its variant key.
@@ -42,6 +48,7 @@ def pass_rule_blocks(
     }
     judged = [measure for measure in bundle.judged_measures if measure.family == RUBRIC_FAMILY]
     capability = [measure for measure in judged if measure.axis == "capability"]
+    judged_names = {measure.name for measure in capability}
     held = [name for name in code if standard.holds(name)]
 
     # A judged dimension answered yes or no is read as a share (`ratio`); one scored 1 to 5, as a mean.
@@ -64,6 +71,17 @@ def pass_rule_blocks(
         ],
         boundary=[dimension(one.name) for one in judged if one.axis == "boundary"],
         guardrails=[named(name) for name in code if name not in held and code[name].guardrail],
+        gaps=[
+            PassGap(
+                arm=arm(board.variant_key),
+                unread=forms.count(unread).text if (unread := board.lost.get("pass_unread", 0)) else "",
+                ran=forms.count(board.ran).text,
+                checks=tuple(
+                    dimension(name) if name in judged_names else named(name) for name in board.unread_pass_checks
+                ),
+            )
+            for board in bundle.scoreboard
+        ],
     )
     apart = split_arms(bundle.cells)
     counts = [

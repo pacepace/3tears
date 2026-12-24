@@ -532,7 +532,9 @@ exploratory one takes none of them.
 2. `run_launch` the arms;
 3. `campaign_runs_add` each run to its aspect (by its template, or the `aspect` you name; `campaign_runs_remove`
    takes one out, and its results stay). Each run joins the arm at its levels, and the arm's first run fixes its
-   stack ([the flow, worked through](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)).
+   stack. Upgrade every process that adds runs before declaring arms ahead: an older one adds a run to its aspect and
+   to no arm, the page says so, and adding the run again puts it on its arm
+   ([the flow, worked through](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)).
 
 A campaign that declared no control can still name one from a member run (`campaign_update` with
 `control_from_run_id`), once; named after an aspect's first result, it is reported as set after its readings were
