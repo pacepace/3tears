@@ -5,23 +5,19 @@ mean, so a verdict, a gate, a floor, a margin or a stopping rule read on it woul
 
 - **Only the readers named here import it**, anywhere in the package, however the import is written and wherever it
   sits; a module that starts to is red until someone says it decides nothing.
-- **No file that decides is, or imports, luck or one of those readers**, so no decision reaches luck through one. The
-  figure's own error rate is certified (``stats_certificate.py``, ``luck.*``), which makes it a file the certificate is
-  counted on (``FOR_A_READER``) and not one that decides (``DECIDES``).
+- **No module that decides is, or imports, luck or one of those readers**, so no decision reaches luck through one.
 """
 
 from __future__ import annotations
 
 import ast
+import re
 from pathlib import Path
 
 import pytest
 
-from packages.evals.tests.stats_certificate import DECIDES, imported_files
-
 _SRC = Path(__file__).resolve().parents[1] / "src"
 _LUCK = "threetears.evals.analysis.luck"
-_ANALYSIS = "packages/evals/src/threetears/evals/analysis/"
 
 #: The modules that read luck, each with what it does with it.
 _READERS = {
@@ -35,18 +31,69 @@ _READERS = {
 }
 
 
-def _reads_luck(source: str, package: str) -> bool:
-    """Whether a module's source imports the luck module, at any depth, absolutely or relative to ``package``."""
+#: The modules that compute a reading a decision is made on. One split out of these, or that comes to decide, goes here.
+_DECIDES = (
+    # every reading's arithmetic, the bets and the intervals
+    "analysis/stats.py",
+    "analysis/significance.py",
+    "analysis/permutation.py",
+    "kernel/seeded_draw.py",
+    # which readings a family is made of, over which cells and trials, in which committed order
+    "analysis/bundle/comparisons.py",
+    "analysis/bundle/measures.py",
+    "analysis/bundle/design.py",
+    "analysis/bundle/cell_reads.py",
+    "analysis/bundle/trials.py",
+    "analysis/cells.py",
+    "schema/hashing.py",
+    # which measures a question's family holds (family_measure)
+    "kernel/declaration.py",
+    # which runs the bet reads as one comparison (QUICK_PATH_KINDS)
+    "kernel/candidate_kind.py",
+    # which results count, and what a cell's figure is
+    "kernel/result_condition.py",
+    "kernel/metrics.py",
+    "kernel/scoring.py",
+    "kernel/claims/readings.py",
+    "kernel/unit_rubric.py",
+    "analysis/reporting.py",
+    "analysis/confusion.py",
+    # a claim read's draw, interval and lean test
+    "analysis/claim_read.py",
+    # the strata it draws over and the most claims it takes of one cell (STRATA_OF, CLAIMS_PER_CELL)
+    "schema/claim_read.py",
+    # the digest of a cell's evidence, which seeds its draw (claim_evidence_digest)
+    "kernel/claims/grading.py",
+)
+
+#: A module named in a string: a lazy export's table, or ``import_module("threetears...")``.
+_NAMED = re.compile(r"threetears(?:\.\w+)+")
+
+
+def _imports(source: str, package: str) -> set[str]:
+    """Every module a module's source imports, at any depth, absolutely or relative to ``package``: each ``from x import
+    y`` as both ``x`` and ``x.y``, since ``y`` may be a module."""
+    found: set[str] = set()
     for node in ast.walk(ast.parse(source)):
-        if isinstance(node, ast.Import) and any(name.name == _LUCK for name in node.names):
-            return True
+        if isinstance(node, ast.Import):
+            found.update(name.name for name in node.names)
         if isinstance(node, ast.ImportFrom):
             parts = package.split(".")
             base = ".".join(parts[: len(parts) - node.level + 1]) if node.level else ""
             module = ".".join(part for part in (base, node.module) if part)
-            if module == _LUCK or any(f"{module}.{name.name}" == _LUCK for name in node.names):
-                return True
-    return False
+            found.update((module, *(f"{module}.{name.name}" for name in node.names)))
+    return found
+
+
+def _reads_luck(source: str, package: str) -> bool:
+    """Whether a module's source imports the luck module."""
+    return _LUCK in _imports(source, package)
+
+
+def _names(source: str) -> set[str]:
+    """Every module of the framework a source names in a string of its own."""
+    strings = (node.value for node in ast.walk(ast.parse(source)) if isinstance(node, ast.Constant))
+    return {value for value in strings if isinstance(value, str) and _NAMED.fullmatch(value)}
 
 
 def test_only_the_named_readers_import_luck() -> None:
@@ -59,9 +106,16 @@ def test_only_the_named_readers_import_luck() -> None:
 
 
 def test_no_file_that_decides_is_or_imports_a_reader_of_luck() -> None:
-    reached = set(imported_files(DECIDES)) | set(DECIDES)
-    assert _ANALYSIS + "stats.py" in reached, "the files that decide are not found, so this checks nothing"
-    assert not reached & {_ANALYSIS + "luck.py", *(f"packages/evals/src/{reader}" for reader in _READERS)}
+    kept_apart = {_LUCK, *(reader.removesuffix(".py").replace("/", ".") for reader in _READERS)}
+    reached: set[str] = set()
+    for path in _DECIDES:
+        module = "threetears.evals." + path.removesuffix(".py").replace("/", ".")
+        source = (_SRC / "threetears" / "evals" / path).read_text(encoding="utf-8")
+        imports = _imports(source, module.rpartition(".")[0])
+        reads = ({module} | imports | _names(source)) & kept_apart
+        assert not reads, f"{path} decides, and reads luck through {sorted(reads)}"
+        reached |= imports
+    assert "threetears.evals.analysis.stats" in reached, "no import is found, so this checks nothing"
 
 
 @pytest.mark.parametrize(

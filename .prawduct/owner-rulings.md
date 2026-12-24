@@ -1453,7 +1453,10 @@ and "shown worse" promise that the gap is more than luck on the cases tested, an
 failure never tested; "safe to switch" claims keep the stricter test; (2) "maybe better" and "maybe worse" read "no clear
 difference" where the luck figure is over 10%, with the figure still beside them; (3) the pages sent merge as they are;
 (4) develop merges into the wave before its last checks. Item 4 of the plan (certify, run the suite, merge, push) is
-approved except the certification, which stays only if the session finds it useful. Housekeeping is approved too: a
+approved except the certification, which stays only if the session finds it useful. The session's finding,
+told to the owner the same day: not useful as a gate (62 runs since 2026-11-22, about 27 hours, no claim failed), so the
+committed certificate, its staleness rule and the tag check are removed and the simulations run by choice. That ends the
+2026-12-23 ruling that a tag is held to the deciding files. Housekeeping is approved too: a
 backlog item for the flaky `test_delta_fold.py` test, and deleting the merged remote branches. Not covered: a merge into
 develop or main, a tag, or a paid run.
 

@@ -5,7 +5,7 @@ statistics functions, :func:`~threetears.evals.analysis.stats.bounded_separation
 :func:`~threetears.evals.analysis.stats.bounded_difference_interval`, over the committed order
 :func:`~threetears.evals.analysis.bundle.trials.committed_order`, with no ``Eval.run``).
 
-The restatement is what the statistics certificate counts its newcomers on (``stats_certificate.py``): it is fast enough
+The restatement is what the statistics certification counts its newcomers on (``stats_certificate.py``): it is fast enough
 to read tens of thousands of them. It is held to the product read for read (:func:`same_reads`): the certification runs
 a few hundred newcomers through both and every reading's p and decision must agree, so a count on the restatement is the
 product's count.

@@ -30,9 +30,9 @@ depends on a declared count, and the quick path continues one comparison by runn
 - the rung 3 comparison prints the one sentence that says so, and reads cost by its t test, once.
 
 The claims those simulations hold over many newcomers (continued, at most α; re-run whole, above it; watched and
-drained, at most α; watched and cut, reported) are the statistics certificate's (``stats_certificate.py``), and
-``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says how to
-re-certify.
+drained, at most α; watched and cut, reported) are the statistics certification's (``stats_certificate.py``),
+and ``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says when to run
+the simulations.
 """
 
 from __future__ import annotations
@@ -1327,7 +1327,7 @@ async def test_a_few_newcomers_under_the_null_read_through_the_product_as_restat
     from the reading), through ``Eval.run``: run again into one store, so the quick path continues its comparison, or
     each run into a store of its own, so every case runs again. Each reads, read for read, as the restatement over the
     bet alone reads the same answers (``null_newcomers.same_reads``). The counts the claims are held on (continued: at
-    most α; re-run whole: above it) are the certificate's (``stats_certificate.py``), read on that restatement."""
+    most α; re-run whole: above it) are the certification's (``stats_certificate.py``), read on that restatement."""
     for index in range(3):
         tag = f"smoke-{'continued' if continued else 'rerun'}-{index}"
         product = await rereadable_product(tag, continued=continued)
@@ -1343,7 +1343,7 @@ async def test_a_few_watched_comparisons_of_arms_alike_and_apart_in_speed_read_t
     bet over the longest complete prefix of the committed order (inside ``null_newcomers.watched``), the product
     separating at most one of each few, which at a rate of α happens with probability above 0.99; and, where every
     interrupt drained, no cell drew twice and the product separated only where the bet over its whole committed path
-    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certificate's horizon claim."""
+    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's horizon claim."""
     for how in (
         {"latency": "alike-slow-wrong", "stop": "lead", "k": 3},
         {"latency": "b-slower-4x", "stop": "blind", "k": 1, "launches": 2},

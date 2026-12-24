@@ -43,6 +43,7 @@ from typing import Literal, get_args
 
 from threetears.evals.analysis.report.model import Verdict
 from threetears.evals.kernel.campaign import CodeSince
+from threetears.evals.kernel.text_block import one_line
 
 #: An outcome a gate can fail on; see the module docstring.
 GateToken = Literal[
@@ -176,7 +177,7 @@ class GateResult:
         """
         lines = [self._outcome_line()]
         if self.code_since is not None and not self.code_changed:
-            lines.append(f"  not known: {self.code_since.said}")
+            lines.append(f"  not known: {one_line(self.code_since.said)}")
         lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
         lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
         return "\n".join(lines)

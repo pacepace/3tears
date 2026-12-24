@@ -252,11 +252,6 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      # What is published carries evals statistics certified on the files they are counted over, the
-      # files the unit suite holds the certificate to (docs/testing.md).
-      - name: The statistics certificate is of this commit's counted files
-        run: python3 scripts/check-stats-certificate.py "$GITHUB_SHA"
-
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           enable-cache: false

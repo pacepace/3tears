@@ -1,6 +1,7 @@
 """The certification command (``packages/evals/scripts/certify_stats.py``) sends every shard to the pool, says what it
-does as it goes, and never hangs silently: a stall writes every thread's stack, names its phase and exits; a subprocess
-past its limit is stopped and named; a signal stops it with its last line written.
+does as it goes, prints each claim's count and whether it holds, and exits 1 if one does not. A shard that failed or gave
+no count is never read as a pass. It never hangs silently: a stall writes every thread's stack, names its phase and
+exits; a subprocess past its limit is stopped and named; a signal stops it with its last line written.
 
 Each test runs the command against a stub of ``testament`` (a small script that plays the pool's run, status and
 metrics), never the pool itself, and a stub of the ``--local`` worker.
@@ -8,10 +9,9 @@ metrics), never the pool itself, and a stub of the ``--local`` worker.
 
 from __future__ import annotations
 
-import hashlib
 import json
-import re
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -28,13 +28,12 @@ from packages.evals.tests import stats_certificate as cert
 from packages.evals.tests.script_loader import load_script
 from packages.evals.tests.test_certified_simulations import PARAMS
 
-#: Plays ``testament`` from a JSON plan: ``run`` counts itself, writes the texts of ``edit_before`` to their files (an
-#: edit made while the tree ships), then the plan's stderr lines (``stderr_every`` apart), then the texts of
-#: ``edit_after`` (an edit made once the request is accepted), records the key file it saw and its arguments, sleeps,
-#: then prints the envelope; ``status`` reports the request as the plan's
+#: Plays ``testament`` from a JSON plan: ``run`` counts itself, records the key file it saw and its arguments, writes the
+#: plan's stderr lines (``stderr_every`` apart), sleeps, then prints the envelope; ``status`` reports the request as the plan's
 #: ``status`` says: ``advance`` (a test further each call), ``queued`` (waiting behind others, nothing running),
 #: ``stuck`` (a batch running, nothing finishing), ``gone`` (not listed) or ``silent`` (the coordinator not answering);
-#: ``metrics`` answers every name whose bucket and field the plan lists, after an optional sleep.
+#: ``metrics`` answers every name whose bucket and field the plan lists, after an optional sleep: 1 for ``n`` and
+#: ``held``, else 0, or what the plan's ``counts`` says of the field.
 _STUB = r"""
 import json, sys, time
 from pathlib import Path
@@ -45,13 +44,9 @@ if command == "run":
     Path(plan["seen"]).write_text(json.dumps({"args": args, "key": Path(plan["key_file"]).read_text().strip()}))
     with Path(plan["runs"]).open("a") as runs:
         runs.write("run\n")
-    for path, text in plan.get("edit_before", {}).items():
-        Path(path).write_text(text)
     for line in plan.get("stderr", []):
         print(line, file=sys.stderr, flush=True)
         time.sleep(plan.get("stderr_every", 0))
-    for path, text in plan.get("edit_after", {}).items():
-        Path(path).write_text(text)
     time.sleep(plan.get("run_sleep", 0))
     print(json.dumps(plan["envelope"]), flush=True)
 elif command == "status":
@@ -73,8 +68,9 @@ elif command == "metrics":
     name = args[args.index("--name") + 1]
     suffix = name.split("_", 2)[2]
     items = plan["metrics"].get(suffix, [])
-    value = lambda item: 1 if suffix.split("_", 1)[1] in ("n", "held") else 0
-    series = [{"item_id": item, "days": [{"last": value(item)}]} for item in items]
+    field = suffix.split("_", 1)[1]
+    value = plan.get("counts", {}).get(field, 1 if field in ("n", "held") else 0)
+    series = [{"item_id": item, "days": [{"last": value}]} for item in items]
     print(json.dumps({"ok": True, "result": {"series": series}}))
 """
 
@@ -84,16 +80,6 @@ _REQUEST = "6d260b0aba9648f68a0eb6789dee8ba4"
 @pytest.fixture(scope="module")
 def command() -> ModuleType:
     return load_script("certify_stats.py")
-
-
-@pytest.fixture(autouse=True)
-def source(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    """A closure of one file, which a test may edit while the certification runs. The real one is some 500 files, which
-    each run digests three times (``test_stats_certificate.py`` holds what it reaches)."""
-    held = tmp_path / "reading.py"
-    held.write_text("ALPHA = 0.05\n")
-    monkeypatch.setattr(cert, "current_files", lambda: {"reading.py": hashlib.sha256(held.read_bytes()).hexdigest()})
-    return held
 
 
 def _every_metric(command: ModuleType) -> dict[str, list[str]]:
@@ -138,8 +124,16 @@ def _run(command: ModuleType, tmp_path: Path, argv: list[str], **kwargs: Any) ->
     stops: list[int] = []
     log_path = tmp_path / "log.txt"
     with log_path.open("w+") as log:
-        code = command.main(["--out", str(tmp_path / "certificate.json"), *argv], log=log, stop=stops.append, **kwargs)
+        code = command.main(argv, log=log, stop=stops.append, **kwargs)
     return code, log_path.read_text(), stops
+
+
+def _judged(log: str) -> list[str]:
+    """The claims the command printed a verdict of, in the order printed."""
+    return re.findall(r"^(?:holds|FAILS)  (\S+): \d+/\d+ \(95% ", log, re.MULTILINE)
+
+
+_EVERY_CLAIM = [claim.id for claim in cert.CLAIMS]
 
 
 def test_every_shard_is_a_pool_shard() -> None:
@@ -171,16 +165,14 @@ def test_the_default_run_sends_every_shard_to_the_pool_and_runs_none_here(comman
     assert seen["key"] != "deadbeef0000" and len(seen["key"]) == 12
     assert "replacing the key file an earlier run left behind (deadbeef0000)" in log
     assert not key_file.exists()
-    written = json.loads((tmp_path / "certificate.json").read_text())
-    assert written["pool_request"] == _REQUEST
-    assert [claim["id"] for claim in written["claims"]] == [claim.id for claim in cert.CLAIMS]
-    assert code in (0, 1) and not stops, log
+    assert _judged(log) == _EVERY_CLAIM
+    assert code == (1 if "FAILS  " in log else 0) and not stops, log
     assert "local:" not in log
 
 
 def test_the_run_says_what_it_does_as_it_goes(command: ModuleType, tmp_path: Path) -> None:
     """A start line naming the pid and how to dump its stacks; the request's id as soon as testament accepts it;
-    where the request stands while it waits; the metrics read back; each phase's end; and the certificate's line."""
+    where the request stands while it waits; the metrics read back; each phase's end; and how many claims hold."""
     testament, key_file = _stub(tmp_path, metrics=_every_metric(command), run_sleep=1.0)
     code, log, _ = _run(
         command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file, pool_options={"every_s": 0.2}
@@ -198,7 +190,7 @@ def test_the_run_says_what_it_does_as_it_goes(command: ModuleType, tmp_path: Pat
         "metrics read-back: started",
         f"metrics: asked {len(command.wanted('k'))} metrics; {len(cert.SHARDS)} of {len(cert.SHARDS)} shards have",
         "metrics read-back: done in ",
-        "certificate ",
+        f" of {len(cert.CLAIMS)} claims hold, counted in ",
     ]
     at = 0
     for expected in in_order:
@@ -256,7 +248,7 @@ def test_a_shard_that_errored_or_timed_out_and_passed_on_its_retry_counts_and_is
     code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
     assert f"pool: request {_REQUEST} passed" in log, log
     assert "pool: shard-x passed on its retry" in log, log
-    assert code in (0, 1) and (tmp_path / "certificate.json").exists()
+    assert code in (0, 1) and _judged(log) == _EVERY_CLAIM
 
 
 def test_a_shard_killed_at_its_memory_cap_that_passed_on_its_retry_counts_and_is_named(
@@ -284,7 +276,7 @@ def test_a_shard_that_failed_and_passed_on_its_retry_certifies_nothing(
     command: ModuleType, tmp_path: Path, message: str
 ) -> None:
     """A shard's failure is a broken claim, and a race that broke it once need not break it again: the pool calls the
-    run passed, and the certification refuses it, naming the shard and what it said first, and writes nothing."""
+    run passed, and the certification refuses it, naming the shard and what it said first, and judges no claim."""
     testament, key_file = _stub(
         tmp_path, metrics=_every_metric(command), envelope=_passed_on_its_retry("failed", message)
     )
@@ -292,7 +284,7 @@ def test_a_shard_that_failed_and_passed_on_its_retry_certifies_nothing(
     assert code == command.FAILED, log
     assert "certification failed after " in log and "failed, and passed only when tried again" in log, log
     assert "shard-x" in log and all(line in log for line in message.splitlines()), log
-    assert not (tmp_path / "certificate.json").exists()
+    assert not _judged(log)
 
 
 def test_a_shard_that_failed_before_the_connection_dropped_is_not_sent_again(
@@ -320,50 +312,57 @@ def test_a_shard_that_failed_before_the_connection_dropped_is_not_sent_again(
     assert (tmp_path / "runs.txt").read_text().splitlines() == ["run"], log
 
 
-def test_the_certificate_names_the_files_as_they_were_sent(command: ModuleType, tmp_path: Path, source: Path) -> None:
-    sent = cert.current_files()
-    testament, key_file = _stub(tmp_path, metrics=_every_metric(command))
-    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
-    written = json.loads((tmp_path / "certificate.json").read_text())
-    assert code in (0, 1), log
-    assert written["files"] == sent and written["digest"] == cert.sources_digest(sent)
+def _counted(command: ModuleType, counts: dict[str, int]) -> dict[str, Any]:
+    """A stub's plan for the ``small-cover`` job, each of whose shards counts ``counts``."""
+    shards, _ = cert.chosen(["small-cover"])
+    bucket = cert.metric_bucket(shards[0])
+    items = [command.item_id(shard.id) for shard in shards]
+    return {"metrics": {f"{bucket}_{field}": items for field in counts}, "counts": counts, "items": len(shards)}
 
 
-def test_an_edit_made_during_the_run_is_never_certified(command: ModuleType, tmp_path: Path, source: Path) -> None:
-    """The pool counted the code as it was sent; a file edited since is code no shard ran, so the certification
-    refuses, names it and writes nothing."""
-    testament, key_file = _stub(
-        tmp_path, metrics=_every_metric(command), edit_after={str(source): "ALPHA = 0.5\n"}, run_sleep=0.5
+@pytest.mark.parametrize(
+    ("missed", "code", "marks"),
+    [
+        pytest.param(20, 0, ["holds", "holds", "holds"], id="every-claim-holds"),
+        pytest.param(200, 1, ["FAILS", "holds", "holds"], id="one-does-not"),
+    ],
+)
+def test_it_prints_each_claim_s_count_and_bounds_and_exits_1_if_one_does_not_hold(
+    command: ModuleType, tmp_path: Path, missed: int, code: int, marks: list[str]
+) -> None:
+    """Four shards of a thousand newcomers, ``missed`` of each outside the interval and none beyond either end."""
+    plan = _counted(command, {"n": 1000, "hits": missed, "low": 0, "high": 0})
+    testament, key_file = _stub(tmp_path, **plan)
+    ended, log, _ = _run(
+        command, tmp_path, ["--jobs", "small-cover"], testament=testament, worker=_NEVER_HERE, key_file=key_file
     )
-    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
-    assert code == command.FAILED, log
-    assert "reading.py" in log.splitlines()[-1] and "certify again" in log, log
-    assert not (tmp_path / "certificate.json").exists()
+    _, claims = cert.chosen(["small-cover"])
+    line = r"^(holds|FAILS)  (\S+): (\d+)/(\d+) \(95% (\S+) to (\S+); (\S+) (\S+)\)$"
+    said = re.findall(line, log, re.MULTILINE)
+    assert [(mark, claim) for mark, claim, *_ in said] == [
+        (mark, claim.id) for mark, claim in zip(marks, claims, strict=True)
+    ], log
+    bounds = cert.judge(claims[0], 4 * missed, 4000).bounds
+    assert said[0][2:] == (str(4 * missed), "4000", f"{bounds[0]:.4f}", f"{bounds[1]:.4f}", "at_most", "0.1")
+    assert (claims[0].says in log) == (code == 1), "a claim that fails is printed in words, one that holds is not"
+    assert f"{marks.count('holds')} of 3 claims hold, counted in " in log.splitlines()[-1]
+    assert ended == code
 
 
-def test_an_edit_made_while_the_tree_ships_stops_the_run_at_once(
-    command: ModuleType, tmp_path: Path, source: Path
-) -> None:
-    """Between the digest and the request's acceptance the tree ships, and an edit then may or may not have gone: the
-    run is stopped once accepted, not after its hours."""
-    testament, key_file = _stub(tmp_path, edit_before={str(source): "ALPHA = 0.5\n"}, run_sleep=120)
-    started = time.monotonic()
-    code, log, _ = _run(command, tmp_path, [], testament=testament, worker=_NEVER_HERE, key_file=key_file)
-    assert code == command.FAILED and "reading.py" in log, log
-    assert time.monotonic() - started < 60 and not key_file.exists()
-
-
-def test_an_edit_made_during_a_local_run_is_never_certified(
-    command: ModuleType, tmp_path: Path, source: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(cert, "SHARDS", cert.SHARDS[:1])
-    edits = (sys.executable, "-c", f"open({str(source)!r}, 'w').write('ALPHA = 0.5'); print('{{\"n\": 1}}')")
+def test_a_shard_that_fails_on_this_machine_judges_nothing(command: ModuleType, tmp_path: Path) -> None:
     testament, key_file = _stub(tmp_path)
+    counts = json.dumps(dict.fromkeys(cert.FIELDS, 1))
+    fails = (sys.executable, "-c", f"import sys; print({counts!r}); sys.exit(1)")
     code, log, _ = _run(
-        command, tmp_path, ["--local", "--workers", "1"], testament=testament, worker=edits, key_file=key_file
+        command,
+        tmp_path,
+        ["--local", "--workers", "1", "--jobs", "small-cover"],
+        testament=testament,
+        worker=fails,
+        key_file=key_file,
     )
-    assert code == command.FAILED and "reading.py" in log, log
-    assert not (tmp_path / "certificate.json").exists()
+    assert code == command.FAILED and "failed (exit 1)" in log, log
+    assert not _judged(log)
 
 
 def test_the_watchdog_fires_on_a_pool_request_that_blocks(command: ModuleType, tmp_path: Path) -> None:
@@ -676,7 +675,7 @@ def test_sigusr1_at_once_dumps_the_stacks_and_the_run_goes_on(command: ModuleTyp
     thread's stack and the command carries on (here to its help, and exit 0)."""
     process = subprocess.Popen(
         [sys.executable, str(command.__file__), "--help"],
-        cwd=cert.ROOT,
+        cwd=command.ROOT,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
         text=True,
@@ -753,11 +752,9 @@ def test_the_jobs_named_choose_their_shards_and_exactly_the_claims_those_count()
         cert.chosen(["engine", "small-cover"])
 
 
-def test_a_check_of_some_jobs_sends_only_their_shards_and_writes_no_certificate(
-    command: ModuleType, tmp_path: Path
-) -> None:
-    """``--jobs`` names each chosen shard to the pool by its test's id, reads only those shards' counts back, judges
-    the claims they count, and leaves the certificate alone: it holds every claim counted on one tree."""
+def test_a_check_of_some_jobs_sends_only_their_shards(command: ModuleType, tmp_path: Path) -> None:
+    """``--jobs`` names each chosen shard to the pool by its test's id, reads only those shards' counts back, and
+    judges only the claims they count."""
     shards, claims = cert.chosen(_JOBS)
     answers: dict[str, list[str]] = {}
     for name, (_, shard_ids) in command.wanted("k", shards).items():
@@ -777,12 +774,9 @@ def test_a_check_of_some_jobs_sends_only_their_shards_and_writes_no_certificate(
     sent = json.loads((tmp_path / "seen.json").read_text())["args"]
     assert sent[sent.index("--") + 1 :] == [*(command.item_id(shard.id) for shard in shards), "-q"]
     assert command.SHARD_FILE not in sent
-    assert not (tmp_path / "certificate.json").exists()
     assert f"{len(shards)} shards of {len(claims)} claims" in log
-    assert f"{len(claims)} of the certificate's {len(cert.CLAIMS)}; it writes no certificate" in log
-    judged = re.findall(r"(?:holds|FAILS)  (\S+): \d+/\d+ ", log)
-    assert judged == [claim.id for claim in claims]
-    assert f"no certificate written, checked {', '.join(_JOBS)}" in log
+    assert f"only the claims {', '.join(_JOBS)} count, {len(claims)} of {len(cert.CLAIMS)}" in log
+    assert _judged(log) == [claim.id for claim in claims]
     assert code == (1 if "FAILS  " in log else 0) and not stops, log
 
 
@@ -807,7 +801,7 @@ def test_a_check_of_some_jobs_run_here_runs_only_their_shards(command: ModuleTyp
     )
 
     assert sorted(ran.read_text().split()) == sorted(shard.id for shard in shards)
-    assert not (tmp_path / "certificate.json").exists() and not (tmp_path / "runs.txt").exists()
+    assert not (tmp_path / "runs.txt").exists()
     assert f"of {len(claims)} claims hold" in log and code in (0, 1), log
 
 

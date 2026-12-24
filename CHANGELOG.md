@@ -274,7 +274,7 @@ a host they were refused the same way. A run's digest now has one definition,
 - Report documents move to `REPORT_DOC_SCHEMA_VERSION` 15 (`MIGRATIONS.toml`): a document stored at 14 is refused on
   read and its campaign is served the code-only page until the report is generated again.
 - `threetears.evals.kernel.host.UnsetMeans` and `threetears.evals.schema.EvalBaseModel` are host contract.
-- The statistics certificate holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
+- The statistics certification holds 34 claims for the luck figure (its rates between identical arms at 12 and 40 cases,
   and its range), 257 in all. Costs are certified at 11% and 1.5%, the levels plus a stated tolerance. Not certified:
   the rule that withholds the figure on uneven trials.
 - The luck figure is withheld where one arm's values are one and a half times as noisy as the other's for being
@@ -308,9 +308,8 @@ under the contrasts table. It printed "no luck figure" and gave no reason.
 ### evals: the statistics certification can check the claims some jobs count
 
 **Added.** `packages/evals/scripts/certify_stats.py --jobs <job>,<job>` runs only the shards of the jobs named
-(`Shard.job`), judges the claims they count as the certificate would, writes no certificate, and exits 1 if one does not
-hold. It is for a change to the runner, the engine or the store, which makes no certificate stale and can still move a
-count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
+(`Shard.job`), judges the claims they count as a whole run would, and exits 1 if one does not hold. It is for a change
+to the runner, the engine or the store, which can move a count: `--jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read` checks every claim counted
 through the product.
 
 ### evals: an estimate says what its launch will do (#1620, #1621, #1622, #1615, #1617, #1413, #1411)
@@ -485,12 +484,13 @@ go. A render that raises names its page and width.
 **Documentation:** `WebBudget.page_chars` says that, under a cost cap, a page in text wider than four bytes a character
 can stop the web check at the criterion's hold: the claims left are skipped, never lost.
 
-### evals: a tag is held to the files that decide the certified statistics
+### evals tooling: the statistics simulations are run by choice, and no tag waits on them
 
-**Changed:** a tag or consumer pin is held to the files the certified claims are counted over
-(`stats_certificate.COUNTED`: the files that decide the statistics, and the luck figure's), no longer to every file the certification imports. `scripts/check-stats-certificate.py`
-refuses a commit only when one of those files is not the one certified, the certificate's record of files was altered,
-or a claim does not hold. Certify again when one of those files changes, not before every tag.
+**Removed, for maintainers only:** the committed statistics certificate, its staleness rule,
+`scripts/check-stats-certificate.py`, its release step and its pre-push hook. The fast guards check the formulas on
+every build. `certify_stats.py` prints each claim's count, bounds and whether it holds, and exits 1 if one does not. Run
+it when a statistical method changes or a claim is added. Run `./scripts/install-hooks.sh` once per clone to remove the
+old hook. Hosts need do nothing.
 
 ### evals: a web step cut short says so, and the statistics certificate can be trusted (#1604, #1576, #1561)
 

@@ -442,13 +442,9 @@ uncacheable = "its subject is outside the tree: each test process starts its dat
 # The statistics certification's shards (packages/evals/tests/test_certified_simulations.py), every one of them: the
 # restated shards and the product shards alike, marked `long_simulation` so the unit suite leaves them out. Never run
 # this suite on its own: the one command `uv run python packages/evals/scripts/certify_stats.py` sends it as one
-# request, reads each shard's counts back from the metrics it records, and writes
-# packages/evals/tests/fixtures/stats_certificate.json (docs/testing.md, "Statistical simulations"); nothing runs on
-# the submitting machine but the request. Run that command when packages/evals/tests/test_stats_certificate.py says
-# the certificate is stale: a file the certified claims are counted over moved (stats_certificate.COUNTED, the files
-# that decide the statistics and the luck figure's). A tag or a consumer pin is held to those same files
-# (scripts/check-stats-certificate.py), so no run is owed before a tag whose counted files have not moved. Otherwise
-# the certificate is current and nothing here needs to run.
+# request, reads each shard's counts back from the metrics it records, and says whether each claim holds
+# (docs/testing.md, "Statistical simulations"); nothing runs on the submitting machine but the request. Nothing needs
+# that command, no build, tag or consumer pin: run it by choice, when a statistical method changes or a claim is added.
 # The command prints its pid first and the request's id once accepted. A request queued behind others' work is alive;
 # it exits 3 naming the phase and why, with every thread's stack in its log, when the coordinator stops answering for
 # ten minutes, the request leaves it with no verdict, or batches run thirty minutes with none finishing. On a stall,
