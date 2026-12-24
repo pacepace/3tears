@@ -208,7 +208,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
             "",
             *(
                 f"- **{escaped(one_line(test.aspect))}:** {escaped(one_line(test.text))}"
-                + (f" ({test.checks})" if test.checks else "")
+                + (f" ({escaped(one_line(test.checks))})" if test.checks else "")
                 for test in page.tests
             ),
         ]
