@@ -33,7 +33,7 @@ An input of one aspect, or whose other aspects count no trials of their own, is 
 
 from __future__ import annotations
 
-from collections.abc import Callable, Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.report.blocks import TableBlock, TableCell, TableColumn
@@ -49,6 +49,8 @@ from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousan
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.appendix_words import (
+    ALSO_GRADED_COUNT,
+    ALSO_GRADED_MISSING,
     MODEL_HEADER,
     NOT_STATED,
     SERVED_BY_HEADER,
@@ -325,6 +327,26 @@ def pass_rate_cell(report_input: ReportInput, arm: str, aspect: str | None = Non
     cell = TableCell(value=printed, flag=counted)
     # A figure of the pass rate, which the column rules record the cell under.
     return forms.of_measure(cell, measure=TRIAL_PASS_NAME, kind="trial")
+
+
+def also_graded_cell(
+    passed: int, graded: int, rate: float | None, missing: Sequence[str], *, forms: PageForms
+) -> TableCell:
+    """How often an arm held a check no pass is made of, as the Also graded table of a written page and a code page state
+    it: its rate with its count beside it, or, where the check graded it on some of the row's aspects only, the count
+    alone and the aspects it lacks, since no rate over the rest compares with the other arms'.
+
+    :param passed: The trials that held it.
+    :param graded: The trials it graded.
+    :param rate: The aspects' shares averaged, 0 to 1; None where ``missing`` names any.
+    :param missing: The aspects it did not grade the arm on, by the names the page gives them.
+    :param forms: The page's forms.
+    :return: The cell.
+    """
+    counted = ALSO_GRADED_COUNT.format(passed=forms.count(passed).text, graded=forms.count(graded).text)
+    if rate is None:
+        return TableCell(value=counted, flag=ALSO_GRADED_MISSING.format(places=listed(missing)))
+    return TableCell(value=forms.share(rate).text, flag=counted)
 
 
 def _rounded_away(printed: str, rate: float) -> bool:

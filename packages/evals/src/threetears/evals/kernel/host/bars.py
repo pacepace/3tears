@@ -87,7 +87,7 @@ PassCriterion = Literal["goal_checks", "rubric"]
 
 
 def pass_threshold_label(
-    k: int | None, threshold: int, *, criteria: Collection[PassCriterion], checks: Sequence[str] = ()
+    k: int | None, threshold: int, *, criteria: Collection[PassCriterion], checks: Sequence[str] = (), declared: int = 0
 ) -> str:
     """How every surface names pass^k: its depth and what an attempt had to pass, e.g. ``pass^k (k=3, every goal
     check, Never topped up is false and criterion >= 4 of 5)``.
@@ -103,10 +103,19 @@ def pass_threshold_label(
     :param criteria: What the attempts behind the figure were held to (:data:`PassCriterion`); empty when nothing was.
     :param checks: Each other check an attempt was held to, as its rule names it: the measure and the value it must
         hold to pass, ``Never topped up is false``. Empty where none was.
+    :param declared: How many checks the aspect's design declares a pass is made of
+        (``AspectDesign.pass_checks``), which the label then counts in place of naming what was held; 0 for none
+        declared.
     :return: The label: ``every goal check``, each of ``checks`` and ``criterion >= <threshold> of 5``, as many as
         hold, joined by commas and a last ``and``; or ``no criterion``.
     """
     depth = "k=?" if k is None else f"k={k}"
+    if declared:
+        return (
+            f"pass^k ({depth}, the {declared} checks its pass is made of)"
+            if declared > 1
+            else (f"pass^k ({depth}, the one check its pass is made of)")
+        )
     held = [
         *(["every goal check"] if "goal_checks" in criteria else []),
         *checks,

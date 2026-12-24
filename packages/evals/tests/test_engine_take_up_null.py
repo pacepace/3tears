@@ -31,6 +31,7 @@ from threetears.evals.ops import jobs as ops_jobs
 from threetears.evals.schema import DEFAULT_JOB_LEASE_S, JOB_LEASE_RENEWAL_FRACTION
 
 from packages.evals.tests.engine_take_up import (
+    declared_pass_separates,
     Cuts,
     FIXED_CASES,
     Grader,
@@ -203,6 +204,12 @@ async def test_a_few_engine_comparisons_interrupted_and_taken_up_finish_whole_an
     assert holdings >= SMOKE
     if stop == "drain":
         assert separated <= 1, f"{separated} of {SMOKE} drained comparisons separated"
+
+
+async def test_a_few_comparisons_decided_on_a_declared_pass_read_its_check_alone() -> None:
+    """The unit suite's smoke check of ``engine.declared-pass.separates``: each comparison is held to the declared check
+    inside ``declared_pass_separates``, and of a few null ones at most one separates."""
+    assert sum(off_loop(declared_pass_separates, f"smoke-declared-pass-{index}") for index in range(SMOKE)) <= 1
 
 
 async def test_a_coin_lands_as_its_own_seed_says_whatever_order_the_cells_run_in() -> None:
