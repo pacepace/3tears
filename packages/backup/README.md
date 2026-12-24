@@ -37,3 +37,9 @@ refusal never shows the passphrase, nor a `_REF` value that does not parse as a
 reference (it may be the passphrase, pasted into the wrong variable): it gives its
 length and form. The dump and restore tools inherit the process environment, so a
 raw passphrase there reaches each of them; a `k8s://` reference keeps it out.
+
+No tool is started with a database password on its command line, which any process on
+the host can read (`ps`, `/proc/<pid>/cmdline`): the password in a DSN handed to a backup,
+verify or restore is taken out of the tool's `--dbname` and given to it as `PGPASSWORD`
+(`threetears.backup.conninfo.without_password`), the DSN's own password winning over a
+`PGPASSWORD` the environment already holds, as libpq's order has it.

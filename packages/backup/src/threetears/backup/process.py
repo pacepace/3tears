@@ -27,6 +27,11 @@ which is what :mod:`threetears.backup.verify` is for.
 A program that cannot be started raises the spawn's own FileNotFoundError or PermissionError, its
 message naming the program and the PATH searched, because uvloop drops the filename and callers
 record only the message.
+
+No child is started with a password on its command line, which every process on the host can read
+(``ps``, ``/proc/<pid>/cmdline``) for as long as the dump or restore runs: a ``--dbname`` connection
+string's password is taken out of it and handed to the child as ``PGPASSWORD``, which libpq reads and
+only the child's own user can read (:func:`threetears.backup.conninfo.without_password`).
 """
 
 from __future__ import annotations
@@ -37,6 +42,7 @@ import shutil
 import signal
 from collections.abc import AsyncGenerator, AsyncIterator, Mapping
 
+from threetears.backup.conninfo import without_password
 from threetears.observe import cancel_and_wait, contain, get_logger
 
 __all__ = [
@@ -102,6 +108,41 @@ def _cannot_start(program: str, exc: FileNotFoundError | PermissionError, env: M
     return f"{program} not found on PATH ({path})"
 
 
+_DBNAME = "--dbname"
+
+
+def _password_off_argv(argv: list[str], env: Mapping[str, str] | None) -> tuple[list[str], Mapping[str, str] | None]:
+    """``argv`` with the password out of each ``--dbname`` connection string, and ``env`` carrying it.
+
+    The password goes to the child as ``PGPASSWORD``, set over any the caller's environment holds: the
+    connection string's password was the one the tool used, since libpq reads a connection string's
+    password ahead of ``PGPASSWORD``. A command naming no password is returned as given.
+
+    :param argv: the command and its arguments
+    :ptype argv: list[str]
+    :param env: environment for the child; ``None`` inherits
+    :ptype env: Mapping[str, str] | None
+    :return: the command, and the child's environment
+    :rtype: tuple[list[str], Mapping[str, str] | None]
+    """
+    out = list(argv)  # function-local: the command as the child is started with it
+    password: str | None = None
+    for at, arg in enumerate(argv):
+        if arg == _DBNAME and at + 1 < len(argv):
+            out[at + 1], found = without_password(argv[at + 1])
+        elif arg.startswith(f"{_DBNAME}="):
+            dsn, found = without_password(arg.removeprefix(f"{_DBNAME}="))
+            out[at] = f"{_DBNAME}={dsn}"
+        else:
+            continue
+        password = found if found is not None else password
+    if password is None:
+        return argv, env
+    child = dict(env) if env is not None else dict(os.environ)
+    child["PGPASSWORD"] = password
+    return out, child
+
+
 async def _spawn(
     argv: list[str],
     *,
@@ -124,6 +165,7 @@ async def _spawn(
     :raises FileNotFoundError: when the program, or what it needs to start, does not exist
     :raises PermissionError: when the program exists but cannot be executed
     """
+    argv, env = _password_off_argv(argv, env)
     try:
         return await asyncio.create_subprocess_exec(
             *argv,
