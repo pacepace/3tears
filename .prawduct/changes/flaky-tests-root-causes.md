@@ -1,7 +1,7 @@
 ---
 schema: 1
 type: fix
-scope: flaky-tests
+scope: flaky-tests-root-causes
 date: 2026-12-24
 title: Flaky tests fixed at their causes, some of them faults of the product or its test tools
 closes: [pacepace/3tears#1444, pacepace/3tears#1445, pacepace/3tears#1490, pacepace/3tears#1491, pacepace/3tears#1508, pacepace/3tears#1547, pacepace/3tears#1556, pacepace/3tears#1557, pacepace/3tears#1560, pacepace/3tears#1577, pacepace/3tears#1585, pacepace/3tears#1602, pacepace/3tears#1628, pacepace/3tears#1630, pacepace/3tears#1631, pacepace/3tears#1666, pacepace/3tears#1673, pacepace/3tears#1683, pacepace/3tears#1398, pacepace/3tears#1489, pacepace/3tears#1543]
@@ -49,3 +49,11 @@ speed or memory grew. What a test now tolerates that it did not:
 - The standing-row tests freeze the cold rows they stand for, so they cannot see a collector's walk that a pod's own cold
   build of 100,000 rows may pay on its loop. Not measured in a pod-like process.
 - The hub names no SQLSTATE that this repository can see for a refused transaction: its reply is the hub's to change.
+
+## Consumer note
+- The hub should name `sqlstate` on a failed reply refused with 40001 or 40P01, as it does for a constraint violation.
+  Until it does, a pod's delete of the prefixes a load replaces still stops at the first refusal.
+- Code that catches only `DataLayerUnavailableError` around a write, to run it again, should also catch
+  `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError`.
+- A suite that loads the loop-stall guard and pins its wall clock starts judging stalls again, and may show one that was
+  hidden.
