@@ -20,7 +20,7 @@ from typing import Any, Protocol, runtime_checkable
 from uuid import UUID
 
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from threetears.observe.text_block import one_line
 from threetears.core.utils.local_time import render_local_time, resolve_zone
@@ -165,6 +165,32 @@ _TITLE_FIELD = (
     "When it fits more than one todo, nothing changes and their ids are listed."
 )
 _LIST_FIELD = "The list the todo is on. Leave it out to look in every list."
+_CHANGE_FIELDS = "Give at least one of new_title, is_completed and new_list_name."
+
+#: what a call that names no todo is told, by the schema before the tool runs and by the tool itself
+_NAME_THE_TODO = "say which todo: give todo_id or title."
+
+
+def _names_a_todo(todo_id: str | None, title: str | None) -> bool:
+    """Whether a call names its todo: a non-blank id or a non-blank title, as the tool resolves it."""
+    return bool((todo_id or "").strip() or (title or "").strip())
+
+
+class _NamesATodo(BaseModel):
+    """The arguments that name one todo: its id or its title, one of which the call must give.
+
+    The rule is the schema's, so a call naming neither is refused before the tool runs, with the fields
+    to give; each field's description says it too, since that is what the model reads.
+    """
+
+    todo_id: str | None = Field(default=None, description=_ID_FIELD)
+    title: str | None = Field(default=None, description=_TITLE_FIELD)
+
+    @model_validator(mode="after")
+    def _a_todo_is_named(self) -> _NamesATodo:
+        if not _names_a_todo(self.todo_id, self.title):
+            raise ValueError(_NAME_THE_TODO)
+        return self
 
 
 class AddTodoInput(BaseModel):
@@ -177,30 +203,32 @@ class AddTodoInput(BaseModel):
     )
 
 
-class CompleteTodoInput(BaseModel):
-    """Input for complete_todo tool."""
+class CompleteTodoInput(_NamesATodo):
+    """Input for complete_todo tool: the todo, by todo_id or title."""
 
-    todo_id: str | None = Field(default=None, description=_ID_FIELD)
-    title: str | None = Field(default=None, description=_TITLE_FIELD)
     list_name: str | None = Field(default=None, description=_LIST_FIELD)
 
 
-class UpdateTodoInput(BaseModel):
-    """Input for update_todo tool."""
+class UpdateTodoInput(_NamesATodo):
+    """Input for update_todo tool: the todo, by todo_id or title, and at least one change."""
 
-    todo_id: str | None = Field(default=None, description=_ID_FIELD)
-    title: str | None = Field(default=None, description=_TITLE_FIELD)
-    new_title: str | None = Field(default=None, description="New title (if renaming)")
-    is_completed: bool | None = Field(default=None, description="New completion state")
-    new_list_name: str | None = Field(default=None, description="The list to move it to (if moving)")
+    new_title: str | None = Field(default=None, description=f"New title (if renaming). {_CHANGE_FIELDS}")
+    is_completed: bool | None = Field(default=None, description=f"New completion state. {_CHANGE_FIELDS}")
+    new_list_name: str | None = Field(default=None, description=f"The list to move it to (if moving). {_CHANGE_FIELDS}")
     list_name: str | None = Field(default=None, description=_LIST_FIELD)
 
+    @model_validator(mode="after")
+    def _a_change_is_given(self) -> UpdateTodoInput:
+        if self.new_title is None and self.is_completed is None and self.new_list_name is None:
+            raise ValueError(
+                "nothing to change was given: give new_title, is_completed or new_list_name, or more than one."
+            )
+        return self
 
-class RemoveTodoInput(BaseModel):
-    """Input for remove_todo tool."""
 
-    todo_id: str | None = Field(default=None, description=_ID_FIELD)
-    title: str | None = Field(default=None, description=_TITLE_FIELD)
+class RemoveTodoInput(_NamesATodo):
+    """Input for remove_todo tool: the todo, by todo_id or title."""
+
     list_name: str | None = Field(default=None, description=_LIST_FIELD)
 
 
@@ -333,7 +361,7 @@ def load_todo_tools(
             return row, None
         text = (title or "").strip()
         if not text:
-            return None, f"{TOOL_ERROR_PREFIX} {tool_name}: say which todo: give todo_id or title."
+            return None, f"{TOOL_ERROR_PREFIX} {tool_name}: {_NAME_THE_TODO}"
         named_list = await storage.resolve_list_name(conversation_id, list_name) if list_name else None
         rows = await storage.match_title(conversation_id, text, named_list)
         if len(rows) == 1:
@@ -430,11 +458,7 @@ def load_todo_tools(
         list_name: str | None = None,
     ) -> str:
         """Rename a todo, mark it done or not done, or move it to another list."""
-        if new_title is None and is_completed is None and new_list_name is None:
-            return (
-                "[TOOL ERROR] update_todo: nothing to change was given. "
-                "Pass new_title, is_completed, new_list_name, or more than one."
-            )
+        # UpdateTodoInput refuses a call that names no todo or no change before this runs
         if new_title is not None and not new_title.strip():
             return "[TOOL ERROR] update_todo: new_title is blank. Give the new title, or leave new_title out."
         if new_list_name is not None and not new_list_name.strip():

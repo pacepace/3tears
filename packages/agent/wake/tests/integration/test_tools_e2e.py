@@ -21,6 +21,7 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+from pydantic import ValidationError
 from uuid_utils import uuid7
 
 from threetears.agent.wake.collections import (
@@ -1016,7 +1017,8 @@ async def test_wake_fires_shows_each_fire_how_it_started_and_how_it_ended(applie
             "- Oct 10, 2026 at 2:52 AM PDT · on schedule · due Oct 10, 2026 at 2:00 AM PDT, 52 min late · "
             f"failed: the model timed out · 41s · in [conversation:{started}]"
         )
-        assert (await tool.ainvoke({})).startswith("[TOOL ERROR] wake_fires: give a schedule_id or a subscription_id")
+        with pytest.raises(ValidationError, match="give a schedule_id or a subscription_id, one of the two"):
+            await tool.ainvoke({})
         other = load_wake_fires_tool(agent_id=_new_uuid(), schedules_collection=schedules, fires_collection=fires)[0]
         assert (await other.ainvoke({"schedule_id": str(sid)})).startswith(
             "[TOOL ERROR] wake_fires: schedule not found"
@@ -1098,10 +1100,10 @@ async def test_a_webhook_is_read_in_full_its_changes_are_said_and_its_refusals_a
         assert changed.endswith("Changed: name: pushes -> all pushes; rate limit per minute: 5 -> the default"), changed
         same = await update.ainvoke({"subscription_id": str(sub_id), "name": "all pushes"})
         assert same.startswith("[NO CHANGE] webhook_subscription_update: every value given is the one"), same
-        both = await update.ainvoke(
-            {"subscription_id": str(sub_id), "rate_limit_per_minute": 3, "clear_rate_limit_per_minute": True}
-        )
-        assert both.startswith("[TOOL ERROR] webhook_subscription_update: rate_limit_per_minute and clear_"), both
+        with pytest.raises(ValidationError, match="rate_limit_per_minute and clear_rate_limit_per_minute=true"):
+            await update.ainvoke(
+                {"subscription_id": str(sub_id), "rate_limit_per_minute": 3, "clear_rate_limit_per_minute": True}
+            )
         assert "limit: the default, 60 a minute" in await get.ainvoke({"subscription_id": str(sub_id)})
 
         entity = await subs.find_for_agent(agent_id, sub_id)

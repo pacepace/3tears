@@ -2452,7 +2452,8 @@ class MemoryUpdateInput(BaseModel):
 
     @model_validator(mode="after")
     def _validate(self) -> "MemoryUpdateInput":
-        if self.content is None and self.memory_type is None and self.alias is None:
+        # an empty memory_type or alias is no change, as the tool reads it; an empty content is a value it refuses
+        if self.content is None and not self.memory_type and not self.alias:
             raise ValueError("Give content, memory_type or alias: at least one thing to change.")
         return self
 

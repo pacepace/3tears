@@ -13,6 +13,7 @@ from typing import Any
 from uuid import UUID
 
 import pytest
+from pydantic import ValidationError
 from langchain_core.tools import BaseTool
 from uuid_utils import uuid7
 
@@ -883,15 +884,8 @@ async def test_schedule_update_rejects_skill_id_plus_detach_skill(
         schedules_collection=coll,
         registry=_FakeRegistry(permitted_skills={new_skill}),
     )
-    result = await tools[0].ainvoke(
-        {
-            "schedule_id": str(sid),
-            "skill_id": str(new_skill),
-            "detach_skill": True,
-        },
-    )
-    assert result.startswith("[TOOL ERROR]")
-    assert "cannot be combined" in result
+    with pytest.raises(ValidationError, match="skill_id and detach_skill=true cannot be combined"):
+        await tools[0].ainvoke({"schedule_id": str(sid), "skill_id": str(new_skill), "detach_skill": True})
 
 
 @pytest.mark.asyncio
@@ -981,15 +975,8 @@ async def test_schedule_update_rejects_name_plus_clear_name(
         schedules_collection=coll,
         registry=_FakeRegistry(),
     )
-    result = await tools[0].ainvoke(
-        {
-            "schedule_id": str(sid),
-            "name": "new",
-            "clear_name": True,
-        },
-    )
-    assert result.startswith("[TOOL ERROR]")
-    assert "cannot be combined" in result
+    with pytest.raises(ValidationError, match="name and clear_name=true cannot be combined"):
+        await tools[0].ainvoke({"schedule_id": str(sid), "name": "new", "clear_name": True})
 
 
 @pytest.mark.asyncio
@@ -1417,15 +1404,10 @@ async def test_webhook_update_rejects_default_skill_id_plus_detach(
         subscriptions_collection=coll,
         registry=_FakeRegistry(permitted_skills={new_skill}),
     )
-    result = await tools[0].ainvoke(
-        {
-            "subscription_id": str(sid),
-            "default_skill_id": str(new_skill),
-            "detach_default_skill": True,
-        },
-    )
-    assert result.startswith("[TOOL ERROR]")
-    assert "cannot be combined" in result
+    with pytest.raises(ValidationError, match="default_skill_id and detach_default_skill=true cannot be combined"):
+        await tools[0].ainvoke(
+            {"subscription_id": str(sid), "default_skill_id": str(new_skill), "detach_default_skill": True}
+        )
 
 
 @pytest.mark.asyncio

@@ -17,11 +17,26 @@ from threetears.agent.memory.tools import (
     ChunkSearchInput,
     MemoryRecallInput,
     MemorySearchInput,
+    MemoryUpdateInput,
     load_memory_search_tool,
 )
 
 
 # -- Input schema validation --------------------------------------------------
+
+
+class TestMemoryUpdateInput:
+    """an empty memory_type or alias is no change, as memory_update reads it, so a call giving only those is refused
+    by the schema, naming what to give, before the tool runs."""
+
+    @pytest.mark.parametrize("fields", [{}, {"memory_type": ""}, {"alias": ""}, {"memory_type": "", "alias": ""}])
+    def test_a_call_naming_no_change_is_refused(self, fields: dict[str, str]) -> None:
+        with pytest.raises(ValidationError, match="Give content, memory_type or alias"):
+            MemoryUpdateInput(memory_id="m", **fields)
+
+    @pytest.mark.parametrize("fields", [{"content": "new"}, {"memory_type": "fact"}, {"alias": "home"}])
+    def test_one_change_is_taken(self, fields: dict[str, str]) -> None:
+        assert MemoryUpdateInput(memory_id="m", **fields).memory_id == "m"
 
 
 class TestMemorySearchInput:
