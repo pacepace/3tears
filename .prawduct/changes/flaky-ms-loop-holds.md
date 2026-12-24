@@ -19,3 +19,6 @@ that bounds a loop hold of a few milliseconds passes if any one of three runs of
 - **What it cannot see.** A hold the code makes in some runs and not in others.
 
 #1503 stays open until its test has run clean on the pool for a while: its failure was not reproduced.
+
+## Consumer note
+none: only this repository's own tests change.
