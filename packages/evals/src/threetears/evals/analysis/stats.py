@@ -1042,10 +1042,11 @@ def observed_mean_interval(
     return reading_mean_interval(mean, sem, groups, n_observations=n, value_range=value_range, floor=floor)
 
 
-#: The share of an arm's trials whose loss could change a claim that no count bounds (a mean cost, a score, a
-#: pass^k): one trial in twenty. Fewer lost trials move a mean by under a twentieth of the range its values span,
-#: which no claim read on an interval turns on; from there a reader is told first. A stated share, used only where
-#: the lost trials cannot be given their best and worst outcomes (:func:`lost_trials_could_flip`).
+#: The share of an arm's trials whose loss is taken to be able to change a claim that no count bounds (a mean
+#: cost, a score, a pass^k): more than one trial in twenty. A stand-in, and only for those claims: nothing says how
+#: far a lost trial's cost or score could have sat, so no outcome can be given it. A claim about a rate is never
+#: read by it. Its lost trials are counted as all failed and then all passed (:func:`lost_trials_could_flip`),
+#: and a rate near its line turns on far fewer than one in twenty.
 _LOST_SHARE_THAT_COULD_FLIP: Final = 0.05
 
 
