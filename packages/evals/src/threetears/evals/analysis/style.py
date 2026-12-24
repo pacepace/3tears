@@ -612,16 +612,22 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
-def counted_both_ends(unread: int) -> str:
-    """What a bar's or a guardrail's interval holds where some answered trials were not read on its measure: how many,
-    counted at both ends.
+def unread_trials_said(both_ends: int, left_out: int = 0, *, on: str = "it") -> str:
+    """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
+    its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no
+    range bounds none of them.
 
-    :param unread: How many; 0 where every trial was read.
-    :return: The clause, with no closing stop; empty for 0.
+    :param both_ends: How many are counted at both ends.
+    :param left_out: How many are left out.
+    :param on: What the sentence calls the measure, where nothing beside it names it.
+    :return: The clause, with no closing stop; empty where every trial was read.
     """
-    if not unread:
-        return ""
-    return f"{unread} trial{' was' if unread == 1 else 's were'} not read on it, counted at both ends"
+
+    def said(count: int, became: str) -> str:
+        return f"{count} trial{' was' if count == 1 else 's were'} not read on {on}{became}" if count else ""
+
+    out = f" and {'is' if left_out == 1 else 'are'} left out, since the measure declares no range"
+    return "; ".join(filter(None, (said(both_ends, ", counted at both ends"), said(left_out, out))))
 
 
 #: The graded evidence a bet holds, in the reader's words, from weakest: below the first of
@@ -1028,7 +1034,7 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
-    "counted_both_ends",
+    "unread_trials_said",
     "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",

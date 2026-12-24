@@ -9,7 +9,7 @@ given, stamped with the axis the judge would stamp: ``task.correct`` on the capa
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
@@ -59,6 +59,7 @@ def two_arm_bundle(
     question: str = QUALITY_QUESTION,
     merit_axes: Sequence[MeritAxis] = QUALITY_AXES,
     control: bool = True,
+    failed: Collection[int] = (),
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
 ) -> AnalysisContextBundle:
@@ -75,6 +76,8 @@ def two_arm_bundle(
     :ptype merit_axes: Sequence[MeritAxis]
     :param control: Whether the control arm is declared the control.
     :ptype control: bool
+    :param failed: The cases the contrast's model failed on, which hold no score whatever ``dimensions`` say.
+    :ptype failed: Collection[int]
     :param host_measures: Each arm's per-case host measures, control first, when the test reads a measure.
     :ptype host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None
     :param profile: The host vocabulary; the toy host's when None.
@@ -103,8 +106,9 @@ def two_arm_bundle(
                 rubric_scores=[
                     RubricScore(dim=name, scale=scale, axis=axis, score=score, judge_temperature=0.0)
                     for name, axis, scores in dimensions
-                    if (score := scores[side][case]) is not None
+                    if (score := scores[side][case]) is not None and not (side and case in failed)
                 ],
+                candidate_error="the model refused" if side and case in failed else None,
                 judge_cannot_tell={
                     name: "It does not say." for name, _, scores in dimensions if scores[side][case] is None
                 },

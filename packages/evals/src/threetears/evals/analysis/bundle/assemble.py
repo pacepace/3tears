@@ -170,6 +170,7 @@ from threetears.evals.analysis.bundle.cell_reads import (
     judged_measures,
     group_results_by_cell,
     cell_arm_exclusions,
+    projected_readings,
     differential_exclusions,
 )
 from threetears.evals.analysis.bundle.bars import bar_adjudications, read_frontier_bar, verdict_order
@@ -788,7 +789,7 @@ def _assembled(
         every_trial, catalog=measure_catalog_of(every_trial, profile.measures), pass_checks=pass_checks
     )
     # What each case was read on, checks and scores alike, over the same trials: what a comparison, a guardrail and a bar
-    # read an arm's unread trials by.
+    # read an arm's unread trials by, its failed ones among them.
     applying = case_readings(every_trial)
     # The campaign's effective bar on the measure the frontier ranks on, or why it takes none.
     frontier_bar, frontier_bar_withheld = read_frontier_bar(view.behavior, declared_design, profile=profile)
@@ -1002,6 +1003,7 @@ def _assembled(
         frontier_bar=frontier_bar,
         profile=profile,
         applying=applying,
+        projected=projected_readings(projection.records),
     )
     bundle.verdict_order = verdict_order(bundle.bar_adjudications, view.aspect, declared)
     # One rule across the campaign: every aspect names a lever alike, by the first of the campaign's declared axes to

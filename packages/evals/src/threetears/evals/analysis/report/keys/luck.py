@@ -75,7 +75,7 @@ class ChangeLuck:
     :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
         contrast's units (a reading's in points); None where the contrast holds none.
     :ivar cases: The paired cases it was read over, where the contrast counts them.
-    :ivar unknown: The answered trials that were not read on it, counted from the first arm's side: the luck and the
+    :ivar unknown: The trials that were not read on it, counted from the first arm's side: the luck and the
         range hold with every one of them at either end of the scale. Where they could turn the change round
         (:attr:`opposed`), ``luck`` is 1 and is said as no figure.
     :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.

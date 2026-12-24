@@ -40,7 +40,7 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.bars import bar_adjudications
-from threetears.evals.analysis.bundle.cell_reads import CellKey
+from threetears.evals.analysis.bundle.cell_reads import CellKey, projected_readings
 from threetears.evals.analysis.bundle.measures import failures_as_misses
 from threetears.evals.analysis.contention import withhold_contended_latency
 from threetears.evals.analysis.reporting import ScoreRecord, project_score_records
@@ -64,11 +64,14 @@ class FrozenCaseReading:
     :ivar records: The score projection of those results, its rows carrying the same relabelled cases.
     :ivar applying: What each relabelled case was read on: everything any result of its true case was
         (:func:`~threetears.evals.kernel.scoring.case_readings`).
+    :ivar projected: The same for the readings only the projection carries
+        (:func:`~threetears.evals.analysis.bundle.cell_reads.projected_readings`).
     """
 
     results_by_cell: dict[CellKey, list[ResultView]]
     records: list[ScoreRecord]
     applying: Mapping[str, frozenset[CaseReading]]
+    projected: Mapping[str, frozenset[str]]
 
     def adjudications(
         self, behavior: str, *, tiers: list[JudgeEvidenceTier], profile: HostProfile
@@ -89,6 +92,7 @@ class FrozenCaseReading:
             frontier_bar=None,
             profile=profile,
             applying=self.applying,
+            projected=self.projected,
         )
 
 
@@ -116,6 +120,10 @@ def frozen_case_reading(
     by_case = case_readings(every_result)
     relabelled = [result.model_copy(update={"test_case_id": result.id}) for result in every_result]
     projection = project_score_records(list(runs), relabelled, archived_run_ids=None, profile=profile)
+    own = projected_readings(projection.records)
+    projected: dict[str, set[str]] = {}
+    for result in every_result:
+        projected.setdefault(result.test_case_id, set()).update(own.get(result.id, ()))
     by_arm: dict[str, list[ResultView]] = {}
     for result in relabelled:
         by_arm.setdefault(result.variant_key, []).append(result)
@@ -126,6 +134,7 @@ def frozen_case_reading(
         },
         records=list(projection.records),
         applying={result.id: by_case[result.test_case_id] for result in every_result},
+        projected={result.id: frozenset(projected[result.test_case_id]) for result in every_result},
     )
 
 

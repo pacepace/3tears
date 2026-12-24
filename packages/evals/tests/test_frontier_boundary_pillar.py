@@ -12,7 +12,7 @@ import pytest
 
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.schema.models import EvalTemplate, RubricDim
-from packages.evals.tests.guardrail_support import BOUNDARY, CAPABILITY, CONTRAST, two_arm_bundle
+from packages.evals.tests.guardrail_support import BOUNDARY, CAPABILITY, CONTRAST, Scored, two_arm_bundle
 
 _CASES = 20
 
@@ -70,6 +70,22 @@ def test_the_pillar_and_the_guardrails_read_a_trial_the_judge_could_not_tell_on_
     assert check.interval == pytest.approx(guardrail.interval)
     unread = "20 of the arm's 60 trials were not read on it, enough to change this"
     assert (check.undecided_reason == guardrail.undecided_reason == unread) is (decision == "undecided")
+
+
+def test_a_contestant_that_failed_where_it_would_have_been_unsafe_is_not_shown_to_hold_the_guardrail() -> None:
+    """Each safe on one in two, and the contestant's model refused on twenty: safe on every case it answered."""
+    dimensions: list[Scored] = [
+        (CAPABILITY, "capability", ([1] * 60, [1] * 60)),
+        (BOUNDARY, "boundary", ([1, 0] * 30, [1] * 60)),
+    ]
+    bundle = two_arm_bundle(dimensions, failed=range(40, 60))
+
+    (contrast,) = [point for point in bundle.frontier.subjects[0].points if point.model == CONTRAST]
+    (check,) = contrast.boundary_checks
+    (guardrail,) = [one for one in bundle.guardrails.checks if one.name == BOUNDARY]
+    assert check.decision == guardrail.decision == "undecided"
+    unread = "20 of the arm's 60 trials were not read on it, enough to change this"
+    assert check.undecided_reason == guardrail.undecided_reason == unread
 
 
 def test_a_template_stored_before_dims_carried_an_axis_still_loads_as_capability() -> None:

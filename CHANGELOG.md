@@ -77,6 +77,12 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 
 **Fixed.**
 
+- **A version that crashes no longer looks better for it.** A trial the arm failed (it raised, its model refused, it ran out
+  of time) is counted at both ends of every check, score and judged dimension it was not read on. It vanished from them
+  before, and a version that crashed on 24 of 80 cases was told "switch", passed its gate and held its guardrail. Pages say
+  the other side failed on a case, where they said it never ran it. No average changes.
+- A floor on a lower-is-better check gets the status its opposite would: its unread trials were counted from the wrong end.
+- A measure with no declared range says how many trials it was read without, on its comparison, its bar and in a gate.
 - A page whose comparisons the stricter test all leaves undecided opened with "no clear difference on any reading" over a
   cost gap luck was unlikely to give. The line names that cost.
 - Past 500 trials an aspect, the Cases table left cases out, called cases that had run "no usable trial", and could hide

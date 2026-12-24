@@ -340,10 +340,19 @@ class BarVerdict(EvalDocumentModel):
         ge=0,
         exclude_if=lambda count: not count,
         description=(
-            "The cell's answered trials the bar's measure applies to and that were not read on it: a check nothing "
-            "recorded, or a dimension its judge could not tell on or was never asked. `value` leaves them out; the "
-            "interval, and so the verdict, holds with every one of them at either end of the scale. 0 where all were "
-            "read, and where the measure declares no range."
+            "The cell's trials the bar's measure applies to and that were not read on it: a check nothing recorded, a "
+            "dimension its judge could not tell on or was never asked, or a trial its candidate failed first. `value` "
+            "leaves them out; the interval, and so the verdict, holds with every one of them at either end of the "
+            "scale. 0 where all were read, and where the measure declares no range (`n_unread_left_out`)."
+        ),
+    )
+    n_unread_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description=(
+            "The same trials where the measure declares no range: nothing bounds what they would have read, so `value`, "
+            "the interval and the verdict are read without them, and a page says how many. 0 everywhere else."
         ),
     )
     ci_low: float | None = Field(

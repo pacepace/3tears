@@ -835,37 +835,49 @@ by arm (a challenger whose long answers run its judge out of room, say). It is a
 
 **Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
 worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
-read the trials left. A trial the arm did answer, but that was not read on one check, is another matter: the next
+read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
 paragraph. A cell a budget stop never started has no result, so it is not a lost trial anywhere: not in `exclusions`,
 not in this flag, not in a bound.
 
 **A trial that was not read can undo a claim, and is read both ways.** A judge that cannot tell on one version's wrong
-answers, or a recorder that misses its failures, leaves its right answers alone, and read alone they make it look
-better than it is. So each check, judged dimension and score is read with every trial it applies to and was not read
-on counted at each end: passed and failed, or the two ends of a score's declared scale. A claim stands only where it
-holds with those trials counted against it, counted for it, and left out. That covers a direction (`better`, `worse`),
-`no worse than the margin`, a guardrail `held` or `breached`, a bar met or missed, a floor, what a gate fails on, the
-advice, an arm set up twice, pass^k against a bar and one option dominating another.
+answers, a recorder that misses its failures, or a version that crashes before it can be judged leaves its right
+answers alone, and read alone they make it look better than it is. So each check, judged dimension and score is read
+with every trial it applies to and was not read on counted at each end: passed and failed, or the two ends of a
+score's declared scale. A claim stands only where it holds with those trials counted against it, counted for it, and
+left out. That covers a direction (`better`, `worse`), `no worse than the margin`, a guardrail `held` or `breached`, a
+bar met or missed, a floor, what a gate fails on, the advice, an arm set up twice, pass^k against a bar and one option
+dominating another.
 
 Which trials those are depends on the reading:
 
 - *The pass.* A trial that failed a check it needs has failed, whatever else went unread. One that failed none and
   lacks one is unknown: a check was never recorded on it (`pass_unread`), the judge could not tell
   (`judge_cannot_tell`), or the cost cap kept the judge from being asked (`cost_cap`). It counts in no pass rate.
-- *A check or a judged dimension on its own.* A trial the arm answered with no reading, on a case where some trial of
-  any arm has one. A check the test records only after some answers therefore reads as not read on the others, so
-  record it whatever the arm did.
-- *A measure with no declared range, or no better direction*, such as tokens or seconds, has no ends to count at. It
-  is read on the trials left.
+- *A check, a score or a judged dimension on its own.* A trial with no reading, on a case where some trial of any arm
+  has one. A check the test records only after some answers therefore reads as not read on the others, so record it
+  whatever the arm did.
+- *A trial the arm failed*: it crashed, its model refused, or it ran out of time. It fails the pass. On anything else,
+  what was read before it failed counts as it stands (a goal check nobody graded counts as failed), and what was not
+  read is unread like any other. A turn's time or spend does not apply to one that took no turn.
+- *A claim reading or a unit dimension*, which reads what the arm said. An arm that answered and said nothing has been
+  read, and has nothing to count. One that failed before it said anything has not.
+- *A measure the host records with no declared range*, such as a count, has no ends to count at. It is read on the
+  trials left, and its bar, its contrast and its guardrail say so: `20 trials were not read on it and are left out,
+  since the measure declares no range`. Declare a range on the measure and they are counted at both ends. A measure
+  with no better direction makes no claim for them to undo. The engine's own times, tokens and costs are read on the
+  trials that hold one.
 
-The interval covers all three readings, and the luck figure is the largest of the three. Where the gap runs one way
-with those trials counted one way and the other way with them counted the other, no direction is shown for luck to
-have given, and the luck column prints `— (not read)`. Where they are what holds a claim back, it reads `undecided`
-and the page says why: `12 of brisk's 40 trials were not read on every check, enough to change this`, or `not read on
-it` for one check. The rate and the gap printed beside it are still those of the trials that were read. A few change
-little; many make most gaps undecidable. More cases alike do not mend that, so a count of cases reads `record the
-checks` instead: record the check on every trial it applies to, or give the judge what it needs to tell, then run
-again.
+A case the other version has no reading on at all is left out of a paired test, and the count of cases says why: not
+run by the other side, lost, failed without answering, or not read. Its trials are still counted both ways.
+
+The interval covers all three readings, and the luck figure is the larger of its two with those trials counted at each
+end. Where the gap runs one way with those trials counted one way and the other way with them counted the other, no
+direction is shown for luck to have given, and the luck column prints `— (not read)`. Where they are what holds a
+claim back, it reads `undecided` and the page says why: `12 of brisk's 40 trials were not read on every check, enough
+to change this`, or `not read on it` for one check. The rate and the gap printed beside it are still those of the
+trials that were read. A few change little; many make most gaps undecidable. More cases alike do not mend that, so a
+count of cases reads `record the checks` instead: record the check on every trial it applies to, give the judge what it
+needs to tell, or fix what made those trials fail, then run again.
 
 **A check about some of the cases says on how many.** Where a check the pass is made of applies to fewer than all the
 cases, the scoreboard says so: `The pass rate reads Source cited on 12 of 40 cases`. On the others a trial passes

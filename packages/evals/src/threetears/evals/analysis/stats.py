@@ -1997,9 +1997,9 @@ class ReadingCounts(NamedTuple):
     """One cell's trials per case on one reading, as counts: what the reading's per-case values are with its unread trials
     left out, and with each of them at an end of its scale.
 
-    An unread trial is one the arm answered, that the reading applies to and that holds none of it: on the pass, one
+    An unread trial is one the setup did not lose, that the reading applies to and that holds none of it: on the pass, one
     whose pass is unknown (:class:`~threetears.evals.analysis.bundle.schema.UnknownPasses`); on any other reading,
-    :func:`~threetears.evals.analysis.bundle.cell_reads.unread_by_case`'s.
+    :func:`~threetears.evals.analysis.bundle.cell_reads.unread_by_case`'s, a trial the arm failed among them.
 
     :ivar graded: What each case's read trials add up to (on a pass or a check, how many held it), and how many they are.
     :ivar unknown: Each case's unread trials, for the cases with one.

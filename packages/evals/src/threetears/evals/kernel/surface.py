@@ -700,9 +700,17 @@ class GuardrailCell(EvalDocumentModel):
         default=0,
         ge=0,
         exclude_if=lambda count: not count,
-        description="Trials the arm answered that nothing read on it (the judge could not tell or was never asked, or the "
-        "check was not recorded). The decision holds with every one of them at either end of its scale, and the "
-        "interval covers both. 0 where all were read, and where the reading declares no range.",
+        description="The arm's trials nothing read on it (the judge could not tell or was never asked, the check was not "
+        "recorded, or the arm failed first). The decision holds with every one of them at either end of its scale, and "
+        "the interval covers both. 0 where all were read, and where the reading declares no range "
+        "(`n_unread_left_out`).",
+    )
+    n_unread_left_out: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="The same trials where the reading declares no range: nothing bounds what they would have read, so the "
+        "decision is read without them. 0 everywhere else.",
     )
 
 
@@ -715,9 +723,10 @@ class GuardrailCheck(EvalDocumentModel):
     95% two-sided (so each one-sided claim errs at most 2.5% of the time), not corrected across
     guardrails: more guardrails make a false ``breached`` likelier, which errs toward caution. On a
     declared range the interval is the bounded test's, which holds that rate at every n on coarse values;
-    with no declared range ``held`` is never read, since no test holds its rate there. Where some answered trials were
-    not read on it (``n_unread``), ``held`` and ``breached`` each need the same decision with the arm's unread trials at
-    the reading's worst and the control's at its best, and with the reverse.
+    with no declared range ``held`` is never read, since no test holds its rate there. Where some trials were not read on
+    it (``n_unread``), ``held`` and ``breached`` each need the same decision with the arm's unread trials at the
+    reading's worst and the control's at its best, and with the reverse; with no declared range those trials have no such
+    ends and are left out, and counted (``n_unread_left_out``).
     """
 
     reading: Literal["measure", "judged"] = Field(description="Whether `name` is a measure or a judged dimension.")

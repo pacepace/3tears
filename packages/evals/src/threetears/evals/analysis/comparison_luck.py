@@ -29,6 +29,7 @@ from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, cover
 
 __all__ = [
     "Observations",
+    "cells_left_out",
     "cells_read",
     "cells_unknown",
     "comparison_luck",
@@ -189,6 +190,20 @@ def cells_unknown(
     return unknown_passes_of(*(_reading_counts(cell, kind, name, ends) for cell in cells))
 
 
+def cells_left_out(
+    cells: tuple[ArmCases, ArmCases], kind: Literal["trial", "measure", "judged"], name: str
+) -> tuple[int, int] | None:
+    """How many trials of two arms' cells were not read on a reading whose scale has no ends, and so are left out.
+
+    :param cells: The cell read against, and the compared one.
+    :param kind: The kind of reading.
+    :param name: Its key.
+    :return: The first's and the second's; None where every one was read.
+    """
+    first, second = (sum(cell.unknown_passes.get(kind, {}).get(name, ())) for cell in cells)
+    return (first, second) if first or second else None
+
+
 def _reading_counts(
     cell: ArmCases, kind: Literal["trial", "measure", "judged"], name: str, ends: tuple[float, float]
 ) -> ReadingCounts:
@@ -240,7 +255,7 @@ def luck_read(
     """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
     the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
 
-    **Where some answered trial was not read on it**, both are read with every such trial of the arm at the reading's
+    **Where some trial was not read on it**, both are read with every such trial of the arm at the reading's
     worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
     two run opposite ways there is no luck to give (``opposed``): it is how often chance would give a gap that way, and
     no way is shown. So no word a page chooses by them is stronger than the trials bear whatever the unread ones held.

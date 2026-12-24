@@ -334,7 +334,7 @@ def _change_arms(report_input: ReportInput, arm_id: str) -> tuple[str, ...]:
 #: Why a size is refused where only trials that were not read hold a change open.
 _RECORD_THE_CHECKS = (
     "names what a rerun needs, and more cases would not settle it: only the trials not read on every check hold it "
-    "open. Record the checks, then run again"
+    "open. Record the checks, or fix what made those trials fail, then run again"
 )
 
 
