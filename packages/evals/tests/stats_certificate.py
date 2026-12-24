@@ -1171,8 +1171,8 @@ def _claims() -> list[Claim]:
                 Claim(
                     f"advice.margin.{drawn_from}.{undo}.every-look",
                     f"On a question with a margin of {advice.MARGIN:g} of the reading's range, a candidate exactly the "
-                    f"margin worse than the control ({drawn_from}), the switch {undo} to undo, read after every case from the "
-                    f"second to {advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
+                    f"margin worse than the control ({drawn_from}), the switch {undo} to undo, read after every case "
+                    f"from the second to {advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
                     f"advice-margin-{drawn_from}",
                     f"ever{tag}",
                     "at_most",

@@ -1451,12 +1451,13 @@ def _advice_of(
 ) -> Literal["switch", "keep"] | None:
     """The advice on a primary the bet read (:func:`~threetears.evals.analysis.stats.advice_path`), toward the contrast
     arm's better side: switch once its evidence has reached ``bar`` while it is still ahead (within the question's
-    margin of ``points``, on the reading's own range: :func:`question_margin`); keep otherwise. A standing decision leads it (``verdict``), for every arm: decided better switches, decided worse keeps,
-    so the advice never points against the proof or the gate. For one arm a decision of better already holds its
-    evidence past either bar (the tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10
-    over its share, at least 11); for several, an arm Holm decides at a later step may not have reached the bar times
-    the arms, and the advice still follows the decision (the certificate's ``advice.decided-arms`` claims measure what
-    that does to the family's switch rate). None where the bet cannot read it."""
+    margin of ``points``, on the reading's own range: :func:`question_margin`); keep otherwise. A standing decision
+    leads it (``verdict``), for every arm: decided better switches, decided worse keeps, so the advice never points
+    against the proof or the gate. For one arm a decision of better already holds its evidence past either bar (the
+    tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10 over its share, at least 11);
+    for several, an arm Holm decides at a later step may not have reached the bar times the arms, and the advice
+    still follows the decision (the certificate's ``advice.decided-arms`` claims measure what that does to the
+    family's switch rate). None where the bet cannot read it."""
     if one.bet_samples is None or one.value_range is None:
         return None
     control, contrast = one.bet_samples
