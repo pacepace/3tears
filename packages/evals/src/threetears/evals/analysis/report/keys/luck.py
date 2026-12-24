@@ -190,6 +190,7 @@ class ChangeLuck:
             spend=self.spend,
             multiple=self.multiple,
             cases=None if self.within else self.cases,
+            figure=not self.opposed,
         )
 
 

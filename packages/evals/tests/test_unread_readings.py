@@ -14,6 +14,7 @@ Mutations that turn this file red (each run against a saved copy and restored fr
 - ``bars.bar_adjudications`` widening nothing; ``frozen_cases`` handing it no readings.
 - ``floors.project_rate`` counting cases where only unread trials hold a rate open; ``settle`` sizing one.
 - ``caveats._bar_rate`` looking a goal check's bar up by its text.
+- ``ChangeLuck.clause`` or the page's headline giving a figure to a gap that could run either way.
 - ``contrasts._comparison_cases`` calling an answered case not run.
 - ``scorecard._reconciled`` blaming the interval; ``pass_rule_blocks`` leaving out the cases a check applied to.
 """
@@ -237,6 +238,18 @@ def test_a_campaign_decided_on_a_judged_dimension_reads_its_unread_trials_both_w
         line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Support resolves the request")
     )
     assert "| — (not read) | undecided |" in row and f"48 of the {side}'s 160 trials not read" in row
+
+
+def test_a_gap_the_unread_trials_could_turn_round_is_given_no_luck_anywhere_on_the_page() -> None:
+    """``steady`` is ahead with its unread trials counted one way and behind counted the other: there is no direction for
+    luck to have given, so no line says how often luck alone would."""
+    trials = read_alike(400, short=STEADY, share=0.3, seed=2, drawn=True)
+    campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
+
+    page = code_page(campaign, bundle)
+    headline = next(line for line in page.splitlines() if line.startswith("**Pass rate: "))
+    assert "3 points higher than steady, no sign of a difference. " in headline
+    assert "luck alone would do this" not in page and "| — (not read) | no sign of a difference |" in page
 
 
 def test_a_check_s_own_row_reads_the_trials_it_was_not_recorded_on_and_never_calls_them_not_run() -> None:

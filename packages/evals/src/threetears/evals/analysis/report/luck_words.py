@@ -249,6 +249,7 @@ def luck_clause(
     spend: bool = False,
     multiple: float | None = None,
     cases: int | None = None,
+    figure: bool = True,
 ) -> str:
     """What a gap comes to where a sentence says it of its two arms, with the figure it is read from: a line that opens a
     page, a listing's or an exit line, where no column holds either.
@@ -261,6 +262,7 @@ def luck_clause(
     :param spend: As :func:`luck_verdict` reads it.
     :param multiple: As :func:`luck_verdict` reads it.
     :param cases: As :func:`luck_verdict` reads it.
+    :param figure: Whether the figure is said after it; False where there is none to say (:data:`LUCK_NOT_READ`).
     :return: ``v2 likely worse than v1 (luck alone would do this 6% of the time)``, ``no sign of a difference between v2
         and v1 (luck alone would do this 72% of the time)``, ``v2 costs 2.6× as much as v1 (luck alone would do this
         under 0.1% of the time)``, ``only 5 cases, too few to tell v2 from v1 (…)``; with no closing stop.
@@ -273,7 +275,7 @@ def luck_clause(
         said = f"{said} {arm} from {control}"
     else:
         said = f"{arm} {said} {'as' if said.endswith(' as much') else 'than'} {control}"
-    return f"{said} (luck alone would do this {luck_said(luck)})"
+    return f"{said} (luck alone would do this {luck_said(luck)})" if figure else said
 
 
 def _spend_verdict(luck: float, multiple: float) -> str:
