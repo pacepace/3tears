@@ -38,6 +38,7 @@ from threetears.models.providers.openai import create_openai_chat, create_openai
 from threetears.models.providers.openrouter import OPENROUTER_PROVIDER_NAME, create_openrouter_chat
 from threetears.models.providers.voyageai import create_voyageai_embedding
 from threetears.models.tracking import LlmPurpose, UsageTracker, default_usage_tracker
+from threetears.models.usage import MODEL_ID_METADATA_KEY
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import BaseCallbackHandler
@@ -368,7 +369,12 @@ def create_chat_model(
     # return type to `Runnable` instead would be the wrong trade: `with_structured_output` is
     # not on `Runnable`, so it would break every caller in the workspace to describe an object
     # that does in fact have it.
-    configured = cast("BaseChatModel", _CallbacksKeptBinding(bound=model, config={"callbacks": callbacks}))
+    configured = cast(
+        "BaseChatModel",
+        _CallbacksKeptBinding(
+            bound=model, config={"callbacks": callbacks, "metadata": {MODEL_ID_METADATA_KEY: model_id}}
+        ),
+    )
     return configured
 
 
@@ -460,7 +466,9 @@ def _pooled_chat_model(
             extra_callbacks=extra_callbacks,
             credential_label=spec.label,
         )
-        return _CallbacksKeptBinding(bound=model, config={"callbacks": callbacks})
+        return _CallbacksKeptBinding(
+            bound=model, config={"callbacks": callbacks, "metadata": {MODEL_ID_METADATA_KEY: model_id}}
+        )
 
     pooled = PooledChatModel(
         key_pool,

@@ -6,6 +6,17 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### models: a `UsageAccumulator` built without rates prices each call at its own model's prices
+
+**Changed:** `UsageAccumulator` built with no price at all prices each call, as it ends, at the prices
+`get_capabilities` holds for the call's model, a registered capability override included, where it reported no cost.
+`create_chat_model` stamps the catalogue id it was given on every call's run metadata (`threetears_model_id`) so the
+accumulator finds it; a model built elsewhere is found by langchain's `ls_model_name`. One call whose model has no
+input and output price makes `cost_usd` `None`. Built with any price, it prices every call at those prices, as before.
+
+**Consumers:** a host that builds the accumulator before it resolves the model gets `cost_usd` with no rates of its
+own, once the model's prices are registered (as capabilities or an override).
+
 ### observe: `render_metrics()` renders the default registry for a host's `/metrics` route
 
 **New:** `threetears.observe.render_metrics()` returns `(content_type, body)`, prometheus' text exposition of the
