@@ -49,8 +49,11 @@ from threetears.search.adapters.searxng import SearxngAdapter
 from threetears.search.bind import bind_search
 from threetears.search.contracts import (
     EGRESS_DIRECT,
+    AuthFailed,
     FetchTransport,
     LocalCapExceeded,
+    RateLimited,
+    SearchFailure,
     SearchRequest,
     SearchTransport,
     Spend,
@@ -894,6 +897,45 @@ async def test_a_transport_refusal_arrives_as_a_failed_result() -> None:
     payload = json.loads(json.dumps(rendered.metadata))["search_results"]
     assert payload["failure"]["failure_class"] == "local-cap-exceeded"
     assert payload["failure"]["scope"] == RESPONSE_BYTES_SCOPE
+
+
+#: a body sent ``Content-Encoding: gzip`` that is no gzip stream: what an error page behind a broken proxy can be.
+_CORRUPT_GZIP = b"\x1f\x8b\x08\x00not a deflate stream"
+
+
+@pytest.mark.parametrize(
+    ("status", "failure"),
+    [(429, RateLimited), (401, AuthFailed), (503, TransportFailed)],
+    ids=["429", "401", "503"],
+)
+async def test_a_provider_s_error_whose_body_does_not_decode_still_reaches_the_adapter_as_its_status(
+    status: int, failure: type[SearchFailure]
+) -> None:
+    """The status decides a non-2xx answer: an undecodable body must not hide it, or its Retry-After, from the adapter."""
+    reply = Reply(
+        status=status,
+        body=_CORRUPT_GZIP,
+        headers={"Content-Type": "text/html", "Content-Encoding": "gzip", "Retry-After": "30"},
+    )
+    async with LocalHttpServer((reply,)) as server:
+        adapter = SearxngAdapter(base_url=server.base_url, transport=_transport(max_attempts=1))
+        with pytest.raises(failure) as raised:
+            await adapter.search(SearchRequest(query="capybara"))
+
+    assert f"answered HTTP {status}" in raised.value.message
+    if isinstance(raised.value, RateLimited):
+        assert raised.value.retry_after_seconds == 30.0
+    if isinstance(raised.value, TransportFailed):
+        assert raised.value.status == status
+
+
+async def test_a_request_s_error_answer_whose_body_does_not_decode_comes_back_with_its_status_and_why() -> None:
+    reply = Reply(status=429, body=_CORRUPT_GZIP, headers={"Content-Encoding": "gzip", "Retry-After": "30"})
+    async with LocalHttpServer((reply,)) as server:
+        response = await _transport().request("GET", f"{server.base_url}/search")
+
+    assert (response.status_code, response.headers["retry-after"], response.body) == (429, "30", b"")
+    assert response.content_undecodable is not None and response.content_undecodable.startswith("the gzip stream")
 
 
 def test_one_shot_asyncio_run_needs_no_lifecycle() -> None:
