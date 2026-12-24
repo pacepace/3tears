@@ -394,10 +394,11 @@ PINNED: dict[str, str] = {
     # rating's confirmed draft 17.11, the schedule 17.12, its per-measure thresholds 17.13, its bars 17.14, an
     # exploratory campaign's reference arm 17.15, a campaign's arm dispositions 17.16, a design's primary readings
     # 17.17, a template's unit dimensions 17.18, a person's label of a unit 17.19, a blind read's unit 17.20, a judge
-    # case of one unit 17.21, a web budget's nomination rule 17.22, a model rating's read and served model 17.23.
+    # case of one unit 17.21, a web budget's nomination rule 17.22, a model rating's read and served model 17.23, a
+    # campaign's planned arms and an aspect's pass checks 17.24.
     # It is no part of what a run, cell, pool, pairing, analysis or
     # reporter case keys on.
-    "durable version": "17.23",
+    "durable version": "17.24",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
     "readings": "29f0e8ce68005f27cfc8ff7c76ef3623a174125af4a46b8e587bb7af7d88ebc9",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",
