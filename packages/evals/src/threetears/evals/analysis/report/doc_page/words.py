@@ -77,7 +77,15 @@ __all__ = [
     "PAGE_WORD",
     "PASS_RATE_NAME",
     "SEVERITY_WORDS",
+    "FOR_AND_AGAINST",
+    "OPTIONS_DIFFER",
     "SLOT_TITLES",
+    "SLOT_TITLES_NO_CONTROL",
+    "SWITCH_FROM",
+    "TESTS_CASES",
+    "TESTS_CHECKS",
+    "TESTS_SAID",
+    "SWITCH_TO",
     "SMALLER_CAVEATS",
     "SMALL_COUNTS",
     "SURE_SAID",
@@ -93,8 +101,8 @@ __all__ = [
 SLOT_TITLES: Final[dict[str, str]] = {
     "recommendation": "Recommendation",
     "what_explains_it": "What explains it",
-    "in_its_favour": "In its favour",
-    "against_it": "Against it",
+    "in_its_favour": "What gets better",
+    "against_it": "What gets worse",
     "why_not": "Why not the others",
     "watch": "Watch",
     "next": "Next",
@@ -105,6 +113,25 @@ SLOT_TITLES: Final[dict[str, str]] = {
     "what_is_tangled": "What is tangled",
     "known_despite_it": "What we know despite it",
 }
+
+#: Over the lines saying what each aspect tests: how many there are, with the cases each ran where every one ran as many,
+#: and after a line, how many checks a trial on it has to meet, since a rate over many checks reads lower than one over few.
+TESTS_SAID: Final = {"one": "What was tested", "many": "{count} tests"}
+TESTS_CASES: Final = {"one": ", on {cases} cases", "many": ", {cases} cases each"}
+TESTS_CHECKS: Final = {"one": "{count} check", "many": "{count} checks"}
+
+#: The two entries that say what each side of the call has for it: they head the group, whose heading says what they are
+#: read about.
+FOR_AND_AGAINST: Final = ("in_its_favour", "against_it")
+
+#: The heading over page one's entries, which says what "better" and "worse" are about: one candidate against the control
+#: is what a switch to it would change; several, what leaving the control would; with no control nothing is switched from.
+SWITCH_TO: Final = "What switching to {arm} would change"
+SWITCH_FROM: Final = "What switching from {control} would change"
+OPTIONS_DIFFER: Final = "How the options differ"
+
+#: The same two entries' titles where there is no control: nothing gets better or worse than what is there today.
+SLOT_TITLES_NO_CONTROL: Final[dict[str, str]] = {"in_its_favour": "In favour", "against_it": "Against"}
 
 #: The pass rate's name on page one, which no input labels: it is what the trials came to, not a measure a host declares.
 PASS_RATE_NAME: Final = "pass rate"

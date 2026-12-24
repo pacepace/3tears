@@ -335,6 +335,10 @@
      "type": ["string", "null"],
      "description": "How the aspect is graded, in a sentence or two."
     },
+    "definition": {
+     "type": ["string", "null"],
+     "description": "What the aspect's eval says it tests, in its author's words; none where the input does not say."
+    },
     "graded_by": {
      "type": ["string", "null"],
      "enum": ["judged", "checked", null],

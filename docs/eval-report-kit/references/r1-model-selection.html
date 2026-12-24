@@ -30,7 +30,8 @@
   --seq-0:#eef4fc; --seq-1:#cde2fb; --seq-2:#9ec5f4; --seq-3:#5598e7; --seq-4:#256abf; --seq-5:#104281;
   --seq-t0:#11151b; --seq-t1:#11151b; --seq-t2:#11151b; --seq-t3:#11151b; --seq-t4:#ffffff; --seq-t5:#ffffff;
   --div-neg:#d03b3b; --div-mid:#f0efec; --div-pos:#2a78d6;
-  --f-display:var(--host-font-body,"IBM Plex Sans Condensed","IBM Plex Sans","Arial Narrow",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif);
+  /* headings in the body's faces: a condensed face the page does not ship falls back to a squeezed one */
+  --f-display:var(--host-font-body,"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif);
   --f-body:var(--host-font-body,"IBM Plex Sans",system-ui,-apple-system,"Segoe UI",Roboto,Arial,sans-serif);
   --f-mono:var(--host-font-mono,"IBM Plex Mono",ui-monospace,"SF Mono",Menlo,Consolas,monospace);
   --t-xs:.75rem; --t-sm:.875rem; --t-base:1rem; --t-lg:1.25rem; --t-hero:1.75rem;
@@ -118,6 +119,14 @@ code,.mono{font-family:var(--f-mono)}
 [data-page="doc"]>.bluf :is(p,li){max-width:var(--one)}
 [data-page="doc"]>.bluf :is(p:not(.how),li){text-wrap:pretty}
 .sure{font-weight:600;color:var(--warn)}
+/* what each aspect tests, small, so the table's first column needs no explaining and the headline stays the largest */
+.tests{font-size:var(--t-sm);line-height:1.5;color:var(--ink-2)}
+.tests>p{font-weight:600}
+.tests dl{margin:.2rem 0 0;display:grid;grid-template-columns:fit-content(11rem) minmax(0,1fr);gap:.15rem 1rem}
+.tests dl>div{display:contents}
+.tests dt{font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.tests dd{margin:0;min-width:0;text-wrap:pretty}
+.tests .n{color:var(--muted);white-space:nowrap}
 .versus{display:grid;gap:.45rem;min-width:0}
 .versus table{font-size:var(--t-base);line-height:1.4}
 .versus .tbl :is(th,td){padding:.28rem .75rem;min-width:0;vertical-align:baseline}
@@ -140,13 +149,25 @@ code,.mono{font-family:var(--f-mono)}
 .versus .how,.also{font-size:var(--t-sm);line-height:1.45;color:var(--muted)}
 .versus .how+.how{margin-top:-.3rem}
 .versus+.also{margin-top:-.75rem}
-.points{display:grid;gap:.35rem}
-.points b{font-weight:600}
+/* the entries, and the caveat to weigh first: what each is about in a column of its own, small and strong, and what it
+   says at body size beside it, a hairline between two, so an entry is found without reading the others */
+.points{display:grid;gap:.5rem;margin-top:.35rem}
+:is(.points,.caveats) dl{margin:0}
+:is(.points,.caveats) dl>div{display:grid;grid-template-columns:10.5rem minmax(0,1fr);gap:.1rem 1.25rem;align-items:baseline}
+:is(.points,.caveats) dt{font-size:var(--t-sm);font-weight:600;line-height:1.5;color:var(--ink-2);overflow-wrap:anywhere}
+:is(.points,.caveats) dd{margin:0;line-height:1.5;min-width:0;overflow-wrap:anywhere;text-wrap:pretty}
+.colon{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+.points dl{border-top:1px solid var(--line)}
+.points dl>div{padding-block:.5rem;border-bottom:1px solid var(--line)}
 .before{display:grid;gap:.35rem}
 .how-sure{color:var(--ink-2)}
-/* the caveats read as the entries above them do: a bold lead-in and one sentence, the count of the rest after it on the
-   same line, its fold opening below */
-.caveats>p,.caveats>details{display:inline}
+/* the caveat to weigh first is boxed apart from the entries, in their two columns, and the count of the rest stands
+   under its text; with none to say first, the count and the open findings share a line */
+.caveats.weigh{border-left:3px solid var(--warn);background:var(--sunk);border-radius:0 var(--r) var(--r) 0;padding:.65rem 1rem}
+.caveats.weigh dl>div{grid-template-columns:9.3rem minmax(0,1fr)}
+.caveats.weigh>:not(dl){margin-left:10.55rem}
+.caveats.weigh>details{margin-top:.3rem}
+.caveats:not(.weigh)>:is(p,details){display:inline}
 .caveats summary{display:inline-block}
 .caveats>details:not([open])::details-content{display:none}
 .caveats>details:not(:last-child){margin-right:.5rem}
@@ -172,6 +193,10 @@ section>header .body{color:var(--ink-2)}
    so the verdict is never past the edge */
 @media (max-width:560px){
   [data-page="doc"]>.bluf>h1 .id{white-space:normal}
+  .tests dl{grid-template-columns:minmax(0,1fr);gap:0}
+  .tests dd{margin-bottom:.3rem}
+  .points dl>div,.caveats.weigh dl>div{grid-template-columns:minmax(0,1fr)}
+  .caveats.weigh>:not(dl){margin-left:0}
   .versus table{font-size:var(--t-sm)}
   .versus .tbl :is(th,td){padding-inline:.3rem}
   .versus .tbl :is(thead th,tr.of th){font-size:var(--t-xs)}
@@ -221,7 +246,7 @@ section>header{display:grid;gap:.35rem;max-width:var(--col)}
 .legend i{display:inline-block;width:10px;height:10px;border-radius:50%;margin-right:.4rem;vertical-align:-1px}
 .legend i.sq{border-radius:2px}
 .grid2{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,30rem),1fr));gap:1rem}
-.mult{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(100%,15.5rem),1fr));gap:1rem}
+.mult{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,15.5rem),1fr));gap:1rem}
 .mult .fig{padding:.8rem .8rem .5rem;display:flex;flex-direction:column}
 .mult .fig .chart{margin-top:auto;padding-top:.4rem}
 .mult h4{margin:0 0 .15rem;font-family:var(--f-display);font-size:var(--t-base);font-weight:600}
@@ -1194,7 +1219,7 @@ function kMount(host){const st=host._kit;kUnmount(st);host.innerHTML="";const ki
     if(d.panels==null){const box=H("div");host.appendChild(box);one(box,d);return;}
     // small multiples: each panel is the chart's own fields overlaid with the panel's
     kList(d,"panels");const {panels,legend,panel_min_rem,...shared}=d;const grid=H("div",{class:"mult"});
-    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fill,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
+    if(panel_min_rem!=null)grid.style.gridTemplateColumns=`repeat(auto-fit,minmax(min(100%,${kNum(panel_min_rem,0,"panel_min_rem")}rem),1fr))`;host.appendChild(grid);
     for(const p of panels){const fig=H("div",{class:"fig"});grid.appendChild(fig);const h4=H("h4");if(p.tag)h4.appendChild(kArmChip(p.tag,p.title||"",p.color));else h4.textContent=p.title||"";fig.appendChild(h4);
       if(p.subtitle)fig.appendChild(kTxt("div","sub",p.subtitle));
       if(Object.keys(p).some(k=>!K_PANEL_TEXT.includes(k))){const box=H("div",{class:"chart"});fig.appendChild(box);one(box,{...shared,...p});}}}

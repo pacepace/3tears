@@ -880,8 +880,8 @@ the third-party quota of every corpus again.
 #: The version every stored report document and report session is written under, and the only one a read of one
 #: accepts: a space of its own, apart from :data:`REGENERABLE_SCHEMA_VERSION`, so a change to the report writer's
 #: stored record refuses report documents and their sessions and never an analysis, an insight, a judge profile, a
-#: report plan or a snapshot. A stored report document is read strictly (``kernel/report_doc.py``), so every change
-#: to its document, its generation record or its sessions moves this number, and a stale one is refused by its version
+#: report plan or a snapshot. A stored report document is read strictly (``kernel/report_doc.py``), so a change
+#: to its document, its generation record or its sessions that an older document would not read whole under moves this number, and a stale one is refused by its version
 #: alone, before its body is read, with the remedy to drop it (``EvalStorage.drop_derived(scopes)``) and write the
 #: report again.
 #:
@@ -899,7 +899,10 @@ the third-party quota of every corpus again.
 #:   compares with the control), ``also_tested``, an entry's own ``title`` and three slot words
 #:   (``what_explains_it``, ``in_its_favour``, ``against_it``); ``lede`` may be null, and at most four entries stand
 #:   where eight did. A v14 document names nothing to compare, so it is refused by its version and its report written
-#:   again; the analyses, snapshots and insights beside it are untouched.
+#:   again; the analyses, snapshots and insights beside it are untouched. Later, under the same number: ``tests``, what
+#:   each aspect tests, left out while empty. It is the one change of shape that did not move the number: a v15
+#:   document without it is whole, so a bump would have dropped every stored report for a field it may lack. A build
+#:   from before it refuses a document that holds it as an extra field, so every reader is upgraded first.
 REPORT_DOC_SCHEMA_VERSION: int = 15
 """The version every report document and report session is written under, and the only one a read of one accepts.
 

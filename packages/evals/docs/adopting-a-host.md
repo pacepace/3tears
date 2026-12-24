@@ -2426,7 +2426,7 @@ value, so you set only the ones you want:
 
 | Token | What it sets | Page default, light / dark |
 |---|---|---|
-| `--host-font-body` | body text and headings | `"IBM Plex Sans"` (headings `"IBM Plex Sans Condensed"`), then `system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif` |
+| `--host-font-body` | body text and headings | `"IBM Plex Sans"`, then `system-ui, -apple-system, "Segoe UI", Roboto, Arial, sans-serif` |
 | `--host-font-mono` | ids, expressions, payloads | `"IBM Plex Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace` |
 | `--host-color-text` | text | `#11151b` / `#eef1f5` |
 | `--host-color-muted` | quiet text: captions, tick labels | `#5f6774` / `#8a93a1` |

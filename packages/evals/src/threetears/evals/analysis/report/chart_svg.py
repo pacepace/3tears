@@ -77,6 +77,10 @@ _WIDTHS: tuple[tuple[str, int], ...] = (("viz-narrow", 360), ("viz-mid", 640), (
 #: A small multiple's width: the kit's narrowest panel (``.mult``'s 15.5rem) and a little over.
 _PANEL_WIDTH = 280
 
+#: The width each of two panels is drawn at where the page has room for both at full size: two share a row that three or
+#: four fill, and a panel drawn for a quarter of it would be blown up to nearly twice its size, text and all.
+_PAIR_WIDTH = 490
+
 #: The one line a figure carries where its kind is not drawn here.
 AS_TABLE_NOTE = "This chart is shown as its table."
 
@@ -102,6 +106,8 @@ CHART_STYLE = """
   .chart-drawn svg.viz-narrow { display: block; }
 }
 @container (min-width: 800px) {
+  .chart-drawn .pair svg.viz-panel { display: none; }
+  .chart-drawn .pair svg.viz-pair { display: block; }
   .chart-drawn svg.viz-mid { display: none; }
   .chart-drawn svg.viz-wide { display: block; }
 }
@@ -2064,16 +2070,17 @@ def _holds_no_row(chart: Any) -> bool:
 
 
 def _panels(chart: Any, draw: _Drawer, title: str) -> str:
-    """Small multiples, as the kit lays them out: each panel the chart's fields overlaid with its own, drawn once at
-    a panel's width; a panel of text alone a text card."""
+    """Small multiples, as the kit lays them out: each panel the chart's fields overlaid with its own, drawn at a
+    panel's width, and one of two at :data:`_PAIR_WIDTH` too, for a wide page; a panel of text alone a text card."""
     shared = chart.model_dump(mode="json", exclude_none=True, by_alias=True, exclude=set(_CHART_ONLY))
     model = _PANEL_MODELS[type(chart)]
     width = max(_PANEL_WIDTH, (chart.panel_min_rem or 0) * 16)
     style = (
-        f' style="grid-template-columns:repeat(auto-fill,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
+        f' style="grid-template-columns:repeat(auto-fit,minmax(min(100%,{_n(chart.panel_min_rem)}rem),1fr))"'
         if chart.panel_min_rem is not None
         else ""
     )
+    pair = len(chart.panels) == 2 and width < _PAIR_WIDTH
     cards = []
     for panel in chart.panels:
         own = panel.model_dump(mode="json", exclude_none=True, by_alias=True, exclude=set(_PANEL_TEXT))
@@ -2086,7 +2093,10 @@ def _panels(chart: Any, draw: _Drawer, title: str) -> str:
             if _holds_no_row(one):
                 card += f'<p class="chart-note">{_escape(AS_TABLE_NOTE)}</p>'
             else:
-                card += f'<div class="chart-panel">{_svg(draw(one, width), width, "viz-panel", named)}</div>'
+                drawn = _svg(draw(one, width), width, "viz-panel", named)
+                if pair:
+                    drawn += _svg(draw(one, _PAIR_WIDTH), _PAIR_WIDTH, "viz-pair", named)
+                card += f'<div class="chart-panel{" pair" if pair else ""}">{drawn}</div>'
         cards.append(f'<div class="fig">{card}</div>')
     return f'<div class="mult"{style}>{"".join(cards)}</div>'
 

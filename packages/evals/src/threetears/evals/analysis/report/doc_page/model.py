@@ -50,6 +50,7 @@ __all__ = [
     "DocCompareRow",
     "DocConfidence",
     "DocEntry",
+    "DocTest",
     "DocEvidence",
     "DocFinding",
     "DocNext",
@@ -151,6 +152,16 @@ class DocCompare(EvalDocumentModel):
         "trials each rate is over and what passes."
     )
     aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
+
+
+class DocTest(EvalDocumentModel):
+    """What one aspect tests, in the writer's line, with how many checks a trial on it has to meet."""
+
+    aspect: str = Field(description="The aspect's name, as the tables print it.")
+    text: ModelProse = Field(description="What it tests, its keys written out.")
+    checks: str = Field(
+        description="How many checks a trial has to meet, code's; empty where the input states no rule."
+    )
 
 
 class DocEntry(EvalDocumentModel):
@@ -285,11 +296,30 @@ class DocPage(EvalDocumentModel):
     headline: ModelProse
     lede: ModelProse = Field(description="One sentence under the headline; empty for none.")
     flag: ModelProse = Field(description="What a reader must know first; empty for none.")
+    # Both left out while empty, so the page of a document that says none is the page it was.
+    tests_title: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="Code's line over the tests: how many, and the cases each ran.",
+    )
+    tests: list[DocTest] = Field(
+        default_factory=list,
+        exclude_if=lambda held: not held,
+        description="What each aspect tests, under the headline.",
+    )
     compare: DocCompare | None = Field(description="Page one's comparison table; None where it compares nothing.")
     also_tested: ModelProse = Field(
         description="One or two sentences on the arms the table leaves out; empty for none."
     )
-    decision: list[DocEntry] = Field(description="Page one's entries, in the document's order.")
+    decision_title: str = Field(
+        default="",
+        exclude_if=lambda said: not said,
+        description="The heading over page one's entries, code's: what the gains and losses under it are read about. "
+        "Empty where no entry says either.",
+    )
+    decision: list[DocEntry] = Field(
+        description="Page one's entries: what gets better, then what gets worse, then the rest in the document's order."
+    )
     confidence: DocConfidence
     claims: list[DocClaim] = Field(description="The claims, in the document's order.")
     explore: TableBlock | None = Field(description="What a reader could change, as prose rows; None for none.")
@@ -333,14 +363,18 @@ _OPENERS = frozenset(
 )
 
 
-def caveats_said(confidence: DocConfidence) -> str:
+def caveats_said(confidence: DocConfidence, *, run_in: bool = True) -> str:
     """The caveats page one says, run in after its lead-in as its entries are: the first in lower case where it opens on
     a word that is no name.
 
     :param confidence: The page's confidence.
+    :param run_in: Whether they follow their lead-in on its line; False where they stand in a column of their own, and
+        so open as a sentence does.
     :return: The sentences; empty for none.
     """
     said = " ".join("".join(caveat_parts(line)) for line in confidence.leads)
+    if not run_in:
+        return said
     return said[:1].lower() + said[1:] if said.partition(" ")[0].lower() in _OPENERS else said
 
 

@@ -192,6 +192,14 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         yield [one_line(page.lede)]
     if page.flag:
         yield [one_line(page.flag)]
+    if page.tests:
+        yield [
+            f"{page.tests_title}:",
+            *(
+                f"- {one_line(test.aspect)}: {one_line(test.text)}{f' ({test.checks})' if test.checks else ''}"
+                for test in page.tests
+            ),
+        ]
     if page.compare is not None:
         yield [
             *pipe_table(*compare_rows(page.compare)),
@@ -199,7 +207,10 @@ def _above(page: DocPage, *, editor: bool) -> Iterator[list[str]]:
         ]
     if page.also_tested:
         yield [one_line(page.also_tested)]
-    yield [f"{one_line(entry.title)}: {one_line(entry.text)}" for entry in page.decision]
+    yield [
+        *([f"## {one_line(page.decision_title)}"] if page.decision_title else []),
+        *(f"{one_line(entry.title)}: {one_line(entry.text)}" for entry in page.decision),
+    ]
     confidence = page.confidence
     if confidence.sure:
         yield [confidence.sure]

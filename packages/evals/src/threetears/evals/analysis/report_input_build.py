@@ -496,6 +496,7 @@ class _Builder:
         return Aspect(
             id=label,
             name=aspect.short_name or label,
+            definition=aspect.definition,
             margin=declared.margin if declared is not None else None,
             asked=aspect.question_declared,
             exploratory_measures=list(aspect.reading_scope.exploratory_measures),

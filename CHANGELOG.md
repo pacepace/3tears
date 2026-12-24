@@ -6,6 +6,43 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: a written report says what each aspect tests
+
+**Added.**
+
+- `ReportDoc.tests`: a line for each aspect saying what it tests, for a reader who has never seen the eval, printed between
+  the headline and the table with how many checks a trial has to meet (code's count, off the aspect's pass rule). The report
+  writer writes it from the eval's own intent and description, so an eval of any kind gets one with nothing filled in for it.
+- A new report that leaves out the line of an aspect whose eval states a definition is refused by the page's check, naming the
+  aspect. A snapshot frozen before this build holds no definition, and asks for none.
+- `AnalysisContextBundle.definition`, `ReportInput`'s `Aspect.definition` and `campaign_overview`'s aspect row carry the
+  definition. It is in no bundle fingerprint. It is part of a report input's digest, so a campaign frozen before this build,
+  or before its eval's words were corrected, freezes as a new snapshot, and a report written again says what was tested.
+
+**Upgrade order.** `REPORT_DOC_SCHEMA_VERSION` stays 15: a report stored before this build reads and draws as it did, without
+the lines, where a bump would have dropped every one. The report document has no minor version, so a build before this one
+refuses a report that carries the lines, and a snapshot that carries a definition, as an extra field, without naming a
+version. Upgrade every process that reads reports or snapshots before the first snapshot is frozen on this build; after one
+is, a rollback past this build cannot read it.
+
+### evals: page one of a written report reads at a glance
+
+**Changed.**
+
+- Page one's entries are a label column and a text column with a rule between two, in place of same-size paragraphs, and the
+  caveat to weigh first stands in a box of its own. On a phone a label stands over its text.
+- The entries sit under a heading that says what they are read about: `What switching to <candidate> would change` for one
+  candidate against the control, `What switching from <control> would change` for more, `How the options differ` with no control. It
+  is code's, read off the comparison, so a stored report shows it without being written again (`DocPage.decision_title`,
+  empty where no entry says a gain or a loss).
+- The `in_its_favour` and `against_it` entries are titled `What gets better` and `What gets worse` (`In favour` and `Against` with
+  no control), and come first. The slot keys are unchanged, and so is a title the writer gave.
+- Headings use the body's faces. The stack named IBM Plex Sans Condensed, which no page ships, then Arial Narrow, so most
+  readers saw squeezed headings.
+- On the script-free page, one of two panels is drawn for the half row it fills, where it was a quarter-row drawing enlarged.
+- A row of chart panels fills its width: three panels no longer leave room for a fourth. A panel per aspect is titled with a
+  capital, as the tables name it.
+
 ### evals: a recording refuses a client asking for another temperature (#1659)
 
 **Changed.**

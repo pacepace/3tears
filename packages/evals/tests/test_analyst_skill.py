@@ -44,6 +44,7 @@ from threetears.evals.kernel.report_doc import (
     ENTRY_CHARS,
     HEADLINE_CHARS,
     LEDE_CHARS,
+    TEST_CHARS,
     TITLE_CHARS,
 )
 
@@ -77,6 +78,7 @@ PAGE_ONE_CAPS = {
     "headline": HEADLINE_CHARS,
     "also_tested": ALSO_TESTED_CHARS,
     "entry": ENTRY_CHARS,
+    "test": TEST_CHARS,
     "title": TITLE_CHARS,
     "lede": LEDE_CHARS,
     "heading": CLAIM_HEADING_CHARS,
@@ -331,6 +333,7 @@ def test_page_one_is_a_capped_decision_and_a_caveat_is_one_plain_clause() -> Non
     rows = {line.split("|")[1].strip(): line for line in writing.splitlines() if line.startswith("| `")}
     assert rows["`headline`"].rstrip().endswith(f"| {PAGE_ONE_CAPS['headline']} |")
     assert "No hedging clause" in rows["`headline`"]
+    assert rows["`tests`"].rstrip().endswith(f"| {PAGE_ONE_CAPS['test']} |")
     assert rows["`also_tested`"].rstrip().endswith(f"| {PAGE_ONE_CAPS['also_tested']} |")
     assert rows["`decision`"].rstrip().endswith(f"| {PAGE_ONE_CAPS['entry']}; `title` {PAGE_ONE_CAPS['title']} |")
     assert "At most four entries" in rows["`decision`"]

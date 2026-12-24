@@ -6,7 +6,7 @@ field can open a ``<script>``, a ``<link>``, an event-handler attribute or a ``j
 exactly one script, written by this module and never from a field: the kit's ``kit.js``, shipped beside this module
 as package data, inlined verbatim as the last element of the body. It draws each chart from its data, and a chart's
 data reaches the page only as JSON escaped into its ``data-chart`` attribute, every string in it text the kit sets as
-text. The page loads nothing: its faces are a local stack (IBM Plex Sans, Sans Condensed and Mono where the reader
+text. The page loads nothing: its faces are a local stack (IBM Plex Sans and Mono where the reader
 has them, then the system's faces, ending in a generic family), so a sandboxed frame that blocks every host sets it as
 it would anywhere. Every link is a ``#`` link to a place on the page itself. Drill-down is ``<details>``; moving
 between the screens is ``#`` anchors; neither needs the script.

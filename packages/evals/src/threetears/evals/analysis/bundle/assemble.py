@@ -801,6 +801,7 @@ def _assembled(
         campaign_id=view.campaign_id,
         aspect=view.aspect,
         short_name=view.short_name,
+        definition=_definition(runs, templates),
         goal_check_names=_check_names(runs, templates),
         stratum_names=_stratum_names(runs, templates),
         subject_id=view.subject_id,
@@ -1418,6 +1419,16 @@ def _lever_facts(
         for lever in sorted(levels)
     }
     return {lever: held for lever, held in facts.items() if held != LeverFacts()}
+
+
+def _definition(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) -> str | None:
+    """What the member runs' eval says it tests: its intent, which every template of every kind states, then its
+    description where it has one. None where its template no longer resolves, or the runs span several."""
+    ran = {run.template_id for run in runs if run.template_id}
+    template = templates.get(ran.pop()) if len(ran) == 1 else None
+    if template is None:
+        return None
+    return "\n\n".join(part for part in (template.intent.strip(), template.description.strip()) if part)
 
 
 def _stratum_names(runs: Sequence[EvalRun], templates: Mapping[str, EvalTemplate]) -> dict[str, str]:

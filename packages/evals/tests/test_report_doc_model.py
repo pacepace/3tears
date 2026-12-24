@@ -236,6 +236,7 @@ def test_a_tradeoff_s_lean_is_not_a_recommendation(name: str) -> None:
 _ID_FIELDS = frozenset(
     {
         "recommends[]",
+        "tests[].aspect",
         "compare.against",
         "compare.arms[]",
         "compare.measures[]",
