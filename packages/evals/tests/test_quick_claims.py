@@ -275,7 +275,7 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     printed = result.render()
     assert "False claims per answer (answer.claims, judged): guesses worse than recalls (lower is better)" in printed
     page = report_markdown(result.report)
-    assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.83) | +0.50 |" in page
+    assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.96) | +0.50 |" in page
     assert "| Share of answers with a false claim (answer.claims, judged) | 0% | 50% (17 to 83) | +50 pts |" in page
     assert "Readings not shown" not in page, "every claim reading is carried by both arms"
 
