@@ -13,7 +13,7 @@ from typing import Literal
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, cost_measures, costs_per_thousand
 from threetears.evals.analysis.cell_mean import CellMeanInterval, NoCellMean, cell_mean_interval
 from threetears.evals.analysis.errors import UnresolvableReference
-from threetears.evals.analysis.report.cost_unit import per_noun
+from threetears.evals.analysis.report.cost_unit import month_dollars, per_noun
 from threetears.evals.analysis.report.keys.counts import _spelled_cell
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure, Scale, _count
 from threetears.evals.analysis.report.keys.names import _measure_reader_name
@@ -41,7 +41,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
 )
 from threetears.evals.analysis.report_input import Contrast, Judged, Measure, ReportInput, Stat, Unanswered
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, surviving_arms, undecided_arms
-from threetears.evals.kernel.numbers import group_thousands, month_dollars
+from threetears.evals.kernel.numbers import group_thousands
 
 
 # --- prices: one option priced in another, on one gain axis -------------------------------------------------------

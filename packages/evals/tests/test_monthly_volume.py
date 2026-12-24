@@ -24,12 +24,13 @@ from threetears.evals import Answer, Eval
 from threetears.evals.actions import MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.analyst.price import price_tradeoff
 from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.cost_unit import month_dollars
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.service import assemble_campaign_bundle
-from threetears.evals.kernel.numbers import month_dollars, spell_dollars
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.ops.analysis import CampaignChanges, campaign_update
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, TOYHOST_SUBJECT, OpsFixture, ops_fixture

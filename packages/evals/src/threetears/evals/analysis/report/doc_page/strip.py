@@ -19,7 +19,7 @@ from collections.abc import Mapping, Sequence
 from typing import Final, Literal
 
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
-from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
+from threetears.evals.analysis.report.cost_unit import MoneyRuler, month_dollars, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
     COST_ABOUT,
@@ -49,7 +49,6 @@ from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LuckBand, luc
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.kernel.numbers import month_dollars
 from threetears.evals.kernel.report_doc import DecisionEntry, ReportDoc
 
 __all__ = ["SPENT", "from_the_document", "how_sure", "month_words", "switching_costs", "what_to_do"]
@@ -259,7 +258,7 @@ def month_words(volume: float, noun: str, forms: PageForms) -> dict[str, str]:
     """What a month's figure multiplies, in the words the strip and Method say it with: the volume, what it counts, and
     the cost of one."""
     noun = noun or "calls"
-    return {"volume": forms.count(round(volume)).text, "noun": noun, "one": per_one(noun)}
+    return {"volume": forms.count_cell(volume).value_text or "", "noun": noun, "one": per_one(noun)}
 
 
 def _tailed(lines: list[str], tail: str) -> str:

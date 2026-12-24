@@ -29,9 +29,9 @@ import pytest
 from packages.evals.tests.analyst_support import KAIRO, budget_inputs, fixture_inputs, fixture_snapshots
 from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.snapshot import frozen_input
-from threetears.evals.analysis.report.cost_unit import per_count
+from threetears.evals.analysis.report.cost_unit import month_dollars, per_count
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
-from threetears.evals.kernel.numbers import month_dollars, spell_multiple
+from threetears.evals.kernel.numbers import spell_multiple
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
     cost_basis,

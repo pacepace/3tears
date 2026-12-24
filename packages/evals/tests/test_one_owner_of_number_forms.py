@@ -339,6 +339,10 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/analysis/report/charts.py", "_restates", "signed_with_unit()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_restates", "with_unit()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/cost_unit.py", "MoneyRuler.spell", "spell_dollars()"): (1, _COST_UNIT),
+    ("threetears/evals/analysis/report/cost_unit.py", "month_dollars", "floor(log10)"): (
+        1,
+        "a number and no text: a month's money kept to what its estimated volume supports, once, where the figure is made",
+    ),
     ("threetears/evals/analysis/report/cost_unit.py", "per_count", "format_number()"): (1, _COST_UNIT),
     ("threetears/evals/analysis/report/cost_unit.py", "per_count", "group_thousands()"): (1, _COST_UNIT),
     ("threetears/evals/analysis/report/html_parts.py", "_head_width", "round()"): (1, _CSS_WIDTH),
@@ -420,8 +424,9 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
 #: that named a ``format_number()`` or ``format_signed()`` call there (a bundle's stored text, a quantity's helper,
 #: a stored reading's figure) name no site. 105: the report input's builder joined the numbers side, so its one
 #: entry (an interval level in the snapshot's text) names no site either. 93: money's one rule (owner ruling,
-#: 2026-12-24) is one call, so the entries that chose a set's money form, its ends and its changes' name no site.
-_PERMANENT_CEILING = 93
+#: 2026-12-24) is one call, so the entries that chose a set's money form, its ends and its changes' name no site. 94: a month's
+#: money is rounded once as a number, since its volume is an estimate (#1126).
+_PERMANENT_CEILING = 94
 
 #: The one-line remedy every failure of the rule ends with.
 _REMEDY = (

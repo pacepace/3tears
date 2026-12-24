@@ -54,8 +54,8 @@ from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.keys.luck import cost_contrast
-from threetears.evals.kernel.numbers import month_dollars, spell_dollars
-from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
+from threetears.evals.kernel.numbers import spell_dollars
+from threetears.evals.analysis.report.cost_unit import REPLIES, month_dollars, per_count, per_noun
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
     cost_basis,

@@ -201,7 +201,7 @@ def _case_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], p
 def _rerun_cost(report_input: ReportInput, aspect_id: str, arms: Sequence[str], cases: float, path: str) -> Figure:
     """What a rerun of ``cases`` cases on each of ``arms`` costs, in dollars: a total, as a run's test cost is."""
     cost = cases * _case_cost(report_input, aspect_id, arms, path)
-    return replace(_number(path, cost, "what the rerun costs", "usd"), total=True)
+    return _number(path, cost, "what the rerun costs", "usd")
 
 
 def _cases_today(report_input: ReportInput, aspect_id: str, arms: Sequence[str], path: str) -> Figure:
