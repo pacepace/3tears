@@ -29,6 +29,7 @@ from threetears.core.arrow_keys import (
     utc_micros,
 )
 from threetears.core.collections.epoch_change import key_text
+from threetears.core.process_workers import ProcessWorkers
 
 KEY = ("state", "run_id", "geo", "at")
 START = datetime(2026, 11, 3, 23, tzinfo=UTC)
@@ -274,17 +275,31 @@ def test_the_spellings_the_form_does_not_take_are_kept_as_written() -> None:
     assert stored_instants(pa.chunked_array([odd[:1], odd[1:]])).to_pylist() == odd
 
 
-def test_stored_instants_make_no_python_object_a_value() -> None:
-    """50k instants of mixed spellings, offsets and naive ones among them (reports read such a column value by value):
-    Arrow's buffers are not traced, every Python object is; one a value would be 50k strings of 32 bytes and more."""
+def _python_peak_of_stored_instants() -> int:
+    """the most Python memory :func:`stored_instants` of 50k mixed spellings held at once, as a worker's job: the bytes
+    of every Python object, Arrow's buffers not traced."""
     rng = np.random.default_rng(1)
     picks = pa.array(np.asarray(_SPELLINGS, dtype=object)[rng.integers(0, len(_SPELLINGS), 50_000)].tolist())
     tracemalloc.start()
     try:
         stored_instants(picks)
-        _, peak = tracemalloc.get_traced_memory()
+        return tracemalloc.get_traced_memory()[1]
     finally:
         tracemalloc.stop()
+
+
+async def test_stored_instants_make_no_python_object_a_value() -> None:
+    """50k instants of mixed spellings, offsets and naive ones among them (reports read such a column value by value):
+    one Python object a value would be 50k strings of 32 bytes and more.
+
+    Traced in a worker process that runs nothing else: ``tracemalloc`` counts every thread, so in this process another
+    thread's objects (a runner's heartbeat, a thread an earlier test left) counted too. Beside a thread making strings
+    the same call read 1.09 MB here, and 11 KB with none."""
+    worker = ProcessWorkers(workers=1, name="arrow keys, traced")
+    try:
+        peak = await worker.run(_python_peak_of_stored_instants)
+    finally:
+        await worker.close()
     assert peak < 256 << 10, f"{peak} bytes of Python objects for 50k instants"
 
 
