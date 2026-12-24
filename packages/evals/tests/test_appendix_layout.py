@@ -199,7 +199,7 @@ def test_a_comparison_says_its_luck_and_what_it_comes_to_and_the_stricter_test_s
     leap, noise = decided.table.rows
     assert (leap["luck"].text, leap["verdict"].text) == ("under 0.1% of the time", "Clearly better")
     assert leap["verdict"].status == "good"
-    assert (noise["luck"].text, noise["verdict"].text) == ("40% of the time", "Maybe worse")
+    assert (noise["luck"].text, noise["verdict"].text) == ("40% of the time", "No clear difference")
     assert noise["verdict"].status == "neutral", "what could be chance is no regression"
     assert laid.said == "2 comparisons: 1 clear, 1 could be chance"
     assert (stricter.heading, stricter.fold) == ("Stricter test, allowing for 2 comparisons", "it calls 1 of 2")

@@ -1,7 +1,7 @@
 """How a report says how likely luck is (``threetears.evals.analysis.report.luck_words``).
 
 Contracts held here: the owner's three bands at their edges; a printed share never reads as another band than its own;
-the verdict's strength follows the band and it names no direction where chance does as much as often as not; the retired
+the verdict's strength follows the band, and past the likely one it is one phrase that names no direction; the retired
 undecided wordings are matched and the plain ones that replace them are not.
 """
 
@@ -55,9 +55,12 @@ def test_the_phrase_completes_luck_alone_would_do_this() -> None:
     [
         (0.0001, False, False, "1214 clearly worse"),
         (0.055, False, False, "1214 likely worse"),
-        (0.167, True, True, "1214 maybe better"),
         (0.055, None, True, "1214 likely higher"),
-        (1.0, True, True, "no sign of a difference"),
+        (0.10, True, True, "1214 likely better"),
+        (0.1001, True, True, "no clear difference"),
+        (0.46, False, False, "no clear difference"),
+        (0.46, None, True, "no clear difference"),
+        (1.0, True, True, "no clear difference"),
     ],
 )
 def test_a_verdict_is_as_strong_as_its_luck(luck: float, better: bool | None, up: bool, said: str) -> None:
@@ -80,7 +83,7 @@ def test_a_retired_wording_is_matched(retired: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "plain", ["10 points lower (likely)", "could be chance", "no sign of a difference", HOW_TO_READ_LUCK]
+    "plain", ["10 points lower (likely)", "could be chance", "no clear difference", HOW_TO_READ_LUCK]
 )
 def test_a_plain_wording_is_not(plain: str) -> None:
     assert not RETIRED_UNDECIDED.search(plain)
@@ -89,7 +92,7 @@ def test_a_plain_wording_is_not(plain: str) -> None:
 def test_money_spent_says_it_costs_more_or_less_never_that_an_arm_is_worse() -> None:
     assert luck_verdict(0.0001, "1214", better=False, up=True, spend=True) == "1214 clearly costs more"
     assert luck_verdict(0.05, "", better=True, up=False, spend=True) == "likely costs less"
-    assert luck_verdict(0.8, "1214", better=False, up=True, spend=True) == "no sign of a difference"
+    assert luck_verdict(0.2, "1214", better=False, up=True, spend=True) == "no clear difference"
 
 
 @pytest.mark.parametrize(
@@ -99,7 +102,7 @@ def test_money_spent_says_it_costs_more_or_less_never_that_an_arm_is_worse() -> 
         (0.05, 1.27, "costs 27% more (likely)"),
         (0.0001, 0.6, "costs 40% less (clear)"),
         (0.2, 1.4, "no clear difference"),
-        (0.8, 1.02, "no sign of a difference"),
+        (0.8, 1.02, "no clear difference"),
     ],
 )
 def test_a_cost_says_how_many_times_the_controls_it_is(luck: float, multiple: float, said: str) -> None:

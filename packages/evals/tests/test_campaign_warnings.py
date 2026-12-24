@@ -422,7 +422,7 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
         ),
         (
             7,
-            "v2 is 5 points higher than production, no sign of a difference: luck alone would do this almost always",
+            "v2 is 5 points higher than production, no clear difference: luck alone would do this almost always",
             "The likely range puts v2 between 0 and 12 points better.",
         ),
     ],
@@ -549,7 +549,7 @@ def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
 
     (lead,) = _warned(shape.page().blocks, "verdict")
 
-    assert lead.startswith("Pass rate: R-ground is level with C, no sign of a difference: luck alone would do this ")
+    assert lead.startswith("Pass rate: R-ground is level with C, no clear difference: luck alone would do this ")
 
 
 def test_a_tie_a_margin_settles_is_no_tie() -> None:

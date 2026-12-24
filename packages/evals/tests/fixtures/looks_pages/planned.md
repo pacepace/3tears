@@ -4,16 +4,16 @@
 
 | Aspect | Cases | ▸ control · pass rate | candidate · pass rate vs control |
 |---|---|---|---|
-| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no sign of a difference (luck 100%)) |
-| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no sign of a difference (luck 100%)) |
+| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 100%)) |
+| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 100%)) |
 | All aspects (equal weight) | — | 78% (mean of the aspects above, each weighted equally) | 75% · -3 pts (95% interval -15 to +10) |
 
 <details><summary>By aspect, arm by arm</summary>
 
 | Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (pts) | Stricter interval (pts) | Margin (pts) | It calls |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no sign of a difference | -18 to +12 | -31 to +27 | — | No call |
-| not shown kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no sign of a difference | -18 to +12 | -31 to +27 | — | No call |
+| kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -31 to +27 | — | No call |
+| not shown kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -31 to +27 | — | No call |
 
 </details>
 
@@ -27,7 +27,7 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 
 ## kept
 
-no sign of a difference between candidate and control (luck alone would do this almost always).
+no clear difference between candidate and control (luck alone would do this almost always).
 
 <details><summary>kept in full</summary>
 
@@ -47,8 +47,8 @@ control (control) vs candidate · kept · 1 Nov 2026 · 40 cases × 1 repeat
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
 | Field accuracy | 58.2% (55.6 to 60.7) | 66.7% (61.5 to 71.5) | +8.5 pts | under 0.1% of the time | clearly better | +6.7 to +10.3 pts | 40 paired |
-| Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
-| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no sign of a difference | -18 to +12 pts | 40 paired |
+| Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
+| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no clear difference | -18 to +12 pts | 40 paired |
 
 <details><summary>Stricter test and statistics</summary>
 
@@ -78,8 +78,8 @@ No interval drawn, none computed: Fields stripped.
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
 | Field accuracy | 0.582 (0.561 to 0.603) | 0.667 (0.639 to 0.694) | +0.085 | under 0.1% of the time | clearly better | +0.067 to +0.103 | 40 paired |
-| Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
-| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no sign of a difference | -18 to +12 pts | 40 paired |
+| Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
+| Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no clear difference | -18 to +12 pts | 40 paired |
 
 <details><summary>Stricter test and statistics</summary>
 

@@ -24,6 +24,7 @@ from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
 from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
+    HALF_THE_TIME,
     LUCK_NOT_READ,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
@@ -32,9 +33,7 @@ from threetears.evals.analysis.report.luck_words import (
     luck_beside,
     luck_clause,
     luck_said,
-    luck_undecided,
     luck_verdict,
-    luck_word_moves,
     too_few_cases,
 )
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, UnknownTrials
@@ -116,15 +115,19 @@ class ChangeLuck:
 
     @property
     def undecided(self) -> bool:
-        """Whether only the trials not read on it keep the change from being said either way. Never said as no sign of a
-        difference: the other trials may show one."""
-        return self.unknown is not None and luck_undecided(self.luck) and self._changed
+        """Whether the trials not read on it take away what the others lean toward, luck doing as much at least half the
+        time with them counted. Never said as no clear difference, which would put it down to the cases: they are the
+        reason given. Short of that the change reads by its figure, with them beside it (:meth:`unknown_said`)."""
+        return self.unknown is not None and self.luck >= HALF_THE_TIME and self._changed
 
     @property
     def _changed(self) -> bool:
-        """Whether the trials not read on it change what the change comes to."""
-        without = self.unknown.luck_without if self.unknown is not None else None
-        return without is not None and luck_word_moves(float(without), self.luck)
+        """Whether the trials not read on it change what the change comes to: its band, or whether it leans either way."""
+        if self.unknown is None or self.unknown.luck_without is None:
+            return False
+        without = float(self.unknown.luck_without)
+        leaned, leans = without < HALF_THE_TIME, self.luck < HALF_THE_TIME
+        return luck_band(without) != luck_band(self.luck) or leaned != leans
 
     def unknown_said(self, arm: str, control: str) -> str | None:
         """Why the change is said no more strongly, where trials not read on it are the reason
@@ -593,7 +596,7 @@ def contrast_said(report_input: ReportInput, contrast: Contrast) -> str:
 
     :param report_input: The report input.
     :param contrast: One of its contrasts, corrected or exploratory.
-    :return: ``likely worse``, ``no sign of a difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
+    :return: ``likely worse``, ``no clear difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
         ``equivalent`` or ``untested`` where it holds no luck.
     """
     luck = contrast_luck(report_input, contrast)

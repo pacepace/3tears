@@ -590,7 +590,7 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 against production shown worse",
-        "Pass rate on billing: v3 is 5 points lower than production, no sign of a difference",
+        "Pass rate on billing: v3 is 5 points lower than production, no clear difference",
     ]
     assert len(bold) == 9 and ": luck alone would do this almost always" in regular, (bold, regular)
     pairs = s2_choice()

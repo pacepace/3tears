@@ -51,9 +51,9 @@ from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import contrast_luck
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, contrast_luck
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report_input import Contrast, ReportInput
+from threetears.evals.analysis.report_input import Contrast, ReportInput, UnknownTrials
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import BarOverride, CampaignArm, RateDrop
@@ -124,6 +124,27 @@ def test_two_like_arms_one_read_less_are_called_neither_way(
     tables = every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
     cells = [cell.text for table in tables for row in table.rows for cell in row.values()]
     assert any(said in cell for cell in cells), "and the appendix"
+
+
+@pytest.mark.parametrize(
+    ("luck", "without", "said", "reason"),
+    [
+        pytest.param(0.3, 0.001, "no clear difference", True, id="they_weaken_a_clear_gap"),
+        pytest.param(0.6, 0.001, "undecided", True, id="they_leave_nothing_of_a_clear_gap"),
+        pytest.param(0.6, 0.3, "undecided", True, id="they_leave_nothing_of_a_weak_lean"),
+        pytest.param(0.3, 0.2, "no clear difference", False, id="a_weak_lean_stays_one"),
+        pytest.param(0.9, 0.6, "no clear difference", False, id="there_was_no_lean"),
+    ],
+)
+def test_unknown_trials_are_the_reason_only_where_they_take_a_lean_away(
+    luck: float, without: float, said: str, reason: bool
+) -> None:
+    """Undecided is not "no clear difference": the trials that were read lean one way, and the others hold it open."""
+    unknown = UnknownTrials(arm=48, arm_ran=160, control=0, control_ran=160, luck_without=without)
+    read = ChangeLuck(luck=luck, better=False, up=False, unknown=unknown)
+
+    assert read.verdict("brisk") == said
+    assert (read.unknown_said("brisk", "steady") is not None) is reason
 
 
 @pytest.mark.parametrize("seed", range(6))

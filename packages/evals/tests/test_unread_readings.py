@@ -248,8 +248,8 @@ def test_a_gap_the_unread_trials_could_turn_round_is_given_no_luck_anywhere_on_t
 
     page = code_page(campaign, bundle)
     headline = next(line for line in page.splitlines() if line.startswith("**Pass rate: "))
-    assert "3 points higher than steady, no sign of a difference. " in headline
-    assert "luck alone would do this" not in page and "| — (not read) | no sign of a difference |" in page
+    assert "3 points higher than steady, no clear difference. " in headline
+    assert "luck alone would do this" not in page and "| — (not read) | no clear difference |" in page
 
 
 def test_a_check_s_own_row_reads_the_trials_it_was_not_recorded_on_and_never_calls_them_not_run() -> None:

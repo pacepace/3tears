@@ -51,7 +51,7 @@ from threetears.evals.analysis.report.doc_page.words import (
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
 from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NO_SIGN, LuckBand, luck_band, luck_spent
+from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LuckBand, luck_band, luck_spent
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -113,10 +113,10 @@ def _on(count: int, tests: int, *, first: bool, forms: PageForms, short: bool = 
 
 def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, short: bool, forms: PageForms) -> str:
     """How sure one arm's change on one measure is, in the words its rows carry: ``**Quality: undecided.** Likely worse
-    on 1 of 3 tests, maybe better on 1, no sign of a difference on 1.`` ``short``, for a line of several arms', it is a
-    clause that keeps what is clear or likely: ``quality undecided (likely worse on 1 of 3)``."""
+    on 1 of 3 tests, no clear difference on 2.`` ``short``, for a line of several arms', it is a clause that keeps what
+    is clear or likely: ``quality undecided (likely worse on 1 of 3)``."""
     counted = Counter(_fell(row, spend=spend) for row in rows)
-    order = sorted(counted, key=lambda fell: (_ORDER.index(fell[0]), fell[1] == NO_SIGN))
+    order = sorted(counted, key=lambda fell: _ORDER.index(fell[0]))
     head, tests = _head({kind for kind, _ in counted}), len(rows)
     parts = [
         f"{said} {_on(counted[kind, said], tests, first=not place, forms=forms, short=short)}".strip()

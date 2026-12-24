@@ -133,8 +133,8 @@ def _check(apart: float) -> dict[str, Any]:
     [
         (0.0004, -0.08, "under 0.1% of the time", "1017 clearly worse", "clear"),
         (0.05, -0.03, "5% of the time", "1017 likely worse", "likely"),
-        (0.2, -0.02, "20% of the time", "1017 maybe worse", "chance"),
-        (1.0, 0.0, "almost always", "no sign of a difference", "chance"),
+        (0.2, -0.02, "20% of the time", "no clear difference", "chance"),
+        (1.0, 0.0, "almost always", "no clear difference", "chance"),
     ],
 )
 def test_a_row_says_its_luck_and_what_it_comes_to(luck: float, delta: float, said: str, so: str, strength: str) -> None:
@@ -235,16 +235,18 @@ def test_a_row_whose_own_figures_would_mislead_is_over_the_shared_cases_and_says
         assert row.over in form
 
 
-def test_a_long_table_names_the_rows_with_no_sign_of_a_difference_in_one_line() -> None:
+def test_a_long_table_names_the_rows_luck_gives_at_least_half_the_time_in_one_line() -> None:
     """Five aspects by two arms: past eight rows, the arms on which luck gives the gap half the time or more are named
-    by aspect. At eight or fewer every row is drawn."""
+    by aspect, and one that reads "no clear difference" under that keeps its row and its figure. At eight or fewer every
+    row is drawn."""
 
-    def aspects(count: int) -> _Change:
+    def aspects(count: int, *, first: float = 0.7) -> _Change:
         def change(held: dict[str, Any]) -> None:
             passed = [c for c in held["contrasts"] if c["measure"] == "passed"]
             for at in range(1, count):
                 _another_aspect(held, f"place {at}")
-                held["contrasts"] += [{**c, "aspect": f"place {at}", "luck": 0.7} for c in passed]
+                luck = first if at == 1 else 0.7
+                held["contrasts"] += [{**c, "aspect": f"place {at}", "luck": luck} for c in passed]
 
         return change
 
@@ -259,10 +261,19 @@ def test_a_long_table_names_the_rows_with_no_sign_of_a_difference_in_one_line() 
     ]
     both = f"({_QWEN} and {_OTHER})"
     places = f"Place 1 {both}, Place 2 {both}, Place 3 {both} and Place 4 {both}"
-    said = f"No sign of a difference on {places}: the full results give how big one could still be."
-    assert long.compare.groups[0].quiet == said
+    said = (
+        "Left out here: {places}, where luck alone would give each gap at least half the time. The full results give "
+        "each figure and how big a difference could still be."
+    )
+    assert long.compare.groups[0].quiet == said.format(places=places)
     for form in (html.unescape(doc_page_html(long)), doc_page_markdown(long), above_appendix_text(long)):
-        assert "No sign of a difference on" in form and "Place 4" in form
+        assert "Left out here: Place 1" in form and "Place 4" in form
+
+    under = _page(comparing, aspects(5, first=0.4951))
+    assert under.compare is not None
+    kept = [(row.arm, row.luck, row.so) for row in _rows(under) if row.aspect == "Place 1"]
+    assert kept == [(arm, "49% of the time", "no clear difference") for arm in (_QWEN, _OTHER)]
+    assert under.compare.groups[0].quiet == said.format(places=places.removeprefix(f"Place 1 {both}, "))
 
 
 def test_an_arm_that_did_not_run_on_an_aspect_says_so_and_an_aspect_nobody_was_read_on_has_no_row() -> None:

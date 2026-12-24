@@ -163,7 +163,7 @@ class DocCompareRow(EvalDocumentModel):
         "other measure, and where either is not held.",
     )
     token: str = Field(default="", description="The arm's colour on the page, a kit token.")
-    quiet: bool = Field(default=False, description="Whether luck gives the gap at least as often as not.")
+    quiet: bool = Field(default=False, description="Whether luck gives the gap at least half the time.")
     too_few: bool = Field(default=False, description="Whether its cases are too few to say anything either way.")
 
 
@@ -182,7 +182,8 @@ class DocCompareGroup(EvalDocumentModel):
     rows: list[DocCompareRow] = Field(description="A row per aspect and arm, in the input's order of aspects.")
     quiet: str = Field(
         default="",
-        description="The rows of a long table that show no sign of a difference, in one line; empty for none.",
+        description="The rows a long table leaves out, luck giving each gap at least half the time, in one line; empty "
+        "for none.",
     )
 
 
