@@ -9,9 +9,10 @@ of ``analysis.report.figure_keys``, ``analysis.analyst.settle`` and ``analysis.a
   takes (s3's bars here; r2 with three trials a case in ``test_analyst_separation``); a design that repeats no case
   states no trials;
 - **a candidate's reading against its margin, or a floor read on it**: the change from the control against minus the
-  margin, on the reading's own interval at its level with each arm's cases (a floor on another rate: the two arms'
-  rates on that measure, as independent arms); with one arm and nothing named, every criterion, margin and floor
-  reading it; ``against`` names one, and a wrong one is refused naming those that read;
+  margin, at the level a rerun of it is judged at, over the cases it rests on (a floor on another rate: the change the
+  floor states in that rate); with one arm and nothing named, every criterion, margin and floor reading it;
+  ``against`` names one, a wrong one is refused naming those that read, and one whose every case reads alike is
+  refused a size, with the fewest cases that could settle it;
 - **an assumed count** is a what-if keyed ``assumed.<cases>.`` (or ``assumed.share.``): a slice whose figure states no
   count is read as holding it, a place whose figures state their count is read as they state it, and an assumption
   that fills nothing is refused.
@@ -251,10 +252,22 @@ def test_one_arm_with_nothing_named_reads_every_margin_and_floor_and_against_nam
     floors = [
         f"floor:{read.aspect}/{read.floor}" for read in held.floors if read.arm == arm and read.margin is not None
     ]
+    # The floor on a check both arms passed alike on every case: listed with the rest, and refused a size by name.
+    alike = [
+        f"floor:{read.aspect}/{read.floor}"
+        for read in held.floors
+        if read.arm == arm and [rate.case_spread for rate in read.to_settle] == [0]
+    ]
+    assert alike, "the control: s1 holds a floor whose every case reads alike"
     rows = settle_cases(held, [arm], limit=WHOLE).rows
     criteria = [f"criterion {criterion.id}" for criterion in held.criteria]
     assert [row.against for row in rows if row.against not in criteria] == margins + floors
+    assert [row.against for row in rows if "every case reads alike" in row.unsettled] == alike
     for against in margins + floors:
+        if against in alike:
+            with pytest.raises(RefusedInput, match="no size can be promised: the strict test needs at least 26 cases"):
+                settle_cases(held, [arm], against=against)
+            continue
         (row,) = settle_cases(held, [arm], against=against).rows
         assert row.against == against and row.line is not None
         assert row.line.key.startswith("settle.margin." if against.startswith("margin:") else "settle.floor.")

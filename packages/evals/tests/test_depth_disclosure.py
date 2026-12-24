@@ -83,8 +83,8 @@ def test_the_sentences_say_the_depths_in_plain_words() -> None:
         "rates, not reliability."
     )
     assert common_depth_sentence("character", 2, left_out=1) == (
-        "On character, pass^k is compared at depth 2, the fewest runs any arm gave a shared case, over all runs. 1 case "
-        "that some arm has no scored trial of is left out."
+        "On character, pass^k is compared at depth 2, the fewest runs any arm gave a shared case, over all runs. The "
+        "one case that some arm has no scored trial of is left out."
     )
     assert common_depth_sentence("character", None, left_out=4) == (
         "On character the arms share no case, so pass^k compares nothing between them."

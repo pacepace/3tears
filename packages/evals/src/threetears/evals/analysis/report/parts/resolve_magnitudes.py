@@ -99,6 +99,7 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.analyst.settle import SettleRow
 from threetears.evals.analysis.report.parts.cost_sources import cost_source_bars
+from threetears.evals.analysis.report.projection_words import MOST_NEEDED
 from threetears.evals.analysis.report.rows import PriceStep
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.style import humanize
@@ -393,23 +394,25 @@ def _settle_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[str]]
 
 def settle_notes(context: ChartContext) -> tuple[str, ...]:
     """What a settle chart or table says: a chart, what its bars are, at the level it is sized at; a table, whose
-    columns name what they are, nothing of its own; and either, once, that no size settles a row whose estimate sits
-    exactly on its line.
+    columns name what they are, only which rate a floor on several is counted for; and either, once, that no size
+    settles a row whose estimate sits exactly on its line.
 
     :param context: The chart being resolved, over the settle source.
     :return: The note.
     """
-    levels = {
-        str(row.item.level.value)
-        for row in context.rows()
-        if isinstance(row.item, SettleRow) and row.item.level is not None
-    }
+    rows = [(row.arm, row.item) for row in context.rows() if isinstance(row.item, SettleRow)]
     # A row on its line has no size that settles it, which is said once beneath. Its own ``what_would`` names the tool
     # call that sizes another, for the analyst: a page prints neither a call nor the ids it names.
-    on_line = any(isinstance(row.item, SettleRow) and row.item.settles == "on_the_line" for row in context.rows())
+    on_line = any(row.settles == "on_the_line" for _arm, row in rows)
     would = (SETTLE_ON_THE_LINE,) if on_line else ()
     if context.spec.kind == "table":
-        return would
+        several = {
+            (read.arm, f"floor:{read.aspect}/{read.floor}")
+            for read in context.report_input.floors
+            if len(read.to_settle) > 1
+        }
+        return (MOST_NEEDED, *would) if any((arm, row.against) in several for arm, row in rows) else would
+    levels = {str(row.level.value) for _arm, row in rows if row.level is not None}
     return (SETTLE_NOTE.format(each=SETTLE_EACH, level=", ".join(sorted(levels)) or "the snapshot's level"), *would)
 
 

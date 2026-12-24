@@ -274,16 +274,25 @@ def test_any_other_counted_reading_s_verb_is_neutral_never_a_decision_word_of_th
 
 
 def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> None:
+    """The row's own count and price, with how often a run of it settles the reading; where every case read alike no
+    such share is promised, and both say the count is the fewest that could."""
     page = s1_change().page()
     (lead,) = _said(page.blocks, "verdict", "answer")
     (settle,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
     counts = [
-        found.group(1)
+        row["observed"].text
         for row in settle.rows
-        if row["shows"].text.startswith("no worse") and (found := re.match(r"(\d+) cases", row["observed"].text))
+        if row["shows"].text.startswith("no worse") and row["observed"].text != "none would"
     ]
-    said = re.findall(r"settling it takes ([\d,]+) cases in all \(the To settle table\)\.", lead.text)
-    assert said == counts and counts[:2] == ["233", "31"]
+    sentences = (
+        r"If the arms differ as observed, a run of ([\d,]+) cases in all, about (\$[\d.]+), settles it four times in "
+        r"five \(the To settle table\)\."
+        r"|Every case read alike, so a run needs (at least [\d,]+) cases in all, about (\$[\d.]+), to settle it \(the "
+        r"To settle table\)\."
+    )
+    said = [f"{found[1] or found[3]} cases, {found[2] or found[4]}" for found in re.finditer(sentences, lead.text)]
+    assert said == counts and counts[:2] == ["352 cases, $1.41", "40 cases, $0.12"]
+    assert "at least 41 cases, $0.16" in counts
 
 
 def test_rung_4_s_three_surfaces_say_one_sentence_and_it_exits_clean(rungs: dict[str, _Surfaces]) -> None:

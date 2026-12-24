@@ -724,17 +724,12 @@ def _settle_line(
     line: float,
     higher_is_better: bool,
     field: str,
-    *,
-    in_points: bool = False,
 ) -> Figure:
     """What settling an arm's figure against a line reads, at ``field``: its distance toward passing, and the sizes at
     which an interval centred on it sits wholly on today's side of the line (clearing it where today's figure passes,
     confirming the miss where it fails), one-sided and, beside it, two-sided as a page prints its intervals; each size
-    in cases, and the trials it takes at today's repeats. ``in_points``: the figure is a change already in points (a
-    reading against a margin or a floor), not one on ``key``'s scale."""
+    in cases, and the trials it takes at today's repeats."""
     distance = spread.mean - line if higher_is_better else line - spread.mean
-    if field == "distance" and in_points:
-        return _number(path, distance, "the figure's distance from the line", "points", change=True)
     if field == "distance":
         # A distance is a change on ``key``, which a criterion's path names only by the criterion: it carries the measure
         # so it reads at that measure's changes' set, as the criterion's own gap does.

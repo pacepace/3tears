@@ -31,7 +31,7 @@ from typing import Any
 
 from pydantic import BaseModel
 
-from packages.evals.tests.analyst_support import KAIRO, TEXT_BUDGET, fixture_inputs, fixture_snapshots
+from packages.evals.tests.analyst_support import KAIRO, TEXT_BUDGET, budget_inputs, fixture_inputs, fixture_snapshots
 from packages.evals.tests.report_doc_support import strict_only
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
@@ -49,6 +49,7 @@ from threetears.evals.analysis.report.figure_keys import arm_settings
 from threetears.evals.analysis.report.parts.look import quantity
 from threetears.evals.analysis.report.parts.charting import contrast_unit_of
 from threetears.evals.analysis.report.parts.words import SETTLE_NO_SIZE, SETTLE_ON_THE_LINE
+from threetears.evals.analysis.report.projection_words import MOST_NEEDED
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import criterion_place
 from threetears.evals.analysis.style import humanize
@@ -253,6 +254,18 @@ def test_a_settle_row_on_its_line_says_no_size_settles_it_and_prints_no_tool_cal
         )
         seen += 1
     assert seen, "the control: r1's pick reads exactly its gate's line in one task"
+
+
+def test_a_settle_table_says_which_rate_a_floor_that_reads_several_is_counted_for() -> None:
+    """In the words the campaign's own table says it, and only under a table that holds such a floor: v3 and v4 leave
+    every rate of one open, v2 breaks it, and a chart of the same rows draws no count."""
+    held = budget_inputs()["s1"]
+    for arm, several in (("v2", False), ("v3", True), ("v4", True)):
+        assert several == any(len(read.to_settle) > 1 for read in held.floors if read.arm == arm)
+        table, bars = (_drawn(held, kind, _query("settle", arms=[arm])) for kind in ("table", "bars"))
+        assert table is not None
+        assert (MOST_NEEDED in table.notes) == several, (arm, table.notes)
+        assert bars is None or MOST_NEEDED not in bars.notes
 
 
 # =============================================================================

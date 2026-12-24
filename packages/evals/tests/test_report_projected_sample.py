@@ -2,15 +2,19 @@
 
 Discodon's character campaign (2026-10-17, 12 cases × 3) left its 10-point no-worse clause unsettled, and its memo's
 next step proposed "Expanding the case suite to 30 cases … would formally settle question q1 for roughly $0.40" (#846).
-That clause reads back as a floor. Code projects the independent cases that would show an unclear floor holds, with no
-true difference and with the difference as observed, each with its cost. It computes the bounded interval the floor
-was read on again at each count, over the run's own cases repeated, rather than scaling it as ``1/√n``: from a dozen
-cases that scaling overstates the bounded interval's need by up to about twice. The issue's "about 107" scaled the
-contrasts table's t interval, which never reads a floor, and is deliberately not what code computes. At the 97.5% of a
-family of two, the character-shaped fixture below needs 121 cases with no true difference and 223 as observed, where
-scaling would have said 158 and 302; a floor reads it at the nominal 95%, uncorrected, where it needs 72 and 197. A
-floor broken or held projects nothing, and a count is always more than the run had. The writer's prompt says it states
-no sample size or cost of its own; the page prints its words as written.
+That clause reads back as a floor. Code projects the independent cases at which four runs in five would show an unclear
+floor holds, with no true difference and with the difference as observed, each with its cost. A rate's count is the one
+size every reading of a pass rate has (``separation.reading_cases_to_settle``, whose promise ``test_rerun_size.py``
+simulates), at the level the floor is held at, so the page, the settle keys and the planned step say one number. The
+issue's "about 107" scaled the contrasts table's t interval, which never reads a floor, and is deliberately not what
+code computes. At the nominal 95% a floor is read at, uncorrected, the character-shaped fixture below needs 204 cases
+with no true difference and 383 as observed.
+
+Reading the floor's interval again over the run's own cases repeated gives 72 and 197: cases with no luck of their own,
+where a rerun of that many shows the floor holds only about half the time or less. That count is still computed, for
+one reader: a campaign fingerprint of version 3, which digests the readings as they were stored. A floor broken or held
+projects nothing, and a count is always more than the run had. The writer's prompt says it states no sample size or
+cost of its own; the page prints its words as written.
 """
 
 from __future__ import annotations
@@ -27,6 +31,8 @@ from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.bundle.schema import ArmScoreboard, MultipleComparisons
 from threetears.evals.analysis.report import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis import separation
+from threetears.evals.analysis.separation import POWER, reading_cases_to_settle
 from threetears.evals.analysis.floors import (
     CasesNeeded,
     FloorReadings,
@@ -36,6 +42,7 @@ from threetears.evals.analysis.floors import (
     floor_projection,
     floors_projection,
     project_rate,
+    project_rate_by_repeats,
     project_sample,
     rate_projections,
     read_floor,
@@ -83,9 +90,9 @@ LEVEL = 0.975
 #: The bounded interval at that level: -39.0 to 38.9 points.
 BOUNDED = bounded_difference_interval(CONTROL, CANDIDATE, paired=True, value_range=(0.0, 1.0), confidence=LEVEL)
 
-#: What the page projects for the character campaign: its floor's interval at the nominal level, uncorrected, again at
-#: each count, with no true difference and as observed.
-NOMINAL = (72, 197)
+#: What the page projects for the character campaign: the cases at which four runs in five show its floor holds at the
+#: nominal level, uncorrected, with no true difference and as observed.
+NOMINAL = (204, 383)
 
 CHARACTER = FloorReadings(
     rates=(
@@ -198,27 +205,72 @@ def test_the_bounded_projection_is_the_fewest_cases_whose_interval_clears() -> N
 
 def test_at_the_nominal_level_a_floor_needs_fewer_cases_than_the_family_s_level_would() -> None:
     """A floor reads its interval at 95%, uncorrected: the counts the page states, fewer than at the family's 97.5%."""
-    found = tuple(
-        bounded_cases_to_clear(
-            CONTROL, CANDIDATE, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL, room=room
-        )
-        for room in (0.10, 0.10 - 1 / 36)
+    nominal = project_rate(replace(CHARACTER.rates[0], confidence=INTERVAL_LEVEL), cases=12, margin=10.0)
+    family = project_rate(CHARACTER.rates[0], cases=12, margin=10.0)
+    assert nominal is not None and family is not None
+    assert (nominal.if_none.cases, nominal.if_observed.cases) == NOMINAL
+    assert (family.if_none.cases, family.if_observed.cases) == (238, 447)
+
+
+def test_a_rate_is_projected_at_the_one_size_every_reading_of_it_has() -> None:
+    """The size rule itself, on the spread of one case's change, at the level the rate is held at, in four reruns of
+    five; and under a plan of looks at the tighter level that holds it there."""
+    spread = CHARACTER.rates[0].case_spread()
+    assert spread == pytest.approx(41.337, abs=1e-3)
+    for looks, level in ((None, LEVEL), (2, 1 - (1 - LEVEL) / 2)):
+        projection = project_rate(replace(CHARACTER.rates[0], looks=looks), cases=12, margin=10.0)
+        assert projection is not None
+        for need, change in ((projection.if_none, 0.0), (projection.if_observed, -100 / 36)):
+            size = reading_cases_to_settle(spread, change, -10.0, level, sided=2, power=POWER)
+            assert need == CasesNeeded("more", size), (looks, change)
+
+
+def test_a_floor_whose_every_case_reads_alike_states_the_fewest_cases_that_could_show_it_holds() -> None:
+    """Twelve cases every one of which passes on both arms say nothing of how far new ones will vary, so no share of
+    reruns is promised: the count is the fewest the strict test could show it on, printed as "at least", and one case
+    fewer of the same leaves the interval short of the margin."""
+    alike = replace(
+        CHARACTER,
+        rates=(
+            replace(
+                CHARACTER.rates[0],
+                control_passed=36,
+                candidate_passed=36,
+                interval=bounded_difference_interval(
+                    [1.0] * 12, [1.0] * 12, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL
+                ),
+                samples=((1.0,) * 12, (1.0,) * 12),
+                confidence=INTERVAL_LEVEL,
+            ),
+        ),
     )
-    assert found == NOMINAL
-    assert NOMINAL[0] < 121 and NOMINAL[1] < 223
+    projection = floors_projection(_read(RULE, alike), per_case_usd=PER_CASE)
+    assert projection is not None and projection.if_none == projection.if_observed == CasesNeeded("more", 41, True)
+    assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "at least 41 cases, $1.05"
+    note = projection_note([projection], run_cases=12, forms=PageForms.off_page())
+    assert (
+        'An "at least" means every case here read alike: that many settle it if new ones do too, and one that reads '
+        "apart takes more." in note
+    )
+    assert lint_prose(note) == []
+    for cases, held in ((40, False), (41, True)):
+        interval = bounded_difference_interval(
+            [1.0] * cases, [1.0] * cases, paired=True, value_range=(0.0, 1.0), confidence=INTERVAL_LEVEL
+        )
+        assert interval is not None and (interval[0] > -0.10) is held, cases
 
 
 def test_a_character_shaped_floor_projects_its_cases_with_their_cost() -> None:
-    """121 cases at $0.02557 a case are $3.09; 223 are $5.70."""
+    """238 cases at $0.02557 a case are $6.09; 447 are $11.43."""
     (verdict,) = _read(RULE, CHARACTER)
     assert verdict.outcome == "unclear"
     projection = floor_projection(verdict, per_case_usd=PER_CASE)
     assert projection == SampleProjection(
-        cases=12, if_none=CasesNeeded("more", 121), if_observed=CasesNeeded("more", 223), per_case_usd=PER_CASE
+        cases=12, if_none=CasesNeeded("more", 238), if_observed=CasesNeeded("more", 447), per_case_usd=PER_CASE
     )
     assert floors_projection([verdict], per_case_usd=PER_CASE) == projection
-    assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "121 cases, $3.09"
-    assert projected_cell(projection, projection.if_observed, forms=PageForms.off_page()) == "223 cases, $5.70"
+    assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "238 cases, $6.09"
+    assert projected_cell(projection, projection.if_observed, forms=PageForms.off_page()) == "447 cases, $11.43"
 
 
 def test_the_note_says_each_count_is_about_and_more_than_the_run_used() -> None:
@@ -226,9 +278,10 @@ def test_the_note_says_each_count_is_about_and_more_than_the_run_used() -> None:
     assert projection is not None
     note = projection_note([projection], run_cases=12, forms=PageForms.off_page())
     assert note == (
-        "Each count is about: it reads the interval again over this run's cases repeated to that many, so it assumes "
-        "new cases vary as these did. Repeats of a case narrow an interval far less than new cases. This run used 12 "
-        "cases; showing the floors hold needs about 121 to 223, more than it ran."
+        "Each count is about: four runs in five of that many cases in all show it, if new cases vary as these did and "
+        "lose no trial. Where a floor reads several rates still open, it is the count for the one that needs most. "
+        "Repeats of a case narrow an interval far less than new cases. This run used 12 cases; showing the floors "
+        "hold needs about 238 to 447, more than it ran."
     )
     assert lint_prose(note) == []
 
@@ -276,7 +329,7 @@ def test_a_floor_kept_open_by_lost_trials_says_so_never_fewer_cases_than_the_run
     assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "this run's 60 cases"
     assert projected_cell(projection, projection.if_observed, forms=PageForms.off_page()) == "re-run the lost trials"
     # A count is always past the run's own: a search that clears below it reads as more than the run, at the floor.
-    assert project_sample(half_width=4.0, cases=12, margin=10.0, observed=8.0).if_observed == CasesNeeded("more", 48)
+    assert project_sample(half_width=4.0, cases=12, margin=10.0, observed=8.0).if_observed == CasesNeeded("more", 92)
     assert project_sample(half_width=1.0, cases=3, margin=10.0, observed=0.0).if_none == CasesNeeded("more", 5)
 
 
@@ -328,9 +381,10 @@ def test_a_broken_cost_floor_projects_nothing_and_its_open_rate_floor_still_does
 def test_an_open_cost_floor_beside_an_open_rate_floor_needs_the_most_either_needs() -> None:
     """Cost has no margin: arms that do not differ are never shown cheaper, so the no-difference count is none.
 
-    The cost interval is −1.5 to 0.5 cents around −0.5: a t half-width of 1 over 12 cases needs 12 × (1 / 0.5)² = 48 at
-    the observed difference, fewer than the rate's 223, so both need 223 as observed and none with no difference.
-    The note reads the arm's projection over its floors, not each floor's, so it never mixes the cost's 48 into its
+    The cost interval is −1.5 to 0.5 cents around −0.5: a t half-width of 1 over 12 cases fits in half a cent at
+    12 × (1 / 0.5)² = 48, which half of reruns would show, and four in five need 92 (room for the difference's own luck
+    beside the half-width). That is fewer than the rate's 447, so both need 447 as observed and none with no difference.
+    The note reads the arm's projection over its floors, not each floor's, so it never mixes the cost's 92 into its
     range.
     """
     floors = (RateDrop(max_points=10), CostLower())
@@ -340,13 +394,13 @@ def test_an_open_cost_floor_beside_an_open_rate_floor_needs_the_most_either_need
     verdicts = _read(floors, cheaper)
     assert [verdict.outcome for verdict in verdicts] == ["unclear", "unclear"]
     cost = floor_projection(verdicts[1])
-    assert cost is not None and (cost.if_none, cost.if_observed) == (CasesNeeded("never"), CasesNeeded("more", 48))
+    assert cost is not None and (cost.if_none, cost.if_observed) == (CasesNeeded("never"), CasesNeeded("more", 92))
     projection = floors_projection(verdicts)
     assert projection is not None
-    assert (projection.if_none, projection.if_observed) == (CasesNeeded("never"), CasesNeeded("more", 223))
+    assert (projection.if_none, projection.if_observed) == (CasesNeeded("never"), CasesNeeded("more", 447))
     note = projection_note([projection], run_cases=12, cost_clause=True, forms=PageForms.off_page())
     assert "A cost floor has no margin, so arms that do not differ are never shown cheaper" in note
-    assert note.endswith("This run used 12 cases; showing the floors hold needs about 223, more than it ran.")
+    assert note.endswith("This run used 12 cases; showing the floors hold needs about 447, more than it ran.")
 
 
 def test_a_rate_with_nothing_to_project_from_projects_nothing() -> None:
@@ -445,8 +499,8 @@ async def test_the_bundle_carries_what_the_bounded_interval_read() -> None:
 
 
 async def test_an_unclear_page_tables_the_cases_holding_needs_with_their_cost_at_the_nominal_level() -> None:
-    """The page reads the floor at the nominal 95%, so its counts are the uncorrected interval's: fewer than the 121 and
-    223 the family's 97.5% would need."""
+    """The page reads the floor at the nominal 95%, so its counts are the uncorrected interval's: fewer than the 238 and
+    447 the family's 97.5% would need."""
     _, bundle = await _ruled()
     report = _page(bundle)
     assert "Showing the floors hold" not in _verdict_line(report), "no floor decides the verdict line"
@@ -490,12 +544,29 @@ async def test_a_broken_page_tables_no_projection() -> None:
     assert "Showing the floors hold" not in report_markdown(report)
 
 
-def test_an_unpaired_rate_s_projection_reads_no_interval_past_its_cap_and_says_more_than_it(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Twenty production cases against twenty-three of the candidate's, alike in pass rate: no count under the
-    unpaired cap shows them within ten points, so the projection reads "more than 500" — and never reads an interval
-    over more cases than that, which is what kept a page of such rows from taking half a minute."""
+def test_a_page_s_projection_reads_no_interval(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Twenty production cases against twenty-three of the candidate's, alike in pass rate, over cases of their own: the
+    count is the size rule's, from the control's own rate, and no interval is read again to reach it, which is what
+    kept a page of such rows from taking half a minute."""
+    monkeypatch.setattr(stats, "bounded_difference_interval", _unread)
+    control = tuple(float(index % 5 < 3) for index in range(20))
+    candidate = tuple(float(index % 23 < 13) for index in range(23))
+    rate = RateReading("the pass rate", 12, 20, 13, 23, samples=(control, candidate), paired=False, confidence=0.975)
+
+    projection = project_rate(rate, cases=20, margin=10.0)
+
+    separation_size = separation.reading_cases_to_settle(None, 0.0, -10.0, 0.975, sided=2, power=POWER, rate=60.0)
+    assert projection is not None and projection.if_none == CasesNeeded("more", separation_size)
+    assert projection.if_observed.cases > projection.if_none.cases, "the candidate read 3.5 points lower"
+
+
+def _unread(*_: object, **__: object) -> tuple[float, float] | None:
+    raise AssertionError("a projection reads no interval again")
+
+
+def test_an_unpaired_rate_s_repeated_cases_are_read_no_further_than_their_cap(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The count an older fingerprint digests, of a rate whose arms nothing pairs: no count under the unpaired cap shows
+    twenty cases against twenty-three within ten points, so it stops at 500, and never reads an interval over more."""
     read_over: list[int] = []
 
     def counted(a: Sequence[float], b: Sequence[float], **kwargs: Any) -> tuple[float, float] | None:
@@ -508,7 +579,7 @@ def test_an_unpaired_rate_s_projection_reads_no_interval_past_its_cap_and_says_m
     candidate = tuple(float(index % 23 < 13) for index in range(23))
     rate = RateReading("the pass rate", 12, 20, 13, 23, samples=(control, candidate), paired=False, confidence=0.975)
 
-    projection = project_rate(rate, cases=20, margin=10.0)
+    projection = project_rate_by_repeats(rate, cases=20, margin=10.0)
 
     assert projection is not None and projection.if_none == CasesNeeded("beyond", UNPAIRED_PROJECTION_CAP)
     assert read_over and max(read_over) <= UNPAIRED_PROJECTION_CAP
@@ -518,12 +589,12 @@ def test_an_unpaired_rate_s_projection_reads_no_interval_past_its_cap_and_says_m
     )
 
 
-def test_an_unpaired_projection_over_more_cases_than_the_cap_searches_past_the_run_it_read(
+def test_an_unpaired_rate_s_repeated_cases_over_more_than_the_cap_are_read_past_the_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Six hundred production cases against six hundred and ten of the candidate's: the unpaired cap is four times
-    the cases observed where that is more than 500, so the search starts at the run and never answers fewer cases than
-    it read."""
+    """The same count over six hundred production cases against six hundred and ten of the candidate's: the unpaired cap
+    is four times the cases observed where that is more than 500, so the search starts at the run and never answers
+    fewer cases than it read."""
     read_over: list[int] = []
 
     def counted(a: Sequence[float], b: Sequence[float], **kwargs: Any) -> tuple[float, float] | None:
@@ -537,7 +608,7 @@ def test_an_unpaired_projection_over_more_cases_than_the_cap_searches_past_the_r
         "the pass rate", 420, 600, 420, 610, samples=(control, candidate), paired=False, confidence=0.975
     )
 
-    projection = project_rate(rate, cases=600, margin=2.0)
+    projection = project_rate_by_repeats(rate, cases=600, margin=2.0)
 
     assert projection is not None
     cap = 4 * 610

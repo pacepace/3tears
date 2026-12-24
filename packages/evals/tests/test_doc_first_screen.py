@@ -541,25 +541,23 @@ def _spreads(*spreads: float | None) -> _Change:
 @pytest.mark.parametrize(
     ("spreads", "said"),
     [
-        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
-        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here"),
+        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here"),
         (
             (20.0, 60.0),
-            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here as "
-            "likely or clear.",
+            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here",
         ),
         (
             (60.0, None),
-            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here as "
-            "likely or clear.",
+            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here",
         ),
     ],
 )
 def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_page_s_words(
     spreads: tuple[float | None, ...], said: str
 ) -> None:
-    """Of the page's own words: a plain paired test at the edge of "likely", never the test that decides, whose size is
-    in Method under its own name."""
+    """Of the page's own words: a plain paired test at the edge of "likely", whose level the line names, since a launch
+    estimate reads the same run at another; never the test that decides, whose size is in Method under its own name."""
     given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
     held = _input(*given)
     stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
@@ -567,7 +565,8 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     cases = int(float(str(resolve(f"{prefixes[0]}.cases", held).value)))
     gaps = [round(paired_detectable_difference(cases, spread, alpha=LUCK_EDGE)) for spread in spreads if spread]
     strict = [round(float(str(resolve(f"{prefix}.detectable_gap_strict", held).value))) for prefix in prefixes]
-    line = f"With this many cases, {said.format(*gaps)}"
+    line = f"With this many cases, {said.format(*gaps)} as likely or clear (luck of 10% or less)."
+    assert LUCK_EDGE == 0.10, "the level the line names is the one its size is read at"
 
     page = _page(given=given)
 

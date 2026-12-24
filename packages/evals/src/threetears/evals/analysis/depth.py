@@ -22,15 +22,16 @@ both: each side's own half-width, which side limits the comparison, and the betw
 variance (:func:`~threetears.evals.analysis.stats.variance_components`,
 :func:`~threetears.evals.analysis.stats.paired_case_variance`).
 
-**One case's spread** (``Precision.case_spread``) is what a rerun is sized by: the standard deviation of one case's
-difference at the repeats it ran. It is modelled from the trials, the repeats' noise (the within-case variance, which
+**One case's spread** (:func:`case_spread`, ``Precision.case_spread``) is what a rerun is sized by: the standard
+deviation of one case's difference at the repeats it ran. It is modelled from the trials, the repeats' noise (the within-case variance, which
 every trial pins, over each side's repeats) plus how far the sides disagree about a case, and is never read below
 that noise: a few dozen case differences pin a spread poorly, and by luck they read under the noise their own trials
 show about as often as over it, which would size a rerun too small. Where the differences spread wider than the noise
 explains, the two are the same number. With no repeats to read the noise from, it is the differences' own spread.
 **It is stated only where the two sides pair by case**: sides that share too few cases to pair have no case
-differences, so a reader that finds none sizes them as independent arms, and one that finds it knows the comparison
-was paired.
+differences, so they are sized from each side's own rate
+(:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), and a reader that finds it knows the
+comparison was paired.
 """
 
 from __future__ import annotations
@@ -45,6 +46,7 @@ from pydantic import Field
 
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
+    VarianceComponents,
     bounded_mean_interval,
     paired_case_variance,
     variance_components,
@@ -60,6 +62,7 @@ __all__ = [
     "Depth",
     "Precision",
     "REPEATS_FLOOR",
+    "case_spread",
     "common_depth",
     "common_depth_sentence",
     "depth_of",
@@ -147,8 +150,8 @@ COMMON_DEPTH_ONE = (
 COMMON_DEPTH = "On {where}, pass^k is compared at depth {k}, the fewest runs any arm gave a shared case, over all runs."
 
 #: The cases some arm has no scored trial of, which the comparison leaves out: one, or a count.
-LEFT_OUT_ONE = "1 case that some arm has no scored trial of is left out."
-LEFT_OUT = "{count} cases that some arm has no scored trial of are left out."
+LEFT_OUT_ONE = "The one case that some arm has no scored trial of is left out."
+LEFT_OUT = "The {count} cases that some arm has no scored trial of are left out."
 
 #: pass^k at the planned depth is unmeasured for the arms that ran no case that deep.
 UNMEASURED = "On {where}, pass^{k} is unmeasured for {arms}, which ran no case {times}."
@@ -448,55 +451,89 @@ def precision(
         return None
     first, second = sides[0], sides[1]
     limited = None if first == second else keys[0] if first > second else keys[1]
-    observed = _observed_case_variance(samples) if paired else None
     attribution = Precision(
         half_width=whole,
         half_widths={keys[0]: first, keys[1]: second},
         limited_by=limited,
-        case_spread=None if observed is None else 100 * math.sqrt(observed),
+        case_spread=case_spread(samples, trials, passes=passes) if paired else None,
     )
-    if trials is None:
-        return attribution
-    passed = passes or tuple(
-        [round(share * count) for share, count in zip(side, counts, strict=True)]
-        for side, counts in zip(samples, trials, strict=True)
-    )
-    cases = [
-        [_repeats(hit, count) for hit, count in zip(hits, counts, strict=True)]
-        for hits, counts in zip(passed, trials, strict=True)
-    ]
-    components = variance_components(cases)
-    if components is None:
+    cases = _repeats_of(samples, trials, passes)
+    components = None if cases is None else variance_components(cases)
+    if cases is None or components is None:
         return attribution
     within = components.within_case
     if paired:
-        read = paired_case_variance([(cases[0], cases[1])], within)
-        between = read[0] if read is not None else components.between_case
-        noise = within * math.fsum(1 / len(a) + 1 / len(b) for a, b in zip(*cases, strict=True)) / len(cases[0])
-        signal = between
-        # One case's difference varies by how far the sides disagree about it and by both sides' repeat noise.
-        case_spread: float | None = 100 * math.sqrt(max(between + noise, observed or 0.0))
+        signal, noise = _paired_variance(cases, components)
+        between = signal
     else:
         between = components.between_case
         # Each side's mean varies by the case levels over its cases and by its repeats' noise.
         signal = between * sum(1 / len(side) for side in cases)
         noise = within * sum(math.fsum(1 / len(case) for case in side) / len(side) ** 2 for side in cases)
-        case_spread = None
     total = signal + noise
     return attribution.model_copy(
         update={
             "within_case": within,
             "between_case": between,
             "between_share": signal / total if total > 0 else None,
-            "case_spread": case_spread,
         }
     )
 
 
-def _observed_case_variance(samples: tuple[Sequence[float], Sequence[float]]) -> float | None:
-    """The variance of one case's difference as the paired per-case shares show it; None under two pairs."""
+def case_spread(
+    samples: tuple[Sequence[float], Sequence[float]],
+    trials: tuple[Sequence[int], Sequence[int]] | None,
+    *,
+    passes: tuple[Sequence[int], Sequence[int]] | None = None,
+) -> float | None:
+    """One case's spread of a paired difference at the repeats it ran, in points: what a rerun of the comparison is
+    sized by (this module's One case's spread).
+
+    :param samples: Each side's per-case shares, aligned by case.
+    :param trials: Each side's usable trials per case, aligned with ``samples``; None where not carried, and then the
+        spread is the differences' own.
+    :param passes: Each side's trials passed per case, aligned with ``trials``; None where not carried, and then each
+        case's passes are its share times its trials, rounded.
+    :return: The spread; None under two cases.
+    """
     differences = [b - a for a, b in zip(*samples, strict=True)]
-    return statistics.variance(differences) if len(differences) >= 2 else None
+    if len(differences) < 2:
+        return None
+    observed = statistics.variance(differences)
+    cases = _repeats_of(samples, trials, passes)
+    components = None if cases is None else variance_components(cases)
+    if cases is None or components is None:
+        return 100 * math.sqrt(observed)
+    between, noise = _paired_variance(cases, components)
+    return 100 * math.sqrt(max(between + noise, observed))
+
+
+def _repeats_of(
+    samples: tuple[Sequence[float], Sequence[float]],
+    trials: tuple[Sequence[int], Sequence[int]] | None,
+    passes: tuple[Sequence[int], Sequence[int]] | None,
+) -> list[list[list[float]]] | None:
+    """Each side's cases as their repeats' passes and fails; None where no trials are carried."""
+    if trials is None:
+        return None
+    passed = passes or tuple(
+        [round(share * count) for share, count in zip(side, counts, strict=True)]
+        for side, counts in zip(samples, trials, strict=True)
+    )
+    return [
+        [_repeats(hit, count) for hit, count in zip(hits, counts, strict=True)]
+        for hits, counts in zip(passed, trials, strict=True)
+    ]
+
+
+def _paired_variance(cases: Sequence[Sequence[Sequence[float]]], components: VarianceComponents) -> tuple[float, float]:
+    """One case's paired difference's variance, as two parts: how far the sides disagree about a case, and both
+    sides' repeat noise."""
+    within = components.within_case
+    read = paired_case_variance([(cases[0], cases[1])], within)
+    between = read[0] if read is not None else components.between_case
+    noise = within * math.fsum(1 / len(a) + 1 / len(b) for a, b in zip(*cases, strict=True)) / len(cases[0])
+    return between, noise
 
 
 # =============================================================================
