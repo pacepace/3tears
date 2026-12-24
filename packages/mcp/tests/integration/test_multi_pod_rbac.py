@@ -386,7 +386,12 @@ async def _seed_grants(pool: asyncpg.Pool, count: int) -> list[UUID]:
     """
     now = datetime.now(UTC)
     epoch = next_epoch()  # the table is ROW_STAMPED (mcp v003): one write statement, one epoch, as its writer stamps
-    rows = [(uuid4(), "user", uuid4(), f"tool_{i % 50}", f"mcp.speed.{i % 200}", now, epoch) for i in range(count)]
+
+    def made() -> list[tuple[Any, ...]]:
+        return [(uuid4(), "user", uuid4(), f"tool_{i % 50}", f"mcp.speed.{i % 200}", now, epoch) for i in range(count)]
+
+    # on a thread: 20,000 rows of two uuid4 each are the test's setup, never a turn of its loop (0.257 s on brooks-nuc)
+    rows = await asyncio.to_thread(made)
     async with pool.acquire() as conn:
         await conn.copy_records_to_table(
             "mcp_tool_grants",
