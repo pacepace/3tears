@@ -412,6 +412,35 @@ def test_off_the_pool_route_the_unit_suite_ends_before_any_local_step_starts(
     assert "Tests (unit suite, here: " in run.output
 
 
+@pytest.mark.parametrize(("script", "title"), _OWN_VERSIONS.items())
+def test_off_the_pool_route_a_floor_or_the_sidecar_keeps_the_unit_suites_status_rules(
+    tmp_path: Path, script: str, title: str
+) -> None:
+    """run here, exit 2 (its script refused to run) is no verdict: the rest run, and the gate ends naming every suite
+    that did not. A red ends it at once.
+
+    :param tmp_path: pytest's per-test directory
+    :ptype tmp_path: Path
+    :param script: the suite's script
+    :ptype script: str
+    :param title: what check-all calls it
+    :ptype title: str
+    :return: nothing
+    :rtype: None
+    """
+    refused = _check_all(tmp_path / "refused", test_sh_exit=2, testament=False, bodies={script: "exit 2"})
+    assert refused.returncode == 2, refused.output
+    assert refused.ran == ["test.sh", *_LOCAL_STEPS]
+    assert f"{title[0].upper()}{title[1:]} NOT run: {script} gave no verdict here (exit 2" in refused.output
+    assert "Unit suite NOT run: test.sh gave no verdict here" in refused.output
+    assert "Integration suite NOT run here" in refused.output
+    assert "stopping the gate" not in refused.output and "All checks passed" not in refused.output
+    red = _check_all(tmp_path / "red", test_sh_exit=0, testament=False, bodies={script: "exit 1"})
+    assert red.returncode == 1, red.output
+    assert red.ran[-1] == script
+    assert f"{title} failed (exit 1); stopping the gate" in red.output
+
+
 @pytest.mark.parametrize(
     ("code", "ran", "returncode"),
     [

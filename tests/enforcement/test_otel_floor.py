@@ -277,7 +277,10 @@ def test_ci_runs_the_floor_script() -> None:
 def test_the_pool_suite_runs_the_files_the_floor_script_runs() -> None:
     """the script names its files for a run off the pool, the manifest for one on it: one list in two places."""
     script = (_REPO_ROOT / _FLOOR_SCRIPT).read_text(encoding="utf-8")
-    named = [f"packages/observe/{path}" for path in re.findall(r"^ +(tests/test_\w+\.py) \\$", script, re.MULTILINE)]
+    named = [
+        f"packages/observe/{path}"
+        for path in re.findall(r'^ +"\$OBSERVE_DIR/(tests/test_\w+\.py)" \\$', script, re.MULTILINE)
+    ]
     assert named, f"{_FLOOR_SCRIPT} names no test file this test reads"
     selection = tomllib.loads(_MANIFEST.read_text(encoding="utf-8"))["suites"]["otel_floor"]["default_selection"]
     assert selection == named, f"[suites.otel_floor] default_selection differs from {_FLOOR_SCRIPT}'s files: {named}"

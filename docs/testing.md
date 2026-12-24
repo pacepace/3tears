@@ -48,7 +48,8 @@ as it arrives ends. Off the pool route (no testament, CI, `TESTAMENT=off`, or on
 environment gates set) `test.sh` runs the unit suite on this machine, so check-all runs it first and
 alone, before lint: beside the local steps on the same cores, the loop-stall guard and the
 `loop_timing` tests would fail at random. There the floors and the sidecar run on this machine too, after
-typecheck.
+typecheck, under the same rules: a red ends the gate, and one that exits 2 (its script refused, say for a
+`TESTAMENT=off` with no reason) is named at the end as not run.
 
 `check-all.sh` also runs the two suites CI's `static` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
@@ -60,7 +61,9 @@ suite of this kind after every local gate was green, because none of them ran it
 
 Each is a suite of its own on the testament pool (`mcp_floor`, `otel_floor` in `.testament.toml`), whose
 command is the script itself: `./scripts/test-mcp-floor.sh pytest <args>` runs pytest at the floors with
-exactly those arguments, and refuses if the floors did not take. Run the script and it sends its suite by
+exactly those arguments, and refuses if the floors did not take. observe is installed editable there, so the
+tests import the checkout's own source: uv does not rebuild a built one when only its source changes, and a
+runner would go on testing an earlier commit's. Run the script and it sends its suite by
 `test.sh`'s own route: the pool where testament is installed, this machine in CI, with no testament, under
 an environment gate, or with `TESTAMENT=off` and a `TESTAMENT_OFF_REASON`. When the pool gives no verdict
 it exits 2 and runs nothing here, as `test.sh` does. The pool leaves out the four live Claude CLI tests
@@ -121,8 +124,12 @@ credential, which never ships to a runner; both run on this machine
 can't take a run, it exits 2 naming the key instead of running the suite on your machine.
 
 `-x`, `--maxfail`, `--lf`, `--ff` and `-n` go to the pool with the run, for named files and whole packages
-alike: it stops each suite after the Nth failure, reads the last failures this machine recorded for the
-worktree's runs, and splits the tests itself. `--sw` needs one local pytest process, and `-s`,
+alike: it stops a suite after the Nth failure, reads the last failures this machine recorded for the
+worktree's runs, and splits the tests itself. After `-x`'s failure `test.sh` sends no further suite. `--lf`
+is read suite by suite: one with no recorded failure runs whole, as pytest's own `--lf` does, so name the
+failed test's file to rerun it alone. As on any pool run, a named file's integration, `loop_timing`, `docker`
+and `secrets` tests are left out, and `test.sh`'s first line says what runs them.
+`--sw` and `--nf` need one local pytest process, and `-s`,
 `--capture=no`, `--pdb` and `--trace` need this terminal (testament runs those here whatever the
 manifest says), so the pool can't take them. With only named test files (`.py` files or
 node ids) the run goes local with them; any wider run (a package, a directory) is refused, exit 2,
@@ -187,8 +194,8 @@ On a machine with room for it (not the laptop), a package works the same way.
 fails at the end naming each suite that did "NOT run": unit, integration, MCP floor, OpenTelemetry floor and
 sidecar. The last three can run here if the person agrees, one at a time:
 `TESTAMENT=off TESTAMENT_OFF_REASON="pool down" ./scripts/test-sidecar.sh`, and `test-otel-floor.sh -q` and
-`test-mcp-floor.sh -q` the same way. The sidecar and OpenTelemetry-floor suites are small; the MCP one is about
-3,300 tests on four workers, and CI's `static` job runs both floors whatever the pool does, but never the
+`test-mcp-floor.sh -q` the same way. The sidecar and OpenTelemetry-floor suites are small; the MCP one runs
+thousands of tests on four workers, and CI's `static` job runs both floors whatever the pool does, but never the
 sidecar. Those lines are expected only when the testament error above
 them is one of the pool or machine causes listed here; any other exit 2 (a `TESTAMENT=off` with no
 reason, `path_not_found`, a crash in the code under test) is yours to fix. Every other check above

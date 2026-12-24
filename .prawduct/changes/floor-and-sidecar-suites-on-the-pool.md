@@ -1,7 +1,7 @@
 ---
 schema: 1
 type: chore
-scope: tests-on-the-pool
+scope: floor-and-sidecar-suites-on-the-pool
 date: 2026-12-24
 title: The dependency-floor and sidecar suites run on the testament pool, and so do -x and --lf runs
 ---
@@ -12,7 +12,12 @@ integration suites. They ran on the developer's machine before. CI is unchanged.
 2 and run nothing locally; `TESTAMENT=off` with a `TESTAMENT_OFF_REASON` runs them here.
 
 `test.sh` sends `-x`, `--maxfail`, `--lf`, `--ff` and `-n` to the pool with the run, which takes them all. It used to run
-named files locally with them and refuse anything wider. `-s`, `--pdb`, `--trace` and `--sw` still keep named files local.
+named files locally with them and refuse anything wider. A named file's integration, `loop_timing`, `docker` and `secrets`
+tests are left out there, and the run's first line says what runs them. `-s`, `--pdb`, `--trace`, `--sw` and `--nf` keep
+named files local.
+
+`test-otel-floor.sh` installs observe editable. Installed as a build, uv reused an earlier commit's observe on a pool
+runner whenever only its source had changed, so the suite could answer for code it had not run.
 
 ## Consumer note
 

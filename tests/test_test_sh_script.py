@@ -349,6 +349,36 @@ class TestAnotherSuite:
         assert run.argv == []
         assert "--suite integration runs on the testament pool, and -s keeps this run local" in run.stderr
 
+    @pytest.mark.parametrize(
+        ("suite", "advice"),
+        [
+            pytest.param("integration", "./scripts/test-integration.sh --pdb", id="integration"),
+            pytest.param("mcp_floor", "./scripts/test-mcp-floor.sh --pdb -n 0", id="mcp-floor"),
+            pytest.param("otel_floor", "./scripts/test-otel-floor.sh --pdb", id="otel-floor"),
+            pytest.param("sidecar", "./scripts/test-sidecar.sh --pdb", id="sidecar"),
+        ],
+    )
+    def test_a_local_flag_on_a_whole_suite_names_that_suites_own_script(
+        self, repo: Path, suite: str, advice: str
+    ) -> None:
+        """a floor suite run through this script's local form would test the locked versions, so the advice is the
+        suite's own script, never ``test.sh <package> <file>``.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param suite: the suite named
+        :ptype suite: str
+        :param advice: the command the refusal gives
+        :ptype advice: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["--suite", suite, "--pdb"])
+        assert run.returncode == 2
+        assert run.argv == []
+        assert run.stderr.rstrip().endswith(advice)
+        assert "./scripts/test.sh" not in run.stderr
+
 
 class TestAPackageWithOnlyFlagsRunsTheWholePackage:
     """Flags, and the values of flags, are not test paths."""
@@ -403,6 +433,97 @@ class TestAPackageWithOnlyFlagsRunsTheWholePackage:
 
 
 _RELEASE_FILE = "packages/core/tests/test_reads_a_tag.py"
+
+
+class TestTheBannerSaysWhatIsLeftOut:
+    """the unit suite deselects four kinds of test without a word; the line before the run says which and what runs
+    them, and never that a suite follows which does not."""
+
+    def test_named_files(self, repo: Path) -> None:
+        """no loop_timing suite follows a named file, so its timing tests are among those left out.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals", _EVALS_FILE, "-x"])
+        assert [call[3] for call in run.calls] == ["default"]
+        banner = run.stderr.splitlines()[0]
+        assert "marked integration, loop_timing, docker or secrets is left out" in banner
+        assert "./scripts/test-integration.sh <path>" in banner and "--suite loop_timing <path>" in banner
+        assert "./scripts/test-integration.sh --here" in banner
+        assert "after it" not in banner
+
+    def test_a_package(self, repo: Path) -> None:
+        """a package's loop_timing suite does follow, and the line says so.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core"])
+        assert [call[3] for call in run.calls] == ["default", "loop_timing"]
+        assert "the package's loop_timing tests in their own suite after it" in run.stderr.splitlines()[0]
+
+    def test_the_whole_suite(self, repo: Path) -> None:
+        """a whole run sends no loop_timing suite.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, [])
+        assert "loop_timing" not in [call[3] for call in run.calls]
+        assert "loop_timing tests in CI, or with a package's own run" in run.stderr.splitlines()[0]
+
+
+class TestTheFirstFailureEndsTheRun:
+    """``-x`` on a package: a suite that fails is the last one sent, as pytest's one session would stop there."""
+
+    @pytest.mark.parametrize("flag", ["-x", "--exitfirst", "-vx"])
+    def test_a_failing_unit_suite_sends_no_other(self, repo: Path, flag: str) -> None:
+        """the loop_timing suite would wait for a quiet runner to say more about a run already red.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param flag: the flag, in one of its spellings
+        :ptype flag: str
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["core", flag], suite_exits={"default": 1})
+        assert run.returncode == 1
+        assert [call[3] for call in run.calls] == ["default"]
+        assert "-x stopped the run at a failure" in run.stderr
+
+    @pytest.mark.parametrize(
+        ("args", "exits"),
+        [
+            pytest.param(["core"], {"default": 1}, id="a-failure-without-x"),
+            pytest.param(["core", "-rx"], {"default": 1}, id="a-report-of-xfails"),
+            pytest.param(["core", "-x"], {"default": 5}, id="nothing-collected"),
+            pytest.param(["core", "-x"], {"default": 75}, id="no-verdict"),
+            pytest.param(["core", "-x"], {}, id="a-pass"),
+        ],
+    )
+    def test_anything_else_sends_the_next(self, repo: Path, args: list[str], exits: dict[str, int]) -> None:
+        """only a failure under ``-x`` ends the run early.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :param args: the script's arguments
+        :ptype args: list[str]
+        :param exits: each suite's exit status
+        :ptype exits: dict[str, int]
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, args, suite_exits=exits)
+        assert [call[3] for call in run.calls] == ["default", "loop_timing"]
+        assert "-x stopped the run" not in run.stderr
 
 
 class TestTheReleaseSuiteRunsWhereTheUnitSuiteDoes:
@@ -883,6 +1004,18 @@ class TestTestamentOffNeedsAReason:
         assert run.argv == ["uv", "run", "pytest", _EVALS_FILE]
         assert "the pool runs named test files too" in run.stderr
 
+    def test_named_files_a_flag_keeps_here_anyway_are_not_told_so(self, repo: Path) -> None:
+        """``-s`` needs this terminal, so dropping TESTAMENT=off would not send the run to the pool.
+
+        :param repo: the miniature repo root
+        :ptype repo: Path
+        :return: nothing
+        :rtype: None
+        """
+        run = _run(repo, ["evals", _EVALS_FILE, "-s"], env={"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "printing"})
+        assert run.argv == ["uv", "run", "pytest", _EVALS_FILE, "-s"]
+        assert "the pool runs named test files too" not in run.stderr
+
     @pytest.mark.parametrize(
         ("args", "env", "testament"),
         [
@@ -1077,6 +1210,7 @@ class TestFlagsThatNeedOneLocalProcess:
         [
             pytest.param(["--sw"], id="stepwise"),
             pytest.param(["--sw-skip"], id="stepwise-skip"),
+            pytest.param(["--nf"], id="new-first"),
             pytest.param(["-xvs"], id="bundle-x-first"),
             pytest.param(["-s"], id="no-capture"),
             pytest.param(["-vs"], id="no-capture-bundle"),

@@ -69,7 +69,8 @@ fi
 
 OVERLAY=(--with "mcp==${MCP_FLOOR}" --with "fastmcp==${FASTMCP_FLOOR}" --with "fastmcp-slim==${FASTMCP_SLIM_FLOOR}")
 
-echo "MCP floors under test: mcp==${MCP_FLOOR} fastmcp==${FASTMCP_FLOOR} fastmcp-slim==${FASTMCP_SLIM_FLOOR}"
+# to stderr: on the pool, stdout is pytest's alone
+echo "MCP floors under test: mcp==${MCP_FLOOR} fastmcp==${FASTMCP_FLOOR} fastmcp-slim==${FASTMCP_SLIM_FLOOR}" >&2
 
 uv run --frozen ${OVERLAY+"${OVERLAY[@]}"} python - "$MCP_FLOOR" "$FASTMCP_FLOOR" "$FASTMCP_SLIM_FLOOR" <<'PY'
 import sys

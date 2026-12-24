@@ -32,7 +32,7 @@ _SUITES = {"test-mcp-floor.sh": "mcp_floor", "test-otel-floor.sh": "otel_floor",
 _STAND_IN = """#!/bin/sh
 echo "$(basename "$0") $*" >> "{calls}"
 case "$*" in
-    *"packages/observe/pyproject.toml") echo "opentelemetry-api==1.40" ;;
+    *"packages/observe/pyproject.toml") echo "opentelemetry-api==1.40"; exit {reader} ;;
     "run --no-project"*" python -") echo "2.0 4.0 4.0" ;;
 esac
 exit {code}
@@ -68,6 +68,7 @@ def _run(
     *,
     testament: bool = True,
     testament_exit: int = 0,
+    reader_exit: int = 0,
     env: dict[str, str] | None = None,
 ) -> _Run:
     """Run one of the scripts, staged, with recording stand-ins for ``uv`` and, optionally, ``testament``.
@@ -82,6 +83,8 @@ def _run(
     :ptype testament: bool
     :param testament_exit: the exit status the ``testament`` stand-in returns
     :ptype testament_exit: int
+    :param reader_exit: the exit status of the read of observe's OpenTelemetry floors, after it printed one
+    :ptype reader_exit: int
     :param env: extra environment for the run
     :ptype env: dict[str, str] | None
     :return: what the run did
@@ -98,7 +101,7 @@ def _run(
     (evals / "test_face.py").write_text("import fastmcp\n")
     (evals / "test_other.py").write_text("import json\n")
     for name, code in (("uv", 0), *((("testament", testament_exit),) if testament else ())):
-        (bin_dir / name).write_text(_STAND_IN.format(calls=calls, code=code))
+        (bin_dir / name).write_text(_STAND_IN.format(calls=calls, code=code, reader=reader_exit))
         (bin_dir / name).chmod(0o755)
     result = subprocess.run(
         ["bash", str(root / "scripts" / script), *args],
@@ -142,6 +145,8 @@ def test_no_verdict_from_the_pool_is_exit_2_and_no_local_run(tmp_path: Path, scr
         pytest.param({"CI": "true"}, True, id="ci"),
         pytest.param({"TESTAMENT": "off", "TESTAMENT_OFF_REASON": "the pool is down"}, True, id="testament-off"),
         pytest.param({"THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, id="environment-gate"),
+        # the gate would keep the run here anyway, so TESTAMENT=off beside it owes no reason, as in test.sh
+        pytest.param({"TESTAMENT": "off", "THREETEARS_LIVE_CLAUDE_CLI": "1"}, True, id="gate-and-off-without-a-reason"),
     ],
 )
 @pytest.mark.parametrize("script", _SUITES)
@@ -174,6 +179,26 @@ def test_the_pytest_form_runs_pytest_at_the_floors_with_only_the_arguments_given
     assert "==" in command, "the floors are not pinned"
     assert command.endswith("-m a_mark some/test_x.py")
     assert "packages/mcp" not in command and "test_otel_internals.py" not in command
+
+
+@pytest.mark.parametrize("args", [pytest.param((), id="local"), pytest.param(("pytest", "-q"), id="pytest-form")])
+def test_the_otel_floor_tests_this_checkouts_observe_not_a_built_one(tmp_path: Path, args: tuple[str, ...]) -> None:
+    """observe is installed editable. uv keeps a directory's built wheel until its pyproject.toml's timestamp or its src
+    directory's own entry changes, and a pool runner moves one workspace from commit to commit over one uv cache: with
+    ``--with`` a commit that edits only observe's source was tested on the build of the commit before it."""
+    run = _run(tmp_path, "test-otel-floor.sh", args, testament=False)
+    assert run.returncode == 0, run.stderr
+    [command] = run.pytest
+    observe = tmp_path / "repo" / "packages" / "observe"
+    assert f"--with-editable {observe} " in command
+    assert f"--with {observe}" not in command
+
+
+def test_an_opentelemetry_requirement_with_no_readable_floor_stops_the_run(tmp_path: Path) -> None:
+    """the read of the floors refuses one it cannot pin, after printing those before it: nothing runs on the rest."""
+    run = _run(tmp_path, "test-otel-floor.sh", testament=False, reader_exit=1)
+    assert run.returncode == 1
+    assert run.pytest == []
 
 
 def _manifest_suites() -> dict[str, dict[str, Any]]:

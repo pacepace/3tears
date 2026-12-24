@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+CALLED_FROM="$PWD"
 REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$REPO_ROOT"
 # where the run goes (send_suite): one definition with test.sh's
@@ -17,7 +18,7 @@ cd "$REPO_ROOT"
 #
 # How: read the `otel` extra of packages/observe/pyproject.toml, turn every `>=X` floor into
 # `==X`, and run the OpenTelemetry-touching observe tests in an isolated environment holding
-# exactly those versions plus observe itself. The floors are read from the pyproject, never
+# exactly those versions plus observe itself, installed editable. The floors are read from the pyproject, never
 # restated here, so raising a floor is what moves this check.
 #
 # The repo-root conftest is kept out on purpose (`-c` points pytest at observe's own pyproject,
@@ -39,10 +40,8 @@ fi
 
 OBSERVE_DIR="packages/observe"
 
-FLOOR_PINS=()
-while IFS= read -r pin; do
-    FLOOR_PINS+=("--with" "$pin")
-done < <(uv run --no-project --python 3.14 python - "$OBSERVE_DIR/pyproject.toml" <<'PY'
+# an assignment, so a requirement the reader refuses stops the script (set -e) rather than go unpinned
+floors="$(uv run --no-project --python 3.14 python - "$OBSERVE_DIR/pyproject.toml" <<'PY'
 import re
 import sys
 import tomllib
@@ -55,7 +54,11 @@ for requirement in extra:
         sys.exit(f"cannot read a >= floor from {requirement!r} in the otel extra; declare one")
     print(f"{match.group(1)}=={match.group(2)}")
 PY
-)
+)"
+FLOOR_PINS=()
+while IFS= read -r pin; do
+    [ -z "$pin" ] || FLOOR_PINS+=("--with" "$pin")
+done <<<"$floors"
 
 if [ "${#FLOOR_PINS[@]}" -eq 0 ]; then
     echo "the otel extra of $OBSERVE_DIR/pyproject.toml declares nothing; refusing to report a pass" >&2
@@ -65,17 +68,19 @@ fi
 # to stderr: on the pool, stdout is pytest's alone
 echo "observe OpenTelemetry floor under test: ${FLOOR_PINS+${FLOOR_PINS[*]}}" >&2
 
-# pytest in the pinned environment, from packages/observe, whose pyproject is the config `-c` names
+# pytest in the pinned environment, with packages/observe's pyproject as its config, which makes that its rootdir.
+# Editable, so the tests import this checkout's source: uv keeps a directory's built wheel until its pyproject.toml's
+# timestamp or its src directory's own entry changes, never for an edit inside src, and a pool runner moves one
+# workspace from commit to commit over one uv cache, so a built observe can be an earlier commit's.
 at_floor() {
-    cd "$REPO_ROOT/$OBSERVE_DIR"
     exec uv run --isolated --no-project --python 3.14 \
-        --with "$REPO_ROOT/$OBSERVE_DIR" \
+        --with-editable "$REPO_ROOT/$OBSERVE_DIR" \
         ${FLOOR_PINS+"${FLOOR_PINS[@]}"} \
         --with "pytest>=8.0" \
         --with "pytest-asyncio>=0.23" \
         --with "pytest-timeout>=2.3" \
         pytest \
-            -c pyproject.toml \
+            -c "$REPO_ROOT/$OBSERVE_DIR/pyproject.toml" \
             --import-mode=importlib \
             -o asyncio_mode=auto \
             -p no:cacheprovider \
@@ -84,13 +89,15 @@ at_floor() {
 
 if [ "${1:-}" = "pytest" ]; then
     shift
+    # the arguments' paths are relative to where this was called: a suite's cwd, on the pool
+    cd "$CALLED_FROM"
     at_floor "$@"
 fi
 # the pool's suite lists the same files (tests/enforcement/test_otel_floor.py holds it to them)
 at_floor \
-    tests/test_otel_internals.py \
-    tests/test_setup.py \
-    tests/test_http_trace_export.py \
-    tests/test_tracing.py \
-    tests/test_smoke.py \
+    "$OBSERVE_DIR/tests/test_otel_internals.py" \
+    "$OBSERVE_DIR/tests/test_setup.py" \
+    "$OBSERVE_DIR/tests/test_http_trace_export.py" \
+    "$OBSERVE_DIR/tests/test_tracing.py" \
+    "$OBSERVE_DIR/tests/test_smoke.py" \
     "$@"
