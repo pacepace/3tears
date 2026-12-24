@@ -227,6 +227,21 @@ class PlannedArm(EvalDocumentModel, CoreShapeModel):
         return self
 
 
+class CodeSince(EvalDocumentModel, CoreShapeModel):
+    """What is known of the code a comparison's stored cases ran on, where it is not known to be the code as it is.
+
+    A comparison run again under its name reads the cases it ran as they ran. ``changed``: a runner's or a grader's code
+    is known to have changed after cases it reads ran, so its verdicts are about the code as it was, and no gate over it
+    passes. ``not_known``: nothing recorded shows whether it did, so its verdicts decide as they would, and the gate
+    says so.
+    """
+
+    state: Literal["changed", "not_known"] = Field(
+        description="`changed`: known to have changed after cases the campaign reads ran. `not_known`: it was not recorded."
+    )
+    said: str = Field(min_length=1, description="What a page or a gate prints of it: whose code, and what to do.")
+
+
 class EvalCampaign(DurableDocumentModel):
     """What a person set out to learn, and the runs gathered to learn it: one question, its arms, its aspects.
 
@@ -346,6 +361,15 @@ class EvalCampaign(DurableDocumentModel):
         description=(
             "How many of what the subject's cost counts it serves a month (replies, conversations), as its owner "
             "states it, so a cost per one can be read as a cost per month. None = not stated."
+        ),
+    )
+    # Written only when there is something to say, so every other campaign is stored as it was before the field.
+    code_since: CodeSince | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Whether the code its cases ran on is known to have changed when a comparison run again filed it, which a "
+            "gate reads: over `changed` none passes. Server-owned. None = nothing to say of it."
         ),
     )
     call: CampaignCall | None = Field(
@@ -1872,6 +1896,7 @@ class EvalInsight(EvalDocumentModel):
 __all__ = [
     "AttemptOutcome",
     "CampaignWindow",
+    "CodeSince",
     "CoverageLens",
     "AspectAnalysis",
     "CampaignDeclaration",

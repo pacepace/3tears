@@ -23,7 +23,7 @@ from datetime import datetime
 from functools import cache
 from types import MappingProxyType
 from typing import Any, Final, Self, get_args
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import urlsplit
 
 import httpx
 from pydantic import BaseModel
@@ -313,10 +313,12 @@ def _provider_of(model_id: str, provider: Provider | None, base_url: str | None)
 
 
 def _address(base_url: str) -> str:
-    """An endpoint's address as a record may keep it: scheme, host, port and path, never the user, password or query a
-    URL can carry a credential in."""
+    """An endpoint's address as a record may keep it: its scheme, host and port, and a digest of its path, so another path
+    is another address, never the path, user, password or query a URL can carry a credential in."""
     parts = urlsplit(base_url)
-    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, "", ""))
+    host = f"{parts.scheme}://{parts.netloc.rpartition('@')[2]}"
+    path = parts.path.rstrip("/")
+    return f"{host} (path {hashlib.sha256(path.encode()).hexdigest()[:16]})" if path else host
 
 
 def _asked(
