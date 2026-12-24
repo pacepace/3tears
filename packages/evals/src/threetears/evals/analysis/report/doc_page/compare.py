@@ -221,8 +221,6 @@ def _row(
     if None not in values.values():
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
-        if read is not None and read.multiple is not None and shared is not None and shared[0] > 0:
-            read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
         elif contrast is not None:

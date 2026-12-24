@@ -25,8 +25,15 @@ from threetears.evals.analysis.report.keys.figure import (
     _count,
     _listed,
 )
-from threetears.evals.analysis.report.keys.luck import contrast_said, printed_change, reading_said
-from threetears.evals.analysis.report.keys.multiples import cost_multiple
+from threetears.evals.analysis.report.keys.luck import (
+    contrast_levels,
+    contrast_said,
+    cost_contrast,
+    cost_multiple,
+    printed_change,
+    read_against,
+    reading_said,
+)
 from threetears.evals.analysis.report.keys.names import _measure_reader_name, arms_shown, reader_name
 from threetears.evals.analysis.report.keys.vocabulary import (
     _LedgerAs,
@@ -672,6 +679,64 @@ def aspect_costs_per_thousand(report_input: ReportInput, aspect_id: str | None) 
     return with_reply_costs(report_input, source, held, aspect_board(report_input, aspect_id))
 
 
+def _shared_costs(report_input: ReportInput, first: str, second: str, aspect: str | None) -> tuple[float, float] | None:
+    """Two arms' costs per 1,000 over the cases both ran, where their own cover different cases
+    (:func:`~threetears.evals.analysis.report.keys.luck.contrast_levels`); None where they cover the same, or no
+    contrast compares them."""
+    contrast = cost_contrast(report_input, first, second, aspect=aspect)
+    levels = contrast_levels(report_input, contrast) if contrast is not None else None
+    if contrast is None or levels is None:
+        return None
+    factor = PER_THOUSAND_FACTORS[report_input.measures[contrast.measure].unit or ""]
+    base, own = levels[0] * factor, levels[1] * factor
+    return (base, own) if read_against(report_input, contrast) == first else (own, base)
+
+
+def comparable_costs(report_input: ReportInput, aspect: str | None = None) -> dict[str, float]:
+    """Each arm's cost per 1,000 as the others may be read against it: its own, or, for an arm whose own covers other
+    cases than the base arm's, the base arm's own and what the two cost apart over the cases both ran. So a frontier
+    orders the options as their rows compare them, and an arm that never answered the dearest cases does not read as
+    the cheaper for it.
+
+    :param report_input: The report input.
+    :param aspect: The aspect, by id; None for the lead one.
+    :return: Each arm's cost, by arm; empty where the aspect holds none. A page prints an arm's own
+        (:func:`aspect_costs_per_thousand`), never this one.
+    """
+    costs = aspect_costs_per_thousand(report_input, aspect)
+    base = report_input.base_arm
+    if base is None or base.id not in costs:
+        return costs
+    read = dict(costs)
+    for arm in costs:
+        shared = _shared_costs(report_input, arm, base.id, aspect) if arm != base.id else None
+        if shared is not None:
+            read[arm] = costs[base.id] + shared[0] - shared[1]
+    return read
+
+
+def costs_apart(
+    report_input: ReportInput, first: str, second: str, *, aspect: str | None = None
+) -> tuple[float, float] | None:
+    """The two costs per 1,000 a gap between two arms is read from, so every key of it says the size its row and its
+    chart do: the two over the cases both ran where their own costs cover different ones, else each as the others are
+    read against it (:func:`comparable_costs`).
+
+    :param report_input: The report input.
+    :param first: One arm.
+    :param second: The other.
+    :param aspect: The aspect, by id; None for the lead one.
+    :return: The first's and the second's; None where the aspect holds no cost for one of them.
+    """
+    base = report_input.base_arm
+    if base is not None and base.id in (first, second):
+        shared = _shared_costs(report_input, first, second, aspect)
+        if shared is not None:
+            return shared
+    costs = comparable_costs(report_input, aspect)
+    return (costs[first], costs[second]) if first in costs and second in costs else None
+
+
 def cost_in_measure_unit(report_input: ReportInput, measure_key: str, per_thousand: float) -> float:
     """A cost per 1,000 (the page's cost rule's figure) in the unit a dollar measure states its means in, so an arm the
     measure holds no figure for can be read in the measure's own column.
@@ -1225,12 +1290,13 @@ def _criterion_arm_at(report_input: ReportInput, values: tuple[str, ...], path: 
 # --- derived values: descriptive, computed here from the input's point figures ----------------------------------
 
 
-def _control_cost(report_input: ReportInput, path: str) -> tuple[dict[str, float], float]:
-    costs = costs_per_thousand(report_input)
+def _cost_uplift(report_input: ReportInput, arm: str, path: str) -> float:
+    """How much more an arm costs than the control, as a share of the control's cost (:func:`costs_apart`)."""
     control = _control(report_input)
-    if control is None or not costs.get(control.id):
+    costs = costs_apart(report_input, arm, control.id) if control is not None else None
+    if costs is None or not costs[1]:
         raise _refuse(path, "compares a cost with the control's, and the input holds no control cost")
-    return costs, costs[control.id]
+    return costs[0] / costs[1] - 1
 
 
 def _costed_candidates(report_input: ReportInput, _: tuple[str, ...]) -> list[str]:
@@ -1239,13 +1305,13 @@ def _costed_candidates(report_input: ReportInput, _: tuple[str, ...]) -> list[st
 
 
 def _uplift(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
-    costs, control = _control_cost(report_input, path)
-    return Figure(path=path, kind="number", value=costs[values[0]] / control - 1, scale="share", whole=True)
+    return Figure(
+        path=path, kind="number", value=_cost_uplift(report_input, values[0], path), scale="share", whole=True
+    )
 
 
 def _uplift_range(report_input: ReportInput, _: tuple[str, ...], path: str) -> Figure:
-    costs, control = _control_cost(report_input, path)
-    uplifts = [costs[arm] / control - 1 for arm in _candidates(report_input) if arm in costs]
+    uplifts = [_cost_uplift(report_input, arm, path) for arm in _costed_candidates(report_input, ())]
     if not uplifts:
         raise _refuse(path, "spans the candidates' cost uplifts, and no candidate has a cost")
     return Figure(path=path, kind="interval", value=(min(uplifts), max(uplifts)), scale="share", whole=True)
@@ -1419,6 +1485,8 @@ def _flip_figure(reading: Reading, path: str) -> Figure:
 
 __all__ = [
     "aspect_costs_per_thousand",
+    "comparable_costs",
+    "costs_apart",
     "cost_in_measure_unit",
     "cost_ruler",
     "cost_basis",

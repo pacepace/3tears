@@ -93,6 +93,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from threetears.evals.analysis.analyst.analyses import GateRead, breached_guardrails, gate_reads
 from threetears.evals.analysis.analyst.cited import CitedFigure, cite, cite_if
 from threetears.evals.analysis.errors import UnresolvableReference
+from threetears.evals.analysis.costs import costs_per_thousand
 from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.report.keys.prices import (
     POOL_WEIGHT_WORDS,
@@ -646,6 +647,13 @@ def price_tradeoff(
         notes.append(
             f"caveat: the gain axis pools each option's figures on {gain_key} over its slices weighted equally, "
             "because the input states no traffic share for every slice; a traffic mix would move every price"
+        )
+    own = costs_per_thousand(report_input)
+    elsewhere = [held for held in priced if not frontier.cost_key and frontier.costs[held] != own.get(held)]
+    if elsewhere:
+        notes.append(
+            f"caveat: {_listed(elsewhere)} answered other cases than the arm they are read against, so a gap to one is "
+            "over the cases both ran, and is not the difference of their two cost_per_1k figures"
         )
     survivors = set(surviving_options(report_input))
     undecided = undecided_arms(report_input)

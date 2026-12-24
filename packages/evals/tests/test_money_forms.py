@@ -610,8 +610,8 @@ def test_a_cost_gap_reads_in_the_form_of_the_costs_it_compares(name: str) -> Non
     first, second = list(costs)[:2]
     text = format_figure(resolve(f"cost.gap.{first}.{second}.per_1k", held), ("usd",), forms=PageForms.of(held))
     # A gap takes its precision from its own size, in the form (the scale) of the costs it compares (#993).
-    gap = costs[first] - costs[second]
     figure = resolve(f"cost.gap.{first}.{second}.per_1k", held)
+    gap = figure_number(figure)
     if figure.per and min(abs(cost) for cost in costs.values() if cost) < CENT:
         # Money per something under a cent reads per 1,000 more of it with its count, on its amounts' ruler.
         ruler = money_ruler(costs.values(), per=1000, start=1000).for_changes([gap])

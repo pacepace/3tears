@@ -52,7 +52,9 @@ from threetears.evals.analysis.analyst.analyses import gate_reads
 from threetears.evals.analysis.analyst.price import Price, PriceTradeoff, price_tradeoff
 from threetears.evals.analysis.report.gates import gate_findings
 from threetears.evals.analysis.analyst.snapshot import frozen_input
+from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
+from threetears.evals.analysis.report.keys.luck import cost_contrast
 from threetears.evals.kernel.numbers import money_form
 from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
 from threetears.evals.analysis.report.forms import PageForms
@@ -223,15 +225,21 @@ def test_a_share_gain_is_priced_per_point() -> None:
     prefix = "price.qwen3.8-flash.September.persona.booth_stays_offstage"
     gain = _value(f"{prefix}.gain", held)
     assert gain == pytest.approx(-contrast.delta)
-    gap = _value("cost_per_1k.September", held) - _value("cost_per_1k.qwen3.8-flash", held)
-    assert _value(f"{prefix}.cost_gap", held) == pytest.approx(gap)
+
+    def dearer(arm: str) -> float:
+        """What a candidate costs more than the control: the two arms' own costs cover different cases, so the gap is
+        their cost contrast's, over the cases both ran."""
+        cost = cost_contrast(held, arm, "September")
+        assert cost is not None and cost.delta is not None
+        return cost.delta * PER_THOUSAND_FACTORS[held.measures[cost.measure].unit or ""]
+
+    assert _value(f"{prefix}.cost_gap", held) == pytest.approx(-dearer("qwen3.8-flash"))
     with pytest.raises(UnresolvableReference, match="is no price"):
         resolve(f"{prefix}.per_point", held)
     other = "price.September.1017.persona.booth_stays_offstage"
     held_1017 = next(c for c in held.contrasts if c.arm == "1017" and c.measure == "persona.booth_stays_offstage")
     assert held_1017.delta is not None
-    one_gap = _value("cost_per_1k.1017", held) - _value("cost_per_1k.September", held)
-    assert _value(f"{other}.per_point", held) == pytest.approx(one_gap / (held_1017.delta * 100))
+    assert _value(f"{other}.per_point", held) == pytest.approx(dearer("1017") / (held_1017.delta * 100))
 
 
 def _crossing_r4() -> dict[str, Any]:

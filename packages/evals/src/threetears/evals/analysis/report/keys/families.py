@@ -390,7 +390,8 @@ _FAMILIES: tuple[_Family, ...] = (
     _family_of(
         _Word("cost.uplift"),
         _CANDIDATE,
-        what="how much more a candidate costs than the control, as a share of the control's cost",
+        what="how much more a candidate costs than the control, as a share of the control's cost; over the cases both "
+        "ran where their own costs cover different ones",
         resolve=_uplift,
         derived=True,
     ),
@@ -1023,7 +1024,8 @@ _FAMILIES: tuple[_Family, ...] = (
         _keyed("<arm>", costs_per_thousand),
         _Ids("<arm>", _cost_gap_seconds),
         _Statistic(_COST_GAP_FIELDS, "<field>"),
-        what="two arms' costs apart, the first's minus the second's: `per_1k` per 1,000 of what the cost counts, "
+        what="two arms' costs apart, the first's minus the second's (over the cases both ran where their own costs cover "
+        "different ones, as the table and the chart read it): `per_1k` per 1,000 of what the cost counts, "
         "`monthly` per month at the declared monthly volume (from the least to the most over the aspects where several "
         "hold a cost), `multiple` the first's cost over the second's, read with its "
         "unit under every filter (`21 times`, `2.4 times`: whole from ten up, one decimal below)",

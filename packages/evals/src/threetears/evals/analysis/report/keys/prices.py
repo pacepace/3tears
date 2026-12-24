@@ -22,7 +22,9 @@ from threetears.evals.analysis.report.keys.reads import (
     _one_stratum,
     _scale_of,
     aspect_costs_per_thousand,
+    comparable_costs,
     cost_basis,
+    costs_apart,
 )
 from threetears.evals.analysis.report.keys.vocabulary import (
     _control,
@@ -472,11 +474,10 @@ def _gain_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[str]:
     return [arm for arm in costs_per_thousand(report_input) if arm != prior[0]]
 
 
-def _aspect_costs(report_input: ReportInput) -> list[dict[str, float]]:
-    """Each arm's cost per 1,000, by arm, on every aspect that holds one; the page's own cost alone where fewer than
-    two do."""
-    held = [costs for aspect in report_input.aspects if (costs := aspect_costs_per_thousand(report_input, aspect.id))]
-    return held if len(held) > 1 else [costs_per_thousand(report_input)]
+def _costed_aspects(report_input: ReportInput) -> list[str | None]:
+    """Every aspect that holds a cost, by id; None alone, which reads the page's own cost, where fewer than two do."""
+    held = [aspect.id for aspect in report_input.aspects if aspect_costs_per_thousand(report_input, aspect.id)]
+    return [*held] if len(held) > 1 else [None]
 
 
 def priced_by_month(report_input: ReportInput) -> bool:
@@ -487,7 +488,7 @@ def priced_by_month(report_input: ReportInput) -> bool:
     :param report_input: The report input.
     :return: Whether the ``monthly_`` price fields read.
     """
-    return report_input.meta.volume_per_month is not None and len(_aspect_costs(report_input)) == 1
+    return report_input.meta.volume_per_month is not None and len(_costed_aspects(report_input)) == 1
 
 
 def _monthly_factor(report_input: ReportInput, path: str) -> float:
@@ -600,7 +601,7 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
 
 def _price(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     first, second, key, field = values
-    basis = _PriceBasis(axis=gain_axis(report_input, key), costs=costs_per_thousand(report_input))
+    basis = _PriceBasis(axis=gain_axis(report_input, key), costs=comparable_costs(report_input))
     return _priced(basis, report_input, first, second, field, path)
 
 
@@ -642,7 +643,7 @@ def _slice_basis(report_input: ReportInput, kind: SliceKind, slice_id: str, key:
                 costs[arm] = float(stat.mean) * factor
         if positions and all(arm in costs for arm in positions):
             return _PriceBasis(axis, costs, within, SLICE_COST_WORDS["slice"], cost_key)
-    return _PriceBasis(axis, costs_per_thousand(report_input), within, SLICE_COST_WORDS["overall"])
+    return _PriceBasis(axis, comparable_costs(report_input), within, SLICE_COST_WORDS["overall"])
 
 
 def _slice_price(kind: SliceKind) -> Callable[[ReportInput, tuple[str, ...], str], Figure]:
@@ -719,8 +720,9 @@ def _a_month(path: str, amounts: Sequence[float], *, change: bool = False) -> Fi
 
 def _cost_per_month(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     factor = _monthly_factor(report_input, path)
-    held = [costs[values[0]] * factor for costs in _aspect_costs(report_input) if values[0] in costs]
-    return _a_month(path, held or [costs_per_thousand(report_input)[values[0]] * factor])
+    costs = [aspect_costs_per_thousand(report_input, aspect) for aspect in _costed_aspects(report_input)]
+    # The key is offered for an arm the page's own cost holds, so the lead aspect always gives one.
+    return _a_month(path, [held[values[0]] * factor for held in costs if values[0] in held])
 
 
 # --- the price frontier: the options best at some price per point --------------------------------------------------
@@ -860,7 +862,7 @@ def price_frontier(
     :raises UnresolvableReference: The gain key names no measure or judged dimension, or one stating no direction.
     """
     if within is None:
-        basis = _PriceBasis(axis=gain_axis(report_input, gain_key), costs=costs_per_thousand(report_input))
+        basis = _PriceBasis(axis=gain_axis(report_input, gain_key), costs=comparable_costs(report_input))
     else:
         kind, slice_id = within
         basis = _slice_basis(report_input, kind, slice_id, gain_key, f"{kind}.{slice_id}.price")
@@ -1029,20 +1031,17 @@ def _cost_gap_seconds(report_input: ReportInput, prior: tuple[str, ...]) -> list
 def _cost_gap(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
     first, second, field = values
     costs = costs_per_thousand(report_input)
-    gap = costs[first] - costs[second]
+    one, other = costs_apart(report_input, first, second) or (costs[first], costs[second])
+    gap = one - other
     if field == "per_1k":
         return Figure(path=path, kind="number", value=gap, scale="usd_per_1k", change=True)
     if field == "monthly":
         factor = _monthly_factor(report_input, path)
-        held = [
-            (costs[first] - costs[second]) * factor
-            for costs in _aspect_costs(report_input)
-            if first in costs and second in costs
-        ]
-        return _a_month(path, held or [gap * factor], change=True)
-    if not costs[second]:
+        apart = [costs_apart(report_input, first, second, aspect=aspect) for aspect in _costed_aspects(report_input)]
+        return _a_month(path, [(pair[0] - pair[1]) * factor for pair in apart if pair is not None], change=True)
+    if other <= 0 or one < 0:
         raise _unstated(path, f"names {first}'s cost as a multiple of {second}'s, and {second} costs nothing")
-    return Figure(path=path, kind="number", value=costs[first] / costs[second], scale="plain", unit=MULTIPLE_UNIT)
+    return Figure(path=path, kind="number", value=one / other, scale="plain", unit=MULTIPLE_UNIT)
 
 
 # --- a cost some trials did not report -----------------------------------------------------------------------------

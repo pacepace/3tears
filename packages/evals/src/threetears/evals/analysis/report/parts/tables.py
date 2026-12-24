@@ -45,6 +45,7 @@ from threetears.evals.analysis.report.cost_unit import (
     priced_in_part,
 )
 from threetears.evals.analysis.report.keys.figure import Figure
+from threetears.evals.analysis.report.keys.luck import contrast_levels, cost_contrast
 from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousand, cost_basis, cost_measure
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.forms import PageForms
@@ -80,11 +81,11 @@ from threetears.evals.analysis.report.parts.words import (
     PASSES_TEMPLATE,
     PRICED_HEADER,
     RECOMMENDED_MARK,
+    SHARED_CASES,
     UPLIFT_NOT_COMPARABLE,
 )
 from threetears.evals.analysis.report_input import Arm, Aspect, Pricing, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
-from threetears.evals.analysis.style import lever_reader_name
 from threetears.evals.kernel.numbers import UNPRICED
 
 __all__ = ["arms_key", "pass_rate_cell", "unanswered_calls_said"]
@@ -200,7 +201,9 @@ def _costs(
             if arm in held:
                 costs[aspect, arm] = held[arm] * per / 1000
     # The one owner of money's scale states the column.
-    ruler = money_ruler(costs.values(), per=per, start=max(per, 1000), reconciles=report_input.meta.volume_per_month is not None)
+    ruler = money_ruler(
+        costs.values(), per=per, start=max(per, 1000), reconciles=report_input.meta.volume_per_month is not None
+    )
     noun = cost_basis(report_input).noun
     return COST_HEADER.format(per=per_one(noun) if ruler.counted == 1 else ruler.words(noun)), costs, ruler
 
@@ -241,7 +244,14 @@ def _cost_cell(
         if partial is not None:
             marks.append(UPLIFT_NOT_COMPARABLE.format(share=partial))
         elif uplift is not None and isinstance(uplift.value, float):
-            marks.append(("+" if uplift.value > 0 else "") + format_figure(uplift, forms=forms))
+            said = ("+" if uplift.value > 0 else "") + format_figure(uplift, forms=forms)
+            contrast = cost_contrast(report_input, arm, control.id)
+            if contrast is not None and contrast_levels(report_input, contrast) is not None:
+                # The column prints each arm's own cost, so an uplift read over other cases says which.
+                shared = contrast.baseline_n_cases
+                over = SHARED_CASES.format(cases=forms.count(shared).text if shared is not None else "")
+                said += " " + " ".join(over.split())
+            marks.append(said)
     if share is not None:
         marks.append(share)
     marks += unanswered

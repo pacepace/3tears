@@ -155,10 +155,11 @@ async def test_rule_3_on_a_page_table_an_interval_alone_ends_on_its_unit_and_bes
 
 
 def test_rule_3_in_a_prose_key_an_interval_alone_ends_on_its_unit() -> None:
-    """A prose key: an interval cited alone writes its unit once, after its high end (``27 to 28%``)."""
+    """A prose key: an interval cited alone writes its unit once, after its high end (``26 to 33%``, each
+    candidate's cost read against the control's over the cases both ran, as its row reads it)."""
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
     figure = resolve("cost.uplift_range", held)
-    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "27 to 28%"
+    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "26 to 33%"
 
 
 def test_rule_3_in_a_chart_s_tooltip_the_interval_beside_its_figure_carries_no_unit() -> None:
