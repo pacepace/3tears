@@ -204,7 +204,7 @@ ALL_PRICED_TEMPLATE = "all {calls} calls priced"
 AT_LEAST_COUNT_TEMPLATE = "at least {count}"
 
 #: Code's line under a chart whose money is drawn per more of what it counts than its figures state: money per reply
-#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where one is under a cent (#993).
+#: drawn per 1,000 replies, a price per 1,000 drawn per 1,000,000 where cents say too little of one (#993).
 MONEY_DRAWN_NOTE = "{name}, in dollars."
 
 #: The same as a chart's unit, where everything it draws is in one: printed once in its head.

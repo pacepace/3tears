@@ -44,6 +44,7 @@ from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import (
     Figure,
+    cost_ruler,
     criterion_ruler,
     format_figure,
     render,
@@ -51,6 +52,8 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.forms import ColumnMoney, PageForms
 from threetears.evals.analysis.report.gates import gate_check
+from threetears.evals.analysis.report.keys.luck import printed_change
+from threetears.evals.analysis.report.keys.reads import money_set
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import figure_text, quantity
 from threetears.evals.analysis.report.parts.model import PageChart
@@ -59,7 +62,7 @@ from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.rows import PriceStep, query_rows
 from threetears.evals.analysis.report_input import Criterion, Pricing, ReportInput, Unanswered
 from threetears.evals.kernel.chart_query import ChartQuery, PlanChartKind, PlannedChart
-from threetears.evals.kernel.numbers import CENT, spell_dollars, spell_limit_dollars
+from threetears.evals.kernel.numbers import CENT, TEN_CENTS, spell_dollars, spell_limit_dollars
 
 from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
 from packages.evals.tests.figure_support import figure_number
@@ -205,13 +208,13 @@ def test_every_key_of_a_money_family_reads_by_the_rule_on_its_familys_scale(
         pytest.skip(f"{name} states no {family}")
     first = next(iter(figures.values()))
     under = min((abs(float(f.value)) for f in figures.values() if isinstance(f.value, float) and f.value), default=1)
-    # A family that counts something and holds an amount under a cent reads per 1,000 of it with ``usd`` too, its count
-    # said with the amount: as ``usd_per_1k`` reads it.
-    counted = filters == ("usd_per_1k",) or (bool(first.per) and under < CENT and filters in ((), ("usd",)))
+    # A family that counts something and holds an amount under ten cents reads per 1,000 more of it with ``usd`` too, its
+    # count said with the amount: as ``usd_per_1k`` reads it.
+    counted = filters == ("usd_per_1k",) or (bool(first.per) and under < TEN_CENTS and filters in ((), ("usd",)))
     factor = 1000.0 if counted and first.scale == "usd" else 1.0
     values = {arm: float(figure.value) * factor for arm, figure in figures.items() if isinstance(figure.value, float)}
-    if counted and min((abs(value) for value in values.values() if value), default=1) < CENT:
-        # Per 1,000 a family under a cent moves its ruler to per 1,000,000.
+    if counted and min((abs(value) for value in values.values() if value), default=1) < TEN_CENTS:
+        # Per 1,000 a family under ten cents moves its ruler to per 1,000,000.
         values = {arm: value * 1000 for arm, value in values.items()}
     forms = PageForms.of(held)
     texts = {arm: format_figure(figure, filters, forms=forms) for arm, figure in figures.items()}
@@ -230,7 +233,7 @@ def test_the_arms_key_cost_column_reads_by_the_rule_on_one_scale(name: str) -> N
     costs = _arms(held, "cost_per_1k.{arm}")
     per_run = [float(figure.value) / 1000 for figure in costs.values() if isinstance(figure.value, float)]
     count = 1
-    while min((cost * count for cost in per_run if cost), default=1) < CENT and count < 1_000_000:
+    while min((cost * count for cost in per_run if cost), default=1) < TEN_CENTS and count < 1_000_000:
         count *= 1000
     cells = [str(row["cost_per_1k"].value) for row in table.rows if row["cost_per_1k"].value is not None]
     assert cells == [spell_dollars(cost * count) for cost in per_run]
@@ -346,12 +349,12 @@ def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() 
 
 
 def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
-    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls: its key and every table read ``$0.30``, exactly two decimals
-    under $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
+    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls, beside an arm of $0.03: its key and every table read ``$302`` per
+    1,000,000, whole dollars from $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
     by the same rule: the month is worked out from the cost, not from its rounded text."""
     held = INPUTS["r2"]
     said = format_figure(resolve("cost_per_1k.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
-    assert said == "$0.30"
+    assert said == "$302 per 1,000,000 calls"
     month = format_figure(resolve("cost_per_month.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
     assert month == "$1,208"
     found = [
@@ -359,9 +362,9 @@ def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
         for table in _engine_tables(held)
         for cells in _money_cells(table).values()
         for cell, text in cells
-        if cell.value == pytest.approx(0.302)
+        if cell.value == pytest.approx(302)
     ]
-    assert found and set(found) == {said}
+    assert found and set(found) == {"$302"}
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
@@ -422,17 +425,19 @@ def test_a_money_change_reads_by_the_rule_on_its_amounts_scale(name: str) -> Non
         measure = held.measures.get(contrast.measure)
         if measure is None or measure.unit not in ("usd", "usd_per_1k", "usd_per_1m") or contrast.interval is None:
             continue
-        means = [float(stat.mean) for stat in measure.per_arm.values() if stat.mean is not None]
         figure = resolve(f"contrast.{contrast.arm}.{contrast.measure}.delta", held)
-        assert contrast.delta is not None, contrast
+        change = printed_change(held, contrast)
+        assert change is not None, contrast
         text = format_figure(figure, forms=PageForms.of(held))
-        if figure.per and min(abs(mean) for mean in means if mean) < CENT:
-            # Money per something under a cent reads per 1,000 of it with its count, on its amounts' ruler.
-            own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[measure.unit]
-            ruler = money_ruler(means, per=own, start=1000)
-            assert text == f"{ruler.spell(float(contrast.delta), signed=True)} {ruler.words(figure.per)}"
+        # Everything the page prints of the measure, on the one ruler: where that moves past the measure's own count,
+        # the change reads per that many with the count said.
+        own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[measure.unit]
+        printed = money_set(held, contrast.measure)
+        if money_ruler(printed.amounts, per=own, beside=printed.beside).counted > own:
+            ruler = money_ruler(printed.amounts, per=own, start=1000, beside=printed.beside)
+            assert text == f"{ruler.spell(change, signed=True)} {ruler.words(figure.per)}"
         else:
-            assert text == spell_dollars(float(contrast.delta), signed=True)
+            assert text == spell_dollars(change, signed=True)
         checked += 1
     if not checked:
         pytest.skip(f"{name} holds no money contrast with an interval")
@@ -456,9 +461,8 @@ def test_a_cost_gap_reads_by_the_rule_on_the_scale_of_the_costs_it_compares(name
     figure = resolve(f"cost.gap.{first}.{second}.per_1k", held)
     text = format_figure(figure, ("usd",), forms=PageForms.of(held))
     gap = figure_number(figure)
-    if figure.per and min(abs(cost) for cost in costs.values() if cost) < CENT:
-        # Money per something under a cent reads per 1,000 more of it with its count, on its amounts' ruler.
-        ruler = money_ruler(costs.values(), per=1000, start=1000)
+    ruler = cost_ruler(held)
+    if ruler.counted > 1000:
         assert text == f"{ruler.spell(gap, signed=True)} {ruler.words(figure.per)}"
     else:
         assert text == spell_dollars(gap, signed=True)
@@ -1392,6 +1396,36 @@ def test_a_counted_set_stops_at_a_million_and_a_total_is_never_scaled() -> None:
     total = money_ruler([0.0004, 0.008], per=0)
     assert (total.scale, total.counted, total.words("replies")) == (1.0, 0, "")
     assert total.spell(0.008) == "$0.01"
+
+
+@pytest.mark.parametrize(
+    ("costs", "beside", "counted", "said"),
+    [
+        # A cent is a fifth of what is printed, so $0.045 and $0.044 read alike and their gap as nothing.
+        ([0.045, 0.044], [], 1_000_000, ["$45.00", "$44.00"]),
+        # Ten cents is the least a count of 1,000 states; one amount under it moves the whole set.
+        ([0.10, 0.90], [], 1000, ["$0.10", "$0.90"]),
+        ([0.099, 3.0], [], 1_000_000, ["$99.00", "$3,000"]),
+        # All under a dollar, and a change, or an end of its range, would read "under $0.01".
+        ([0.45, 0.451], [0.001], 1_000_000, ["$450", "$451"]),
+        ([0.45, 0.47], [0.02, 0.004, 0.036], 1_000_000, ["$450", "$470"]),
+        ([0.45, 0.47], [0.02, 0.01, 0.03], 1000, ["$0.45", "$0.47"]),
+        # Beside costs of dollars the same change is nothing, and an exact zero moves nothing.
+        ([4.82, 4.821], [0.001], 1000, ["$4.82", "$4.82"]),
+        ([0.45, 1.20], [0.001], 1000, ["$0.45", "$1.20"]),
+        ([0.45, 0.45], [0.0], 1000, ["$0.45", "$0.45"]),
+        # A change too small to print even per 1,000,000 would read the same there.
+        ([0.45, 0.45], [0.000004], 1000, ["$0.45", "$0.45"]),
+    ],
+)
+def test_the_count_moves_where_cents_say_too_little(
+    costs: list[float], beside: list[float], counted: int, said: list[str]
+) -> None:
+    """The one owner of a cost's scale: per 1,000, or per 1,000,000 where an amount is under ten cents, or where, all
+    under a dollar, a change printed beside them would read under a cent."""
+    ruler = money_ruler(costs, per=1000, start=1000, beside=beside)
+    assert (ruler.counted, [ruler.spell(cost) for cost in costs]) == (counted, said)
+    assert money_ruler(costs, per=0, beside=beside).scale == 1.0, "a total is never scaled"
 
 
 def test_the_kit_money_cases_read_as_the_package_spells_them() -> None:

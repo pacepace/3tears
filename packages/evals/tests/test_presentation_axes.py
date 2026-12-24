@@ -401,9 +401,9 @@ def test_no_line_joins_configs_the_input_does_not_order() -> None:
 
 def test_a_count_is_spelled_one_way() -> None:
     """r2's scatter titled its axis "Cost per 1k calls" where the page writes "per 1,000" everywhere else. The axis
-    reads "Cost per 1,000 calls" now, and no chart on a writer page spells a count "1k"."""
+    reads "Cost per 1,000,000 calls" now (its cheapest arm is $0.03 per 1,000), and no chart on a writer page spells a count "1k"."""
     block, _ = _one("prototype5/r2-with-one-gate", "scatter_frontier", "measures")
-    assert isinstance(block.data, ScatterChart) and block.data.x_title == "Cost per 1,000 calls"
+    assert isinstance(block.data, ScatterChart) and block.data.x_title == "Cost per 1,000,000 calls"
     for name in _PAGES:
         for asked, source, drawn, notes in _charts(name):
             headers, _ = drawn.values_table()
@@ -606,6 +606,18 @@ def test_a_money_strips_ticks_read_as_money() -> None:
         assert ticks[0] == "$0" and len(set(ticks)) == len(ticks) >= 2, (width, ticks)
         assert all(re.fullmatch(r"\$0\.\d\d", tick) for tick in ticks[1:]), (width, ticks)
         assert "<title>Nano-XS\n$0.07" in svg, width
+
+
+@pytest.mark.parametrize("domain", [(0, 0.012), (0, 0.004), (4.81, 4.823)])
+def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float]) -> None:
+    """Over a cent or so, every step a tick can take prints an amount twice ("under $0.01", "$0.01", "$0.01"): the later
+    tick is left out rather than drawn beside its double."""
+    middle = sum(domain) / 2
+    row = DotIntervalRow(label="Nano-XS", value=middle, lo=domain[0], hi=domain[1])
+    data = DotIntervalChart(rows=[row], domain=domain, fmt="usd", level="95%")
+    for width, svg in _svgs(ChartBlock(section="memo", chart="dot_interval", title="Strip", data=data)):
+        ticks = [label for _, label in _TICK.findall(svg)]
+        assert ticks and len(set(ticks)) == len(ticks), (width, ticks)
 
 
 # --- the interval level -----------------------------------------------------------------------------------------------

@@ -317,10 +317,11 @@ def _price_bars(context: ChartContext) -> tuple[list[_Bar], Quantity, set[str]]:
     amounts = [
         value
         for step, interval in steps
-        for value in (step.value, *(interval or ()), *((step.open_from,) if step.open_from is not None else ()))
+        for value in (step.value, *((step.open_from,) if step.open_from is not None else ()))
     ]
+    ends = [end for _, interval in steps for end in interval or ()]
     # A price per point is a step along the frontier between two options, no one measure's figure.
-    drawn = context.forms.chart_quantity("dollars" if monthly else "usd_per_1k", amounts)
+    drawn = context.forms.chart_quantity("dollars" if monthly else "usd_per_1k", amounts, beside=ends)
 
     def name(arm: str) -> str:
         return context.look.arm(arm).name if arm in context.look.arms else arm

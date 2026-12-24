@@ -28,7 +28,8 @@ from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
-from threetears.evals.analysis.report.keys.resolve import resolve
+from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.keys.resolve import format_figure, resolve
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import ReportDoc
@@ -252,6 +253,85 @@ def test_over_several_tests_the_cost_is_a_range_and_never_a_sum() -> None:
     assert found is not None, several
     assert float(found[1]) == pytest.approx(one, rel=0.02)
     assert float(found[2]) == pytest.approx(2 * one, rel=0.05)
+
+
+def _cost_times(factor: float) -> _Change:
+    """The page's cost, its changes and every range on it, times ``factor``."""
+
+    def change(held: dict[str, Any]) -> None:
+        measure = held["measures"][_COST]
+        for held_arms in (measure["per_arm"], *measure["by_aspect"].values()):
+            for stat in held_arms.values():
+                stat.update({name: stat[name] * factor for name in ("mean", "sem", "p50", "p95") if stat.get(name)})
+        for contrast in held["contrasts"]:
+            if contrast["measure"] == _COST:
+                contrast.update({name: contrast[name] * factor for name in ("delta", "baseline")})
+                for name in ("interval", "luck_range"):
+                    contrast[name] = [end * factor for end in contrast[name]] if contrast.get(name) else None
+
+    return change
+
+
+def test_a_model_of_a_few_cents_per_1000_has_its_gap_in_figures_everywhere_on_the_page() -> None:
+    """$0.05 against $0.06 per 1,000 printed "$0.01 more" beside "costs 26% more": the whole page counts per 1,000,000
+    instead, its strip, its table, its Full results and its keys alike."""
+    given = (_cost_times(1 / 40),)
+    page, held = _page(given=given), _input(*given)
+    assert page.compare is not None
+    group = page.compare.groups[1]
+    (row,) = group.rows
+    text = _strip(page)["cost"][1]
+
+    assert text.startswith(f"**${_amount(text):.2f} more** per 1,000,000 replies.") and _amount(text) > 5
+    assert group.head.endswith("per 1,000,000 replies")
+    assert row.change == f"+${_amount(text):.2f}"
+    assert row.range is not None and len(set(row.range.text.split(" to "))) == 2
+    assert 30 < _amount(row.control_value) < _amount(row.value) < 100
+    written = doc_page_markdown(page)
+    costs = [
+        line
+        for line in written.splitlines()
+        if line.startswith("|") and ("Production cost" in line or "Cost per" in line)
+    ]
+    assert costs and all("per 1,000,000 replies" in line for line in costs), costs
+    assert "under $0.01" not in written
+    forms = PageForms.of(held)
+    for key in (f"cost_per_1k.{_OTHER}", f"cost.gap.{_OTHER}.{_CONTROL}.per_1k", f"contrast.{_OTHER}.{_COST}.interval"):
+        said = format_figure(resolve(key, held), forms=forms)
+        assert said.endswith(" per 1,000,000 replies"), (key, said)
+
+
+def test_a_change_of_no_size_beside_costs_of_dollars_leaves_the_page_per_1000() -> None:
+    """A gap of a hundredth of a cent beside $1.90 is nothing: the page never reads $1,900 for it."""
+
+    def alike(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            if contrast["measure"] == _COST:
+                held["measures"][_COST]["per_arm"][contrast["arm"]]["mean"] = contrast["baseline"] + 1e-7
+                contrast.update(delta=1e-7, interval=[-1e-7, 3e-7], luck_range=[-1e-7, 3e-7])
+        held["measures"][_COST]["per_arm"][_CONTROL]["mean"] = held["contrasts"][0]["baseline"]
+
+    page = _page(given=(alike,))
+    assert page.compare is not None and page.compare.groups[1].head.endswith("per 1,000 replies")
+    assert _strip(page)["cost"][1].split("\n")[0].endswith("per 1,000 replies.")
+
+
+def test_with_no_level_beside_it_the_gap_is_the_difference_of_the_two_figures_the_table_prints() -> None:
+    """An input frozen before a comparison held the control's level printed $2.54 and $2.55, and "$0.01 less"."""
+
+    def frozen_before(held: dict[str, Any]) -> None:
+        costs = held["measures"][_COST]["per_arm"]
+        costs[_CONTROL]["mean"], costs[_OTHER]["mean"] = 0.00254, 0.00255
+        for contrast in held["contrasts"]:
+            contrast.update(baseline=None, luck=None, luck_range=None)
+            if contrast["measure"] == _COST:
+                contrast.update(delta=-0.00001, interval=[-0.0003, 0.00027])
+
+    page = _page(given=(frozen_before,))
+    assert page.compare is not None
+    (row,) = page.compare.groups[1].rows
+    assert (row.control_value, row.value, row.change) == ("$2.54", "$2.55", "+$0.01")
+    assert _strip(page)["cost"][1].startswith("**$0.01 more** per 1,000 replies.")
 
 
 # --- what to do, and what would change this ------------------------------------------------------------------------

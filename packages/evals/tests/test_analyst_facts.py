@@ -578,7 +578,8 @@ def test_a_figure_held_on_two_aspects_is_keyed_by_its_aspect_and_reads_that_aspe
     for row, contrast in zip(contrasts, held.contrasts, strict=True):
         delta = next(figure for figure in row.figures if _stat(figure) == "delta")
         assert delta.key == f"aspects.{contrast.aspect}.contrast.a.m.delta"
-        assert delta.value == contrast.delta == resolve(delta.key, held).value
+        # The gap between the aspect's own two figures, which the input states no level for beside the change.
+        assert delta.value == printed_change(held, contrast) == resolve(delta.key, held).value
     families = contrasts_list(held).families
     assert [_by_stat(row.figures)["correction"] for row in families] == ["holm", "none"]
     assert all(figure.key.startswith(f"aspects.{row.aspect}.family.") for row in families for figure in row.figures)

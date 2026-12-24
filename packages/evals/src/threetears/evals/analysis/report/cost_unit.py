@@ -31,10 +31,11 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
+from typing import NamedTuple
 
-from threetears.evals.kernel.numbers import CENT, format_number, group_thousands, spell_dollars
+from threetears.evals.kernel.numbers import CENT, TEN_CENTS, format_number, group_thousands, spell_dollars
 from threetears.evals.analysis.costs import COUNT_SPELLINGS, REPLIES, per_noun
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
@@ -43,6 +44,7 @@ __all__ = [
     "PRICED_SHARE_TEMPLATE",
     "PRICED_TRIALS_TEMPLATE",
     "MoneyRuler",
+    "MoneySet",
     "money_ruler",
     "REPLIES",
     "CostBasis",
@@ -107,9 +109,35 @@ def priced_in_part(report_input: ReportInput, arm: str, aspect: str | None = Non
     return PRICED_SHARE_TEMPLATE.format(priced=pricing.priced_calls, calls=pricing.calls)
 
 
-#: The most of what money counts a ruler states it per: a set under a cent even per 1,000,000 reads there, to the
-#: decimals its least amount needs.
+#: The most of what money counts a ruler states it per: a set under ten cents even per 1,000,000 reads there.
 _MOST_COUNTED = 1_000_000
+
+#: The least change or range end that prints as an amount: half a cent, which rounds to one. Under it a change reads
+#: ``under $0.01``.
+_LEAST_PRINTED = CENT / 2
+
+#: The costs a small change is told apart beside: only where every one is under a dollar does a change move the ruler,
+#: so a change that is negligible beside dollars stays ``under $0.01`` and never turns $4.82 into $4,820.
+_ONE_DOLLAR = 1.0
+
+#: How far under a line an amount must be to count as under it, as a part of the line: two surfaces that work one
+#: amount out in two orders differ in its last bits, and must not take two rulers.
+_UNDER = 1 - 1e-9
+
+
+class MoneySet(NamedTuple):
+    """The money a page prints of one measure, from which :func:`money_ruler` picks its one scale.
+
+    :ivar amounts: The costs, as stored.
+    :ivar beside: The changes between them and the ends of their ranges, as stored.
+    """
+
+    amounts: tuple[float, ...]
+    beside: tuple[float, ...] = ()
+
+    def times(self, factor: float) -> MoneySet:
+        """The set in another unit of its money."""
+        return MoneySet(tuple(one * factor for one in self.amounts), tuple(one * factor for one in self.beside))
 
 
 @dataclass(frozen=True)
@@ -173,31 +201,57 @@ class MoneyRuler:
         return f"{label}, {self.words(noun)}"
 
 
-def money_ruler(amounts: Iterable[float | None], *, per: int, start: int = 0) -> MoneyRuler:
+def money_ruler(
+    amounts: Iterable[float | None], *, per: int, start: int = 0, beside: Iterable[float | None] = ()
+) -> MoneyRuler:
     """The one owner of how a set of money amounts is scaled (:class:`MoneyRuler`): every chart, table and figure key
     reads its scale and its count from here, so no surface chooses its own.
 
     An amount that counts something (money per reply, per 1,000 or per 1,000,000 of what it counts) is drawn per
-    ``start`` of it, and, where some amount is under a cent there, per a thousand times more, up to 1,000,000: the
-    ruler moves, and the count is said in the header or the axis that carries it ("Cost per 1,000 replies"), never as a
-    mark on the amount. A set still under a cent per 1,000,000 moves no further, and such an amount reads ``under
-    $0.01``. A total (``per`` 0: a run's cost, a month's) counts nothing and is never scaled. A change between amounts
-    of the set is stated on the set's own ruler.
+    ``start`` of it, and the whole set per a thousand times more, up to 1,000,000, where cents would say too little:
+
+    - where any of its amounts is under ten cents, so that a cent is never more than about a tenth of what is printed
+      ($0.045 and $0.044 per 1,000 read ``$45.00`` and ``$44.00`` per 1,000,000, never ``$0.05`` and ``$0.04``); or
+    - where every amount is under a dollar and a change or a range's end printed beside them (``beside``) would read
+      ``under $0.01``. Beside costs of dollars such a change is negligible, and reads so.
+
+    The ruler moves, never the amount alone, and the count is said in the header or the axis that carries it ("Cost per
+    1,000 replies"), never as a mark on the amount. An amount too small for cents even per 1,000,000 reads ``under
+    $0.01``. A total (``per`` 0: a run's cost, a month's) counts nothing and is never scaled.
 
     :param amounts: Every amount the set holds, as stored.
     :param per: How many of what it counts one stored amount is per: 1 for money per reply, 1,000 or 1,000,000 for a
         price per that many; 0 for a total.
     :param start: The least count to state it per (a chart states money per reply per 1,000 replies); ``per`` where
         unset.
+    :param beside: The changes and range ends printed on the set's ruler, as stored; none for a surface that prints its
+        amounts alone.
     :return: The ruler.
     """
     if per == 0:
         return MoneyRuler(scale=1.0, counted=0)
-    stated = [abs(amount) for amount in amounts if amount is not None and math.isfinite(amount) and amount != 0]
+    costs, near = _sizes(amounts), _sizes(beside)
     count = max(start, per)
-    while stated and min(stated) * count / per < CENT and count < _MOST_COUNTED:
+    while count < _MOST_COUNTED and _too_small(costs, near, count / per, _MOST_COUNTED / per):
         count *= 1000
     return MoneyRuler(scale=count / per, counted=count)
+
+
+def _sizes(amounts: Iterable[float | None]) -> list[float]:
+    """The size of each amount stated and not zero."""
+    return [abs(amount) for amount in amounts if amount is not None and math.isfinite(amount) and amount != 0]
+
+
+def _too_small(costs: Sequence[float], near: Sequence[float], scale: float, most: float) -> bool:
+    """Whether cents say too little of a set drawn at ``scale`` (:func:`money_ruler`'s two cases). A change too small to
+    print at any scale (``most``) moves nothing: it would read the same there."""
+    if not costs:
+        return False
+    if min(costs) * scale < TEN_CENTS * _UNDER:
+        return True
+    if max(costs) * scale >= _ONE_DOLLAR * _UNDER:
+        return False
+    return any(one * scale < _LEAST_PRINTED * _UNDER and one * most >= _LEAST_PRINTED for one in near)
 
 
 def per_one(noun: str) -> str:

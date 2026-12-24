@@ -981,14 +981,16 @@ def _right(case: Mapping[str, int], answer: str) -> bool:
     return answer == "right"
 
 
-async def test_a_measurement_s_money_reads_per_1000_replies_in_one_form_never_a_bare_figure() -> None:
+async def test_a_measurement_s_money_reads_per_a_million_replies_in_one_form_never_a_bare_figure() -> None:
     """A measurement's spend under a cent a reply carries its form (the money ruling of 2026-11-07): drawn per
-    1,000 replies with the count in its header, never a mark on the figure, its interval's ends in the same form, in
+    1,000,000 replies (two to three cents per 1,000 say too little) with the count in its header, never a mark on the figure, its interval's ends in the same form, in
     the matrix and in the fold alike, never ``0.0003`` or ``0``."""
     result = await Eval(_PRICED, _priced, [_right], k=1).run(store=":memory:")
     matrix = _table(result.page, "scorecard")
     # One arm's matrix is turned: a row per measure, its value in a column of its own (visual pass V2).
-    (row,) = [line for line in matrix.rows if line["measure"].text == "Measuring spend, all roles, per 1,000 replies"]
+    (row,) = [
+        line for line in matrix.rows if line["measure"].text == "Measuring spend, all roles, per 1,000,000 replies"
+    ]
     cell = row["value"]
     spelled = re.fullmatch(r"\$\d+\.(\d+)", cell.text)
     assert cell.unit == MONEY and spelled is not None, cell.text
@@ -996,15 +998,15 @@ async def test_a_measurement_s_money_reads_per_1000_replies_in_one_form_never_a_
     assert re.fullmatch(r"\$\d+\.\d+ to \$\d+\.\d+", str(row["interval"].value))
     measures = _table(result.page, "measures")
     (folded,) = [
-        line for line in measures.rows if line["measure"].text == "Measuring spend, all roles, per 1,000 replies"
+        line for line in measures.rows if line["measure"].text == "Measuring spend, all roles, per 1,000,000 replies"
     ]
     assert folded["value"].text == cell.text
     assert folded["interval"].text == row["interval"].text
     assert re.fullmatch(r"\$\d+\.\d+ to \$\d+\.\d+", str(folded["interval"].value))
     # Only the money measures carry money's form; every other figure keeps the number rule.
     assert {line["measure"].text for line in matrix.rows if line["value"].unit == MONEY} == {
-        "Measuring spend, all roles, per 1,000 replies",
-        "Production cost, per 1,000 replies",
+        "Measuring spend, all roles, per 1,000,000 replies",
+        "Production cost, per 1,000,000 replies",
     }
 
 

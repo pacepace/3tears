@@ -546,14 +546,17 @@ production runs: the contrasts, each decision-surface cell, its cost column and 
 refuses `cost_usd`); the report heads it `Production cost`. `cost_usd` and `program_cost` also sum what a judge
 spent, which is measuring cost: never tested between arms, and labelled `Measuring spend` wherever shown, except in a campaign whose every result is judge-kind (see below), where those dollars are the arm's own spend and read `Spend, all roles`, `Program spend`, `Total spend` and `Mean spend per result`. A judge campaign is the one place the judge is the subject: every call its cells make is the judge under test, metered under the judge role, so there that role is what the arm costs (`production_replicating_cost` reads the result's `candidate_kind`). Money reads
 one way per set: a column, an axis or a family of figures is spelled by one rule throughout. A cost per reply reads
-per 1,000 replies wherever one ruler applies, on every table and page of a campaign, and per 1,000,000 where an
-amount is under a cent there; the heading says so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`).
+per 1,000 replies, on every table, chart and page of a campaign alike, and per 1,000,000 where cents would say too
+little: where any of the amounts is under ten cents per 1,000, or where all are under a dollar and a change between
+them, or an end of its range, is under a cent. So $0.045 and $0.044 per 1,000 read `$45.00` and `$44.00` per 1,000,000,
+while a change under a cent beside costs of dollars reads `under $0.01`, since it does not matter there. The heading
+says the count (`Cost per 1,000 replies`, `Production cost, per 1,000,000 replies`), and a total is never scaled.
 
 **Money reads by one rule everywhere** (owner ruling, 2026-12-24): cents under $100 (`$16.23`, `$5.00`), whole dollars
 from $100 (`$4,576`), never one decimal. Each amount is decided by its own size, by what it reads as once rounded, so
 $99.996 reads `$100` and `$4.69` can sit beside `$135`. An interval's ends, a difference and a price a month
 read by it too, a difference with its sign (`+$0.49`). An amount cents would write as nothing reads `under $0.01`, and only an
-exact zero reads `$0`; a cost of something is stated per 1,000 more of it before it comes to that. What somebody sets
+exact zero reads `$0`; a cost of something is stated per 1,000,000 of it before it comes to that. What somebody sets
 or a call is quoted at, a cap, a budget, the most a turn can cost, keeps two significant figures under ten cents
 (`$0.012`), since it is typed back; a price per token or per million tokens is the provider's figure as given.
 

@@ -107,7 +107,7 @@ from threetears.evals.kernel.metrics import (
     reads_as_share,
 )
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
-from threetears.evals.analysis.report.figures import report_rulers
+from threetears.evals.analysis.report.figures import bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.blocks import CHANGED_SINCE_ANCHOR, DisclosureBlock, TableColumn, table_row
 from threetears.evals.analysis.report.aspect.contrasts import (
@@ -969,7 +969,7 @@ class Result:
         if places is None:
             return None
         bundle = self.report.bundle
-        ruler = report_rulers(bundle_decision_surface(bundle), bundle.measure_catalog).of(measure, "measure")
+        ruler = bundle_rulers(bundle).of(measure, "measure")
         return aspect.ruled_level(ruler, rate, places, measure=measure, kind="measure").text
 
     def _aspect_forms(self) -> PageForms:

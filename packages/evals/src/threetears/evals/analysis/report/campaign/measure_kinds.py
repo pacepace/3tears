@@ -117,21 +117,25 @@ _PER_THOUSAND_REPLIES = 1000
 def money_rulers(readings: CampaignReadings, reports: Mapping[str, Report]) -> dict[str, MoneyRuler]:
     """Each money measure's one ruler, by its key, chosen from every figure the scorecard states of it, its intervals
     included (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`): money per reply drawn per 1,000 replies
-    (per 1,000,000 where a figure is under a cent there), the count in the header, never a mark on the figure, as the
+    (per 1,000,000 where cents say too little of one there), the count in the header, never a mark on the figure, as the
     measure's figures read on every row.
 
     :param readings: What code read off the campaign.
     :param reports: Each aspect's own page, by its label.
     :return: The rulers, by measure key.
     """
-    held: dict[str, list[float]] = {}
+    held: dict[str, tuple[list[float], list[float]]] = {}
     for reading in readings.measures:
         described = _measure_described(reading, reports)
         if reading.passed is not None or described is None or not is_money(described.unit or ""):
             continue
-        figures = held.setdefault(reading.measure, [])
-        figures += [figure for figure in (reading.value, *(reading.interval or ())) if figure is not None]
-    return {key: money_ruler(figures, per=1, start=_PER_THOUSAND_REPLIES) for key, figures in held.items()}
+        figures, ends = held.setdefault(reading.measure, ([], []))
+        figures += [reading.value] if reading.value is not None else []
+        ends += reading.interval or ()
+    return {
+        key: money_ruler(figures, per=1, start=_PER_THOUSAND_REPLIES, beside=ends)
+        for key, (figures, ends) in held.items()
+    }
 
 
 def shown_measures(readings: CampaignReadings) -> list[MeasureReading]:

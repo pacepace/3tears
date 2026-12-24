@@ -42,7 +42,7 @@ from threetears.evals.analysis.report.aspect.common import (
     _unit_on,
 )
 from threetears.evals.analysis.report.aspect.guardrails import guardrail_verdicts
-from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, report_rulers
+from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
@@ -204,7 +204,7 @@ def contrast_evidence(
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
     surface = bundle_decision_surface(bundle)
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     tested = _tested(bundle)
 
     def figures(verdict: Verdict) -> str | None:
@@ -320,8 +320,7 @@ def contrast_advice(
     page = forms if forms is not None else PageForms.of_bundle(bundle)
     if page.bundle is not bundle:
         raise ValueError("an aspect page's forms were handed in beside a bundle they were not built from")
-    surface = bundle_decision_surface(bundle)
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     tested = _tested(bundle)
 
     def size(comparison: FamilyComparison, change: float) -> str:
@@ -557,7 +556,7 @@ def _typed_verdicts(
     ``arm_labels``, where a surface names it otherwise), as its page words them, in the page's forms: what its verdict
     line prints, read without laying the page out."""
     surface = bundle_decision_surface(bundle)
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     cell_name = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
     guardrails = guardrail_verdicts(
         surface, bundle.guardrails, cell_name, rulers, check_names=bundle.named_checks(), forms=forms
@@ -884,7 +883,7 @@ def contrast_verdicts(
     stored as misses, so a test's figure would be the raise, never a drop, and no gate fails on it.
     """
     arm = _cell_namer(surface, _arm_names(bundle, labels=arm_labels))
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     silent = answered_nothing(bundle)
     verdicts = []
     leads = bundle.multiple_comparisons.exploratory
@@ -1688,7 +1687,7 @@ def contrast_rows(
     if forms is None:
         forms = PageForms.of_bundle(bundle)
     verdicts = iter(contrast_verdicts(bundle, surface, arm_labels=arm_labels, forms=forms))
-    rulers = report_rulers(surface, bundle.measure_catalog)
+    rulers = bundle_rulers(bundle)
     rows: list[dict[str, CellValue]] = []
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:

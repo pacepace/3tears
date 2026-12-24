@@ -46,7 +46,7 @@ from threetears.evals.analysis.report.cost_unit import (
 )
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.report.keys.luck import contrast_levels, cost_contrast
-from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousand, cost_basis, cost_measure
+from threetears.evals.analysis.report.keys.reads import aspect_costs_per_thousand, cost_basis, cost_measure, cost_set
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.appendix_words import (
@@ -190,9 +190,9 @@ def _costs(
     An arm's cost is its cost per 1,000 of what the cost counts on the aspect
     (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`) scaled to ``per``. The ruler is
     chosen from every cost stated, never one cell's, so the
-    aspects' costs read side by side: per 1,000 of what it counts, as every chart of the page states it, or, where some
-    cost is under a cent there, per 1,000 times as many, which the header says, so the cells are written without the mark. A partly priced arm
-    is left out of the choice and states its priced share in place of a cost.
+    aspects' costs read side by side: per 1,000 of what it counts, or per 1,000,000, as every table and chart of the
+    page states it (:func:`~threetears.evals.analysis.report.keys.reads.cost_set`), which the header says, so the cells
+    are written without the mark. A partly priced arm states its priced share in place of a cost.
     """
     costs: dict[tuple[str | None, str], float] = {}
     for aspect in aspects:
@@ -203,7 +203,8 @@ def _costs(
             if arm in held:
                 costs[aspect, arm] = held[arm] * per / 1000
     # The one owner of money's scale states the column.
-    ruler = money_ruler(costs.values(), per=per, start=max(per, 1000))
+    printed = cost_set(report_input).times(per / 1000)
+    ruler = money_ruler([*costs.values(), *printed.amounts], per=per, start=max(per, 1000), beside=printed.beside)
     noun = cost_basis(report_input).noun
     return COST_HEADER.format(per=per_one(noun) if ruler.counted == 1 else ruler.words(noun)), costs, ruler
 

@@ -242,10 +242,10 @@ v1 (control) vs v2 · 7 Nov 2026 · 30 cases × 3 repeats
 
 **Scoreboard**
 
-| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000 replies |
+| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |
 |---|---|---|---|---|---|---|---|
-| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $0.05 |
-| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $0.07 |
+| ▸ v1 | 90 | 90 | 73 | 17 | 0 | 0 | $45.90 |
+| v2 | 90 | 90 | 88 | 1 | 0 | 1 | $70.36 |
 ```
 
 A campaign that asks a question opens on its name, then the question quoted on its own line,
@@ -299,7 +299,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
 - **A report-wide caveat**, where one holds, once: criteria set after their readings were visible, results with no
   ordered time, latency read under concurrency, request settings not confirmed. Its detail is in the Methods, once:
   when each criterion was set (**Criteria set late**), and the test setup's own sentence.
-- **Scoreboard**: a bare table of counts and the cost per 1,000 replies (per 1,000,000 when that is under a cent), the ruler every table of the campaign states the cost on.
+- **Scoreboard**: a bare table of counts and the cost per 1,000 replies (per 1,000,000 where cents would say too little of it, [the money rule](cost-and-budgets.md)), the ruler every table of the campaign states the cost on.
   A trial passed when every check passed (a goal check, the label and a check the host declares; on the quick path a
   field grader is the label and a `bool` grader a check) and every judged dimension cleared its bar, and a case
   passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
@@ -702,7 +702,7 @@ page and each aspect page alike, so one value reads the same in a table, a chart
 
 Two measures on one page can differ in decimals, since each reads to its own uncertainty, and a level and its change
 are rounded apart, so at whole points a change can miss its two levels' difference by one. A cost per reply is
-stated per 1,000 replies on every page of a campaign (per 1,000,000 where that is under a cent), and the heading says
+stated per 1,000 replies on every page of a campaign (per 1,000,000 where any arm's is under ten cents, or, all under a dollar, a change between them under a cent), and the heading says
 so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). The policy and why: [the number policy](design.md#the-number-policy).
 
 ## Reading the guardrails
