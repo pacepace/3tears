@@ -198,3 +198,61 @@ def test_a_bar_met_by_an_arm_that_lost_trials_is_named_and_an_unclear_one_is_not
         "report",
     )
     assert _raised(fixture_inputs()["r1 reading only bars"]) == []
+
+
+# =============================================================================
+# A bar on a rate is read on its own counts
+# =============================================================================
+
+_RATE, _SCORE = "persona.booth_stays_offstage", "__outcome__"
+
+
+def _bar(measure: str, line: float, *, held: int | None = None) -> Callable[[dict[str, Any]], None]:
+    """The candidate lost 37 of its 897 trials (4.1%, under one in twenty), and meets a bar at ``line`` on
+    ``measure``; for the pass/fail dimension it held ``held`` of the 860 observations left."""
+
+    def change(data: dict[str, Any]) -> None:
+        _lost(_LOSER, 37)(data)
+        _no_short_runs(data)
+        for contrast in data["contrasts"]:
+            contrast["verdict"] = "not_separated"
+        for aspect in data["aspects"]:
+            aspect.pop("pass_k", None)
+        stat = data["judged"][measure]["per_arm"][_LOSER]
+        if held is not None:
+            stat["mean"], stat["n"] = held / 860, 860
+        data["bars"] = [
+            {
+                "aspect": _ASPECT,
+                "arm": _LOSER,
+                "measure": measure,
+                "bar": line,
+                "direction": "higher_is_better",
+                "status": "met",
+                "value": stat["mean"],
+            }
+        ]
+
+    return change
+
+
+def test_a_bar_on_a_rate_leads_where_the_lost_trials_could_put_it_on_the_other_side_of_its_line() -> None:
+    """800 of 860 held, a 90% bar met, 37 trials lost: had they all failed it is 800 of 897, 89.2%. Under one trial
+    in twenty, so the share alone would have left it a note."""
+    assert lost_trials_could_flip(37, 897) is False
+    (caveat,) = _raised(_changed("r5", _bar(_RATE, 0.90, held=800)))
+    assert (caveat.reach, caveat.arms, caveat.readings) == ("report", [_LOSER], [f"{_ASPECT}/{_RATE}"])
+    held = _changed("r5", _bar(_RATE, 0.90, held=800))
+    assert screen(held, raise_caveats(held)).reasons[0] == f"trials_lost:{_ASPECT}"
+
+
+def test_a_bar_on_a_rate_that_no_outcome_of_the_lost_trials_could_turn_is_a_note() -> None:
+    """The same loss against an 80% bar: all failed it is still 89.2%."""
+    (caveat,) = _raised(_changed("r5", _bar(_RATE, 0.80, held=800)))
+    assert caveat.reach == "method"
+
+
+def test_a_bar_on_a_score_has_no_count_to_bound_it_and_is_read_by_the_share() -> None:
+    """A 1-to-5 score's lost trials have no best and worst outcome a count gives: under one in twenty, a note."""
+    (caveat,) = _raised(_changed("r5", _bar(_SCORE, 4.4)))
+    assert (caveat.reach, caveat.readings) == ("method", [f"{_ASPECT}/{_SCORE}"])
