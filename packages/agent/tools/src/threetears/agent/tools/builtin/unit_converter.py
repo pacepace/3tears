@@ -16,7 +16,14 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 
-from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
+from threetears.agent.tools.base_tool import (
+    MCPToolDefinition,
+    TearsTool,
+    ToolResult,
+    at_least_one_of,
+    needs,
+    with_argument_rules,
+)
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.utils import tool_error, tool_no_change
 from threetears.observe import contain, get_logger
@@ -257,13 +264,20 @@ class UnitConverterTool(TearsTool):
     length, mass, temperature, and more.
     """
 
+    # an amount to convert comes as a value in from_unit, a quantity, or a from_unit that holds its amount
+    # ('5 feet'); a bare value says nothing of what it measures
+    argument_rules = (at_least_one_of("value", "quantity", "from_unit"), needs("value", "from_unit"))
+
     _INPUT_SCHEMA: dict[str, Any] = {
         "type": "object",
         "properties": {
             "value": {"type": "number", "description": "The number to convert. Leave out when quantity is given."},
             "from_unit": {
                 "type": "string",
-                "description": "e.g. miles, kg, celsius, F. F, C and K are degrees when the other unit is a temperature.",
+                "description": (
+                    "e.g. miles, kg, celsius, F. F, C and K are degrees when the other unit is a temperature. "
+                    "It may hold the amount too, e.g. '5 feet'."
+                ),
             },
             "to_unit": {
                 "type": "string",
@@ -309,7 +323,7 @@ class UnitConverterTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="convert numeric values between physical units",
-            input_schema=self._INPUT_SCHEMA,
+            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
         )
         return result
 

@@ -14,7 +14,13 @@ from typing import Any
 
 from langchain_core.tools import StructuredTool
 
-from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
+from threetears.agent.tools.base_tool import (
+    MCPToolDefinition,
+    TearsTool,
+    ToolResult,
+    at_least_one_of,
+    with_argument_rules,
+)
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.builtin.time_words import (
     Clock,
@@ -76,8 +82,6 @@ def _convert(
     """
     reads: list[str] = []
     try:
-        if not (from_timezone or "").strip() and not (to_timezone or "").strip():
-            raise ReadError("give the zone the time is in, the zone to show it in, or both.")
         zones: list[ZoneRead] = []
         for given, role in ((from_timezone, "from"), (to_timezone, "to")):
             if (given or "").strip():
@@ -164,6 +168,9 @@ class TimezoneConverterTool(TearsTool):
     :ptype clock: Clock | None
     """
 
+    # a conversion names at least one of its zones; the other may be the person's
+    argument_rules = (at_least_one_of("from_timezone", "to_timezone"),)
+
     _INPUT_SCHEMA: dict[str, Any] = {
         "type": "object",
         "properties": {
@@ -235,7 +242,7 @@ class TimezoneConverterTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="convert a time from one zone to another; says which zones and which day it used",
-            input_schema=self._INPUT_SCHEMA,
+            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
         )
         return result
 

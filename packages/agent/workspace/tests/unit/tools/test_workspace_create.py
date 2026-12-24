@@ -13,7 +13,7 @@ import pytest
 
 from threetears.agent.workspace import pin as pin_module
 
-from threetears.agent.tools.base_tool import MCPToolDefinition
+from threetears.agent.tools.base_tool import MALFORMED_REQUEST, MCPToolDefinition
 
 from threetears.agent.workspace.tools.workspace_create import WorkspaceCreateTool
 from packages.agent.workspace.tests.helpers.asyncpg_shims import (
@@ -470,13 +470,14 @@ async def test_create_pins_with_fresh_workspace_id(patch_set_pin: _RecordingPin)
 async def test_create_with_both_sources_returns_clean_error(
     patch_set_pin: _RecordingPin,
 ) -> None:
-    """specifying both from_template and from_workspace yields error-as-data."""
+    """specifying both from_template and from_workspace yields error-as-data, refused before the tool runs."""
     pool = _FakePool()
     tool = _build_tool(db_pool=pool)
-    result = await tool.execute(name="x", from_template="t", from_workspace="w")
+    result = await tool.run(name="x", from_template="t", from_workspace="w")
     assert result.success is False
     assert result.error is not None
     assert "mutually exclusive" in result.error or "both" in result.error.lower()
+    assert result.error_code == MALFORMED_REQUEST
     # nothing inserted, no pin
     assert pool.conn.executions == []
     assert patch_set_pin.calls == []

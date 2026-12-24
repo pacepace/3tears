@@ -15,8 +15,9 @@ field's description. No JSON-schema keyword is added, so no provider sees a diff
 `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py` derives every tool input model from the sources'
 `args_schema=` and fails one that admits the empty call unless its tool answers it.
 
-Not covered: TearsTools with hand-written JSON schemas no validator reads (date_math, timezone_converter,
-unit_converter, report, workspace_create), and the evals actions' params models.
+The TearsTools with hand-written JSON schemas (date_math, timezone_converter, unit_converter, report,
+workspace_create) hold theirs through `argument_rules` (tears-tool-argument-rules). Not covered: the evals actions'
+params models.
 
 ## Consumer note
 A refused call raises `ValidationError` from the tool where it returned a `[TOOL ERROR]` text. A `POST /skills` body

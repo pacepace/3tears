@@ -12,19 +12,30 @@ listed by hand. A model that validates ``{}`` must be in :data:`_EMPTY_CALL_IS_A
 with the empty call; any other must refuse it. An ``args_schema=`` that names no model of its module is in
 :data:`_NOT_A_MODEL_HERE` with why.
 
+**TearsTools.** A ``TearsTool`` advertises a hand-written JSON schema that nothing validates, so its rules are
+declared as ``argument_rules`` (:mod:`threetears.tool_contract.argument_rules`), which ``TearsTool.run`` holds before
+the tool runs. Every TearsTool subclass in the sources is found by importing them and walking the subclasses, and
+held two ways: each declared rule names arguments its schema declares and is said in the description of each, and a
+schema that requires nothing with no at-least-one rule is in :data:`_TEARS_EMPTY_CALL_IS_A_CALL`, with what the tool
+does with the empty call. A tool whose schema cannot be read without its host's wiring is in
+:data:`_SCHEMA_NEEDS_ITS_HOST` with why.
+
 **What it cannot see.** A refused combination that is not the empty call (two fields that exclude each other, one
-field that needs another): each such rule is held by its own model's tests. A ``TearsTool``'s hand-written JSON
-schema, which no validator reads.
+field that needs another) is a line of the tool's body, and no walk can tell it from any other refusal: each such rule
+is held by its own model's tests, or for a TearsTool by its tests through ``run``. The one place a TearsTool's rule
+may live is ``argument_rules``, so a body that refuses a combination is the defect to look for in review.
 """
 
 from __future__ import annotations
 
 import ast
 import importlib
+import inspect
 from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, ValidationError
+from threetears.tool_contract import TearsTool
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -178,3 +189,139 @@ def test_the_walk_reads_each_spelling_of_a_schema(source: str, expected: list[st
     assert isinstance(call, ast.Call)
     (keyword,) = [k for k in call.keywords if k.arg == "args_schema"]
     assert _named_models(keyword.value) == expected
+
+
+# ---------------------------------------------------------------------------
+# TearsTools: a hand-written JSON schema, and the argument rules TearsTool.run holds
+# ---------------------------------------------------------------------------
+
+#: every TearsTool whose schema requires nothing and declares no at-least-one rule, and what it does with no argument
+_TEARS_EMPTY_CALL_IS_A_CALL: dict[str, str] = {
+    "threetears.agent.tools.builtin.current_date:CurrentDateTool": "says today's date in the person's zone",
+    "threetears.agent.tools.builtin.date_math:DateMathTool": "says today's weekday, day of the year and ISO week",
+    "threetears.agent.workspace.tools.fs_list:FsListTool": "lists every file of the pinned workspace",
+    "threetears.agent.workspace.tools.workspace_current:WorkspaceCurrentTool": "says which workspace is pinned",
+    "threetears.agent.workspace.tools.workspace_flush:WorkspaceFlushTool": "flushes the pinned workspace",
+    "threetears.agent.workspace.tools.workspace_history:WorkspaceHistoryTool": "lists the pinned workspace's history",
+    "threetears.agent.workspace.tools.workspace_list:WorkspaceListTool": "lists the agent's workspaces",
+    "threetears.agent.workspace.tools.workspace_refresh:WorkspaceRefreshTool": "refreshes the pinned workspace",
+    "threetears.agent.workspace.tools.workspace_reset:WorkspaceResetTool": "resets the pinned workspace",
+}
+
+#: every TearsTool whose schema is built from what its host wires in, so no schema can be read here, and why
+_SCHEMA_NEEDS_ITS_HOST: dict[str, str] = {
+    "threetears.agent.tools.background_operation:OperationStatusTool": "named and described by the host's operation",
+    "threetears.agent.tools.background_operation:RequestOperationTool": "named and described by the host's operation",
+    "threetears.agent.tools.background_operation:StartOperationTool": "named and described by the host's operation",
+    "threetears.agent.tools.background_operation:_OperationTool": "the base the three operation tools share",
+    "threetears.agent.tools.builtin.analyze_media:AnalyzeMediaTool": "its schema lists the analyzers the host wires in",
+    "threetears.agent.tools.builtin.http_api_tool:HttpApiTool": "its schema is the host's API descriptor",
+    "threetears.scrape.tool:ScrapeTool": "its schema carries the host's default timeout",
+}
+
+
+def _source_modules() -> list[str]:
+    """every source module that defines a class, by dotted name."""
+    modules: list[str] = []
+    for root in _source_roots():
+        for path in sorted(root.rglob("*.py")):
+            text = path.read_text(encoding="utf-8")
+            if "class " in text and "Tool" in text:
+                modules.append(_module_of(root, path))
+    return modules
+
+
+def _subclasses(cls: type) -> list[type]:
+    """every subclass of ``cls``, at any depth."""
+    found: list[type] = []
+    sub: type
+    for sub in cls.__subclasses__():
+        found.extend([sub, *_subclasses(sub)])
+    return found
+
+
+def _tears_tools() -> dict[str, type[TearsTool]]:
+    """every concrete TearsTool subclass the sources define, by ``module:Name``."""
+    modules = _source_modules()
+    for module in modules:
+        importlib.import_module(module)
+    sources = set(modules)
+    return {
+        f"{cls.__module__}:{cls.__qualname__}": cls
+        for cls in _subclasses(TearsTool)
+        if issubclass(cls, TearsTool) and cls.__module__ in sources and not inspect.isabstract(cls)
+    }
+
+
+def _schema_of(cls: type[TearsTool]) -> dict[str, object] | None:
+    """the JSON schema a tool advertises, read from a tool built with no argument or not built at all; None when
+    neither can read it."""
+    for build in (cls, lambda: cls.__new__(cls)):
+        try:
+            return dict(build().mcp_schema().input_schema)
+        except TypeError, AttributeError, KeyError, ValueError:
+            continue
+    return None
+
+
+def test_the_walk_finds_the_tears_tools() -> None:
+    """Flips if the walk stops finding TearsTools: the rules below would then hold over nothing."""
+    tools = _tears_tools()
+    assert len(tools) >= 35, sorted(tools)
+    for known in (
+        "threetears.agent.tools.builtin.date_math:DateMathTool",
+        "threetears.agent.tools.builtin.timezone_converter:TimezoneConverterTool",
+        "threetears.agent.tools.builtin.unit_converter:UnitConverterTool",
+        "threetears.agent.tools.report:ReportTool",
+        "threetears.agent.workspace.tools.workspace_create:WorkspaceCreateTool",
+    ):
+        assert known in tools, known
+        assert tools[known].argument_rules, f"{known} declares no argument rule"
+
+
+def test_every_argument_rule_is_said_in_the_schema_it_holds() -> None:
+    """Flips if a TearsTool's rule names an argument its schema lacks, or the description of an argument the rule is
+    on does not say the rule: the model would read a call as valid that run refuses."""
+    unsaid: list[str] = []
+    for name, cls in sorted(_tears_tools().items()):
+        if not cls.argument_rules:
+            continue
+        schema = _schema_of(cls)
+        assert schema is not None, f"{name} declares argument rules but its schema cannot be read here"
+        properties = schema.get("properties")
+        assert isinstance(properties, dict), name
+        for rule in cls.argument_rules:
+            missing = [field for field in rule.fields if field not in properties]
+            assert not missing, f"{name}: the rule {rule.sentence!r} names {missing}, which its schema lacks"
+            for field in rule.described_on():
+                if rule.sentence not in str(properties[field].get("description") or ""):
+                    unsaid.append(f"{name}.{field}: {rule.sentence!r}")
+    assert not unsaid, (
+        f"these descriptions do not say their rule: {unsaid}. Pass the schema through with_argument_rules in mcp_schema"
+    )
+
+
+def test_a_tears_tool_admits_the_empty_call_only_when_it_answers_it() -> None:
+    """Flips if a TearsTool's schema requires nothing and no at-least-one rule refuses the empty call while the tool
+    is not listed as answering it, or if a listed tool or host-built schema is stale."""
+    tools = _tears_tools()
+    admitted: set[str] = set()
+    unread: set[str] = set()
+    for name, cls in tools.items():
+        schema = _schema_of(cls)
+        if schema is None:
+            unread.add(name)
+            continue
+        refuses_it = any(rule.kind == "at_least_one" for rule in cls.argument_rules)
+        if not schema.get("required") and not refuses_it:
+            admitted.add(name)
+    unlisted = sorted(admitted - set(_TEARS_EMPTY_CALL_IS_A_CALL))
+    assert not unlisted, (
+        f"these TearsTools admit the empty call: {unlisted}. If the tool refuses it, declare the rule in "
+        "argument_rules (at_least_one_of naming the arguments to give); if it answers it, add it to "
+        "_TEARS_EMPTY_CALL_IS_A_CALL"
+    )
+    assert not set(_TEARS_EMPTY_CALL_IS_A_CALL) - admitted, sorted(set(_TEARS_EMPTY_CALL_IS_A_CALL) - admitted)
+    assert unread == set(_SCHEMA_NEEDS_ITS_HOST), (
+        f"schemas this test cannot read: {sorted(unread)}; listed as needing their host: {sorted(_SCHEMA_NEEDS_ITS_HOST)}"
+    )

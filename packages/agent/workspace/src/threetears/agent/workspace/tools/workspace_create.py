@@ -44,6 +44,8 @@ from threetears.agent.tools.base_tool import (
     MCPToolDefinition,
     TearsTool,
     ToolResult,
+    never_together,
+    with_argument_rules,
 )
 from threetears.agent.tools.call_scope import current_scope
 from threetears.agent.workspace.pin import PinContext
@@ -182,6 +184,9 @@ class WorkspaceCreateTool(TearsTool):
     state.
     """
 
+    # a workspace is seeded from one source at most: a template, or the workspace it forks
+    argument_rules = (never_together("from_template", "from_workspace"),)
+
     def __init__(
         self,
         workspace_collection: WorkspaceCollection,
@@ -271,14 +276,6 @@ class WorkspaceCreateTool(TearsTool):
         description = kwargs.get("description")
         from_template = kwargs.get("from_template")
         from_workspace = kwargs.get("from_workspace")
-
-        # guard clause (entry-time input validation) per CLAUDE.md rule.
-        if from_template and from_workspace:
-            return ToolResult(
-                success=False,
-                content="",
-                error=("from_template and from_workspace are mutually exclusive; specify at most one source"),
-            )
 
         result: ToolResult
         correlation_id = uuid7()
@@ -640,7 +637,7 @@ class WorkspaceCreateTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="create a new workspace from a template, an existing workspace, or empty",
-            input_schema=_INPUT_SCHEMA,
+            input_schema=with_argument_rules(_INPUT_SCHEMA, self.argument_rules),
         )
 
     def mcp_name(self) -> str:

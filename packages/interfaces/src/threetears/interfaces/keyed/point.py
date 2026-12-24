@@ -385,7 +385,7 @@ def read_nearest_statement(
                 t."embedding" OPERATOR(public.<=>) $3::text::public.vector AS "_nearest_distance"
             FROM "memories" AS t WHERE t."agent_id" = $1 AND t."user_id" = $2
             ORDER BY t."embedding" OPERATOR(public.<=>) $3::text::public.vector LIMIT $4
-        ) AS n ORDER BY n."_nearest_distance"
+        ) AS n ORDER BY n."_nearest_distance" + 0
 
     The inner order is the distance alone (no tie-break column), so an approximate-nearest-neighbour index on the column
     answers it; rows at the same distance come in the engine's order, as they did from the statement written by hand.
@@ -477,6 +477,15 @@ def read_nearest_statement(
     # refuses ``SET hnsw.*`` (a reserved prefix), so no statement here ever sets it. The re-sort costs a sort of ``limit``
     # rows. Probes: scratchpad a100/hnsw/probe.py, probe_startup.py; tests:
     # packages/core/tests/integration/test_nearest_heavy_owner_live.py.
+    # WHY the re-sort is by ``distance + 0``: ordered by the column itself, neither planner sorts at all. The subquery
+    # is ordered by the very distance it selects as that column, so both PostgreSQL and YugabyteDB take its rows as
+    # already in order and plan no Sort node above it, and the answer's order is the index scan's: relaxed on
+    # PostgreSQL, and on YugabyteDB a ybhnsw scan that reads a second page (a filter its storage cannot apply dropped
+    # rows of the first) answered a similarity of 0.8908 after 0.8897 (pacepace/3tears#1685's world). An expression
+    # over the column is no order the subquery claims, so the wrapper sorts its ``limit`` rows by distance on every
+    # store; pgvector's own relaxed-order recipe orders by ``distance + 0`` for the same reason. Held by
+    # packages/agent/memory/tests/integration/test_vector_reads_answer_distinct_rows.py (the order, and the plan's
+    # Sort node, on both engines).
     similarity = [] if nearest.similarity is None else [f"1 - ({distance}) AS {quote_identifier(nearest.similarity)}"]
     hidden = quote_identifier(_NEAREST_DISTANCE)
     # every column of a stamped table is its declared ones (keys.declared_columns), never its L3 restore bucket nor
@@ -496,6 +505,6 @@ def read_nearest_statement(
         table, by, inner, limit=False, where=where, also=", ".join([*similarity, f"{distance} AS {hidden}"])
     )
     return (
-        f"SELECT {', '.join(outer)} FROM ({sql} ORDER BY {distance} LIMIT ${place + 1}) AS n ORDER BY n.{hidden}",
+        f"SELECT {', '.join(outer)} FROM ({sql} ORDER BY {distance} LIMIT ${place + 1}) AS n ORDER BY n.{hidden} + 0",
         [*params, nearest.vector, limit],
     )

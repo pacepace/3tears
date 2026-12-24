@@ -127,6 +127,20 @@ more: the status becomes `stopped`, told through `onStatus`. A throw in it still
 **Consumers:** an app that wrapped the WebSocket constructor to read close codes can return `false` from `onClose`
 for a code that means the socket must not come back.
 
+### core, interfaces: a nearest read answers its rows nearest first on every store
+
+**Fixed:** a vector read's rows could come back out of distance order. `read_nearest_statement` wraps the read
+(`SELECT ... FROM (<the read> LIMIT k) AS n ORDER BY n._nearest_distance`) to re-sort the kept rows by distance, but
+the subquery is ordered by the very distance it selects as that column, so neither PostgreSQL nor YugabyteDB planned a
+sort above it and the answer's order was the index scan's. On PostgreSQL that is `hnsw.iterative_scan =
+relaxed_order`'s: 31 of 100 dedup reads at k=40 of a 20,000-memory owner with half its rows retracted answered a row
+after a less similar one. On YugabyteDB a `ybhnsw` scan that reads a second page (pacepace/3tears#1685's world): 2 of
+100 (a similarity of 0.8908 after 0.8897). The wrapper now orders by `n._nearest_distance + 0`, an order the subquery
+does not claim, so the plan sorts the kept rows on both engines (pgvector's relaxed-order recipe writes the same `+ 0`).
+`read_nearest` keeps a row's first copy in that order, so its answer is nearest first after the dedupe and widening too.
+
+**Consumers:** nothing to change. A statement pinned as text in a consumer's test ends in `+ 0` now.
+
 ### core: a nearest read answers k distinct rows whenever k distinct rows match
 
 **Fixed:** on YugabyteDB a vector read could answer the same row twice (pacepace/3tears#1685). When a filter its
@@ -144,6 +158,31 @@ PostgreSQL answered no repeat and answers the same rows. With `records=True`, a 
 answers dicts.
 
 **Consumers:** nothing to change.
+
+### tool-contract, agent-tools, agent-workspace: a TearsTool's argument rules hold at the call boundary
+
+**Fixed:** five TearsTools refused, in their bodies, argument combinations their hand-written JSON schemas admitted,
+and no validator reads such a schema: `date_math` (`add` with `until`), `timezone_converter` (neither zone),
+`unit_converter` (no value, quantity or from_unit; a value without from_unit, which converted a dimensionless number),
+`report` (neither content nor findings) and `workspace_create` (`from_template` with `from_workspace`). A TearsTool
+now declares such rules as `argument_rules` (`TearsTool.argument_rules`, built with `at_least_one_of`,
+`never_together` and `needs` from the new `threetears.tool_contract.argument_rules`, re-exported by
+`threetears.agent.tools.base_tool`); `TearsTool.run` refuses a call that breaks one before `execute` runs, as a failed
+`ToolResult` coded `MALFORMED_REQUEST` whose text opens with `TOOL_ERROR_PREFIX` (now the contract's,
+`threetears.tool_contract.TOOL_ERROR_PREFIX`; `threetears.agent.tools.utils.TOOL_ERROR_PREFIX` is the same object) and
+names the arguments to give. `with_argument_rules` writes each rule into the description of each argument it names,
+and each of the five passes its schema through it. An argument counts as given unless it is absent, `None`, a blank
+string or an empty list or object (`argument_given`). The body checks the rules now hold are gone from `date_math`,
+`timezone_converter` and `workspace_create`. `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py` now
+walks every TearsTool too: each declared rule names arguments its schema declares and is said in their descriptions,
+and a schema that requires nothing with no at-least-one rule is listed with what its tool does with the empty call.
+
+New: `ArgumentRule`, `argument_given`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules`,
+`TOOL_ERROR_PREFIX` in `threetears.tool_contract`.
+
+**Consumers:** a refused call to these five tools is now coded `MALFORMED_REQUEST` (HTTP 400 on the platform's faces)
+and refused before the tool runs; `WorkspaceCreateTool.execute` called directly, past `run`, no longer refuses both
+sources. A consumer TearsTool may declare its own rules the same way.
 
 ### agent-tools, agent-wake, agent-skills, agent-memory: a tool's argument schema refuses the calls its tool refused
 
@@ -164,9 +203,21 @@ LangGraph's `ToolNode` and `ToolExecutor` hand its message to the model. Held by
 `args_schema=` refuses the empty call unless its tool answers it.
 
 **Consumers:** a `POST /skills` body carrying no body, tool or tool list, or a body and a tool, now fails
-`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. Not changed: the
-TearsTools whose hand-written JSON schemas no validator reads (`date_math`, `timezone_converter`, `unit_converter`,
-`report`, `workspace_create`) and the evals actions' params models.
+`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. The TearsTools whose
+hand-written JSON schemas no validator reads hold their rules through `TearsTool.argument_rules` (the entry above). Not
+changed: the evals actions' params models.
+
+### langgraph, agent-tools: a tool result of content blocks is offloaded and saved whole, never as a repr
+
+**Fixed:** a tool result whose content is a list of blocks (an MCP tool's text and image) was read with `str()`.
+`ToolResultOffloadMiddleware` measured and stored the list's Python repr, and rewrote a result under the threshold to
+that repr, so the model lost its blocks even when nothing was offloaded. It now leaves a result it does not offload as
+it was, and measures and stores text blocks as their text and any other list as its JSON, every block's weight counted
+and every block recoverable. `create_context_save_node` saves a result of blocks as its text blocks
+(`threetears.langgraph.message_text`), not the repr with an image's data in it. The streaming token reader reads
+content blocks through `message_text` too, where it held a copy of it.
+
+**Consumers:** nothing to change.
 
 ### agent-memory, agent-tools, langgraph: a thinking model's reply is read by its text blocks
 

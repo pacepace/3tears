@@ -275,6 +275,22 @@ class TestContextSaveNode:
         assert call_kwargs.kwargs["short_desc"] == "x" * 100, "the description is of the result, not of the note"
 
     @pytest.mark.asyncio
+    async def test_a_result_of_blocks_is_saved_as_its_text(self) -> None:
+        """A result of content blocks is kept as its text blocks, never the list's repr or an image's data."""
+        mock_cm = AsyncMock()
+        mock_cm.save_tool_result = AsyncMock(return_value="ctx-blocks")
+        node = create_context_save_node(context_manager=mock_cm, saveable_tools=frozenset({"web_fetch"}))
+        blocks: list[str | dict[str, Any]] = [
+            {"type": "text", "text": "The page says "},
+            {"type": "image", "base64": "QUJD", "mime_type": "image/png"},
+            {"type": "text", "text": "hello."},
+        ]
+        await node({"messages": [ToolMessage(content=blocks, tool_call_id="tc1", name="web_fetch")]})
+        kwargs = mock_cm.save_tool_result.call_args.kwargs
+        assert kwargs["result"] == "The page says hello."
+        assert kwargs["short_desc"] == "The page says hello."
+
+    @pytest.mark.asyncio
     async def test_empty_messages_returns_empty(self) -> None:
         """No messages returns empty result."""
         mock_cm = AsyncMock()

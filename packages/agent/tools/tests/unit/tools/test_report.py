@@ -14,6 +14,7 @@ from uuid import UUID
 
 import pytest
 
+from threetears.agent.tools.base_tool import MALFORMED_REQUEST
 from threetears.agent.tools.call_scope import ToolCallScope, enter_call_scope
 from threetears.agent.tools.context_envelope import CallContext
 from threetears.agent.tools.reports import PandocNotFoundError, PdfRenderer
@@ -164,6 +165,23 @@ async def test_requires_content_or_findings() -> None:
     assert result.error is not None
     assert "content" in result.error and "findings" in result.error
     assert store.puts == []
+
+
+async def test_a_call_with_neither_content_nor_findings_is_refused_before_the_tool_runs() -> None:
+    """The rule is the call boundary's: run refuses it as a malformed request, and the schema says it."""
+    store = _FakeStore()
+    tool = ReportTool()
+    async with enter_call_scope(_scope(store)):
+        refused = await tool.run(report_format="markdown", content="  ", findings=[])
+        made = await tool.run(content="# Report\n\nBody text.", report_format="markdown")
+    assert refused.success is False
+    assert refused.error_code == MALFORMED_REQUEST
+    assert "Give at least one of content and findings." in refused.content
+    assert made.success is True, "a call that gives content runs"
+    assert len(store.puts) == 1
+    properties = tool.mcp_schema().input_schema["properties"]
+    for field in ("content", "findings"):
+        assert properties[field]["description"].endswith("Give at least one of content and findings.")
 
 
 async def test_malformed_findings_fail_closed() -> None:
