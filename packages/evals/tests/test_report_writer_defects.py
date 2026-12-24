@@ -7,7 +7,8 @@ submission check, the review's reading). The two are told apart by where they we
 - **one broken tool does not lose a paid report** (#1635, owner ruling 2026-12-22): the first time a tool action breaks,
   the model is answered that it did and goes on, and the log, a gap and the stored report's made line name it; the
   second time in the report ends the loop on the defect. A model that was not told yet never spends that second time;
-
+- **an id code prints on the page does not either** (#1632): the report is stored, and the log and a gap name the part
+  that printed it;
 - **a defect is an internal error**: the loop's outcome carries it as ``defect`` (``failure`` stays ``None``), its
   reason names the type, where it was raised (``module:function``) and the session's last tool call by the tool, the
   action and the arguments' names alone; the sessions are on the outcome; and a job that ran the writer ends
@@ -45,6 +46,7 @@ from packages.evals.tests.report_writer_support import (
     submitted,
     written,
 )
+import threetears.evals.analysis.report.doc_page.build as page_build
 from threetears.evals.kernel.analyst_gap import GapToolCall
 from threetears.evals.kernel.campaign import EvalAnalysisAttempt
 from threetears.evals.ops import JobStatus
@@ -56,6 +58,9 @@ LOOP_LOGGER = "threetears.evals.ops.report_writer.loop"
 
 #: The session's, where a broken tool call the report goes on without is recorded.
 SESSION_LOGGER = "threetears.evals.ops.report_writer.session"
+
+#: The write's, where an id code printed on a stored page is recorded.
+WRITE_LOGGER = "threetears.evals.ops.report_writer.write"
 
 #: The call every defect here is raised under: price_tradeoff, whose arithmetic is replaced by one that raises.
 PRICED = {"gain_key": "cost_usd", "arm_filter": "arm:September"}
@@ -129,6 +134,30 @@ async def test_a_report_is_stored_after_a_tool_breaks_once_and_every_record_name
     assert gap.why == f"TypeError raised in {__name__}:_price_fails, in round 1"
     assert gap.calls == [GapToolCall(action="price_tradeoff", arguments={"snapshot_id": kairo_id(), **PRICED})]
     assert (gap.session, gap.report_doc_id) == ("analyst", result.stored.id) and result.gaps_not_stored is None
+
+
+async def test_an_id_code_prints_on_the_page_costs_no_paid_report_and_is_named_for_the_operator(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """#1632: a report was refused for an id code itself printed, which sent its analyst to reword what it never wrote."""
+    monkeypatch.setattr(page_build, "stopped_said", lambda *_: "A run stopped on production_replicating_cost.")
+    host = off_loop(seeded_host)
+    analyst = FakeToolTurnClient(reply(submitted()))
+    editor = FakeToolTurnClient(reply(review()))
+
+    with caplog.at_level(logging.ERROR, logger=WRITE_LOGGER):
+        result = await written(FakeTurnModel(analyst=analyst, editor_1=editor), host=host)
+
+    assert result.ending == "stored" and result.stored is not None, result.outcome.reason
+    assert len(analyst.requests) == 1, "the analyst is never sent back for it"
+    fault = (
+        "page: types the measure id 'production_replicating_cost' on the page above the appendix, in the part that "
+        "opens 'A run stopped on production_replicating_cost.'"
+    )
+    (record,) = [record for record in caplog.records if record.name == WRITE_LOGGER]
+    assert result.stored.id in record.getMessage() and fault.removeprefix("page: ") in record.getMessage()
+    (gap,) = [gap for gap in result.gaps if gap.kind == "suspect"]
+    assert (gap.why, gap.report_doc_id) == (fault, result.stored.id)
 
 
 @pytest.mark.expect_contained(TypeError, why="the test drives a TypeError from a tool's package code into a session")

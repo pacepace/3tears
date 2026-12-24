@@ -11,6 +11,8 @@ what it already holds (:func:`write_gaps`):
 - **a tool that broke** (``suspect``): each tool call the package's own code raised on, as the tally holds it
   (``tool_failures``), with what was raised and where, and the call as the model sent it, which reproduces it; a call
   whose arguments are longer than a gap keeps is named by its action alone, its arguments in the session;
+- **an id code printed on the stored page** (``suspect``): each internal id above its appendix that no prose typed
+  (:func:`~threetears.evals.analysis.report.doc_page.store.page_faults`), with the part that printed it;
 - **an unresolved key** (``unresolved_key``): each figure key a checked draft wrote that does not resolve on the
   snapshot, at a field where that draft's check found a verdict, with the key and those verdicts. The drafts and
   their verdicts are the write's own checker's (:class:`CheckedDrafts`, wrapping the checker the write hands the loop),
@@ -71,6 +73,9 @@ _NOTICE_NEEDS: Final[Mapping[str, str]] = {
     "unresolved_key": "a draft cited a figure key that does not resolve on its snapshot: {key}",
     "editor_score": "the editor scored rubric item {n}, {name}, below 2",
 }
+
+#: What a page that prints an internal id is noted as, so every such notice is one group.
+_PAGE_NEED: Final = "code printed an internal id on a report's page, above its appendix"
 
 #: What a low score's ``why`` reads when the editor gave no reason.
 _NO_REASON: Final = "the editor gave no reason"
@@ -133,6 +138,7 @@ def write_gaps(
     tally: Mapping[str, Any],  # Any: the tally's JSON
     drafts: CheckedDrafts,
     report_input: ReportInput,
+    page_faults: Sequence[DocVerdict] = (),
 ) -> list[EvalAnalystGap]:
     """Every gap and notice a write noted (the module docstring), ready to store.
 
@@ -145,8 +151,9 @@ def write_gaps(
     :param tally: The write's tally as JSON, whose ``transcripts`` hold each session's digest.
     :param drafts: The write's checker, holding every draft it checked.
     :param report_input: The snapshot's report input, which a key is read against.
-    :return: The records, the calls first (session by session, in call order), then the tools that broke, the key
-        notices and the low scores; each id once.
+    :param page_faults: What code itself printed wrong on the stored page; empty for a write that stored none.
+    :return: The records, the calls first (session by session, in call order), then the tools that broke, what the page
+        printed wrong, the key notices and the low scores; each id once.
     """
     provenance = _Provenance(
         scope_id=scope_id,
@@ -159,6 +166,7 @@ def write_gaps(
     records = [
         *_calls(outcome.sessions, outcome.reviews, provenance),
         *_broken_tools(tally.get("tool_failures", ()), outcome.sessions, provenance),
+        *_printed_ids(page_faults, provenance),
         *_unresolved_keys(drafts, report_input, provenance),
         *_low_scores(outcome.reviews, provenance),
     ]
@@ -238,6 +246,20 @@ def _broken_tools(
             why=why,
             calls=[GapToolCall(action=action, arguments=arguments)],
             **provenance.of(session, failure["role"]),
+        )
+
+
+def _printed_ids(faults: Sequence[DocVerdict], provenance: _Provenance) -> Iterator[EvalAnalystGap]:
+    """Each internal id code printed on the stored page, by the analyst's session, whose document the page is."""
+    kind = "suspect"
+    transcript = provenance.transcripts.get(ANALYST_SESSION, "")
+    for fault in faults:
+        yield EvalAnalystGap(
+            id=analyst_gap_id(provenance.snapshot_id, kind, ANALYST_SESSION, transcript, fault.fault),
+            kind=kind,
+            need=_PAGE_NEED,
+            why=f"{fault.path}: {fault.fault}",
+            **provenance.of(ANALYST_SESSION, "analyst"),
         )
 
 

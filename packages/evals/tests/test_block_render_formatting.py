@@ -48,7 +48,7 @@ from threetears.evals.kernel.numbers import money_form
 from threetears.evals.analysis.report.figure_keys import arm_settings
 from threetears.evals.analysis.report.parts.look import quantity
 from threetears.evals.analysis.report.parts.charting import contrast_unit_of
-from threetears.evals.analysis.report.parts.words import SETTLE_NO_SIZE
+from threetears.evals.analysis.report.parts.words import SETTLE_NO_SIZE, SETTLE_ON_THE_LINE
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import criterion_place
 from threetears.evals.analysis.style import humanize
@@ -230,7 +230,7 @@ def test_a_settle_bar_chart_says_each_bar_is_the_figure() -> None:
     assert block is not None and any(note.startswith("Each bar is") for note in block.notes), block
 
 
-def test_a_settle_row_on_its_line_says_no_size_settles_it_and_what_would() -> None:
+def test_a_settle_row_on_its_line_says_no_size_settles_it_and_prints_no_tool_call() -> None:
     held = _inputs()["r1"]
     seen = 0
     for arm in held.arms:
@@ -247,8 +247,10 @@ def test_a_settle_row_on_its_line_says_no_size_settles_it_and_what_would() -> No
             for column in _SIZES:
                 if column in block.columns:
                     assert _column(block, column)[at] == SETTLE_NO_SIZE, (arm.id, column)
-            would = rows[at].what_would
-            assert any(note.lower().startswith(would.lower()) for note in block.notes), block.notes
+        assert SETTLE_ON_THE_LINE in block.notes, block.notes
+        assert not [note for note in block.notes if "settle_cases" in note or arm.id in note], (
+            "the call is the analyst's"
+        )
         seen += 1
     assert seen, "the control: r1's pick reads exactly its gate's line in one task"
 
