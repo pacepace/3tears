@@ -104,6 +104,8 @@ report, an earlier build can no longer list campaigns or read reports there, so 
   $0.03 beside one at $3.48 stays per 1,000. Where a report's prose types the count itself, the amount is written on that
   count. An axis never prints one label at two ticks. Where a comparison holds no level of its own, its change is the
   difference of the two figures printed.
+- A comparison of 1,024 cases or more no longer ends in a traceback once every call is paid for, and one stored by a run that
+  crashed there can be read. Two arms on different cases that each cost one flat amount no longer crash at 520 a side.
 - Two arms over the same cases read one rerun size with a control or without. With none, the size ignored that the cases
   were shared and asked for far more (1,173 where 376 would do). Two candidates beside a control are still counted as if
   they ran different cases, and the row says so.

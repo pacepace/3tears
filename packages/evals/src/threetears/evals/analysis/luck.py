@@ -255,7 +255,7 @@ def luck_range(control: Sequence[float], contrast: Sequence[float], *, paired: b
     :raises ValueError: Paired samples of different lengths.
     """
     luck = luck_p(control, contrast, paired=paired)
-    if luck is None or 2.0 / 2 ** len(control) > LUCK_EDGE:
+    if luck is None or 2.0 ** (1 - len(control)) > LUCK_EDGE:
         return None
     differences = [float(exact_decimal(b) - exact_decimal(a)) for a, b in zip(control, contrast)]
     if max(differences) - min(differences) <= 1e-9 * max(abs(value) for value in differences):

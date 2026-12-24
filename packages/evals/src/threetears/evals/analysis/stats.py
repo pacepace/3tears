@@ -1722,7 +1722,7 @@ def _constant_split_p(n_a: int, n_b: int) -> float:
     n_a)``. The unpaired counterpart of :func:`_sign_flip_p`, and the one p both :func:`separation_p` and
     :func:`level_difference` state for that pattern.
     """
-    return min(1.0, 2.0 / math.comb(n_a + n_b, n_a))
+    return min(1.0, 2 / math.comb(n_a + n_b, n_a))
 
 
 def exact_decimal(value: float | Fraction) -> Fraction:
