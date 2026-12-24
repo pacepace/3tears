@@ -33,6 +33,7 @@ __all__ = [
     "ObjectStoreNotFoundError",
     "OpLogError",
     "OpLogSequenceConflict",
+    "OpLogTrimmedError",
     "PayloadTooLargeError",
     "PublishError",
     "PublishTimeoutError",
@@ -708,6 +709,37 @@ class OpLogSequenceConflict(OpLogError):
     :class:`threetears.nats.AppendResult` with ``deduplicated=True``
     rather than raising.
     """
+
+
+class OpLogTrimmedError(OpLogError):
+    """raised when an op-log replay asks for ops the stream no longer holds: purged or trimmed below ``from_seq``.
+
+    The stream still numbers on (its ``last_seq`` is where it was), so the gap is not an empty log: a reader
+    that wanted the ops from ``from_seq`` cannot be told what they were.
+
+    :ivar from_seq: the first sequence the replay asked for
+    :ivar first_seq: the first sequence the stream still holds
+    :ivar last_seq: the stream's last sequence
+    """
+
+    def __init__(self, message: str, *, from_seq: int, first_seq: int, last_seq: int) -> None:
+        """describe the refusal.
+
+        :param message: the error text
+        :ptype message: str
+        :param from_seq: the first sequence the replay asked for
+        :ptype from_seq: int
+        :param first_seq: the first sequence the stream still holds
+        :ptype first_seq: int
+        :param last_seq: the stream's last sequence
+        :ptype last_seq: int
+        :return: None
+        :rtype: None
+        """
+        super().__init__(message)
+        self.from_seq = from_seq
+        self.first_seq = first_seq
+        self.last_seq = last_seq
 
 
 class LockLossReason(StrEnum):

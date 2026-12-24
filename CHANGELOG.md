@@ -186,6 +186,37 @@ New: `threetears.langgraph.message_text`.
 
 **Consumers:** nothing to change.
 
+### git-store: a folder's op-log is trimmed once origin has the commit its newest trailer is on
+
+**Fixed:** nothing trimmed a git-store op-log. `OpLog`'s stream sets no `max_age`, `max_msgs` or `max_bytes`, and
+nothing purged it, so every folder's stream grew in broker memory until a restart wiped it. Now, after each push
+origin takes, `GitRepo` tells every pending tail whose folder the push carried a commit for (new protocol
+`PushedTail`, `pushed(repo)`), and `OpLogTail.pushed` drops the logged ops below the one the newest trailer under the
+folder names, keeping that op, through the new `OpLog.trim(keep_from=N)` (a JetStream purge up to, not including,
+`N`: `first_seq` becomes `N`, `last_seq` and the numbering stay). Nothing is trimmed for a push that failed, for a
+folder whose newest trailer is stale, at 0 or absent, or before origin has the commit, so a process taking the
+repository over from origin still reads back the op its trailer names. A trim that fails is logged at WARNING
+(`git_store.tail.trim_failed`, naming the folder) and the commit and the push stand; the next push trims again.
+`OpLogTail` trims only a log with a `trim(keep_from=)` method, so an `OpLogLike` without one keeps every op, as
+before.
+
+A takeover that cannot rebuild a folder's saved edits no longer raises out of the claim. The case the trim makes
+likely: a process wins the writer lease on its own clone, cannot fetch origin, and its clone's newest trailer names an
+op the log has since trimmed. Before, the replay's `OpLogError` propagated out of `WriterRole.claim`, so
+`GitRepo.open()` failed and nothing claimed again, a forwarded change got the `OpLogError` instead of
+`NotTheWriterError`, and the watch loop logged it as a failed tick. Now `GitRepo`'s takeover puts every tail's folder
+back as HEAD has it, logs `git_store.takeover.deferred` at WARNING (the folder, whether origin was fetched, the
+sequence the replay asked for and the first one the log holds), and raises the new `TakeoverDeferredError`.
+`WriterRole.claim` gives the lease back and returns `False`, so the process stays a reader and the next claim (the
+watch loop's, or a change that finds no writer) tries again. Without NATS, where the process is always the writer,
+`GitRepo.open()` raises `TakeoverDeferredError`. New in `threetears.nats`: `OpLogTrimmedError`, an `OpLogError`
+that `OpLog.replay` raises for a `from_seq` below the stream's first op, with `from_seq`, `first_seq` and
+`last_seq`.
+
+**Consumers:** nothing to change. A repository with no origin, or `push="never"` and no explicit push, never trims.
+Code that catches `OpLogError` from a replay still catches the refusal. A caller of `GitRepo.open()` without NATS
+may catch `TakeoverDeferredError` (a `GitStoreError`) and open again later.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

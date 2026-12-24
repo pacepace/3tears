@@ -797,3 +797,41 @@ async def test_a_writer_holding_the_lease_migrates_an_older_layout_format_on_tak
         assert origin_head(origin) == newer.git.head()  # the migration was pushed
     finally:
         await newer.aclose()
+
+
+async def test_a_pushed_commit_trims_the_op_log_and_the_next_writer_takes_over_from_it(
+    tmp_path: Path, origin: Path, connect: Any, opened: Any, namespace: str
+) -> None:
+    """Flips if a push leaves the folder's stream holding every op, trims the op the newest trailer names, or
+    leaves a log the next writer (another process, its own clone of origin) cannot take over from: its saved edit
+    must be replayed, and its next commit trims again, with nothing lost and nothing raised."""
+    a, b, nats_a = await _two_pods_with_a_story(tmp_path, origin, connect, opened)
+    log_a, tail_a = await _story_tail(nats_a, namespace)
+    _, tail_b = await _story_tail(await connect("pod-b-log"), namespace)
+    await a.add_tail(tail_a)
+    await b.add_tail(tail_b)
+    js = nats_a.jetstream_context()
+
+    for n, text in enumerate(("first", "second", "third"), 1):
+        await tail_a.save(a, payload=_line(text), op_id=f"op-{n}")
+    committed = await a.commit_intent("stories/one", "edit")
+    assert committed.pushed and origin_head(origin) == committed.sha
+    state = (await js.stream_info(log_a.stream)).state
+    assert (state.first_seq, state.last_seq) == (3, 3)  # op 3 stays: the trailer names it
+
+    await tail_a.save(a, payload=_line("saved"), op_id="op-4")  # never committed by pod a
+    await a.aclose()
+
+    await eventually(lambda: b.is_writer)
+    scene = tmp_path / "b/stories/one/scene.md"
+    assert scene.read_text() == "start\nfirst\nsecond\nthird\nsaved\n"
+    assert await tail_b.committed_through(b) == 3
+    await tail_b.save(b, payload=_line("after"), op_id="op-5")
+    result = await b.commit_intent("stories/one", "edit")
+    assert result.sha is not None and result.pushed and origin_head(origin) == result.sha
+    entry = b.git.last_commit()
+    assert entry is not None and committed_seq_from(entry[2]) == 5
+    assert b.git.show("HEAD", "stories/one/scene.md") == b"start\nfirst\nsecond\nthird\nsaved\nafter\n"
+    state = (await js.stream_info(log_a.stream)).state
+    assert (state.first_seq, state.last_seq) == (5, 5)
+    assert await tail_b.committed_through(b) == 5
