@@ -10,7 +10,9 @@ from __future__ import annotations
 import asyncio
 import random
 import re
+from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 from threetears.evals import Eval, grader
@@ -32,6 +34,7 @@ def _cases_needed(passes: float, *, only_fixes: bool, bar: float, most: int, dra
         control = [float(case < CONTROL_PASSES) for case in luck]
         version = [float((case if only_fixes else rng.random()) < passes) for case in luck]
         path = advice_path(control, version, value_range=(0.0, 1.0), bar=bar)
+        assert path is not None
         for read, over in enumerate(path, start=most - len(path) + 1):
             cleared[read] += over
     return next(cases for cases in range(2, most + 1) if cleared[cases] >= 0.8 * draws)
@@ -55,7 +58,7 @@ def test_each_count_is_what_the_engine_needs_four_times_in_five(passes: int, mos
 
 async def _outcome(cases: int, margin: float) -> str:
     @grader(guard=margin)
-    def safe(case: dict, out: int) -> bool:
+    def safe(case: Mapping[str, Any], out: Any) -> bool:
         return True
 
     bank = [{"n": n} for n in range(cases)]
