@@ -38,6 +38,7 @@ from contextlib import asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
 from urllib.parse import urlparse, urlsplit
@@ -109,6 +110,7 @@ from threetears.interfaces.keyed.filters import Fragment, Selected
 from threetears.interfaces.keyed.point import Nearest
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.sql_fragments import as_written, quote_identifier
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
 try:
     import httpx
@@ -930,6 +932,19 @@ def _load_groups(files: Sequence[LoadFile], rows_per_transaction: int) -> list[r
 #: the most scopes one touch of a loaded file's scopes names (:meth:`SqlL3Backend._touch_loaded_scopes`), as a
 #: transaction's own touch batches them (``CallerTransaction``)
 _TOUCH_BATCH: Final = 500
+
+#: the runs of one of a direct pool's load transactions before YugabyteDB's conflict is raised, and the wait before the
+#: second, in seconds (doubled each time). A load touches its scopes' rows just before its COMMIT, and every other
+#: writer of those scopes locks the same rows: each commit wakes every waiter to a conflict, YugabyteDB re-runs the
+#: statement itself, and a waiter that loses 60 times running (``yb_max_query_layer_retries``) is refused with 40001.
+#: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes met it (2026-12-24, YugabyteDB
+#: 2026.1.0.0-b118). Run again whole after a wait, all of 5,600 transactions committed, by the second run; and all of
+#: 2,800 by the fifth with the database held to 3 re-runs, where a first wait of 20 ms left 28 of 1,600 refused.
+#: PostgreSQL never refuses the touch: one run. Each run keeps the load's stamp, minted before the first: runs that each
+#: take most of a long ``timeout_ms`` and are then refused can commit it past the age a ``CallerTransaction`` refuses
+#: (``MAX_TRANSACTION_AGE_MS``), as a load of many transactions already may
+_LOAD_CONFLICT_ATTEMPTS: Final = 5
+_LOAD_CONFLICT_FIRST_WAIT: Final = 0.1
 
 
 #: a bulk statement binding more parameters than this has its text and parameters laid out on a thread
@@ -2739,16 +2754,26 @@ class SqlL3Backend:
                 counts.append(held)
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
             for start in range(0, len(records), rows_per_transaction):
-                batch = records[start : start + rows_per_transaction]
-                with _unmask_asyncpg_release_race():
-                    async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
-                        await conn.copy_records_to_table(table, records=batch, columns=names)
-                        if start == 0:
-                            # a versioned table's group touches every scope its rows name in the transaction that
-                            # first commits them, after the copy and before its COMMIT, as a pod's own transaction does
-                            await self._touch_loaded_scopes(
-                                conn, schema, names, records, lane=lane, version=write_version
-                            )
+                # a transaction YugabyteDB refused with a conflict left nothing written, so the whole of it is run again
+                await retry_serialization_conflicts(
+                    partial(
+                        self._load_batch,
+                        table,
+                        records[start : start + rows_per_transaction],
+                        names,
+                        # a versioned table's group touches every scope its rows name in the transaction that first
+                        # commits them
+                        touching=records if start == 0 else (),
+                        schema=schema,
+                        timeout_ms=timeout_ms,
+                        lane=lane,
+                        version=write_version,
+                    ),
+                    attempts=_LOAD_CONFLICT_ATTEMPTS,
+                    first_wait=_LOAD_CONFLICT_FIRST_WAIT,
+                    what="a load's transaction",
+                    extra={"table": table},
+                )
             loaded.extend(FileLoad(index=index, rows_loaded=count) for index, count in zip(group, counts))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
         _logger.info(
@@ -2756,6 +2781,47 @@ class SqlL3Backend:
             extra={"extra_data": {"table": table, "files": len(loaded), "rows": result.row_count}},
         )
         return result
+
+    async def _load_batch(
+        self,
+        table: str,
+        batch: Sequence[Any],
+        names: Sequence[str],
+        *,
+        touching: Sequence[Any],
+        schema: TableSchema,
+        timeout_ms: int,
+        lane: str | None,
+        version: int | None,
+    ) -> None:
+        """copy one transaction's rows of a load on a direct pool and commit them, on a connection of its own: a unit
+        safe to run again when the database refused it, since it opens the transaction and nothing it wrote outlives
+        a refusal.
+
+        :param table: the table
+        :ptype table: str
+        :param batch: the transaction's records
+        :ptype batch: Sequence[Any]
+        :param names: the columns each record holds, in order
+        :ptype names: Sequence[str]
+        :param touching: the records whose scopes the transaction touches, after the copy and before its COMMIT, as a
+            pod's own transaction does: its whole group's in the group's first transaction, none in a later one
+        :ptype touching: Sequence[Any]
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param timeout_ms: the most time the transaction may take, in milliseconds
+        :ptype timeout_ms: int
+        :param lane: the writer lane; None the default one
+        :ptype lane: str | None
+        :param version: the lane's write in progress; required with ``lane``
+        :ptype version: int | None
+        :return: nothing
+        :rtype: None
+        """
+        with _unmask_asyncpg_release_race():
+            async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
+                await conn.copy_records_to_table(table, records=batch, columns=names)
+                await self._touch_loaded_scopes(conn, schema, names, touching, lane=lane, version=version)
 
     @staticmethod
     async def _touch_loaded_scopes(

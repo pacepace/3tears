@@ -190,6 +190,7 @@ from threetears.core.serialization import resolve_base_type
 from threetears.core.sql_fragments import quote_identifier
 from threetears.core.step_timing import StepTimings
 from threetears.core.tenancy import TENANCY_UNDECLARED, Tenancy
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 from threetears.interfaces.keyed.filters import Fragment
 from threetears.interfaces.keyed.keys import (
     DeclaredIndex,
@@ -342,6 +343,12 @@ _CLEANUP_PLAN_TEST: Final = (
 #: millisecond, under a thread's round trip (0.72 ms, the proxy's ``READ_ON_THREAD_BYTES``), so a page this small
 #: stays on the loop
 _COERCE_ON_THREAD_VALUES: Final = 4096
+
+#: the runs of a load's replaced prefixes' delete before YugabyteDB's conflict is raised, and the wait before the
+#: second, in seconds (doubled each time): as a load's own transactions (``backends.sql._LOAD_CONFLICT_ATTEMPTS`` says
+#: why and what was measured), whose scopes it touches too
+_REPLACED_CONFLICT_ATTEMPTS: Final = 5
+_REPLACED_CONFLICT_FIRST_WAIT: Final = 0.1
 
 
 def _coerced_page(
@@ -5225,15 +5232,28 @@ class SchemaBackedCollection(BaseCollection[EntityT], Generic[EntityT]):
                 f"{type(self).__name__}.load_files: the store of {self.table_name} opens no connection to delete the "
                 f"prefixes the load replaces on"
             )
-        async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
-            if write_version is not None:
-                transaction.note_write_version(write_version)
-            declared = self.schema.row_epoch
-            if lane is not None and declared is not None and declared.epochs is not None:
-                transaction.take_lane(declared.epochs, lane_mark(lane, ""))
-            # the load's write version on each run marker of a versioned table, as on its rows: a load that dies after
-            # this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
-            await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
+
+        async def deleted() -> CallerTransaction:
+            async with acquire() as conn, CallerTransaction(conn, timeout_ms=timeout_ms) as transaction:
+                if write_version is not None:
+                    transaction.note_write_version(write_version)
+                declared = self.schema.row_epoch
+                if lane is not None and declared is not None and declared.epochs is not None:
+                    transaction.take_lane(declared.epochs, lane_mark(lane, ""))
+                # the load's write version on each run marker of a versioned table, as on its rows: a load that dies
+                # after this commit leaves markers no reader obeying the rule counts until their state commits (CountCut)
+                await self.delete_prefixes(replaces, conn=conn, source_version=write_version)
+            return transaction
+
+        # its touch of the scopes meets every other writer's just before the COMMIT, so YugabyteDB may refuse it with a
+        # conflict; nothing of a refused one stays in L3, and the delete stamps anew, so the whole of it is run again
+        transaction = await retry_serialization_conflicts(
+            deleted,
+            attempts=_REPLACED_CONFLICT_ATTEMPTS,
+            first_wait=_REPLACED_CONFLICT_FIRST_WAIT,
+            what="the delete of the prefixes a load replaces",
+            extra={"table": self.table_name},
+        )
         if on_commit is not None and transaction.delta_files:
             _hand_commit(on_commit, transaction.delta_files, transaction.committed_generations)
 

@@ -21,7 +21,8 @@ import gc
 import json
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from typing import Any, ClassVar
@@ -210,6 +211,24 @@ class _ReturningHub(_Hub):
         reply = self.replies[self.fetched]
         self.fetched += 1
         return reply
+
+
+@asynccontextmanager
+async def _collector_held() -> AsyncIterator[None]:
+    """no automatic collection while the block runs, and a whole one on a thread before it and after.
+
+    WHY (#1543): a test of :data:`_REAL` rows holds a million values as Python objects, and a collection runs on
+    whichever thread's allocation crosses its threshold. About 35 a run landed on the loop, the longest walking the
+    test's own rows for 11-22 ms here (2026-12-24, Linux arm64, Python 3.14.6): 54 ms on the slowest pool host, in one
+    ``call_soon``, past the loop-stall guard's limit there. The walk is the heap's, never the write's."""
+    await asyncio.to_thread(gc.collect)
+    gc.disable()
+    try:
+        yield
+    finally:
+        # collected before it is enabled again, or the loop's next allocation would walk all the block made
+        await asyncio.to_thread(gc.collect)
+        gc.enable()
 
 
 async def _written(
@@ -579,13 +598,14 @@ class TestADeleteReturningItsRowsLeavesTheLoop:
 
         keys = await asyncio.to_thread(lambda: [_key(index) for index in range(_REAL)])
         ticking = asyncio.get_running_loop().create_task(ticker())
-        with pytest.MonkeyPatch.context() as patch:
-            patch.setattr(schema_sql, "coerce_row", counting)
-            try:
-                async with backend.acquire() as conn, CallerTransaction(conn):
-                    await collection.delete_rows(keys, conn=conn)
-            finally:
-                ticking.cancel()
+        async with _collector_held():
+            with pytest.MonkeyPatch.context() as patch:
+                patch.setattr(schema_sql, "coerce_row", counting)
+                try:
+                    async with backend.acquire() as conn, CallerTransaction(conn):
+                        await collection.delete_rows(keys, conn=conn)
+                finally:
+                    ticking.cancel()
         assert len(seen) == _REAL
         # a statement's rows read in one stretch is 1,000 rows a stretch: 34 stretches for 34 statements
         stretches = sum(1 for before, after in zip(seen, seen[1:]) if after != before) + 1

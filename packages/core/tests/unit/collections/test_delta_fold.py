@@ -3466,13 +3466,24 @@ async def test_a_new_incarnation_is_recovered_by_key_and_never_read_whole(
 
 
 def _damage(root: Path, file: str) -> None:
-    """flip a byte in the middle of ``file``: its checksum no longer holds. Done once a restarted writer's start has
-    shared the file out (its share pending, below half its part), so no round reads it again: what the copy's ask
-    hands the writer (decision 29) is the one way it learns of the damage. A round that reads a damaged file hands it
-    over itself (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    """flip a byte in the middle of ``file``: its checksum no longer holds. The damaged file is renamed over the good
+    one, never written in place: a round's worker maps the file it reads, and a write in place cuts the file short
+    under the map, which kills the worker (SIGBUS) and fails its round for a reason no damaged volume gives."""
     damaged = bytearray((root / file).read_bytes())
     damaged[len(damaged) // 2] ^= 0x5A
-    (root / file).write_bytes(bytes(damaged))
+    beside = root / f"{file}.damaged"
+    beside.write_bytes(bytes(damaged))
+    beside.replace(root / file)
+
+
+async def _damage_shared_out(folds: DeltaFolds, root: Path, file: str) -> None:
+    """:func:`_damage` ``file`` once a restarted writer's rounds have shared it out (its share pending, below half its
+    part), so no round reads it again: what the copy's ask hands the writer (decision 29) is the one way it learns of
+    the damage. ``start`` answers before the round that shares it out runs (it waits on no round), so the rounds are
+    waited for here. A round that reads a damaged file hands it over itself
+    (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
+    await folds.wait()
+    _damage(root, file)
 
 
 async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_every_part_current_past_its_epoch(
@@ -3523,8 +3534,7 @@ async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_eve
         tmp_path, [FoldedTable.of(schema, scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    await folds.wait()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (
         REGISTRY.get_sample_value(
             "delta_fold_recoveries_total", {"table": "votes", "why": "file_lost", "outcome": "recovered"}
@@ -3933,7 +3943,7 @@ async def test_a_lost_big_file_within_the_notes_window_is_recovered_from_the_key
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -3975,7 +3985,7 @@ async def test_a_lost_big_file_past_the_notes_window_is_recovered_by_reading_onl
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("notes"), _lost_file_recoveries("states"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -4020,7 +4030,7 @@ async def test_a_lost_big_files_states_not_marked_complete_are_never_trusted_eve
         tmp_path, [FoldedTable.of(_votes_schema(), scope=_SCOPE)], retention="delete", copies=NO_COPIES, workers=workers
     )
     assert await folds.start(reader, _Generations({"votes": token}), changes=log, version=6) == ()
-    _damage(tmp_path, lost)
+    await _damage_shared_out(folds, tmp_path, lost)
     before = (_lost_file_recoveries("states"), _lost_file_recoveries("every_state"))
 
     await folds.recover_table("votes", epoch=epoch, file=lost)
@@ -4044,8 +4054,9 @@ async def test_a_lost_big_files_states_not_marked_complete_are_never_trusted_eve
 
 
 class _SlowOnce(DeltaKeepRule):
-    """keeps every row; the first round it runs in (no mark yet at the path its rows' note names) marks it, then runs
-    for 30 s: a round long enough that waiting on it is what a test sees."""
+    """keeps every row; the first round it runs in (no mark yet at the path its rows' note names) marks it, runs for
+    30 s, then marks that it ran to its end (:func:`_ran_out`): a round long enough that waiting on it is what a test
+    sees, by that mark and by no clock of its own."""
 
     @classmethod
     def keep(cls, rows: Any) -> Any:
@@ -4053,7 +4064,19 @@ class _SlowOnce(DeltaKeepRule):
         if not mark.exists():
             mark.touch()
             time.sleep(30)
+            _ran_out(mark).touch()
         return rows
+
+
+def _ran_out(mark: Path) -> Path:
+    """the mark a :class:`_SlowOnce` round leaves once it ran to its end: there when something waited the round out,
+    never when the round was cut (its worker is terminated inside its sleep)."""
+    return mark.with_name(f"{mark.name}.ran-out")
+
+
+def _rounds_cut(why: str) -> float:
+    """how many rounds were cut short for ``why`` (``stop`` or ``new_term``)."""
+    return REGISTRY.get_sample_value("delta_fold_rounds_cut_total", {"why": why}) or 0.0
 
 
 async def _in_its_worker(mark: Path) -> None:
@@ -4080,14 +4103,14 @@ async def test_close_within_a_bound_cuts_a_long_round_and_keeps_its_files_for_th
     file = writer.save(_votes("TX", range(3), 1, note=str(mark)))
     writer.tell(file)
     await _in_its_worker(mark)
-    cut = REGISTRY.get_sample_value("delta_fold_rounds_cut_total", {"why": "stop"}) or 0.0
+    cut = _rounds_cut("stop")
 
     began = time.monotonic()
     await folds.close(within=0.5)
     took = time.monotonic() - began
 
     assert took < 1.5, f"close(within=0.5) took {took:.2f} s"
-    assert REGISTRY.get_sample_value("delta_fold_rounds_cut_total", {"why": "stop"}) == cut + 1
+    assert _rounds_cut("stop") == cut + 1
     assert folds.unfolded == {file} and (tmp_path / file).exists(), "the cut round's file is kept, queued"
     assert _part(tmp_path, "votes", "state:TX") is None, "the cut round published nothing"
     # the next writer folds it (the mark is there: its keep rule runs at once)
@@ -4118,13 +4141,16 @@ async def test_a_newer_term_s_start_never_waits_on_this_process_s_round_of_an_ol
     log = _Log()
     log.append("votes", "inc:1", file)
 
-    began = time.monotonic()
-    rebuilt = await folds.start(_l3(), _Generations({"votes": "inc:1"}), changes=log, version=9)
-    took = time.monotonic() - began
+    cut = _rounds_cut("new_term")
+
+    # a hang cap, never the claim: a loaded host took 11.1 s for this start with the older round cut at once
+    # (brooks-14th-mbp, 2026-12-16), its new worker's start and imports waiting for a core
+    async with asyncio.timeout(120):
+        rebuilt = await folds.start(_l3(), _Generations({"votes": "inc:1"}), changes=log, version=9)
 
     assert rebuilt == ()
-    assert took < 10, f"the start waited {took:.1f} s on the older term's round"
-    assert REGISTRY.get_sample_value("delta_fold_rounds_cut_total", {"why": "new_term"}) is not None
+    assert not _ran_out(mark).exists(), "the start waited the older term's round out"
+    assert _rounds_cut("new_term") == cut + 1, "the older term's round was cut"
     # the start is answered before the new term's round of the cut file, which runs right after it
     await folds.wait()
     part = _part(tmp_path, "votes", "state:TX")

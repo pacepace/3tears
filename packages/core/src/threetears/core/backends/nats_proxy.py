@@ -298,9 +298,16 @@ _UNANSWERED_BACKOFF_SECONDS: Final = 0.2
 #: a reply this long or longer is never a refusal, so it is never read for :data:`_REPLICA_LEAVING_ERROR_CODE`
 _REFUSAL_REPLY_MAX_BYTES: Final = 4096
 
+#: the SQLSTATEs with which a database refuses a transaction it asks its client to run again: 40001 (a serialization
+#: conflict, YugabyteDB's answer to a contended write) and 40P01 (a deadlock). Never an outage, and never in doubt: the
+#: transaction was aborted, so nothing of it landed, a refused COMMIT's too. Read by the ``sqlstate``, whichever
+#: ``error_code`` the refusing door gives (but the two that name another refusal); a hub that names no ``sqlstate`` on
+#: it is read as before
+_RUN_AGAIN_SQLSTATES: Final = frozenset({"40001", "40P01"})
+
 #: SQLSTATE class 23, integrity constraint violation: a deterministic refusal of this statement,
-#: never an infrastructure fault, so it is the one class rebuilt as its asyncpg error rather than
-#: reported as unavailability.
+#: never an infrastructure fault, so it is rebuilt as its asyncpg error rather than reported as
+#: unavailability.
 _INTEGRITY_CONSTRAINT_CLASS = "23"
 
 #: each violation field the broker sends, and the server-message field letter asyncpg reads it from.
@@ -338,6 +345,12 @@ def _raise_for_failed_reply(
     :class:`DataLayerUnavailableError` made every such branch dead in a broker-backed pod and
     told the caller a conflict was an outage.
 
+    a refusal whose ``sqlstate`` asks for the transaction to be run again
+    (:data:`_RUN_AGAIN_SQLSTATES`) is rebuilt too (``SerializationError``,
+    ``DeadlockDetectedError``): :func:`~threetears.core.utils.retry_serialization_conflicts` runs
+    its unit again on those types alone, so reported as unavailability a contended write through
+    the broker stopped at its first refusal where a direct pool's was run again.
+
     every other failure -- including a violation code without a class-23 SQLSTATE, which is a
     broker fault rather than a statement the database refused -- stays
     :class:`DataLayerUnavailableError`.
@@ -355,6 +368,8 @@ def _raise_for_failed_reply(
     :raises DataVersionNotReadyError: for :data:`DATA_VERSION_NOT_READY_ERROR_CODE`
     :raises asyncpg.IntegrityConstraintViolationError: for a well-formed constraint violation
     :raises asyncpg.LockNotAvailableError: for :data:`LOCK_NOT_AVAILABLE_ERROR_CODE` with SQLSTATE 55P03
+    :raises asyncpg.SerializationError: for SQLSTATE 40001
+    :raises asyncpg.DeadlockDetectedError: for SQLSTATE 40P01
     :raises DataLayerUnavailableError: for every other failed reply
     """
     error_code = response.get("error_code")
@@ -383,7 +398,14 @@ def _raise_for_failed_reply(
             },
         )
         raise asyncpg.PostgresError.new(fields)
-    if error_code == LOCK_NOT_AVAILABLE_ERROR_CODE and sqlstate == _LOCK_NOT_AVAILABLE_SQLSTATE:
+    refused_lock = error_code == LOCK_NOT_AVAILABLE_ERROR_CODE and sqlstate == _LOCK_NOT_AVAILABLE_SQLSTATE
+    # a reply whose code says another refusal than its SQLSTATE does contradicts itself: a broker fault
+    run_again = (
+        isinstance(sqlstate, str)
+        and sqlstate in _RUN_AGAIN_SQLSTATES
+        and error_code not in (CONSTRAINT_VIOLATION_ERROR_CODE, LOCK_NOT_AVAILABLE_ERROR_CODE)
+    )
+    if refused_lock or run_again:
         raise asyncpg.PostgresError.new({"C": sqlstate, "M": str(response.get("error_message", ""))})
     raise DataLayerUnavailableError(message)
 
@@ -1716,7 +1738,14 @@ class NatsProxyL3Backend:
                     f"L3 load_files of {table!r} answered LOAD_FILES_BUSY: nothing ran (no file fetched, no row "
                     f"committed); the same request may be sent again: {response.get('error_message', '')}"
                 )
-            self.raise_for_failed_reply(response, "L3 load_files")
+            try:
+                self.raise_for_failed_reply(response, "L3 load_files")
+            except (asyncpg.SerializationError, asyncpg.DeadlockDetectedError) as exc:
+                # the database refused ONE of the request's transactions; those before it stay committed, so the
+                # request is not the unit that may be run again, and must not read as one
+                raise DataLayerUnavailableError(
+                    f"L3 load_files failed: {response.get('error_code') or 'UNKNOWN'}: {exc} (SQLSTATE {exc.sqlstate})"
+                ) from exc
         record_reply_generations(response, ends_write=True)
         result = _load_result(response)
         expected = sum(file.rows for file in files)
@@ -1861,6 +1890,9 @@ class NatsProxyL3Backend:
             as older than its space's target
         :raises DataVersionNotReadyError: when the broker refuses it as current but not yet applied
         :raises asyncpg.IntegrityConstraintViolationError: for a well-formed constraint violation
+        :raises asyncpg.LockNotAvailableError: for a ``NOWAIT`` lock another transaction holds
+        :raises asyncpg.SerializationError: for a refusal with SQLSTATE 40001
+        :raises asyncpg.DeadlockDetectedError: for a refusal with SQLSTATE 40P01
         :raises DataLayerUnavailableError: for every other failed reply
         """
         _raise_for_failed_reply(response, what, report_superseded=self._report_superseded)

@@ -19,26 +19,48 @@ Failure Handling"); the attempt was aborted, so retrying it is safe on the same 
 The unit is re-run whole, so it must be safe to run again: idempotent, or reading again what it decides on (a
 lookup before an insert). A conflict or a deadlock aborts the statement's transaction, so a failed attempt left
 nothing written.
+
+**A unit run again says so.** A refusal that is run again reaches no caller, so it is recorded here: a WARNING at the
+unit's first refusal; an INFO with its runs and seconds when a later run answers (one refused at its last run is raised,
+the caller's to report); and ``threetears_serialization_reruns_total{what}``, counted at every refusal run again. So a unit
+logs two lines at most however often it is refused, and contention is a rate to watch.
 """
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable
-from typing import TypeVar
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from typing import Any, TypeVar
 
 import asyncpg
+
+from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 __all__ = ["retry_serialization_conflicts"]
 
 #: what YugabyteDB answers a racing write with and asks its client to retry: SQLSTATE 40001 and 40P01 (the module)
 _RETRYABLE: tuple[type[asyncpg.PostgresError], ...] = (asyncpg.SerializationError, asyncpg.DeadlockDetectedError)
 
+log = get_logger(__name__)
+
+_RERUNS = counter(
+    "threetears_serialization_reruns_total",
+    description="units of statements the database refused with a conflict or a deadlock that were run again, by unit",
+    label_names=("what",),
+)
+
 _T = TypeVar("_T")
 
 
 async def retry_serialization_conflicts(
-    attempt: Callable[[], Awaitable[_T]], *, attempts: int, first_wait: float
+    attempt: Callable[[], Awaitable[_T]],
+    *,
+    attempts: int,
+    first_wait: float,
+    what: str = "a unit of statements",
+    extra: Mapping[str, Any] | None = None,
 ) -> _T:
     """``attempt()``'s answer, run again while it raises ``asyncpg.SerializationError`` or
     ``asyncpg.DeadlockDetectedError``; any other error, or the conflict on the last attempt, is raised.
@@ -49,6 +71,11 @@ async def retry_serialization_conflicts(
     :ptype attempts: int
     :param first_wait: seconds before the first retry, doubled for each after
     :ptype first_wait: float
+    :param what: the unit in the log and the metric, one of a few fixed phrases (it is a metric's label): "a load's
+        transaction"
+    :ptype what: str
+    :param extra: what else the log names of this unit (its table, its index)
+    :ptype extra: Mapping[str, Any] | None
     :return: what the first attempt that did not conflict answered
     :rtype: _T
     :raises asyncpg.SerializationError: when every attempt conflicts (the last one's error)
@@ -58,12 +85,41 @@ async def retry_serialization_conflicts(
     if attempts < 1:
         raise ValueError(f"a unit is tried at least once, not {attempts!r} times")
     wait = first_wait
+    began = time.monotonic()
     for tried in range(1, attempts + 1):
         try:
-            return await attempt()
-        except _RETRYABLE:
+            answer = await attempt()
+        except _RETRYABLE as refused:
             if tried == attempts:
                 raise
+            _RERUNS.labels(what=what).inc()
+            if tried == 1:
+                log.warning(
+                    "the database refused this work over a conflict with other writers; running it again",
+                    extra={
+                        "extra_data": {
+                            **(extra or {}),
+                            "what": what,
+                            "sqlstate": refused.sqlstate,
+                            "error": str(refused),
+                            "runs_allowed": attempts,
+                        }
+                    },
+                )
             await asyncio.sleep(wait)
             wait *= 2
+            continue
+        if tried > 1:
+            log.info(
+                "work the database refused over a conflict went through when run again",
+                extra={
+                    "extra_data": {
+                        **(extra or {}),
+                        "what": what,
+                        "runs": tried,
+                        "seconds": round(time.monotonic() - began, 3),
+                    }
+                },
+            )
+        return answer
     raise AssertionError("unreachable: the last attempt returns or raises")

@@ -298,6 +298,15 @@ async def test_a_load_naming_a_key_already_held_raises_the_unique_violation_a_di
         await _load(broker.proxy())
 
 
+@pytest.mark.parametrize("sqlstate", ["40001", "40P01"])
+async def test_a_load_the_database_refused_part_way_is_not_the_error_that_asks_to_run_it_again(sqlstate: str) -> None:
+    """Flips if a load stopped by a conflict in one of its transactions raises the asyncpg error a caller runs its unit
+    again on: the transactions before it stay committed, so run again it would write their rows twice."""
+    refused = {"success": False, "error_code": "QUERY_FAILED", "error_message": "conflict", "sqlstate": sqlstate}
+    with pytest.raises(DataLayerUnavailableError, match=f"L3 load_files failed: QUERY_FAILED: conflict .*{sqlstate}"):
+        await _load(_Broker(refused).proxy())
+
+
 #: a stopped load's reply as the hub answers it (L3LoadFilesError): its committed rows, each file's, and its outcome
 _STOPPED_OUTCOME: dict[str, Any] = {
     "rows_committed": 0,
