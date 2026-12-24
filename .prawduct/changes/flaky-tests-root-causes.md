@@ -39,8 +39,9 @@ speed or memory grew. What a test now tolerates that it did not:
   breaker's probe answered before the second call reached it (#1398).
 - The wall clock in place of the event: #1490, #1491.
 - A control read that was itself approximate (#1556).
-- Row work in a test's own setup or checks on the event loop: #1444, #1445, #1547, #1585, #1602, #1631; the collector's
-  walk of a test's own million values, landing on the loop (#1543).
+- Row work in a test's own setup or checks on the event loop: #1444, #1445, #1547, #1585, #1602, #1631, and the
+  million rows a test of `test_epoch_range_readers.py` built (once in 307 runs); the collector's walk of a test's own
+  million values, landing on the loop (#1543).
 - The process's epoch clock, which never goes back, compared with the wall clock after a test that ran on a later one
   (`test_touched_scopes.py`; once in 283 runs).
 
