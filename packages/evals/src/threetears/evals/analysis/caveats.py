@@ -1029,19 +1029,21 @@ class UnkeptPlan(NamedTuple):
     :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), or within the plan a test
         :func:`~threetears.evals.analysis.significance.plan_kept` does not show (``sized``).
     :ivar tests: The tests it is not shown on: for ``sized`` those ``plan_kept`` does not show, else every test given.
+    :ivar at_least: Whether ``taken`` is a lower count, so a page says at least that many.
     """
 
     planned: int | None
     taken: int | None
     why: Literal["past", "uncounted", "sized"]
     tests: tuple[SeparationTest, ...]
+    at_least: bool = False
 
 
 def unkept_plan(
     looks: Looks, tests: Iterable[SeparationTest] | None = None, *, planned: int | None = None
 ) -> UnkeptPlan | None:
     """Whether an aspect's looks are shown to hold the level they are read for, the one decision of it: the caveat on
-    looks (:func:`_looks`) is raised where not, and a page prints a plan's level only where it is. Shown where the looks
+    looks (:func:`_looks`) is raised where not, and a page prints a level only where it is. Shown where the looks
     taken are at most the plan (one, with none), exactly counted, and kept on each test (``plan_kept``); looks not
     recorded where the stored evidence changed at most once. It decides what is said, never how a reading was read.
 
@@ -1058,7 +1060,7 @@ def unkept_plan(
         # Looks not recorded: a single change of the stored evidence is one look; more could be any number.
         return UnkeptPlan(plan, taken, "uncounted", used) if (looks.evidence_changes or 0) > 1 else None
     if taken > (plan or 1):
-        return UnkeptPlan(plan, taken, "past", used)
+        return UnkeptPlan(plan, taken, "past", used, looks.lower_bound)
     if plan is None:
         return None
     if looks.lower_bound:

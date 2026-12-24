@@ -20,6 +20,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
     _text,
     _unstated,
+    at_each_look,
 )
 from threetears.evals.analysis.report.keys.weakest import _cell_name
 from threetears.evals.analysis.report_input import Criterion, FailedTrials, ReportInput
@@ -309,7 +310,7 @@ def _pair(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figu
         end = _end(path, pair.interval, statistic, "the pair's interval")
         return _number(path, end, f"the interval's {statistic} end", "points", change=True)
     if statistic == "confidence":
-        return _level(path, pair.confidence, "the interval's level")
+        return at_each_look(report_input, aspect_id, _level(path, pair.confidence, "the interval's level"))
     if statistic == "p_holm":
         return _number(path, pair.p_holm, "the Holm-adjusted p", "plain")
     if statistic == "ahead":

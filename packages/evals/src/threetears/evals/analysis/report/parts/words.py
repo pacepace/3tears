@@ -30,7 +30,12 @@ __all__ = [
     "PLAN_PAST_CLAUSE",
     "PLAN_SIZED_CLAUSE",
     "PLAN_UNCOUNTED_CLAUSE",
+    "ONE_LOOK_LEVEL_TEMPLATE",
+    "ONE_LOOK_PAST_CLAUSE",
+    "AT_EACH_LOOK",
+    "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
+    "UNSHOWN_LOOKS_LEVEL",
     "BETTER_WORDS",
     "CASES_WORD",
     "COMPUTED_REPEATS_NOTE",
@@ -387,9 +392,25 @@ PLAN_PAST_CLAUSE = "; the most looks any contrast behind {readings} had is {take
 PLAN_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more than planned may have been taken, and it is not shown"
 )
-#: A written page's interval head and level cell where a plan's level is not shown held (``interval_level``): no level,
-#: since each interval's own holds no better over several looks; the caveat on looks says why.
+#: The same where the design plans no second look, so the level was only ever one look's: read again, it is not the
+#: level over the looks taken.
+ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {intervals} are read to hold together at each look{clause}."
+#: Read more than once with no second look planned.
+ONE_LOOK_PAST_CLAUSE = (
+    "; the most looks any contrast behind {readings} had is {taken}, and the design plans no second one, so it is not "
+    "shown to hold over them"
+)
+#: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
+#: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
+AT_EACH_LOOK = " at each look"
+#: The same for a family's alpha under a plan, which is the plan's over all its looks.
+PLANNED_ALPHA_TEMPLATE = " over the {planned} looks planned, which is not shown to hold"
+#: A written page's interval head and level cell where the level is not shown to hold over the looks taken
+#: (``interval_level``): no level, since each interval's own holds no better over several looks; the caveat on looks
+#: says why.
 UNSHOWN_PLAN_LEVEL = "multiplicity-corrected"
+#: The same for an interval nothing corrects (a family of one with no plan): whose it is, and still no level.
+UNSHOWN_LOOKS_LEVEL = "each look's own"
 
 #: The words under a change chart's two ends, the left end's first, by whether higher is better.
 BETTER_WORDS: dict[bool, tuple[str, str]] = {True: ("worse", "better"), False: ("better", "worse")}

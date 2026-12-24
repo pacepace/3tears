@@ -28,6 +28,7 @@ from threetears.evals.analysis.arms import (
     naming_levels,
 )
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
@@ -151,8 +152,23 @@ _STORED_CORRECTED_LEVEL = re.compile(
 #: A family's stored disclosure naming its per-interval level beside its joint one (``Each interval is at 99.55%, so
 #: the family's intervals hold together at 95%.``).
 _STORED_PER_INTERVAL = re.compile(
-    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%)\."
+    r"Each interval is at \S+%, so the family's intervals hold together at (?P<joint>\S+%(?: at each look)?)\."
 )
+
+#: The same sentence's claim, which is one look's: a family under a plan of looks states its own over the plan.
+_STORED_JOINT = re.compile(r"(so the family's intervals hold together at \S+%)\.")
+
+
+def disclosure_at_each_look(disclosure: str) -> str:
+    """A family's stored disclosure where its level is not shown to hold over the looks taken
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`): what its intervals hold together at is
+    said of each look. One under a plan of looks already says what its level rests on, and reads unchanged. The stored
+    sentence is not reworded: looks are counted after it, and are no part of the input's digest.
+
+    :param disclosure: The disclosure as stored.
+    :return: The disclosure, its joint level said of each look.
+    """
+    return _STORED_JOINT.sub(rf"\g<1>{AT_EACH_LOOK}.", disclosure)
 
 
 def disclosure_words(disclosure: str) -> str:
@@ -1024,6 +1040,7 @@ def counted(n: int, of: int, what: str) -> str:
 
 __all__ = [
     "BAR_DECISION_WORDS",
+    "disclosure_at_each_look",
     "NO_ADVICE_SENTENCE",
     "advice_decided_words",
     "advice_held_words",
