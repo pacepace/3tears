@@ -1083,7 +1083,7 @@ requires-dist = [
     { name = "langchain-core", specifier = ">=0.3" },
     { name = "langchain-openai", specifier = ">=1.6.7" },
     { name = "langchain-openrouter", specifier = ">=0.2.9" },
-    { name = "langchain-voyageai", marker = "extra == 'voyageai'", specifier = ">=0.3" },
+    { name = "langchain-voyageai", marker = "extra == 'voyageai'", specifier = ">=0.4.1" },
     { name = "mcp", marker = "extra == 'claude-cli'", specifier = ">=2.0,<3" },
     { name = "openai", specifier = ">=3.26" },
     { name = "openrouter", specifier = ">=0.9.2,<1.0" },

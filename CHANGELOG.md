@@ -15,8 +15,11 @@ proxy setting, so behind a mandatory egress proxy every async embed failed with
 async call now runs with a session whose proxy is the one the environment names for the API host, unless `NO_PROXY`
 covers it. With no proxy set the call connects directly, as before. The session does not read `~/.netrc` for the API
 host, because a netrc entry there would collide with the Authorization header voyageai sends. A session the caller
-already put in `voyageai.aiosession` is used as it is. The `voyageai` extra now declares `voyageai>=0.4.1,<1` and
-`aiohttp>=3.11`, which this code imports itself.
+already put in `voyageai.aiosession` is used as it is. Only an `http://` or `https://` proxy is used, since aiohttp
+speaks no other kind: a `socks5://` one is logged at WARNING and the call connects directly, and `ALL_PROXY` is not
+read. A DEBUG line names the proxy's host and port, never its credentials. The `voyageai` extra now requires
+`langchain-voyageai>=0.4.1` (0.3.0 has no `base_url` field) and declares `voyageai>=0.4.1,<1` and `aiohttp>=3.11`,
+which this code imports itself.
 
 **Consumers:** nothing to change. A deployment without a proxy connects as before.
 

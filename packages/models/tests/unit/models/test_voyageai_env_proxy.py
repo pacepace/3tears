@@ -12,6 +12,7 @@ from __future__ import annotations
 import contextlib
 import http.server
 import json
+import logging
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass, field
@@ -21,8 +22,9 @@ from typing import Any
 import aiohttp
 import pytest
 import voyageai
+import voyageai.client
+import voyageai.error
 from threetears.models import DEFAULT_EMBEDDING_MODEL
-from threetears.models.providers._voyageai_proxy import env_proxy_for
 from threetears.models.providers.voyageai import create_voyageai_embedding
 
 #: every variable the stdlib, requests or aiohttp read for a proxy or its credentials; a host running these
@@ -98,6 +100,58 @@ def _embeddings_server() -> Iterator[tuple[str, _Seen]]:
         server.shutdown()
         server.server_close()
         thread.join()
+
+
+@contextlib.contextmanager
+def _connect_refusing_proxy() -> Iterator[tuple[str, _Seen]]:
+    """serve an HTTP proxy on a loopback port that records each CONNECT target and refuses the tunnel.
+
+    An https API is reached through a proxy by ``CONNECT host:443``, so the target names the
+    host the call was bound for, and a refusal ends the call without leaving this machine.
+
+    :return: the proxy's ``http://127.0.0.1:port`` and what it saw
+    :rtype: Iterator[tuple[str, _Seen]]
+    """
+    seen = _Seen()
+
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def do_CONNECT(self) -> None:  # noqa: N802 -- the stdlib's dispatch name
+            seen.targets.append(self.path)
+            self.send_response(403)
+            self.send_header("content-length", "0")
+            self.end_headers()
+
+        def log_message(self, format: str, *args: Any) -> None:
+            del format, args
+
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": _SHUTDOWN_POLL_S}, daemon=True)
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_address[1]}", seen
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join()
+
+
+@pytest.fixture(autouse=True)
+def offline_token_counts(monkeypatch: pytest.MonkeyPatch) -> None:
+    """count one token per text, so batching needs no tokenizer download.
+
+    langchain-voyageai sizes each batch with ``voyageai.client.Client.tokenize``, which fetches the
+    model's tokenizer from the Hugging Face hub; a host without the hub (the test pool runs
+    with ``HF_HUB_OFFLINE``) would fail every case before any request is sent.
+
+    :param monkeypatch: pytest's patcher
+    :ptype monkeypatch: pytest.MonkeyPatch
+    """
+
+    def one_token_each(self: voyageai.client.Client, texts: list[str], model: str | None = None) -> list[list[int]]:
+        del self, model
+        return [[0] for _ in texts]
+
+    monkeypatch.setattr(voyageai.client.Client, "tokenize", one_token_each)
 
 
 @pytest.fixture
@@ -207,6 +261,56 @@ async def test_a_session_the_caller_set_is_used_as_it_is(no_proxy_settings: pyte
     assert proxy_seen.targets == []
 
 
+async def test_a_failed_call_leaves_no_session_behind_and_the_next_call_works(
+    no_proxy_settings: pytest.MonkeyPatch,
+) -> None:
+    with _connect_refusing_proxy() as (refusing, _):
+        no_proxy_settings.setenv("HTTPS_PROXY", refusing)
+        model = create_voyageai_embedding("pa-test-key", model_name=DEFAULT_EMBEDDING_MODEL)
+        with pytest.raises(voyageai.error.APIConnectionError):
+            await model.aembed_query("a question")
+
+    assert voyageai.aiosession.get() is None, "the failed call left its session in the context"
+    with _embeddings_server() as (api, api_seen), _embeddings_server() as (proxy, proxy_seen):
+        no_proxy_settings.setenv("HTTP_PROXY", proxy)
+        vector = await _embed(api, "query")
+
+    assert vector == _VECTOR
+    assert proxy_seen.targets == [f"{api}/v1/embeddings"]
+    assert api_seen.targets == []
+
+
+async def test_a_proxy_aiohttp_cannot_use_is_logged_and_the_call_connects_directly(
+    no_proxy_settings: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _embeddings_server() as (api, api_seen):
+        no_proxy_settings.setenv("HTTP_PROXY", "socks5://someone:secret@127.0.0.1:1080")
+        with caplog.at_level(logging.WARNING, logger="threetears.models.providers._voyageai_proxy"):
+            vector = await _embed(api, "query")
+
+    assert vector == _VECTOR
+    assert api_seen.targets == ["/v1/embeddings"]
+    [record] = [r for r in caplog.records if r.name == "threetears.models.providers._voyageai_proxy"]
+    assert record.levelno == logging.WARNING
+    assert record.extra_data == {"api_host": "127.0.0.1", "proxy_scheme": "socks5"}  # type: ignore[attr-defined]
+    assert "secret" not in caplog.text, "the proxy's credentials reached the log"
+
+
+async def test_the_proxy_a_call_takes_is_logged_without_its_credentials(
+    no_proxy_settings: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    with _embeddings_server() as (api, _), _embeddings_server() as (proxy, proxy_seen):
+        netloc = proxy.removeprefix("http://")
+        no_proxy_settings.setenv("HTTP_PROXY", f"http://someone:secret@{netloc}")
+        with caplog.at_level(logging.DEBUG, logger="threetears.models.providers._voyageai_proxy"):
+            await _embed(api, "query")
+
+    assert proxy_seen.headers[0]["proxy-authorization"].startswith("Basic "), "the proxy's credentials were not sent"
+    [record] = [r for r in caplog.records if r.name == "threetears.models.providers._voyageai_proxy"]
+    assert record.extra_data == {"api_host": "127.0.0.1", "proxy": netloc}  # type: ignore[attr-defined]
+    assert "secret" not in caplog.text, "the proxy's credentials reached the log"
+
+
 async def test_the_call_leaves_no_session_behind(no_proxy_settings: pytest.MonkeyPatch) -> None:
     with _embeddings_server() as (api, _), _embeddings_server() as (proxy, _):
         no_proxy_settings.setenv("HTTP_PROXY", proxy)
@@ -216,25 +320,22 @@ async def test_the_call_leaves_no_session_behind(no_proxy_settings: pytest.Monke
 
 
 @pytest.mark.parametrize(
-    ("variables", "url", "expected"),
+    ("api_key", "variable", "tunnel"),
     [
-        ({"HTTPS_PROXY": "http://proxy:3128"}, "https://api.voyageai.com/v1", "http://proxy:3128"),
-        ({"https_proxy": "http://user:pw@proxy:3128"}, "https://ai.mongodb.com/v1", "http://user:pw@proxy:3128"),
-        ({"HTTP_PROXY": "http://proxy:3128"}, "https://api.voyageai.com/v1", None),
-        ({"HTTPS_PROXY": "http://proxy:3128", "NO_PROXY": "api.voyageai.com"}, "https://api.voyageai.com/v1", None),
-        ({"HTTPS_PROXY": "http://proxy:3128", "NO_PROXY": ".voyageai.com"}, "https://api.voyageai.com/v1", None),
-        (
-            {"HTTPS_PROXY": "http://proxy:3128", "NO_PROXY": "other.example"},
-            "https://api.voyageai.com/v1",
-            "http://proxy:3128",
-        ),
-        ({}, "https://api.voyageai.com/v1", None),
+        # the default host for a Voyage key, through the upper-case variable
+        ("pa-test-key", "HTTPS_PROXY", "api.voyageai.com:443"),
+        # a MongoDB key's default host is another one, and the lower-case variable is read too
+        ("al-test-key", "https_proxy", "ai.mongodb.com:443"),
     ],
 )
-def test_the_proxy_is_the_one_the_environment_names_for_the_url(
-    no_proxy_settings: pytest.MonkeyPatch, variables: dict[str, str], url: str, expected: str | None
+async def test_an_https_api_is_reached_through_the_https_proxy(
+    no_proxy_settings: pytest.MonkeyPatch, api_key: str, variable: str, tunnel: str
 ) -> None:
-    for name, value in variables.items():
-        no_proxy_settings.setenv(name, value)
+    with _connect_refusing_proxy() as (proxy, proxy_seen):
+        no_proxy_settings.setenv(variable, proxy)
+        model = create_voyageai_embedding(api_key, model_name=DEFAULT_EMBEDDING_MODEL)
 
-    assert env_proxy_for(url) == expected
+        with pytest.raises(voyageai.error.APIConnectionError):
+            await model.aembed_query("a question")
+
+    assert proxy_seen.targets == [tunnel], "the call did not ask the https proxy for a tunnel to the API host"

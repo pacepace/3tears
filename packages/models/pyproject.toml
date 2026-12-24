@@ -79,9 +79,11 @@ claude-cli = [
 # LLM spans (models.tracking); without it, span emission is off
 tracing = ["opentelemetry-api>=1.20,<2"]
 voyageai = [
-    "langchain-voyageai>=0.3",
-    # the async session's proxy (models.providers._voyageai_proxy): voyageai's aiosession context variable and
-    # get_default_base_url, both in 0.4.1; aiohttp's session-level proxy=, which 3.11.0 has and 3.10.0 does not
+    # the base_url field the async session's proxy is chosen for (models.providers._voyageai_proxy): 0.4.1 has it,
+    # 0.3.0 does not
+    "langchain-voyageai>=0.4.1",
+    # the async session's proxy: voyageai's aiosession context variable and get_default_base_url, both in 0.4.1;
+    # aiohttp's session-level proxy=, which 3.11.0 has and 3.10.0 does not
     "voyageai>=0.4.1,<1",
     "aiohttp>=3.11",
 ]
