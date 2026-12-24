@@ -42,6 +42,50 @@ failure, and two ways a decoding failure escaped untyped (#1623, #1624, #1625):
 **Consumers:** nothing to change. A search adapter now sees an error status whose body did not decode as that status
 (`RateLimited`, `AuthFailed`, ...) where it saw `TransportFailed`.
 
+### core: filtered reads and deletes, decimals on SQLite, constant defaults and a saved empty list agree on every store
+
+**Fixed:** seven faults in core's row filters, DDL and tiers (pacepace/3tears#1661), each reproduced on the stores
+it touches before the fix:
+
+- `delete_where` (`SqlL3Backend`, `SqliteL3Backend`, `FilterDeletingStore`) ran its filters one after another a page
+  at a time, so a `within` membership in the table deleted from judged what earlier pages had left: deleting
+  parents and their children (`[equals kind x, within parent_id in kind x]`) deleted the parents and left every
+  child. The keys of every named row are now read first (new `threetears.core.backends.row_filter.keys_named`),
+  then those rows deleted by key a page a statement, so every filter judges the rows as they were before the delete
+  began. On BigQuery one statement already did; a delete whose filters spill past one job's parameters and name rows
+  by a membership in the table itself in a later job is now refused with a `ValueError` saying to give such filters
+  first (`BigQueryL3Backend.delete_where`).
+- `fetch_where` and `scan` lost every row past one holding a null in a column of the index they paged by:
+  `TableSchema.keyset_order` now never pages on an index whose columns after the filters' lead hold a nullable
+  column (a key column, or one declared not nullable, only).
+- A `None` in `RowFilter.among` was ignored and one in `not_among` made the filter match no row (`NOT IN` over a
+  null). A `None` now names the null, as in `equals`: `among=[a, None]` reads `a` and the nulls, `not_among=[a,
+  None]` every row that is neither, and a `None` is never bound into a set (BigQuery binds no array holding one).
+- On SQLite a `NUMERIC` compared and ordered as its text: `newest_by` put `9.00` above `100.00`, `equals 9` missed
+  `9.00`, and `min`/`max`, a decimal key and a unique index went by text. Every `NUMERIC` column the
+  `SqliteL3Backend` creates is now declared with an exact decimal collation (`Decimal`, never a float), so every
+  comparison, order, aggregate and index of it is by value, as on Postgres; `1.5` and `1.50` are one key.
+- `fetch_where` with a `limit` and no `newest_by` answered the first rows of whichever index the equality filters led
+  on Postgres and SQLite, and of the key on BigQuery. A limited read is now paged by the primary key on every store,
+  so a limit names the same rows on each (`FilteredReadingStore.fetch_where`).
+- A `server_default` was spelled without looking at the column's type. `Column` now refuses, when declared, a date
+  column's default that is not a quoted ISO date (`now()` and `CURRENT_DATE` depend on a zone the column does not
+  hold) and a string-list column's that is not the empty list (`'{}'`, `ARRAY[]::text[]`). The SQLite store reads a
+  constant default as Postgres reads it for the column's type and keeps it in its own form (a boolean `'t'` as `1`, a
+  uuid's canonical text, an instant's UTC text, a list as JSON) and takes `NULL`; the BigQuery store writes it as
+  its typed literal (`DATE '...'`, `TIMESTAMP '...'`, `TRUE`, a uuid's canonical text) and declares no default on an
+  array column, whose rows hold the empty array; a constant either cannot keep is refused when the table is
+  registered. New: `schema_sql.default_literal`, `schema_sql.default_value`.
+- A string-list column saved as `None` read back `None` from the saving process's L1 and `[]` everywhere else. Rows
+  are now kept in L1 through `schema_sql.read_string_list`, the one rule `normalize_read_value` and
+  `decode_l2_value` read by, so the saving process reads `[]` too.
+
+**Consumers:** a SQLite store file holding a table with a `NUMERIC` column, created before this release, is refused
+when the collection is built (`SqliteStoreFormatError`, naming the column): that column compares as text and SQLite
+cannot change a column's collation in place, so the table is rebuilt (create it anew under the declared schema and
+copy its rows) or the file moved aside. A date or string-list column declaring another default now raises
+`ValueError` at import. A caller that relied on `fetch_where(limit=...)` following an index's order gets key order.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

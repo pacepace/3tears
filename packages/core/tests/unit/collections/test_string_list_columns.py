@@ -9,20 +9,32 @@ never a key, a filter operand or a bucket hash input.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
 import pytest
 import sqlalchemy as sa
 
-from threetears.core.backends import schema_sql
+from threetears.core.backends import SqliteL3Backend, schema_sql
 from threetears.core.backends.row_filter import RowFilter, checked
+from threetears.core.cache import SQLiteBackend
+from threetears.core.collections import NO_L2
+from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.collections.schema_backed import (
     STRING_LIST_TYPE,
     STRING_TYPE,
     Column,
     TableSchema,
+    collection_for_schema,
     rail_arrow_types,
     rail_text,
     schema_field_types,
 )
+from threetears.core.config import DefaultCoreConfig
+from threetears.core.testing.l1_tables import TEST_L1_TABLE
 
 _TAGS = Column("tags", STRING_LIST_TYPE, nullable=True)
 _SCHEMA = TableSchema(
@@ -96,6 +108,55 @@ class TestReading:
 
     def test_an_l2_payload_with_no_list_reads_as_the_empty_list(self) -> None:
         assert schema_sql.decode_l2_value(_TAGS, None) == []
+
+
+_SAVED = TableSchema(
+    name="tagged_saved",
+    primary_key=("id",),
+    columns=[Column("id", STRING_TYPE), _TAGS],
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+@asynccontextmanager
+async def _saving_process(path: Path) -> AsyncIterator[Any]:
+    """one process: an L1 cache, the SQLite store over ``path``, the collection with no L2."""
+    store = SqliteL3Backend(path)
+    store.open()
+    l1 = SQLiteBackend(f"tagged_{uuid.uuid4().hex[:8]}")
+    l1.initialize(_SAVED.to_sqlalchemy_table(sa.MetaData()).metadata)
+    registry = CollectionRegistry()
+    registry.configure(l1_backend=l1, l3_pool=store)
+    try:
+        yield collection_for_schema(_SAVED)(registry, DefaultCoreConfig(), NO_L2)
+    finally:
+        l1.reset()
+        store.close()
+
+
+class TestARowSavedWithNoList:
+    async def test_the_saving_process_reads_the_empty_list_as_every_other_does(self, tmp_path: Path) -> None:
+        """Flips if a save keeps the row in its own L1 as written: that process reads None where L2 and L3 answer
+        the empty list."""
+        path = tmp_path / "state.sqlite"
+        async with _saving_process(path) as tagged:
+            await tagged.save_entity(tagged.create({"id": "a", "tags": None}))
+            assert tagged.exists_in_cache_sync("a")
+            mine = await tagged.get("a")
+            assert mine is not None and mine.tags == []
+            assert tagged.evict_from_cache_sync("a")
+            stored = await tagged.get("a")
+            assert stored is not None and stored.tags == []
+            assert tagged.deserialize(tagged.serialize({"id": "a", "tags": None}))["tags"] == []
+        async with _saving_process(path) as other:
+            theirs = await other.get("a")
+            assert theirs is not None and theirs.tags == []
+
+    async def test_a_saved_list_is_kept_as_written(self, tmp_path: Path) -> None:
+        async with _saving_process(tmp_path / "state.sqlite") as tagged:
+            await tagged.save_entity(tagged.create({"id": "a", "tags": ["b", "a"]}))
+            mine = await tagged.get("a")
+            assert mine is not None and mine.tags == ["b", "a"]
 
 
 class TestTheRail:
