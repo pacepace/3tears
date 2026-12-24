@@ -33,6 +33,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     higher_is_better,
+    trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
     POWER,
@@ -41,11 +42,11 @@ from threetears.evals.analysis.separation import (
     cases_to_separate,
     independent_difference,
     level_share,
+    line_cases_to_settle,
     spread_interval,
     stat_spread,
     wrong_side_share,
 )
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE
 
 
 # --- the families --------------------------------------------------------------------------------------------------
@@ -310,29 +311,6 @@ def _separated_keys(report_input: ReportInput, arms: Sequence[str]) -> list[str]
     return [key for key in keys if _wheres(report_input, arms, key)]
 
 
-#: The measures graded by class label whose figure is a share of counted trials: the ones the report input's build grades
-#: ``class_label`` (``report_input_build``'s grade rule). A figure graded so by another name may be a derived mean of
-#: shares (a balanced accuracy: the mean of each class's recall), which no binomial spread describes.
-_TRIAL_SHARE_LABELS = frozenset({MATCH_MEASURE, ACCURACY_MEASURE})
-
-
-def _rate_of(report_input: ReportInput, key: str) -> Literal["share", "percent"] | None:
-    """The scale a figure that is a share of counted trials is on, which a binomial spread reads: a measure graded
-    pass/fail (each observation a pass or a fail, the figure the share that passed), one graded by class label that the
-    build's grade rule names a share of trials (:data:`_TRIAL_SHARE_LABELS`), a pass/fail judged dimension. None for any
-    other figure: a derived mean of shares graded by class label under another name reads no binomial spread."""
-    measure = report_input.measures.get(key)
-    judged = report_input.judged.get(key)
-    trial_share = measure is not None and (
-        measure.grade == "pass_fail" or (measure.grade == "class_label" and key in _TRIAL_SHARE_LABELS)
-    )
-    graded = trial_share or (judged is not None and judged.scale == "pass_fail")
-    scale, _unit = _scale_of(report_input, key)
-    if graded and scale in ("share", "percent"):
-        return "share" if scale == "share" else "percent"
-    return None
-
-
 def _stated_level(report_input: ReportInput, key: str) -> float | None:
     """The level a measure's or judged dimension's stated intervals are at, as a share; None where it states none."""
     table = report_input.measures.get(key) or report_input.judged.get(key)
@@ -365,7 +343,7 @@ def _read_spread(report_input: ReportInput, arm_id: str, key: str, where: str, a
             sem=None if stat.sem is None else float(stat.sem),
             n=held.count,
             stated_level=_stated_level(report_input, key),
-            rate=_rate_of(report_input, key),
+            rate=trial_share_scale(report_input, key),
             cases=held.cases,
         )
     except NoSpread as none:
@@ -446,7 +424,7 @@ def _spread_figure(report_input: ReportInput, values: tuple[str, ...], path: str
         return _level(path, spread.level, "the level a result read from it is stated at")
     if field in ("interval", "low", "high"):
         try:
-            low, high = spread_interval(spread, rate=_rate_of(report_input, key))
+            low, high = spread_interval(spread, rate=trial_share_scale(report_input, key))
         except NoSpread as none:
             raise _unstated(path, str(none)) from none
         scale, unit = _scale_of(report_input, key)
@@ -724,17 +702,12 @@ def _settle_line(
     line: float,
     higher_is_better: bool,
     field: str,
-    *,
-    in_points: bool = False,
 ) -> Figure:
     """What settling an arm's figure against a line reads, at ``field``: its distance toward passing, and the sizes at
     which an interval centred on it sits wholly on today's side of the line (clearing it where today's figure passes,
     confirming the miss where it fails), one-sided and, beside it, two-sided as a page prints its intervals; each size
-    in cases, and the trials it takes at today's repeats. ``in_points``: the figure is a change already in points (a
-    reading against a margin or a floor), not one on ``key``'s scale."""
+    in cases, and the trials it takes at today's repeats."""
     distance = spread.mean - line if higher_is_better else line - spread.mean
-    if field == "distance" and in_points:
-        return _number(path, distance, "the figure's distance from the line", "points", change=True)
     if field == "distance":
         # A distance is a change on ``key``, which a criterion's path names only by the criterion: it carries the measure
         # so it reads at that measure's changes' set, as the criterion's own gap does.
@@ -745,12 +718,11 @@ def _settle_line(
     if field == "wrong_side":
         share = _settled(path, lambda: wrong_side_share(distance, spread.se))
         return _number(path, share, "how often a fresh run of today's size lands on the other side", "share")
-    per_case = spread.per_case
-    if per_case is None:
+    if spread.per_case is None:
         raise _unstated(path, "names the cases a design needs, which needs the count the figure rests on")
     power = POWER if field.endswith("_80") else 0.5
     sided: Literal[1, 2] = 2 if "two_sided" in field else 1
-    cases = _settled(path, lambda: cases_to_separate(per_case, distance, spread.level, sided=sided, power=power))
+    cases = _settled(path, lambda: line_cases_to_settle(spread, line, sided=sided, power=power))
     if field.startswith("trials_"):
         return _trials(path, cases, spread)
     return _number(path, cases, "the cases a design needs", "count")

@@ -937,6 +937,30 @@
    "additionalProperties": false,
    "description": "How many trials of one slice of the run failed, for any cause, as the scoreboard's `failed` counts them."
   },
+  "FloorRate": {
+   "type": "object",
+   "required": ["change", "cases"],
+   "properties": {
+    "reading": {
+     "type": ["string", "null"],
+     "description": "The rate, as the floor's clause names one; none is the trials' own pass rate."
+    },
+    "change": {
+     "type": "number",
+     "description": "The arm minus the control on the rate, in points, higher better, case by case."
+    },
+    "cases": {
+     "type": "integer",
+     "description": "The cases the change is read on: fewer than the aspect's where only some of them carry the rate."
+    },
+    "case_spread": {
+     "type": ["number", "null"],
+     "description": "One case's spread of the change at today's repeats, in points; none where the two arms share too few cases to pair on the rate, and each is read on its own."
+    }
+   },
+   "additionalProperties": false,
+   "description": "One rate a rerun must settle for a floor to be settled, and what a rerun of it is sized from."
+  },
   "FloorRead": {
    "type": "object",
    "required": ["floor", "aspect", "arm", "status"],
@@ -965,6 +989,11 @@
     "short_by": {
      "type": ["number", "null"],
      "description": "How far an unclear floor is from held, in points."
+    },
+    "to_settle": {
+     "type": "array",
+     "items": {"$ref": "#/$defs/FloorRate"},
+     "description": "The rates a rerun must settle for the floor to be settled, each with what it is sized from, the one that decided the status first: every rate an unclear floor leaves open, since it holds only when each does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose change and spread the aspect's reading states."
     },
     "reason": {"type": ["string", "null"], "description": "Why, in one plain sentence."}
    },
@@ -1318,6 +1347,10 @@
      "maxItems": 2,
      "description": "Each arm's usable cases."
     },
+    "paired_cases": {
+     "type": ["integer", "null"],
+     "description": "The cases both arms ran, which the change is read on case by case; none where that is every case of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases."
+    },
     "why": {"type": ["string", "null"], "description": "Why, in one plain sentence."},
     "precision": {
      "anyOf": [{"$ref": "#/$defs/Precision"}, {"type": "null"}],
@@ -1510,7 +1543,11 @@
     "cases": {
      "type": "array",
      "items": {"type": "integer"},
-     "description": "The paired cases the interval rests on."
+     "description": "Each arm's usable cases, the control's then the arm's."
+    },
+    "paired_cases": {
+     "type": ["integer", "null"],
+     "description": "The cases both arms ran, which the change is read on case by case; none where that is every case of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases."
     },
     "confirmatory": {
      "type": ["boolean", "null"],
@@ -3680,7 +3717,7 @@
       }
      ],
      "default": null,
-     "description": "For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted by, at least four times in five if the truth is today's estimate. It counts cases the launch keeps and did not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control (limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created campaign reads, never this report's.",
+     "description": "For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted by, about four times in five if the truth is today's estimate. It counts cases the launch keeps and did not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control (limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created campaign reads, never this report's.",
      "title": "Planned Cases"
     },
     "unsized": {
@@ -3690,6 +3727,7 @@
         "no_interval",
         "no_spread",
         "on_the_line",
+        "past_any_plan",
         "no_count",
         "nothing_to_settle"
        ],

@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from threetears.evals.analysis.report.luck_words import UNDECIDED
+from threetears.evals.analysis.report.luck_words import UNDECIDED, likely_luck
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
@@ -260,10 +260,11 @@ TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
 CASES_SAID: Final = "{cases} cases tried {tries} each."
 #: How big a gap the page's own words can miss on this many cases, first under the table, whose head already counts them:
-#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ.
+#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ. It names
+#: the luck those words are read at, since a launch's estimate of the same run states a figure at another.
 MISSED_GAP: Final = (
     "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
-    "likely or clear."
+    f"likely or clear ({likely_luck()})."
 )
 #: The same of the test that decides, in Method: it asks for more than the page's words do.
 STRICT_REACH: Final = (

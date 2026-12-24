@@ -53,6 +53,7 @@ from threetears.evals.analysis.campaign_readings import (
     PASSED_READING,
     measure_interval_withheld,
     reading_name,
+    reading_projection,
     reading_reason,
 )
 from threetears.evals.analysis.quantities import PERCENT, POINTS, is_money
@@ -90,7 +91,7 @@ from threetears.evals.analysis.floors import (
     rate_projections,
     read_floor,
 )
-from threetears.evals.analysis.report.projection_words import projected_cell
+from threetears.evals.analysis.report.projection_words import AT_LEAST, projected_cell
 from threetears.evals.analysis.report.blocks import bare_columns
 from threetears.evals.analysis.report.model import (
     CellValue,
@@ -331,7 +332,7 @@ def row_figures(
     """The figures a row's reading rests on, as sentences the lead says after its decision, each arm the subject and
     each figure as the matrix's fold prints it: what each arm passed of its trials, then what the interval the row was
     read on allows the arm to be against the control, in points; and for a row left unclear against its margin, the
-    count its To settle row states, one step down. A sentence carries at most three figures
+    count its To settle row states, with its price, one step down. A sentence carries at most three figures
     (:data:`~threetears.evals.analysis.style.MAX_NUMERALS`). The interval's level is the fold's.
 
     :param row: The row.
@@ -387,10 +388,17 @@ def row_figures(
         )
     if luck is not None and row.reading != "unclear":
         said.insert(len(said) if brief else 0, STRICT_AND_LUCK.format(luck=luck_said(luck.luck)))
-    need = row.projection.if_observed if row.projection is not None else None
+    projection = row.projection if bundle is None else reading_projection(row, bundle)
+    need = projection.if_observed if projection is not None else None
     if row.reading == "unclear" and row.margin is not None and need is not None and need.kind == "more":
-        settles = forms.count(need.cases).text
-        said.append(f"If the arms differ as observed, settling it takes {settles} cases in all (the To settle table).")
+        cost = projection.cost(need) if projection is not None else None
+        priced = "" if cost is None else f", about {forms.money_in(cost).text},"
+        run = f"{forms.count(need.cases).text} cases in all{priced}"
+        said.append(
+            f"Every case read alike, so a run needs at least {run} to settle it (the To settle table)."
+            if need.least
+            else f"If the arms differ as observed, a run of {run} settles it four times in five (the To settle table)."
+        )
     return " ".join(said)
 
 
@@ -1527,8 +1535,10 @@ def settle_blocks(
     """One table of what would settle each unclear reading of a change, aspect by aspect and arm by arm: a row left
     unclear against its margin, read on the pass rate alone; and each rate floor left unclear, read on every rate its
     clause names, joining each rate's count side by side as the aspect's own floor table does. Each count is the total
-    independent cases, not cases to add, at which the interval would show it, if the arms do not differ and if they
-    differ as observed, read at the nominal level over the same cases and values. So the two counts on one arm and
+    independent cases, not cases to add, at which four runs in five would show it, if the arms do not differ and if
+    they differ as observed, sized by the one rule every size of a pass rate is
+    (:func:`~threetears.evals.analysis.floors.project_rate`), so it is the count the settle keys state for the same
+    reading. So the two counts on one arm and
     aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names) or
     reads them against other points than the margin; where a floor's count is the row's own (the pass rate decides
     it, at the margin's points, to the same counts), the two are one row, saying both. The floor's row names the
@@ -1595,7 +1605,7 @@ def settle_blocks(
             order=f"as the matrix, each arm's reading on {words.noun} before its floors",
             total_rows=len(rows),
         ),
-        DisclosureBlock(section="scorecard", source="comparisons", text=_settle_note(sizings, forms, words)),
+        DisclosureBlock(section="scorecard", source="comparisons", text=_settle_note(sizings, words)),
     ]
 
 
@@ -1621,7 +1631,7 @@ def _sizings(
             shows=f"no worse than the {forms.declared(row.margin).text}-point margin",
             decided_by=rate_words([bundle]).heading,
             why=reason_words(why) or "",
-            projection=row.projection,
+            projection=reading_projection(row, bundle),
         )
         found.append(own)
     return _floor_sizings(row.aspect, row.arm, row.arm_label, row, campaign, readings, bundle, forms, found=found)
@@ -1648,7 +1658,7 @@ def _floor_sizings(
     if control is None:
         return found
     figures = floor_readings(bundle, control, arm, check_names=bundle.named_checks())
-    per_case = case_cost_usd(bundle)
+    per_case = case_cost_usd(bundle, (control, arm))
     for status in readings.floors:
         floor = floor_of(campaign.floors, status.floor)
         if status.aspect != aspect or status.arm != arm or status.status != "unclear" or floor is None:
@@ -1720,10 +1730,10 @@ def _rate_words(rate: RateVerdict, words: RateWords = PASS_WORDS) -> str:
     return words.heading if rate.rate.measure is None else rate.rate.name
 
 
-def _settle_note(sizings: Sequence[_Sizing], forms: PageForms, words: RateWords = PASS_WORDS) -> str:
-    """The sentences under the sizing table, each said only where a row needs it: how a count is read, what each side
-    assumes, why a floor's count can exceed the pass rate's, what ``none would`` and ``re-run the lost trials`` mean,
-    and how rough a count is."""
+def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> str:
+    """The sentences under the sizing table, each said only where a row needs it: what a count is and how often a run of
+    it settles, what each side assumes, why a floor's count can exceed the pass rate's, what ``none would`` and
+    ``re-run the lost trials`` mean, and how rough a count is."""
     needs = [
         need
         for sizing in sizings
@@ -1732,13 +1742,18 @@ def _settle_note(sizings: Sequence[_Sizing], forms: PageForms, words: RateWords 
     ]
     floors = any(sizing.floor for sizing in sizings)
     said = [
-        f"Each count is the cases a {_level_text(forms, INTERVAL_LEVEL)} interval needs in all, not cases to add, to rule out a "
-        "drop past the margin or the floor's points.",
+        "Each count is the cases a run needs in all, not cases to add. Four runs in five of that many rule out a drop "
+        "past the margin or the floor's points.",
         "The no-difference count assumes the arms truly do not differ, and the as-observed count that they differ as "
         "this run saw.",
     ]
     if floors:
-        said.append(f"A floor reads every rate its clause names, so its count can need more than {words.noun}'s.")
+        said.append(
+            f"A floor reads every rate its clause names, so its count can need more than {words.noun}'s: it is the "
+            "count for the rate that needs most."
+        )
+    if any(need.least for need in needs):
+        said.append(AT_LEAST)
     if any(need.kind == "never" for need in needs):
         said.append(
             'A "none would" means the observed drop is already past it, so only a change to the arm could show it '
@@ -1747,7 +1762,8 @@ def _settle_note(sizings: Sequence[_Sizing], forms: PageForms, words: RateWords 
     if any(need.kind == "lost" for need in needs):
         said.append('A "re-run the lost trials" means only the lost trials keep the interval open.')
     said += [
-        "A count is rough: it assumes new cases vary as these did, and it would not show an arm better.",
+        "A count is rough: it assumes new cases vary as these did and lose no trial, and it would not show an arm "
+        "better.",
         "Repeats of a case narrow an interval far less than new cases.",
     ]
     return " ".join(said)

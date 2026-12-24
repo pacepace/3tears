@@ -74,6 +74,7 @@ from threetears.evals.analysis.report.call import (
     report_caveats,
 )
 from threetears.evals.analysis.depth import precision
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import (
     CaveatEntry,
     Gate,
@@ -1055,16 +1056,24 @@ def _standardized(rng: Draws, count: int, mean: float, spread: float) -> list[fl
     return [mean + spread * (value - centre) / scale for value in drawn]
 
 
-def _gate_input(values: list[float]) -> ReportInput:
-    """r1 with the gated arm's figure on the gate read from ``values`` by the pipeline's own mean interval (its
-    clustered standard error and :func:`~threetears.evals.analysis.stats.mean_interval`, at the table's 95%), and the
-    other survivor's figure cleared, so the borderline caveat is that arm's alone."""
+def _gate_input(values: list[float], *, scored: bool = False) -> ReportInput:
+    """r1 with the gated arm's figure on the gate read from ``values`` by the pipeline's own interval at the table's
+    95%, and the other survivor's figure cleared, so the borderline caveat is that arm's alone. The gate reads a pass
+    rate, each value 0 or 100, whose interval is :func:`~threetears.evals.analysis.stats.proportion_interval`'s; with
+    ``scored``, a score's mean on the same scale, read from its clustered standard error by
+    :func:`~threetears.evals.analysis.stats.mean_interval`."""
     held = _stored_inputs()["stored:report_inputs/r1/input.json"]
     count = len(values)
     mean = sum(values) / count
     sem = stats.clustered_standard_error(values, list(range(count)))
     assert sem is not None
-    interval = stats.mean_interval(mean, sem, count)
+    if scored:
+        interval = stats.mean_interval(mean, sem, count)
+        judged = held.judged["resolves"].model_copy(update={"scale": "ordinal"})
+        held = held.model_copy(update={"judged": {**held.judged, "resolves": judged}})
+    else:
+        share = stats.proportion_interval([value == 100.0 for value in values], range(count))
+        interval = None if share is None else (100 * share[0], 100 * share[1])
     assert interval is not None
     figure = {"mean": mean, "ci": interval, "half_width": None, "sem": sem, "n": count, "n_cases": count}
     tasks = []
@@ -1078,26 +1087,17 @@ def _gate_input(values: list[float]) -> ReportInput:
     return held.model_copy(update={"tasks": tasks, "caveat_list": None})
 
 
-def _gate_lifted(values: list[float]) -> bool:
+def _gate_lifted(values: list[float], *, scored: bool = False) -> bool:
     """Whether a design reading ``values`` lifts the borderline caveat by the code that raises it, on its passing side:
     the gate's status there is ``pass``, and the list's implied raiser raises no borderline on it."""
-    held = _gate_input(values)
+    held = _gate_input(values, scored=scored)
     raised = {entry.id for entry in implied(held)}
     (read,) = criteria.criterion_reads(held, _GATED, criterion=_GATE)
     return read.status == "pass" and f"borderline:{_GATE}" not in raised
 
 
-def test_a_borderline_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
-    """Seeded simulation through the real path, 2,000 designs. Today: 180 cases with a mean of 93 and a per-case spread
-    of 25 against a gate at 90, its 95% interval reaching below the line: borderline. Drawing the planned new cases
-    from today's estimate, pooling them with today's and reading the figure with the pipeline's own mean interval, the
-    list raises no borderline and the gate passes in 84.7% of designs (held: at least 77.5%); a fresh design of the
-    whole planned size lifts it in 80.5% (held within 2.5 points of 80%). Sized one-sided as before (z = 1.645 +
-    0.842, 256 cases to add, not 373), the fresh design lifted it in 69.1% and the pooled one in 77.4%, which both
-    bounds refuse."""
-    rng = SeededDraws(_SEED)
-    today = _standardized(rng, 180, 93.0, 25.0)
-    held = _gate_input(today)
+def _planned_for(held: ReportInput) -> int:
+    """The new cases a borderline gate's step plans, launched by its one call."""
     caveat = next(entry for entry in implied(held) if entry.id == f"borderline:{_GATE}")
     assert caveat.arms == [_GATED]
     plan = plan_of(held, caveat)
@@ -1109,10 +1109,52 @@ def test_a_borderline_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s
         [{"n_variations": plan.cases}],
         True,
     )
+    return plan.cases
+
+
+def test_a_borderline_pass_rate_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
+    """Seeded simulation through the real path, 2,000 designs. Today: 167 of 180 cases passed (92.8%) against a gate at
+    90, the rate's own interval reaching below the line: borderline. Drawing pass or fail for the planned new cases at
+    today's rate, pooling them with today's and reading the rate as the pipeline does, the gate passes and the list
+    raises no borderline in 85% of designs, and in 83% of fresh ones of the whole size (held: four in five less 2.5
+    points, and no more than five over, since a count of passes moves in whole cases). The plan is the size the
+    report's own key states, 886, less the cases held. Sized on the spread of today's own rate, 706 in all, a fresh
+    design lifted it in 69%."""
+    rng = SeededDraws(_SEED)
+    today = [100.0] * 167 + [0.0] * 13
+    held = _gate_input(today)
+    planned = _planned_for(held)
+    stated = resolve(f"settle.criteria.{_GATE}.{_GATED}.task.{_GATE_TASK}.cases_needed_two_sided_80", held).value
+    assert planned + len(today) == stated, "the step, the key and the settle table state one size"
+
+    def drawn(count: int) -> list[float]:
+        return [100.0 if rng.random() < 167 / 180 else 0.0 for _ in range(count)]
 
     designs = 2000
-    pooled = sum(_gate_lifted(today + [rng.gauss(93.0, 25.0) for _ in range(plan.cases)]) for _ in range(designs))
-    fresh = sum(_gate_lifted([rng.gauss(93.0, 25.0) for _ in range(180 + plan.cases)]) for _ in range(designs))
+    pooled = sum(_gate_lifted(today + drawn(planned)) for _ in range(designs))
+    fresh = sum(_gate_lifted(drawn(180 + planned)) for _ in range(designs))
+    assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
+    assert 0.80 - _TOLERANCE <= fresh / designs <= 0.85, fresh / designs
+
+
+def test_a_borderline_score_gate_s_planned_cases_lift_it_four_times_in_five_at_today_s_estimate() -> None:
+    """Seeded simulation through the real path, 2,000 designs. Today: 180 cases with a mean of 93 and a per-case spread
+    of 25 against a gate at 90, its 95% interval reaching below the line: borderline. Drawing the planned new cases
+    from today's estimate, pooling them with today's and reading the figure with the pipeline's own mean interval, the
+    list raises no borderline and the gate passes in 84.7% of designs (held: at least 77.5%); a fresh design of the
+    whole planned size lifts it in 80.5% (held within 2.5 points of 80%). Sized one-sided as before (z = 1.645 +
+    0.842, 256 cases to add, not 373), the fresh design lifted it in 69.1% and the pooled one in 77.4%, which both
+    bounds refuse."""
+    rng = SeededDraws(_SEED)
+    today = _standardized(rng, 180, 93.0, 25.0)
+    planned = _planned_for(_gate_input(today, scored=True))
+
+    def lifted(values: list[float]) -> bool:
+        return _gate_lifted(values, scored=True)
+
+    designs = 2000
+    pooled = sum(lifted(today + [rng.gauss(93.0, 25.0) for _ in range(planned)]) for _ in range(designs))
+    fresh = sum(lifted([rng.gauss(93.0, 25.0) for _ in range(180 + planned)]) for _ in range(designs))
     assert pooled / designs >= 0.80 - _TOLERANCE, pooled / designs
     assert abs(fresh / designs - 0.80) <= _TOLERANCE, fresh / designs
 

@@ -133,6 +133,7 @@ from threetears.evals.analysis.report_input import (
     Depth,
     Example,
     FailedTrials,
+    FloorRate,
     FloorRead,
     GateRun,
     Judged,
@@ -617,6 +618,7 @@ class _Builder:
             control_passed=f"{row.control_passed} of {row.control_trials}",
             arm_passed=f"{row.arm_passed} of {row.arm_trials}",
             cases=[row.control_cases, row.arm_cases],
+            paired_cases=row.paired_cases,
             confirmatory=row.confirmatory,
             why=row.reason or None,
             precision=self.precision(row.precision),
@@ -634,6 +636,7 @@ class _Builder:
             confirmatory=pair.confirmatory,
             passed=(f"{pair.first_passed} of {pair.first_trials}", f"{pair.second_passed} of {pair.second_trials}"),
             cases=(pair.first_cases, pair.second_cases),
+            paired_cases=pair.paired_cases,
             why=pair.reason or None,
             precision=self.precision(pair.precision),
         )
@@ -667,6 +670,10 @@ class _Builder:
                 worst_drop=status.worst_drop,
                 margin=status.margin,
                 short_by=status.short_by,
+                to_settle=[
+                    FloorRate(reading=rate.reading, change=rate.change, cases=rate.cases, case_spread=rate.case_spread)
+                    for rate in status.to_settle
+                ],
                 # Worded here, the rate named as the floor read it off its aspect: the readings hold it by its key.
                 reason=status.reason(
                     floor_subject(status.decision, self.of_aspect(status.aspect)),

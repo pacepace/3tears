@@ -61,7 +61,6 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _measure_scale,
     _number,
     _printed_stratum,
-    _rate_scale,
     _reading,
     _refuse,
     _scoped_strata,
@@ -92,7 +91,6 @@ from threetears.evals.analysis.report_input import (
     ScoreboardRow,
     Stat,
     Stratum,
-    Task,
 )
 from threetears.evals.analysis.report_margins import (
     CriterionFigure,
@@ -101,8 +99,10 @@ from threetears.evals.analysis.report_margins import (
     criterion_aspect,
     criterion_figures,
     flip_margin,
+    held_means,
     lead_aspect,
     on_aspect,
+    rate_scale,
 )
 from threetears.evals.analysis.significance import looks_confidence
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
@@ -1177,36 +1177,6 @@ def cost_set(report_input: ReportInput) -> MoneySet:
     return MoneySet((*costs, *held.amounts), held.beside)
 
 
-def held_means(report_input: ReportInput, key: str) -> list[float]:
-    """Every mean the input holds for a measure or judged dimension: overall, per aspect, per task, stratum and cell.
-    A money ruler (:func:`money_set`), a rate's scale and a rubric's bounds all read this set.
-
-    :param report_input: The report input.
-    :param key: The measure or judged dimension.
-    :return: The means, as stored.
-    """
-    return [float(stat.mean) for stat in held_stats(report_input, key) if stat.mean is not None]
-
-
-def held_stats(report_input: ReportInput, key: str) -> list[Stat]:
-    """Every row of figures the input holds for a measure or judged dimension: overall, per aspect, per task, stratum
-    and cell. The one walk of them (:func:`held_means` reads their means).
-
-    :param report_input: The report input.
-    :param key: The measure or judged dimension.
-    :return: The rows, as stored.
-    """
-    stats: list[Stat] = []
-    for table in (report_input.measures, report_input.judged):
-        if key in table:
-            stats.extend(table[key].per_arm.values())
-            stats.extend(stat for arms in table[key].by_aspect.values() for stat in arms.values())
-    slices: list[Task | Stratum | Cell] = [*report_input.tasks, *report_input.strata, *report_input.cells.values()]
-    for held in slices:
-        stats.extend(figures[key] for figures in held.per_arm.values() if key in figures)
-    return stats
-
-
 def _scale_of(report_input: ReportInput, key: str, extra: Iterable[float] = ()) -> tuple[Scale, str]:
     """The scale a measure or judged dimension's figures are on wherever they sit: a measure's unit, a pass-fail
     dimension's rate scale read from every figure it holds (and ``extra``, a threshold on it), else plain."""
@@ -1214,7 +1184,7 @@ def _scale_of(report_input: ReportInput, key: str, extra: Iterable[float] = ()) 
         return _measure_scale(report_input.measures[key])
     judged = report_input.judged.get(key)
     if judged is not None and judged.scale == "pass_fail":
-        return _rate_scale([*held_means(report_input, key), *extra]), ""
+        return rate_scale([*held_means(report_input, key), *extra]), ""
     return "plain", ""
 
 
