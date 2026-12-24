@@ -119,7 +119,7 @@ class TestUnobservedCost:
 
     async def test_reported_spend_is_charted_and_tested_as_the_candidates_spend(self) -> None:
         comparison = await _compare(right_priced, guess_priced)
-        # Priced well under a cent per reply, and under ten cents per 1,000, so the cost is headed per 1,000,000 wherever it is stated.
+        # Every arm is under ten cents per 1,000 replies, so the cost is headed per 1,000,000 wherever it is stated.
         assert "Production cost, per 1,000,000 replies" in _chart_titles(comparison)
         # Tested as the candidate's spend: cost_usd also sums what a judge spent measuring the arm.
         readings = {row["reading"] for row in comparison.contrasts()}

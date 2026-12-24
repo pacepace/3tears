@@ -14,7 +14,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT
-from threetears.evals.analysis.report.cost_unit import MoneySet, money_ruler, priced_in_part
+from threetears.evals.analysis.report.cost_unit import MoneySet, money_ruler, priced_in_part, typed_after, typed_within
 from threetears.evals.analysis.report.keys.families import _FAMILIES, _grouped
 from threetears.evals.analysis.report.keys.figure import (
     Figure,
@@ -865,6 +865,8 @@ def _moves(figure: Figure) -> bool:
     per 1,000 more of what it counts, with the count, rather than as a bare amount."""
     if not figure.per:
         return False
+    if figure.stated_per:
+        return True
     own = figure.value if isinstance(figure.value, tuple) else (figure.value,)
     amounts = figure.amounts or tuple(one for one in own if isinstance(one, float))
     counts = _SCALE_COUNTS[figure.scale]
@@ -1061,6 +1063,9 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
     **A sentence says a cost's unit once**: the first cost in it prints what it is per (``$16 per 1,000 replies``), and
     each later one in the sentence that is per the same prints its amount alone (``against $4.82``).
 
+    **A cost never reads per two counts.** Where the prose types the count itself, after the amount (``{...} per 1k
+    calls``) or elsewhere in its sentence, the amount is written on that count, and never followed by another.
+
     :param text: Report prose.
     :param arm_names: Each arm's computed short name, by id (GENERATOR §6.1). An arm declaring a short name
         (``Arm.short_name``) prints that instead; one missing from both is named by its alias, else its id.
@@ -1088,7 +1093,7 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
                 named = prose_arm_names(report_input, arm_names)
             written = named[str(figure.value)]
         else:
-            written = format_figure(figure, key.filters, forms=forms)
+            written = _written(figure, key.filters, text, key.span, forms)
             if "words" in key.filters and _opens_sentence(text[:start]) and text[end:].strip():
                 # A count spelled as a word that opens a sentence reads as one does, with a capital: the writer
                 # cannot capitalise a word code spells for it ("Ten conversations", never "ten conversations"). A key
@@ -1102,6 +1107,29 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
         at = end
     pieces.append(text[at:])
     return "".join(pieces)
+
+
+def _written(figure: Figure, filters: tuple[str, ...], text: str, span: tuple[int, int], forms: PageForms) -> str:
+    """One key's figure as its sentence prints it: a cost on the count the prose types for it, where it types one. The
+    count is settled before the figure is formatted, so the page's ledger holds only the amount printed."""
+    if not figure.per:
+        return format_figure(figure, filters, forms=forms)
+    start, end = span
+    if (after := typed_after(text[end:], figure.per)) is not None:
+        # The prose says the count itself, so the amount prints alone.
+        written = format_figure(replace(figure, stated_per=after), filters, forms=forms)
+        return _PER_COUNT.sub("", written, count=1) if "$" in written else written
+    if _says_its_count(figure, filters):
+        opens = max((found.end() for found in _SENTENCE_ENDS.finditer(text, 0, start)), default=0)
+        ends = _SENTENCE_ENDS.search(text, end)
+        sentence = _KEY.sub("", text[opens : ends.start() if ends is not None else len(text)])
+        figure = replace(figure, stated_per=typed_within(sentence, figure.per) or 0)
+    return format_figure(figure, filters, forms=forms)
+
+
+def _says_its_count(figure: Figure, filters: tuple[str, ...]) -> bool:
+    """Whether a cost prints the count it is per beside its amount."""
+    return "usd_per_1k" in filters or figure.scale == "usd_per_1m" or _moves(figure)
 
 
 #: What a cost is per, as code writes it after an amount: `` per 1,000 replies``, up to what it says beside the amount.

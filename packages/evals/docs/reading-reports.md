@@ -704,8 +704,9 @@ page and each aspect page alike, so one value reads the same in a table, a chart
 
 Two measures on one page can differ in decimals, since each reads to its own uncertainty, and a level and its change
 are rounded apart, so at whole points a change can miss its two levels' difference by one. A cost per reply is
-stated per 1,000 replies on every page of a campaign (per 1,000,000 where any arm's is under ten cents, or, all under a dollar, a change between them under a cent), and the heading says
-so (`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). The policy and why: [the number policy](design.md#the-number-policy).
+stated per 1,000 replies on every page of a campaign, or per 1,000,000 where, per 1,000, any arm's is under a cent, all
+are under ten cents, or, all under a dollar, a change between them is under a cent. The heading says which
+(`Cost per 1,000 replies`, `Production cost, per 1,000 replies`). The policy and why: [the number policy](design.md#the-number-policy).
 
 ## Reading the guardrails
 

@@ -52,6 +52,8 @@ __all__ = [
     "per_noun",
     "per_one",
     "priced_in_part",
+    "typed_after",
+    "typed_within",
 ]
 
 #: What a count reads where the input does not say what a cost counts.
@@ -109,7 +111,7 @@ def priced_in_part(report_input: ReportInput, arm: str, aspect: str | None = Non
     return PRICED_SHARE_TEMPLATE.format(priced=pricing.priced_calls, calls=pricing.calls)
 
 
-#: The most of what money counts a ruler states it per: a set under ten cents even per 1,000,000 reads there.
+#: The most of what money counts a ruler states it per: a set cents say too little of even per 1,000,000 reads there.
 _MOST_COUNTED = 1_000_000
 
 #: The least change or range end that prints as an amount: half a cent, which rounds to one. Under it a change reads
@@ -210,8 +212,10 @@ def money_ruler(
     An amount that counts something (money per reply, per 1,000 or per 1,000,000 of what it counts) is drawn per
     ``start`` of it, and the whole set per a thousand times more, up to 1,000,000, where cents would say too little:
 
-    - where any of its amounts is under ten cents, so that a cent is never more than about a tenth of what is printed
-      ($0.045 and $0.044 per 1,000 read ``$45.00`` and ``$44.00`` per 1,000,000, never ``$0.05`` and ``$0.04``); or
+    - where any of its amounts is under a cent, which cents cannot print; or
+    - where all of them are under ten cents, so that a cent is more than a tenth of each ($0.045 and $0.044 per 1,000
+      read ``$45.00`` and ``$44.00`` per 1,000,000, never ``$0.05`` and ``$0.04``). One of $0.03 beside one of $3.48
+      stays: a cent tells those apart; or
     - where every amount is under a dollar and a change or a range's end printed beside them (``beside``) would read
       ``under $0.01``. Beside costs of dollars such a change is negligible, and reads so.
 
@@ -243,11 +247,11 @@ def _sizes(amounts: Iterable[float | None]) -> list[float]:
 
 
 def _too_small(costs: Sequence[float], near: Sequence[float], scale: float, most: float) -> bool:
-    """Whether cents say too little of a set drawn at ``scale`` (:func:`money_ruler`'s two cases). A change too small to
+    """Whether cents say too little of a set drawn at ``scale`` (:func:`money_ruler`'s three cases). A change too small to
     print at any scale (``most``) moves nothing: it would read the same there."""
     if not costs:
         return False
-    if min(costs) * scale < TEN_CENTS * _UNDER:
+    if min(costs) * scale < CENT * _UNDER or max(costs) * scale < TEN_CENTS * _UNDER:
         return True
     if max(costs) * scale >= _ONE_DOLLAR * _UNDER:
         return False
@@ -279,3 +283,43 @@ def per_count(noun: str, count: int = 1_000) -> str:
     :return: The phrase; the count with ``(unit not stated)`` where the noun is empty.
     """
     return _PER_TEMPLATE.format(count=group_thousands(format_number(float(count))), noun=noun or _UNSTATED)
+
+
+#: A count as prose types it (``1k``, ``1,000``, ``thousand``), by the count it is, ending where the number does.
+_TYPED_COUNTS = "|".join(rf"(?P<c{count}>{spelled})" for count, spelled in COUNT_SPELLINGS.items())
+#: What opens a count a cost is per (``per 1k``, ``a thousand``, ``/1k``), with the count.
+_TYPED = rf"(?:(?:per|an?|every|each|for\s+every)\s+|/\s?)(?:one\s+|an?\s+)?(?:{_TYPED_COUNTS})(?!\w|[,.]\d)"
+#: What prose may write between an amount and its count: ``more per thousand``, ``a point per 1,000``.
+_BETWEEN = r"\s*(?:(?:more|less|a\s+point|per\s+point)\s+)*"
+
+
+def typed_after(text: str, noun: str) -> int | None:
+    """The count prose states right after an amount, in its own words: ``per 1k calls``, ``a thousand replies``, ``more
+    per 1,000``, ``a reply``.
+
+    :param text: The prose after the amount.
+    :param noun: What the cost counts, as a plural noun (:func:`per_noun`).
+    :return: The count; None where the prose states none there.
+    """
+    if (found := re.match(_BETWEEN + _TYPED, text, re.IGNORECASE)) is not None:
+        return _typed_count(found)
+    one = re.escape(per_one(noun).removeprefix("per "))
+    return 1 if re.match(rf"{_BETWEEN}(?:per|an?|each|every)\s+{one}(?!\w)", text, re.IGNORECASE) else None
+
+
+def typed_within(sentence: str, noun: str) -> int | None:
+    """The one count a sentence states of what a cost counts, wherever it stands (``Their costs per thousand calls are``).
+
+    :param sentence: The sentence, its figure keys left out.
+    :param noun: What the cost counts, as a plural noun.
+    :return: The count; None where it states none, or two that differ.
+    """
+    counts = {
+        _typed_count(found)
+        for found in re.finditer(rf"(?<!\w){_TYPED}\s+{re.escape(noun)}(?!\w)", sentence, re.IGNORECASE)
+    }
+    return counts.pop() if len(counts) == 1 else None
+
+
+def _typed_count(found: re.Match[str]) -> int:
+    return next(count for count in COUNT_SPELLINGS if found.group(f"c{count}") is not None)

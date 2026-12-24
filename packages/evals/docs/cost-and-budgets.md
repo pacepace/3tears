@@ -547,10 +547,12 @@ refuses `cost_usd`); the report heads it `Production cost`. `cost_usd` and `prog
 spent, which is measuring cost: never tested between arms, and labelled `Measuring spend` wherever shown, except in a campaign whose every result is judge-kind (see below), where those dollars are the arm's own spend and read `Spend, all roles`, `Program spend`, `Total spend` and `Mean spend per result`. A judge campaign is the one place the judge is the subject: every call its cells make is the judge under test, metered under the judge role, so there that role is what the arm costs (`production_replicating_cost` reads the result's `candidate_kind`). Money reads
 one way per set: a column, an axis or a family of figures is spelled by one rule throughout. A cost per reply reads
 per 1,000 replies, on every table, chart and page of a campaign alike, and per 1,000,000 where cents would say too
-little: where any of the amounts is under ten cents per 1,000, or where all are under a dollar and a change between
-them, or an end of its range, is under a cent. So $0.045 and $0.044 per 1,000 read `$45.00` and `$44.00` per 1,000,000,
-while a change under a cent beside costs of dollars reads `under $0.01`, since it does not matter there. The heading
+little: where, per 1,000, any of the amounts is under a cent, or all are under ten cents, or all are under a dollar and
+a change between them, or an end of its range, is under a cent. So $0.045 and $0.044 per 1,000 read `$45.00` and
+`$44.00` per 1,000,000, $0.03 beside $3.48 stays per 1,000, and a change under a cent beside costs of dollars reads `under $0.01`, since it does not matter there. The heading
 says the count (`Cost per 1,000 replies`, `Production cost, per 1,000,000 replies`), and a total is never scaled.
+Where a report's prose types the count itself after a figure key (`{...} per 1k calls`), the amount is written on that
+count.
 
 **Money reads by one rule everywhere** (owner ruling, 2026-12-24): cents under $100 (`$16.23`, `$5.00`), whole dollars
 from $100 (`$4,576`), never one decimal. Each amount is decided by its own size, by what it reads as once rounded, so

@@ -401,9 +401,9 @@ def test_no_line_joins_configs_the_input_does_not_order() -> None:
 
 def test_a_count_is_spelled_one_way() -> None:
     """r2's scatter titled its axis "Cost per 1k calls" where the page writes "per 1,000" everywhere else. The axis
-    reads "Cost per 1,000,000 calls" now (its cheapest arm is $0.03 per 1,000), and no chart on a writer page spells a count "1k"."""
+    reads "Cost per 1,000 calls" now, and no chart on a writer page spells a count "1k"."""
     block, _ = _one("prototype5/r2-with-one-gate", "scatter_frontier", "measures")
-    assert isinstance(block.data, ScatterChart) and block.data.x_title == "Cost per 1,000,000 calls"
+    assert isinstance(block.data, ScatterChart) and block.data.x_title == "Cost per 1,000 calls"
     for name in _PAGES:
         for asked, source, drawn, notes in _charts(name):
             headers, _ = drawn.values_table()

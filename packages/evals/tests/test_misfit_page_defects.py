@@ -30,7 +30,6 @@ from packages.evals.tests.fixtures.writer_cases.analyst_cli import REPLAY, snaps
 from packages.evals.tests.ops_support import CALLER
 from threetears.evals.analysis.analyst.levers import lever_effects
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, ForestChart, ForestRow
-from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.parts.full_results import every_table
@@ -124,11 +123,7 @@ def test_a_count_key_groups_its_thousands() -> None:
     held = fixture_inputs()["r2"]
     assert held.meta.volume_per_month == 4_000_000
     assert render("At {meta.volume_per_month} a month.", {}, forms=PageForms.of(held)) == "At 4,000,000 a month."
-    # Laid out as stored: the run was accepted before its costs read per 1,000,000, whose longer words take one of its
-    # lines a character past what a submission may hold.
-    record = json.loads((_RUNS / "r2-with-one-gate" / "record.json").read_text())
-    page = build(ReportDoc.model_validate(record["doc"]), held, strict=False)
-    assert "the declared volume of 4,000,000 a month" in doc_page_markdown(page)
+    assert "the declared volume of 4,000,000 a month" in _page_markdown("r2-with-one-gate")
 
 
 def test_four_arms_whose_two_readings_agree_are_one_interaction() -> None:

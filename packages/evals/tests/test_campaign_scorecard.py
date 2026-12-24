@@ -983,8 +983,8 @@ def _right(case: Mapping[str, int], answer: str) -> bool:
 
 async def test_a_measurement_s_money_reads_per_a_million_replies_in_one_form_never_a_bare_figure() -> None:
     """A measurement's spend under a cent a reply carries its form (the money ruling of 2026-11-07): drawn per
-    1,000,000 replies (two to three cents per 1,000 say too little) with the count in its header, never a mark on the figure, its interval's ends in the same form, in
-    the matrix and in the fold alike, never ``0.0003`` or ``0``."""
+    1,000,000 replies (two to three cents per 1,000 say too little) with the count in its header, never a mark on the
+    figure, its interval's ends in the same form, in the matrix and in the fold alike, never ``0.0003`` or ``0``."""
     result = await Eval(_PRICED, _priced, [_right], k=1).run(store=":memory:")
     matrix = _table(result.page, "scorecard")
     # One arm's matrix is turned: a row per measure, its value in a column of its own (visual pass V2).
