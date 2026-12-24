@@ -221,9 +221,7 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
         ((0, 0.5), "0.049", "0.025 you allow (5% of its 0 to 0.5 scale)"),
     ],
 )
-def test_a_margin_is_read_on_the_first_grader_s_own_scale(
-    scale: tuple[float, float], worst: str, allowed: str
-) -> None:
+def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, float], worst: str, allowed: str) -> None:
     """Forty cases alike on a score's two ends are the same evidence as forty alike on pass or fail: five points are 5%
     of whatever the first grader scores on. Read as 0.05 of the score's own unit, a 1 to 5 score was held to a
     twentieth of a point and kept, and a 0 to 0.5 one was allowed a tenth of its whole range (#1279)."""
@@ -477,55 +475,58 @@ def test_a_page_of_several_aspects_opens_each_aspect_s_sentence_on_its_advice() 
     (#1280)."""
     ahead = [1, 1, 1, 1, 1, 1, 0, 1, 1, 1]
 
-    async def page() -> tuple[str, str]:
+    async def compared() -> tuple[Result, Result]:
         store = InMemoryDocumentStore()
         easy = await _eval(_HALF, ahead, "billing", question=_QUESTION).run(store=store)
         hard = await _eval(_HALF, ahead, "refunds", question=_QUESTION, undo="hard").run(store=store)
-        aspects = [
-            {
-                "label": name,
-                "template_id": aspect.template_id,
-                "run_ids": aspect.run_ids,
-                "design": aspect.design.model_dump(),
-                **({"undo": aspect.undo} if aspect.undo is not None else {}),
-            }
-            for name, result in (("billing", easy), ("refunds", hard))
-            for aspect in get_campaign(result.host.storage, result.campaign_id, result.scope_id).aspects
-            if aspect.design is not None
-        ]
-        read = []
-        for filed_by in (QUICK_PATH_FILER, "an operator"):
-            campaign = create_campaign(
-                easy.host.storage,
-                {
-                    "name": "both",
-                    "subject_id": "both",
-                    "behavior": "both",
-                    "question": _QUESTION,
-                    "aspects": aspects,
-                    "arms": [
-                        {
-                            "label": arm,
-                            "role": role,
-                            "from_run_ids": [easy.arms[arm].run_id, hard.arms[arm].run_id],
-                        }
-                        for arm, role in (("v1", "control"), ("v2", "candidate"))
-                    ],
-                },
-                scope_id=easy.scope_id,
-                created_by=filed_by,
-                profile=easy.host.profile,
-            )
-            (lead,) = [
-                block.text
-                for block in campaign_report(easy.host, campaign.id, easy.scope_id).blocks
-                if isinstance(block, DisclosureBlock) and block.source == "verdict"
-            ]
-            read.append(lead)
-        return read[0], read[1]
+        return easy, hard
 
-    advised, engine = asyncio.run(page())
-    billing = advised.index("Advice on billing: switch to v2. At worst it is 11 points behind v1. Passed score on billing: ")
+    easy, hard = asyncio.run(compared())
+    aspects = [
+        {
+            "label": name,
+            "template_id": aspect.template_id,
+            "run_ids": aspect.run_ids,
+            "design": aspect.design.model_dump(),
+            **({"undo": aspect.undo} if aspect.undo is not None else {}),
+        }
+        for name, result in (("billing", easy), ("refunds", hard))
+        for aspect in get_campaign(result.host.storage, result.campaign_id, result.scope_id).aspects
+        if aspect.design is not None
+    ]
+    read = []
+    for filed_by in (QUICK_PATH_FILER, "an operator"):
+        campaign = create_campaign(
+            easy.host.storage,
+            {
+                "name": "both",
+                "subject_id": "both",
+                "behavior": "both",
+                "question": _QUESTION,
+                "aspects": aspects,
+                "arms": [
+                    {
+                        "label": arm,
+                        "role": role,
+                        "from_run_ids": [easy.arms[arm].run_id, hard.arms[arm].run_id],
+                    }
+                    for arm, role in (("v1", "control"), ("v2", "candidate"))
+                ],
+            },
+            scope_id=easy.scope_id,
+            created_by=filed_by,
+            profile=easy.host.profile,
+        )
+        (lead,) = [
+            block.text
+            for block in campaign_report(easy.host, campaign.id, easy.scope_id).blocks
+            if isinstance(block, DisclosureBlock) and block.source == "verdict"
+        ]
+        read.append(lead)
+    advised, engine = read
+    billing = advised.index(
+        "Advice on billing: switch to v2. At worst it is 11 points behind v1. Passed score on billing: "
+    )
     refunds = advised.index(
         "Advice on refunds: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this is "
         "moderate (7.8). Passed score on refunds: "

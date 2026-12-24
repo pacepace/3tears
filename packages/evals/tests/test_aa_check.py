@@ -28,12 +28,12 @@ import pytest
 
 from threetears.evals.analysis import (
     AnalysisContextBundle,
-    assemble_campaign_bundle,
     assemble_context_bundle,
     inspect_analysis_bundle,
     inspect_campaign_bundle,
 )
 from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
