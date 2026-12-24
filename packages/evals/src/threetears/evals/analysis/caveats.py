@@ -1351,6 +1351,9 @@ def _lost_trials(report_input: ReportInput) -> Iterator[CaveatEntry]:
     """A caveat per aspect on which an arm lost trials and a verdict reads only the trials that are left (#1180):
     report-wide where they could change what is claimed, a note in the method where they could not.
 
+    A claim of direction on the pass has already read a trial whose pass is unknown both ways
+    (:class:`~threetears.evals.analysis.bundle.schema.UnknownPasses`); the counts it states are still of those left.
+
     A floor and a reading against the control give every lost trial its best and its worst outcome, and stand only
     where both agree (:mod:`~threetears.evals.analysis.floors`, :mod:`~threetears.evals.analysis.campaign_readings`).
     Three verdicts do not: a bar's (met or missed), a contrast's (a gain, a drop or an equivalence, of an arm that
