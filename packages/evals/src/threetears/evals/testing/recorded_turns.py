@@ -324,6 +324,8 @@ class _PaidReplyRefused(RecordingRefused, TurnReplyRefused):
         TurnReplyRefused.__init__(self, str(refused), reply=reply)
         self.path = refused.path
         self.remedy = refused.remedy
+        # A completion's slot: this refusal's paid reply is a turn's, carried as `reply`.
+        self.paid = None
 
 
 class _Session:

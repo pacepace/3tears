@@ -19,12 +19,16 @@ packages (bumped in lock-step).
   the report is stored finished with the finding listed open. A report was stored as a draft
   (`stored_with_findings`) on it. Any other `must_fix` still makes a draft. Code checks only that the id names one of
   the editor's own findings, first raised in an earlier round and no longer open; an answer that names any other is
-  asked for again.
+  asked for again. Only the review that first raises a finding says what it reverses: a finding already open cannot
+  become a reversal, and one that continues a reversal keeps it unless the review writes `null`.
+- The writer eval's "Must-fix findings open" leaves out a `must_fix` that names what it reverses, so a writer is not
+  marked down for doing what its editor asked.
 - A finished report (`ending` `stored`) may therefore carry a `must_fix` finding, where it names what it reverses.
   A host that reads `EvalReportDoc.findings` to decide what to show keeps reading `draft`.
 - The editor's instructions hold wording the editor proposes to the rules it reviews by, and its lists hold a headline
   to both sides of the trade its call rests on. The writer's instructions for the headline say the same: what happened
-  on what the question is decided on, over every measure of it, as well as the cost. The skill's digest moves; its
+  on what the question is decided on, over every measure of it, as well as the cost. The worked example of that campaign (`exemplars/kairo-round-b.md`) taught the headline and the
+  "cost about the same" wording the editor then refused; both are corrected. The skill's digest moves; its
   ledger entry is unmeasured.
 
 **Hosts.** A report stored by this build may carry `reverses` on a finding, at report document schema 15 still. A build
@@ -49,8 +53,9 @@ before this one refuses that record on read, since a finding is a closed object:
   and could not be kept.
 - A `Model` given to `Clients` as a role's settings is never refused for the temperature it states or lacks: it sends
   nothing, and the models built from it are checked at the engine's temperature.
-- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client asks
-  for (`None`: it names none). A recorder told nothing holds its client to the file by what its answers report, as
+- `RecordedCompletions.record`, `record_missing` and `replay` take `temperature=`, the temperature the client's
+  requests carry (`None`: it names none; leave it unsaid where the client or its provider may send another than it
+  was set to). A string other than `"unstated"` that is no number is refused with a `ValueError`. A recorder told nothing holds its client to the file by what its answers report, as
   before; an attribute of the client's is never read. A `Model` built with `recording=` tells its own recorder; a
   `Model` you wrap in a recorder yourself is told nothing unless you pass it.
 - `RecordingRefused.paid` is the completion a call returned before the recording refused to keep it, or `None`.

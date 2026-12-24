@@ -7,15 +7,15 @@
 - In its favour: the judge's transcript score is higher on all three aspects (likely, clear, likely). The clear one alone would be a lead; the same lean on every aspect makes it a finding, as strong as its weakest: likely.
 - Haiku 5.5 passes 2% of arrival and queue trials. Nobody would pick it.
 
-**Why it costs more.** Cost by source: paid searches and fact-checks cost $10 per 1,000 arrival replies against $0.79, and its own calls cost about the same. That is the cause; fact-checking in 55% of arrival trials against 10% is its symptom, for the claim. The two ran on different hosts, but a host can explain only a gap in a model's own calls, and there is none: the hosts go in Method.
+**Why it costs more.** Cost by source: paid searches and fact-checks cost $10 per 1,000 arrival replies against $0.79, and its own calls carry none of the gap. That is the cause; fact-checking in 55% of arrival trials against 10% is its symptom, for the claim. The two ran on different hosts, but a host can explain only a gap in a model's own calls, and there is none: the hosts go in Method.
 
 **The trap.** Reading only the pass rates' intervals and writing "nothing differs, and it cost more as its hosts served it": three undecided gaps called ties, a clear point on each side missed, the wrong cause. Two more sit beside it: headlining "1214 is worse on arrival" from a likely, and a table of the one judged score 1214 won with its clear losses left in `omitted` as "exploratory".
 
 **Page one.**
-- Headline: "Keep 1017: 1214 costs 2.6 to 3.9 times as much for no clear gain." The multiple is one key, over every aspect.
+- Headline: "Keep 1017: 1214's quality is mixed and it costs 2.6 to 3.9 times as much." Both sides of the trade: one measure leans its way and two against, so "no clear gain" would tell half. The multiple is one key, over every aspect.
 - The table compares 1214 with 1017 on pass rate, then cost. Code prints each luck, what a pass is, and how far two runs of 1017 differed.
 - Also tested: Haiku 5.5, clearly worse on arrival and queue work and not run on character.
-- *Why it costs more:* paid searches and fact-checks: $10 per 1,000 arrival replies against $0.79; its own calls cost about the same. Nothing shows the checks bought better replies.
+- *Why it costs more:* paid searches and fact-checks: $10 per 1,000 arrival replies against $0.79; none of the gap is in its own calls. Nothing shows the checks bought better replies.
 - *In its favour:* the judge's transcript score is higher on all three aspects: 3.5 against 3.2 of 5 on arrivals (likely).
 - *Against it:* written for the ear: 61% of arrival trials passed, against 88% (clear).
 - Caveats: code ranks the unchecked judge first. Its clause is what would change the decision: "people would rate 1214's replies clearly better, which could justify its cost". Haiku 5.5's are its own: each matters if it comes back into the choice.

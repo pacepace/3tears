@@ -21,9 +21,10 @@ has no parameter that could carry one, so the editor judges the page as a reader
 
 **A reversal is named, by structure.** A finding may name the resolved finding it reverses (``reverses``): the
 analyst changed the page as that finding asked, and this one asks it to change it back or otherwise. Code checks only
-that the id is one of the editor's own findings, raised in an earlier round than the finding that names it and no
-longer open, and never reads what either says. A finding that reverses one blocks nothing (:attr:`Review.blocking`):
-a report is not made a draft by its editor's change of mind. A continued finding keeps what it reverses.
+that the id is one of the editor's own findings, no longer open, and that the finding naming it is new in this review
+(one already open cannot become a reversal), and never reads what either says. A finding that reverses one blocks nothing (:attr:`Review.blocking`):
+a report is not made a draft by its editor's change of mind. A continued finding keeps what it reverses, unless
+the review writes ``null`` for it, which makes it an ordinary finding again.
 
 **Code scores the review.** The editor's answer is its last fenced JSON block (prose may come before it): every
 rubric item, each keyed by ``n`` and named as the rubric names it, scored 0, 1 or 2 with a reason; and findings,
@@ -470,7 +471,8 @@ def computed_facts(doc: ReportDoc, report_input: ReportInput) -> str:
 
 def _listed(findings: Sequence[ReportFinding]) -> str:
     return "\n".join(
-        f"- {finding.id} [{finding.severity}] {finding.claim or _REPORT}: {one_line(finding.finding)}"
+        f"- {finding.id} [{finding.severity}{f', reverses {finding.reverses}' if finding.reverses else ''}] "
+        f"{finding.claim or _REPORT}: {one_line(finding.finding)}"
         for finding in findings
     )
 
@@ -614,6 +616,7 @@ def _findings(
             faults.append(f"{where}.finding is empty; say what to change, where, and what would fix it")
         mark = _continues(finding.get("continues", _NEW if not held else None), where, held, continued, faults)
         reverses = finding.get("reverses")
+        stated = "reverses" in finding
         if reverses is not None and (not isinstance(reverses, str) or not reverses):
             faults.append(
                 f"{where}.reverses is {reverses!r}: name the earlier finding it reverses by its id, or leave it out"
@@ -629,8 +632,17 @@ def _findings(
             identity, since = mark, held[mark].since
             first = held[mark].raised_as or held[mark].severity
             raised_as = first if first != severity else None
-            # A continued finding is the one it continues, so it reverses what that one did unless it says otherwise.
-            reverses = reverses if reverses is not None else held[mark].reverses
+            # A continued finding is the one it continues, so it reverses what that one did. Only a new finding may
+            # say it reverses one: said on a finding already open, it would stop a must_fix blocking with nothing on
+            # the page changed. An explicit null drops it, which only ever makes the finding block again.
+            if reverses is not None and reverses != held[mark].reverses:
+                faults.append(
+                    f"{where}.reverses is {reverses!r} on a finding that continues {mark}: a finding says what it "
+                    "reverses in the review that first raises it; raise a new finding, or leave reverses out"
+                )
+                continue
+            if not stated:
+                reverses = held[mark].reverses
         read.append(
             ReportFinding.model_validate(
                 {
@@ -711,20 +723,13 @@ def _reversals_hold(
     faults: list[str],
 ) -> None:
     """Fault each finding whose ``reverses`` names no finding it could reverse: one of the editor's own, resolved by
-    this review or one before it, and first raised in an earlier round than the finding that names it."""
-    rounds = {finding.id: finding.since for finding in answered}
-    rounds.update((finding.id, finding.since) for finding in earlier if finding.id in resolved)
+    this review or one before it. Only a new finding states one (:func:`_findings`), and every resolved finding was
+    raised in a round before this, so what a finding reverses is always older than it."""
+    known = [finding.id for finding in answered] + [finding.id for finding in earlier if finding.id in resolved]
     for finding in findings:
-        if finding.reverses is None:
-            continue
-        if finding.reverses not in rounds:
-            known = ", ".join(rounds) or "none"
+        if finding.reverses is not None and finding.reverses not in known:
             faults.append(
                 f"finding {finding.id} reverses {finding.reverses!r}, which is not a resolved earlier finding "
-                f"({known}): a finding still open is continued, not reversed; name a resolved one or leave reverses out"
-            )
-        elif rounds[finding.reverses] >= finding.since:
-            faults.append(
-                f"finding {finding.id} reverses {finding.reverses!r}, which was first raised no earlier than it was: "
-                "a finding reverses one from an earlier round"
+                f"({', '.join(known) or 'none'}): a finding still open is continued, not reversed; name a resolved "
+                "one or leave reverses out"
             )

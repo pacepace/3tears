@@ -543,7 +543,7 @@ async def test_out_of_revisions_with_a_round_one_must_fix_carried_as_a_should_fi
 
 
 #: The editor's change of mind: a must_fix against what its round-1 must_fix asked for, which the analyst wrote.
-REVERSAL: Final = {
+REVERSAL: Final[dict[str, Any]] = {
     "claim": "c2",
     "severity": "must_fix",
     "finding": "Drop what clearing the margin would buy: the margin is not cleared.",
@@ -614,6 +614,36 @@ async def test_a_reversal_raised_while_a_revision_remains_is_sent_back_named_and
     assert "asks you to undo what that earlier finding asked for" in sent_back
     assert [finding.reverses for finding in result.outcome.reviews[2].findings] == ["f1.1"]
     assert result.stored is not None and not result.stored.draft
+
+
+async def test_a_finding_already_open_cannot_become_a_reversal_and_null_makes_a_reversal_block_again() -> None:
+    """Only the review that first raises a finding says what it reverses: said later, on a must_fix still open, it
+    would stop that finding blocking with nothing on the page changed. A continued reversal the editor writes null
+    for is an ordinary finding again."""
+    plain = {"claim": "c1", "severity": "must_fix", "finding": "The first claim's block contradicts it."}
+    nulled: Any = {**REVERSAL, "continues": "f2.2", "reverses": None}  # Any: a JSON null where an id goes
+    third = FakeToolTurnClient(
+        reply(review(findings=[{**plain, "continues": "f2.1", "reverses": "f1.1"}, marked(REVERSAL, "f2.2")])),
+        reply(review(findings=[marked(plain, "f2.1"), nulled])),
+    )
+    model = FakeTurnModel(
+        analyst=analyst(reply(submitted()), reply(submitted()), reply(submitted(revised()))),
+        editor_1=editor(reply(review(findings=[MUST_FIX]))),
+        editor_2=FakeToolTurnClient(
+            reply(review(findings=[marked(plain, "new"), marked(REVERSAL, "new")], resolved=["f1.1"]))
+        ),
+        editor_3=third,
+    )
+
+    result = await written(model)
+
+    assert "findings[0].reverses is 'f1.1' on a finding that continues f2.1" in _texts(
+        {"messages": [third.requests[1]["messages"][-1]]}
+    )
+    assert "- f2.2 [must_fix, reverses f1.1] c2:" in _texts(third.requests[0]), "the editor sees what it reversed"
+    assert [finding.id for finding in result.outcome.reviews[1].blocking] == ["f2.1"]
+    assert [finding.id for finding in result.outcome.reviews[2].blocking] == ["f2.1", "f2.2"]
+    assert result.ending == "stored_with_findings", result.outcome.reason
 
 
 @pytest.mark.parametrize(

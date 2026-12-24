@@ -284,7 +284,8 @@ class RecordingRefused(ReplayMiss):
     :ivar path: The recording.
     :ivar remedy: What makes a recording that serves it: usually the command that re-records it.
     :ivar paid: The completion a call returned before the recording refused to keep it, or ``None`` for a refusal that
-        sent nothing. It was paid for: whoever reports the client's spend reports this one too.
+        sent nothing. It was paid for: whoever reports the client's spend reports this one too. A tool-turn
+        recording's refusal of a paid reply carries the reply itself (``TurnReplyRefused.reply``), and ``None`` here.
     """
 
     def __init__(self, path: Path, problem: str, remedy: str) -> None:
@@ -580,12 +581,16 @@ class RecordedCompletions:
             Every line carries them and every key covers them.
         :param replace: Remove ``path`` first and record afresh. Pass it when building the client, before any call;
             without it, an existing recording is never overwritten.
-        :param temperature: The temperature ``inner`` asks for, ``None`` for a client that names none, or
-            ``"unstated"`` to say nothing of it. One that differs from the temperature the file's calls were sent
-            at is refused as a call is asked, before it is sent (the module docstring, "One temperature").
+        :param temperature: The temperature ``inner``'s requests carry, which its answers then report as sent;
+            ``None`` for a client that names none; or ``"unstated"`` to say nothing of it, which is what to pass
+            where the client or its provider may send another than it was set to. One that differs from the
+            temperature the file's calls were sent at is refused as a call is asked, before it is sent (the module
+            docstring, "One temperature").
         :return: The recording client.
         :raises RecordingRefused: ``path`` holds a line this build cannot read, or one from a newer format.
+        :raises ValueError: ``temperature`` is a string other than ``"unstated"`` that is no number.
         """
+        told = _told(temperature)  # before the file is touched: a misspelt temperature removes no recording
         if replace:
             path.unlink(missing_ok=True)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -593,7 +598,7 @@ class RecordedCompletions:
             _read_recording(path, _rerecord_remedy(path, None)) if path.exists() else ({}, {}, {}, {}, {})
         )
         client = cls(path, inner=inner, settings=settings, recorded=recorded)
-        client._states_temperature, client._stated_temperature = _told(temperature)
+        client._states_temperature, client._stated_temperature = told
         client._cells = MappingProxyType(cells)
         return client
 
@@ -662,7 +667,8 @@ class RecordedCompletions:
             with none).
         :param rerecord: The command that re-records ``path`` (``"RECORD=1 pytest tests/test_judge.py"``), quoted in
             every refusal; ``None`` says to re-record it with the client it stands in for.
-        :param temperature: The temperature the client this one stands in for asks for, or ``None`` for one that names
+        :param temperature: The temperature the requests of the client this one stands in for carry, as
+            :meth:`record`'s, or ``None`` for one that names
             none, which is served whatever temperature the recording's calls were sent at. One that differs from the
             recording's is refused as a call is asked (the module docstring, "One temperature").
         :return: The replaying client.
@@ -1499,10 +1505,14 @@ def _client_of(recorded: Mapping[str, _Held]) -> _Client:
 
 
 def _told(temperature: float | Literal["unstated"] | None) -> tuple[bool, float | None]:
-    """Whether a recorder was told its client's temperature, and that temperature (``None``: the model's own)."""
+    """Whether a recorder was told its client's temperature, and that temperature (``None``: the model's own).
+
+    :raises ValueError: A string other than ``"unstated"`` that is no number: read as untold, a misspelling would
+        switch the check off without a word.
+    """
     if temperature is None:
         return True, None
-    if isinstance(temperature, str):
+    if temperature == _UNSTATED:
         return False, None
     return True, float(temperature)
 

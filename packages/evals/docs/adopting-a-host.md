@@ -304,10 +304,12 @@ answer changes and only the new calls are paid for. A `Model`, and a world's too
 `RECORD=missing`, as `RECORD=1` records them whole.
 
 **One temperature.** A recording holds one model's calls at one temperature. Tell the recorder the temperature your
-client asks for, as you tell it the settings: `temperature=0.0` to `record`, `record_missing` and `replay`. A client
+client's requests carry, as you tell it the settings: `temperature=0.0` to `record`, `record_missing` and `replay`. Say
+nothing where your client or its provider may send another than it was set to: the check reads what the answers report
+as sent. A client
 asking for another than the file's calls were sent at is then refused as each call is asked, before a held call is
 served and before anything is sent. `temperature=None` says the client names none: it replays the recording whatever
-it was sent at, and is refused a call the file lacks. Told nothing, a recorder holds your client to the file only by
+it was sent at, and is refused a call the file lacks where the file's calls were sent at a temperature. Told nothing, a recorder holds your client to the file only by
 what its answers report, after the call is paid for; the refusal then carries the completion (`RecordingRefused.paid`)
 for your spend. A `Model` built with `recording=` tells its own recorder.
 
