@@ -5079,7 +5079,8 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
     Judged by order, never by how many puts fit in a stretch of the clock: a loaded host stretches the clock and not
     the count (#1491: 7 of 316 runs had failed by 2026-12-13). Changes are made until the beat was renewed
     eight times, and the copy that never renews while busy runs out of changes; a beat is stale by the changes made
-    since it was put; and a put is never within an interval of the put two before it, however late either ran."""
+    since it was put; and a put is never within an interval of the put two before it, however late either ran, so ``n``
+    puts take ``n - 2`` intervals or more: a beat put at twice its rate takes half that."""
     interval, pinned = 0.2, "full-00000000000000000009-00000000000000000001.json"
     # the clock beats are stamped and judged stale by: 0.05 s a change, so 1 s stale is 20 changes with no beat
     changed = 0
@@ -5154,10 +5155,16 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
         run.cancel()
         await asyncio.gather(run, return_exceptions=True)
     # a renewal is due an interval after the last one fell due, which was after the put before that: so each put is an
-    # interval or more past the one two before it. One a change would be 0.1 s past it
+    # interval or more past the one two before it. One a change would be 0.1 s past it.
+    # Over the whole run: the last put is due (n - 1) intervals after the first fell due, and the first was put
+    # before the second fell due. A late put only lengthens it, so a stalled host cannot fail it; twice the rate gives
+    # about 1.1 s of the 2 s
     gaps = [later - earlier for earlier, later in zip(puts, puts[2:], strict=False)]
     assert min(gaps) >= interval - 0.001, (
         f"the beat is put more than once an interval: {min(gaps):.3f} s for three puts"
+    )
+    assert puts[-1] - puts[0] >= (len(puts) - 2) * interval - 0.001, (
+        f"the beat is put faster than once an interval: {len(puts)} puts in {puts[-1] - puts[0]:.2f} s"
     )
 
 
