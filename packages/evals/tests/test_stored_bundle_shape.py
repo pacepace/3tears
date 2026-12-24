@@ -39,6 +39,7 @@ from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.service import record_campaign_call
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.errors import RefusedInput, ValidationFailedError
+from threetears.evals.kernel.stored_parts import LISTED_FIELD
 from threetears.evals.ops.analysis import analyses_list, campaigns_list, report_read
 from threetears.evals.ops.analyst import report_snapshot_freeze
 from threetears.evals.ops.report_writer.writer_bank import WriterCaseMint, writer_case_mint
@@ -158,12 +159,13 @@ def _stored(store: InMemoryDocumentStore, doc_id: str) -> dict[str, Any]:
 
 def _frozen_again_at(store: InMemoryDocumentStore, analysis: EvalAnalysis, shape: int) -> None:
     """Store the report's analysis and its snapshot as if an earlier build had frozen them at ``shape``: each aspect's
-    bundle in both, and each fingerprint the analysis records over them, as that build took it."""
+    bundle in both, and each fingerprint the analysis records over them, as that build took it. That build kept nothing
+    for a listing beside the analysis."""
     assert analysis.report_doc_id is not None
     snapshot = _stored(store, _stored(store, analysis.report_doc_id)["snapshot_id"])
     aspects = [_at_shape(aspect, shape) for aspect in snapshot["bundle"]["aspects"]]
     store.upsert({**snapshot, "bundle": {**snapshot["bundle"], "aspects": aspects}})
-    raw = _stored(store, analysis.id)
+    raw = {field: value for field, value in _stored(store, analysis.id).items() if field != LISTED_FIELD}
     held = []
     for entry in raw["aspects"]:
         moved = _at_shape(entry["bundle"], shape)
@@ -263,6 +265,8 @@ async def test_the_listings_list_a_report_over_shape_65_evidence_as_needing_rege
     assert campaign.report_state == "needs_regeneration"
     assert campaign.report is not None and campaign.report.why_regenerate is not None
     assert WHY in campaign.report.why_regenerate
+    again = off_loop(analyses_list, host, fixture.campaign.id, TOYHOST_SCOPE).analyses
+    assert again == [line], "read off what the first listing kept, it says the same"
 
 
 async def test_a_call_a_freeze_and_a_writer_case_over_a_shape_65_analysis_are_refused_saying_why() -> None:

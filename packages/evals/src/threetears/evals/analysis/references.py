@@ -402,9 +402,10 @@ def _dispersion(sem: float | None, ci_low: float | None, ci_high: float | None, 
         if n_cases is None:
             return "unestimable"
         if sem is not None:
-            # A standard error with no interval is a spend or a time on too few cases above zero: the spread is
-            # estimable and the interval that holds its level is not usable, which "unestimable" would misstate.
-            return f"{stats.SKEWED_INTERVAL_WITHHELD} ({n_cases} case{'' if n_cases == 1 else 's'})"
+            # A standard error with no interval is a spend or a time on too few cases above zero, or a measure every
+            # case of which read zero: the spread is estimable and the interval that holds its level is not usable,
+            # which "unestimable" would misstate.
+            return f"{stats.interval_withheld(sem)} ({n_cases} case{'' if n_cases == 1 else 's'})"
         return f"unestimable at {n_cases} case{'' if n_cases == 1 else 's'}"
     # A rate carries its interval and no standard error, and its interval is its spread: stated, never
     # reported as unestimable because the sem it does not have is absent.

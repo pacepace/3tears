@@ -281,6 +281,12 @@ _OVERALL_INTERVAL_BOTH_BASIS = (
     "because no case falls in two, at the cells' stated level"
 )
 
+#: What either basis adds where a cell states a standard error and no count of cases to read its multiplier at.
+_OVERALL_INTERVAL_APPROXIMATE = (
+    "; it is approximate, and may be too narrow: a cell states a standard error and no count of cases, so the "
+    "normal multiple stands in for that cell's own"
+)
+
 
 def _unspread_keys(report_input: ReportInput, _: tuple[str, ...] = ()) -> list[str]:
     """The measures and judged dimensions an overall interval may be derived for: an input with cells, and some arm's
@@ -334,7 +340,8 @@ def _overall_interval(report_input: ReportInput, values: tuple[str, ...], path: 
     else:
         of = _measure_reader_name(derived.of, report_input)
         basis = _OVERALL_INTERVAL_BOTH_BASIS if derived.weighted_too else _OVERALL_INTERVAL_BASIS
-        figure = _text(path, basis.format(of=of), "how the interval was built")
+        said = basis.format(of=of) + (_OVERALL_INTERVAL_APPROXIMATE if derived.approximate else "")
+        figure = _text(path, said, "how the interval was built")
     return replace(figure, derived=True)
 
 

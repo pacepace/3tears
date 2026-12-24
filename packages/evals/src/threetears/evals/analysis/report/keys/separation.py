@@ -23,6 +23,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _number,
     _refuse,
     _unstated,
+    at_each_look,
     on_lead_aspect,
 )
 from threetears.evals.analysis.report_input import Contrast, Criterion, ReportInput, Stat
@@ -564,6 +565,7 @@ class _Difference:
     :ivar high: Its high end.
     :ivar level: Its level, as a share; None where a contrast's interval states none.
     :ivar basis: Paired or independent, and from what, in words.
+    :ivar contrast: The contrast pairing the arms, whose looks its level is said over; None where none does.
     """
 
     difference: float
@@ -571,6 +573,18 @@ class _Difference:
     high: float
     level: float | None
     basis: str
+    contrast: Contrast | None = None
+
+    def stated(self, report_input: ReportInput, path: str) -> Figure:
+        """The interval's level as a key cites it, said of each look where the contrast's aspect was read more than
+        its plan allows (:func:`at_each_look`).
+
+        :raises UnstatedFigure: The input states none.
+        """
+        if self.level is None:
+            raise _unstated(path, "names the level of the contrast's interval, which the input does not state")
+        read = _level(path, self.level, "the interval's level")
+        return read if self.contrast is None else at_each_look(report_input, self.contrast.aspect, read)
 
 
 def _mean_difference(report_input: ReportInput, arm_id: str, other: str, key: str, where: str) -> float | None:
@@ -601,6 +615,7 @@ def _read_difference(report_input: ReportInput, arm_id: str, other: str, key: st
                 f"paired: the contrast of {contrast.arm} against the control on {key!r}, its own interval, "
                 f"{correction_words(report_input, contrast)}"
             ),
+            contrast=contrast,
         )
     first = _read_spread(report_input, arm_id, key, where)
     second = _read_spread(report_input, other, key, where)
@@ -632,13 +647,11 @@ def _compare_figure(report_input: ReportInput, values: tuple[str, ...], path: st
         read = _read_difference(report_input, arm_id, other, key, where)
     except NoSpread as none:
         raise _unstated(path, str(none)) from none
-    difference, low, high, level, basis = read.difference, read.low, read.high, read.level, read.basis
+    difference, low, high = read.difference, read.low, read.high
     if field == "basis":
-        return Figure(path=path, kind="text", value=basis)
+        return Figure(path=path, kind="text", value=read.basis)
     if field == "level":
-        if level is None:
-            raise _unstated(path, "names the level of the contrast's interval, which the input does not state")
-        return _level(path, level, "the interval's level")
+        return read.stated(report_input, path)
     if field == "interval":
         scale, unit = _scale_of(report_input, key)
         factor = 100.0 if scale == "share" else 1.0

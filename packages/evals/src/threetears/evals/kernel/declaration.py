@@ -1087,8 +1087,16 @@ class MembershipChange(EvalDocumentModel, CoreShapeModel):
         default=None,
         exclude_if=lambda stamp: stamp is None,
         description=(
-            "On a departure, when the run's first result was scored (ISO-8601). None on a join, and for a run that "
-            "held no result when it left."
+            "On a departure, when the run's first result was scored (ISO-8601). None on a join, and where the run held "
+            "no result (`empty`) or which came first is not known."
+        ),
+    )
+    empty: bool = Field(
+        default=False,
+        exclude_if=lambda empty: not empty,
+        description=(
+            "On a departure, whether the run was read when it left and held no result: it brought no evidence, so "
+            "neither its joining nor its leaving is a look. False where that is not known."
         ),
     )
     launch: str | None = Field(

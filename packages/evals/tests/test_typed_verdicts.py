@@ -120,10 +120,13 @@ class TestTheReportCarriesTypedVerdicts:
 
 
 class TestTheGate:
-    def test_the_default_fails_on_a_regression_a_breach_and_an_undecided_guardrail(self) -> None:
-        assert DEFAULT_FAIL_ON == ("regressed", "breached", "undecided-guardrail")
+    def test_the_default_fails_on_a_regression_or_strong_evidence_of_one_a_breach_and_an_undecided_guardrail(
+        self,
+    ) -> None:
+        assert DEFAULT_FAIL_ON == ("regressed", "strong-evidence-worse", "breached", "undecided-guardrail")
         for failing in (
             _verdict("contrast", "regressed"),
+            _verdict("contrast", "not_separated", reason="no_margin", strong_evidence_worse=True),
             _verdict("guardrail", "breached", reason="beyond_margin"),
             _verdict("guardrail", "undecided"),
         ):
@@ -152,6 +155,42 @@ class TestTheGate:
         verdicts = [_verdict("contrast", "not_separated", reason="no_margin")]
         assert gate_verdicts(verdicts, fail_on=["not-separated"]).outcome == "failed"
         assert gate_verdicts(verdicts, fail_on=["regressed"]).outcome == "undecided"
+
+    def test_strong_evidence_of_a_regression_stays_undecided_for_a_gate_that_fails_on_the_proof_alone(self) -> None:
+        verdicts = [_verdict("contrast", "not_separated", reason="no_margin", strong_evidence_worse=True)]
+        assert gate_verdicts(verdicts, fail_on=["regressed"]).outcome == "undecided"
+        assert gate_verdicts(verdicts, fail_on=["not-separated"]).outcome == "failed"
+
+    @pytest.mark.parametrize(
+        ("wrong", "exits"),
+        [
+            pytest.param({"v2": 6}, EXIT_GATE_FAILED, id="strong"),
+            pytest.param({"v2": 4}, EXIT_OK, id="moderate"),
+            pytest.param({"v2": 0}, EXIT_OK, id="a-tie"),
+            pytest.param({"v2": 6, "v3": 0}, EXIT_GATE_FAILED, id="strong-on-one-arm-of-two"),
+        ],
+    )
+    async def test_the_exit_code_agrees_with_the_advice_the_print_opens_on(
+        self, wrong: dict[str, int], exits: int
+    ) -> None:
+        """A build is not green under "keep v1" and strong evidence that v2 is worse, though the proof is not in: the
+        gate read the proof alone and passed it. Advice to keep on weaker evidence, a tie's among it, fails nothing."""
+        arms = {name: _answers(count) for name, count in {"v1": 0, **wrong}.items()}
+        result = await Eval(CASES[:20], arms, [correct], k=1, name="shipping", question="Is v2 better than v1?").run(
+            store=":memory:"
+        )
+
+        assert {verdict.outcome for verdict in result.report.verdicts} == {"not_separated"}, "nothing is proven"
+        printed = result.render()
+        assert printed.splitlines()[0].startswith("shipping: Advice: keep v1.")
+        assert result.exit_code() == exits
+        why = result.why_failed()
+        if exits == EXIT_GATE_FAILED:
+            assert "that v2 is worse is strong (24)" in printed
+            assert why is not None and why.endswith("The gate failed on it.")
+            assert "with strong evidence that it is worse" in result.gate().render()
+        else:
+            assert why is None
 
     def test_every_bar_outcome_short_of_a_decision_counts_as_an_undecided_bar(self) -> None:
         for outcome in ("undecided", "no_interval", "no_data"):

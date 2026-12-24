@@ -207,13 +207,17 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
+| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong (10 or more) |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
-The default is `--fail-on regressed,breached,undecided-guardrail`: a regression and a breach must not ship, and a
-guardrail not shown held is not known to be safe. A verdict left undecided that `--fail-on` does not name exits
+The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
+not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
+known to be safe. Advice to keep the control on weaker evidence never fails a build. In simulation, strong evidence
+fails about one build in a hundred when the two versions are identical (8 to 100 cases), and it can never do so more
+than one time in ten for each candidate. To fail on the proof alone, leave `strong-evidence-worse` out of `--fail-on`. A verdict left undecided that `--fail-on` does not name exits
 `0`, and the gate prints it as undecided, never as passed. To require every arm be shown improved or equivalent,
 add `not-separated,untested`. `--reading` gates only the readings it names. A campaign with no verdict at all
 (no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same.
@@ -493,19 +497,23 @@ ones it accepts. `read_only_tools(prefix)` mounts a tool an agent can only read 
 least one of its `aspects`, or `exploratory: true` — exactly one; neither is refused naming both, and both are
 refused as a contradiction. `exploratory` is checked, never stored: a campaign is exploratory exactly while none of
 its aspects declares a design. A declared campaign also takes its one `question`, its `campaign_arms` (`{label,
-role, from_run_ids}`, the control first), each aspect's `margin`, and its `floors` (`{aspect, clause}`); an
+role}` with `coordinates` or `from_run_ids`, the control first), each aspect's `margin`, and its `floors` (`{aspect, clause}`); an
 exploratory one takes none of them.
 
 **Everything a campaign needs is an action:**
 
-1. `campaign_create` with the question and each aspect's template, margin and design, before any run (arms are
-   named from runs, so none yet: each variant the runs bring is read as a candidate); `campaign_update` may still
-   amend the `question`, `aspects` and `floors` while no aspect holds a run;
-2. `run_launch` the arms, then `campaign_runs_add` each run to its aspect (by its template, or the `aspect` you
-   name; `campaign_runs_remove` takes one out, and its results stay);
-3. `campaign_update` with `control_from_run_id`, naming the member run whose variant is the control. Once a run has
-   joined, the control is named once and never re-pointed, and a control named after an aspect's first result is
-   named on that aspect's pages as set after its readings were visible.
+1. `campaign_create`, before any run, with the question, each aspect's template, margin and design, and the
+   `campaign_arms`, each by its `coordinates` (one level of every declared axis: `{"label": "today", "role":
+   "control", "coordinates": {"model": "model-a"}}`); `campaign_update` may still amend the question, aspects, arms
+   and floors while no aspect holds a run;
+2. `run_launch` the arms;
+3. `campaign_runs_add` each run to its aspect (by its template, or the `aspect` you name; `campaign_runs_remove`
+   takes one out, and its results stay). Each run joins the arm at its levels, and the arm's first run fixes its
+   stack ([the flow, worked through](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects)).
+
+A campaign that declared no control can still name one from a member run (`campaign_update` with
+`control_from_run_id`), once; named after an aspect's first result, it is reported as set after its readings were
+visible.
 
 To ask again after the runs, `campaign_create` with `aspects_from` adopts the aspects it keeps, each with its times,
 so it reads as the campaign declared before the runs did; what it adds (`margins` for an adopted aspect, a floor, an

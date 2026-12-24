@@ -59,7 +59,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     TANGLED_ALONE,
     TANGLED_NOWHERE,
 )
-from threetears.evals.analysis.report.keys.names import NamedKind
+from threetears.evals.analysis.report.keys.names import NamedKind, arms_shown
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import LateCriterion, ReportInput
@@ -257,13 +257,15 @@ def _late_label(caveat_ids: Sequence[str], report_input: ReportInput, look: Page
 def _unreported_name(observation: str, report_input: ReportInput) -> str:
     """An unreported observation as its label names it, whole: a measure somebody declared by its reader name and why no
     arm is compared on it, else the measure's name in words, then its reason in
-    parentheses as written, where it has one (``grounded share (a judge-graded host measure: ...; dropped, not
-    pooled)``). The reason is free text that may hold a colon, so nothing after the name is cut or reworded, and two
-    measures dropped for one reason keep two labels."""
+    parentheses, where it has one (``grounded share (a judge-graded host measure: ...; dropped, not pooled)``), or the
+    whole sentence where the observation is one the input's builder wrote about an arm. The reason is free text that may
+    hold a colon, so nothing after the name is cut, and two measures dropped for one reason keep two labels; an arm it
+    names is named as the page names it (:func:`~threetears.evals.analysis.report.keys.names.arms_shown`)."""
     held = next((one for one in report_input.caveats.not_compared if one.measure == observed_name(observation)), None)
     if held is not None:
-        return f"{held.name} ({held.why})"
-    name, opened, reason = observation.partition(" (")
+        return f"{held.name} ({arms_shown(held.why, report_input)})"
+    # Named before it is cut at its first parenthesis: an arm's id may hold one.
+    name, opened, reason = arms_shown(observation, report_input).partition(" (")
     return f"{humanize('dimension', name)}{opened}{reason}"
 
 

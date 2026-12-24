@@ -145,6 +145,30 @@ def test_a_t_interval_scales_as_one_over_root_n_over_independent_cases() -> None
         cases_to_clear(29.8, 0, 10.0)
 
 
+def test_a_room_that_is_a_sliver_of_the_half_width_reads_past_the_cap_never_an_overflow() -> None:
+    """#1671: the count is ``n · (half_width / room)²``, and past a ratio of about 1e154 its square raised a bare
+    ``OverflowError``. No count past the cap is a plan, so every one reads ``cap + 1``, as the bounded search does."""
+    cap = stats.PROJECTION_CASE_CAP
+    assert cases_to_clear(1.0, 12, 1e-200) == cap + 1
+    assert cases_to_clear(1e300, 1, 1e-300) == cap + 1  # the ratio itself is infinite
+    assert cases_to_clear(1.0, 100, 0.0999) == cap + 1  # 10,021 cases: past the cap with no overflow near
+    assert cases_to_clear(1.0, 100, 0.1) == cap  # the cap itself is still a count
+    assert cases_to_clear(1.0, 12, 1e-200, cap=500) == 501
+    assert cases_to_clear(0.0, 12, 1e-300) == 1  # an interval of no width is within any room
+    with pytest.raises(ValueError, match="numbers"):
+        cases_to_clear(float("nan"), 12, 1.0)
+
+
+def test_a_cost_floor_a_sliver_from_cleared_says_more_than_the_cap() -> None:
+    """The one caller: a cost floor whose candidate is observed cheaper by next to nothing. As observed it needs more
+    cases than any run holds, and the cell says so in the words every count past the cap is said in."""
+    projection = project_sample(half_width=0.02, cases=12, margin=0.0, observed=-1e-170)
+    assert projection.if_none == CasesNeeded("never")
+    assert projection.if_observed == CasesNeeded("beyond", stats.PROJECTION_CASE_CAP)
+    said = projected_cell(projection, projection.if_observed, forms=PageForms.off_page())
+    assert said == f"more than {format_number(stats.PROJECTION_CASE_CAP)} cases"
+
+
 def test_the_bounded_projection_is_the_fewest_cases_whose_interval_clears() -> None:
     """With no true difference the interval may reach the whole 10-point margin below its estimate; as observed, the
     margin less the 2.78-point drop. The count is the fewest repeated cases at which it does: searched no further than

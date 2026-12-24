@@ -85,13 +85,13 @@ Bars warn by default. Where the question makes a bar the condition, read it as a
 
 Depth is how many times each arm ran each case. **pass^k**, the chance that all k repeats pass, compares arms only at their common depth.
 
-What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `checks`, `guardrails`, `no_criterion`), and `aspects.<aspect>.description` says in a sentence. Cite it in `method`; never describe the rule from memory.
+What a pass is, each aspect's row in `campaign_overview` states (`pass_rule`, `checks`, `guardrails`, `no_criterion`). Read it to know what a rate counts. Code prints it for every aspect at the head of Method, so write no `method` term for it. A claim that turns on one part of the rule names that part, as the row states it and never from memory.
 
 ## Judges and calibration
 
 A judged figure is only as good as the judge. Read each judged dimension's `judge` figures in the overview (`judged.<dimension>.tier`, `.calibration`, `.calibration_ratings`, `.agreement`).
 
-- An **uncalibrated** judge is a caveat on every judged finding: no person has checked its scoring. It bears on the call only where the deciding finding is judged.
+- An **uncalibrated** judge is a caveat on every judged finding: no person's check of its scoring is on record. It bears on the call only where the deciding finding is judged.
 - **Relative** comparisons on one judge are sturdier than **absolute** claims: "lower than the control on the same cases" survives a biased judge better than "holds character 85% of the time".
 - Where labels come from humans, human agreement is the ceiling: errors where annotators also disagree are partly label noise.
 - No tool sizes the human ratings that would calibrate a judge: log a `capability_gap` and say it in words.

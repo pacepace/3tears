@@ -1101,6 +1101,8 @@ STABLE: frozenset[str] = frozenset(
         "threetears.evals.analysis.assemble_context_bundle",
         "threetears.evals.analysis.campaign_report",
         "threetears.evals.analysis.create_campaign",
+        # A campaign declared before its runs takes each as it is launched.
+        "threetears.evals.analysis.add_runs_to_campaign",
         # The campaign's page and the code-only readings it opens with, which a host serves and reads back.
         "threetears.evals.analysis.CampaignReport",
         "threetears.evals.analysis.CampaignReadings",

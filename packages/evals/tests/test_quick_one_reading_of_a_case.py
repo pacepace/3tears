@@ -137,7 +137,9 @@ async def test_past_the_bundle_cap_a_case_keeps_its_place_in_the_list() -> None:
     # The bundle holds 500 of the 600 trials, the lost and failed ones among them: the cases at places 190 and 195
     # are held with fewer than 190 cases before them, and are called by their place in the list all the same.
     assert result.page.aspects[0].report.bundle.trials_omitted == 100
-    assert lines[0].endswith("Not graded: case 190 (`the grader raises_on_190 raised ValueError: no`).")
+    assert lines[0].endswith(
+        "Not graded: case 190 (`the grader raises_on_190 raised ValueError: no`). Cases that failed a trial: case 195."
+    )
     assert "  error: case 190: the grader raises_on_190 raised ValueError: no" in lines
     assert [line.split(":")[0] for line in lines if line.startswith("  case 195 (")] == [
         f"  case 195 (repeat {repeat})" for repeat in (1, 2, 3)
@@ -171,7 +173,7 @@ def _host_page(
     """A host-shaped campaign: production runs :data:`HOST_CASES` and loses ``invoice-12`` to its test setup;
     candidate, launched a day later, runs ``candidate_cases`` and fails every one but ``invoice-7``. Its campaign page
     and its aspect's page, as markdown, and the bundle; with ``strip_places``, over the bundle as one frozen before a
-    case's place was carried."""
+    case's place was carried, its trials in the order of the numbers their cases' ids end in."""
     template = make_template(id="tpl-1", goal_state_checks=[HOST_CHECK], created_at=HOST_STAMP, updated_at=HOST_STAMP)
     arms = [
         CampaignArm(
@@ -227,8 +229,9 @@ def _host_page(
         campaign, storage=_BillingStrata(runs, results, templates=[template]), profile=toyhost_profile()
     )
     if strip_places:
+        by_id = sorted(bundle.trials, key=lambda trial: int(trial.case_id.rsplit("-", 1)[1]))
         bundle = bundle.model_copy(
-            update={"trials": [trial.model_copy(update={"case_place": None}) for trial in bundle.trials]}
+            update={"trials": [trial.model_copy(update={"case_place": None}) for trial in by_id]}
         )
     readings = campaign_readings(campaign, {"Invoices": bundle}, arms=arms)
     report = build_code_only_report(
@@ -263,14 +266,14 @@ def test_a_host_case_is_numbered_by_its_stored_place_never_by_its_id() -> None:
         ("case 3", "no usable trial"),
         ("case 2", "—"),
     ]
-    # The trials that went wrong, then the passed ones, each by its case's place.
+    # The trials that went wrong, then the passed ones, each numbered and listed by its case's place (#1243).
     assert _named_rows(campaign_page, "Trials") == [
-        ("T4", "case 3"),
-        ("T6", "case 1"),
-        ("T3", "case 3"),
-        ("T1", "case 2"),
-        ("T2", "case 2"),
-        ("T5", "case 1"),
+        ("T2", "case 1"),
+        ("T6", "case 3"),
+        ("T5", "case 3"),
+        ("T1", "case 1"),
+        ("T3", "case 2"),
+        ("T4", "case 2"),
     ]
     assert not re.search(r"case (2024|2025|7|8|12|13)\b", campaign_page + aspect_page)
     assert HELD_PLACES not in campaign_page, "the places are the runs' own, so nothing says otherwise"
@@ -318,12 +321,12 @@ def test_where_the_runs_held_different_lists_a_case_is_numbered_in_launch_order_
         ("case 2", "—"),
     ]
     assert _named_rows(campaign_page, "Trials") == [
+        ("T5", "case 3"),
+        ("T6", "case 4"),
         ("T4", "case 3"),
-        ("T5", "case 4"),
-        ("T3", "case 3"),
-        ("T1", "case 2"),
+        ("T1", "case 1"),
         ("T2", "case 2"),
-        ("T6", "case 1"),
+        ("T3", "case 2"),
     ]
     # Said once where the cases are listed, on the campaign page and on the aspect's own.
     assert campaign_page.count(LAUNCH_ORDER) == 1

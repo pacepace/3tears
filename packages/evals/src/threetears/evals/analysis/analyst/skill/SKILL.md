@@ -31,7 +31,7 @@ Read with this file: `principles.md`, `stories.md`, `charts.md`, `statistics.md`
 | `explore` | Controls for business choices (a margin, a floor, a price per point), what each binds, and in words where the outcome flips, or that it can't. |
 | `omitted` | Each substantial thing you saw and left out, with a one-line reason. The editor checks these. |
 | `next` | Each step names an experiment or a declaration, and `settles` says what its result would decide. |
-| `method` | Term and definition pairs: cases and repeats, what pass means, how the luck figure and the intervals were computed and corrected, the judge, the cost basis and who served each arm, what wasn't compared, the source. |
+| `method` | Term and definition pairs: cases and repeats, how the luck figure and the intervals were computed and corrected, the judge, the cost basis and who served each arm, what wasn't compared, the source. Code opens Method with what a pass is, so no term says it. |
 
 A block's `query` uses the tools' query language, so the renderer resolves it from the data and a block can never show a figure that doesn't exist.
 

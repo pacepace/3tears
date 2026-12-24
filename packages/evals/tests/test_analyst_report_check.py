@@ -577,8 +577,14 @@ def _served(tool: MountedTool) -> list[str]:
 #: and when a cancel was asked (``refusals``, ``cancel_requested_at``, in what each action returning one lists; #1633,
 #: #1274); and when the input schema came to say ``control_from_run_id`` accepts null (#1256). Diffed against the text
 #: served before: nothing else moved.
+#: The evals tool moved again when analyses_list, insights_list and claim_reads_list came to page (#1171): each help page
+#: gains ``cursor`` and ``limit``, a paging line and ``next`` in what it returns; and when analyses_undescribable's
+#: detail stopped saying it reads each analysis's variant index on every call (#1385). Diffed against the text served
+#: before: nothing else moved.
+#: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
+#: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
 #: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
-_EVALS_BYTES = "9fcc5da2d8b0ef70116d61ba6369621e7e269ffaeadea6f6c0c2760b210e5911"
+_EVALS_BYTES = "93d1a065848d9bbecb5c8653017161abd47520f3176745a276bebcf4cf1d7f1d"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -607,7 +613,7 @@ _EVALS_BYTES = "9fcc5da2d8b0ef70116d61ba6369621e7e269ffaeadea6f6c0c2760b210e5911
 #: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
 #: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
 #: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
-_EDITOR_BYTES = "921b9ee32eb2d9a5501faa992a3c37e58262f7c2943f1e35dbe6659dee81dfed"
+_EDITOR_BYTES = "15588cefaf84723713a28229b68f921d02955414312e83f03174a72f72f07126"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -638,7 +644,7 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
 #: (see _EDITOR_BYTES), and again for money's one rule (see there too).
-_ANALYST_BYTES = "419e7bbbf4dab64338f24010c4d8eb9c7f74140e2bfada0d9090a7ca032a5aef"
+_ANALYST_BYTES = "2267013ccfb48162143bf8203b537883740f0b6190fe5762ac46d57414a6d0e9"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

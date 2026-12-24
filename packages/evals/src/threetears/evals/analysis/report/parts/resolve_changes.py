@@ -145,6 +145,7 @@ from threetears.evals.analysis.report.parts.words import (
     STRICT_READ_ON,
     LUCK_WITHHELD_NOTE,
     NO_RANGE_NOTE,
+    GRADED_COUNT_TEMPLATE,
     TRIALS_COUNT_TEMPLATE,
     UNCORRECTED_NOTE,
     ZERO_FIRST_LEVELS,
@@ -155,7 +156,15 @@ from threetears.evals.analysis.report.parts.words import (
     change_words,
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_TAGS, LUCK_UNKNOWN, luck_band, luck_beside, luck_said, likely_range_level
+from threetears.evals.analysis.report.luck_words import (
+    LIKELY_RANGE,
+    LUCK_TAGS,
+    LUCK_UNKNOWN,
+    luck_band,
+    luck_beside,
+    luck_said,
+    likely_range_level,
+)
 from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report.keys.luck import (
@@ -518,7 +527,8 @@ def _level_quantity(context: ChartContext, key: str, keys: Sequence[str]) -> Qua
 
 def _passes(context: ChartContext, aspect: str | None) -> tuple[str | None, str]:
     """The base arm's pass rate on an aspect (the lead's where None) as its scoreboard counts it, its passes over its
-    usable trials beside it: what a reading or a pass-rate contrast is compared with."""
+    usable trials beside it, and how many it ran that nothing graded where there are some: what a reading or a pass-rate
+    contrast is compared with."""
     control = context.base
     try:
         board = aspect_board(context.report_input, aspect)
@@ -528,13 +538,16 @@ def _passes(context: ChartContext, aspect: str | None) -> tuple[str | None, str]
     row = board.get(control.id) if control is not None else None
     if row is None or row.passed is None or not row.usable:
         return None, ""
+    ungraded = max((row.ran or 0) - row.usable, 0)
     # The control's pass rate, its passes and trials counts of no measure.
     forms, rate = context.forms, TRIAL_PASS_NAME
     drawn = forms.chart_quantity("share", measure=rate, kind="trial")
     return (
         forms.chart_note(row.passed / row.usable * drawn.factor, drawn, measure=rate, kind="trial").text,
-        TRIALS_COUNT_TEMPLATE.format(
-            passed=context.forms.count_alone(row.passed).text, trials=context.forms.count_alone(row.usable).text
+        (GRADED_COUNT_TEMPLATE if ungraded else TRIALS_COUNT_TEMPLATE).format(
+            passed=forms.count_alone(row.passed).text,
+            trials=forms.count_alone(row.usable).text,
+            ungraded=forms.count_alone(ungraded).text,
         ),
     )
 
@@ -1320,7 +1333,11 @@ def setting_value(context: ChartContext, setting: str, arm: str) -> str | None:
     report_input = context.report_input
     control = next((held for held in report_input.arms if held.role == "control"), None)
     stated = next(
-        (held for held in (*(one for one in report_input.arms if one.id == arm), control) if held and setting in held.settings),
+        (
+            held
+            for held in (*(one for one in report_input.arms if one.id == arm), control)
+            if held and setting in held.settings
+        ),
         None,
     )
     value = stated.settings[setting] if stated is not None else None

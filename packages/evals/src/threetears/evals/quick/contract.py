@@ -69,7 +69,7 @@ from threetears.evals.quick.one_call import (
     refuse_an_unusable_cap,
     refuse_an_unusable_time_limit,
 )
-from threetears.evals.quick.claims import Claims, unchecked_truth
+from threetears.evals.quick.claims import Claims
 from threetears.evals.quick.continuation import (
     MEMORY_WHERE,
     design_facts,
@@ -77,6 +77,7 @@ from threetears.evals.quick.continuation import (
     new_comparison_sentence,
     same_margin,
 )
+from threetears.evals.quick.ran import asked_of
 from threetears.evals.quick.result import (
     CREATED_BY,
     Result,
@@ -87,8 +88,9 @@ from threetears.evals.quick.result import (
     read_blind,
     refuse_an_unusable_margin,
     refuse_an_unusable_undo,
-    with_judge_examples,
-    with_said,
+    with_changed_since,
+    with_judge_checks,
+    with_prompts,
 )
 from threetears.evals.quick.signatures import CannotTell, signature_as_called
 from threetears.evals.quick.tools import RECORD_ENV
@@ -399,7 +401,8 @@ class Eval:
         :param margin: How far a candidate's pass rate may fall below the control's before it is shown worse, in the
             measure's units as ``grader(margin=)``'s are (``0.05`` is 5 points): the author's own, which makes the
             question a non-inferiority one, its pass rate reading no worse than the margin, shown worse or neither.
-            Needs ``question``; ``None`` declares none, and the package never assumes one.
+            The advice reads it on the first grader's own scale: on a score from 1 to 5, ``0.05`` is 5% of that scale,
+            0.2 of a point. Needs ``question``; ``None`` declares none, and the package never assumes one.
         :param undo: How hard switching to a candidate would be to undo, declared with the question before anything
             runs. The first line advises what to do on the first grader's reading, beside what is proven (the glossary's "advice"): ``"easy"`` (the default: a prompt, a model, a config a revert undoes) switches at
             moderate evidence, ``"hard"`` (a migration, a published claim) at strong.
@@ -777,7 +780,7 @@ class Eval:
             result = filed()
             closed, _loose = read_blind(judge, host, keyed, control, scope_id, self.name, runs=runs_of)
             drawn.extend([closed.read.id] if closed is not None else [])
-            said_result = with_judge_examples(
+            said_result = with_judge_checks(
                 replace(
                     result,
                     store=where,
@@ -788,10 +791,12 @@ class Eval:
                 ),
                 examples,
             )
-            claims = self.plan.claims
-            if claims is not None and not claims.checks_truth:
-                # Nothing decided a claim's truth, so its false claims read 0 whatever the answers say: said beside them.
-                said_result = with_said(said_result, unchecked_truth(claims.name), anchor="claims-unchecked")
+            asked = {
+                name: sent for name, given in zip(keyed, self.arms.values(), strict=True) if (sent := asked_of(given))
+            }
+            said_result = with_prompts(said_result, asked)
+            if launched.changed_since is not None:
+                said_result = with_changed_since(said_result, launched.changed_since)
             return said_result
 
         # Filing the campaign and reading its report and labels are store reads and writes, so they run off the loop.

@@ -523,7 +523,7 @@ def _launched(fixture: OpsFixture, campaign_id: str) -> EvalCampaign:
     for run_id, run in corpus.items():
         assert run is not None
         host.storage.save_eval_run(run.model_copy(update={"id": fresh[run_id], "created_at": utc_now_iso()}))
-    add_runs_to_campaign(host.storage, campaign_id, scope, list(fresh.values()))
+    add_runs_to_campaign(host.storage, campaign_id, scope, list(fresh.values()), profile=host.profile)
     controlled = set_campaign_control(
         host.storage, campaign_id, scope, next(iter(fresh.values())), set_by="op", profile=host.profile
     )

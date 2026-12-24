@@ -144,7 +144,7 @@ def test_two_processes_each_recording_an_arm_s_disposition_keep_both(
 
 
 def _adds_a_run(storage: EvalStorage) -> None:
-    add_runs_to_campaign(storage, CAMPAIGN, SCOPE, ["run-2"])
+    add_runs_to_campaign(storage, CAMPAIGN, SCOPE, ["run-2"], profile=toyhost_profile())
     assert _stored(storage).run_ids == ["run-1", "run-2"]
     assert [change.run_id for change in _stored(storage).aspects[0].membership] == ["run-2"], "joined once"
 
@@ -277,7 +277,9 @@ def test_a_question_reworded_as_the_other_process_adds_the_first_run_is_refused(
     mine, theirs = _two_processes(run_ids=())
     asked = minimal_aspect_design(merit_axes=[])
     mine.save_campaign(make_aspect_campaign(id=CAMPAIGN, scope_id=SCOPE, question="Is it better?", design=asked))
-    _beaten_to_it(monkeypatch, mine, lambda: add_runs_to_campaign(theirs, CAMPAIGN, SCOPE, ["run-1"]))
+    _beaten_to_it(
+        monkeypatch, mine, lambda: add_runs_to_campaign(theirs, CAMPAIGN, SCOPE, ["run-1"], profile=toyhost_profile())
+    )
 
     with pytest.raises(ConflictError, match="what it declared is frozen"):
         _update(mine, CAMPAIGN, SCOPE, question="Is it cheaper?")

@@ -40,7 +40,8 @@ some is a pass/fail rate with a count, is completed at the level of the interval
 (:func:`~threetears.evals.analysis.report.parts.charting.computed_interval`). A
 diverging chart over judged figures or strata whose figures carry a standard error and no interval is drawn at the
 descriptive level, "95% uncorrected" (:data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`): a bar is separated
-from zero where its change exceeds 1.96 times the two arms' standard errors combined (GENERATOR §5.2).
+from zero where its change exceeds the two arms' half-widths combined, each its standard error times the t multiplier
+at its cases (GENERATOR §5.2; :func:`~threetears.evals.analysis.report.parts.charting.spread`).
 
 **A chart's axis** is computed only where code holds a rule: a forest of readings spans every interval it draws, zero
 and the margin line, one point beyond each end. Every other chart leaves its domain empty, which lets the renderer fit
@@ -613,8 +614,9 @@ def _computed_level(
 
 def _descriptive_level(chart: PlannedChart, report_input: ReportInput, forms: PageForms) -> str:
     """The descriptive level a diverging chart over judged figures or strata is drawn at where its figures carry a
-    standard error and no interval: a bar is separated from zero when its change exceeds the interval level's normal
-    multiple of the two arms' standard errors combined (GENERATOR §5.2: descriptive, uncorrected); empty otherwise."""
+    standard error and no interval: a bar is separated from zero when its change exceeds the two arms' half-widths
+    combined, each its standard error times the t multiplier at its cases (GENERATOR §5.2: descriptive, uncorrected);
+    empty otherwise."""
     if chart.kind != "diverging_bars" or chart.query.source not in _DESCRIPTIVE_SOURCES:
         return ""
     stats = _selected_stats(chart, report_input)

@@ -481,15 +481,15 @@ def test_the_planning_block_a_launch_estimate_carries_is_unchanged(name: str) ->
 
 def test_the_scaled_page_states_how_many_trials_it_lists_of_how_many_ran(pinned_clock: None) -> None:
     """The bundle's trials are a bounded sample (at most ``MAX_TRIALS``, failed and lost first): the page says how many
-    more ran than it lists, so a reader never takes the listed trials for the whole campaign."""
+    ran, how many it lists and how they were chosen, so a reader never takes the listed trials for the whole campaign."""
     read = subject("scaled")
     bundle = assemble_campaign_bundle(read.host, read.campaign_id, read.scope_id)
     (aspect,) = bundle.aspects
     assert aspect.trials_omitted > 0, "the scaled campaign must run past the trial cap for this to test anything"
     body = report_read(read.host, read.campaign_id, read.scope_id, format="markdown").body
 
+    assert f"This page lists {spell_count(len(aspect.trials))} of them, kept in this order: " in body
     # Each count reads grouped by thousands, as every count in the package's prose does.
-    assert f"{spell_count(aspect.trials_omitted)} more trials count on the scoreboard and are not listed here" in body
     ran = sum(board.ran for board in aspect.scoreboard)
     assert ran >= 1000, "the scaled campaign must run a thousand trials for the grouping to show"
     assert f"{spell_count(ran)} trials ran. Of them " in body and f" {ran} trials ran" not in body
