@@ -17,9 +17,9 @@ Read a comparison's page from the top and stop when you can decide:
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | Under 1% is clear, 1 to 10% is likely. |
 | `no clear difference` | Luck alone could do this. It never means the two are the same. | To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
 | `proof pending` | The stricter test has not decided yet. | Wait for it only where switching back is hard. |
-| `By stratum` | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
-| `To settle` | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
-| `Not tested` | What this run cannot speak to. | Say it when you pass the result on. |
+| `By stratum`, under Evidence | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
+| `To settle`, where you set a margin | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
+| `Not tested`, under Evidence | What this run cannot speak to. | Say it when you pass the result on. |
 
 [Rung 3a](ladder.md#rung-3a-two-prompts-compared) reads one page through. The rest of this page is each part in full.
 

@@ -256,7 +256,7 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
   error: case c02: the candidate raised ValidationError: 1 validation error for Invoice Invalid JSON: expected `:` at line 1 column 7 ...
 ```
 
-and the row its page opens on, then two rows from further down:
+and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
 | compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
@@ -278,7 +278,7 @@ and the row its page opens on, then two rows from further down:
 One v2 reply was broken JSON. It counts against v2, as it would against you in production.
 
 **The lesson: ask about what matters, then look at where the answer came from.** The last two rows split the result by
-kind of invoice (all, clean, multi-currency, noisy scan). The whole gain is on noisy scans, 43% to 97%: the line in V2
+kind of invoice: all of them, clean, multi-currency, noisy scan. The whole gain is on noisy scans, 43% to 97%: the line in V2
 about reading O as 0. If your customers never send scans, v2 buys you nothing, and it costs more.
 [Reading reports](reading-reports.md#reading-a-comparison) explains every line.
 

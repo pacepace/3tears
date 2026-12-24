@@ -3,7 +3,9 @@
 **For** anyone about to spend on a campaign, choose its arms, k and a case count, pick a judge, or decide whether to
 believe a surprising result. **Answers:** which design answers which question and what it cannot answer; how to
 declare a campaign, its question, arms, aspects and floors; how cases and repeats trade off; which read gives the answer; which levers
-are worth sweeping; and which practices keep an eval's numbers honest, with what went wrong without them. Arm, lever, variant, k and campaign are as
+are worth sweeping; and which practices keep an eval's numbers honest, with what went wrong without them. New to this? Do
+[the ladder](ladder.md) first, and size a comparison from
+[this table](building-an-inventory.md#how-many-cases). Arm, lever, variant, k and campaign are as
 [Concepts](concepts.md) defines them.
 
 The second half is practice notes from building the engine against one production host between May and October
@@ -58,7 +60,7 @@ matters more than either lever. Each `against` is its own Holm family. The bundl
 (`bundle.coverage`) lists in `confounded_by` every other lever that varied across its runs. While that list
 is non-empty, the row is a comparison averaged over the other levers, not a controlled one.
 [`examples/3-invoices/grid.py`](../examples/3-invoices/grid.py) names the arms of a grid, prompt by reasoning
-effort, and reads the prompt's effect at high effort with `against`.
+effort, and reads what high effort adds to the better prompt with `against`.
 
 **The winner of a grid needs a test against the runner-up.** The contrasts test every combination against the
 control, never against each other. To test the leader against the rest, `await comparison.against(leader)`. You
