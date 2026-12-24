@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
-from langchain_core.messages import ToolMessage
+from langchain_core.messages import AIMessage, ToolMessage
 
 from threetears.agent.tools.executor import ToolExecutor
 
@@ -43,6 +43,21 @@ async def test_invoke_text_response() -> None:
     assert result.rounds_used == 1
     assert result.tool_calls_made == []
     assert result.error is None
+
+
+async def test_a_thinking_models_answer_is_its_text_blocks_only() -> None:
+    """a model that thinks first answers with a list of blocks: the output is the text, not the thinking."""
+    reply = AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "add them up", "signature": "abc"},
+            {"type": "text", "text": "The sum is "},
+            {"type": "text", "text": "4."},
+        ]
+    )
+    model = AsyncMock()
+    model.ainvoke = AsyncMock(return_value=reply)
+    result = await ToolExecutor(max_rounds=3).invoke_with_tools(model, [], [])
+    assert result.output == "The sum is 4."
 
 
 async def test_invoke_with_tool_calls() -> None:

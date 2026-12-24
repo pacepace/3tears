@@ -66,6 +66,26 @@ class TestContextEnrichmentNode:
         assert "Found 1 items" in result["messages"][0].content
 
     @pytest.mark.asyncio
+    async def test_a_message_of_parts_is_searched_by_its_text(self) -> None:
+        """a message whose content is a list of blocks is searched by its text, not by the list's repr."""
+        searched: list[str] = []
+
+        async def searcher(text: str) -> list[dict[str, str]]:
+            searched.append(text)
+            return [{"title": "XSS"}]
+
+        node = create_context_enrichment_node(
+            entity_searcher=searcher,
+            entity_formatter=lambda e: f"Found {len(e)} items",
+            keywords=frozenset({"vulnerability"}),
+        )
+        image = {"type": "image_url", "image_url": {"url": "https://example.test/a.png"}}
+        message = HumanMessage(content=[{"type": "text", "text": "any vulnerability here"}, image])
+        result = await node({"messages": [message]})
+        assert searched == ["any vulnerability here"]
+        assert len(result["messages"]) == 1
+
+    @pytest.mark.asyncio
     async def test_skips_when_no_entities(self) -> None:
         """Returns empty messages when searcher finds nothing."""
 

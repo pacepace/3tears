@@ -6,6 +6,24 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### agent-memory, agent-tools, langgraph: a thinking model's reply is read by its text blocks
+
+**Fixed:** a model that thinks before it answers replies with `content` as a list of blocks (a `thinking` block,
+then `text`). Memory extraction's worthiness, extraction and resolution calls and Dream consolidation called `str()`
+on that list and parsed the repr as JSON, so the parse failed and the turn's memories, or the cluster's gist, were
+lost (pacepace/3tears#1637). `ToolRouter.route` raised `AttributeError` on such a reply, and `ToolExecutor`'s output
+was the list's repr. Every one now reads the reply through one function, `threetears.langgraph.message_text`, which
+joins a message's `text` blocks and drops every other block, the way `BaseMessage.text` does. A plain string reply
+reads as before. A reply with no text block is a failed model call: `MemoryExtractor.check_worthiness`,
+`extract_candidates` and `resolve_actions` raise `ExtractionModelFailedError` ("the worthiness model's reply held no
+text"), so the turn answers `FAILED`, never "not worth remembering", and Dream logs and skips the cluster.
+`create_context_enrichment_node` searches a message of parts by its text. `ToolExecutor`'s output joins several text
+blocks with nothing between them, as `BaseMessage.text` does, where it put a newline between them.
+
+New: `threetears.langgraph.message_text`.
+
+**Consumers:** nothing to change.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

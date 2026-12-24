@@ -10,6 +10,7 @@ through.
 from __future__ import annotations
 
 from langchain_core.embeddings import Embeddings
+from langchain_core.messages import AIMessage
 import asyncio
 import json
 import logging
@@ -2000,3 +2001,116 @@ class TestATurnThatStoresNothingGivesTheCooldownBack:
         ext = _make_extractor(permissive_memory_authorizer, nats_client=nats, factory=factory, config=config)
         assert (await _extract_turn(ext, conversation_id)).outcome is ExtractionOutcome.FAILED
         assert await other.check_rate_limit(conversation_id) == (False, 30), "a release removed another turn's key"
+
+
+def _thinking(answer: str) -> AIMessage:
+    """a thinking model's reply: a thinking block, then the answer in a text block."""
+    return AIMessage(
+        content=[
+            {"type": "thinking", "thinking": "the user named a city", "signature": "abc"},
+            {"type": "text", "text": answer},
+        ]
+    )
+
+
+#: a thinking model that answered nothing: its only block is its thinking
+_THOUGHT_ONLY = AIMessage(content=[{"type": "thinking", "thinking": "hmm", "signature": "abc"}])
+
+
+class _ReplyChatModel:
+    """answers every call with one fixed ``AIMessage``."""
+
+    def __init__(self, reply: AIMessage) -> None:
+        self._reply = reply
+
+    async def ainvoke(self, messages: list[Any], **kwargs: Any) -> AIMessage:
+        _ = messages, kwargs
+        return self._reply
+
+
+class _ReplyChatModelFactory(StubChatModelFactory):
+    """a model per purpose, each answering one fixed ``AIMessage``."""
+
+    def __init__(self, **replies: AIMessage) -> None:
+        super().__init__()
+        self._replies = replies
+
+    async def create_chat_model(self, purpose: str = "extraction") -> Any:
+        return _ReplyChatModel(self._replies[purpose])
+
+
+class TestAThinkingModelsReplyIsReadByItsTextBlocks:
+    """a model that thinks first answers with a list of blocks; str() of that list is no JSON, so
+    every call read a good answer as a failure and the turn's memories were lost."""
+
+    async def test_the_worthiness_call_reads_the_text_block(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(worthiness=_thinking('{"worthy": true, "reason": "a lasting fact"}'))
+        ext = _make_extractor(permissive_memory_authorizer, factory=factory)
+        assert await ext.check_worthiness("hello world", "response text") == (True, "a lasting fact")
+
+    async def test_the_extraction_call_reads_the_text_block(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(extraction=_thinking('[{"type": "fact", "content": "Lives in Seattle"}]'))
+        ext = _make_extractor(permissive_memory_authorizer, factory=factory)
+        assert await ext.extract_candidates("msg", "resp") == [{"type": "fact", "content": "Lives in Seattle"}]
+
+    async def test_the_resolution_call_reads_the_text_block(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(resolution=_thinking('[{"index": 0, "action": "NOOP"}]'))
+        ext = _make_extractor(permissive_memory_authorizer, factory=factory)
+        assert await ext.resolve_actions(_CANDIDATES_WITH_A_NEAR_DUPLICATE) == [{"index": 0, "action": "NOOP"}]
+
+    async def test_a_turn_answered_by_a_thinking_model_stores_its_memory(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(
+            worthiness=_thinking('{"worthy": true, "reason": "biographical"}'),
+            extraction=_thinking('[{"type": "fact", "content": "Lives in Seattle"}]'),
+        )
+        ext = _make_extractor(permissive_memory_authorizer, nats_client=FakeNatsClient(), factory=factory)
+        result = await _extract_turn(ext, uuid.uuid7())
+        assert result.outcome is ExtractionOutcome.STORED, result
+
+    async def test_a_plain_string_reply_reads_as_before(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(worthiness=AIMessage(content='{"worthy": false, "reason": "chit-chat"}'))
+        ext = _make_extractor(permissive_memory_authorizer, factory=factory)
+        assert await ext.check_worthiness("hello world", "response text") == (False, "chit-chat")
+
+    @pytest.mark.parametrize("stage", ["worthiness", "extraction", "resolution"])
+    async def test_a_reply_with_no_text_block_is_a_failed_call(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+        stage: str,
+    ) -> None:
+        ext = _make_extractor(
+            permissive_memory_authorizer,
+            factory=_ReplyChatModelFactory(**{stage: _THOUGHT_ONLY}),
+        )
+        with pytest.raises(ExtractionModelFailedError, match=f"the {stage} model's reply held no text"):
+            if stage == "worthiness":
+                await ext.check_worthiness("hello world", "response text")
+            elif stage == "extraction":
+                await ext.extract_candidates("msg", "resp")
+            else:
+                await ext.resolve_actions(_CANDIDATES_WITH_A_NEAR_DUPLICATE)
+
+    async def test_a_worthiness_reply_with_no_text_block_fails_the_turn_rather_than_reading_unworthy(
+        self,
+        permissive_memory_authorizer: MemoryAuthorizerDependencies,
+    ) -> None:
+        factory = _ReplyChatModelFactory(worthiness=_THOUGHT_ONLY)
+        ext = _make_extractor(permissive_memory_authorizer, nats_client=FakeNatsClient(), factory=factory)
+        result = await _extract_turn(ext, uuid.uuid7())
+        assert result.outcome is ExtractionOutcome.FAILED, result
+        assert "the worthiness model's reply held no text" in result.reason

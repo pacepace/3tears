@@ -8,6 +8,7 @@ from typing import Any
 
 from langchain_core.messages import ToolMessage
 
+from threetears.langgraph import message_text
 from threetears.observe import contain, get_logger, traced
 
 __all__ = [
@@ -26,24 +27,6 @@ class ToolExecutionResult:
     rounds_used: int
     tool_calls_made: list[dict[str, Any]] = field(default_factory=list)
     error: str | None = None
-
-
-def _extract_text_content(response: Any) -> str:
-    """Extract text content from an LLM response."""
-    content = getattr(response, "content", None)
-    if content is None:
-        return str(response)
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        parts = []
-        for part in content:
-            if isinstance(part, str):
-                parts.append(part)
-            elif isinstance(part, dict) and part.get("type") == "text":
-                parts.append(part.get("text", ""))
-        return "\n".join(parts)
-    return str(content)
 
 
 class ToolExecutor:
@@ -84,7 +67,7 @@ class ToolExecutor:
 
             if not tool_calls:
                 return ToolExecutionResult(
-                    output=_extract_text_content(response),
+                    output=message_text(response),
                     rounds_used=round_num,
                     tool_calls_made=all_tool_calls,
                 )
@@ -146,7 +129,7 @@ class ToolExecutor:
         # Max rounds exhausted — do one final invocation to get text
         response = await chat_model.ainvoke(messages)
         return ToolExecutionResult(
-            output=_extract_text_content(response),
+            output=message_text(response),
             rounds_used=self._max_rounds,
             tool_calls_made=all_tool_calls,
             error="max rounds exhausted" if all_tool_calls else None,

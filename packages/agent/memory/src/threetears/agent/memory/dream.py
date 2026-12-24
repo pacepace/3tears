@@ -46,6 +46,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from threetears.observe.text_block import under
 from threetears.langgraph.fence import mint_nonce, untrusted_fence, with_fence_rules
+from threetears.langgraph.message_text import message_text
 
 from threetears.agent.memory.origin import UNATTENDED_TAG, origin_of
 from threetears.agent.memory.revisions import host_labels, supersede
@@ -562,8 +563,11 @@ class DreamService:
                 ),
                 **_identity_kwargs(user_id, conversation_id),
             )
-            raw = response.content if hasattr(response, "content") else str(response)
-            content = (raw if isinstance(raw, str) else str(raw)).strip()
+            # a model that thinks first answers with a list of blocks: only its text blocks are the answer
+            content = message_text(response).strip()
+            if not content:
+                log.warning("Dream reflector call answered with no text; skipping cluster")
+                return None
             result = json.loads(_strip_code_block(content))
             gist_text = str(result.get("gist", "")).strip()
             if not gist_text:
