@@ -161,7 +161,7 @@ def test_rung_3_s_four_surfaces_say_one_sentence_in_one_phrase_and_one_measure_n
     assert rung.exit_line == (
         f"{_RUNG_3_LEAD} The gate failed on guardrail No invented total score, v2 vs v1: undecided: v2 may be worse "
         "than v1 by more than the margin (the interval reaches both sides of -2 pts, the declared margin, so the arm is "
-        "shown neither within it nor beyond it)."
+        "shown neither within it nor beyond it; 1 trial was not read on it, counted at both ends)."
     )
     # The print names each arm's measures as the page does: the classifier's match is the Accuracy the page leads on.
     printed = str(rung.result)
