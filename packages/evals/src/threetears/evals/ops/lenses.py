@@ -565,7 +565,8 @@ class DetectableEffect(EvalBaseModel):
     :ivar n_history_cases: The earlier cases the between-case figure rests on.
     :ivar run_ids: The earlier runs whose values were read.
     :ivar strict_delta: On the trial pass rate alone (:attr:`DetectableEffects.pass_rate`), the smallest difference
-        the strict test that decides it, its bounded interval at the family's level, calls with the same power
+        the strict test that decides it, its bounded interval, calls with the same power where one comparison is read
+        alone, at ``1 - alpha`` with nothing corrected beside it
         (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`); ``None`` where that test calls no
         difference on so few cases, and on every other reading.
     :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). A family
@@ -972,7 +973,9 @@ def detectable_effects(
         update={
             "effects": effects,
             "pass_rate": pass_rate,
-            "lead": None if pass_rate is None else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs),
+            "lead": None
+            if pass_rate is None
+            else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs, alpha=block.alpha),
         }
     )
 
@@ -1036,24 +1039,27 @@ def _pass_rate_effect(
     return effect.model_copy(update={"strict_delta": None if strict is None else strict / 100.0})
 
 
-def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int) -> str | None:
-    """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure."""
+def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, alpha: float) -> str | None:
+    """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure.
+
+    Each figure names its test, since a report of the same run states two others: page one's words read a gap at the
+    looser edge of "likely", and a reading there is one of several, each at a tighter level than a lone one."""
     if effect.delta is None:
         return None
     forms = PageForms.off_page()
     gap = forms.whole_points(100 * effect.delta).digits
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
     line = (
-        f"{n_cases} cases, {tries}: a gap in the pass rate, every check counted, of about {gap} points would be found "
-        "about 4 times in 5, and smaller ones could be missed"
+        f"{n_cases} cases, {tries}: a plain paired test at the {forms.share(alpha).text} level would find a gap in the "
+        f"pass rate, every check counted, of about {gap} points about 4 times in 5, and could miss smaller ones"
     )
     if effect.strict_delta is None:
         return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
     strict = forms.whole_points(100 * effect.strict_delta).digits
     if int(strict) > int(gap):
         return (
-            f"{line}; the stricter test that decides a pass rate would call a gap of about "
-            f"{strict} points about 4 times in 5"
+            f"{line}; the stricter test that decides a pass rate would call a gap of about {strict} points about 4 "
+            "times in 5 where one comparison is read alone, and needs a larger one where several are read together"
         )
     return line
 

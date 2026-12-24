@@ -75,13 +75,13 @@ interval that rule reads: a gate's borderline is lifted when the figure's two-si
 level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettled reading when its nominal interval
 (``within_interval``, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`) clears the margin's line
 (:func:`~threetears.evals.analysis.answer.unsettled_arms`). Its size is the cases a design needs for that two-sided
-interval, centred on today's estimate, to clear that line four times in five
-(:func:`~threetears.evals.analysis.separation.cases_to_separate`, ``sided=2``, at
-:data:`~threetears.evals.analysis.separation.POWER`), less the cases it rests on; on fresh cases, the whole design. A
-rate's nominal interval is the bounded one, wider than its cases' own spread at a small count, so a size read off it
-clears more often than four in five: a spread read ``k`` times too wide asks for about ``k**2`` times the cases, and
-clears about the normal share below ``z * k`` of designs (``z`` the quantile of ``POWER``) rather than ``POWER``; the
-seeded simulation in ``test_caveat_list.py`` holds both bounds. A figure that reads too few cases for an interval is
+interval, centred on today's estimate, to clear that line four times in five, at
+:data:`~threetears.evals.analysis.separation.POWER`: a reading's by the one rule every size of a reading is read by
+(:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), a gate's figure by the one a figure against a
+line is (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`, ``sided=2``): a pass rate's for the
+interval a rate is read on, any other mean's by a normal approximation. Seeded simulations in ``test_caveat_list.py``
+hold both to four in five. A step that adds cases plans that less
+the cases it rests on; on fresh cases, the whole design. A figure that reads too few cases for an interval is
 sized to the floor where one is first stated. A step that adds cases passes its size as the count of new cases its
 launch generates. Where no size can be read, the step says why and makes no
 call, so it is never taken open-ended; where no added case can close the caveat (a percentile's point estimate),
@@ -153,14 +153,15 @@ from threetears.evals.analysis.report_margins import (
     criterion_other_aspect,
     lead_aspect,
     on_aspect,
+    trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
     POWER,
     NoSpread,
+    PastAnyPlan,
     Spread,
-    cases_to_separate,
-    difference_spread,
     level_share,
+    line_cases_to_settle,
     reading_cases_to_settle,
     reading_rerun_level,
     stat_spread,
@@ -1682,20 +1683,20 @@ _ON_THE_LINE: Final = 1e-9
 _NOTHING_TO_SETTLE: Final = Plan(unsized="nothing_to_settle")
 
 
-def _settling(spread: Spread, distance: float, level: float, *, fresh: bool) -> Plan:
-    """The cases that settle a figure ``distance`` from its line on a two-sided interval at ``level`` (the interval the
-    rule that lifts its caveat reads), four in five designs clearing if the truth is today's estimate
-    (:func:`~threetears.evals.analysis.separation.cases_to_separate`, ``sided=2``, at
+def _settling(spread: Spread, line: float, *, fresh: bool) -> Plan:
+    """The cases that settle a figure against its line on its two-sided interval at the level its table states it at
+    (the interval the rule that lifts its caveat reads), four in five designs clearing if the truth is today's estimate
+    (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`, ``sided=2``, at
     :data:`~threetears.evals.analysis.separation.POWER`): the whole design on fresh cases, else the cases to add to
     the ones it rests on."""
     if spread.per_case is None:
         return Plan(unsized="no_count")
-    if abs(distance) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
+    if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
         return Plan(unsized="on_the_line")
     if spread.per_case <= 0:
         return Plan(unsized="no_spread")
     try:
-        needed = cases_to_separate(spread.per_case, distance, level, sided=2, power=POWER)
+        needed = line_cases_to_settle(spread, line, sided=2, power=POWER)
     except NoSpread:
         return Plan(unsized="no_spread")
     if fresh:
@@ -1756,14 +1757,13 @@ def _figure_plan(
             sem=figure.sem,
             n=n,
             stated_level=None if table is None else level_share(table.level),
+            # An overall read off its cells is no share of its own trials: its interval is the cells' combined.
+            rate=None if figure.derived else trial_share_scale(report_input, criterion.measure),
             cases=cases,
         )
     except NoSpread:
         return Plan(unsized="no_interval")
-    line = float(criterion.threshold)
-    distance = figure.value - line if criterion.direction == "higher_is_better" else line - figure.value
-    # A figure's status reads its interval two-sided at the level its table states it at (criteria's borderline).
-    return _settling(spread, distance, spread.level, fresh=fresh)
+    return _settling(spread, float(criterion.threshold), fresh=fresh)
 
 
 def _criteria_plan(
@@ -1778,7 +1778,16 @@ def _criteria_plan(
     )
 
 
-def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
+def _control_rate(report_input: ReportInput, aspect: Aspect) -> float | None:
+    """The control's pass rate on an aspect, in points: its scoreboard's trials passed over usable; None where it
+    states none."""
+    board = aspect_board(report_input, aspect.id).get(control_arm(report_input) or "")
+    if board is None or board.passed is None or not board.usable:
+        return None
+    return 100 * board.passed / board.usable
+
+
+def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
     two-sided at the level a rerun of it is judged at
     (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: inside a margin the nominal interval's, which
@@ -1787,41 +1796,44 @@ def _reading_plan(aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
     ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
     the cases at which the rule that decides a reading calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
-    the reading states and never from its interval's width; a reading that states none (an input built before
-    readings carried one) reads no size. A step that adds cases plans the size less the cases the reading holds."""
+    the reading states and never from its interval's width, or, where it says its two arms share too few cases to pair,
+    from the control's rate, each arm on cases of its own. A reading that states neither (an input built before
+    readings carried a spread) reads no size. A step that adds cases plans the size less the cases the reading rests
+    on: those both arms ran, where it pairs them."""
     if reading.within_interval is None and reading.gain_interval is None:
         return Plan(unsized="no_interval")
-    counts = tuple(float(count) for count in reading.cases)
     case_spread = None if reading.precision is None else reading.precision.case_spread
+    rate = _control_rate(report_input, aspect) if reading.paired_cases == 0 else None
+    if case_spread is None and rate is None:
+        return Plan(unsized="no_interval")
+    rests_on = reading.rests_on()
+    if rests_on is None:
+        return Plan(unsized="no_count")
+    change = float(reading.change)
     margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
+    if abs(change - line) <= _ON_THE_LINE * max(1.0, abs(change)):
+        return Plan(unsized="on_the_line")
     level = reading_rerun_level(
         level_share(reading.gain_confidence),
-        change=float(reading.change),
+        change=change,
         line=None if margin is None else line,
         planned_looks=None if aspect.looks is None else aspect.looks.planned,
     )
+    per_case = None if case_spread is None else float(case_spread)
     try:
-        spread = difference_spread(
-            float(reading.change), None if case_spread is None else float(case_spread), level, counts
-        )
-    except NoSpread:
-        return Plan(unsized="no_interval")
-    if spread.per_case is None:
-        return Plan(unsized="no_count")
-    if abs(spread.mean - line) <= _ON_THE_LINE * max(1.0, abs(spread.mean)):
-        return Plan(unsized="on_the_line")
-    try:
-        needed = reading_cases_to_settle(spread.per_case, spread.mean, line, level, sided=2, power=POWER)
+        needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate)
+    except PastAnyPlan:
+        return Plan(unsized="past_any_plan")
     except NoSpread:
         return Plan(unsized="no_spread")
-    return Plan(needed) if fresh else Plan(max(needed - math.ceil(spread.n or 0), 1))
+    return Plan(needed) if fresh else Plan(max(needed - rests_on, 1))
 
 
-def _readings_plan(aspects: Iterable[Aspect], arms: Iterable[str], *, fresh: bool) -> Plan:
+def _readings_plan(report_input: ReportInput, aspects: Iterable[Aspect], arms: Iterable[str], *, fresh: bool) -> Plan:
     named = set(arms)
     return _widest(
-        _reading_plan(aspect, reading, fresh=fresh)
+        _reading_plan(report_input, aspect, reading, fresh=fresh)
         for aspect in aspects
         for reading in aspect.readings
         if reading.arm in named
@@ -1880,7 +1892,7 @@ def _late_plan(report_input: ReportInput, caveat: CaveatEntry) -> Plan:
     aspect_id, _measure = late_subject(report_input, late)
     on = {aspect_id or late.aspect} - {None} or set(late_on(report_input, late))
     aspects = [aspect for aspect in report_input.aspects if aspect.id in on] or asked_aspects(report_input)
-    return _readings_plan(aspects, survivors, fresh=True)
+    return _readings_plan(report_input, aspects, survivors, fresh=True)
 
 
 def plan_of(report_input: ReportInput, caveat: CaveatEntry) -> Plan | None:
@@ -1905,13 +1917,13 @@ def plan_of(report_input: ReportInput, caveat: CaveatEntry) -> Plan | None:
         return _criteria_plan(report_input, criteria, caveat.arms, fresh=False)
     aspects = [aspect for aspect in report_input.aspects if f"{aspect.id}/{_PASSED}" in caveat.readings]
     if caveat.kind == "unsettled":
-        plan = _readings_plan(aspects, caveat.arms, fresh=False)
+        plan = _readings_plan(report_input, aspects, caveat.arms, fresh=False)
         return plan._replace(arms=_with_control(report_input, caveat.arms))
     if caveat.kind == "best_of_n":
         # No estimate the engine reads corrects a pick for having been the best of several, so the confirmation is
         # sized from the pick's own and says it is too small.
         picks = [arm for arm in dominant_options(report_input) if arm in caveat.arms] or caveat.arms
-        plan = _readings_plan(asked_aspects(report_input) or report_input.aspects, picks, fresh=True)
+        plan = _readings_plan(report_input, asked_aspects(report_input) or report_input.aspects, picks, fresh=True)
         bias: Literal["picked_best_of_n"] | None = "picked_best_of_n" if plan.cases is not None else None
         return plan._replace(size_bias=bias, arms=_with_control(report_input, picks))
     if caveat.kind == "late":

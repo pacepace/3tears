@@ -10,7 +10,7 @@ is the wording a page gives a projection, each count and cost printed by the pag
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Final
 
 from threetears.evals.analysis.floors import CasesNeeded, SampleProjection
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -21,9 +21,19 @@ if TYPE_CHECKING:
     from threetears.evals.analysis.report.forms import PageForms
 
 
+#: What a table of counts says of a floor that reads several rates, each of which must hold for it to.
+MOST_NEEDED: Final = "Where a floor reads several rates still open, it is the count for the one that needs most."
+
+#: What the note under projected counts says of one that promises no share of reruns (``CasesNeeded.least``).
+AT_LEAST: Final = (
+    'An "at least" means every case here read alike: that many settle it if new ones do too, and one that reads apart '
+    "takes more."
+)
+
+
 def projected_cell(projection: SampleProjection, need: CasesNeeded, *, forms: PageForms) -> str:
-    """One side of a projection as a table cell says it, with its cost: ``107 cases, $2.70``, ``this run's 12 cases``,
-    ``re-run the lost trials``, ``more than 10000 cases`` or ``none would``.
+    """One side of a projection as a table cell says it, with its cost: ``107 cases, $2.70``, ``at least 26 cases``,
+    ``this run's 12 cases``, ``re-run the lost trials``, ``more than 10000 cases`` or ``none would``.
     The page's ``forms`` state the count and the cost
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.projected_money`).
     """
@@ -35,17 +45,17 @@ def projected_cell(projection: SampleProjection, need: CasesNeeded, *, forms: Pa
         return f"this run's {projection.cases} cases"
     if need.kind == "beyond":
         return f"more than {forms.count_alone(need.cases).text} cases"
+    said = f"at least {need.cases} cases" if need.least else f"{need.cases} cases"
     cost = projection.cost(need)
-    if cost is None:
-        return f"{need.cases} cases"
-    return f"{need.cases} cases, {forms.money_in(cost).text}"
+    return said if cost is None else f"{said}, {forms.money_in(cost).text}"
 
 
 def projection_note(
     projections: Sequence[SampleProjection], *, run_cases: int, cost_clause: bool = False, forms: PageForms
 ) -> str:
-    """The sentences under the projected cases: how each count was found and that it is about, what repeats do, what a
-    cost floor's blank means, and, where holding needs more cases than the run used on every side, that it does.
+    """The sentences under the projected cases: how often a run of a count shows it, on what, and that it is about,
+    what repeats do, what a cost floor's blank means, and, where holding needs more cases than the run used on every
+    side, that it does.
 
     :param projections: Each arm's projection over its floors (:func:`floors_projection`), not each floor's: what
         showing that arm's floors hold needs.
@@ -55,8 +65,8 @@ def projection_note(
     :return: The sentences.
     """
     said = [
-        "Each count is about: it reads the interval again over this run's cases repeated to that many, so it assumes "
-        "new cases vary as these did.",
+        "Each count is about: four runs in five of that many cases in all show it, if new cases vary as these did and "
+        f"lose no trial. {MOST_NEEDED}",
         "Repeats of a case narrow an interval far less than new cases.",
     ]
     if cost_clause:
@@ -65,6 +75,8 @@ def projection_note(
             "interval by the square root of the cases."
         )
     needs = [need for projection in projections for need in (projection.if_none, projection.if_observed)]
+    if any(need.least for need in needs):
+        said.append(AT_LEAST)
     counted = sorted(need.cases for need in needs if need.kind == "more")
     if counted and all(need.kind in ("more", "beyond", "never") for need in needs):
         beyond = any(need.kind == "beyond" for need in needs)
@@ -88,6 +100,8 @@ def projection_note(
 
 
 __all__ = [
+    "AT_LEAST",
+    "MOST_NEEDED",
     "projected_cell",
     "projection_note",
 ]

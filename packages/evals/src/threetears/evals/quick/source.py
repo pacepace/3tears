@@ -78,7 +78,7 @@ _LOOKS = frozenset("callable hasattr id isinstance issubclass print repr type".s
 _INSTALLED = tuple(
     {
         *(str(Path(sysconfig.get_path(each)).resolve()) for each in ("stdlib", "platstdlib", "purelib", "platlib")),
-        str(Path(__file__).resolve().parents[1]),
+        *(str(Path(each).resolve()) for each in sys.modules["threetears.evals"].__path__),
     }
 )
 
@@ -329,6 +329,7 @@ class _File:
                 if iters and not self.within(at, scope.generators[0].iter):
                     return _Binding(scope, iters)
             elif isinstance(scope, _FUNCTIONS):
+                # prose-canary: allow — a node of the caller's own syntax tree, no text a model wrote
                 if child is not scope.body and not (isinstance(scope.body, list) and child in scope.body):
                     continue  # a default, a decorator or an annotation: read where the function is defined
                 in_a_function = True
@@ -343,6 +344,7 @@ class _File:
                     return _Binding(scope)
                 if by:
                     return _Binding(scope, by)
+            # prose-canary: allow — a node of the caller's own syntax tree, no text a model wrote
             elif isinstance(scope, ast.ClassDef) and not in_a_function and child in scope.body:
                 if by := self.binders(scope).get(name):
                     return _Binding(scope, by)

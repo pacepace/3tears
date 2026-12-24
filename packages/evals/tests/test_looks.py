@@ -49,7 +49,7 @@ from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
 from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
 from threetears.evals.analysis.checks import Looks
-from threetears.evals.analysis.floors import floor_readings
+from threetears.evals.analysis.floors import floor_projection, floor_readings, project_sample, read_floor
 from threetears.evals.analysis.analyst.facts import contrasts_list, readings_list
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import drawn_head
@@ -84,14 +84,20 @@ from threetears.evals.analysis.significance import (
     measured_upper_bound,
     plan_kept,
 )
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, SIGNIFICANCE_ALPHA, bounded_difference_interval
+from threetears.evals.analysis.stats import (
+    INTERVAL_LEVEL,
+    SIGNIFICANCE_ALPHA,
+    bounded_difference_interval,
+    difference_interval,
+    t_critical_two_sided,
+)
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.chart_query import ChartQuery, PlannedChart
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MetricDescriptor
-from threetears.evals.kernel.declaration import CostLower, DecisionClause, MembershipChange, RateDrop
+from threetears.evals.kernel.declaration import CostLower, DecisionClause, Floor, MembershipChange, RateDrop
 from threetears.evals.run.curation import delete_run
 from threetears.evals.schema import EvalResult, RoleUsage
 from threetears.evals.schema.models import (
@@ -118,7 +124,7 @@ from packages.evals.tests.factories import (
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.report_shapes_support import Shape, s1_change, s2_choice
-from packages.evals.tests.simulation_support import family_verdicts
+from packages.evals.tests.simulation_support import SeededDraws, family_verdicts
 
 _START = datetime(2026, 11, 1, 9, 0, tzinfo=UTC)
 _CONTROL, _CANDIDATE = "control-model", "candidate-model"
@@ -1063,6 +1069,35 @@ def test_a_cost_floor_reads_held_with_no_plan_and_unclear_under_one(planned: int
     else:
         assert readings.cost_held_interval is not None and readings.cost_held_interval[1] >= 0
         assert status.status == "unclear"
+
+
+def test_the_cases_an_unclear_cost_floor_projects_show_it_held_at_the_level_its_plan_holds_it_at() -> None:
+    """Under a plan of three looks a cost floor is held on a tighter interval, so its projected cases are read off that
+    one: about four simulated reruns in five of that many hold it there. The nominal interval's count is a quarter
+    smaller, and two in three do."""
+    bundle, _, _ = _bundle([("g1", 0, range(40))], planned=_PLAN, floors=[CostLower()], **_COST)  # type: ignore[arg-type]
+    readings = floor_readings(bundle, fixture_variant_key(_CONTROL), fixture_variant_key(_CANDIDATE))
+    floor = read_floor(Floor(aspect="g1", clause=CostLower()), readings, control=_CONTROL, candidate=_CANDIDATE)
+    projection = floor_projection(floor)
+    assert floor.outcome == "unclear" and projection is not None and readings.cost_interval is not None
+    low, high = readings.cost_interval
+    observed, half_width = (low + high) / 2, (high - low) / 2
+    spread = half_width * 40**0.5 / t_critical_two_sided(INTERVAL_LEVEL, 39)
+
+    def held(cases: int) -> float:
+        draws, shown = SeededDraws(20270104), 0
+        for _ in range(1000):
+            cheaper = [draws.gauss(observed, spread) for _ in range(cases)]
+            tight = looks_confidence(INTERVAL_LEVEL, _PLAN)
+            interval = difference_interval([0.0] * cases, cheaper, paired=True, confidence=tight)
+            assert interval is not None
+            shown += interval[1] < 0
+        return shown / 1000
+
+    nominal = project_sample(half_width=half_width, cases=40, margin=0.0, observed=observed)
+    assert 40 < nominal.if_observed.cases < projection.if_observed.cases
+    assert 0.76 <= held(projection.if_observed.cases) <= 0.88
+    assert held(nominal.if_observed.cases) <= 0.72
 
 
 def test_a_guardrail_held_with_no_plan_is_undecided_under_one_whose_tighter_interval_reaches_its_margin() -> None:

@@ -588,7 +588,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
 #: The evals tool moved again when analyst_gaps_list's detail came to name code's own suspect gaps: a tool that broke, and
 #: an internal id printed on a page.
-_EVALS_BYTES = "501e1aa222810be7ca4a82bd6e407ce81eae16a71e476a2cda239664e053f19b"
+#: The evals tool moved again when campaign_runs_add came to put a run already in an aspect on its arm where it was on
+#: none. Diffed against the text served before: that action's detail alone.
+_EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -637,7 +639,19 @@ _EVALS_BYTES = "501e1aa222810be7ca4a82bd6e407ce81eae16a71e476a2cda239664e053f19b
 #: which sizes are a normal approximation and which the strict test's; ``settle.margin.``'s line says its sizes are at
 #: the one level the rerun is judged at; ``settle.passed.``'s says why two candidates beside a control are not paired.
 #: Diffed against the text served before: those eight lines.
-_EDITOR_BYTES = "ed852966a9f2a0160a4b2f6c3631428c2e334422aebc60ee9c07498d2f66e642"
+#: The editor's and the analyst's moved again when ``caveats_list`` came to name a check a pass is made of that was read
+#: on no trial of one arm (``pass_check_unread``), and when every size of a pass rate came to be the strict test's:
+#: ``settle_cases``'s detail says two arms nothing pairs are sized for it too, as if they ran different cases. In the
+#: editor's, the grammar's ``settle.margin.``, ``settle.floor.`` and ``settle.passed.`` lines say the same, that
+#: ``cases`` counts the cases both arms ran, and that a floor with several rates open is sized on the one that needs
+#: most. Diffed against the text served before: those five lines, and in the analyst's the two actions' details.
+#: The editor's moved again when a bar on a pass rate came to be sized for the interval a rate is read on:
+#: ``settle.criteria.``'s line says so, and the note every separation family carries says a size is a normal
+#: approximation except where its line says otherwise. Diffed against the text served before: those eight lines.
+#: Both moved again when a cost came to read per 1,000,000 wherever cents cannot tell its family apart, and when
+#: ``pass_check_unread`` came to be said of any share of an arm's trials, not of none alone. Diffed against the text
+#: served before: the three money lines and that kind's words.
+_EDITOR_BYTES = "5531f1961329d1bfd50fd882f5f09bc2896fbc334fca97a8f2722bc8125bbd37"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -672,7 +686,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again by ``usd_whole``'s example alone, "$1,892" for "$1,900" (see _EDITOR_BYTES): the text served at
 #: 7f95a5103 had left the pin by that line.
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
-_ANALYST_BYTES = "5bb622fcaaf4d507e331c229d5e9ad17f5687950f3679333555f2dcf032220e2"
+#: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
+_ANALYST_BYTES = "0a370ab96939c5aeeeb6400e63ef6c5aa209fb7e892b7206159ee5fd69faeba9"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

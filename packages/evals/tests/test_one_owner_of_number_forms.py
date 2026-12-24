@@ -277,7 +277,7 @@ _SVG_STROKE = "an SVG stroke width and its opacity, which no reader reads as a n
 #: and its callers are sites only where it is a primitive by its name.
 _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/actions/analyst.py", "<module>", "group_thousands()"): (1, _TOOL_LIMIT),
-    ("threetears/evals/analysis/depth.py", "precision", "round()"): (1, _COUNTS_FROM_SHARES),
+    ("threetears/evals/analysis/depth.py", "_repeats_of", "round()"): (1, _COUNTS_FROM_SHARES),
     ("threetears/evals/analysis/floors.py", "_held", "round()"): (2, _WHOLE_COUNT),
     ("threetears/evals/analysis/floors.py", "floor_readings", "round()"): (2, _WHOLE_COUNT),
     ("threetears/evals/analysis/lenses/frontier.py", "_frontier_point", "round()"): (1, _STORED_MEAN),

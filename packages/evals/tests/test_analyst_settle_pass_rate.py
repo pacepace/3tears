@@ -11,7 +11,9 @@ Contracts held here (``threetears.evals.analysis.analyst.settle`` and the ``sett
   the strict test that reads the rerun needs, and the wrong-side share the arithmetic on those numbers, never on the
   reading's interval read as a standard error (``test_rerun_size.py`` holds what the sizes promise);
 - **independent otherwise**: two candidates are read on each arm's binomial spread from its own trials, on its
-  distinct cases where its scoreboard states them;
+  distinct cases where its scoreboard states them, and sized for the strict test as it reads two arms on cases of
+  their own. The basis says the campaign makes no reading between two candidates, so they are counted as if they ran
+  different cases, and that a paired comparison usually needs fewer;
 - **the count basis is stated**: each row cites each arm's usable trials and cases from the aspect's scoreboard and
   a basis naming what the spread rests on, per arm where one arm's scoreboard states its cases and the other's does
   not; the trials a size takes are read only where both arms ran each case alike;
@@ -58,10 +60,6 @@ def _board(held: ReportInput, aspect: str) -> dict[str, ScoreboardRow]:
     lead = next((candidate.id for candidate in held.aspects if candidate.asked), held.aspects[0].id)
     board = named.scoreboard if named.scoreboard is not None else held.scoreboard if aspect == lead else {}
     return dict(board)
-
-
-def _z(level: float) -> float:
-    return _NORMAL.inv_cdf(0.5 + level / 2)
 
 
 def test_kairo_holds_a_pass_rate_contrast_and_no_measure_of_that_name() -> None:
@@ -116,22 +114,28 @@ def test_two_candidates_are_settled_on_each_arms_binomial_spread_read_on_its_cas
     for row in result.rows:
         aspect = row.where.removeprefix("aspects.")
         board = _board(held, aspect)
-        per_case, se = [], []
+        se = []
         for arm in (first, second):
             stated = board[arm]
             assert stated.passed is not None and stated.usable is not None and stated.cases is not None
             share = stated.passed / stated.usable
-            per_case.append(math.sqrt(share * (1 - share)) * 100)
-            se.append(per_case[-1] / math.sqrt(stated.cases))
+            se.append(100 * math.sqrt(share * (1 - share) / stated.cases))
         rates = [board[arm].passed / board[arm].usable for arm in (first, second)]  # type: ignore[operator]
         difference = 100 * (rates[0] - rates[1])
         assert [figure.value for figure in row.estimate] == pytest.approx(rates)
         assert row.distance is not None and row.distance.value == pytest.approx(difference)
-        assert row.cases_needed is not None
-        assert row.cases_needed.value == math.ceil((_z(0.95) * math.hypot(*per_case) / abs(difference)) ** 2)
+        for figure, power in ((row.cases_needed, 0.5), (row.cases_needed_80, 0.8)):
+            assert figure is not None and figure.value == reading_cases_to_settle(
+                None, difference, 0.0, 0.95, sided=2, power=power, rate=100 * rates[1]
+            )
         assert row.wrong_side is not None
         assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(difference) / math.hypot(*se)))
         _holds_its_count_basis(held, row, aspect, [first, second], basis="independent")
+        (basis,) = row.basis
+        assert "makes no reading between two candidates, so this counts them as if they ran different cases" in str(
+            basis.value
+        )
+        assert "a paired comparison of the two usually needs fewer" in str(basis.value)
 
 
 def _holds_its_count_basis(held: ReportInput, row: SettleRow, aspect: str, arms: list[str], *, basis: str) -> None:

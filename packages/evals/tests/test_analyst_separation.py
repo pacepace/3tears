@@ -31,7 +31,13 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.analyst_support import aspect_tagged, compared_pair, fixture_inputs, fixture_snapshots
+from packages.evals.tests.analyst_support import (
+    aspect_tagged,
+    compared_pair,
+    fixture_inputs,
+    fixture_snapshots,
+    rate_spread_at,
+)
 from packages.evals.tests.fixtures.report_inputs.misfits import reference_data
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
@@ -51,7 +57,7 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.call import dominant_options
 from threetears.evals.analysis.report_input import ReportInput, Stat
-from threetears.evals.analysis.report_margins import criterion_figures
+from threetears.evals.analysis.report_margins import criterion_figures, trial_share_scale
 from threetears.evals.analysis.separation import (
     NoSpread,
     cases_to_separate,
@@ -412,7 +418,8 @@ def test_arms_compare_refuses_what_it_cannot_read_and_says_what_to_call_instead(
 
 def test_the_r2_editors_sum_is_what_settle_cases_says_of_the_pick_against_its_gate() -> None:
     """The W2 r2 editor sized the re-test of the pick against its pass-rate gate by hand. settle_cases states it, read
-    from the input: the binomial spread of the pick's pass rate on its count, one-sided at 95%."""
+    from the input, one-sided at 95%: the cases at which the interval on a rate as the pick's clears the gate, which
+    takes a trial's spread at the gate. How often today's size reads the other way takes the pick's own."""
     held = _all_inputs()["r2"]
     (pick,) = dominant_options(held)
     gate = next(criterion for criterion in held.criteria if criterion.measure == "pass_rate")
@@ -424,7 +431,8 @@ def test_the_r2_editors_sum_is_what_settle_cases_says_of_the_pick_against_its_ga
     share, distance = mean / 100, mean - float(gate.threshold)
     per_case = math.sqrt(share * (1 - share)) * 100
     z = _NORMAL.inv_cdf(0.95)
-    assert row.cases_needed is not None and row.cases_needed.value == math.ceil((z * per_case / distance) ** 2)
+    at_the_gate = math.sqrt(float(gate.threshold) * (100 - float(gate.threshold)))
+    assert row.cases_needed is not None and row.cases_needed.value == math.ceil((z * at_the_gate / distance) ** 2)
     assert row.wrong_side is not None
     assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-distance / (per_case / math.sqrt(count))))
     assert row.distance is not None and row.distance.value == pytest.approx(distance)
@@ -454,6 +462,30 @@ def _measure_of(held: ReportInput, row: SettleRow) -> str:
     return next(criterion.measure for criterion in held.criteria if criterion.id == criterion_id)
 
 
+def _spreads(held: ReportInput, arm: str, row: SettleRow) -> tuple[float, float]:
+    """One case's spread behind a line row's figure, and as the interval that reads the figure takes it at the line:
+    the same for a mean; for a pass rate, whose interval is Wilson's, the spread a rate at the line has."""
+    key = _measure_of(held, row)
+    prefix = f"spread.{arm}.{key}.{row.where}"
+    per_case = _number(resolve(f"{prefix}.per_case", held).value)
+    scale = trial_share_scale(held, key)
+    if scale is None:
+        return per_case, per_case
+    whole = 100.0 if scale == "percent" else 1.0
+    criterion = next(criterion for criterion in held.criteria if f"criterion {criterion.id}" == row.against)
+    stat = _stat(held, arm, key, row.where)
+    half = stat.half_width if stat.ci is None else (stat.ci[1] - stat.ci[0]) / 2
+    at = rate_spread_at(
+        float(criterion.threshold) / whole,
+        rate=_number(stat.mean) / whole,
+        per_case=per_case / whole,
+        half=None if half is None else float(half) / whole,
+        cases=_number(resolve(f"{prefix}.n", held).value),
+        level=_level_words(row)[0],
+    )
+    return per_case, whole * at
+
+
 def _level_words(row: SettleRow) -> tuple[float, str]:
     """A row's level as its figure words it: the share, which its figure holds as the number it reads, and the
     sidedness it states."""
@@ -466,8 +498,9 @@ def _level_words(row: SettleRow) -> tuple[float, str]:
 def test_a_line_row_says_it_is_one_sided_and_gives_the_size_at_which_the_printed_two_sided_interval_clears() -> None:
     """A page prints two-sided intervals. A line row's one-sided level says so in its own words, and beside its
     one-sided sizes it gives the size at which the two-sided interval at that level, centred on today's estimate,
-    sits wholly on today's side of the line: there and not one case fewer."""
-    checked = 0
+    sits wholly on today's side of the line: there and not one case fewer. The interval is the one the figure is read
+    on, a pass rate's its own (:func:`_spreads`)."""
+    checked: set[bool] = set()
     for name, held, arm, row in _line_rows():
         if row.cases_needed is None or row.cases_needed_two_sided is None:
             continue
@@ -475,22 +508,26 @@ def test_a_line_row_says_it_is_one_sided_and_gives_the_size_at_which_the_printed
         assert sided == "one-sided", (name, row.level)
         key = _measure_of(held, row)
         assert level == pytest.approx(_number(resolve(f"spread.{arm}.{key}.{row.where}.level", held).value))
-        per_case = _number(resolve(f"spread.{arm}.{key}.{row.where}.per_case", held).value)
+        per_case, at = _spreads(held, arm, row)
         assert row.distance is not None
         distance = abs(_number(row.distance.value))
         one, two = _NORMAL.inv_cdf(level), _NORMAL.inv_cdf(0.5 + level / 2)
         needed, printed = _number(row.cases_needed.value), _number(row.cases_needed_two_sided.value)
         # Within rounding: a size the arithmetic lands on exactly may round up by one.
-        assert distance - one * per_case / math.sqrt(needed) >= -1e-9
-        assert needed == 1 or distance - one * per_case / math.sqrt(needed - 1) < 1e-9
-        assert distance - two * per_case / math.sqrt(printed) >= -1e-9
-        assert printed == 1 or distance - two * per_case / math.sqrt(printed - 1) < 1e-9
+        assert distance - one * at / math.sqrt(needed) >= -1e-9
+        assert needed <= 2 or distance - one * at / math.sqrt(needed - 1) < 1e-9
+        assert distance - two * at / math.sqrt(printed) >= -1e-9
+        assert printed <= 2 or distance - two * at / math.sqrt(printed - 1) < 1e-9
         assert row.cases_needed_two_sided_80 is not None
         powered = _number(row.cases_needed_two_sided_80.value)
-        assert _NORMAL.cdf(distance * math.sqrt(powered) / per_case - two) >= 0.8 - 1e-9
-        assert powered == 1 or _NORMAL.cdf(distance * math.sqrt(powered - 1) / per_case - two) < 0.8
-        checked += 1
-    assert checked, "the control: some fixture arm is sized against its line"
+        scale = trial_share_scale(held, key)
+        # A count of passes moves in whole cases, so a rate's size is up to one over its distance more (Fleiss).
+        steps = 0.0 if scale is None else (100.0 if scale == "percent" else 1.0) / distance
+        assert _NORMAL.cdf((distance * math.sqrt(powered) - two * at) / per_case) >= 0.8 - 1e-9
+        fewer = powered - 1 - steps
+        assert fewer <= 0 or _NORMAL.cdf((distance * math.sqrt(fewer) - two * at) / per_case) < 0.8
+        checked.add(scale is None)
+    assert checked == {True, False}, "the control: a pass rate and another mean are each sized against a line"
 
 
 def test_two_arms_settled_apart_say_their_level_is_two_sided_and_give_no_second_size() -> None:
@@ -514,12 +551,12 @@ def test_a_row_says_which_side_its_estimate_is_on_and_a_failing_arms_size_confir
         sides.add(row.settles)
         if distance < 0:
             z = _NORMAL.inv_cdf(_level_words(row)[0])
-            per_case = _number(resolve(f"spread.{arm}.{_measure_of(held, row)}.{row.where}.per_case", held).value)
+            _per_case, at = _spreads(held, arm, row)
             needed = _number(row.cases_needed.value)
             # At that size the bound toward passing stays short of the line, the design showing the miss; one case
             # fewer and it reaches the line.
-            assert distance + z * per_case / math.sqrt(needed) <= 1e-9
-            assert needed == 1 or distance + z * per_case / math.sqrt(needed - 1) > -1e-9
+            assert distance + z * at / math.sqrt(needed) <= 1e-9
+            assert needed <= 2 or distance + z * at / math.sqrt(needed - 1) > -1e-9
     assert sides == {"clears", "misses"}, "the control: the fixtures hold an arm on each side of a line"
 
 
@@ -572,10 +609,12 @@ def test_on_a_repeated_design_a_line_rows_sizes_count_cases_on_the_widest_spread
     share = mean / 100
     per_case = math.sqrt(share * (1 - share)) * 100
     distance = mean - float(gate.threshold)
-    expected = math.ceil((_NORMAL.inv_cdf(0.95) * per_case / distance) ** 2)
+    # The interval on a rate takes a case's spread at the gate, each case one trial.
+    at_the_gate = math.sqrt(float(gate.threshold) * (100 - float(gate.threshold)))
+    expected = math.ceil((_NORMAL.inv_cdf(0.95) * at_the_gate / distance) ** 2)
     assert row.cases_needed.value == expected, "a size in cases, each case counted once: the widest spread"
     assert row.trials_needed.value == 3 * expected
-    independent = math.ceil((_NORMAL.inv_cdf(0.95) * per_case / math.sqrt(3) / distance) ** 2)
+    independent = math.ceil((_NORMAL.inv_cdf(0.95) * at_the_gate / math.sqrt(3) / distance) ** 2)
     assert independent < expected, "the control: read as independent trials, fewer cases"
     assert row.wrong_side is not None
     assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(distance) / (per_case / math.sqrt(400))))

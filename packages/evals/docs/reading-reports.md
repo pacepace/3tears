@@ -203,10 +203,12 @@ corrected across its arm's aspects, the contrast's corrected within the aspect's
 rate, a check's rate, accuracy, or a pass/fail judged dimension) is drawn on the bounded interval too, so the two are one method at two levels and the
 looser one sits inside the stricter.
 
-**To settle.** One table, **To settle**, says for each unclear reading of a change how many cases would settle it, if
-no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate, and
-each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
-read at 95% over this run's cases and values, as the aspect's own floor table is. The two counts on one arm and
+**To settle.** One table, **To settle**, says for each unclear reading of a change about how many cases would settle
+it, if no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate,
+and each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
+and four runs in five of that many settle it, on the test that reads the row, at 95%, if new cases vary as this run's
+did. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
+cases that reach it; its cost is over the two arms the row compares. The two counts on one arm and
 aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names) or
 reads them against other points than the margin; where they would not, the two are one row
 (`no worse than the 10-point margin, and the 10-point floor holds`). **Decided by** names the rate deciding the floor's as-observed
@@ -366,16 +368,18 @@ document's appendix lists its Checks after Method, each name defined by its expr
   the same bounded interval, at its family's corrected level, so the floor's interval sits inside the contrast's. An
   aspect that declares no floor gets no floor table and no line about it.
   **An unclear floor says what would show it holds**, computed, never a writer's guess: a `To show the floors hold`
-  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`121 cases,
-  $3.09`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
+  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`204 cases,
+  $5.22`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
   already clears and only lost trials keep it open; a cost floor's no-difference cell blank, since arms that do not
-  differ are never shown cheaper). A rate's count is the bounded interval computed again over this run's cases
-  repeated to that many, so it keeps their spread and the interval's small-sample excess; scaled as one over the
-  square root of the cases, a dozen cases' bounded interval would overstate the need by up to about twice. It assumes
-  new cases vary as these did, so the line under the table calls each count about. It counts cases: repeats of a case
+  differ are never shown cheaper). Four runs in five of a rate's count show it, on the bounded test that holds a
+  floor. The count is read from how far one case's change spreads in this run, or from each arm's own rate where the two
+  share too few cases to pair. This run's cases repeated until their interval clears would give a smaller count that
+  only about half of real runs settle, since a real run has its own luck. It assumes new cases vary as these did, so the
+  line under the table calls each count about. Where every case read alike nothing says how far new ones will vary, so
+  the count is the fewest that could show it: `at least 41 cases`. It counts cases: repeats of a case
   narrow an interval only by steadying each case's share, far less than new cases do. A count is always more than the
   run had, and where every count is, the line says so: `This run used 12 cases; showing the floors hold needs about
-  121 to 223, more than it ran.` A floor broken or held projects nothing.
+  204 to 383, more than it ran.` A floor broken or held projects nothing.
 - **Contrasts**: one table headed by its control (`Against v1`), a row per reading: `Reading | Arm | ▸ control | Value |
   Change | 95% interval (adjusted for 42 comparisons) | Verdict | Cases`, the interval's header saying what the
   family's intervals hold at together, each value with its interval, the change and its interval drawn in the row

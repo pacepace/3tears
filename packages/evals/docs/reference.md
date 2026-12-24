@@ -628,7 +628,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`campaign_report`** · function · The campaign's page — THE answer to "what is this campaign's report", for every caller and every campaign.
   <br>`campaign_report(host: EvalHost, campaign_id: str, scope_id: str, *, trials: TrialDetail = 'table', lead: Sequence[ReportBlock] | None = None) -> CampaignReport`
 - **`create_campaign`** · function · Create and persist a campaign: one question, its arms, its aspects and its floors.
-  <br>`create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None) -> EvalCampaign`
+  <br>`create_campaign(storage: CampaignStore, definition: dict[str, Any], *, scope_id: str, created_by: str, profile: HostProfile, exploratory: bool = False, aspects_from: Sequence[str | Mapping[str, Any]] = (), declared_at: str | None = None, code_since: CodeSince | None = None) -> EvalCampaign`
 - **`declarable_axes`** · *host contract* · function · The axes a campaign may declare on this host, read off the registry the gate decides with.
   <br>`declarable_axes(profile: HostProfile) -> DeclarableAxes`
 - **`dollars_text`** · function · Spend as a person reads it, by the one money rule (`spell_dollars`): cents under $100, whole dollars from it, so a sentence and the table beside it read one amount alike.
@@ -638,7 +638,7 @@ The engine's analysis package: campaigns, context bundles, generated analyses an
 - **`frontier`** · function · Rank each subject's variants on quality x cost x latency, cheapest above bar.
   <br>`frontier(storage: LensStore, scope_id: str, *, list_runs: RunLister, bar: float | str | None = None, subject_id: str | None = None, status: str | None = 'completed', profile: HostProfile | None = None, control_variant_key: str | None = None) -> dict[str, Any]`
 - **`gate_verdicts`** · function · Gate a report's typed verdicts: fail on the outcomes named, and never pass one the evidence left undecided.
-  <br>`gate_verdicts(verdicts: Sequence[Verdict], *, fail_on: Iterable[str] = ('regressed', 'strong-evidence-worse', 'breached', 'undecided-guardrail'), readings: Iterable[str] | None = None) -> GateResult`
+  <br>`gate_verdicts(verdicts: Sequence[Verdict], *, fail_on: Iterable[str] = ('regressed', 'strong-evidence-worse', 'breached', 'undecided-guardrail'), readings: Iterable[str] | None = None, code_since: CodeSince | None = None) -> GateResult`
 - **`humanize`** · *host contract* · function · An identifier as a reader is shown it after its first mention.
   <br>`humanize(kind: HumanizeKind, identifier: str) -> str`
 - **`inspect_campaign_bundle`** · *host contract* · function · Assemble one aspect's context bundle of a campaign and return it, without generating.
@@ -2029,8 +2029,8 @@ usage: python -m threetears.evals gate [-h] --host MODULE:FACTORY --scope SCOPE
                                        [--fail-on OUTCOMES] [--reading MEASURE]
                                        campaign
 
-Exit 4 when the campaign's verdicts include an outcome --fail-on names — the CI gate. No model is
-called.
+Exit 4 when the campaign's verdicts include an outcome --fail-on names, or the code it tested is
+known to have changed since: the CI gate. No model is called.
 
 positional arguments:
   campaign              the campaign, by id
@@ -2040,10 +2040,10 @@ options:
   --host MODULE:FACTORY
                         the host to work in
   --scope SCOPE         the scope to read and write in
-  --fail-on OUTCOMES    comma-separated outcomes that fail the gate, of regressed, strong-
-                        evidence-worse, not-separated, untested, breached, undecided-guardrail,
-                        missed, undecided-bar (default regressed,strong-evidence-
-                        worse,breached,undecided-guardrail)
+  --fail-on OUTCOMES    comma-separated outcomes that fail the gate, of regressed,
+                        strong-evidence-worse, not-separated, untested, breached,
+                        undecided-guardrail, missed, undecided-bar (default
+                        regressed,strong-evidence-worse,breached,undecided-guardrail)
   --reading MEASURE     gate only this reading, by key or as the report heads it; repeat for more
                         (default: every reading)
 ```

@@ -37,7 +37,6 @@ from threetears.evals.analysis.report.keys.reads import (
     _SLICE_DERIVED,
     _input_unit_phrases,
     _money_per,
-    held_means,
     money_set,
 )
 from threetears.evals.analysis.report.keys.separation import _arms
@@ -58,6 +57,7 @@ from threetears.evals.analysis.report.keys.weakest import _COMPARISONS_SLOT
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band, luck_said, luck_share
 from threetears.evals.analysis.per_input import kept_for
 from threetears.evals.analysis.report_input import SHARE_UNIT, ReportInput
+from threetears.evals.analysis.report_margins import held_means
 from threetears.evals.kernel.numbers import CENT
 
 if TYPE_CHECKING:

@@ -295,9 +295,10 @@ _PLANNER = "; each extend the cases the caveat step's planner sizes, at most 100
 #: (:class:`MeasuredRow`); a caveat on looks quotes one of them by name with its setting
 #: (:func:`looks_false_separation`) and never a rate no row states. A row is a reference figure, never a campaign's
 #: own rate: a campaign launched smaller, extended by more cases a step, or reading several claims at once can err more.
-#: The planner-sized rows measure the capped procedure: with no true difference the planner's size is often thousands of
-#: cases, so the cap of 100 a step makes most extends +100; a planner sized otherwise, or a cap set by a corpus, is
-#: measured anew.
+#: The planner-sized rows measure the capped procedure with the planner the caveat steps use for that test (a pass rate
+#: sized for the strict test that reads it, a mean by a t interval's plain formula): with no true difference its size is
+#: often thousands of cases, so the cap of 100 a step makes most extends +100; a planner sized otherwise, or a cap set
+#: by a corpus, is measured anew.
 FALSE_SEPARATION: Final[Mapping[str, MeasuredRow]] = MappingProxyType(
     {
         "t, fixed batches, no plan": MeasuredRow(
@@ -352,7 +353,7 @@ FALSE_SEPARATION: Final[Mapping[str, MeasuredRow]] = MappingProxyType(
             "bounded",
             "planner_extends",
             None,
-            (0.0166, 0.0479, 0.0731, 0.0923),
+            (0.0159, 0.0449, 0.0659, 0.0873),
             10_000,
             (20, 40),
             100,
@@ -362,7 +363,7 @@ FALSE_SEPARATION: Final[Mapping[str, MeasuredRow]] = MappingProxyType(
             "bounded",
             "planner_extends",
             2,
-            (0.0059, 0.0203, 0.0348, 0.0448),
+            (0.0059, 0.0194, 0.0309, 0.0406),
             10_000,
             (20, 40),
             100,
@@ -372,7 +373,7 @@ FALSE_SEPARATION: Final[Mapping[str, MeasuredRow]] = MappingProxyType(
             "bounded",
             "planner_extends",
             3,
-            (0.0026, 0.0125, 0.0212, 0.0288),
+            (0.0036, 0.0112, 0.0189, 0.0264),
             10_000,
             (20, 40),
             100,
