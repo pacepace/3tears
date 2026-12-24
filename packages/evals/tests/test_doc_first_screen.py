@@ -621,25 +621,23 @@ def _spreads(*spreads: float | None) -> _Change:
 @pytest.mark.parametrize(
     ("spreads", "said"),
     [
-        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
-        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here as likely or clear."),
+        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here"),
+        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here"),
         (
             (20.0, 60.0),
-            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here as "
-            "likely or clear.",
+            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here",
         ),
         (
             (60.0, None),
-            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here as "
-            "likely or clear.",
+            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here",
         ),
     ],
 )
 def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_page_s_words(
     spreads: tuple[float | None, ...], said: str
 ) -> None:
-    """Of the page's own words: a plain paired test at the edge of "likely", never the test that decides, whose size is
-    in Method under its own name."""
+    """Of the page's own words: a plain paired test at the edge of "likely", whose level the line names, since a launch
+    estimate reads the same run at another; never the test that decides, whose size is in Method under its own name."""
     given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
     held = _input(*given)
     stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
@@ -647,7 +645,8 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     cases = int(float(str(resolve(f"{prefixes[0]}.cases", held).value)))
     gaps = [round(paired_detectable_difference(cases, spread, alpha=LUCK_EDGE)) for spread in spreads if spread]
     strict = [round(float(str(resolve(f"{prefix}.detectable_gap_strict", held).value))) for prefix in prefixes]
-    line = f"With this many cases, {said.format(*gaps)}"
+    line = f"With this many cases, {said.format(*gaps)} as likely or clear (luck of 10% or less)."
+    assert LUCK_EDGE == 0.10, "the level the line names is the one its size is read at"
 
     page = _page(given=given)
 
@@ -658,6 +657,28 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
     assert "the one behind “proven”, would usually call a gap in pass rate" in method and max(strict) > max(gaps)
     assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
+
+
+def _in_common(shared: int, *, of: int) -> _Change:
+    """Every test's change read on the ``shared`` cases both arms ran, of the ``of`` each ran."""
+
+    def change(held: dict[str, Any]) -> None:
+        for aspect in held["aspects"]:
+            aspect["readings"] = [
+                {**reading, "cases": [of, of], "paired_cases": shared} for reading in aspect["readings"]
+            ]
+
+    return change
+
+
+def test_the_gap_a_page_can_miss_is_read_on_the_cases_both_arms_ran() -> None:
+    """Two arms of 40 cases with 20 in common are read on those 20 alone, so that is the run the sizes are for, in the
+    page's own words and for the test that decides: 40 cases would tell 12 points, or 18."""
+    page = _page(given=(_spreads(30.0), _in_common(20, of=40)))
+    assert page.compare is not None and "smaller than about 17 points" in page.compare.missed
+    (method,) = [term.text for term in page.method if term.term == "Page one's table"]
+    assert "31 points" in method
+    assert [round(paired_detectable_difference(cases, 30.0, alpha=LUCK_EDGE)) for cases in (20, 40)] == [17, 12]
 
 
 def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated() -> None:

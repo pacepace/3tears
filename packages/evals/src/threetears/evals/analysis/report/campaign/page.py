@@ -488,11 +488,14 @@ def _lead_blocks(
                 # The decision is what the page sets in bold; the figure it is read from follows it, regular.
                 by_figure = luck is not None and row.reading == "unclear"
                 against = f"; {MARGIN_UNCLEAR}" if by_figure and row.margin is not None else ""
-                closed = (
-                    f"{decision}: luck alone would do this {luck_said(luck.luck)}{against}."
-                    if by_figure and luck
-                    else f"{decision}."
-                )
+                held_open = luck.unknown_said(row.arm_label, readings.control_label) if luck is not None else None
+                if by_figure and luck is not None and luck.undecided:
+                    closed = f"{decision}: {held_open}{against}."
+                elif by_figure and luck is not None:
+                    closed = f"{decision}: luck alone would do this {luck_said(luck.luck)}{against}."
+                    closed += f" {held_open}." if held_open else ""
+                else:
+                    closed = f"{decision}."
                 figures_said = row_figures(
                     row,
                     readings.control_label,

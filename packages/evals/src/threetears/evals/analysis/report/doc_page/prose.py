@@ -8,8 +8,8 @@ Each check reads prose as ``(field path, text)`` pairs, so it holds for whatever
 - :func:`literal_faults`: prose typing a number itself rather than through a figure key (GENERATOR §6.2's D3 rule,
   :func:`~threetears.evals.analysis.report.figure_keys.literal_numbers`), with an optional pattern of further phrases
   a caller allows.
-- :func:`unit_faults`: prose writing a unit right after a key that prints it, and money per reply under one cent keyed
-  per reply on a page that states its costs per 1,000.
+- :func:`unit_faults`: prose writing a unit right after a key that prints it, money per reply under one cent keyed
+  per reply on a page that states its costs per 1,000, and a cost whose sentence states a count it is not written on.
 - :func:`split_sentences`: prose as its sentences, by which a claim's heading is told from its body and a page-one part's
   sentences are counted.
 - :func:`internal_ids` and :func:`typed_ids`: the ids that read as ids and differ from their reader names (an arm's
@@ -28,7 +28,13 @@ from threetears.evals.analysis.report.cost_unit import per_count
 from threetears.evals.analysis.report.keys.figure import Figure, FigureKey, PERCENTILE_NAMES
 from threetears.evals.analysis.report.keys.names import internal_arm_ids, reader_names
 from threetears.evals.analysis.report.keys.reads import cost_basis, cost_ruler
-from threetears.evals.analysis.report.keys.resolve import format_figure, keys_in, literal_numbers, resolve
+from threetears.evals.analysis.report.keys.resolve import (
+    format_figure,
+    keys_in,
+    literal_numbers,
+    on_typed_count,
+    resolve,
+)
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.report_input import ReportInput
@@ -176,8 +182,9 @@ def _sub_cent(figure: Figure, key: FigureKey) -> bool:
 def unit_faults(
     texts: Iterable[tuple[str, str]], report_input: ReportInput, *, forms: PageForms | None = None
 ) -> Iterator[_Fault]:
-    """No prose writes a unit right after a key that prints it, and money per reply under one cent is keyed per
-    1,000 where the page states its costs so.
+    """No prose writes a unit right after a key that prints it, money per reply under one cent is keyed per 1,000
+    where the page states its costs so, and no sentence states a count of what a cost counts that the cost is not
+    written on.
 
     A key that does not parse, resolve or suit its filters is passed over here: the key check refuses it at its path.
 
@@ -215,6 +222,14 @@ def unit_faults(
                     (
                         f"writes {word!r} right after {written}, which code spells {spelled!r}, its unit included: "
                         "a key prints its own unit, so drop the word"
+                    ),
+                )
+            if on_typed_count(figure, key.filters, text, key.span)[1]:
+                yield (
+                    path,
+                    (
+                        f"states a count of {figure.per} that {written} is not written on: right after the key write "
+                        f"the count it is per (`{written} per 1k {figure.per}`), 1,000 or 1,000,000 and no other"
                     ),
                 )
             if per_thousand and _sub_cent(figure, key):

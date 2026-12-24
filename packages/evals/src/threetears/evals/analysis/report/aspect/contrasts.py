@@ -5,6 +5,7 @@ the contrasts table and its rows (:func:`contrast_rows`).
 
 from __future__ import annotations
 
+import functools
 import math
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NamedTuple
@@ -20,6 +21,7 @@ from threetears.evals.analysis.bundle.comparisons import question_margin, read_b
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.cells import cell_ref, unread_arms
 from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.analysis.depth import case_spread
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT, delta_unit
 from threetears.evals.analysis.references import resolve_reading
@@ -109,19 +111,19 @@ from threetears.evals.analysis.report.words import (
     standing_words,
     written_reason,
 )
+from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
     EQUIVALENCE_NEEDS_RANGE,
     EVIDENCE_STEPS,
     INTERVAL_LEVEL,
     UNPAIRED_PROJECTION_CAP,
-    UNPAIRED_PROJECTION_RESOLUTION,
     bet_decided_at,
-    bounded_cases_to_clear,
 )
 from threetears.evals.analysis.style import evidence_grade
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS
+from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.surface import DecisionSurface
 
 
@@ -1098,6 +1100,9 @@ class _ContrastRows(NamedTuple):
     #: The rows whose luck is withheld for their arms' uneven repeats, each by its reading and arm: a line under the
     #: table says why, since no cell of it does.
     withheld: list[str]
+    #: Why a row on the pass is said no more strongly, where trials whose pass is unknown are the reason: each reading's
+    #: heading and the sentence.
+    unknown: list[str]
 
 
 def _contrast_table_rows(
@@ -1122,6 +1127,7 @@ def _contrast_table_rows(
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
     withheld: list[str] = []
+    unknown: list[str] = []
     lucks = [
         comparison_change(bundle, one)
         for family in families
@@ -1166,6 +1172,9 @@ def _contrast_table_rows(
             luck = comparison_change(bundle, comparison)
             if luck is None and comparison_withheld(bundle, comparison):
                 withheld.append(f"{heading}, {verdict.arm}")
+            if luck is not None and verdict.control is not None:
+                if (held_open := luck.unknown_said(verdict.arm, verdict.control)) is not None:
+                    unknown.append(f"{heading}: {held_open}.")
             margin = _contrast_margin(bundle, comparison)
             # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
             # one whose margin is drawn draws the stricter interval, the one the margin is read on.
@@ -1271,16 +1280,18 @@ def _contrast_table_rows(
             if row["luck"].value == LUCK_UNKNOWN and row["interval"].value not in (None, row["range"].value):
                 said = str(row["verdict"].value).replace(UNDECIDED_NO_LUCK, UNDECIDED, 1)
                 row["verdict"] = TableCell(value=f"{said} ({row['interval'].value})")
-    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged, withheld)
+    return _ContrastRows(shown, statistics, under, bracketed, levels, lucky, ranged, withheld, unknown)
 
 
 def _withheld_note(laid: _ContrastRows) -> list[ReportBlock]:
-    """The line under a contrasts table that says why some row, or every one, holds no luck figure where its arms ran
-    different numbers of repeats: the run's design, which a rerun can mend."""
+    """The lines under a contrasts table that say why some row, or every one, holds no luck figure where its arms ran
+    different numbers of repeats, the run's design, which a rerun can mend; and which row on the pass is said no more
+    strongly for the trials whose pass is unknown."""
+    notes: list[ReportBlock] = [_note(said) for said in laid.unknown]
     if not laid.withheld:
-        return []
+        return notes
     every = len(laid.withheld) == len(laid.shown)
-    return [_note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
+    return [*notes, _note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
 
 
 def _comparison_blocks(
@@ -1425,9 +1436,10 @@ def _comparison_blocks(
 def claim_share_plans(
     bundle: AnalysisContextBundle, *, forms: PageForms | None = None, arm_labels: Mapping[str, str] | None = None
 ) -> list[str]:
-    """About how many cases would decide each undecided claim share reading, one sentence per arm, as its page and the
-    quick print say it: ``Planning estimate for v2 against v1: if new cases come out like these, about 19 cases in
-    all would decide Share of answers with a false claim (answer.claims, judged).``
+    """About how many cases would decide each undecided claim share reading in four runs of five, one sentence per arm,
+    as its page and the quick print say it: ``Planning estimate for v2 against v1: if new cases come out like these,
+    about 26 cases in all would decide Share of answers with a false claim (answer.claims, judged) four times in
+    five.``
 
     A claim share moves only on the cases that hold a claim to count, so a handful of cases often leaves one undecided
     where the arms look apart, and "undecided" alone reads as "no difference" (#1304). Said only where more cases could
@@ -1480,16 +1492,17 @@ def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict
 
 
 def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> tuple[int, bool] | None:
-    """About how many cases would decide an undecided reading on 0 to 1 at the level its family reads it at, on cases
-    like the ones run (their own values, repeated): a size to plan by. A reading the mixture bet read is read by that
-    bet carried on over the repeats (:func:`~threetears.evals.analysis.stats.bet_decided_at`), any other by the
-    bounded interval the engine projects its floors with
-    (:func:`~threetears.evals.analysis.stats.bounded_cases_to_clear`). Always more than ran, with whether even that
-    many would not: the count then is the most the search reads, as an unpaired floor's projection does
+    """About how many cases would decide an undecided reading on 0 to 1 four times in five
+    (:data:`~threetears.evals.analysis.separation.POWER`), by the test that reads it and at the level its family reads
+    it at, if new cases come out like the ones run: a size to plan by. A reading the running bet decides is these
+    cases carried on until it does (:func:`_cases_to_carry_on`); any other is one fresh run of that many, sized as
+    every reading the engine tests is (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`). Always
+    more than ran, with whether even that many would not: the count then is the most a plan reads
     (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run).
 
     None where no number of cases would decide it as it stands: a reading already decided or not tested, arms that read
-    alike, or a secondary reading of a question decided on its primary, which decides nothing.
+    alike, or a secondary reading of a question decided on its primary, which decides nothing. None too where every
+    case differs by the same amount, since nothing then says how far new ones will vary.
     """
     values, level, delta = comparison.case_values, family.interval_level, comparison.delta
     if (
@@ -1502,28 +1515,66 @@ def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> 
     ):
         return None
     control, contrast = values
-    ran = min(len(control), len(contrast))
+    ran, paired = min(len(control), len(contrast)), comparison.test == "paired"
     most = max(UNPAIRED_PROJECTION_CAP, 4 * ran)
-    needed: int | None
     if comparison.evidence_better is not None:
-        times = math.ceil(most / ran)
-        held = bet_decided_at(control * times, contrast * times, value_range=(0.0, 1.0), alpha=1.0 - level)
-        needed = held[0] if held is not None else most + 1
+        needed = _cases_to_carry_on(tuple(control), tuple(contrast), 1.0 - level, most)
     else:
-        low, high = (control, contrast) if delta > 0 else (contrast, control)
-        needed = bounded_cases_to_clear(
-            low,
-            high,
-            paired=comparison.test == "paired",
-            value_range=(0.0, 1.0),
-            confidence=level,
-            room=abs(delta),
-            cap=most,
-            resolution=UNPAIRED_PROJECTION_RESOLUTION,
-        )
-    if needed is None:
-        return None
+        try:
+            needed = reading_cases_to_settle(
+                case_spread(values, None) if paired else None,
+                100 * delta,
+                0.0,
+                level,
+                sided=2,
+                power=POWER,
+                rate=100 * math.fsum(control) / len(control),
+            )
+        except PastAnyPlan:
+            needed = most + 1
+        except NoSpread:
+            # NOSILENT: every case differs alike, which is no fault: no share of runs can be promised, so none is said.
+            return None
     return (most, True) if needed > most else (max(needed, ran + 1), False)
+
+
+#: The seeded runs :func:`_cases_to_carry_on` carries on: enough to read four in five to about three points.
+_RUNS_CARRIED_ON = 200
+
+
+@functools.lru_cache(maxsize=256)
+def _cases_to_carry_on(control: tuple[float, ...], contrast: tuple[float, ...], alpha: float, most: int) -> int:
+    """The cases in all by which the running bet has decided in four runs of five, each these paired cases carried on
+    with new ones drawn from them, seeded, and read by the bet itself
+    (:func:`~threetears.evals.analysis.stats.bet_decided_at`); ``most + 1`` where fewer had by ``most``.
+
+    The bet is read after every case, so a decision made on the way stands. Its cases merely repeated in order would
+    say where one run with no luck in it decides, which is about an even chance for a real one.
+    """
+    ran = len(control)
+
+    def decided(cases: Sequence[int]) -> int | None:
+        held = bet_decided_at(
+            [control[case] for case in cases], [contrast[case] for case in cases], value_range=(0.0, 1.0), alpha=alpha
+        )
+        return None if held is None else held[0]
+
+    # With no luck in it a run decides by here: past the most, no need to draw one.
+    even = decided([case % ran for case in range(most)])
+    if even is None:
+        return most + 1
+    draws = [SeededDraw(f"carried-on-{run}") for run in range(_RUNS_CARRIED_ON)]
+    runs = [list(range(ran)) for _ in draws]
+    asked, reach = math.ceil(POWER * len(runs)), even
+    while True:
+        reach = min(2 * reach, most)
+        for draw, cases in zip(draws, runs):
+            cases.extend(draw.below(ran) for _ in range(reach - len(cases)))
+        found = sorted(at for cases in runs if (at := decided(cases)) is not None)
+        if len(found) >= asked:
+            return found[asked - 1]
+        if reach >= most:
+            return most + 1
 
 
 def _nothing_compared_note(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[ReportBlock]:

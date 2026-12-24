@@ -882,7 +882,10 @@ def test_a_floor_on_an_aspect_with_no_rate_still_has_a_row_to_settle() -> None:
     (row,) = _lines(page, r"^\| v2 \| .* \| tone \| the 5-point floor holds \|")
     # Worded as what the floor reads there: the share answered, never a pass rate.
     assert "the share answered cannot separate the arms (both 20 of 20)" in row, row
-    assert "A floor reads every rate its clause names, so its count can need more than the share answered's." in page
+    assert (
+        "A floor reads every rate its clause names, so its count can need more than the share answered's: it is the "
+        "count for the rate that needs most." in page
+    )
     assert _lines(page, r"^\| no share answered drops by more than 5 points \| Share answered \|")
     left = page.replace("tone has no pass rate", "")
     assert "pass rate" not in left.lower().replace("such as a pass rate dropping too far", ""), "no other pass rate"

@@ -9,13 +9,13 @@ the HTML page and the Markdown say them alike and a translation replaces them in
 
 from __future__ import annotations
 
-from collections.abc import Sequence
-from dataclasses import dataclass
-from typing import Final
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from typing import Final, Protocol
 
 __all__ = [
     "every_check_said",
-    "PassGap",
+    "PassGaps",
     "pass_said",
     "ADDS_LEAD",
     "LEAVES_OUT_LEAD",
@@ -184,12 +184,13 @@ OF_WHICH: Final = "of which: {source}"
 PASS_RULE_TITLE: Final = "What a pass is"
 PASS_RULE_HEADER: Final = "A trial passes when"
 _PASS_FINISHED: Final = "the arm answered, and all of these hold."
-#: The same where a check the pass is made of was read on none of an arm's trials, or a trial was read on none of them:
-#: which was never read, on every arm or on one, and the trials left out of each arm's pass rate for it.
-_PASS_AS_READ: Final = "the arm answered, and each of these that was read on the trial holds."
+#: What of a declared pass was not read on every trial: a check about some cases only, one never read at all, how far each
+#: arm was read on one it was read on less than it should be, and the trials left out of each arm's pass rate for it.
+_PASS_NONE_READ: Final = "the arm answered, and holds every check its pass is made of."
+_PASS_SOME_CASES: Final = "{name}, on the {cases} that {have} it"
 _PASS_NEVER_READ: Final = "Never read on any trial: {names}."
-_PASS_NOT_READ_ON: Final = "Never read on {arm}, whose passes say nothing of it: {names}."
-_PASS_UNREAD: Final = "Trials none of these checks was read on, which no pass rate counts: {arms}."
+_PASS_NOT_READ_ON: Final = "Read on fewer trials than it applies to: {checks}."
+_PASS_UNREAD: Final = "Trials missing a check their pass needs, which no pass rate counts: {arms}."
 _PASS_CHECKED: Final = "Code checks: {names}."
 _PASS_NOT: Final = "Must not be true: {names}."
 _PASS_MUST: Final = "Must be true: {names}."
@@ -239,33 +240,100 @@ CHECKS_SAID: Final = "{count} run by code, each with its rule"
 FINDINGS_SAID: Final = "{count} the editor left open"
 
 
-@dataclass(frozen=True)
-class PassGap:
-    """What of a declared pass was never read on one arm.
+class _ReadOn(Protocol):
+    """How far an arm was read on one check of the pass, in a bundle or a report's input."""
 
-    :ivar arm: The arm's name.
-    :ivar unread: The trials none of the pass's checks was read on, as the page prints the count; empty for none.
-    :ivar ran: The trials it ran, printed the same way.
-    :ivar checks: The checks read on none of its trials, by the name the page's tables use.
+    @property
+    def read(self) -> int: ...
+
+    @property
+    def trials(self) -> int: ...
+
+    @property
+    def cases(self) -> int: ...
+
+
+class _PassRow(Protocol):
+    """An arm's scoreboard row, in a bundle or a report's input."""
+
+    @property
+    def ran(self) -> int | None: ...
+
+    @property
+    def lost(self) -> Mapping[str, int]: ...
+
+    @property
+    def cases(self) -> int | None: ...
+
+    @property
+    def unread_pass_checks(self) -> Mapping[str, _ReadOn]: ...
+
+
+@dataclass(frozen=True)
+class PassGaps:
+    """What of a declared pass was not read on every trial of an aspect's arms, in the page's names and counts.
+
+    :ivar never: The checks no trial was read on.
+    :ivar about: The checks about some cases only, by name, each as the rule says it.
+    :ivar short: Each check an arm was read on over fewer trials than it applies to: check, trials read, trials, arm.
+    :ivar lost: Each arm with trials left out of its pass rate for it: arm, those trials, the trials it ran.
     """
 
-    arm: str
-    unread: str
-    ran: str
-    checks: tuple[str, ...]
+    never: tuple[str, ...] = ()
+    about: Mapping[str, str] = field(default_factory=dict)
+    short: tuple[tuple[str, str, str, str], ...] = ()
+    lost: tuple[tuple[str, str, str], ...] = ()
 
+    @classmethod
+    def of(
+        cls, rows: Sequence[tuple[str, _PassRow]], *, named: Callable[[str], str], count: Callable[[int], str]
+    ) -> PassGaps:
+        """The gaps an aspect's scoreboard rows hold.
 
-def _gaps_said(gaps: Sequence[PassGap]) -> list[str]:
-    never = [name for name in gaps[0].checks if all(name in gap.checks for gap in gaps)] if gaps else []
-    said = [_PASS_NEVER_READ.format(names="; ".join(never))] if never else []
-    for gap in gaps:
-        if apart := [name for name in gap.checks if name not in never]:
-            said.append(_PASS_NOT_READ_ON.format(arm=gap.arm, names="; ".join(apart)))
-    if unread := [
-        _EVERY_CHECK_ARM.format(arm=gap.arm, passed=gap.unread, usable=gap.ran) for gap in gaps if gap.unread
-    ]:
-        said.append(_PASS_UNREAD.format(arms="; ".join(unread)))
-    return said
+        :param rows: Each arm's name and row, in the page's order.
+        :param named: What the page calls a check, by its key.
+        :param count: How the page prints a count.
+        :return: The gaps; none where every check was read on every trial, or the aspect declares no pass checks.
+        """
+        reads = {key: [row.unread_pass_checks.get(key) for _, row in rows] for _, row in rows for key in row.unread_pass_checks}
+        about = {}
+        for key, held in reads.items():
+            ran = [row.cases if on is None else on.cases for on, (_, row) in zip(held, rows, strict=True)]
+            if any(on is not None and on.cases != row.cases for on, (_, row) in zip(held, rows, strict=True)) and any(ran):
+                name, several = named(key), set(ran) != {1}
+                cases = "cases" if several else "case"
+                if len(set(ran)) == 1 and ran[0] is not None:
+                    cases = f"{count(ran[0])} {cases}"
+                about[name] = _PASS_SOME_CASES.format(name=name, cases=cases, have="have" if several else "has")
+        return cls(
+            never=tuple(named(key) for key, held in reads.items() if not any(on is None or on.trials for on in held)),
+            about=about,
+            short=tuple(
+                (named(key), count(on.read), count(on.trials), arm)
+                for key, held in reads.items()
+                for on, (arm, _) in zip(held, rows, strict=True)
+                if on is not None and on.read < on.trials
+            ),
+            lost=tuple(
+                (arm, count(unread), count(row.ran) if row.ran is not None else "–")
+                for arm, row in rows
+                if (unread := row.lost.get("pass_unread", 0))
+            ),
+        )
+
+    def said(self) -> list[str]:
+        """The gaps as the rule says them, after what a pass is made of.
+
+        :return: The sentences; what is about some cases only is said beside each check's name.
+        """
+        said = [_PASS_NEVER_READ.format(names="; ".join(self.never))] if self.never else []
+        if self.short:
+            on = "; ".join(f"{name}, {read} of {trials} on {arm}" for name, read, trials, arm in self.short)
+            said.append(_PASS_NOT_READ_ON.format(checks=on))
+        if self.lost:
+            arms = "; ".join(_EVERY_CHECK_ARM.format(arm=arm, passed=lost, usable=ran) for arm, lost, ran in self.lost)
+            said.append(_PASS_UNREAD.format(arms=arms))
+        return said
 
 
 def pass_said(
@@ -279,7 +347,7 @@ def pass_said(
     outside: Sequence[str] = (),
     boundary: Sequence[str] = (),
     guardrails: Sequence[str] = (),
-    gaps: Sequence[PassGap] = (),
+    gaps: PassGaps = PassGaps(),
 ) -> str:
     """What a pass is on one aspect, as every page says it after :data:`PASS_RULE_HEADER`: what it holds a trial to, then
     what was graded and fails none, each by the name the page's tables use.
@@ -293,11 +361,11 @@ def pass_said(
     :param outside: What a declared pass leaves out.
     :param boundary: The judged guardrails.
     :param guardrails: The check measures declared guardrails, which a declared pass never holds.
-    :param gaps: What of a declared pass was never read, an entry for each arm.
+    :param gaps: What of a declared pass was not read on every trial.
     :return: The sentences.
     """
     held = [
-        part.format(names="; ".join(names), threshold=threshold)
+        part.format(names="; ".join(gaps.about.get(name, name) for name in names), threshold=threshold)
         for part, names in (
             (_PASS_CHECKED, checks),
             (_PASS_MUST, must),
@@ -312,9 +380,8 @@ def pass_said(
         for part, names in ((_PASS_OUTSIDE, outside), (_PASS_APART, boundary), (_PASS_GUARDRAILS, guardrails))
         if names
     ]
-    missed = _gaps_said(gaps)
-    opens = _PASS_AS_READ if missed else _PASS_FINISHED if held else _PASS_NOTHING
-    return " ".join([opens, *held, *missed, *apart])
+    opens = _PASS_FINISHED if held else _PASS_NONE_READ if gaps.never else _PASS_NOTHING
+    return " ".join([opens, *held, *gaps.said(), *apart])
 
 
 def every_check_said(counts: Sequence[tuple[str, str, str]], *, late: bool) -> str:

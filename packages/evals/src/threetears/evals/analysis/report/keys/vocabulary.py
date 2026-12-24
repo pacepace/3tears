@@ -39,7 +39,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
-from threetears.evals.analysis.report_margins import lead_aspect
+from threetears.evals.analysis.report_margins import lead_aspect, rate_scale
 from threetears.evals.analysis.significance import SeparationTest
 
 
@@ -219,16 +219,6 @@ def _reading(aspect: Aspect, arm_id: str) -> Reading:
     return next(reading for reading in aspect.readings if reading.arm == arm_id)
 
 
-def _rate_scale(values: Iterable[float | None]) -> Scale:
-    """A rate's scale read from its figures: shares when every one lies in 0 to 1, percents otherwise.
-
-    The input copies each rate as the pipeline gave it, and a judged pass rate carries no unit, so its scale is read
-    from the values themselves.
-    """
-    present = [value for value in values if value is not None]
-    return "share" if all(0 <= value <= 1 for value in present) else "percent"
-
-
 def _measure_scale(measure: Measure) -> tuple[Scale, str]:
     unit = measure.unit or ""
     if unit == "pct":
@@ -248,7 +238,7 @@ def _measure_scale(measure: Measure) -> tuple[Scale, str]:
 
 def _judged_scale(judged: Judged) -> Scale:
     if judged.scale == "pass_fail":
-        return _rate_scale(stat.mean for stat in judged.per_arm.values())
+        return rate_scale(stat.mean for stat in judged.per_arm.values())
     return "plain"
 
 

@@ -59,7 +59,7 @@ import math
 import re
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from statistics import NormalDist, variance
+from statistics import NormalDist, fmean, variance
 from types import MappingProxyType
 from typing import Final, Literal, Self
 
@@ -84,6 +84,7 @@ from threetears.evals.analysis.floors import (
     floor_readings,
     margin_reading,
     project_rate,
+    project_rate_by_repeats,
 )
 from threetears.evals.analysis.significance import looks_alpha, looks_confidence
 from threetears.evals.analysis.said import Said, SaidFigure
@@ -91,7 +92,7 @@ from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     SMALL_N_BAND_FLOOR,
-    bounded_difference_interval,
+    covering_interval,
     holm_adjust,
     interval_withheld,
     pooled_rate_interval,
@@ -127,6 +128,8 @@ __all__ = [
     "measure_interval_withheld",
     "PASSED_READING",
     "reading_name",
+    "projection_by_repeats",
+    "reading_projection",
     "reading_reason",
 ]
 
@@ -258,10 +261,11 @@ class AspectReading(EvalDocumentModel):
     arm_trials: int = Field(ge=0, description="Trials the candidate was measured on.")
     projection: SampleProjection | None = Field(
         description=(
-            "For an `unclear` row, the drop side only: the cases that would show the candidate no worse than the "
-            "control by more than the aspect's margin (read `within_margin`), counted at `within_interval`'s level "
-            "from it, as a floor's are. None for a settled row, for an aspect with no margin, or where "
-            "nothing can be projected. No gain is projected."
+            "For an `unclear` row, the drop side only: the cases at which four reruns in five would show the "
+            "candidate no worse than the control by more than the aspect's margin (read `within_margin`), at "
+            "`within_interval`'s level, as a floor's are. None for a settled row, for an aspect with no margin, or "
+            "where nothing can be projected. No gain is projected. A row frozen by a build that sized a coin toss "
+            "keeps that count: `reading_projection` reads today's."
         )
     )
     reason: str = Field(
@@ -290,6 +294,16 @@ class AspectReading(EvalDocumentModel):
         description=(
             "Of the paired cases the intervals read, those the two arms ran a different number of times. None where "
             "the cases are unpaired or no trials per case were carried."
+        ),
+    )
+    paired_cases: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The cases both arms ran under one test setup, which `change` and the intervals read case by case. Left "
+            "out where that is every usable case of the arm with fewer (and on a reading frozen before the field); 0 "
+            "where the two share too few cases to pair, and each arm is read on its own."
         ),
     )
     precision: Precision | None = Field(
@@ -380,6 +394,16 @@ class PairReading(EvalDocumentModel):
         description=(
             "Of the paired cases the interval reads, those the two arms ran a different number of times. None where "
             "the cases are unpaired or no trials per case were carried."
+        ),
+    )
+    paired_cases: int | None = Field(
+        default=None,
+        ge=0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The cases both arms ran under one test setup, which `change` and `interval` read case by case. Left "
+            "out where that is every usable case of the arm with fewer (and on a reading frozen before the field); 0 "
+            "where the two share too few cases to pair, and each arm is read on its own."
         ),
     )
     precision: Precision | None = Field(
@@ -806,9 +830,6 @@ class CampaignReadings(EvalDocumentModel):
 #: The fewest usable cases on every arm before a row can be shown either way: the floors' case floor.
 _CASE_FLOOR = SMALL_N_BAND_FLOOR
 
-#: The share range the pass rate's per-case values lie in.
-_RATE_RANGE = (0.0, 1.0)
-
 
 class _Floors:
     """One read's floor readings, each arm pair on each bundle read once at the nominal level.
@@ -849,7 +870,6 @@ class _Row:
     base: FloorReadings
     rate: RateReading
     confirmatory: bool
-    per_case_usd: float | None
     rigs: list[str]
     levels: dict[float, RateReading]
     drops: dict[float, tuple[FloorOutcome, Said]]
@@ -861,10 +881,7 @@ class _Row:
         if confidence == self.rate.confidence or self.rate.samples is None:
             return self.rate
         if confidence not in self.levels:
-            control, contrast = self.rate.samples
-            interval = bounded_difference_interval(
-                control, contrast, paired=self.rate.paired, value_range=_RATE_RANGE, confidence=confidence
-            )
+            interval = self.rate.interval_at(confidence)
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
@@ -1136,14 +1153,13 @@ def _shared_rigs(bundle: AnalysisContextBundle, first: str, second: str) -> list
     ]
 
 
-def _change(rate: RateReading) -> float:
-    """The second arm's pass rate minus the first's (the candidate's minus the control's), in points: the mean of the
-    per-case shares the interval reads, so the change always lies in its interval; on the trial counts only where the
-    rate carries no per-case shares."""
+def _paired_cases(rate: RateReading, fewest: int | None) -> int | None:
+    """The cases a rate reads case by case, where the arms' own counts do not say it: None where that is every usable
+    case of the arm with ``fewest``, or no per-case shares were read; 0 where the arms' cases do not pair."""
     if rate.samples is None:
-        return -rate.point_drop()
-    control, contrast = rate.samples
-    return 100 * (math.fsum(contrast) / len(contrast) - math.fsum(control) / len(control))
+        return None
+    paired = len(rate.samples[0]) if rate.paired else 0
+    return None if paired == fewest else paired
 
 
 def _rig_read(rate: RateReading, rigs: Sequence[str]) -> str | None:
@@ -1209,13 +1225,56 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         base=base,
         rate=rate,
         confirmatory=reading.confirmatory,
-        per_case_usd=case_cost_usd(bundle),
         rigs=_shared_rigs(bundle, control_key, reading.arm),
         levels={},
         drops={},
         depths=_depths(bundle),
     )
     return _row_reason(row, reading.reading, reading.gain_confidence, reading.drop_confidence)
+
+
+def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) -> SampleProjection | None:
+    """The cases that would settle one row left unclear against its margin, read again from its aspect's evidence by
+    the rule a rerun is sized by now, so a page states that count whatever build froze the row: one that sized a coin
+    toss stored about half of it (:attr:`AspectReading.projection`). For a row this build read, the row's own.
+
+    :param reading: The row, as read (relabelled for print or not).
+    :param bundle: The evidence of the row's aspect, the bundle the row was read from.
+    :return: The projection; None for a settled row, one on an aspect with no margin, and where nothing can be
+        projected.
+    """
+    control = _bundle_control(bundle)
+    if reading.reading != "unclear" or reading.margin is None or reading.within_interval is None or control is None:
+        return None
+    base = floor_readings(bundle, control, reading.arm)
+    rate, run_cases = base.pass_rate(), base.run_cases()
+    if rate is None or not run_cases:
+        return None
+    per_case = case_cost_usd(bundle, (control, reading.arm))
+    return project_rate(rate, cases=run_cases, margin=reading.margin, per_case_usd=per_case)
+
+
+def projection_by_repeats(reading: AspectReading, bundle: AnalysisContextBundle) -> SampleProjection | None:
+    """One row's projection as a version 3 campaign fingerprint digested it, read again from its aspect's evidence: the
+    counts at which the interval on these cases, repeated, clears the margin
+    (:func:`~threetears.evals.analysis.floors.project_rate_by_repeats`), priced over every arm the aspect ran.
+
+    :param reading: The row, as read.
+    :param bundle: The evidence of the row's aspect.
+    :return: The projection; None where nothing can be projected.
+    """
+    control = _bundle_control(bundle)
+    if reading.margin is None or control is None:
+        return None
+    base = floor_readings(bundle, control, reading.arm)
+    rate, fewest = base.pass_rate(), base.fewest_cases()
+    if rate is None or not fewest:
+        return None
+    projection = project_rate_by_repeats(rate, cases=fewest, margin=reading.margin)
+    spent, most = [board.test_cost_usd for board in bundle.scoreboard], max(board.cases for board in bundle.scoreboard)
+    if projection is None or not most or any(cost is None for cost in spent):
+        return projection
+    return replace(projection, per_case_usd=sum(cost or 0.0 for cost in spent) / most)
 
 
 def _reason(
@@ -1256,6 +1315,8 @@ def _reason(
         return Said.of(f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases")
     if rate.interval[0] > 0:
         return Said.of(f"{arm}'s gain clears zero, but the lost trials could still take it back")
+    if (held_open := rate.held_open(control, arm) or row.at(drop_level).held_open(control, arm)) is not None:
+        return Said.of(held_open)
     if row.against_zero:
         # A superiority question: each direction against zero, at the level its family read it at.
         at_nominal = row.at(INTERVAL_LEVEL).interval or rate.interval
@@ -1312,7 +1373,7 @@ def campaign_readings(
     question: shown better, shown worse or unclear); one asked nothing is never shown worse and tests no drop. A row neither shown better nor shown worse reads ``within_margin`` where
     the floor's own reading of its pass rate against the margin, at the nominal level, is ``held`` (read, as a floor's
     is, at the level a plan of looks tightens it to). An unclear row
-    with a margin carries the cases that would show the candidate within it
+    with a margin carries the cases at which four reruns in five would show the candidate within it
     (:func:`~threetears.evals.analysis.floors.project_rate`, at the nominal level, as a floor's are).
     Per floor and candidate, :func:`~threetears.evals.analysis.floors.evaluate_floor`, at the nominal level
     with no correction. A row is confirmatory where the campaign asks that aspect a question (the bundle's
@@ -1389,7 +1450,6 @@ def campaign_readings(
         # reads it, and it spends none of the family's error, unless an arm failed to answer some trial, where the rate
         # is the share answered and its row compares that (``reads_answered``). Its floors are read all the same.
         rated = reads_a_rate(bundle)
-        per_case = case_cost_usd(bundle)
         for arm in candidates:
             if arm.variant_key == control_key:
                 continue
@@ -1410,7 +1470,6 @@ def campaign_readings(
                     base=memo.readings(bundle, control_key, arm.variant_key),
                     rate=rate,
                     confirmatory=bundle.question_declared,
-                    per_case_usd=per_case,
                     rigs=_shared_rigs(bundle, control_key, arm.variant_key),
                     levels={},
                     drops={},
@@ -1447,17 +1506,22 @@ def campaign_readings(
         drop_level = drop.level if drop is not None else None
         gain_rate = row.at(gain_level) if gain_level is not None else None
         drop_rate = row.at(drop_level) if drop_level is not None else None
-        # Read at the level its held is read at: the nominal one, or under a plan of looks the tighter one, so the
-        # interval shown and the cases projected are the ones the reading rests on.
+        # Read at the level its held is read at: the nominal one, or under a plan of looks the tighter one, which the
+        # cases projected are read at too, so both are the ones the reading rests on.
         within_rate = (
             row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
             if drop_kept(row) and row.margin is not None
             else None
         )
-        fewest = row.fewest()
+        run_cases = row.base.run_cases()
         projection = (
-            project_rate(within_rate, cases=fewest, margin=row.margin, per_case_usd=row.per_case_usd)
-            if reading == "unclear" and within_rate is not None and row.margin is not None and fewest
+            project_rate(
+                row.rate,
+                cases=run_cases,
+                margin=row.margin,
+                per_case_usd=case_cost_usd(checked[row.aspect], (row.control_key, row.arm_key)),
+            )
+            if reading == "unclear" and within_rate is not None and row.margin is not None and run_cases
             else None
         )
         readings.append(
@@ -1465,7 +1529,7 @@ def campaign_readings(
                 aspect=row.aspect,
                 arm=row.arm_key,
                 arm_label=row.arm_label,
-                change=_change(row.rate),
+                change=row.rate.change(),
                 rig=_rig_read(row.rate, row.rigs),
                 gain_interval=_points(gain_rate),
                 gain_confidence=gain_level,
@@ -1490,6 +1554,7 @@ def campaign_readings(
                 control_depth=row.depths.get(row.control_key),
                 arm_depth=row.depths.get(row.arm_key),
                 depth_differs=_depth_differs(row.rate),
+                paired_cases=_paired_cases(row.rate, row.base.fewest_cases()),
                 precision=_precision(row.rate, (row.control_key, row.arm_key)),
             )
         )
@@ -1548,10 +1613,7 @@ class _Pair:
         if confidence == self.rate.confidence or self.rate.samples is None:
             return self.rate
         if confidence not in self.levels:
-            control, contrast = self.rate.samples
-            interval = bounded_difference_interval(
-                control, contrast, paired=self.rate.paired, value_range=_RATE_RANGE, confidence=confidence
-            )
+            interval = self.rate.interval_at(confidence)
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
@@ -1638,7 +1700,7 @@ def _pair_readings(
                 second=pair.second.variant_key,
                 second_label=pair.second.label,
                 # The rate reads the arm second in key order minus the first.
-                change=-sign * _change(rate),
+                change=-sign * rate.change(),
                 rig=_rig_read(rate, pair.rigs),
                 interval=None if interval is None else (interval[0], interval[1]),
                 confidence=decision.level if decision is not None else None,
@@ -1657,6 +1719,7 @@ def _pair_readings(
                 first_depth=pair.depths.get(pair.first.variant_key),
                 second_depth=pair.depths.get(pair.second.variant_key),
                 depth_differs=_depth_differs(pair.rate),
+                paired_cases=_paired_cases(pair.rate, pair.base.fewest_cases()),
                 # The rate reads the arm first in key order as its control.
                 precision=_precision(pair.rate, tuple(sorted((pair.first.variant_key, pair.second.variant_key)))),
             )
@@ -1677,6 +1740,9 @@ def _pair_reason(pair: _Pair, leader: CampaignArm | None, rate: RateReading) -> 
         return f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases"
     if rate.interval[0] > 0 or rate.interval[1] < 0:
         return f"the interval between {first} and {second} clears zero, but the lost trials could still close it"
+    # The rate reads the arm second in key order minus the first.
+    if (held_open := rate.held_open(*((second, first) if pair.flipped else (first, second)))) is not None:
+        return held_open
     return f"no separation: the interval between {first} and {second} reaches zero"
 
 
@@ -1973,19 +2039,33 @@ def _aggregate(
                 pass_rate=_figure(
                     {label: _pass_rate_on(bundle, key) for label, bundle in held.items()}, weights, _RATE_BOUNDS
                 ),
-                change=_figure(
-                    {label: _change_on(readings, bundle, label, key, memo) for label, bundle in held.items()},
-                    weights,
-                    _CHANGE_BOUNDS,
-                )
-                if candidate
-                else None,
+                change=_change_across(readings, held, key, weights, memo) if candidate else None,
                 cost=_figure(costs, weights, _COST_BOUNDS),
                 cheaper_on=_cost_sides(held, key, readings.control, below=True) if candidate else None,
                 dearer_on=_cost_sides(held, key, readings.control, below=False) if candidate else None,
             )
         )
     return CampaignAggregate(weighting=AggregateWeighting(weights=weights), level=INTERVAL_LEVEL, arms=arms)
+
+
+def _change_across(
+    readings: CampaignReadings,
+    held: Mapping[str, AnalysisContextBundle],
+    key: str,
+    weights: Mapping[str, float],
+    memo: _Floors,
+) -> AggregateFigure:
+    """A candidate's change against the control across the aspects. Where some trials' pass is unknown its interval covers
+    the change with every one of them failed and with every one passed, as each aspect's own does."""
+    found = [
+        _figure(
+            {label: _change_on(readings, bundle, label, key, memo, way) for label, bundle in held.items()},
+            weights,
+            _CHANGE_BOUNDS,
+        )
+        for way in ("known", "at_worst", "at_best")
+    ]
+    return found[0].model_copy(update={"interval": covering_interval([figure.interval for figure in found])})
 
 
 def _figure(
@@ -2032,11 +2112,20 @@ def _pass_rate_on(bundle: AnalysisContextBundle, key: str) -> tuple[float, float
 
 
 def _change_on(
-    readings: CampaignReadings, bundle: AnalysisContextBundle, label: str, key: str, memo: _Floors
+    readings: CampaignReadings,
+    bundle: AnalysisContextBundle,
+    label: str,
+    key: str,
+    memo: _Floors,
+    way: Literal["known", "at_worst", "at_best"],
 ) -> tuple[float, float] | None:
     """A candidate's change against the control on an aspect in points, the row's own, and its standard error over
     the per-case shares the row reads; None where it has no row there or too few cases to read one, and where either
-    of the two answered nothing there (:func:`_answered_nothing`): its raises, stored as misses, are no change."""
+    of the two answered nothing there (:func:`_answered_nothing`): its raises, stored as misses, are no change.
+
+    :param way: How the trials whose pass is unknown are read: left out, or as
+        :class:`~threetears.evals.analysis.bundle.schema.UnknownPasses` holds them.
+    """
     row = next((row for row in readings.on_aspect(label) if row.arm == key), None)
     if row is None or readings.control is None:
         return None
@@ -2047,6 +2136,10 @@ def _change_on(
     rate = memo.pass_rate(bundle, readings.control, key)
     if rate is None or rate.samples is None:
         return None
+    if way != "known" and rate.unknown is not None:
+        control, arm = getattr(rate.unknown, way)
+        error = _difference_error(control, arm, paired=rate.unknown.paired)
+        return None if error is None else (100 * (fmean(arm) - fmean(control)), 100 * error)
     error = _difference_error(*rate.samples, paired=rate.paired)
     return None if error is None else (row.change, 100 * error)
 

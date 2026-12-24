@@ -75,9 +75,9 @@ def _decision_blocks(
     Where a floor is unclear, a ``To show the floors hold``
     table follows: for each unclear floor, what showing it holds needs if the arms do not differ and if they differ as
     observed, each count with its cost
-    (:func:`~threetears.evals.analysis.floors.floor_projection`), then one line saying how each count was
-    found and that it is about, what repeats do, and, where holding needs more cases than the run used on every side,
-    that it does. A floor broken or held projects nothing.
+    (:func:`~threetears.evals.analysis.floors.floor_projection`), then one line saying how often a run of a count
+    shows it and that it is about, what repeats do, and, where holding needs more cases than the run used on every
+    side, that it does. A floor broken or held projects nothing.
     """
     control = _control_key(bundle)
     read = _floor_verdicts(bundle, arm)
@@ -96,8 +96,8 @@ def _decision_blocks(
     projected: list[tuple[FloorVerdict, str, SampleProjection]] = []
     joined: list[SampleProjection] = []
     pointed = False
-    per_case = case_cost_usd(bundle)
     for key, verdicts in read.items():
+        per_case = case_cost_usd(bundle, (control, key))
         if (together := floors_projection(verdicts, per_case_usd=per_case)) is not None:
             # Only an unclear floor projects: holding is what more cases can show.
             joined.append(together)

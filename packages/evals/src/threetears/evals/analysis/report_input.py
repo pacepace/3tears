@@ -56,7 +56,7 @@ tracked each other across them (``pairing_r``), each left out of the document wh
 from __future__ import annotations
 
 import json
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, Literal, Self
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
@@ -217,7 +217,15 @@ class Reading(_Part):
     margin: Number | None = Field(default=None, description="The margin the reading was read against, in points.")
     control_passed: str | None = Field(default=None, description="The control's passes, as 'k of n'.")
     arm_passed: str | None = Field(default=None, description="The arm's passes, as 'k of n'.")
-    cases: list[int] = Field(default_factory=list, description="The paired cases the interval rests on.")
+    cases: list[int] = Field(default_factory=list, description="Each arm's usable cases, the control's then the arm's.")
+    # Left out of the document when it says nothing `cases` does not, so an input whose arms ran the same cases digests
+    # as it did before the field.
+    paired_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The cases both arms ran, which the change is read on case by case; none where that is every case "
+        "of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases.",
+    )
     confirmatory: bool | None = Field(default=None, description="Whether the reading answers the asked question.")
     why: str | None = Field(default=None, description="Why, in one plain sentence.")
     precision: Precision | None = Field(default=None, description="What limits the interval.")
@@ -232,6 +240,18 @@ class Reading(_Part):
         exclude_if=lambda value: value is None,
         description="The margin at which the reading would read the other way, in points.",
     )
+
+    def rests_on(self) -> int | None:
+        """The cases the change rests on, each arm: those both ran where it is read case by case, else the fewer of
+        the two arms' own. None where the reading states none."""
+        return _rests_on(self.cases, self.paired_cases)
+
+
+def _rests_on(cases: Sequence[int] | None, paired: int | None) -> int | None:
+    """The cases a reading of two arms rests on, each arm: the ones it pairs, else the arm with fewer's."""
+    if paired:
+        return paired
+    return min(cases) if cases else None
 
 
 class Depth(_Part):
@@ -333,14 +353,22 @@ class EveryCheck(_Part):
     )
 
 
+class UnreadPassCheck(_Part):
+    """How far an arm was read on one check of its aspect's declared pass, where not on every trial."""
+
+    read: int = Field(description="Of `trials`, those it was read on.")
+    trials: int = Field(description="Answered trials on the cases it applies to: those any arm was read on it.")
+    cases: int = Field(description="The arm's cases it applies to.")
+
+
 class ScoreboardRow(_Part):
     """How one arm's trials came out."""
 
     ran: int | None = Field(default=None, description="Trials run.")
     lost: dict[str, int] = Field(
         default_factory=dict,
-        description="Trials lost, by cause: `pass_unread` counts those none of the checks the aspect declares its pass "
-        "is made of was read on, which its pass leaves out.",
+        description="Trials lost, by cause: `pass_unread` counts those a check the aspect declares its pass is made of "
+        "was not read on, which its pass leaves out.",
     )
     usable: int | None = Field(default=None, description="Trials that produced a usable measurement.")
     passed: int | None = Field(default=None, description="Trials that passed.")
@@ -363,11 +391,11 @@ class ScoreboardRow(_Part):
         "where it declares none, and `passed` is that count.",
     )
     # Left out of the document when empty, for the same reason.
-    unread_pass_checks: list[str] = Field(
-        default_factory=list,
+    unread_pass_checks: dict[str, UnreadPassCheck] = Field(
+        default_factory=dict,
         exclude_if=lambda value: not value,
-        description="The checks the aspect declares its pass is made of that were read on no trial of the arm, by key: "
-        "its passes say nothing of them.",
+        description="The checks the aspect declares its pass is made of that were not read on every trial the arm "
+        "answered, by key.",
     )
     # Left out of the document when unset, so an input built before arms carried their pricing digests as it did.
     pricing: Pricing | None = Field(
@@ -404,6 +432,13 @@ class PairRead(_Part):
     confirmatory: bool | None = Field(default=None, description="Whether the pair answers the asked question.")
     passed: tuple[str, str] | None = Field(default=None, description="Each arm's passes, as 'k of n'.")
     cases: tuple[int, int] | None = Field(default=None, description="Each arm's usable cases.")
+    # Left out of the document when it says nothing `cases` does not, as a reading's is.
+    paired_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The cases both arms ran, which the change is read on case by case; none where that is every case "
+        "of the arm with fewer, 0 where they share too few to pair and each arm is read on its own cases.",
+    )
     why: str | None = Field(default=None, description="Why, in one plain sentence.")
     precision: Precision | None = Field(default=None, description="What limits the interval.")
     # Left out of the document when unset, so an input built before the field existed digests as it did.
@@ -412,6 +447,10 @@ class PairRead(_Part):
         exclude_if=lambda value: value is None,
         description="The pair's state where it is not counted, with its reason; none reads counted.",
     )
+
+    def rests_on(self) -> int | None:
+        """The cases the change rests on, each arm, as :meth:`Reading.rests_on` reads them."""
+        return _rests_on(self.cases, self.paired_cases)
 
 
 class PassRule(_Part):
@@ -543,6 +582,26 @@ class Aspect(_Part):
 ANALYST_ASPECT_FIELDS: frozenset[str] = frozenset({"description", "graded_by", "pass_rule"})
 
 
+class FloorRate(_Part):
+    """One rate a rerun must settle for a floor to be settled, and what a rerun of it is sized from."""
+
+    reading: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The rate, as the floor's clause names one; none is the trials' own pass rate.",
+    )
+    change: Number = Field(description="The arm minus the control on the rate, in points, higher better, case by case.")
+    cases: int = Field(
+        description="The cases the change is read on: fewer than the aspect's where only some of them carry the rate."
+    )
+    case_spread: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="One case's spread of the change at today's repeats, in points; none where the two arms share too "
+        "few cases to pair on the rate, and each is read on its own.",
+    )
+
+
 class FloorRead(_Part):
     """One floor on one candidate: held, broken or unclear, as the pipeline read it."""
 
@@ -556,6 +615,16 @@ class FloorRead(_Part):
     worst_drop: Number | None = Field(default=None, description="The largest drop the interval allows, in points.")
     margin: Number | None = Field(default=None, description="The floor's margin, in points.")
     short_by: Number | None = Field(default=None, description="How far an unclear floor is from held, in points.")
+    # Left out of the document when it holds none, so an input built before the field, and a floor the trials' own pass
+    # rate alone decides, digest as they did.
+    to_settle: list[FloorRate] = Field(
+        default_factory=list,
+        exclude_if=lambda rates: not rates,
+        description="The rates a rerun must settle for the floor to be settled, each with what it is sized from, the "
+        "one that decided the status first: every rate an unclear floor leaves open, since it holds only when each "
+        "does; else the deciding one alone, since any one breaks it. None where that is the pass rate alone, whose "
+        "change and spread the aspect's reading states.",
+    )
     reason: str | None = Field(default=None, description="Why, in one plain sentence.")
 
 
@@ -804,6 +873,32 @@ class Judged(_Part):
     )
 
 
+class UnknownTrials(_Part):
+    """On a contrast of the pass, the trials whose pass is unknown: a check the pass needs was never recorded on them, or
+    the judge could not tell or was never asked. Its luck and range hold with every one failed and with every one passed."""
+
+    arm: int = Field(description="The arm's.")
+    arm_ran: int = Field(description="The trials the arm ran.")
+    control: int = Field(description="The control's.")
+    control_ran: int = Field(description="The trials the control ran.")
+    luck_without: Number | None = Field(
+        default=None,
+        description="What luck would read over the other trials alone: past a band from the contrast's own luck, the "
+        "unknown trials are enough to change what the gap comes to. Never the figure to state.",
+    )
+
+    def turned(self) -> UnknownTrials:
+        """The same counts read from the contrast's other side."""
+        return self.model_copy(
+            update={
+                "arm": self.control,
+                "arm_ran": self.control_ran,
+                "control": self.arm,
+                "control_ran": self.arm_ran,
+            }
+        )
+
+
 class Contrast(_Part):
     """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
     campaign with no control, against the arm it names, and untested."""
@@ -892,6 +987,12 @@ class Contrast(_Part):
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often.",
     )
+    unknown_passes: UnknownTrials | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On the pass, the trials whose pass is unknown, which the luck and its range allow for; none where "
+        "every trial's pass is known.",
+    )
     delta_note: Literal["paired_cases", "adjusted"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
@@ -924,6 +1025,7 @@ class Contrast(_Part):
                 "delta": None if self.delta is None else -self.delta,
                 "interval": other_way(self.interval),
                 "luck_range": other_way(self.luck_range),
+                "unknown_passes": None if self.unknown_passes is None else self.unknown_passes.turned(),
                 "baseline": baseline,
                 "verdict": flipped.get(self.verdict, self.verdict),
                 "n_cases": self.control_n_cases if self.control_n_cases is not None else self.n_cases,
@@ -1563,9 +1665,10 @@ Remedy = Literal[
 #: Why a step that is more evidence states no planned size, and so makes no call: ``no_interval``, the figure it would
 #: settle states no interval or standard error; ``no_spread``, every case read alike, so at today's estimate no added
 #: case is expected to differ and no size can be promised; ``on_the_line``, today's estimate sits exactly on its line,
-#: so no finite size settles it there; ``no_count``, no count says how many cases the figure rests on;
+#: so no finite size settles it there; ``past_any_plan``, a size there is, and it is more cases than any plan holds;
+#: ``no_count``, no count says how many cases the figure rests on;
 #: ``nothing_to_settle``, the caveat names no figure with a line, a margin or a floor a size could be read against.
-UnsizedReason = Literal["no_interval", "no_spread", "on_the_line", "no_count", "nothing_to_settle"]
+UnsizedReason = Literal["no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "nothing_to_settle"]
 
 #: Why no catalogue action takes a step: ``unclassed_kind``, an analyst's own kind, outside the package's classes;
 #: ``method_only``, a kind that only ever lands in the method section and qualifies no answer;
@@ -1662,7 +1765,7 @@ class RemedyStep(_Part):
         description="For more evidence: the cases to add per arm named (on fresh cases, the cases to run), read from "
         "the figure it would settle, planned before it runs, so that once the runs it launches are in the campaign "
         "that reads it, a design of that size clears the line the caveat is lifted by, on the interval it is lifted "
-        "by, at least four times in five if the truth is today's estimate. It counts cases the launch keeps and did "
+        "by, about four times in five if the truth is today's estimate. It counts cases the launch keeps and did "
         "not reuse (limits: axis_may_not_generate), and holds only for arms launched in one call with the control "
         "(limits: unpaired_arms). For a step whose first call is campaign_create, the line is the one the created "
         "campaign reads, never this report's.",

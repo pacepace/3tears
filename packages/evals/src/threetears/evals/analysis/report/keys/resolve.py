@@ -14,7 +14,7 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.quantities import PERCENT
-from threetears.evals.analysis.report.cost_unit import MoneySet, money_ruler, priced_in_part, typed_after, typed_within
+from threetears.evals.analysis.report.cost_unit import MoneySet, money_ruler, priced_in_part, typed_after, typed_counts
 from threetears.evals.analysis.report.keys.families import _FAMILIES, _grouped
 from threetears.evals.analysis.report.keys.figure import (
     Figure,
@@ -37,7 +37,6 @@ from threetears.evals.analysis.report.keys.reads import (
     _SLICE_DERIVED,
     _input_unit_phrases,
     _money_per,
-    held_means,
     money_set,
 )
 from threetears.evals.analysis.report.keys.separation import _arms
@@ -58,6 +57,7 @@ from threetears.evals.analysis.report.keys.weakest import _COMPARISONS_SLOT
 from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band, luck_said, luck_share
 from threetears.evals.analysis.per_input import kept_for
 from threetears.evals.analysis.report_input import SHARE_UNIT, ReportInput
+from threetears.evals.analysis.report_margins import held_means
 from threetears.evals.kernel.numbers import CENT
 
 if TYPE_CHECKING:
@@ -1112,19 +1112,40 @@ def render(text: str, arm_names: Mapping[str, str], *, forms: PageForms) -> str:
 def _written(figure: Figure, filters: tuple[str, ...], text: str, span: tuple[int, int], forms: PageForms) -> str:
     """One key's figure as its sentence prints it: a cost on the count the prose types for it, where it types one. The
     count is settled before the figure is formatted, so the page's ledger holds only the amount printed."""
+    figure, _ = on_typed_count(figure, filters, text, span)
+    written = format_figure(figure, filters, forms=forms)
+    if figure.per and "$" in written and typed_after(text[span[1] :], figure.per) is not None:
+        # The prose says the count itself, so the amount prints alone.
+        return _PER_COUNT.sub("", written, count=1)
+    return written
+
+
+def on_typed_count(figure: Figure, filters: tuple[str, ...], text: str, span: tuple[int, int]) -> tuple[Figure, bool]:
+    """A key's figure on the count its prose types for it: right after the key, else the one count its sentence states
+    of what the cost counts, before or after, whichever count the page reads.
+
+    :param figure: What the key resolved to.
+    :param filters: The key's filters.
+    :param text: The prose.
+    :param span: Where in it the key stands.
+    :return: The figure, :attr:`Figure.stated_per` set where the prose settles a count the amount would not already be
+        written on; and whether the sentence states a count of the same thing that the amount is not written on: two
+        that differ, or one no cost is written on (``per ten thousand calls``).
+    """
     if not figure.per:
-        return format_figure(figure, filters, forms=forms)
+        return figure, False
     start, end = span
     if (after := typed_after(text[end:], figure.per)) is not None:
-        # The prose says the count itself, so the amount prints alone.
-        written = format_figure(replace(figure, stated_per=after), filters, forms=forms)
-        return _PER_COUNT.sub("", written, count=1) if "$" in written else written
-    if _says_its_count(figure, filters):
-        opens = max((found.end() for found in _SENTENCE_ENDS.finditer(text, 0, start)), default=0)
-        ends = _SENTENCE_ENDS.search(text, end)
-        sentence = _KEY.sub("", text[opens : ends.start() if ends is not None else len(text)])
-        figure = replace(figure, stated_per=typed_within(sentence, figure.per) or 0)
-    return format_figure(figure, filters, forms=forms)
+        return replace(figure, stated_per=after), False
+    opens = max((found.end() for found in _SENTENCE_ENDS.finditer(text, 0, start)), default=0)
+    ends = _SENTENCE_ENDS.search(text, end)
+    counts = typed_counts(_KEY.sub("|", text[opens : ends.start() if ends is not None else len(text)]), figure.per)
+    within = next(iter(counts)) if len(counts) == 1 else None
+    if within is None:
+        return figure, bool(counts)
+    if within == _SCALE_COUNTS[figure.scale] and not _says_its_count(figure, filters):
+        return figure, False
+    return replace(figure, stated_per=within), False
 
 
 def _says_its_count(figure: Figure, filters: tuple[str, ...]) -> bool:
@@ -1214,6 +1235,7 @@ __all__ = [
     "key_form",
     "key_subjects",
     "keys_in",
+    "on_typed_count",
     "literal_numbers",
     "parse_key",
     "plus_signed",

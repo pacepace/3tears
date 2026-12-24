@@ -91,7 +91,7 @@ from threetears.evals.kernel.judge_cases import JUDGE_KIND
 from threetears.evals.kernel.run_pages import VERBATIM_RESULT_FIELDS
 from threetears.evals.kernel.declaration import aware_instant, lever_names_of, resolve_control_arm
 from threetears.evals.kernel.host.profile import HostProfile
-from threetears.evals.kernel.scoring import PassStandard
+from threetears.evals.kernel.scoring import PassStandard, case_pass_checks, measure_catalog_of
 from threetears.evals.kernel.metrics import (
     MetricDescriptor,
     describe_measure,
@@ -781,6 +781,12 @@ def _assembled(
     # The checks the aspect's design says a pass is made of: the frontier's pass^k holds an attempt to them, as every
     # count and comparison of passes below does.
     pass_checks = declared_pass_checks(declared)
+    # Which of them apply to each case, decided once over every arm and set-up the aspect reads, and handed to
+    # every count and comparison: an arm asked alone could not see a check it is missing.
+    every_trial = [*results, *(result for run in again for result in again_results[run.id])]
+    case_checks = case_pass_checks(
+        every_trial, catalog=measure_catalog_of(every_trial, profile.measures), pass_checks=pass_checks
+    )
     # The campaign's effective bar on the measure the frontier ranks on, or why it takes none.
     frontier_bar, frontier_bar_withheld = read_frontier_bar(view.behavior, declared_design, profile=profile)
     # Ratings are read once, because the agreement and the prediction-powered estimates both pair them with the
@@ -843,6 +849,7 @@ def _assembled(
             archived_run_ids=None,
             rubric_threshold=profile.bars.pass_threshold(view.behavior),
             pass_checks=pass_checks,
+            case_checks=case_checks,
             profile=profile,
             tiers=tiers,
             # The boundary pillar: each contestant's guardrail dimensions held against the campaign's control arm,
@@ -1068,7 +1075,10 @@ def _assembled(
     bundle.measure_catalog = measure_catalog(bundle, profile=profile, judge_kind=judge_kind)
     # What a trial is held to, once for every reader below: the contrasts, the A/A check, the exclusions and the census.
     standard = PassStandard(
-        threshold=profile.bars.pass_threshold(view.behavior), catalog=bundle.measure_catalog, pass_checks=pass_checks
+        threshold=profile.bars.pass_threshold(view.behavior),
+        catalog=bundle.measure_catalog,
+        pass_checks=pass_checks,
+        case_checks=case_checks,
     )
     bundle.run_margins, bundle.run_margins_withheld = _run_margins(runs)
     bundle.launch_declarations = launch_declarations

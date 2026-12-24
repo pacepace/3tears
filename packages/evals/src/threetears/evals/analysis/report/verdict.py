@@ -103,7 +103,7 @@ from threetears.evals.analysis.completeness import (
 from threetears.evals.analysis.floors import definitions_moved, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import left_undecided, measure_name
-from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM
+from threetears.evals.analysis.report.luck_words import NO_SIGN_FROM, UNDECIDED
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -139,9 +139,6 @@ class CauseWords:
     remedy: str
     short: str = ""
 
-
-#: What a trial lost to ``pass_unread`` is short of, before the trials it says it of.
-_UNREAD_ON: Final = "none of the checks a pass is made of here was read on"
 
 #: Why a trial was lost, in words, by :data:`~threetears.evals.kernel.result_condition.ExclusionCause`.
 #: ``truncated``'s words and remedy name the cap the judge was sent, filled in by :func:`loss_words`.
@@ -191,10 +188,10 @@ LOSS_CAUSE_WORDS: Final[dict[str, CauseWords]] = {
         short="judge truncated",
     ),
     "pass_unread": CauseWords(
-        words=f"{_UNREAD_ON} it",
+        words="a check a pass is made of here was not read on it",
         remedy=(
-            "make the test record a check the pass is made of on every trial, or declare a pass made of checks it does"
-            " record, then rerun {every}"
+            "make the test record every check the pass is made of on each trial it applies to, or declare a pass made"
+            " of checks it does record, then rerun {every}"
         ),
         short="pass not read",
     ),
@@ -1193,7 +1190,8 @@ def _undecided(
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`)."""
     least = _least_lucky(bundle, verdicts)
-    if least is None:
+    # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
+    if least is None or UNDECIDED in least.words:
         return _left_undecided(bundle, arm) + where
     if least.luck is not None and least.luck >= NO_SIGN_FROM:
         named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
@@ -1320,7 +1318,7 @@ def _one_arm(bundle: AnalysisContextBundle, board: ArmScoreboard, arm: Callable[
     trials nothing judged: its readings carry what was measured."""
     if not board.usable:
         if set(board.lost) == {"pass_unread"}:
-            return f"{arm(board.variant_key)} ran {board.ran} trials, and {_UNREAD_ON} any of them"
+            return f"{arm(board.variant_key)} ran {board.ran} trials, each missing a check a pass is made of here"
         return f"{arm(board.variant_key)} ran {board.ran} trials, all lost to the test setup"
     count = pass_count(bundle, board)
     if count.none_answered:

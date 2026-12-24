@@ -218,13 +218,14 @@ The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-gua
 not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
 known to be safe. Advice to keep the control on weaker evidence never fails a build.
 
-**How often strong evidence fails a build whose versions are identical** (simulated, 8 to 100 cases):
+**How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
+once):
 
 | Read | 1 candidate | 2 candidates | 3 candidates |
 |---|---|---|---|
-| once | up to 1.4% | up to 2.5% | up to 3.4% |
-| again after every 4 cases | up to 5.3% | up to 9.6% | up to 13% |
-| again after every case | up to 6.6% | up to 12% | up to 16% |
+| once | up to 1.3% | up to 2.5% | up to 3.5% |
+| again after every 4 cases | up to 5.5% | up to 9.6% | up to 13% |
+| again after every case | up to 6.7% | up to 12% | up to 16% |
 
 It can never do so more than one time in ten for each candidate, however often it is read. To fail on the proof alone,
 leave `strong-evidence-worse` out of `--fail-on`.

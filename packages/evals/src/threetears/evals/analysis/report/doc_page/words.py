@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from threetears.evals.analysis.report.luck_words import UNDECIDED
+from threetears.evals.analysis.report.luck_words import UNDECIDED, likely_luck
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
@@ -260,10 +260,11 @@ TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
 CASES_SAID: Final = "{cases} cases tried {tries} each."
 #: How big a gap the page's own words can miss on this many cases, first under the table, whose head already counts them:
-#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ.
+#: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ. It names
+#: the luck those words are read at, since a launch's estimate of the same run states a figure at another.
 MISSED_GAP: Final = (
     "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
-    "likely or clear."
+    f"likely or clear ({likely_luck()})."
 )
 #: The same of the test that decides, in Method: it asks for more than the page's words do.
 STRICT_REACH: Final = (
@@ -464,7 +465,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "judge_partly_uncalibrated": "We have no record of a person checking some of the judges' scoring",
     "no_control": "No arm is the control",
     "nothing_declared": "Nothing declares what is good enough",
-    "pass_check_unread": "On {name}, a check a pass is made of was never read for {arms}",
+    "pass_check_unread": "On {name}, a check a pass is made of was read less often for {arms}",
     "point_estimate": "{arms} clear{s} the line for “{name}”, but nothing measured how firmly",
     "borderline": "{arms} clear{s} the line for “{name}” by less than this run can measure",
     "best_of_n": "The pick is the best of several candidates",
@@ -533,7 +534,7 @@ CODE_CONDITIONS: Final[dict[str, str]] = {
     "unsettled": "the true change is past the margin",
     "no_control": "one arm is said to beat another",
     "nothing_declared": "there is a line none of these results was held to",
-    "pass_check_unread": "that check would have failed some of the trials counted as passed",
+    "pass_check_unread": "the trials left out for it would have come out unlike those counted",
     "point_estimate": "the true figure is on the other side of the line",
     "borderline": "the true figure is on the other side of the line",
     "best_of_n": "the pick leads by little",

@@ -17,12 +17,12 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
   the result says so.
 - *A candidate's reading against its aspect's margin, or a floor read on it* (``against``: ``margin:<aspect>`` or
   ``floor:<aspect>/<floor>``, as ``decision_sensitivity`` names them): the change from the control, in points, against
-  minus the margin, one-sided at the reading's own level, each arm running the size. The size is for the strict test
-  that reads the rerun, from the spread of one case's change the reading states
+  minus the margin, one-sided at the level the rerun is judged at, each arm running the size. The size is for the
+  strict test that reads the rerun, from the spread of one case's change the reading states
   (:func:`~threetears.evals.analysis.separation.difference_spread`,
   :func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), never from its interval's width; a floor
-  on another rate than the aspect's reads the candidate's rate on that measure minus the control's, as independent
-  arms. With
+  on another rate than the aspect's reads the change in that rate, by the spread of one case's change the floor states.
+  With
   one arm and nothing named, every line the arm is judged by: each declared criterion, each margin a reading of it is
   read against, each floor read on it. Every figure is keyed ``settle.margin.`` or ``settle.floor.``.
 - *Two arms apart* (two ``arm_ids`` and a ``measure_key``): overall and in each slice holding both, two-sided at the
@@ -33,9 +33,10 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
   contrasts give a trial's pass, where no measure of that key is held): a row per aspect whose scoreboard states both
   arms' trials passed over usable (``where`` ``aspects.<aspect>``), keyed ``settle.passed.<aspect>.``, two-sided.
   Paired where the aspect's reading of a candidate against the control states its interval and one case's spread
-  (its own change, at its level, over the cases each arm ran), sized for the strict test that reads the rerun;
-  otherwise each arm's binomial spread from its own trials, read on its distinct cases where its scoreboard states
-  them (the widest its repeats allow), combined as independent. A row says about what each size costs
+  (its own change, at its level, over the cases both arms ran); otherwise each arm's binomial spread from its own
+  trials, read on its distinct cases where its scoreboard states them (the widest its repeats allow), the two counted
+  as if they ran different cases. Either way the size is for the strict test that reads a rerun. A row says about what
+  each size costs
   (``cost_needed``, ``cost_needed_80``): the cases, each run as often as today, at each arm's measured spend. The
   row cites each arm's usable trials and cases from the aspect's scoreboard, its repeats, and the basis: the count
   basis the sizes rest on, per arm where one arm's scoreboard states its cases and the other's does not. Its two
@@ -52,7 +53,8 @@ cases a design needs for an interval at the level, centred on today's estimate, 
 line (``cases_needed``: if the truth equals today's estimate, half such designs do, so it is the size at which
 settling is a coin toss; ``cases_needed_80``: four in five do), how often a fresh run of today's size lands on the
 other side, and the count and spread basis it rests on. The variance is the binomial one for a pass/fail rate with a
-count, else the arm's own stated spread times the root of its count.
+count, else the arm's own stated spread times the root of its count; a pass/fail rate's size is for the interval a
+rate is read on (:func:`~threetears.evals.analysis.separation.line_cases_to_settle`).
 
 - *Which way it settles* (``settles``): the sizes are read on the distance's size, so they settle whichever side
   today's estimate is on. A row whose estimate passes says ``clears`` (the size would show the line cleared); one whose
@@ -126,8 +128,9 @@ _SHOWN = 24
 #: What every result says it is.
 _READS_AS = (
     "code's arithmetic on the frozen input: the cases a design needs, sized on today's estimate and its spread (a "
-    "normal approximation, except a row its basis calls paired, a margin's and a pass-rate floor's, whose size is the "
-    "cases the strict test that reads the rerun needs), and how often today's design would read the other way if the "
+    "normal approximation, except against a margin or a floor and between two arms on an aspect's pass rate, whose size "
+    "is the cases the strict test that reads the rerun needs, and for a pass/fail rate against a line, whose size is "
+    "for the interval a rate is read on), and how often today's design would read the other way if the "
     "truth equals today's estimate; it plans a run, it tests nothing"
 )
 
@@ -157,9 +160,13 @@ _TWO_SIDED = (
 _AGAINST_MARGIN = (
     "the candidate's change from the control, in points, against minus the margin, each arm running the size, sized "
     "for the strict test that reads the rerun (the bounded interval at the level) from the spread of one case's "
-    "change the reading states, never from its interval's width (a floor on another rate: the candidate's rate on "
-    "that measure minus the control's, as independent arms). The level is the one the rerun is judged at, which level "
-    "states: inside the margin 95%, tighter under a plan of looks; past it the reading's family level. The two-sided "
+    "change the reading states, never from its interval's width (a floor on another rate: from the change in that "
+    "rate the floor states). A floor that leaves several rates open is sized on the one that needs most, since it "
+    "holds only when each does. Two arms that share too few cases to pair are counted as if they "
+    "ran different cases, which asks for more. Where every case read alike no size can be promised: unsettled says "
+    "the fewest cases that could settle it. The level is the one the rerun is judged at, which level states: inside "
+    "the line 95%, tighter under a plan of looks; past a margin the reading's family level, past a floor 95%. The "
+    "two-sided "
     "sizes are the ones a page reads; the one-sided are smaller and no page reads a claim on them. Settles says which "
     "side today's change is on; cost_needed and its siblings say about what each size costs"
 )
@@ -570,10 +577,11 @@ _PASSED_SIDED = (
     "cases_needed, an interval on the difference centred on today's excludes zero, half such designs at "
     "cases_needed and four in five at cases_needed_80 if the truth equals today's difference; basis says the count "
     "the spread rests on: paired, the aspect's reading of a candidate against the control (its own change, over the "
-    "cases each arm ran; the change need not equal the two pooled rates' difference, and the sizes rest on it), and "
-    "then the sizes are for the strict test that reads the rerun, the bounded interval at the level, which needs "
-    "more cases than a plain paired test; else each arm's binomial spread from its own trials, read on its distinct "
-    "cases where its scoreboard states them; trials_needed counts the trials that takes at today's repeats, and "
+    "cases both arms ran; the change need not equal the two pooled rates' difference, and the sizes rest on it); else "
+    "each arm's binomial spread from its own trials, read on its distinct cases where its scoreboard states them, the "
+    "two counted as if they ran different cases, which asks for far more than a paired comparison of the same two "
+    "usually needs. The sizes are for the strict test that reads a rerun, the bounded interval at the level, which "
+    "needs more cases than a plain test; trials_needed counts the trials that takes at today's repeats, and "
     "cost_needed and cost_needed_80 say about what each size costs at each arm's measured spend a case"
 )
 

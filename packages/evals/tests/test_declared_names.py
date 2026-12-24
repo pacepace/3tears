@@ -35,7 +35,7 @@ from threetears.evals.analysis import assemble_context_bundle, build_code_only_r
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, evidence_digest
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
-from threetears.evals.analysis.campaign_readings import campaign_readings
+from threetears.evals.analysis.campaign_readings import campaign_readings, projection_by_repeats
 from threetears.evals.actions import eval_catalogue, standard_tools
 from threetears.evals.analysis.campaigns import create_campaign, update_campaign
 from threetears.evals.analysis.judge_profiles import judged_criteria
@@ -255,11 +255,16 @@ def identities(*, named: bool) -> dict[str, str]:
         found[f"{label} measure_catalog"] = _sha(
             {name: d.model_dump(mode="json") for name, d in bundle.measure_catalog.items()}
         )
-    campaign_bundle = built["campaign_bundle"]
+    campaign_bundle, bundles = built["campaign_bundle"], built["bundles"]
     # Every reading as 00107a5b7 read it; the figures across aspects came later, read off these readings and the
     # bundles pinned above, and the campaign fingerprint below leaves them out. So did one case's spread of the
-    # difference, a figure beside the readings that moves none of them.
-    readings = built["readings"].model_dump(mode="json", exclude={"aggregate"})
+    # difference, a figure beside the readings that moves none of them. An unsettled row's cases are counted since for
+    # four runs in five, by the rule every size is, and are read here as the pin counted them.
+    rows = [
+        row.model_copy(update={"projection": row.projection and projection_by_repeats(row, bundles[row.aspect])})
+        for row in built["readings"].readings
+    ]
+    readings = built["readings"].model_copy(update={"readings": rows}).model_dump(mode="json", exclude={"aggregate"})
     for reading in readings["readings"]:
         (reading["precision"] or {}).pop("case_spread", None)
     found["readings"] = _sha(readings)

@@ -203,10 +203,12 @@ corrected across its arm's aspects, the contrast's corrected within the aspect's
 rate, a check's rate, accuracy, or a pass/fail judged dimension) is drawn on the bounded interval too, so the two are one method at two levels and the
 looser one sits inside the stricter.
 
-**To settle.** One table, **To settle**, says for each unclear reading of a change how many cases would settle it, if
-no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate, and
-each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
-read at 95% over this run's cases and values, as the aspect's own floor table is. The two counts on one arm and
+**To settle.** One table, **To settle**, says for each unclear reading of a change about how many cases would settle
+it, if no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate,
+and each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
+and four runs in five of that many settle it, on the test that reads the row, at 95%, if new cases vary as this run's
+did. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
+cases that reach it; its cost is over the two arms the row compares. The two counts on one arm and
 aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names) or
 reads them against other points than the margin; where they would not, the two are one row
 (`no worse than the 10-point margin, and the 10-point floor holds`). **Decided by** names the rate deciding the floor's as-observed
@@ -305,8 +307,9 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   passed when every trial of it did, on the console as on the page. Where the aspect declares the checks its pass is
   made of (`design.pass_checks`), a trial passed when those held, and a line under the table names them, names what was
   graded beside them, gives each arm's count with every check held, and says when the pass was chosen after the results.
-  A trial none of them was read on is counted lost (`pass_unread`), never passed; the line gives those by arm, and names
-  a check read on no trial of an arm, which that arm's passes say nothing of.
+  A trial missing one of them that applies to its case (one any arm's trial of the case was read on) is counted lost
+  (`pass_unread`), never passed, unless another failed it. The line gives those by arm, how many trials each arm was read
+  on, and the cases a check applies to where that is not all of them.
   A campaign's page states each check outside a pass once, under **Also graded**, with each aspect weighed alike. A failure cause beside checks and the judge
   heads its own column (`Model failed`) where it is the only one;
   the outcome bar under the table names each where there are several (in Markdown, its table only where it splits a
@@ -365,16 +368,18 @@ document's appendix lists its Checks after Method, each name defined by its expr
   the same bounded interval, at its family's corrected level, so the floor's interval sits inside the contrast's. An
   aspect that declares no floor gets no floor table and no line about it.
   **An unclear floor says what would show it holds**, computed, never a writer's guess: a `To show the floors hold`
-  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`121 cases,
-  $3.09`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
+  table gives each unclear floor's two counts with their cost, `If no difference` and `If as observed` (`204 cases,
+  $5.22`; `none would` where the observed drop is at or past the margin; `re-run the lost trials` where the interval
   already clears and only lost trials keep it open; a cost floor's no-difference cell blank, since arms that do not
-  differ are never shown cheaper). A rate's count is the bounded interval computed again over this run's cases
-  repeated to that many, so it keeps their spread and the interval's small-sample excess; scaled as one over the
-  square root of the cases, a dozen cases' bounded interval would overstate the need by up to about twice. It assumes
-  new cases vary as these did, so the line under the table calls each count about. It counts cases: repeats of a case
+  differ are never shown cheaper). Four runs in five of a rate's count show it, on the bounded test that holds a
+  floor. The count is read from how far one case's change spreads in this run, or from each arm's own rate where the two
+  share too few cases to pair. This run's cases repeated until their interval clears would give a smaller count that
+  only about half of real runs settle, since a real run has its own luck. It assumes new cases vary as these did, so the
+  line under the table calls each count about. Where every case read alike nothing says how far new ones will vary, so
+  the count is the fewest that could show it: `at least 41 cases`. It counts cases: repeats of a case
   narrow an interval only by steadying each case's share, far less than new cases do. A count is always more than the
   run had, and where every count is, the line says so: `This run used 12 cases; showing the floors hold needs about
-  121 to 223, more than it ran.` A floor broken or held projects nothing.
+  204 to 383, more than it ran.` A floor broken or held projects nothing.
 - **Contrasts**: one table headed by its control (`Against v1`), a row per reading: `Reading | Arm | ▸ control | Value |
   Change | 95% interval (adjusted for 42 comparisons) | Verdict | Cases`, the interval's header saying what the
   family's intervals hold at together, each value with its interval, the change and its interval drawn in the row
@@ -813,8 +818,8 @@ out, truncated ones included; `exclusions` says which cause each was.
 
 The report's "lost to the test setup" is this classification, trial by trial: the scoreboard, the trials and the
 verdict line read `trial_exclusion`, and the cap a truncated judge was sent comes from `exclusions`, never from the
-run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial none of the checks the aspect declares
-a pass is made of was read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
+run's asked settings. One cause is no fault of the setup: `pass_unread`, a trial that a check the aspect declares a
+pass is made of was not read on. The scoreboard departs from `exclusions` in one place only, as pass^k does: a trial a failed
 check or a sub-bar dimension already decided is counted failed, though the judge could not tell on another
 dimension, while `exclusions` counts it under `judge_cannot_tell` because the measures needing every dimension
 leave it out.
@@ -826,9 +831,22 @@ threshold the arms are not compared over the same trials, and the lost ones were
 by arm (a challenger whose long answers run its judge out of room, say). It is a flag, not a test.
 
 **Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
-worst outcome, and a reading that depends on which is `undecided`. A bar, the frontier's pass^k and an aspect page's
-contrasts read the trials left, with no bound. A cell a budget stop never started has no result, so it is not a lost
+worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
+read the trials left, with no bound, except on the pass, below. A cell a budget stop never started has no result, so it is not a lost
 trial anywhere: not in `exclusions`, not in this flag, not in a bound.
+
+**A trial whose pass is unknown can undo a claim, and is read both ways.** A pass needs every check that applies. A trial
+that failed one has failed, whatever else went unread. A trial that failed none and lacks one is *unknown*: a declared
+check was never recorded on it (`pass_unread`), the judge could not tell (`judge_cannot_tell`), or the cost cap kept the
+judge from being asked (`cost_cap`). It counts in no pass rate, and it may have passed or failed. So a claim that one arm
+passes more often than another stands only where it holds with the better arm's unknown trials all failed and the other's
+all passed, and with the reverse. That covers the contrast and its luck words, the aspect's row, a pass floor, what a gate
+fails on, the advice, an arm set up twice, pass^k against a bar and one option dominating another. The interval and the
+likely range cover both readings, and the luck figure is the larger of the two; where the two run opposite ways it is
+100%, since luck alone gives a gap one way or the other. Where the unknown trials are what holds a claim back, it reads
+`undecided` and the page says why: `12 of brisk's 40 trials were not read on every check, enough to change this`. The rate
+and the gap printed beside it are still those of the trials whose pass is known. A few unknown trials change little; many
+make most gaps undecidable, and running more cases alike does not mend it: record the check on every trial it applies to.
 
 ## A run a ceiling stopped
 

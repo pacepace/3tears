@@ -49,13 +49,12 @@ from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
 from threetears.evals.analysis.report.charts import KIT_CHARTS, GateMatrixChart
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import figure_key_grammar, figure_unit, resolve
-from threetears.evals.analysis.report.keys.reads import held_means
 from threetears.evals.analysis.report.parts.charting import figure_stat, money_words
 from threetears.evals.analysis.report.parts.look import figure_text, quantity, quantity_of
 from threetears.evals.analysis.report.parts.resolve import as_drawn, resolve_chart
 from threetears.evals.analysis.report.parts.words import ASPECT_MEASURE_TEMPLATE, GROUP_LEVEL_TEMPLATE
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.report_margins import aspect_board, held_means
 from threetears.evals.analysis.report_input import Cell, Contrast, ReportInput, Stratum, Task
 from threetears.evals.analysis.report.rows import SourceRow, query_rows
 from threetears.evals.analysis.report.words import label_case
