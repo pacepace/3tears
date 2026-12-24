@@ -85,13 +85,14 @@ def declared_title(
     :return: The title.
     """
     control, candidates = title_arm_names(arms, given, declared)
-    return _named_title(name, control=control, candidates=candidates, aspects=aspects)
+    return named_title(name, control=control, candidates=candidates, aspects=aspects)
 
 
-def _named_title(
+def named_title(
     name: str, *, control: Sequence[str], candidates: Sequence[str], aspects: Sequence[tuple[str, str | None]]
 ) -> str:
-    """The title over arms already named, for a page that names its arms its own way (a frozen bundle's).
+    """The title over arms already named: for a page that names its arms its own way (a frozen bundle's), and for a
+    listing that holds the names and not the arms.
 
     :param name: The campaign's name.
     :param control: The control's printed name, or none where the campaign has no control.

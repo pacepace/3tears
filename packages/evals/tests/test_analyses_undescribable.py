@@ -2,8 +2,8 @@
 
 The per-arm disclosure (``VariantIndexEntry.levels_unavailable``) reaches one analysis's arm table, surface
 table and reporter bank; nothing answered the fleet question without opening each analysis. The
-``analyses_undescribable`` operation and action read every stored analysis's frozen variant index on each
-call — nothing is stored beside it — and name those holding such an arm, with the count and the reasons.
+``analyses_undescribable`` operation and action count every stored analysis's frozen variant index, off what
+a listing keeps of each analysis rather than its evidence, and name those holding such an arm, with the count and the reasons.
 """
 
 from __future__ import annotations

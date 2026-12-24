@@ -1,26 +1,29 @@
-"""A campaign's analysis listing reads its analyses a page at a time, never every one at once (#954).
+"""A listing of analyses reads what it returns, never the evidence frozen in them (#954, #1385).
 
-Discodon's web process restarted on 2026-11-04 when ``analyses_list`` hydrated every analysis of a campaign at once:
-each carries every aspect's frozen bundle, and a campaign keeps every archived one. A line's verdict and title are
-written by code from that frozen bundle, so the listing still reads each analysis whole, one page at a time
-(:meth:`~threetears.evals.kernel.storage.EvalStorage.iter_analyses_by_campaign`).
+Discodon's web process restarted on 2026-11-04 when ``analyses_list`` hydrated every analysis of a campaign at once, and
+on 2026-12 one call that read them a page at a time still held the interpreter's lock for 7-8 seconds, stalling the
+host's event loop: each analysis carries every aspect's frozen bundle, and a campaign keeps every archived one. What a
+line says of the evidence is worked out once and kept with the analysis
+(:mod:`~threetears.evals.ops.analysis_listed`), so a listing reads the rest of it alone.
 
-Contracts held here, on the memory store and the SQLite store alike:
+Contracts held here, on the memory store and the SQLite store alike, by what is read and never by the clock:
 
-- **one key read, then pages**: the key read ships no bundle, and no read ships more than
-  :data:`~threetears.evals.kernel.storage.ANALYSES_PAGE` whole analyses; each analysis is read whole once;
-- **same listing**: every analysis is listed, newest first, as the whole read lists them;
-- **bounded heap**: doubling each analysis's body raises the listing's peak heap by less than
-  :data:`MAX_GROWTH_SHARE` of what it added across the campaign. A listing holding every analysis at once raises it by
-  more than all of it;
-- ``analyses_undescribable`` walks each campaign the same way.
+- **no evidence is read**: once an analysis keeps its words, ``analyses_list``, ``analyses_undescribable`` and
+  ``campaigns_list`` ship no analysis whole, no part of one stored in parts, and validate none; the bytes they ship do
+  not grow with the analysis;
+- **one stored before that is read whole once**: the first listing that reaches it reads it, a few at a time, says what
+  it says now, and keeps the words, so the next listing reads none; nobody runs a step;
+- **bounded heap**: that first listing never holds every analysis at once;
+- **what is kept follows the evidence**: an analysis written again keeps none of the old words, words kept under another
+  version are worked out again, and reading an analysis whole never sees them;
+- a store that refuses the write still lists, and says so in its log.
 """
 
 from __future__ import annotations
 
-from threetears.evals.analysis.report.campaign.answer_blocks import retired_generation
-
 import gc
+import json
+import logging
 import tracemalloc
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from pathlib import Path
@@ -28,16 +31,22 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.analysis.report.campaign.answer_blocks import retired_generation
 from threetears.evals.kernel import EvalStorage
-from threetears.evals.kernel.campaign import RunIndexEntry
+from threetears.evals.kernel.campaign import EvalAnalysis, RunIndexEntry
+from threetears.evals.kernel.errors import NotFoundError, ValidationFailedError
 from threetears.evals.kernel.storage import ANALYSES_PAGE
-from threetears.evals.ops import analyses_list, analyses_undescribable
+from threetears.evals.kernel.stored_parts import LISTED_FIELD, STORED_PART_BYTES
+from threetears.evals.ops import analyses_list, analyses_undescribable, campaigns_list
+from threetears.evals.ops.analysis import analysis_archive
 from threetears.evals.schema.store_port import DocumentStore
 from threetears.evals.storage import InMemoryDocumentStore
 from threetears.evals.storage.sqlite import SqliteDocumentStore
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, empty_bundle, make_analysis, make_campaign
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
+from packages.evals.tests.off_loop import off_loop
+from packages.evals.tests.ops_support import TOYHOST_SCOPE, generate, ops_fixture, settled
 
 SCOPE = "uni-1"
 CAMPAIGN = "campaign-paged"
@@ -52,14 +61,27 @@ MAX_GROWTH_SHARE = 0.25
 
 
 class _ReadsCounted:
-    """A document store that records, per read, how many whole analyses (those carrying ``aspects``) it shipped."""
+    """A document store that records, per read, how many whole analyses (those carrying ``aspects``) it shipped, and the
+    bytes of every row it shipped."""
 
     def __init__(self, inner: DocumentStore) -> None:
         self.inner = inner
         self.reads: list[tuple[str, str, int]] = []
+        self.shipped = 0
+
+    def clear(self) -> None:
+        """Count from here."""
+        self.reads.clear()
+        self.shipped = 0
+
+    def evidence_reads(self) -> list[tuple[str, str, int]]:
+        """The reads that shipped an analysis whole, or any part of one."""
+        parts = "eval_analysis_part"
+        return [read for read in self.reads if read[1] == parts or (read[1] == "eval_analysis" and read[2])]
 
     def _count(self, method: str, doc_type: str, rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
         self.reads.append((method, doc_type, sum(1 for row in rows if "aspects" in row)))
+        self.shipped += len(json.dumps(rows))
         return rows
 
     def get(self, doc_id: str, scope_id: str) -> dict[str, Any] | None:
@@ -91,6 +113,7 @@ class _ReadsCounted:
         order_by: str | None = None,
         descending: bool = True,
         limit: int | None = None,
+        after: tuple[Any, str] | None = None,
         exclude: Sequence[str] = (),
         field_in: Mapping[str, Sequence[Any]] | None = None,
         **field_eq: Any,
@@ -101,6 +124,7 @@ class _ReadsCounted:
             order_by=order_by,
             descending=descending,
             limit=limit,
+            after=after,
             exclude=exclude,
             field_in=field_in,
             **field_eq,
@@ -131,15 +155,15 @@ def _sqlite(tmp_path: Path, name: str) -> DocumentStore:
 STORES = [pytest.param(_memory, id="memory"), pytest.param(_sqlite, id="sqlite")]
 
 
-def _stored(store: DocumentStore, *, body_bytes: int) -> tuple[_ReadsCounted, list[str]]:
-    """``COUNT`` analyses of one campaign, each padded to ``body_bytes`` inside its aspect, stored in ``store``; and
-    their ids, newest first."""
+def _stored(store: DocumentStore, *, body_bytes: int, count: int = COUNT) -> tuple[_ReadsCounted, list[str]]:
+    """``count`` analyses of one campaign, each padded to ``body_bytes`` inside its aspect, stored in ``store`` as a
+    build from before a listing's words were kept stored them; and their ids, newest first."""
     counted = _ReadsCounted(store)
     storage = EvalStorage(counted)
     bundle = empty_bundle(campaign_id=CAMPAIGN, scope_id=SCOPE)
     frame = campaign_bundle(bundle).frame()
     ids: list[str] = []
-    for index in range(COUNT):
+    for index in range(count):
         padding = f"body-{index}-".ljust(body_bytes, "x")
         aspect = analysed_aspect(bundle, run_index=[RunIndexEntry(run_id=f"run-{index}", key_metrics={"pad": padding})])
         analysis = make_analysis(
@@ -155,40 +179,198 @@ def _stored(store: DocumentStore, *, body_bytes: int) -> tuple[_ReadsCounted, li
     return counted, ids[::-1]
 
 
+def _validated(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The id of every analysis read through its model from here on."""
+    read: list[str] = []
+    whole = EvalAnalysis.from_dict.__func__  # type: ignore[attr-defined]  # the classmethod's own function
+
+    def counted(cls: type[EvalAnalysis], data: dict[str, Any]) -> EvalAnalysis:
+        read.append(str(data.get("id")))
+        analysis: EvalAnalysis = whole(cls, data)
+        return analysis
+
+    monkeypatch.setattr(EvalAnalysis, "from_dict", classmethod(counted))
+    return read
+
+
 @pytest.mark.parametrize("make_store", STORES)
-def test_the_listing_reads_one_key_read_then_a_page_of_whole_analyses_at_a_time(
-    make_store: Callable[[Path, str], DocumentStore], tmp_path: Path
+def test_analyses_stored_before_are_read_whole_once_a_few_at_a_time_and_never_again(
+    make_store: Callable[[Path, str], DocumentStore], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     counted, newest_first = _stored(make_store(tmp_path, "listing"), body_bytes=1024)
     host = toyhost_host(storage=EvalStorage(counted))
-    counted.reads.clear()
+    counted.clear()
 
-    listing = analyses_list(host, CAMPAIGN, SCOPE)
+    first = analyses_list(host, CAMPAIGN, SCOPE, limit=COUNT)
 
-    assert [line.id for line in listing.analyses] == newest_first
+    assert [line.id for line in first.analyses] == newest_first
     # Each is a memo, so each line leads with the memo writer's retired line, and no line adds why it did not read.
-    assert {line.needs_regeneration for line in listing.analyses} == {retired_generation("memo")}
-    analyses_read = [(method, whole) for method, doc_type, whole in counted.reads if doc_type == "eval_analysis"]
-    assert analyses_read[0] == ("by_doc_type", 0), "the key read ships no analysis whole"
-    assert all(method == "get_many" for method, _ in analyses_read[1:])
-    assert max(whole for _, whole in analyses_read) == ANALYSES_PAGE
-    assert sum(whole for _, whole in analyses_read) == COUNT, "each analysis is read whole once"
+    assert {line.needs_regeneration for line in first.analyses} == {retired_generation("memo")}
+    whole = [count for _, _, count in counted.evidence_reads()]
+    assert max(whole) == ANALYSES_PAGE and sum(whole) == COUNT, "each is read whole once, a few at a time"
+
+    counted.clear()
+    validated = _validated(monkeypatch)
+    again = analyses_list(host, CAMPAIGN, SCOPE, limit=COUNT)
+
+    assert again == first, "what was kept says what the whole evidence said"
+    assert (counted.evidence_reads(), validated) == ([], [])
 
 
 @pytest.mark.parametrize("make_store", STORES)
-def test_the_undescribable_listing_walks_each_campaign_a_page_at_a_time(
+def test_no_listing_reads_the_evidence_and_none_costs_more_for_a_larger_analysis(
+    make_store: Callable[[Path, str], DocumentStore], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The smaller analyses are stored whole and the larger ones in parts: neither size reaches a listing."""
+    shipped: dict[int, list[int]] = {}
+    for body_bytes in (1024, 2 * STORED_PART_BYTES):
+        counted, newest_first = _stored(make_store(tmp_path, f"size-{body_bytes}"), body_bytes=body_bytes, count=3)
+        host = toyhost_host(storage=EvalStorage(counted))
+        host.storage.save_campaign(make_campaign(id=CAMPAIGN, scope_id=SCOPE))
+        analyses_list(host, CAMPAIGN, SCOPE)
+        with monkeypatch.context() as patched:
+            validated = _validated(patched)
+            for listing in (
+                lambda: analyses_list(host, CAMPAIGN, SCOPE),
+                lambda: analyses_undescribable(host, SCOPE),
+                lambda: campaigns_list(host, SCOPE),
+            ):
+                counted.clear()
+                listing()
+                assert (counted.evidence_reads(), validated) == ([], [])
+                shipped.setdefault(body_bytes, []).append(counted.shipped)
+        assert [line.id for line in analyses_list(host, CAMPAIGN, SCOPE).analyses] == newest_first
+
+    small, large = shipped.values()
+    # An analysis stored in parts names them in its head: a count and a digest, whatever its size.
+    assert all(more - less < 3 * 200 for less, more in zip(small, large, strict=True)), shipped
+
+
+async def test_a_generated_report_is_listed_from_the_first_reading_no_evidence_no_document_and_no_snapshot() -> None:
+    """Generating an analysis keeps what a listing says of it, so not even the first listing works it out."""
+    counted = _ReadsCounted(InMemoryDocumentStore())
+    fixture = off_loop(ops_fixture, store=counted)
+    (job,) = (await generate(fixture.host, fixture.campaign.id)).jobs
+    status = await settled(fixture.host, job.job_id)
+    assert (status.state, status.status) == ("completed", "stored"), status
+    host = fixture.host.eval_host
+
+    for listing in (
+        lambda: analyses_list(host, fixture.campaign.id, TOYHOST_SCOPE).analyses[0].draft,
+        lambda: campaigns_list(host, TOYHOST_SCOPE).campaigns[0].report_state,
+    ):
+        counted.clear()
+        off_loop(listing)
+        assert counted.evidence_reads() == []
+        assert counted.shipped < 64 * 1024, counted.reads
+        assert "eval_report_snapshot_part" not in {doc_type for _, doc_type, _ in counted.reads}
+
+
+@pytest.mark.parametrize("make_store", STORES)
+def test_the_undescribable_listing_reads_stored_before_whole_once_a_few_at_a_time(
     make_store: Callable[[Path, str], DocumentStore], tmp_path: Path
 ) -> None:
     counted, _ = _stored(make_store(tmp_path, "undescribable"), body_bytes=1024)
     host = toyhost_host(storage=EvalStorage(counted))
-    host.storage.save_campaign(make_campaign(id=CAMPAIGN, scope_id=SCOPE))
-    counted.reads.clear()
+    counted.clear()
 
     listing = analyses_undescribable(host, SCOPE)
 
     assert (listing.analyses_read, listing.analyses) == (COUNT, [])
-    whole = [count for _, doc_type, count in counted.reads if doc_type == "eval_analysis"]
+    whole = [count for _, _, count in counted.evidence_reads()]
     assert max(whole) == ANALYSES_PAGE and sum(whole) == COUNT
+    counted.clear()
+    assert analyses_undescribable(host, SCOPE) == listing and counted.evidence_reads() == []
+
+
+def test_pages_read_every_analysis_once_newest_first() -> None:
+    counted, newest_first = _stored(InMemoryDocumentStore(), body_bytes=64, count=7)
+    host = toyhost_host(storage=EvalStorage(counted))
+
+    pages = [analyses_list(host, CAMPAIGN, SCOPE, limit=3)]
+    while pages[-1].next is not None:
+        assert len(pages) < 5, "the walk never ends"
+        pages.append(analyses_list(host, CAMPAIGN, SCOPE, limit=3, cursor=pages[-1].next))
+
+    assert [len(page.analyses) for page in pages] == [3, 3, 1]
+    assert [line.id for page in pages for line in page.analyses] == newest_first
+    with pytest.raises(ValidationFailedError, match="campaign_id"):
+        analyses_list(host, "another-campaign", SCOPE, cursor=pages[0].next)
+
+
+def test_an_analysis_written_again_or_kept_under_another_version_is_read_whole_again() -> None:
+    counted, (analysis_id,) = _stored(InMemoryDocumentStore(), body_bytes=64, count=1)
+    host = toyhost_host(storage=EvalStorage(counted))
+    listed = analyses_list(host, CAMPAIGN, SCOPE)
+    (kept,) = counted.inner.get_many("eval_analysis", [analysis_id], SCOPE, keep=[LISTED_FIELD])
+    stored = host.storage.load_analysis(analysis_id, SCOPE)
+    assert stored is not None and kept[LISTED_FIELD], "a whole read never sees what a listing keeps"
+
+    host.storage.save_analysis(stored)
+    counted.clear()
+    assert analyses_list(host, CAMPAIGN, SCOPE) == listed and len(counted.evidence_reads()) == 1
+
+    counted.inner.merge_fields(analysis_id, SCOPE, {LISTED_FIELD: {"version": 0, "said": "by an earlier build"}})
+    counted.clear()
+    assert analyses_list(host, CAMPAIGN, SCOPE) == listed and len(counted.evidence_reads()) == 1
+    counted.clear()
+    assert analyses_list(host, CAMPAIGN, SCOPE) == listed and counted.evidence_reads() == []
+    assert LISTED_FIELD not in host.storage.stored_documents("eval_analysis", SCOPE)[0], "an export carries none of it"
+
+
+@pytest.mark.parametrize("make_store", STORES)
+def test_archiving_an_analysis_deleted_meanwhile_leaves_it_deleted(
+    make_store: Callable[[Path, str], DocumentStore], tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Archiving wrote the whole analysis back as it had read it, so one deleted in between came back (#1654)."""
+    counted, (analysis_id,) = _stored(make_store(tmp_path, "archive"), body_bytes=2 * STORED_PART_BYTES, count=1)
+    host = toyhost_host(storage=EvalStorage(counted))
+    read = host.storage.load_analysis
+
+    def deleted_after_the_read(wanted: str, scope_id: str) -> EvalAnalysis | None:
+        found = read(wanted, scope_id)
+        host.storage.delete_analysis(wanted, scope_id)
+        return found
+
+    monkeypatch.setattr(host.storage, "load_analysis", deleted_after_the_read)
+    with pytest.raises(NotFoundError, match=analysis_id):
+        analysis_archive(host, analysis_id, SCOPE, archived=True, reason="shown false")
+
+    monkeypatch.undo()
+    assert host.storage.load_analysis(analysis_id, SCOPE) is None
+    assert counted.inner.by_doc_type("eval_analysis", SCOPE) == []
+    assert counted.inner.by_doc_type("eval_analysis_part", SCOPE) == []
+
+
+def test_archiving_reads_back_archived_and_costs_the_next_listing_no_evidence() -> None:
+    counted, (analysis_id,) = _stored(InMemoryDocumentStore(), body_bytes=64, count=1)
+    host = toyhost_host(storage=EvalStorage(counted))
+    (listed,) = analyses_list(host, CAMPAIGN, SCOPE).analyses
+
+    archived = analysis_archive(host, analysis_id, SCOPE, archived=True, reason="shown false")
+    counted.clear()
+
+    assert analyses_list(host, CAMPAIGN, SCOPE).analyses == [archived]
+    assert archived == listed.model_copy(update={"archived": True}) and counted.evidence_reads() == []
+    stored = host.storage.load_analysis(analysis_id, SCOPE)
+    assert stored is not None and (stored.archived, stored.archived_reason) == (True, "shown false")
+
+
+def test_a_store_that_refuses_the_write_still_lists_and_the_log_says_so(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    counted, newest_first = _stored(InMemoryDocumentStore(), body_bytes=64, count=2)
+    host = toyhost_host(storage=EvalStorage(counted))
+
+    def refused(doc_id: str, scope_id: str, fields: dict[str, Any]) -> bool:
+        raise ConnectionError("read-only replica")
+
+    monkeypatch.setattr(counted, "merge_fields", refused)
+    with caplog.at_level(logging.WARNING):
+        listing = analyses_list(host, CAMPAIGN, SCOPE)
+
+    assert [line.id for line in listing.analyses] == newest_first
+    assert sum("was not kept" in record.getMessage() for record in caplog.records) == 2
 
 
 def _peak_bytes(make_store: Callable[[Path, str], DocumentStore], tmp_path: Path, *, body_bytes: int) -> int:
@@ -200,7 +382,7 @@ def _peak_bytes(make_store: Callable[[Path, str], DocumentStore], tmp_path: Path
     try:
         baseline, _ = tracemalloc.get_traced_memory()
         tracemalloc.reset_peak()
-        listing = analyses_list(host, CAMPAIGN, SCOPE)
+        listing = analyses_list(host, CAMPAIGN, SCOPE, limit=COUNT)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
