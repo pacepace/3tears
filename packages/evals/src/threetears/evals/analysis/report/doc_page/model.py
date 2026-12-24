@@ -204,8 +204,7 @@ class DocCompare(EvalDocumentModel):
     )
     missed: str = Field(
         default="",
-        description="How big a gap this many cases would usually miss, first under the table; empty where nothing "
-        "supplies it.",
+        description="How big a gap this many cases could miss, first under the table; empty where nothing supplies it.",
     )
     aside: str = Field(description="What those lines had no room for, which Method says; empty for none.")
 

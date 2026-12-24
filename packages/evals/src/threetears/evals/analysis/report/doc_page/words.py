@@ -249,6 +249,11 @@ TRIES_SAID: Final = "{head}, {cases} cases tried {tries} each"
 TRIES_UNKNOWN: Final = "{head}, of {count} tries each"
 #: The same as a line under a table that holds no pass rate.
 CASES_SAID: Final = "{cases} cases tried {tries} each."
+#: How big a gap a run of this size can miss, first under the table, whose head already counts the cases: ``on`` the tests
+#: it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ.
+MISSED_GAP: Final = "With this many cases, a gap in pass rate under about {points} points could be missed{on}{varies}."
+MISSED_ON: Final = " on {places}"
+SIZE_VARIES: Final = ", depending on the test"
 TRIED_ONCE: Final = "once"
 TRIED_TIMES: Final = "{count} times"
 #: The same where a case or two was tried fewer times.

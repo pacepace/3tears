@@ -27,6 +27,7 @@ from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
+from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import ReportDoc
 
@@ -46,16 +47,20 @@ def _raw_input() -> str:
     return ReportInput.model_validate(snapshot_of(_KAIRO).report_input).model_dump_json(by_alias=True)
 
 
+def _input(*changes: _Change) -> ReportInput:
+    held = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
+    for change in changes:
+        change(held)
+    return ReportInput.model_validate(held)
+
+
 def _page(*changes: _Change, arms: tuple[str, ...] = (_OTHER,), given: tuple[_Change, ...] = ()) -> DocPage:
     """Kairo's page comparing these arms on pass rate and cost, its document and its input changed."""
-    held = ReportInput.model_validate_json(_raw_input()).model_dump(mode="json", by_alias=True)
     doc = converted_doc(_KAIRO)
     doc.update(compare={"arms": list(arms), "measures": ["passed", _COST]}, decision=[_WATCH])
-    for change in given:
-        change(held)
     for change in changes:
         change(doc)
-    return build(ReportDoc.model_validate(doc), ReportInput.model_validate(held), strict=False)
+    return build(ReportDoc.model_validate(doc), _input(*given), strict=False)
 
 
 def _strip(page: DocPage) -> dict[str, tuple[str, str]]:
@@ -347,15 +352,59 @@ def test_every_figure_says_whose_it_is_where_a_phone_stacks_the_row() -> None:
     assert re.findall(r'data-of="([^"]+)"', _drawn(_page(arms=(_QWEN, _OTHER)))) == ["Passes", "Extra"] * 2
 
 
-def test_how_big_a_gap_would_be_missed_has_a_line_first_under_the_table_and_none_where_nothing_supplies_it() -> None:
-    page = _page()
-    assert page.compare is not None and page.compare.missed == ""
-    said = "Gaps under about 9 points would usually be missed."
-    told = page.model_copy(update={"compare": page.compare.model_copy(update={"missed": said})})
+def _spreads(*spreads: float | None) -> _Change:
+    """How far one case's change spreads on each test, in points; None for a test whose readings state none."""
 
+    def change(held: dict[str, Any]) -> None:
+        for aspect, spread in zip(held["aspects"], spreads, strict=True):
+            aspect["readings"] = [
+                {**reading, "precision": {**(reading.get("precision") or {}), "case_spread": spread}}
+                for reading in aspect["readings"]
+            ]
+
+    return change
+
+
+@pytest.mark.parametrize(
+    ("spreads", "said"),
+    [
+        ((20.0,), "a gap in pass rate under about {0} points could be missed."),
+        ((20.0, 20.0), "a gap in pass rate under about {0} points could be missed."),
+        ((20.0, 30.0), "a gap in pass rate under about {0} to {1} points could be missed, depending on the test."),
+        ((30.0, None), "a gap in pass rate under about {0} points could be missed on Character adherence (v2)."),
+    ],
+)
+def test_one_line_first_under_the_table_says_how_big_a_gap_so_few_cases_could_miss(
+    spreads: tuple[float | None, ...], said: str
+) -> None:
+    given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
+    held = _input(*given)
+    keys = [f"settle.passed.{aspect.id}.{_OTHER}.{_CONTROL}.detectable_gap" for aspect in held.aspects]
+    gaps = [round(float(str(resolve(key, held).value))) for key, spread in zip(keys, spreads, strict=True) if spread]
+    line = f"With this many cases, {said.format(*gaps)}"
+
+    page = _page(given=given)
+
+    assert page.compare is not None and page.compare.missed == line
     for form in (doc_page_html, doc_page_markdown, above_appendix_text):
-        assert said not in form(page)
-        assert form(told).index(said) < form(told).index("true change likely lies")
+        assert form(page).count(line) == 1
+        assert form(page).index(line) < form(page).index("true change likely lies")
+
+
+def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated_or_no_control_was_named() -> None:
+    """The size is read on a candidate's paired change from the control, one case at a time."""
+    for given in ((), (_spreads(20.0), _no_control)):
+        page = _page(given=given)
+        assert page.compare is not None and page.compare.missed == ""
+
+
+def test_a_next_step_prints_what_its_rerun_costs() -> None:
+    key = f"settle.passed.{_LEAD}.{_OTHER}.{_CONTROL}"
+    text = f"Rerun {{{key}.cases_needed_80}} cases per arm, up from {{{key}.cases}}: about {{{key}.cost_needed_80}}."
+
+    (step,) = _page(_set(next=[{"text": text, "settles": "Whether it holds."}]), given=(_spreads(20.0),)).next
+
+    assert re.fullmatch(r"Rerun \d+ cases per arm, up from 299: about \$\d+\.\d\d\.", step.text)
 
 
 # --- no control ----------------------------------------------------------------------------------------------------

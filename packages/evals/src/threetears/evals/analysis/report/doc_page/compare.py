@@ -65,6 +65,8 @@ from threetears.evals.analysis.report.doc_page.words import (
     TOO_FEW_ON,
     ENGINE_VERDICTS,
     LUCK_WITHHELD_ON,
+    MISSED_GAP,
+    MISSED_ON,
     NO_RANGE,
     NO_SIGN_ON,
     NOT_COMPARED,
@@ -77,6 +79,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     RANGE_TITLE,
     SCALE_ON,
     SCALE_SAID,
+    SIZE_VARIES,
     TRIED_ONCE,
     TRIED_TIMES,
     TRIED_UP_TO,
@@ -548,6 +551,26 @@ def _least_to_most(counts: Sequence[int], forms: PageForms) -> str:
     return least if low == high else interval_beside(least, most)
 
 
+def _missed_said(
+    report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
+) -> str:
+    """How big a gap in pass rate a run of this size could miss, so that "no sign of a difference" is not read as "the
+    same": the least to the most over the tests, each at its arm hardest to tell from the control. Empty where no test
+    states how far one case's change spreads."""
+    gaps: dict[_Place, int] = {}
+    for place in places:
+        aspect, _ = place
+        keys = [f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap" for arm in arms]
+        read = [figure.value for key in keys if (figure := held_figure(key, report_input)) is not None]
+        if sizes := [round(float(size)) for size in read if isinstance(size, int | float)]:
+            gaps[place] = max(sizes)
+    if not gaps:
+        return ""
+    points = _least_to_most(list(gaps.values()), forms)
+    on = MISSED_ON.format(places=listed([label_case(name) for _, name in gaps])) if len(gaps) < len(places) else ""
+    return MISSED_GAP.format(points=points, on=on, varies=SIZE_VARIES if len(set(gaps.values())) > 1 else "")
+
+
 def _depth(
     report_input: ReportInput, arms: Sequence[str], aspects: Sequence[str | None], forms: PageForms
 ) -> dict[str, str] | None:
@@ -687,6 +710,7 @@ def compare_table(
     shared = _shared_notes(report_input, compared, read, control.name, look, forms, several=arms_said)
     groups: list[DocCompareGroup] = []
     unread: list[str] = []
+    missed = ""
     for measure in compare.measures:
         shown = [place for place in places if place not in silent and (measure, place) not in ended]
         held = [(place, arm, read[measure, place, arm]) for place in shown for arm in arms]
@@ -698,6 +722,8 @@ def compare_table(
             head = _pass_head(report_input, [control.id, *arms], on, forms) if passes else titled
             spend = _is_spend(report_input, measure)
             groups.append(DocCompareGroup(measure=titled, head=head, spend=spend, passes=passes, rows=rows))
+            if passes:
+                missed = _missed_said(report_input, shown, arms, control.id, forms)
             if missing := list(dict.fromkeys(place for place, _, row in held if row is None)):
                 named = listed([label_case(place_name) for _, place_name in missing])
                 unread.append(NOT_READ_ON.format(measure=name, places=named))
@@ -758,6 +784,7 @@ def compare_table(
         groups=groups,
         luck=figured,
         sure=sure,
+        missed=missed,
         notes=lines[:room],
         aside=" ".join(lines[room:]),
     )
