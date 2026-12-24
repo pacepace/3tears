@@ -20,7 +20,7 @@ from dataclasses import dataclass, replace
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
 from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
-from threetears.evals.analysis.report.keys.multiples import cost_multiple
+from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
     UNDECIDED_NO_LUCK,
@@ -42,6 +42,8 @@ __all__ = [
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
+    "cost_contrast",
+    "cost_multiple",
     "gap_contrast",
     "pass_rate_change",
     "printed_change",
@@ -156,10 +158,7 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     turned = change * float(contrast.delta or 0.0) < 0
     if ends is not None and turned:
         ends = (-float(ends[1]), -float(ends[0]))
-    multiple, levels = cost_multiple(report_input, contrast), contrast_levels(report_input, contrast)
-    if multiple is not None and levels is not None and min(levels) > 0:
-        # Where the page prints the change over the shared cases, its size is said over the same ones.
-        multiple = levels[1] / levels[0]
+    multiple = cost_multiple(report_input, contrast)
     if multiple is not None and turned:
         multiple = 1.0 / multiple
     return ChangeLuck(
@@ -343,6 +342,44 @@ def contrast_levels(report_input: ReportInput, contrast: Contrast) -> tuple[floa
     if not unshared and (own[0] - base[0]) * float(contrast.delta) >= 0:
         return None
     return float(contrast.baseline), float(contrast.baseline) + float(contrast.delta)
+
+
+def cost_multiple(report_input: ReportInput, contrast: Contrast) -> float | None:
+    """A contrast's arm's cost as a multiple of the control's, on its measure and aspect: the one owner of a cost's
+    multiple, so a headline, a chart and a table say one gap in one size.
+
+    It is the ratio of the two levels the page prints beside the contrast: the arms' own means, or, where those cover
+    different cases, the two over the cases both ran (:func:`contrast_levels`). Read only for money spent: a ratio of
+    two rates or two scores says nothing a reader can use.
+
+    :param report_input: The report input.
+    :param contrast: One of its contrasts, corrected or exploratory.
+    :return: The multiple; None where the measure is not money spent, or either level is not held or not above zero.
+    """
+    if not _is_spend(report_input, contrast.measure, higher_is_better(report_input, contrast.measure)):
+        return None
+    levels = contrast_levels(report_input, contrast)
+    if levels is None:
+        control = read_against(report_input, contrast)
+        own = [_own_figure(report_input, contrast, arm) for arm in (control, contrast.arm) if arm is not None]
+        if len(own) != 2 or own[0] is None or own[1] is None:
+            return None
+        levels = own[0][0], own[1][0]
+    base, spent = levels
+    return spent / base if base > 0 and spent > 0 else None
+
+
+def cost_contrast(report_input: ReportInput, first: str, second: str, *, aspect: str | None = None) -> Contrast | None:
+    """The contrast of two arms on the measure the page reads its cost from (:func:`arms_contrast`), which says over
+    which cases their costs compare.
+
+    :param report_input: The report input.
+    :param first: One arm.
+    :param second: The other.
+    :param aspect: The aspect, by id; None for the lead one.
+    :return: The contrast; None where the input holds none, or the page's cost is read off no measure.
+    """
+    return arms_contrast(report_input, first, second, cost_source(report_input)[0], aspect=aspect)
 
 
 def printed_change(report_input: ReportInput, contrast: Contrast) -> float | None:

@@ -20,6 +20,7 @@ from threetears.evals.analysis.depth_reading import SubjectDepth, subject_depth
 
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.analysis.report.cost_unit import money_ruler
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.fixed import Printed
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -151,6 +152,7 @@ def frontier_text(result: FrontierResult) -> str:
         if subject.boundary_pillar:
             lines.append(subject.boundary_pillar)
         lines += _depth_lines(subject)
+        costs = money_ruler((point.production_replicating_cost for point in subject.points), per=1, start=1000)
         for point in subject.points:
             quality = (
                 _pass_hat_k_text(
@@ -166,9 +168,8 @@ def frontier_text(result: FrontierResult) -> str:
             )
             cleared = f", bar {point.bar_decision}" if point.bar_decision is not None else ""
             cost = (
-                f"{forms.lone(point.production_replicating_cost, money=True).text} per result (n={point.n_cost}"
-                + (", partial" if point.cost_is_partial else "")
-                + ")"
+                f"{forms.money_on(costs, point.production_replicating_cost).text} {costs.words('results')} "
+                f"(n={point.n_cost}" + (", partial" if point.cost_is_partial else "") + ")"
                 if point.production_replicating_cost is not None
                 else "cost unobserved"
             )

@@ -217,14 +217,14 @@ figure against any other.
      end excludes zero never reads as touching it (`-15 to -0.03 pts`). A judge's preference share keeps off even,
      50%, the same way (`49.7%`, never `50%`), since an end at 50% would hide whether its interval crosses even.
    - A measure with no interval anywhere reads at two significant figures of its least non-zero figure.
-   - Money keeps its own form, one count of significant figures
-     ([cost and budgets](cost-and-budgets.md#how-a-results-cost-is-counted)), chosen once per measure.
+   - Money keeps its own rule: cents under $100, whole dollars from it, by each amount's own size
+     ([cost and budgets](cost-and-budgets.md#how-a-results-cost-is-counted)).
 3. **An interval reads `low to high`.** Its ends read at its figure's precision; a change's ends carry their signs, a
    level's do not. The unit is written once (`-13 to -2 pts`), and not at all under a header that names it. An
    interval whose ends would print alike takes one more decimal, in that interval alone. The kit and the static page
    join an interval the same way.
-   - Money is the one exception: `$` is a prefix, so each end carries it (`$20 ($16 to $25)`). `$16 to 25` would read
-     as a bare 25, and style guides write `$16–$25`.
+   - Money is the one exception: `$` is a prefix, so each end carries it (`$20.00 ($16.00 to $25.00)`).
+     `$16.00 to 25.00` would read as a bare 25.00, and style guides write `$16–$25`.
 4. **A heading states the joint guarantee.** A chart's head reads `95% intervals (adjusted for 16 comparisons)`, a
    column's header `95% interval (adjusted for 16 comparisons)`, and either plain `95%` where nothing is adjusted.
    The package's own words print the per-interval level a correction implies (99.69%) only in Method and the

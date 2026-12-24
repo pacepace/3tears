@@ -89,7 +89,7 @@ from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.call import Caveat, ImpliedCaveat, caveat_materiality, control_arm, every_caveat
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report.fact_arms import fact_arms
-from threetears.evals.analysis.report.doc_page.caveats import condition_clause
+from threetears.evals.analysis.report.doc_page.caveats import condition_clause, says_nothing
 from threetears.evals.analysis.report.doc_page.compare import compared_measures, compared_with
 from threetears.evals.analysis.report.doc_page.words import FOR_AND_AGAINST
 from threetears.evals.analysis.report.doc_page.prose import (
@@ -270,7 +270,8 @@ def check_report_doc(doc: ReportDoc, report_input: ReportInput, *, above_appendi
     forms = PageForms.of(report_input)
     verdicts += _number_verdicts(doc, prose, forms)
     verdicts += _block_verdicts(doc, forms)
-    verdicts += _coverage_verdicts(doc, report_input, caveats)
+    silent = says_nothing(doc, report_input)
+    verdicts += _coverage_verdicts(doc, report_input, [caveat for caveat in caveats if caveat.id not in silent])
     verdicts += _form_verdicts(doc)
     verdicts += _id_verdicts(doc, prose, report_input, caveats, above_appendix_text)
     verdicts += _method_verdicts(doc)

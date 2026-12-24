@@ -608,8 +608,7 @@ class Result:
         :param full: Every arm's whole summary and the whole report, Methods included, as Markdown.
         :return: The text.
         """
-        # Every arm's total in one form, the page's for its test costs (plain dollars to two significant figures), and
-        # every role's share of one in another.
+        # Every arm's total, and every role's share of one: totals, which count nothing and are never scaled.
         totals = money_ruler((summary.total_cost_usd for summary in self.arms.values()), per=0)
         roles = money_ruler(
             (role.cost_usd for summary in self.arms.values() for role in summary.spend if role.counted), per=0
@@ -1391,7 +1390,7 @@ _FULL_MEASURE = re.compile(
 )
 
 #: A run summary's spend line for one role: ``candidate spend: $0.00175 over 40 call(s)``.
-_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: [<>]? ?\$[\d.,]+(?P<rest> over .*)$")
+_ROLE_SPEND = re.compile(r"^(?P<role>[\w-]+) spend: (?:under )?\$[\d.,]+(?P<rest> over .*)$")
 
 
 def _aspect_forms(page: CampaignReport, bundle: AnalysisContextBundle) -> PageForms:

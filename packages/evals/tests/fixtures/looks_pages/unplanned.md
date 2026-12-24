@@ -31,7 +31,7 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 
 | Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
 |---|---|---|---|---|---|---|---|
-| Field accuracy | 60.5% (58.0 to 62.9) | 67.1% (64.3 to 70.0) | +6.6 pts | under 0.1% of the time | clearly better | +4.9 to +8.4 pts | 40 paired |
+| Field accuracy | 60.5% (57.2 to 63.7) | 67.1% (61.8 to 72.0) | +6.6 pts | under 0.1% of the time | clearly better | +4.9 to +8.4 pts | 40 paired |
 | Fields stripped | 5.0 | 5.0 | 0 | almost always | no sign of a difference | no variation (all 5.0) | 40 paired |
 | Ok check | 65% (50 to 78) | 80% (65 to 90) | +15 pts | 15% of the time | maybe better | 0 to +29 pts | 40 paired |
 

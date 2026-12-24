@@ -2575,8 +2575,8 @@ def _money_cell(
     *,
     flag: str | None = None,
 ) -> TableCell:
-    """A money figure on its measure's ruler, in its one form, its interval where given: drawn beside it, the form then
-    holding the interval's ends too; where the engine withheld its interval, the reason beside it (``flag``)."""
+    """A money figure on its measure's ruler, its interval where given drawn beside it; where the engine withheld its
+    interval, the reason beside it (``flag``)."""
     if value is None:
         return TableCell(value=None)
     if interval is None:
@@ -2600,7 +2600,7 @@ def _money_cell(
 
 
 def _money_interval(forms: PageForms, key: str, interval: tuple[float, float] | None) -> str | None:
-    """A money figure's interval as the fold's table states it, its ends in the figure's one form on its ruler."""
+    """A money figure's interval as the fold's table states it, its ends on the figure's ruler."""
     if interval is None:
         return None
     return forms.interval(key, *interval).text

@@ -288,7 +288,7 @@ def test_every_package_module_a_deciding_file_imports_is_placed() -> None:
 PINNED: Mapping[str, Mapping[str, str]] = {
     "analysis/bundle/schema.py": {
         "asks_a_question": "a3021d6950e22544ba874ca067739a5ba64160f213f9c1e77262ece50f67e95a",
-        "late_criteria": "1f2b4137e0d866fe949a89276dc6fb18b742efe5ed11e9ad69f56b37eec3817d",
+        "late_criteria": "aac3f6554ce0bf6cd9e5e2f6d622b324d1c7eb24aa75b16534e106cfb347950e",
         "_ordered": "369dfd5088a415557c1147a9a148160196d3d6de3b37493a832ce8170a508ecc",
         "_instant": "f78f244d169a286c32d52c878b9e7912d2acdd8e7ad8215ba5f7f829d88e2e50",
     },

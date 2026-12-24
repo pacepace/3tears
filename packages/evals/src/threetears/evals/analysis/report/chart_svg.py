@@ -66,6 +66,7 @@ from threetears.evals.analysis.report.charts import (
 )
 from threetears.evals.analysis.report.kit_colours import ink_on
 from threetears.evals.analysis.report.svg import tenth_px
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.schema.hashing import round_floats
 from threetears.evals.analysis.report.unit_once import interval_beside
 
@@ -163,30 +164,13 @@ def _grouped(value: float, digits: int) -> str:
 
 
 def _usd(value: float) -> str:
-    """The kit's money by its size: whole dollars from $10, cents from ten cents, three significant figures below."""
-    size = abs(value)
-    if size >= 10:
-        text = f"{_rounded(size):,}"
-    elif size == 0:
-        text = "0"
-    elif size >= 0.1:
-        text = _grouped(size, 2)
-    else:
-        text = _fixed(size, 2 - math.floor(math.log10(size)))
-    return ("-" if value < 0 and size != 0 else "") + "$" + text
-
-
-def _usd_at(value: float, digits: int | None) -> str:
-    """The kit's ``usd`` format, at its own rounding or at ``digits`` decimals."""
-    if digits is None:
-        return _usd(value)
-    return ("-" if value < 0 else "") + "$" + _grouped(abs(value), digits)
+    return spell_dollars(value)
 
 
 def _usdk(value: float) -> str:
     if abs(value) >= 1000:
         return "$" + _fixed(value / 1000, 1) + "k"
-    return "$" + f"{_rounded(value):,}"
+    return _usd(value)
 
 
 def _ms(value: float, digits: int | None) -> str:
@@ -203,7 +187,7 @@ _FORMATS: dict[str, Callable[[float, int | None], str]] = {
     "int": lambda value, _digits: f"{_rounded(value):,}",
     "pct": lambda value, digits: _short(value, digits) + "%",
     "pts": lambda value, digits: _short(value, digits) + " pts",
-    "usd": _usd_at,
+    "usd": lambda value, _digits: _usd(value),
     "usdk": lambda value, _digits: _usdk(value),
     "ms": _ms,
     "s": lambda value, digits: _short(value, digits) + " s",
@@ -220,13 +204,13 @@ def _tick_format(spec: str) -> Callable[[float], str]:
 
 
 #: The formats whose digits are decimals of the value drawn, which a tick takes from its axis's step (``K_STEP_FMTS``).
-_STEP_FORMATS = frozenset({"num", "pct", "pts", "usd", "ms", "s", "x"})
+_STEP_FORMATS = frozenset({"num", "pct", "pts", "ms", "s", "x"})
 
 
 def _tick_labels(spec: str, ticks: Sequence[float]) -> Callable[[float], str]:
-    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``$0.00``,
-    ``$0.05``, ``$0.10``; ``0.0%``, ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision,
-    never at the decimals a value is stated to; a format whose digits mean something else keeps its own."""
+    """The labels of the ticks placed (``kTickLabels``), every one at the decimals the axis's step needs (``0.0%``,
+    ``0.5%``, ``1.0%``; ``0%``, ``50%``, ``100%``), so one axis reads at one precision, never at the decimals a value is
+    stated to; money, and a format whose digits mean something else, keeps its own rule."""
     match = _FORMAT_SPEC.fullmatch(spec)
     if match is None or match[2] not in _STEP_FORMATS:
         return _tick_format(spec)

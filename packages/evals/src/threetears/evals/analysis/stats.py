@@ -913,6 +913,8 @@ def _ranged_mean_interval(
     and half, and on shares that are zero on most trials. Its width is the t interval's mid-scale; near the ceiling
     it is 1.1 to 1.4 times the t interval's at 20 cases of 6 tries, up to 2.5 times at 20 cases of one try, and
     several times at 5 cases, where the t interval's narrowness was the error.
+    Between the two the cap still binds on tight values: field accuracies close together around 0.78 read 17 points wide
+    where the t interval read 5, which errs toward saying less than the cases show.
 
     **What it does not.** Where a fifth of the cases are of another kind (a low hump) and each case ran several
     tries, it covers about 89% at 10 cases and 94% at 20: a tenth of 10-case samples hold no such case, and nothing

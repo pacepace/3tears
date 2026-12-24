@@ -353,8 +353,8 @@ class TestFilters:
 
     def test_a_price_per_million_states_its_ruler_in_what_its_label_counts(self) -> None:
         counted = _counted("r3", "cost_per_1m")
-        # One form for the family (#993): two significant figures, a rate in whole dollars from $10 (owner ruling).
-        assert _figure("measure.cost_per_1m.brisk-s.few.mean", name="r3") == f"$40 per 1,000,000 {counted}"
+        # Cents under $100, whole dollars from it (owner ruling, 2026-12-24).
+        assert _figure("measure.cost_per_1m.brisk-s.few.mean", name="r3") == f"$40.00 per 1,000,000 {counted}"
         assert _figure("measure.cost_per_1m.atlas-m.rubric.mean", name="r3") == f"$610 per 1,000,000 {counted}"
 
     def test_a_price_per_million_keeps_reading_whole_and_reads_per_thousand(self) -> None:
@@ -372,15 +372,10 @@ class TestFilters:
         assert isinstance(month.value, float) and month.value >= 1000, "the control: a monthly amount in thousands"
         assert format_figure(month, ("usd_whole",), forms=PageForms.of(held)) == f"${round(month.value):,}"
 
-    def test_usd_whole_refuses_an_amount_it_would_round_away_and_a_figure_that_is_no_money(self) -> None:
+    def test_usd_whole_reads_a_small_amount_to_the_cent_and_refuses_a_figure_that_is_no_money(self) -> None:
         held = _input("r4")
-        with pytest.raises(UnresolvableReference) as refused:
-            format_figure(resolve("cost_per_1k.prod", held), ("usd_whole",), forms=PageForms.of(held))
-        # The whole refusal: the amount in its family's form, and the floor as declared.
-        assert str(refused.value) == (
-            "figure key {cost_per_1k.prod} is $2.10, under $10, which whole dollars would round away: write it with "
-            "`usd`"
-        )
+        forms = PageForms.of(held)
+        assert format_figure(resolve("cost_per_1k.prod", held), ("usd_whole",), forms=forms).startswith("$2.10")
         with pytest.raises(UnresolvableReference, match="cannot read as dollars"):
             format_figure(resolve("meta.volume_per_month", held), ("usd_whole",), forms=PageForms.of(held))
 

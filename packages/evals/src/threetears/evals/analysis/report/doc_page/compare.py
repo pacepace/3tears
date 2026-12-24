@@ -47,6 +47,7 @@ import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Literal, cast
 
+from threetears.evals.analysis.aa_check import check_reading
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.model import DocCompare, DocCompareGroup, DocCompareRow, DocRange
@@ -113,7 +114,7 @@ from threetears.evals.analysis.report.parts.tables import pass_rate_cell
 from threetears.evals.analysis.report.parts.words import NOT_RUN, SHARED_CASES
 from threetears.evals.analysis.report.setting_words import arm_is_said, left_alone
 from threetears.evals.analysis.report.words import label_case
-from threetears.evals.analysis.report_input import Contrast, ReportInput
+from threetears.evals.analysis.report_input import Contrast, Precision, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
@@ -312,8 +313,6 @@ def _row(
     if None not in values.values():
         luck = LUCK_UNKNOWN
         read = contrast_luck(report_input, contrast) if contrast is not None else None
-        if read is not None and read.multiple is not None and shared is not None and shared[0] > 0:
-            read = dataclasses.replace(read, multiple=shared[1] / shared[0])
         if read is not None:
             luck, so, strength = luck_said(read.luck), read.verdict(said_arm), luck_band(read.luck)
         elif contrast is not None:
@@ -566,6 +565,27 @@ def _least_to_most(counts: Sequence[int], forms: PageForms) -> str:
     return least if low == high else interval_beside(least, most)
 
 
+def _precision(report_input: ReportInput, aspect: str | None, arm: str, base: str) -> Precision | None:
+    """What limits an arm's change in pass rate from the arm the table reads it against: the aspect's reading of it
+    against the control, or, with no control, the aspect's reading of the two as a pair."""
+    for held in report_input.aspects:
+        if held.id == aspect:
+            against_control = next((one.precision for one in held.readings if one.arm == arm), None)
+            pair = next((one.precision for one in held.pairs if set(one.arms) == {arm, base}), None)
+            return against_control or pair
+    return None
+
+
+def _paired_cases(report_input: ReportInput, aspect: str | None, arm: str, base: str) -> int | None:
+    """The cases an arm's pass rate was paired over with the arm the table reads it against; None where it was not. A
+    test holds them as a figure of its own; a comparison no test read, in a campaign with no control, holds its count."""
+    tested = held_figure(f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.cases", report_input)
+    if tested is not None:
+        return int(tested.value) if isinstance(tested.value, int | float) else None
+    read = _contrast(read_from(report_input, report_input.exploratory, base), aspect, arm, TRIAL_PASS_NAME)
+    return read.n_cases if read is not None and read.paired else None
+
+
 def _missed_said(
     report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
 ) -> str:
@@ -574,14 +594,12 @@ def _missed_said(
     nothing of the test that decides (:func:`_strict_reach_said`)."""
 
     def size(aspect: str | None, arm: str) -> float | None:
-        cases = held_figure(f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.cases", report_input)
-        readings = [one for held in report_input.aspects if held.id == aspect for one in held.readings]
-        precision = next((one.precision for one in readings if one.arm == arm), None)
+        paired = _paired_cases(report_input, aspect, arm, base)
+        precision = _precision(report_input, aspect, arm, base)
         spread = float(precision.case_spread or 0.0) if precision is not None else 0.0
-        if cases is None or not isinstance(cases.value, int | float) or spread <= 0:
+        if paired is None or spread <= 0:
             return None
         # Over so few cases the row says so itself, and a size read off a normal's tail would promise too much.
-        paired = int(cases.value)
         return None if too_few_cases(paired) else paired_detectable_difference(paired, spread, alpha=LUCK_EDGE)
 
     return _reach_said(MISSED_GAP, places, arms, size, forms)
@@ -613,7 +631,7 @@ def _reach_said(
     for place in places:
         held = [points for arm in arms if (points := size(place[0], arm)) is not None]
         if held:
-            gaps[place] = min(round(max(held)), 100)
+            gaps[place] = min(int(forms.whole_points(max(held)).digits), 100)
     if not gaps:
         return ""
     on = MISSED_ON.format(places=listed([label_case(name) for _, name in gaps])) if len(gaps) < len(places) else ""
@@ -633,7 +651,7 @@ def _depth(
     depths = [depth for by_arm in ran for depth in by_arm.values() if depth.cases and depth.repeats_per_case]
     if not depths:
         return None
-    times = {round(float(end)) for depth in depths for end in (depth.repeats_per_case[0], depth.repeats_per_case[-1])}
+    times = {int(end) for depth in depths for end in (depth.repeats_per_case[0], depth.repeats_per_case[-1])}
     tried = TRIED_ONCE if times == {1} else TRIED_TIMES if len(times) == 1 else TRIED_UP_TO
     tries = tried.format(count=forms.count(max(times)).text)
     return {"cases": _least_to_most([depth.cases for depth in depths], forms), "tries": tries}
@@ -656,11 +674,36 @@ def _printed(size: str) -> float:
     return float(number.group()) if number is not None else 0.0
 
 
+def _size(measure: str, delta: float, kind: Literal["trial", "measure", "judged"], forms: PageForms) -> str:
+    """How far apart two copies read, with no sign: neither is the better one."""
+    return forms.change(measure, delta, kind=kind).text.lstrip("+-\N{MINUS SIGN}")
+
+
+def _run_twice(
+    report_input: ReportInput, aspects: Sequence[str | None], arms: Sequence[str], reading: str
+) -> list[tuple[str, float]]:
+    """How far each aspect's check of the rig read one of the table's arms from itself, with that arm: one check an
+    aspect, the first arm's in the table's order."""
+    keys = {arm.id: arm.variant_key for arm in report_input.arms}
+    checks = {held.id: held.aa for held in report_input.aspects}
+    found = []
+    for aspect in aspects:
+        apart = [
+            (arm, float(check.delta))
+            for arm in arms
+            for check in checks.get(aspect or "", [])
+            if check.reading == reading and check.delta is not None and check.covers_arms == [keys[arm]]
+        ]
+        found += apart[:1]
+    return found
+
+
 def _scale_said(
     report_input: ReportInput,
     compared: Sequence[Contrast],
     aspects: Sequence[str | None],
     arms: Sequence[str],
+    base: str,
     measure: str,
     look: PageLook,
     forms: PageForms,
@@ -669,7 +712,17 @@ def _scale_said(
 ) -> str:
     """How far one version run twice read apart on a measure, as the range over its aspects: sizes alone, since two copies
     have no better side. It names the control where the checks show it was the one run twice (they speak for several candidates'
-    contrasts at once, which only the control's copy does); empty where no such check is held."""
+    contrasts at once, which only the control's copy does), and, in a campaign with no control, whose checks cover the arm
+    run twice itself, that arm; empty where no such check is held."""
+    on = SCALE_ON.format(measure=_reader_name(report_input, measure, look)) if named else ""
+    if look.control is None:
+        kinds = [_kind(contrast) for contrast in compared if contrast.measure == measure]
+        kind = kinds[0] if kinds else "measure"
+        apart = _run_twice(report_input, aspects, [base, *arms], check_reading(kind, measure))
+        if apart:
+            twice = look.arm(apart[0][0]).name if len({arm for arm, _ in apart}) == 1 else ONE_VERSION
+            amounts = _spread([_size(measure, delta, kind, forms) for _, delta in apart])
+            return SCALE_SAID.format(version=twice, amounts=amounts, on=on)
     held = []
     for aspect in aspects:
         contrasts = [_contrast(compared, aspect, arm, measure) for arm in arms]
@@ -679,14 +732,10 @@ def _scale_said(
         held += checks[:1]
     if not held:
         return ""
-    sizes = []
-    for contrast, check in held:
-        change = forms.change(measure, float(check.delta or 0.0), kind=_kind(contrast))
-        sizes.append(change.text.lstrip("+-\N{MINUS SIGN}"))
+    sizes = [_size(measure, float(check.delta or 0.0), _kind(contrast), forms) for contrast, check in held]
     control = look.control
     several = any(len(check.covers_arms) > 1 for _, check in held)
     twice = control.name if control is not None and several else ONE_VERSION
-    on = SCALE_ON.format(measure=_reader_name(report_input, measure, look)) if named else ""
     return SCALE_SAID.format(version=twice, amounts=_spread(sizes), on=on)
 
 
@@ -772,9 +821,10 @@ def compare_table(
             head = _pass_head(report_input, [control.id, *arms], on, forms) if passes else titled
             spend = _is_spend(report_input, measure)
             groups.append(DocCompareGroup(measure=titled, head=head, spend=spend, passes=passes, rows=rows))
-            # How far one case's change spreads is held against the control alone.
-            if passes and look.control is not None and look.control.id == control.id:
+            if passes:
                 missed = _missed_said(report_input, shown, arms, control.id, forms)
+            # How far off the test that decides reaches is held against the control alone.
+            if passes and look.control is not None and look.control.id == control.id:
                 strict = _strict_reach_said(report_input, shown, arms, control.id, forms)
             if missing := list(dict.fromkeys(place for place, _, row in held if row is None)):
                 named = listed([label_case(place_name) for _, place_name in missing])
@@ -809,7 +859,7 @@ def compare_table(
     if look.control is None:
         left = _others_said(report_input, compared, shown, sorted(others - set(arms)), first, control.name, look, forms)
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
-    scale = _scale_said(report_input, compared, aspects, arms, first, look, forms, named=first != TRIAL_PASS_NAME)
+    scale = _scale_said(report_input, compared, aspects, arms, base, first, look, forms, named=first != TRIAL_PASS_NAME)
     line = ""
     if any(row.range is not None for group in groups if not group.spend for row in group.rows):
         colour = LINE_COLOURS.get(look.arm(arms[0]).token, ANY_COLOUR) if not arms_said else ANY_COLOUR

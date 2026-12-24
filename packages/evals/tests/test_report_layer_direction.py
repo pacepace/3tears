@@ -204,6 +204,7 @@ _NUMBERS_MODULES = frozenset(
     {
         "aa_check",
         "agreement",
+        "also_graded",
         "answer",
         "arms",
         "blind_read",
@@ -245,6 +246,7 @@ _NUMBERS_MODULES = frozenset(
         "out_of_run_spend",
         "per_input",
         "permutation",
+        "planned_arms",
         "quantities",
         "reads",
         "references",

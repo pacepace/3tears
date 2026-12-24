@@ -105,9 +105,10 @@ STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {
 #: reads and the words every verdict carries, so a band moved or renamed is moved here too. It opens on the fact, with no
 #: lead-in saying that it explains something (owner, 2026-12-24).
 HOW_TO_READ_LUCK: Final = (
-    f"“Luck” is how often two identical versions would differ at least this much: under {_CLEAR:.0%} is "
-    f"{LUCK_TAGS['clear']}, {_CLEAR * 100:.0f}–{_LIKELY:.0%} is {LUCK_TAGS['likely']}, and over {_LIKELY:.0%} "
-    f"{LUCK_TAGS['chance']}."
+    "“Luck” is how often two identical versions would differ at least this much: "
+    f"under {FixedForms().share(_CLEAR).text} is {LUCK_TAGS['clear']}, "
+    f"{FixedForms().share(_CLEAR).digits}–{FixedForms().share(_LIKELY).text} is {LUCK_TAGS['likely']}, "
+    f"and over {FixedForms().share(_LIKELY).text} {LUCK_TAGS['chance']}."
 )
 
 

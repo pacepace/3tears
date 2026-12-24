@@ -1,32 +1,26 @@
-"""Money reads one form per set (#993): a key family, a table's column and a chart each spell every amount alike.
+"""Money reads by one rule everywhere (owner ruling, 2026-12-24): cents under $100, whole dollars from it, never one
+decimal. Contracts held here:
 
-Owner ruling of 2026-10-27: within a figure type every value is spelled in one form, so successive rows never alternate
-between ``$0.008`` and ``$0.11``. Owner defaults of 2026-11-07, ruled 2026-11-07: two significant figures, one
-more only where two would print an interval's ends alike, totals at or over $1 to cents whatever their size; the
-per-1,000 mark (``$8/1000``) is retired, the count goes in the header or the axis instead, and removed (2026-11-11). The form is one rule for the
-set, never padding: ``$0.008`` and ``$0.11`` read ``$0.0080`` and ``$0.11``, never ``$0.1100``. Contracts held here:
-
-- :func:`~threetears.evals.kernel.numbers.money_form` chooses the form from the whole set: plain dollars, each member to
-  two significant figures, cents at least, and every member to three where two would print an interval's ends alike;
-- every figure-key money family, the options table's cost column and a chart's notes and ticks print one form, on r1
-  to r5 and Kairo round 2, the expectation computed from each input's own figures; a values table's column keeps its
-  amounts' digits, never moved per 1,000;
-- a change reads in the form of the amounts it compares, to no more decimals than its interval's width supports (the
-  ``+$0.492`` on an interval tens of cents wide reads ``+$0.49``);
-- a cost per 1,000 times the declared monthly volume reaches the monthly figure beside it, within the form's rounding;
+- :func:`~threetears.evals.kernel.numbers.spell_dollars` is the rule, decided on the amount as rounded ($99.996 reads
+  ``$100``); an amount cents would write as nothing reads ``under $0.01``, never ``$0.00``;
+- every figure-key money family, the options table's cost column, a table's money, a chart's notes, its ticks and its
+  values table read by it, on r1 to r5 and Kairo round 2, the expectation computed from each input's own figures; a
+  change reads by it with its sign, whatever its interval;
+- a family with an amount under a cent is drawn per 1,000 more of what it counts (:func:`~threetears.evals.analysis.
+  report.cost_unit.money_ruler`), its count stated and never stacked beside its own unit's; a total is never scaled; a
+  change chart scales by the amounts it compares;
+- a cost per 1,000 times the declared monthly volume reaches the monthly figure beside it, within the price's rounding,
+  and a printed gap or multiple agrees with the two costs beside it to their rounding;
 - the options table states each arm's cost per run (or per 1,000) beside its pass rate, with its price source, the
   provider that served it and its priced share; a partly priced arm says ``n of m calls priced`` in place of a
   smaller total, an arm none of whose calls were priced says ``unpriced``, never ``$0``, and the unanswered mark stays;
-- the single-value helpers: ``spell_dollars`` and ``dollars_text`` spell a total in the money form, and
-  ``format_number`` keeps the number rule: the number format cases, and Discodon's two call shapes
-  (``dollars_text(cost)``, ``format_number(cost, prefix="$")``);
-- every chart and table kind that draws a money set under a cent moves its ruler and states it, never stacks its own
-  unit's count beside the moved one, and reads its ticks and notes in one form; a total is never scaled, and a chart of
-  totals under a cent reads plain dollars on its ticks (the kit's ``usd``), its notes and its values table alike, as a
-  key and a table write it; a change chart scales by the amounts it compares;
-- the kit's money formats and the package's money form spell each kit money case alike (``kit_money`` in the number
-  format cases, which the kit's own reading in headless Chromium pins too); a chart naming the removed per-1,000
-  format (``usdpk``) is refused, and no money form carries the mark.
+- what is set or quoted rather than read, a cap or a call's price, keeps two significant figures under ten cents
+  (:func:`~threetears.evals.kernel.numbers.spell_limit_dollars`);
+- Discodon's two call shapes: ``dollars_text(cost)`` reads by the rule, ``format_number(cost, prefix="$")`` keeps the
+  number rule;
+- the kit's money format and the package spell each kit money case alike (``kit_money`` in the number format cases,
+  which the kit's own reading in headless Chromium pins too); a chart naming the removed per-1,000 format (``usdpk``)
+  is refused.
 """
 
 from __future__ import annotations
@@ -50,7 +44,6 @@ from threetears.evals.analysis.report.cost_unit import MoneyRuler, money_ruler
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import (
     Figure,
-    cost_basis,
     criterion_ruler,
     format_figure,
     render,
@@ -66,7 +59,7 @@ from threetears.evals.analysis.report.parts.tables import arms_key
 from threetears.evals.analysis.report.rows import PriceStep, query_rows
 from threetears.evals.analysis.report_input import Criterion, Pricing, ReportInput, Unanswered
 from threetears.evals.kernel.chart_query import ChartQuery, PlanChartKind, PlannedChart
-from threetears.evals.kernel.numbers import CENT, MoneyForm, money_form, spell_dollars
+from threetears.evals.kernel.numbers import CENT, spell_dollars, spell_limit_dollars
 
 from packages.evals.tests.analyst_support import KAIRO, fixture_inputs, fixture_snapshots
 from packages.evals.tests.figure_support import figure_number
@@ -78,72 +71,30 @@ INPUTS: dict[str, ReportInput] = {
 }
 
 #: An amount of money as a page prints it: its sign, its digits and the per-1,000 mark where it has one.
-_AMOUNT = re.compile(r"([+\-]?)\$(\d[\d,]*)(?:\.(\d+))?(/1000)?")
+_AMOUNT = re.compile(r"([+\-]?)(?:under )?\$(\d[\d,]*)(?:\.(\d+))?(/1000)?")
 
 #: The number format cases every renderer reads.
 _CASES = Path(__file__).resolve().parent / "fixtures" / "number-format-cases.json"
 
 
-def _places(texts: Iterable[str]) -> set[tuple[bool, int]]:
-    """The spellings the amounts in some texts are written in: per 1,000 or not, and how many decimals."""
-    return {
-        (bool(found.group(4)), len(found.group(3) or ""))
-        for text in texts
-        for found in _AMOUNT.finditer(text)
-        if found.group(2) != "0" or found.group(3)
-    }
+def _by_the_rule(texts: Iterable[str]) -> bool:
+    """Whether every amount in some texts reads by the one money rule: exactly two decimals under $100, whole dollars
+    from it, an exact zero ``$0``, never ``$0.00`` and never the retired per-1,000 mark."""
+    return not [found.group(0) for text in texts for found in _AMOUNT.finditer(text) if not _reads_right(found)]
 
 
-#: What an amount from a dollar up says of its set's form: to cents (``$3.48``, ``$1,208.00``), or, a rate's from $10,
-#: in whole dollars (``$75``); never one decimal (owner ruling, 2026-11-07).
-_CENTS, _WHOLE, _TEN_CENTS = "cents", "whole", "cents from $10"
-
-
-def _forms(texts: Iterable[str]) -> set[tuple[bool, int | str]]:
-    """The forms the amounts in some texts are written in: per 1,000 or not, and the significant figures an amount
-    under a dollar states (``$0.0080`` and ``$0.11`` both two); an amount from a dollar up reads :data:`_CENTS`, or
-    :data:`_WHOLE` or :data:`_TEN_CENTS` from $10, and any other decimals as a form of its own."""
-    forms: set[tuple[bool, int | str]] = set()
-    for text in texts:
-        for found in _AMOUNT.finditer(text):
-            whole, fraction = found.group(2).replace(",", ""), found.group(3) or ""
-            if whole == "0" and not fraction.strip("0"):
-                continue
-            per = bool(found.group(4))
-            if int(whole) >= 10 and not fraction:
-                forms.add((per, _WHOLE))
-            elif int(whole) >= 1:
-                ten = _TEN_CENTS if int(whole) >= 10 else _CENTS
-                forms.add((per, ten if len(fraction) == 2 else f"{len(fraction)} decimals"))
-            else:
-                forms.add((per, len(fraction) - (len(fraction) - len(fraction.lstrip("0")))))
-    return forms
-
-
-def _one_form(texts: Iterable[str]) -> bool:
-    """Whether the amounts in some texts read by one rule: one scale; every amount under a dollar to two significant
-    figures, or three where it reconciles with a month beside it; every amount from a dollar to cents, and from $10
-    either all in whole dollars (a rate) or all to cents (a total)."""
-    forms = _forms(texts)
-    marks = {mark for _, mark in forms}
-    figures = {mark for mark in marks if isinstance(mark, int)}
-    spelled = {mark for mark in marks if isinstance(mark, str)}
-    return (
-        len({per for per, _ in forms}) <= 1
-        and figures <= {2, 3}
-        and spelled <= {_CENTS, _WHOLE, _TEN_CENTS}
-        and not {_WHOLE, _TEN_CENTS} <= spelled
-    )
+def _reads_right(found: re.Match[str]) -> bool:
+    whole, fraction = int(found.group(2).replace(",", "")), found.group(3)
+    if found.group(4):
+        return False
+    if fraction is None:
+        return whole == 0 or whole >= 100
+    return len(fraction) == 2 and whole < 100 and (whole > 0 or int(fraction) > 0)
 
 
 def _written_places(found: re.Match[str]) -> int:
-    """The place of the last figure a spelled amount states, as decimals: its decimals where it writes some; else, for
-    whole dollars, minus the zeros past its first two figures (owner ruling: a rate reads two significant figures at
-    every magnitude, so ``$160`` states the tens and ``$1,200`` the hundreds, ``$75`` and ``$123`` the dollars)."""
-    if found.group(3):
-        return len(found.group(3))
-    digits = found.group(2).replace(",", "")
-    return -(len(digits) - max(2, len(digits.rstrip("0"))))
+    """How many decimals a spelled amount states: its rounding is half the last."""
+    return len(found.group(3) or "")
 
 
 def _amount(text: str) -> float:
@@ -167,125 +118,72 @@ def _arms(held: ReportInput, family: str) -> dict[str, Figure]:
     return figures
 
 
-# --- the form is chosen per set ----------------------------------------------------------------------------------
+# --- the rule -----------------------------------------------------------------------------------------------------
 
 
-def test_a_set_with_a_member_under_a_cent_reads_in_plain_dollars_each_member_to_its_own_two_figures() -> None:
-    """By the owner's money rulings, the per-1,000 mark is retired; a set under a cent reads in plain dollars, every
-    member to its own two significant figures, never padded to its least member's decimals (owner ruling 2026-11-07:
-    no ``$0.1100``)."""
-    form = money_form([0.008, 0.11])
-    assert [form.spell(amount) for amount in (0.008, 0.11)] == ["$0.0080", "$0.11"]
+@pytest.mark.parametrize(
+    ("amount", "reads"),
+    [
+        (16.23, "$16.23"),
+        (4576.23, "$4,576"),
+        (994.5, "$995"),
+        (1.755, "$1.76"),
+        (0.001755 * 1000, "$1.76"),
+        (15.525, "$15.53"),
+        (15.524999999999999, "$15.53"),
+        (99.99, "$99.99"),
+        (99.996, "$100"),
+        (100.0, "$100"),
+        (0.302, "$0.30"),
+        (1.6, "$1.60"),
+        (-1.2, "-$1.20"),
+        (0.005, "$0.01"),
+        (0.0049, "under $0.01"),
+        (-0.0001, "-under $0.01"),
+        (0.0, "$0"),
+        (-0.0, "$0"),
+        (None, UNPRICED),
+        (math.nan, ABSENT),
+    ],
+)
+def test_money_reads_cents_under_100_dollars_and_whole_dollars_from_it(amount: float | None, reads: str) -> None:
+    """The owner's rule and its edges: decided on the amount as rounded, so $99.996 reads ``$100`` and never
+    ``$100.00``; one that cents would write as nothing says so, and only an exact zero reads ``$0``."""
+    assert spell_dollars(amount) == reads
 
 
-def test_each_member_reads_two_figures_and_only_a_tight_interval_takes_a_third() -> None:
-    """The set chooses its form: each member reads to two significant figures; only an interval whose two ends would
-    read alike at two takes a third, for itself (a cell's value and ends together), never the whole set: ``$0.11``
-    beside it never reads ``$0.110``."""
-    planted = [0.008, 0.11]
-    together = [money_form(planted).spell(amount) for amount in planted]
-    assert together == ["$0.0080", "$0.11"] and _forms(together) == {(False, 2)}
-    form = money_form([*planted, 0.0451, 0.0454])
-    # The tight interval alone takes its third figure (owner ruling: "one more only where"), its neighbours keep two.
-    assert form.spell_ends(0.0451, 0.0454) == ("$0.0451", "$0.0454")
-    assert [form.spell(amount) for amount in planted] == ["$0.0080", "$0.11"]
-    assert form.places_of([0.0452, 0.0451, 0.0454], ends=(0.0451, 0.0454)) == 4
-    assert form.places_of([0.12, 0.10, 0.14], ends=(0.10, 0.14)) == 2
+def test_a_change_carries_its_sign_and_a_zero_none() -> None:
+    said = [spell_dollars(amount, signed=True) for amount in (0.4924, 120.4, -3.0, 0.001, -0.001, 0.0)]
+    assert said == ["+$0.49", "+$120", "-$3.00", "+under $0.01", "-under $0.01", "$0"]
 
 
-def test_each_member_reads_to_two_figures_and_never_fewer_than_cents() -> None:
-    form = money_form([0.03, 3.477])
-    assert form == MoneyForm(decimals=2, figures=2), "the largest member's decimals: the ticks'"
-    assert [form.spell(amount) for amount in (0.03, 3.477)] == ["$0.030", "$3.48"]
-    assert money_form([1.892, 2.427]) == MoneyForm(decimals=2, figures=2)
-    assert money_form([75.05, 6.014]) == MoneyForm(decimals=2, figures=2)
-    form = money_form([0.0013, 0.61])
-    assert form == MoneyForm(decimals=2, figures=2)
-    assert [form.spell(amount) for amount in (0.0013, 0.61)] == ["$0.0013", "$0.61"]
+def test_amounts_beside_each_other_each_read_by_their_own_size() -> None:
+    """The rule is per amount, never per set: ``$4.69`` sits beside ``$135`` in a column, a key family and a chart."""
+    rows = PageForms.off_page().money_columns([{"cost": ColumnMoney(value=135.2)}, {"cost": ColumnMoney(value=4.69)}])
+    assert [row["cost"].text for row in rows] == ["$135", "$4.69"]
+    drawn = quantity("usd_per_1k", [135.2, 4.69])
+    assert [figure_text(value * drawn.factor, drawn) for value in (135.2, 4.69)] == ["$135", "$4.69"]
 
 
-def test_a_rate_beside_its_month_takes_a_third_figure_only_where_two_would_leave_the_month_off() -> None:
-    """Owner ruling, "one more figure only where needed": a cost per 1,000 printed beside the month computed from it
-    reads a third figure where two would round it by more than half a percent ($0.302 to $0.30 is 0.7%), and two where
-    they do not ($0.633 to $0.63 is 0.5%); with no month beside it, two."""
-    beside = money_form([0.302, 0.633, 0.048], rate=True, reconciles=True)
-    assert [beside.spell(amount) for amount in (0.302, 0.633, 0.048)] == ["$0.302", "$0.63", "$0.048"]
-    alone = money_form([0.302, 0.633, 0.048], rate=True)
-    assert [alone.spell(amount) for amount in (0.302, 0.633, 0.048)] == ["$0.30", "$0.63", "$0.048"]
-    assert not money_form([0.302], reconciles=True).reconciles, "a total is the month itself, never reconciled"
+def test_what_is_set_or_quoted_keeps_two_figures_under_ten_cents() -> None:
+    """A cap is typed back and a call's price compared, so $0.012 and $0.0041 never read alike; from ten cents one
+    reads as every amount does."""
+    said = [spell_limit_dollars(amount) for amount in (0.0041, 0.012, 0.0996, 0.5, 1.5, 131.0, 0.0)]
+    assert said == ["$0.0041", "$0.012", "$0.10", "$0.50", "$1.50", "$131", "$0"]
 
 
-def test_a_set_whose_least_amount_is_ten_dollars_or_more_reads_cents_on_every_surface() -> None:
-    """r4's monthly costs read alike on a chart, in a key and in a table: one rule, money_form's, and a total of ten
-    dollars or more reads to cents (owner ruling, 2026-11-07), never whole dollars."""
-    form = money_form([14.5, 120.0])
-    assert form == MoneyForm(decimals=2, figures=2)
-    assert [form.spell(amount) for amount in (14.5, 120.0, 1208.0)] == ["$14.50", "$120.00", "$1,208.00"]
-    assert money_form([9.5, 120.0]) == MoneyForm(decimals=2, figures=2)
-    # From $1 to under $10 a rate reads in cents, as a total does: dollars and cents is how a reader expects money of
-    # that size, never "$1.9" (coordinator ruling on Discodon's host pass, 2026-11-07).
-    one_to_ten = money_form([1.9, 5.12, 0.02], rate=True)
-    assert [one_to_ten.spell(amount) for amount in (1.9, 5.12, 0.02, -1.43)] == ["$1.90", "$5.12", "$0.020", "-$1.43"]
-    # A rate of $10 or more reads in whole dollars at two figures: "$75 [$73, $77]", never "$74.89".
-    rate = money_form([74.89, 6.014], rate=True)
-    assert [rate.spell(amount) for amount in (74.89, 73.13, 76.65, 6.014, 140.0)] == [
-        "$75",
-        "$73",
-        "$77",
-        "$6.01",
-        "$140",
-    ]
+def test_a_planted_family_under_a_cent_reads_per_a_thousand_times_more_in_every_key() -> None:
+    """A cost per 1,000 of $0.008 beside one of $0.11: every key of ``cost_per_1k.*`` moves to per 1,000,000, where
+    both read in dollars, never one of them as under a cent."""
     held = INPUTS["r4"]
-    months = _arms(held, "cost_per_month.{arm}")
-    values = [float(figure.value) for figure in months.values() if isinstance(figure.value, float)]
-    drawn = quantity("dollars", values)
-    for figure in months.values():
-        assert isinstance(figure.value, float)
-        key = format_figure(figure, ("usd",), forms=PageForms.of(held))
-        assert key == figure_text(figure.value * drawn.factor, drawn) == money_form(values).spell(figure.value)
-        assert re.fullmatch(r"\$[\d,]+\.\d\d", key), key
-
-
-def test_a_rate_reads_two_significant_figures_at_every_magnitude_and_a_total_keeps_cents() -> None:
-    """Owner ruling, two significant figures per amount: a rate from $100 up rounds into its dollars ($123 reads
-    ``$120``, $1,234 reads ``$1,200``), as one from $10 reads whole dollars; a total of the same size keeps its cents.
-    A table's column of rates reads alike, and a tight interval takes its third figure there too."""
-    rate = money_form([123.4, 1234.0, 74.89], rate=True)
-    assert [rate.spell(amount) for amount in (123.4, 1234.0, 74.89, 140.0)] == ["$120", "$1,200", "$75", "$140"]
-    assert rate.spell_ends(121.0, 124.0) == ("$121", "$124")
-    assert rate.decimals == 0, "a chart's ticks read whole dollars at the fewest"
-    total = money_form([123.4, 1234.0])
-    assert [total.spell(amount) for amount in (123.4, 1234.0)] == ["$123.40", "$1,234.00"]
-    rows = PageForms.off_page().money_columns([{"cost": ColumnMoney(value=123.4)}, {"cost": ColumnMoney(value=7.5)}])
-    assert [row["cost"].text for row in rows] == ["$120", "$7.50"]
-
-
-def test_unknown_reads_unpriced_never_a_zero_and_is_no_member() -> None:
-    form = money_form([None, 0.11, math.nan])
-    assert form == money_form([0.11])
-    assert form.spell(None) == UNPRICED
-    assert form.spell(math.nan) == ABSENT
-    assert form.spell(0) == "$0"
-
-
-def test_a_planted_family_under_a_cent_reads_in_one_plain_form_in_every_key() -> None:
-    """A cost per 1,000 of $0.008 beside one of $0.11: both keys of ``cost_per_1k.*`` read in one form, plain dollars,
-    never with the retired per-1,000 mark."""
-    held = INPUTS["r4"]
-    measure = held.measures["cost_per_1k"]
-    arms = list(measure.per_arm)
-    planted = {arm: (0.008 if index == 0 else 0.11) for index, arm in enumerate(arms)}
-    per_arm = {arm: stat.model_copy(update={"mean": planted[arm]}) for arm, stat in measure.per_arm.items()}
-    moved = held.model_copy(
-        update={"measures": {**held.measures, "cost_per_1k": measure.model_copy(update={"per_arm": per_arm})}}
-    )
+    arms = list(held.measures["cost_per_1k"].per_arm)
+    moved = _costing(held, {arm: (0.008 if index == 0 else 0.11) for index, arm in enumerate(arms)})
     texts = [format_figure(resolve(f"cost_per_1k.{arm}", moved), ("usd",), forms=PageForms.of(moved)) for arm in arms]
-    assert not any(text.endswith("/1000") for text in texts), texts
-    # A rate: $8.00 to cents, $110 in whole dollars from $10.
-    assert _one_form(texts) and {text.split(" ")[0] for text in texts} == {"$8.00", "$110"}, texts
+    assert {text.split(" ")[0] for text in texts} == {"$8.00", "$110"}, texts
+    assert all("per 1,000,000 " in text for text in texts), texts
 
 
-# --- one form per key family, column and chart, on every fixture ----------------------------------------------------
+# --- every key family, column and chart, on every fixture ----------------------------------------------------
 
 #: The money key families held per arm, each with the filter it is cited with.
 _FAMILIES = (
@@ -298,7 +196,7 @@ _FAMILIES = (
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
 @pytest.mark.parametrize(("family", "filters"), _FAMILIES)
-def test_every_key_of_a_money_family_reads_in_its_sets_one_form(
+def test_every_key_of_a_money_family_reads_by_the_rule_on_its_familys_scale(
     name: str, family: str, filters: tuple[str, ...]
 ) -> None:
     held = INPUTS[name]
@@ -312,24 +210,18 @@ def test_every_key_of_a_money_family_reads_in_its_sets_one_form(
     counted = filters == ("usd_per_1k",) or (bool(first.per) and under < CENT and filters in ((), ("usd",)))
     factor = 1000.0 if counted and first.scale == "usd" else 1.0
     values = {arm: float(figure.value) * factor for arm, figure in figures.items() if isinstance(figure.value, float)}
-    # A month's cost is a total, to cents; every other family is money per something, whole dollars from $10; the
-    # page's cost per 1,000 reconciles with the month printed beside it where a volume is declared.
-    rate = not family.startswith("cost_per_month")
-    reconciles = rate and family.startswith("cost_per_1k") and held.meta.volume_per_month is not None
-    form = money_form(values.values(), rate=rate, reconciles=reconciles)
     if counted and min((abs(value) for value in values.values() if value), default=1) < CENT:
-        # Per 1,000 a family under a cent moves its ruler to per 1,000,000, the mark never stacked on it.
+        # Per 1,000 a family under a cent moves its ruler to per 1,000,000.
         values = {arm: value * 1000 for arm, value in values.items()}
-        form = money_form(values.values(), rate=rate, reconciles=reconciles)
     forms = PageForms.of(held)
     texts = {arm: format_figure(figure, filters, forms=forms) for arm, figure in figures.items()}
     for arm, text in texts.items():
-        assert text.startswith(form.spell(values[arm])), (arm, text)
-    assert _one_form(texts.values()), texts
+        assert text.startswith(spell_dollars(values[arm])), (arm, text)
+    assert _by_the_rule(texts.values()), texts
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_the_arms_key_cost_column_reads_in_one_form(name: str) -> None:
+def test_the_arms_key_cost_column_reads_by_the_rule_on_one_scale(name: str) -> None:
     held = INPUTS[name]
     table = arms_key(held, block_look(held, fact_arms(held)), forms=PageForms.of(held)).table
     column = next((column for column in table.columns if column.key == "cost_per_1k"), None)
@@ -340,46 +232,24 @@ def test_the_arms_key_cost_column_reads_in_one_form(name: str) -> None:
     count = 1
     while min((cost * count for cost in per_run if cost), default=1) < CENT and count < 1_000_000:
         count *= 1000
-    form = money_form((cost * count for cost in per_run), rate=True, reconciles=held.meta.volume_per_month is not None)
     cells = [str(row["cost_per_1k"].value) for row in table.rows if row["cost_per_1k"].value is not None]
-    assert cells == [form.spell(cost * count) for cost in per_run]
+    assert cells == [spell_dollars(cost * count) for cost in per_run]
     assert ("per 1,000" in column.header) == (count > 1)
-    assert _one_form(cells), cells
 
 
-def test_a_values_tables_column_reads_in_one_form_and_keeps_every_digit() -> None:
-    """A gate matrix's costs under a cent keep dollars, never moved per 1,000 with the retired mark, each
-    amount's digits kept and its thousands grouped; a cost too small to state reads as a bound."""
-    costs = [0.008, 0.11, 1239, 1e-9]
+def test_a_values_tables_column_reads_by_the_rule_and_is_never_padded() -> None:
+    """A gate matrix's costs in its values table read as its cells do, each by its own size, its thousands grouped."""
     matrix = GateMatrixChart.model_validate(
         {
             "columns": [{"label": "A"}],
             "rows": [
                 {"label": str(at), "cells": [{"status": "neutral", "label": "", "cost": cost}]}
-                for at, cost in enumerate(costs)
+                for at, cost in enumerate([0.008, 0.11, 1239, 1e-9])
             ],
             "cost_fmt": "usd",
         }
     )
-    spelled = [row[1] for row in matrix.values_table()[1]]
-    # Money is never padded: each amount keeps its own figures (owner ruling 2026-11-07), never $0.110 beside $0.008.
-    assert spelled == ["$0.008", "$0.11", "$1,239", "< $0.000001"]
-    for cost, text in zip(costs[:3], spelled[:3], strict=True):
-        assert _amount(text) == pytest.approx(cost)
-
-
-def test_a_tables_money_column_reads_one_form_chosen_from_its_values() -> None:
-    """A column holding $0.008 and $0.11 reads both to two significant figures, in plain dollars: never $0.008 beside
-    $0.11, nor $0.1100 beside $0.0080 (owner ruling 2026-11-07); each cell is its own value at its own figures, so it
-    states no digit the value does not hold."""
-    rows = PageForms.off_page().money_columns(
-        [
-            {"arm": TableCell(value="A"), "cost": ColumnMoney(value=0.008)},
-            {"arm": TableCell(value="B"), "cost": ColumnMoney(value=0.11)},
-        ]
-    )
-    assert [row["cost"].text for row in rows] == ["$0.0080", "$0.11"]
-    assert [row["arm"].text for row in rows] == ["A", "B"]
+    assert [row[1] for row in matrix.values_table()[1]] == ["$0.01", "$0.11", "$1,239", "under $0.01"]
 
 
 def _money_cells(table: TableBlock) -> dict[str, list[tuple[TableCell, str]]]:
@@ -432,47 +302,38 @@ def _engine_tables(held: ReportInput) -> list[TableBlock]:
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_every_engine_tables_money_column_reads_one_form_from_its_values(name: str) -> None:
+def test_every_engine_tables_money_reads_by_the_rule(name: str) -> None:
     held = INPUTS[name]
-    source = cost_basis(held).source
-    beside = {"cost_per_1k", f"measure:{source}", source} if held.meta.volume_per_month is not None else set()
     checked = 0
     for table in _engine_tables(held):
         for key, cells in _money_cells(table).items():
-            values = [float(cell.value) for cell, _ in cells if isinstance(cell.value, int | float)]
-            ends = [float(end) for cell, _ in cells for end in (cell.low, cell.high) if end is not None]
-            # A table's money is drawn per the count its head names: a rate; the page's cost per 1,000 reconciles
-            # with its month where a volume is declared.
-            form = money_form([*values, *ends], rate=True, reconciles=key in beside)
-            assert _one_form(text for _, text in cells), (table.name, key)
             for cell, text in cells:
                 assert isinstance(cell.value, int | float)
-                # A cell reads its value and its ends at one precision, a figure finer only where its own interval's
-                # ends would read alike (P19).
-                places = form.places_of([float(cell.value), cell.low, cell.high], ends=(cell.low, cell.high))
-                assert text.split(" (")[0] == MoneyForm(decimals=places).spell(float(cell.value)), (table.name, key)
+                assert text.split(" (")[0] == spell_dollars(float(cell.value)), (table.name, key)
+                assert _by_the_rule([text]), (table.name, key, text)
             checked += 1
     if not checked:
         pytest.skip(f"{name}'s tables state no money")
 
 
-def test_r1s_tasks_table_reads_each_tasks_cost_across_the_arms_in_one_form() -> None:
-    """One task's cost across the arms is one figure type with every other task's, a rate: each to two significant
-    figures, whole dollars from $10 and cents under it (owner ruling, 2026-11-07), so $58 | $24 | $4.60 | $8.90; its
-    count is written as the page writes every count, "per 1,000 conversations", never the input label's "1k"."""
+def test_r1s_tasks_table_reads_each_tasks_cost_across_the_arms() -> None:
+    """One task's cost across the arms, each to cents under $100; its count is written as the page writes every count,
+    "per 1,000 conversations", never the input label's "1k"."""
     held = INPUTS["r1"]
     (tasks,) = [
         table
         for table in every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
         if table.name == "tasks"
     ]
-    rows = [[cell.text for cell in row.values()] for row in tasks.rows]
-    assert ["Billing & account Q&A", "400", "Cost per 1,000 conversations", "$58", "$24", "$4.60", "$8.90"] in rows
+    rows = {tuple(cell.text for cell in list(row.values())[:3]): list(row.values())[3:] for row in tasks.rows}
+    cells = rows["Billing & account Q&A", "400", "Cost per 1,000 conversations"]
+    assert [cell.text for cell in cells] == [spell_dollars(float(str(cell.value))) for cell in cells]
+    assert len(cells) == 4 and all(re.fullmatch(r"\$\d+\.\d\d", cell.text) for cell in cells), cells
 
 
 def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() -> None:
     """r1 at a millionth of its cost stays under a cent even per 1,000,000 conversations: its Full results column reads
-    at that count, each cost to its own two significant figures, and never with the per-1,000 mark beside it."""
+    at that count, to the cent, and never with the per-1,000 mark beside it."""
     held = _measures_shrunk(INPUTS["r1"], frozenset({"cost_per_1k"}), 1e6)
     (arms,) = [
         table
@@ -481,16 +342,18 @@ def test_a_cost_still_under_a_cent_at_the_rulers_cap_reads_there_with_no_mark() 
     ]
     (column,) = [column for column in arms.columns if column.key == "cost_per_1k"]
     assert column.header == "Cost per 1,000,000 conversations"
-    assert [row["cost_per_1k"].text for row in arms.rows] == ["$0.075", "$0.031", "$0.0060", "$0.012"]
+    assert [row["cost_per_1k"].text for row in arms.rows] == ["$0.08", "$0.03", "$0.01", "$0.01"]
 
 
 def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
-    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls; at 4,000,000 calls a month $0.30 would give $1,200 beside a
-    monthly $1,208, so its key and every table keep the third figure its month needs (owner ruling: one more figure
-    only where needed)."""
+    """r2's brisk-s.low.r1 costs $0.302 per 1,000 calls: its key and every table read ``$0.30``, exactly two decimals
+    under $100 (owner ruling, 2026-12-24), and its 4,000,000 calls a month cost ``$1,208``, in whole dollars from $100
+    by the same rule: the month is worked out from the cost, not from its rounded text."""
     held = INPUTS["r2"]
     said = format_figure(resolve("cost_per_1k.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
-    assert said == "$0.302"
+    assert said == "$0.30"
+    month = format_figure(resolve("cost_per_month.brisk-s.low.r1", held), ("usd",), forms=PageForms.of(held))
+    assert month == "$1,208"
     found = [
         text
         for table in _engine_tables(held)
@@ -502,32 +365,23 @@ def test_r2s_cost_reads_in_its_tables_as_its_key_reads_in_prose() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_a_charts_notes_and_ticks_read_in_one_form(name: str) -> None:
+def test_a_charts_notes_read_by_the_rule_and_its_ticks_in_the_kits_own(name: str) -> None:
     held = INPUTS[name]
     costs = [figure_number(figure) for figure in _arms(held, "cost_per_1k.{arm}").values()]
     if not costs:
         pytest.skip(f"{name} states no cost")
     drawn = quantity("usd_per_1k", costs)
     notes = [figure_text(cost * drawn.factor, drawn) for cost in costs]
-    assert _one_form(notes), notes
-    assert drawn.money is not None
-    assert drawn.fmt == f"usd:{drawn.money.decimals}"
-    # The ticks are written as the notes beside them are: to the largest note's decimals ("$1.00", never "$1.000"),
-    # and no note carries fewer decimals than the ticks.
-    largest = notes[max(range(len(costs)), key=lambda at: abs(costs[at]))]
-    assert _places([largest]) == {(False, drawn.money.decimals)}, (largest, drawn.fmt)
-    assert all(decimals >= drawn.money.decimals for _, decimals in _places(notes)), (notes, drawn.fmt)
+    assert notes == [spell_dollars(cost * drawn.factor) for cost in costs]
+    assert drawn.fmt == "usd"
 
 
 def test_a_planted_chart_under_a_cent_draws_a_thousand_times_over_its_ticks_and_notes_alike() -> None:
-    """A chart of $0.008 and $0.11 per 1,000 draws them per 1,000,000, as $8.00 and $110, a rate in whole dollars from
-    $10: its ticks (the kit's usd:0, the largest note's) and its notes in one form, and no per-1,000 mark the
-    ticks could not draw."""
+    """A chart of $0.008 and $0.11 per 1,000 draws them per 1,000,000, as $8.00 and $110."""
     drawn = quantity("usd_per_1k", [0.008, 0.11])
-    assert (drawn.factor, drawn.counted, drawn.fmt) == (1000.0, 1_000_000, "usd:0")
+    assert (drawn.factor, drawn.counted, drawn.fmt) == (1000.0, 1_000_000, "usd")
     notes = [figure_text(value * drawn.factor, drawn) for value in (0.008, 0.11)]
     assert notes == ["$8.00", "$110"]
-    assert _one_form(notes)
 
 
 def test_a_cost_scatter_labels_its_money_in_its_axis_form() -> None:
@@ -551,8 +405,7 @@ def test_a_cost_scatter_labels_its_money_in_its_axis_form() -> None:
         for arm, stat in held.measures["production_replicating_cost"].per_arm.items()
         if stat.mean is not None
     }
-    form = money_form(costs.values())
-    spelled = {form.spell(cost) for cost in costs.values()}
+    spelled = {spell_dollars(cost) for cost in costs.values()}
     texts = [cell for row in rows for cell in row if "$" in cell]
     assert texts and all(text.split(" ")[0] in spelled for text in texts), texts
     assert all(float(text.split(" ")[0].lstrip("$")) < 10 for text in texts), texts
@@ -562,8 +415,7 @@ def test_a_cost_scatter_labels_its_money_in_its_axis_form() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_a_money_change_reads_in_its_amounts_form_to_its_intervals_precision(name: str) -> None:
-    """Kairo's production-cost contrast of 1017 read ``+$0.492`` on an interval tens of cents wide (per 1,000)."""
+def test_a_money_change_reads_by_the_rule_on_its_amounts_scale(name: str) -> None:
     held = INPUTS[name]
     checked = 0
     for contrast in held.contrasts:
@@ -571,28 +423,22 @@ def test_a_money_change_reads_in_its_amounts_form_to_its_intervals_precision(nam
         if measure is None or measure.unit not in ("usd", "usd_per_1k", "usd_per_1m") or contrast.interval is None:
             continue
         means = [float(stat.mean) for stat in measure.per_arm.values() if stat.mean is not None]
-        low, high = (float(end) for end in contrast.interval)
         figure = resolve(f"contrast.{contrast.arm}.{contrast.measure}.delta", held)
         assert contrast.delta is not None, contrast
         text = format_figure(figure, forms=PageForms.of(held))
         if figure.per and min(abs(mean) for mean in means if mean) < CENT:
             # Money per something under a cent reads per 1,000 of it with its count, on its amounts' ruler.
             own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[measure.unit]
-            ruler = money_ruler(means, per=own, start=1000).for_changes([float(contrast.delta)], [high - low])
+            ruler = money_ruler(means, per=own, start=1000)
             assert text == f"{ruler.spell(float(contrast.delta), signed=True)} {ruler.words(figure.per)}"
-            form = ruler.form
-            width = (high - low) * ruler.scale
         else:
-            form = money_form(means).for_changes([float(contrast.delta)], [high - low])
-            assert text == form.spell(float(contrast.delta), signed=True)
-            width = high - low
-        assert form.decimals <= max(2, 1 - math.floor(math.log10(width)))
+            assert text == spell_dollars(float(contrast.delta), signed=True)
         checked += 1
     if not checked:
         pytest.skip(f"{name} holds no money contrast with an interval")
 
 
-def test_the_kairo_cost_contrast_reads_two_figures_of_its_interval() -> None:
+def test_the_kairo_cost_contrast_reads_to_the_cent() -> None:
     held = INPUTS[KAIRO]
     text = format_figure(
         resolve("contrast.1017.production_replicating_cost.delta", held), ("usd_per_1k",), forms=PageForms.of(held)
@@ -601,41 +447,55 @@ def test_the_kairo_cost_contrast_reads_two_figures_of_its_interval() -> None:
 
 
 @pytest.mark.parametrize("name", sorted(INPUTS))
-def test_a_cost_gap_reads_in_the_form_of_the_costs_it_compares(name: str) -> None:
+def test_a_cost_gap_reads_by_the_rule_on_the_scale_of_the_costs_it_compares(name: str) -> None:
     held = INPUTS[name]
     costs = {arm: figure_number(figure) for arm, figure in _arms(held, "cost_per_1k.{arm}").items()}
     if len(costs) < 2:
         pytest.skip(f"{name} states fewer than two costs")
-    form = money_form(costs.values(), rate=True)
     first, second = list(costs)[:2]
-    text = format_figure(resolve(f"cost.gap.{first}.{second}.per_1k", held), ("usd",), forms=PageForms.of(held))
-    # A gap takes its precision from its own size, in the form (the scale) of the costs it compares (#993).
-    gap = costs[first] - costs[second]
     figure = resolve(f"cost.gap.{first}.{second}.per_1k", held)
+    text = format_figure(figure, ("usd",), forms=PageForms.of(held))
+    gap = figure_number(figure)
     if figure.per and min(abs(cost) for cost in costs.values() if cost) < CENT:
         # Money per something under a cent reads per 1,000 more of it with its count, on its amounts' ruler.
-        ruler = money_ruler(costs.values(), per=1000, start=1000).for_changes([gap])
+        ruler = money_ruler(costs.values(), per=1000, start=1000)
         assert text == f"{ruler.spell(gap, signed=True)} {ruler.words(figure.per)}"
     else:
-        assert text == form.for_changes([gap]).spell(gap, signed=True)
+        assert text == spell_dollars(gap, signed=True)
+
+
+def test_a_printed_gap_and_multiple_agree_with_the_two_costs_beside_them() -> None:
+    """A reader divides what is printed: $16.23 beside $4.82 is 3.4 times, and $11.41 apart."""
+    held = INPUTS["r4"]
+    arms = list(held.measures["cost_per_1k"].per_arm)
+    moved = _costing(held, {arm: (16.23 if index == 0 else 4.82) for index, arm in enumerate(arms)})
+    dear, cheap = arms[:2]
+
+    def said(key: str) -> str:
+        return format_figure(resolve(key, moved), forms=PageForms.of(moved))
+
+    assert (said(f"cost_per_1k.{dear}"), said(f"cost_per_1k.{cheap}")) == ("$16.23", "$4.82")
+    assert said(f"cost.gap.{dear}.{cheap}.per_1k") == "+$11.41"
+    assert said(f"cost.gap.{dear}.{cheap}.multiple").startswith("3.4")
 
 
 # --- the monthly figure reconciles -------------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", sorted(name for name, held in INPUTS.items() if held.meta.volume_per_month))
-def test_a_cost_per_1000_times_the_volume_reaches_the_monthly_figure_within_the_forms_rounding(name: str) -> None:
+def test_a_cost_per_1000_times_the_volume_reaches_the_monthly_figure_within_the_prices_rounding(name: str) -> None:
     held = INPUTS[name]
     volume = float(held.meta.volume_per_month or 0)
     checked = 0
     for arm in _arms(held, "cost_per_1k.{arm}"):
         price_text = render(f"{{cost_per_1k.{arm}|usd_per_1k}}", {}, forms=PageForms.of(held))
         month_text = render(f"{{cost_per_month.{arm}|usd}}", {}, forms=PageForms.of(held))
-        price, month = _amount(price_text) / (1000 if "per 1,000,000" in price_text else 1), _amount(month_text)
-        (per_thousand, decimals), *_ = _places([price_text])
-        rounding = 10.0**-decimals / 2 / (1000 if per_thousand or "per 1,000,000" in price_text else 1)
-        (_, month_decimals), *_ = _places([month_text])
-        assert abs(price * volume / 1000 - month) <= rounding * volume / 1000 + 10.0**-month_decimals / 2, arm
+        per = 1000 if "per 1,000,000" in price_text else 1
+        price, month = _AMOUNT.search(price_text), _AMOUNT.search(month_text)
+        assert price is not None and month is not None
+        a_month = volume / 1000 / per
+        rounding = sum(10.0 ** -_written_places(one) / 2 * by for one, by in ((price, a_month), (month, 1.0))) + 1e-9
+        assert abs(_amount(price_text) * a_month - _amount(month_text)) <= rounding, arm
         checked += 1
     assert checked
 
@@ -710,7 +570,7 @@ def test_an_arm_none_of_whose_calls_were_priced_reads_unpriced() -> None:
     assert _row(table, moved, arms[0])["cost_per_1k"].value == UNPRICED
 
 
-# --- the single-value helpers are byte-identical -----------------------------------------------------------------
+# --- the single-value helpers -----------------------------------------------------------------
 
 
 def test_format_number_reads_every_number_format_case_as_it_did() -> None:
@@ -721,25 +581,22 @@ def test_format_number_reads_every_number_format_case_as_it_did() -> None:
         assert format_number(case["value"], prefix=case["prefix"]) == case["expected"], case
 
 
-#: Discodon's two money call shapes and what each read before #993, which they read still.
+#: Discodon's two money call shapes and what each reads.
 _DISCODON_SHAPES = (
     (0.0, "$0", "$0"),
-    (0.000160, "$0.00016", "$0.00016"),
-    (0.0123, "$0.012", "$0.0123"),
+    (0.000160, "under $0.01", "$0.00016"),
+    (0.0123, "$0.01", "$0.0123"),
     (0.302, "$0.30", "$0.302"),
     (0.5, "$0.50", "$0.5"),
     (1.6, "$1.60", "$1.6"),
-    (7560.0, "$7,560.00", "$7560"),
+    (7560.0, "$7,560", "$7560"),
     (-1.2, "-$1.20", "-$1.2"),
 )
 
 
 @pytest.mark.parametrize(("amount", "dollars", "prefixed"), _DISCODON_SHAPES)
-def test_discodons_two_call_shapes_read_as_the_money_form_spells_one_amount(
-    amount: float, dollars: str, prefixed: str
-) -> None:
-    """Discodon's ``dollars_text(cost)`` reads as the money form spells a total alone (owner ruling, finding C-5):
-    one amount, one spelling on a page; ``format_number(cost, prefix="$")`` keeps the number rule."""
+def test_discodons_two_call_shapes_read_by_their_own_rules(amount: float, dollars: str, prefixed: str) -> None:
+    """Discodon's ``dollars_text(cost)`` reads by the one money rule: one amount, one spelling on a page; ``format_number(cost, prefix="$")`` keeps the number rule."""
     assert dollars_text(amount) == dollars == spell_dollars(amount)
     assert format_number(amount, prefix="$") == prefixed
     assert dollars_text(None) == UNPRICED
@@ -756,7 +613,7 @@ def _costing(held: ReportInput, per_1k: dict[str, float]) -> ReportInput:
 
 def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_1000_as_the_charts_do() -> None:
     """r4 with each arm costing $0.05 to $0.09 a reply: the column reads per 1,000 replies, as every chart of the page
-    states a cost, one form."""
+    states a cost."""
     held = INPUTS["r4"]
     arms = [arm.id for arm in held.arms]
     planted = _costing(held, {arm: 50.0 + 10 * index for index, arm in enumerate(arms)})
@@ -764,8 +621,8 @@ def test_an_arms_key_whose_costs_are_a_cent_or_more_a_run_reads_per_1000_as_the_
     (column,) = [column for column in table.columns if column.key == "cost_per_1k"]
     assert column.header == "Cost per 1,000 replies"
     cells = [str(row["cost_per_1k"].value) for row in table.rows]
-    assert cells == [money_form([50, 60, 70, 80], rate=True).spell(50.0 + 10 * index) for index in range(len(arms))]
-    assert cells[0] == "$50"
+    assert cells == [spell_dollars(50.0 + 10 * index) for index in range(len(arms))]
+    assert cells[0] == "$50.00"
 
 
 def test_an_arms_key_under_a_cent_per_1000_runs_reads_per_1000000() -> None:
@@ -778,7 +635,7 @@ def test_an_arms_key_under_a_cent_per_1000_runs_reads_per_1000000() -> None:
 
 def test_r3s_price_per_1000_moves_its_ruler_and_stacks_no_mark() -> None:
     """r3's least cost is $0.0013 per 1,000 turns: its usd_per_1k keys read per 1,000,000 turns, never
-    $180.00/1000 per 1,000; a rate of $10 or more reads in whole dollars."""
+    $180.00/1000 per 1,000."""
     held = INPUTS["r3"]
     text = format_figure(
         resolve("measure.cost_per_1m.atlas-m.zero.mean", held), ("usd_per_1k",), forms=PageForms.of(held)
@@ -1095,8 +952,8 @@ def _page_texts(page: PageChart) -> list[str]:
     return [*_texts(data), *(cell for row in rows for cell in row), *page.notes]
 
 
-#: A kit money format, its sign and its decimals.
-_MONEY_FMT = re.compile(r"\+?usd(?:pk)?:(\d)")
+#: The kit's money format, with its sign for a change.
+_MONEY_FMT = re.compile(r"\+?usd")
 
 #: The fields of a chart's data that hold the format of the numbers beside them, by the numbers' field names.
 _FORMATTED = {
@@ -1114,12 +971,12 @@ _COUNT = re.compile(r"per ([\d,]+) ")
 _NAMING = ("title", "subtitle", "x_title", "y_title", "label", "group", "row_header", "cost_unit")
 
 
-def _formats(node: Any) -> Iterator[tuple[str, int]]:
-    """Every money format in a chart's data, with the field it sits in, wherever a panel overrides it."""
+def _formats(node: Any) -> Iterator[str]:
+    """The field of every money format in a chart's data, wherever a panel overrides it."""
     if isinstance(node, dict):
         for name, value in node.items():
-            if name in _FORMATTED and isinstance(value, str) and (found := _MONEY_FMT.fullmatch(value)):
-                yield name, int(found.group(1))
+            if name in _FORMATTED and isinstance(value, str) and _MONEY_FMT.fullmatch(value):
+                yield name
             else:
                 yield from _formats(value)
     elif isinstance(node, list):
@@ -1286,15 +1143,18 @@ def _reason_ruler(held: ReportInput, reason: str) -> tuple[Criterion, MoneyRuler
 _LEVELS = re.compile(r"^.+? ([+\-]?\$[\d,.]+) · .+? ([+\-]?\$[\d,.]+)$")
 
 
-def _descriptive_rows(node: Any) -> Iterator[tuple[float, float, float]]:
-    """Each change row whose tip compares two levels: the control's level, the arm's, and the row's value."""
+def _descriptive_rows(node: Any) -> Iterator[tuple[float, float, float, float]]:
+    """Each change row whose tip compares two levels: the control's level, the arm's, the row's value, and how far
+    the levels' own rounding may leave their difference from it."""
     if isinstance(node, dict):
         tip = node.get("tip")
         value = node.get("value")
         if isinstance(tip, list) and isinstance(value, int | float):
             for line in tip:
                 if isinstance(line, str) and (found := _LEVELS.match(line)):
-                    yield _amount(found.group(1)), _amount(found.group(2)), float(value)
+                    levels = [_AMOUNT.fullmatch(found.group(at)) for at in (1, 2)]
+                    rounding = sum(10.0 ** -_written_places(one) / 2 for one in levels if one is not None)
+                    yield _amount(found.group(1)), _amount(found.group(2)), float(value), rounding + 1e-9
         for child in node.values():
             yield from _descriptive_rows(child)
     elif isinstance(node, list):
@@ -1315,10 +1175,9 @@ def _reconciles(value: float, stored: list[float], scale: float, places: int | N
 @pytest.mark.parametrize("name", sorted(UNDER_A_CENT))
 def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(name: str) -> None:
     """Every chart and table kind that draws a set under a cent, scatter, gate scatter, both heatmaps and prices
-    included: it moves the ruler (no per-1,000 mark beside a chart's count; only a chart of totals carries one), never
-    states two counts
-    nor its own unit's count beside the moved one, states the drawn count, and draws each value at that count times
-    the figure stored; its ticks, notes and tips read to one form's decimals; its words name no code key."""
+    included: it moves the ruler (no per-1,000 mark beside a chart's count), never
+    states two counts nor its own unit's count beside the moved one, states the drawn count, and draws each value at
+    that count times the figure stored; its notes and tips read by the one money rule; its words name no code key."""
     held, key, stale, moved = UNDER_A_CENT[name]
     own = {"usd": 1, "usd_per_1k": 1000, "usd_per_1m": 1_000_000}[held.measures[key].unit or "usd"]
     money = {name for name, measure in held.measures.items() if measure.unit in ("usd", "usd_per_1k", "usd_per_1m")}
@@ -1340,12 +1199,9 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
         texts = _page_texts(page)
         joined = " | ".join(texts)
         totals = "test_cost_usd" in label
-        if isinstance(page.chart, ChartBlock) and not totals:
-            # A counted set moves its ruler, so the mark never sits beside its count; only a total, which counts
-            # nothing, reads per 1,000 with its mark (test_a_chart_of_totals_under_a_cent_reads_per_1000_with_its_mark).
-            assert "/1000" not in joined, (label, joined[:400])
+        assert "/1000" not in joined, (label, joined[:400])
         spelled = [abs(_amount(found.group(0))) for text in texts for found in _AMOUNT.finditer(text)]
-        if "/prices/" not in label and any(0 < amount < 0.01 for amount in spelled):
+        if "/prices/" not in label and ("under $" in joined or any(0 < amount < 0.01 for amount in spelled)):
             # A price per point is per 1,000 of what the cost counts: its own count, which is no stale one. A chart of
             # fewer points may hold no amount under a cent, so it keeps its own count, rightly.
             assert stale not in joined, (label, joined[:600])
@@ -1366,7 +1222,7 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
             ),
         ]
         assert not [text for text in words if re.search(r"\busd\b|\b\w+_usd\b", text, re.I)], (label, words)
-        under = any(0 < amount < 0.01 for amount in spelled) or moved in joined
+        under = "under $" in joined or moved in joined
         if under and not totals and (key in label or label.split("/")[2] == "all" or "reply_cost_usd" in label):
             # A chart states the count it moved its ruler to; a table either does, or writes each amount as a figure
             # key spells it alone (a computed table prints it as prose citing it does): plain dollars, the per-1,000
@@ -1378,35 +1234,17 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
         if not isinstance(page.chart, ChartBlock) or page.chart.data is None:
             continue
         dump = page.chart.data.model_dump(mode="json")
-        formats = dict(_formats(dump))
-        digits = set(formats.values())
-        if len(digits) == 1:
-            # Ticks, notes and tips in one form: every amount the chart writes to its own figures, never finer than its
-            # ticks' decimals, but a gate's reason, which a tip quotes as the gate check gives it on its criterion's
-            # own ruler.
-            (most,) = digits
-            amounts = [text for text in _texts(dump) if "$" in text and text not in reasons]
-            assert _one_form(amounts), (label, amounts[:6])
-            # Every amount to its own figures, the ticks to the largest's decimals: no tick carries more decimals than
-            # an amount beside it.
-            assert all(decimals >= most for _, decimals in _places(amounts)), (label, most, amounts[:6])
+        formats = set(_formats(dump))
+        if formats:
+            amounts = [text for text in _texts(dump) if "$" in text]
+            assert _by_the_rule(amounts), (label, amounts[:6])
             for text in (text for text in _texts(dump) if text in reasons):
-                # A gate's reason, which a tip quotes, on its criterion's own ruler: its form's decimals, and each
-                # amount the criterion's ruler times a figure stored or its line.
+                # A gate's reason, which a tip quotes, on its criterion's own ruler: each amount that ruler times a
+                # figure stored or its line.
                 found = _reason_ruler(held, text)
                 if found is None:
                     continue
                 criterion, ruler = found
-                # Each amount to the decimals its criterion's form writes it to: two significant figures of its
-                # own, so a threshold of $0.0030 beside a figure of $0.010 keeps its fourth decimal (the money
-                # ruling: one count of figures, never one count of decimals). The form's ``decimals`` is its largest
-                # member's, which a smaller member rightly passes, so it bounds no amount.
-                written = [(one.group(0), _written_places(one)) for one in _AMOUNT.finditer(text)]
-                assert all(places == ruler.form.places(_amount(said)) for said, places in written), (
-                    label,
-                    text,
-                    [(said, ruler.form.places(_amount(said))) for said, _ in written],
-                )
                 line = [float(criterion.threshold)]
                 off = [
                     one
@@ -1418,8 +1256,8 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
                 assert not off, (label, text, ruler.scale)
             for row in _descriptive_rows(dump):
                 # A tip comparing two levels states levels that differ by the bar, on the chart's one ruler.
-                low, high, value = row
-                assert math.isclose(high - low, value, abs_tol=10.0**-most), (label, row)
+                low, high, value, rounding = row
+                assert abs((high - low) - value) <= rounding, (label, row)
             checked += 1
         counts = {int(count.replace(",", "")) for text in texts for count in _COUNT.findall(text)}
         # A price per point is per 1,000 of what the cost counts, whatever the measure's own unit.
@@ -1430,7 +1268,7 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
         ):
             # A lever's effect is a mean over the configs it moves between, which no stored figure states one by one.
             continue
-        for field, _digits in formats.items():
+        for field in sorted(formats):
             values = list(_numbers(dump, _FORMATTED[field]))
             # An axis that names its own count (a scatter's two axes may sit on two rulers) is read at it.
             axis = dump.get(f"{field[0]}_title") if field in ("x_fmt", "y_fmt") else None
@@ -1438,7 +1276,7 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
             here_scale = int(named[0].replace(",", "")) / here if named and not totals else scale
             strays = [value for value in values if not _reconciles(value, stored, here_scale)]
             assert not strays, (label, field, here_scale, strays[:4])
-    assert checked, "the control: the one-form check reads some chart"
+    assert checked, "the control: the rule's check reads some chart"
     read = 0
     owned = _owned(held)
     for label, page in drawn:
@@ -1450,11 +1288,9 @@ def test_every_kind_that_draws_money_under_a_cent_moves_its_ruler_and_states_it(
     assert read, "the control: the text check reads some amount"
 
 
-def _column_texts(page: PageChart) -> list[tuple[str, str, str]]:
+def _column_texts(page: PageChart) -> list[tuple[str, str]]:
     """Every text a chart or table shows a reader, each with the words naming its count (its row's or its column's
-    head, empty for none) and the figure type it is in a table (empty off a table): a column's, its interval's column
-    with it; where the arms are the columns, each row's measure across them. A table's cells and heads, a chart's data,
-    its values table and its lines."""
+    head, empty for none): a table's cells and heads, a chart's data, its values table and its lines."""
     if isinstance(page.chart, TableBlock):
         heads: dict[str, str] = {}
         before = ""
@@ -1466,23 +1302,21 @@ def _column_texts(page: PageChart) -> list[tuple[str, str, str]]:
         cells = []
         for row in page.chart.rows:
             words = " ".join(cell.text for cell in row.values() if "$" not in cell.text)
-            measure = row["measure"].text if "measure" in row else ""
             for key, cell in row.items():
-                kind = f"measure:{measure}" if key.startswith("arm:") else key.removesuffix(":interval")
-                cells.append((cell.text, words if _COUNT.findall(words) else heads[key], kind))
-        named = [(column.header, "", "") for column in page.chart.columns]
-        return [*cells, *named, *((note, "", "") for note in page.notes)]
+                cells.append((cell.text, words if _COUNT.findall(words) else heads[key]))
+        named = [(column.header, "") for column in page.chart.columns]
+        return [*cells, *named, *((note, "") for note in page.notes)]
     data = page.chart.data.model_dump(mode="json") if page.chart.data is not None else {}
     headers, rows = page.chart.values_table()
-    table = [(cell, headers[at] if at < len(headers) else "", "") for row in rows for at, cell in enumerate(row)]
+    table = [(cell, headers[at] if at < len(headers) else "") for row in rows for at, cell in enumerate(row)]
     # A value's own text (a point's ``x_text``) names no count, so it reads at its axis title's, never the chart's largest.
     heads = {"x_text": str(data.get("x_title") or ""), "y_text": str(data.get("y_title") or "")}
-    valued = [(text, heads.get(field, ""), "") for field, text in _value_texts(data)]
+    valued = [(text, heads.get(field, "")) for field, text in _value_texts(data)]
     return [
-        *((text, "", "") for text in _texts(data, skip=_VALUE_TEXTS)),
+        *((text, "") for text in _texts(data, skip=_VALUE_TEXTS)),
         *valued,
         *table,
-        *((n, "", "") for n in page.notes),
+        *((n, "") for n in page.notes),
     ]
 
 
@@ -1492,11 +1326,10 @@ def _amounts_reconcile(label: str, page: PageChart, owned: list[tuple[float, int
     chart or table names) over the count the figure is stated per, to the rounding of the decimals it is written to.
     A text naming no count reads figures as stored. Returns how many it read."""
     texts = _column_texts(page)
-    counts = [int(count.replace(",", "")) for text, _, _ in texts for count in _COUNT.findall(text)]
+    counts = [int(count.replace(",", "")) for text, _ in texts for count in _COUNT.findall(text)]
     default = max(counts) if counts and not totals else None
     read = 0
-    columns: dict[str, list[str]] = {}
-    for text, head, column in texts:
+    for text, head in texts:
         if "$" not in text:
             continue
         named = _COUNT.findall(text) or _COUNT.findall(head)
@@ -1505,34 +1338,28 @@ def _amounts_reconcile(label: str, page: PageChart, owned: list[tuple[float, int
             value = _amount(found.group(0))
             # Never two scales on one amount: a count named over it, and the per-1,000 mark on it.
             assert not (found.group(4) and (named or default)), (label, text, "stacked")
-            places = _written_places(found) + (3 if found.group(4) else 0)
-            rounding = 10.0**-places / 2 + abs(value) * 1e-9
+            rounding = 10.0 ** -_written_places(found) / 2 + abs(value) * 1e-9
             # A figure too small to show at the decimals written is no reading of a zero: a zero reads a zero.
             near = [
                 abs(one) * (count / per if count and per else 1.0) for one, per in owned if (one == 0) == (value == 0)
             ]
+            if "under" in found.group(0):
+                assert any(0 < one < 0.005 for one in near), (label, text, count)
+                read += 1
+                continue
             assert any(abs(abs(value) - one) <= rounding and (value == 0 or one >= rounding) for one in near), (
                 label,
                 text,
                 count,
             )
-            if column and value != 0:
-                columns.setdefault(column, []).append(found.group(0))
             read += 1
-    # One figure type in a table (a column, an interval's ends with its figures, a measure across the arms) reads in
-    # one form, each amount to the form's figures; a zero ($0) says nothing of a form.
-    assert all(_one_form(amounts) for amounts in columns.values()), (
-        label,
-        str({column: amounts for column, amounts in columns.items() if not _one_form(amounts)}),
-    )
     return read
 
 
-def test_a_chart_of_totals_under_a_cent_reads_plain_dollars() -> None:
+def test_a_chart_of_totals_under_a_cent_is_never_scaled_and_says_under_a_cent() -> None:
     """A run's trials' cost counts nothing per anything: drawn as stored, never a thousand times over, so its ruler
-    cannot move. Its set is under a cent, so it reads in plain dollars to two significant figures as a key and a table
-    do: its ticks in the kit's ``usd`` to the form's decimals, its bars' notes and its values table in the
-    same spelling, and no count named, since the set states none."""
+    cannot move: what is under a cent says so, in the kit's ``usd``, its bars' notes and its values table alike, and no
+    count is named, since the set states none."""
     held, *_ = UNDER_A_CENT["r5 under a cent per 1,000 replies"]
     spec, faults = complete_chart(
         _planned("bars", _query("scoreboard", ["test_cost_usd"])), held, "block", forms=PageForms.of(held)
@@ -1550,26 +1377,21 @@ def test_a_chart_of_totals_under_a_cent_reads_plain_dollars() -> None:
     ids = [row.id for row in rows if row.id is not None]
     assert rows and len(ids) == len(rows)
     assert all(row.value == pytest.approx(stored[key]) for row, key in zip(rows, ids, strict=True))
-    form = money_form(stored.values())
     assert min(stored.values()) < CENT, "the control: the planted set is under a cent"
-    assert page.chart.data.fmt == f"usd:{form.decimals}"
+    assert page.chart.data.fmt == "usd"
     _, table = page.chart.values_table()
-    assert [line[1] for line in table] == [form.spell(stored[key]) for key in ids]
-    assert not any("/1000" in text for text in [*(row.note or "" for row in rows), *(line[1] for line in table)])
+    assert [line[1] for line in table] == [spell_dollars(stored[key]) for key in ids]
+    assert any(line[1] == "under $0.01" for line in table)
     assert not any("per 1,000" in note for note in page.notes)
-    assert not any("/1000" in note for note in page.notes)
 
 
-def test_a_counted_set_at_the_cap_never_carries_the_mark_and_a_total_carries_one_scale() -> None:
-    """The MONEY set ruling: a set still under a cent at 1,000,000 of what it counts reads at that count, never with
-    the mark beside it; a total reads plain dollars and no count (the mark retired). Neither amount carries two
-    scales."""
+def test_a_counted_set_stops_at_a_million_and_a_total_is_never_scaled() -> None:
+    """A set still under a cent at 1,000,000 of what it counts reads there; a total reads as stored, naming no count."""
     counted = money_ruler([0.0000000012, 0.0000000030], per=1, start=1000)
-    assert counted.counted == 1_000_000
-    assert "/1000" not in counted.spell(0.0000000012)
+    assert (counted.counted, counted.spell(0.0000000012)) == (1_000_000, "under $0.01")
     total = money_ruler([0.0004, 0.008], per=0)
-    assert (total.counted, total.words("replies")) == (0, "")
-    assert total.spell(0.008) == "$0.0080"
+    assert (total.scale, total.counted, total.words("replies")) == (1.0, 0, "")
+    assert total.spell(0.008) == "$0.01"
 
 
 def test_the_kit_money_cases_read_as_the_package_spells_them() -> None:
@@ -1578,9 +1400,7 @@ def test_the_kit_money_cases_read_as_the_package_spells_them() -> None:
     cases = json.loads(_CASES.read_text(encoding="utf-8"))["kit_money"]["cases"]
     assert {case["fmt"].lstrip("+").split(":")[0] for case in cases} == {"usd"}
     for case in cases:
-        _, _, digits = case["fmt"].lstrip("+").partition(":")
-        form = MoneyForm(decimals=int(digits))
-        assert form.spell(case["value"], signed=case["fmt"].startswith("+")) == case["expected"], case["why"]
+        assert spell_dollars(case["value"], signed=case["fmt"].startswith("+")) == case["expected"], case["why"]
         drawn = BarsChart(rows=[BarRow(label="a", value=case["value"])], domain=(0, 1), fmt=case["fmt"])
         assert drawn.table([])[1][0][1] == case["expected"], case["why"]
 
@@ -1588,14 +1408,12 @@ def test_the_kit_money_cases_read_as_the_package_spells_them() -> None:
 @pytest.mark.parametrize("fmt", ["usdpk", "usdpk:2", "+usdpk:3"])
 def test_a_stored_chart_naming_the_removed_per_thousand_format_is_refused_on_read(fmt: str) -> None:
     """The per-1,000 mark is removed, no shim (2026-11-11): a chart a report stored with ``usdpk`` in a format field is
-    refused on read, as any format the kit does not name is, and no money form can be asked for the mark."""
+    refused on read, as any format the kit does not name is."""
     stored = {"rows": [{"label": "a", "value": 0.008}], "domain": [0, 0.01], "fmt": fmt}
     with pytest.raises(ValidationError, match="fmt"):
         BarsChart.model_validate(stored)
     with pytest.raises(ValidationError, match="tick_fmt"):
         BarsChart.model_validate({**stored, "fmt": "usd:4", "tick_fmt": fmt})
-    with pytest.raises(TypeError, match="per_thousand"):
-        MoneyForm(per_thousand=True, decimals=2)  # type: ignore[call-arg]
 
 
 def test_a_change_chart_scales_by_its_amounts_never_by_an_interval_end_near_zero() -> None:
@@ -1622,19 +1440,6 @@ def test_a_change_chart_scales_by_its_amounts_never_by_an_interval_end_near_zero
     joined = " | ".join(_page_texts(page))
     assert "per 1,000,000" not in joined
     assert "per 1,000 replies" in joined
-
-
-def test_a_change_under_50_cents_between_large_totals_never_reads_zero() -> None:
-    form = money_form([1208.0, 1208.4])
-    assert form.decimals == 2 and form.spell(1208.4) == "$1,208.40", "a total of $10 or more reads to cents (Q3)"
-    assert form.for_changes([0.4]).spell(0.4, signed=True) == "+$0.40"
-    assert form.for_changes([0.4], [30.0]).decimals == 0, "an interval $30 wide supports no cents"
-
-
-def test_a_change_columns_precision_is_capped_by_its_widest_interval() -> None:
-    assert money_form([1.892, 2.427]).for_changes([0.4924, 0.616], [0.636, 0.474]).decimals == 2
-    assert money_form([1.892, 2.427]).for_changes([0.4924], [6.36]).decimals == 2
-    assert money_form([0.0012, 0.0015]).for_changes([0.000004], [0.002]).decimals == 4
 
 
 def _part_priced(held: ReportInput) -> tuple[ReportInput, str]:

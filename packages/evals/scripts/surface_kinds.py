@@ -175,6 +175,7 @@ KIND_ENTRIES: Mapping[str, Kind] = MappingProxyType(
         "threetears.evals.analysis.assemble_context_bundle": "invoked",
         "threetears.evals.analysis.campaign_report": "invoked",
         "threetears.evals.analysis.create_campaign": "invoked",
+        "threetears.evals.analysis.add_runs_to_campaign": "invoked",
         "threetears.evals.analysis.frontier": "invoked",
         "threetears.evals.analysis.gate_verdicts": "invoked",
         "threetears.evals.analysis.inspect_campaign_bundle": "invoked",

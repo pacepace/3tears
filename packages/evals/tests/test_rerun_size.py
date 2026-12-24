@@ -22,7 +22,9 @@ keys of ``analysis.report.figure_keys``):
   by a plain paired test and by the strict test;
 - **before the money is spent**: a launch estimate plans the trial pass rate too, as the one comparison a question is
   decided on, and leads with that line;
-- **one rerun, one size**: the step code plans for an unsettled aspect and the settle keys read one rule at one level.
+- **one rerun, one size**: the step code plans for an unsettled aspect and the settle keys read one rule at one level;
+- **with a control or without, one size**: two arms over the same cases are paired by a reading against the control
+  or by their pair reading, and are sized as independent only where they share too few cases to pair.
 """
 
 from __future__ import annotations
@@ -38,10 +40,12 @@ import pytest
 from packages.evals.tests.analyst_support import KAIRO, budget_inputs, fixture_snapshots, with_case_spreads
 from packages.evals.tests.factories import make_campaign, make_eval_result, make_eval_run
 from packages.evals.tests.ops_support import ops_fixture
+from packages.evals.tests.report_shapes_support import ArmTrials, AspectTrials, shape_of
 from packages.evals.tests.simulation_support import SeededDraws
 from threetears.evals.analysis import assemble_context_bundle, stats
 from threetears.evals.analysis.analyst.settle import settle_cases
-from threetears.evals.analysis.analyst.snapshot import frozen_input
+from threetears.evals.analysis.analyst.snapshot import analyst_input, frozen_input
+from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.caveats import caveat_step, plan_of, raise_caveats
 from threetears.evals.analysis.depth import precision
 from threetears.evals.analysis.errors import UnstatedFigure
@@ -49,6 +53,7 @@ from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import CaveatEntry, Pricing, ReportInput
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.ops import DetectableEffects
@@ -169,9 +174,9 @@ def test_a_readings_spread_is_its_case_spread_over_the_root_of_its_cases_and_nev
 # --- one case's spread, as the pipeline states it ----------------------------------------------------------------
 
 
-def _limits(control: list[float], candidate: list[float], repeats: int | None, *, paired: bool = True) -> float:
+def _limits(control: list[float], candidate: list[float], repeats: int | None) -> float:
     trials = None if repeats is None else ([repeats] * len(control), [repeats] * len(candidate))
-    read = precision((control, candidate), trials, keys=("control", "candidate"), interval=(-0.2, 0.2), paired=paired)
+    read = precision((control, candidate), trials, keys=("control", "candidate"), interval=(-0.2, 0.2), paired=True)
     assert read is not None and read.case_spread is not None
     return read.case_spread
 
@@ -196,8 +201,8 @@ def test_one_cases_spread_is_the_differences_own_where_they_are_wider_than_the_n
     mixed = [0.0, 1.0, 1.0, 0.0, 1.0] * 4
     alone = 100 * statistics.stdev(b - a for a, b in zip(control, mixed, strict=True))
     assert _limits(control, mixed, None) == pytest.approx(alone), "no trials a case: the differences' own spread"
-    unpaired = 100 * math.sqrt(statistics.variance(control) + statistics.variance(mixed))
-    assert _limits(control, mixed, None, paired=False) == pytest.approx(unpaired), "one case a side"
+    apart = precision((control, mixed), None, keys=("control", "candidate"), interval=(-0.2, 0.2), paired=False)
+    assert apart is not None and apart.case_spread is None, "sides that do not pair by case have no case differences"
 
 
 # --- the keys ----------------------------------------------------------------------------------------------------
@@ -245,8 +250,9 @@ def test_a_run_is_priced_from_todays_cases_the_cases_needed_and_each_arms_measur
         cases = resolve(f"{prefix}.{size}", held).value
         assert isinstance(cases, float)
         priced = resolve(f"{prefix}.{cost}", held)
+        assert isinstance(priced.value, float)
         assert priced.value == pytest.approx(cases * a_case) and priced.scale == "usd"
-        assert format_figure(priced, forms=PageForms.of(held)).startswith("$")
+        assert format_figure(priced, forms=PageForms.of(held)) == spell_dollars(priced.value), "the one money rule"
     margin = f"settle.margin.{aspect}.{candidate}"
     two_sided = resolve(f"{margin}.cases_needed_two_sided_80", held).value
     assert isinstance(two_sided, float)
@@ -518,3 +524,74 @@ def test_the_launch_estimate_reads_a_trial_as_the_bundle_does_a_judge_that_could
     assert planned.within_case_sd == pytest.approx(within) and planned.n_history_cases == history
     for miscounted in (0.0, 1.0):
         assert planned.within_case_sd != pytest.approx(spread(miscounted)[0], rel=1e-3)
+
+
+# --- with a control or without, one size -----------------------------------------------------------------------------
+
+
+def _two_arms(*, control: bool) -> ReportInput:
+    """One aspect, two arms over the same twenty cases at three tries: read as a change (the first arm the control) or
+    as a choice with no control. The runs are the same either way."""
+    shape = shape_of(
+        "one size",
+        [
+            AspectTrials(
+                "answers",
+                [ArmTrials("first", k=3, passing=12, flaky=4), ArmTrials("second", k=3, passing=9, flaky=5)],
+                margin=None,
+            )
+        ],
+        control=control,
+        question="Which answers better?",
+    )
+    bundle = build_campaign_bundle(
+        shape.campaign, list(shape.bundles.values()), arms=shape.arms, readings=shape.readings
+    )
+    return analyst_input(bundle)
+
+
+def test_two_arms_over_the_same_cases_read_one_size_with_a_control_or_without() -> None:
+    """With no control the two arms' pair reading pairs them as a candidate's reading against the control does, and
+    the size is read from the spread of their case differences by the one rule. It once read 1,173 cases where the
+    same gap over the same paired cases read 376 with a control: the pairing was ignored."""
+    change, choice = _two_arms(control=True), _two_arms(control=False)
+    assert (change.meta.kind, choice.meta.kind) == ("change", "choice")
+    assert change.aspects[0].readings and not change.aspects[0].pairs, "the control: a reading pairs them"
+    assert choice.aspects[0].pairs and not choice.aspects[0].readings, "the control: a pair reading does"
+    for first, second in (("second", "first"), ("first", "second")):
+        prefix = f"settle.passed.answers.{first}.{second}"
+        for field in ("difference", "cases_needed", "cases_needed_80", "wrong_side", "level", "detectable_gap"):
+            with_control = resolve(f"{prefix}.{field}", change).value
+            without = resolve(f"{prefix}.{field}", choice).value
+            assert with_control == pytest.approx(without), (first, second, field)
+    assert str(resolve("settle.passed.answers.second.first.basis", choice).value).startswith(
+        "paired: the pair reading of first and second on answers"
+    )
+
+
+def test_two_arms_that_share_too_few_cases_to_pair_are_sized_as_independent_and_the_row_says_so() -> None:
+    """A pair reading states the spread of case differences only where its arms were paired case by case; without
+    it the row is the unpaired one, which asks for more cases, and its basis says which it is."""
+    choice = _two_arms(control=False)
+    (pair,) = choice.aspects[0].pairs
+    assert pair.precision is not None and pair.precision.case_spread is not None
+    apart = choice.model_copy(
+        update={
+            "aspects": [
+                choice.aspects[0].model_copy(
+                    update={
+                        "pairs": [
+                            pair.model_copy(
+                                update={"precision": pair.precision.model_copy(update={"case_spread": None})}
+                            )
+                        ]
+                    }
+                )
+            ]
+        }
+    )
+    key = "settle.passed.answers.second.first"
+    basis = str(resolve(f"{key}.basis", apart).value)
+    assert basis.startswith("independent:") and "share too few cases to pair" in basis
+    paired, unpaired = resolve(f"{key}.cases_needed_80", choice).value, resolve(f"{key}.cases_needed_80", apart).value
+    assert isinstance(paired, float) and isinstance(unpaired, float) and unpaired > paired

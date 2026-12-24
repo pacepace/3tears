@@ -89,8 +89,7 @@ def _drawn(context: ChartContext, splits: list[CostSplit]) -> tuple[Quantity, Qu
     factor = context.forms.chart_quantity("usd", measure=_COST, kind=kind).factor
     amounts = [float(part.usd) * factor for part in parts if part.usd is not None]
     drawn = context.forms.chart_quantity("usd", amounts, measure=_COST, kind=kind)
-    changes = [float(part.change) * drawn.factor for part in parts if part.change is not None]
-    return drawn, context.forms.chart_changes(drawn, changes, measure=_COST, kind=kind)
+    return drawn, context.forms.chart_changes(drawn)
 
 
 def _luck_words(report_input: ReportInput, split: CostSplit, part: CostSource) -> str:

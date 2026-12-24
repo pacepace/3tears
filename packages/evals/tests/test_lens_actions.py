@@ -47,7 +47,7 @@ from threetears.evals.analysis import (
     campaign_report,
 )
 from threetears.evals.analysis.lenses.cost_estimate import COST_BAND_SAFETY_MARGIN
-from threetears.evals.kernel.numbers import format_number
+from threetears.evals.kernel.numbers import spell_limit_dollars
 from threetears.evals.analysis.reporting import ScoreProjection
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.ops import (
@@ -295,9 +295,9 @@ async def test_an_estimates_text_labels_each_arms_figure_and_the_total_as_the_ca
     estimate = LaunchEstimate.model_validate(outcome.structured)
     (arm,) = estimate.arms
     assert arm.predicted_usd is not None and arm.central_usd is not None and estimate.total_predicted_usd is not None
-    cap_figure, centre = format_number(arm.predicted_usd, prefix="$"), format_number(arm.central_usd, prefix="$")
+    cap_figure, centre = spell_limit_dollars(arm.predicted_usd), spell_limit_dollars(arm.central_usd)
     assert f": cap figure {cap_figure} (central {centre}) — admitted;" in outcome.text
-    assert f"\ntotal cap figure: {format_number(estimate.total_predicted_usd, prefix='$')}\n" in outcome.text
+    assert f"\ntotal cap figure: {spell_limit_dollars(estimate.total_predicted_usd)}\n" in outcome.text
 
 
 async def test_an_estimate_handed_back_as_predicted_cost_sits_beside_the_cost_observed(evals: MountedTool) -> None:
