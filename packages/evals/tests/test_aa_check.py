@@ -26,8 +26,14 @@ from typing import Any
 
 import pytest
 
-from threetears.evals.analysis import AnalysisContextBundle, assemble_context_bundle
+from threetears.evals.analysis import (
+    AnalysisContextBundle,
+    assemble_context_bundle,
+    inspect_analysis_bundle,
+    inspect_campaign_bundle,
+)
 from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.caveats import REMEDY_OF_REASON
 from threetears.evals.analysis.answer import shown_better
 from threetears.evals.analysis.checks import Check
@@ -36,7 +42,7 @@ from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report_input import Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.luck import luck_p
-from threetears.evals.kernel import CampaignArm
+from threetears.evals.kernel import CampaignArm, RefusedInput
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
@@ -50,8 +56,10 @@ from packages.evals.tests.factories import (
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
+from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 from packages.evals.tests.simulation_support import family_verdicts
+from packages.evals.tests.writer_host_support import doc_analysis_over
 
 CONTROL, CANDIDATE = "control-model", "candidate-model"
 
@@ -390,6 +398,28 @@ class TestOneFamilyOverEveryAspect:
             assert joined.multiple_comparisons == single.multiple_comparisons
             assert single.checks == [], "the family is the campaign's: an aspect read alone cannot hold it"
             assert joined.checks
+
+    def test_inspecting_one_aspect_shows_its_checks_as_the_campaign_bundle_has_them(self) -> None:
+        """An operator inspecting an aspect whose improvement the report set aside sees the check that set it aside
+        (#1524), for the campaign as it stands and for a stored analysis' input alike."""
+        campaign, corpus, _ = self._two_aspects((0.0, 0.25))
+        host = toyhost_host(profile=_profile())
+        for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
+            host.storage.save_eval_run(run)
+            for result in corpus.query_eval_results_by_run(run.id, campaign.scope_id):
+                host.storage.save_eval_result(result)
+        host.storage.save_campaign(campaign)
+        analysis, _insights = doc_analysis_over(assemble_campaign_bundle(host, campaign.id, campaign.scope_id))
+        host.storage.save_analysis(analysis)
+
+        for joined in assemble_campaign_bundle(host, campaign.id, campaign.scope_id).aspects:
+            now = inspect_campaign_bundle(host, campaign.id, campaign.scope_id, aspect=joined.aspect)
+            stored = inspect_analysis_bundle(host, analysis.id, campaign.scope_id, aspect=joined.aspect)
+            assert joined.checks
+            assert now.bundle.checks == stored.bundle.checks == joined.checks
+            assert stored.reproduces_generation is True, "the checks move no fingerprint"
+        with pytest.raises(RefusedInput, match="has 2 aspects"):
+            inspect_campaign_bundle(host, campaign.id, campaign.scope_id)
 
 
 class TestASeparatedCheckSetsTheCoveredImprovementsAside:

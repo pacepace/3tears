@@ -370,6 +370,7 @@ async def test_a_cell_of_a_kind_graded_by_code_is_graded_by_its_templates_claim_
     tally = result.claim_tallies[_CRITERION]
     (counts,) = tally.by_judge
     assert (tally.units, counts.asserted, counts.asserted_specific, counts.grounded_specific) == (1, 1, 1, 1)
+    assert tally.truth_sourced is True, "the case's key facts could check its claims, and the tally records it (#1303)"
     assert result.claim_failures == {} and result.judge_error is None and result.rubric_scores == []
     assert judge.asked == ["claim_listing", "claim_truth", "claim_ground"]
     grade = trace.claim_grades[_CRITERION]

@@ -100,7 +100,7 @@ def test_a_large_analysis_round_trips_through_every_read_and_no_row_passes_the_b
     assert same(storage.load_analysis(analysis.id, "uni-1"), analysis)
     (listed,) = storage.list_analyses_by_campaign("campaign-1", "uni-1")
     assert same(listed, analysis)
-    (walked,) = list(storage.iter_analyses_by_campaign("campaign-1", "uni-1"))
+    (walked,) = list(storage.iter_analyses([analysis.id], "uni-1"))
     assert same(walked, analysis)
     assert same(storage.load_reported_analysis("campaign-1", "uni-1"), analysis)
     assert storage.analysis_archived(analysis.id, "uni-1") is False

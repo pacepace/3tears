@@ -577,7 +577,13 @@ def _served(tool: MountedTool) -> list[str]:
 #: and when a cancel was asked (``refusals``, ``cancel_requested_at``, in what each action returning one lists; #1633,
 #: #1274); and when the input schema came to say ``control_from_run_id`` accepts null (#1256). Diffed against the text
 #: served before: nothing else moved.
-_EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051"
+#: The evals tool moved again when analyses_list, insights_list and claim_reads_list came to page (#1171): each help page
+#: gains ``cursor`` and ``limit``, a paging line and ``next`` in what it returns; and when analyses_undescribable's
+#: detail stopped saying it reads each analysis's variant index on every call (#1385). Diffed against the text served
+#: before: nothing else moved.
+#: The evals tool moved again when a campaign came to declare its arms before any run (#1517): campaign_create's detail and
+#: example, campaign_update's and campaign_runs_add's details. Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "9aa423473e3c1dddd58c119cf73c34233e900d1cd2047adfe53c39e3e05c9570"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

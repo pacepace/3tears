@@ -7973,6 +7973,13 @@ class ClaimGrade(CoreShapeModel):
         "readings rest on the original run's searches and windows, a known input difference from a cell that searched "
         "live, so it joins the criterion's definitions coordinate and the two never pool. Left out while False.",
     )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Whether anything could check the cell's claims for truth: a key fact of the case, a case document, "
+        "or a web search the criterion declares. False: every claim reads unverifiable whatever it says, so the cell "
+        "carries no false-claims reading, never 0. None (left out) on a grade stored before it, and for a silent cell.",
+    )
 
     @model_validator(mode="after")
     def _references_resolve(self) -> Self:
@@ -8376,6 +8383,13 @@ class ClaimTally(CoreShapeModel):
         description="Its grade's `web_stored`: its web step read again the checks its cell stored, under a later "
         "definition, and searched nothing; its readings pool apart from a cell that searched live under the same "
         "definition (claim_definitions). Left out while False.",
+    )
+    truth_sourced: bool | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Its grade's `truth_sourced`: whether a key fact, a case document or a web search could check the "
+        "cell's claims for truth. Where False the cell carries no false-claims reading, never 0. None (left out) on a "
+        "tally stored before it, and for a silent cell: not recorded, which is neither.",
     )
     maps_dropped: bool = Field(
         default=False,

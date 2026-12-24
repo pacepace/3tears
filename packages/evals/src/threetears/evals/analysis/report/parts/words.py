@@ -22,6 +22,7 @@ __all__ = [
     "FROM_LEVEL_TEMPLATE",
     "LEVEL_COUNT_TEMPLATE",
     "TRIALS_COUNT_TEMPLATE",
+    "GRADED_COUNT_TEMPLATE",
     "CASES_MEAN_TEMPLATE",
     "OPEN_MARKS_NOTE",
     "MARGIN_BAND_TEMPLATE",
@@ -30,7 +31,12 @@ __all__ = [
     "PLAN_PAST_CLAUSE",
     "PLAN_SIZED_CLAUSE",
     "PLAN_UNCOUNTED_CLAUSE",
+    "ONE_LOOK_LEVEL_TEMPLATE",
+    "ONE_LOOK_PAST_CLAUSE",
+    "AT_EACH_LOOK",
+    "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
+    "UNSHOWN_LOOKS_LEVEL",
     "BETTER_WORDS",
     "CASES_WORD",
     "COMPUTED_REPEATS_NOTE",
@@ -40,6 +46,7 @@ __all__ = [
     "SETTLE_MARGIN_TEMPLATE",
     "SETTLE_EACH",
     "SETTLE_NO_SIZE",
+    "SETTLE_ON_THE_LINE",
     "COMPARE_NARROW_NOTE",
     "COMPARE_NESTED_TEMPLATE",
     "COMPARE_STATED_COUNT",
@@ -356,6 +363,8 @@ FROM_LEVEL_TEMPLATE = "{change} from {level}"
 #: A reference level and what it counts: a pass rate's passes of its trials, a figure's mean of its cases, as the scorecard says it.
 LEVEL_COUNT_TEMPLATE = "{level}, {count}"
 TRIALS_COUNT_TEMPLATE = "{passed} of {trials} trials"
+#: The same count where some of the arm's trials were not graded: over the graded ones, with the rest beside it.
+GRADED_COUNT_TEMPLATE = "{passed} of {trials} graded trials, {ungraded} not graded"
 CASES_MEAN_TEMPLATE = "mean of {cases} cases"
 
 #: A change chart drawn as dots where some row carries no interval: its open mark says so.
@@ -387,9 +396,25 @@ PLAN_PAST_CLAUSE = "; the most looks any contrast behind {readings} had is {take
 PLAN_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more than planned may have been taken, and it is not shown"
 )
-#: A written page's interval head and level cell where a plan's level is not shown held (``interval_level``): no level,
-#: since each interval's own holds no better over several looks; the caveat on looks says why.
+#: The same where the design plans no second look, so the level was only ever one look's: read again, it is not the
+#: level over the looks taken.
+ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {intervals} are read to hold together at each look{clause}."
+#: Read more than once with no second look planned.
+ONE_LOOK_PAST_CLAUSE = (
+    "; the most looks any contrast behind {readings} had is {taken}, and the design plans no second one, so it is not "
+    "shown to hold over them"
+)
+#: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
+#: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
+AT_EACH_LOOK = " at each look"
+#: The same for a family's alpha under a plan, which is the plan's over all its looks.
+PLANNED_ALPHA_TEMPLATE = " over the {planned} looks planned, which is not shown to hold"
+#: A written page's interval head and level cell where the level is not shown to hold over the looks taken
+#: (``interval_level``): no level, since each interval's own holds no better over several looks; the caveat on looks
+#: says why.
 UNSHOWN_PLAN_LEVEL = "multiplicity-corrected"
+#: The same for an interval nothing corrects (a family of one with no plan): whose it is, and still no level.
+UNSHOWN_LOOKS_LEVEL = "each look's own"
 
 #: The words under a change chart's two ends, the left end's first, by whether higher is better.
 BETTER_WORDS: dict[bool, tuple[str, str]] = {True: ("worse", "better"), False: ("better", "worse")}
@@ -446,6 +471,12 @@ COMPARE_UNSTATED_COUNT = (
 
 #: What a settle table's size reads on a row whose estimate sits exactly on its line: no size settles it there.
 SETTLE_NO_SIZE = "none settles it at today's estimate"
+#: What a settle chart or table says of such a row: why no size does, and what a run could be sized for. The tool call
+#: that sizes one is the analyst's to read (``settle_cases``' ``what_would``), never a page's reader's.
+SETTLE_ON_THE_LINE = (
+    "Where today's estimate sits exactly on its line, no size settles it: a rerun of any size centred there reads "
+    "either side alike. A rerun can be sized only for a result some way off the line."
+)
 
 #: How a compare chart's intervals were read, in the analysis's own words.
 BASIS_NOTE = "The interval is {basis}."

@@ -38,11 +38,14 @@ _LISTED: Final[dict[str, str]] = {
     "analysis/bundle/assemble.py::_assembled": "builds the cells, where a split is decided; reads no count",
     "analysis/bundle/trials.py::pass_count": "the census of one arm's trials, ran and graded, no figure pooled across "
     "cells; the pass count's readers ask (verdict_line, measured_figure)",
+    "analysis/bundle/trials.py::holds_every_failure": "whether the bundle holds every failed trial's row; no arm's figure",
     "analysis/costs.py::cost_source": "reads the report input's rows, which withhold a split arm's cost",
     "analysis/reads.py::_readings_of": "the read pivot, frontier, history and comparison sets fold; each asks the "
     "check, save frontier dominance and the cheapest pick, which say they pool definitions: issue draft 6",
     "analysis/report/aspect/common.py::_cost_ruler": "chooses the scale every cost prints on; prints no arm's figure",
     "analysis/report/aspect/trials.py::_census_line": "the census of every trial the aspect ran; no arm's figure",
+    "analysis/report/aspect/trials.py::_listed_line": "how many of the aspect's trials are listed; no arm's figure",
+    "analysis/report/aspect/trials.py::_trial_blocks": "how many trials each table lists of how many; no arm's figure",
     "analysis/report/campaign/provenance.py::priced_aspects": "whether any arm on an aspect was priced; no figure",
     "analysis/report/campaign/scorecard.py::_choice_matrix": "prints a split arm's pooled rate: issue draft 8 (S5a-2)",
     "analysis/report/keys/reads.py::_passing": "reads the report input's rows, which withhold a split arm's passes",

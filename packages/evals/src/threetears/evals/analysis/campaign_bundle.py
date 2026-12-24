@@ -572,6 +572,8 @@ def _evidence_of(frame: Mapping[str, Any]) -> dict[str, Any]:
         ]
     if isinstance(declaration.get("arms"), list):
         declaration["arms"] = _unpresented(declaration["arms"], ARM_PRESENTATION_FIELDS)
+    if isinstance(declaration.get("planned_arms"), list):
+        declaration["planned_arms"] = _unpresented(declaration["planned_arms"], ARM_PRESENTATION_FIELDS)
     return {**frame, "declaration": declaration}
 
 

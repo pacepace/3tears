@@ -326,12 +326,14 @@ def _messy(*, unfinished: bool) -> CampaignBundle:
     return bundle.model_copy(update={"aspects": [held]})
 
 
-def test_the_messy_campaign_s_unfinished_run_gates_it_and_counts_three_waiting() -> None:
+def test_the_messy_campaign_s_unfinished_run_gates_it_and_counts_four_waiting() -> None:
+    """Four: the three planted, and the one cell of 897 its sabotaged arm lost to the test setup, which its contrasts
+    and its pass^k read past (``trials_lost``, #1180)."""
     bundle = _messy(unfinished=True)
     value = report_input(bundle).first_screen
 
     assert value is not None and value.gate is not None
-    assert value.gate.rule == "unfinished" and value.gate.waiting == 3
+    assert value.gate.rule == "unfinished" and value.gate.waiting == 4
     (run,) = value.gate.runs
     assert (run.status, run.ended_because) == ("cancelled", "stopped by hand")
     assert value.reasons == [] and value.remainder == 0, "an answer that does not exist has no reasons"
@@ -341,20 +343,26 @@ def test_the_messy_campaign_s_unfinished_run_gates_it_and_counts_three_waiting()
     assert value.steps[0].priced_by == "jobs_resumable", "a resume is priced by what the run spent against its cap"
 
 
-def test_the_messy_campaign_resumed_shows_exactly_three_reasons_in_class_order_with_their_steps() -> None:
+def test_the_messy_campaign_resumed_shows_exactly_three_reasons_in_rank_order_with_their_steps() -> None:
+    """The evidence that is not whole first (rank 1: the trials an arm lost, which its contrasts read past, then the
+    arm withheld for its split), then the judge checked against a model only. The looks none planned are the fourth,
+    one step down."""
     bundle = _messy(unfinished=False)
     built = report_input(bundle)
     value = built.first_screen
     by_id = {entry.id: entry for entry in built.caveat_list or []}
 
     assert value is not None and value.gate is None
-    assert [by_id[reason].cls for reason in value.reasons] == ["A", "C", "D"]
-    split = by_id[value.reasons[0]]
+    assert [by_id[reason].cls for reason in value.reasons] == ["B", "A", "C"]
+    lost = by_id[value.reasons[0]]
+    assert (lost.kind, lost.reason, lost.state, lost.arms) == ("trials_lost", "trials_lost", None, [_SPLIT])
+    split = by_id[value.reasons[1]]
     assert (split.state, split.reason, split.coordinate, split.arms) == ("withheld", "split", "served_model", [_SPLIT])
-    assert by_id[value.reasons[1]].against == "model"
-    assert value.remainder == 0 and value.open_report_caveats == 3
-    assert [step.remedy for step in value.steps] == ["rerun_on_one_cell", "check_against_people", "declare_looks"]
-    rerun = value.steps[0]
+    assert by_id[value.reasons[2]].against == "model"
+    assert value.remainder == 1 and value.open_report_caveats == 4
+    assert [step.remedy for step in value.steps] == ["repair_rig", "rerun_on_one_cell", "check_against_people"]
+    assert next(entry for entry in by_id.values() if entry.kind == "looks").cls == "D", "still raised, one step down"
+    rerun = value.steps[1]
     assert rerun.arms == [_SPLIT]
     assert (rerun.action, rerun.calls, rerun.then, rerun.no_action) == (None, [], [], "lift_not_shown"), (
         "the provider split the answering model: no launch parameter holds it to one, so no re-run is shown to lift it "
@@ -575,7 +583,8 @@ def test_every_call_a_step_makes_is_one_its_catalogue_action_accepts(remedied: R
             if rule.new_campaign:
                 assert actions[0] == "campaign_create" and join.after["campaign_id"] == "created_campaign"
                 assert "floors" in step.needs, "a floor a late criterion names is declared in the new campaign"
-                assert {"this_report_stays_flagged", "control_may_read_late"} <= set(step.limits)
+                assert "campaign_arms" in step.needs, "its control and candidates are declared before their runs"
+                assert "this_report_stays_flagged" in step.limits
             else:
                 assert "campaign_id" in join.needs, "the report holds its campaign by name"
             if rule.replaces:
@@ -615,8 +624,13 @@ def test_a_launch_repeats_the_arms_set_up_as_their_runs_were_launched() -> None:
     read = subject("scaled")
     bundle = assemble_campaign_bundle(read.host, read.campaign_id, read.scope_id)
     built = report_input(bundle)
-    assert built.first_screen is not None
-    step = next(step for step in built.first_screen.steps if step.closes == "best_of_n")
+    assert built.first_screen is not None and built.caveat_list is not None
+    # Every arm of the scaled campaign lost trials to the test setup, which leads its first screen (#1180) and leaves
+    # the pick among several one step down. Its step is read on the screen of the caveats below that one.
+    assert built.first_screen.reasons[0] == "trials_lost:tpl-support"
+    rest = [entry for entry in built.caveat_list if entry.kind != "trials_lost"]
+    shown = screen(built, rest, gate=caveats.gate_of(bundle), evidence=caveats.evidence_of(bundle))
+    step = next(step for step in shown.steps if step.closes == "best_of_n")
     launch = next(part for part in step.then if part.action == "run_launch")
     (lead,) = bundle.aspects
     summaries = {summary.run_id: summary for summary in lead.run_summaries}
@@ -887,14 +901,14 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
         "name",
         "behavior",
         "question",
+        "campaign_arms",
         "aspects",
         "floors",
     ]
-    assert planned.limits == ["this_report_stays_flagged", "control_may_read_late", "axis_may_not_generate"], (
-        "the caveat is read off this report's results, which nothing lifts; the control is named from a run that "
-        "exists only once the launch starts; and the reading holds no template's axes"
+    assert planned.limits == ["this_report_stays_flagged", "axis_may_not_generate"], (
+        "the caveat is read off this report's results, which nothing lifts, and the reading holds no template's axes"
     )
-    launch, join, control = planned.then
+    launch, join = planned.then
     assert (launch.action, launch.calls) == (
         "run_launch",
         [
@@ -910,10 +924,6 @@ def test_a_confirmation_creates_its_campaign_before_any_result_then_launches_its
     assert (join.action, join.after) == (
         "campaign_runs_add",
         {"campaign_id": "created_campaign", "run_ids": "launched_runs"},
-    )
-    assert (control.action, control.after) == (
-        "campaign_update",
-        {"campaign_id": "created_campaign", "control_from_run_id": "launched_control_run"},
     )
     assert planned.spends and planned.priced_by == "launch_estimate"
     sweep = _CATALOGUE["sweep_launch"].params.model_fields

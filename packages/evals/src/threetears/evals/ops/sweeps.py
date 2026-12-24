@@ -935,6 +935,7 @@ class _SweepRun:
             self.sweep.campaign_id,
             self.sweep.scope_id,
             [run.id for run in runs],
+            profile=eval_host.profile,
         )
 
     def _recorded(self, arm: SweepArmRecord) -> tuple[SweepLaunchArguments, SweepArmArguments]:

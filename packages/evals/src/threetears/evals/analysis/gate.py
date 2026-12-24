@@ -5,16 +5,22 @@ verdict is rendered from — never the words. The caller names the outcomes that
 tokens:
 
 - ``regressed``: a contrast shown worse than the control.
+- ``strong-evidence-worse``: a contrast on the reading the advice is read on, not decided, whose advice is to keep the
+  control and whose evidence that the arm is worse is strong (``Verdict.strong_evidence_worse``).
 - ``not-separated`` and ``untested``: a contrast the evidence could not decide.
 - ``breached``: a guardrail shown worse than the control by more than its margin.
 - ``undecided-guardrail``: a guardrail neither shown held nor breached.
 - ``missed``: a bar a cell is shown to fall short of.
 - ``undecided-bar``: a bar a cell is not shown to clear or miss (``undecided``, ``no_interval``, ``no_data``).
 
-**The default fails on ``regressed``, ``breached`` and ``undecided-guardrail``** (:data:`DEFAULT_FAIL_ON`). A
-regression and a breach are what a change must not ship with. A guardrail is what the candidate must never get
+**The default fails on ``regressed``, ``strong-evidence-worse``, ``breached`` and ``undecided-guardrail``**
+(:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. Strong evidence that the arm
+is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
+and a build that passed under it would say the opposite. Chance alone gives an arm identical to the control evidence
+that strong at most one time in ten, however often it is read. Advice to keep the control on anything weaker fails nothing: a tie keeps
+it too. A guardrail is what the candidate must never get
 worse on, and an undecided one is not known to be safe, so it fails too: a gate that passed it would read
-"not shown unsafe" as "safe". A contrast that is not separated is not a regression the evidence shows, so it
+"not shown unsafe" as "safe". Any other contrast that is not separated is not a regression the evidence shows, so it
 fails only when named; add ``not-separated`` and ``untested`` to require every arm be shown improved or
 equivalent.
 
@@ -34,15 +40,22 @@ from threetears.evals.analysis.report.model import Verdict
 
 #: An outcome a gate can fail on; see the module docstring.
 GateToken = Literal[
-    "regressed", "not-separated", "untested", "breached", "undecided-guardrail", "missed", "undecided-bar"
+    "regressed",
+    "strong-evidence-worse",
+    "not-separated",
+    "untested",
+    "breached",
+    "undecided-guardrail",
+    "missed",
+    "undecided-bar",
 ]
 
 #: Every token, in the order the module docstring lists them.
 GATE_TOKENS: tuple[GateToken, ...] = get_args(GateToken)
 
-#: What a gate fails on when the caller names nothing: a regression, a breached guardrail, and a guardrail not
-#: shown held.
-DEFAULT_FAIL_ON: tuple[GateToken, ...] = ("regressed", "breached", "undecided-guardrail")
+#: What a gate fails on when the caller names nothing: a regression, strong evidence of one, a breached guardrail, and a
+#: guardrail not shown held.
+DEFAULT_FAIL_ON: tuple[GateToken, ...] = ("regressed", "strong-evidence-worse", "breached", "undecided-guardrail")
 
 #: What a gate came to: ``failed`` (a verdict named in ``fail_on``), ``undecided`` (none failed, and some verdict
 #: was not decided, or there was none), ``passed`` (every verdict decided, none failing).
@@ -68,13 +81,16 @@ _UNDECIDED_TOKENS: frozenset[GateToken] = frozenset(
 )
 
 
-def _verdict_token(verdict: Verdict) -> GateToken | None:
-    """The gate token a verdict counts under, or None for a decided outcome no gate fails on.
+def _verdict_tokens(verdict: Verdict) -> frozenset[GateToken]:
+    """The gate tokens a verdict counts under: its outcome's, with ``strong-evidence-worse`` beside it where the evidence
+    is that strong; none for a decided outcome no gate fails on.
 
     :param verdict: The verdict.
-    :return: Its token.
+    :return: Its tokens.
     """
-    return _TOKEN_OF.get((verdict.kind, verdict.outcome))
+    token = _TOKEN_OF.get((verdict.kind, verdict.outcome))
+    strong: tuple[GateToken, ...] = ("strong-evidence-worse",) if verdict.strong_evidence_worse else ()
+    return frozenset((*strong, *(() if token is None else (token,))))
 
 
 def parse_fail_on(text: str) -> tuple[GateToken, ...]:
@@ -109,7 +125,7 @@ class GateResult:
 
     :ivar fail_on: The tokens it failed on.
     :ivar gated: Every verdict it read, after any filter by reading.
-    :ivar failures: The verdicts whose token is in ``fail_on``.
+    :ivar failures: The verdicts a token of ``fail_on`` names.
     :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide.
     """
 
@@ -173,10 +189,11 @@ def _line(verdict: Verdict) -> str:
     name both arms (``v2 worse than v1``) is not told whose twice."""
     what = {"contrast": "", "bar": f"bar {verdict.threshold} on ", "guardrail": "guardrail "}[verdict.kind]
     # prose-canary: allow — Verdict.words is the sentence code rendered from the verdict, not a model's
+    strong = ", with strong evidence that it is worse" if verdict.strong_evidence_worse else ""
     if verdict.kind == "contrast" and verdict.words.startswith(f"{verdict.arm} "):
-        return f"{what}{verdict.heading}: {verdict.words}"
+        return f"{what}{verdict.heading}: {verdict.words}{strong}"
     against = f" vs {verdict.control}" if verdict.control is not None else ""
-    return f"{what}{verdict.heading}, {verdict.arm}{against}: {verdict.words}"
+    return f"{what}{verdict.heading}, {verdict.arm}{against}: {verdict.words}{strong}"
 
 
 def gate_verdicts(
@@ -205,9 +222,11 @@ def gate_verdicts(
                 f"{', '.join(sorted({verdict.name for verdict in gated})) or 'none'}"
             )
         gated = [verdict for verdict in gated if verdict.name in wanted or verdict.heading in wanted]
-    failures = [verdict for verdict in gated if _verdict_token(verdict) in tokens]
+    failures = [verdict for verdict in gated if _verdict_tokens(verdict) & set(tokens)]
     undecided = [
-        verdict for verdict in gated if (token := _verdict_token(verdict)) in _UNDECIDED_TOKENS and token not in tokens
+        verdict
+        for verdict in gated
+        if (held := _verdict_tokens(verdict)) & _UNDECIDED_TOKENS and not held & set(tokens)
     ]
     return GateResult(fail_on=tokens, gated=tuple(gated), failures=tuple(failures), undecided=tuple(undecided))
 

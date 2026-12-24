@@ -288,7 +288,7 @@ class Judge:
             items a host's judge campaign calibrates it on (:meth:`authored_cases`).
         :param labels: A CSV of a person's verdicts on judged answers: the labels saved from the ``blind_read.html``
             that :meth:`~threetears.evals.quick.contract.Result.write` writes, or its ``blind_read.csv`` filled in.
-            The result reports how far the judge agrees with them (kappa, its bounds and the evidence tier), whether
+            The result reports how far the judge agrees with them (on how many answers, and what it caught of what they failed), whether
             they were answered from the top (a random sample) or out of order (not drawn at random), and, of two arms, which
             the person preferred. A ``to_label.csv`` an earlier version wrote still reads, as not drawn at random. A file that
             is not there yet reads as no labels, said by name. A relative path is read beside the eval file being
