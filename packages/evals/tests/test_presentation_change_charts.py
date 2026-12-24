@@ -201,6 +201,34 @@ def test_a_forest_shows_the_controls_level_where_its_rows_share_one() -> None:
     assert not any("in dollars" in note for note in cost_notes)
 
 
+def test_a_level_counted_over_the_graded_trials_says_how_many_were_not() -> None:
+    """The zero label's count is of the control's graded trials; where nothing graded some, it says so beside it
+    (#1211). Kairo's control, all graded, says nothing more."""
+    name = "prototype5/kairo"
+    whole = _input(name)
+    lossy = whole.model_copy(
+        update={
+            "scoreboard": {
+                **whole.scoreboard,
+                "September": whole.scoreboard["September"].model_copy(update={"usable": 890}),
+            }
+        }
+    )
+    doc = _record(name)["doc"]
+
+    def zero(report_input: ReportInput) -> str | None:
+        page = build(ReportDoc.model_validate(doc), report_input, strict=True)
+        (label,) = [
+            drawn.data.zero_label
+            for block, drawn, _ in _asked(page, doc)
+            if block["query"]["source"] == "readings" and isinstance(drawn.data, ForestChart)
+        ]
+        return label
+
+    assert zero(whole) == "no change vs September (85.3%, 765 of 897 trials)"
+    assert zero(lossy) == "no change vs September (86.0%, 765 of 890 graded trials, 7 not graded)"
+
+
 def test_each_place_carries_the_level_its_change_is_from() -> None:
     """r2's first step drew "+1.7 pts" per task with no baseline; each row now reads from the second arm's own figure
     in that task, the overall row from its overall figure."""
