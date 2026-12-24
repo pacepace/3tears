@@ -24,6 +24,7 @@ import asyncio
 import json
 import random
 import socket
+import uuid
 
 import pytest
 
@@ -711,6 +712,29 @@ class TestMetricsRoute:
             await server.stop()
         assert status == 200
         assert "inflight 3" in body
+
+    @pytest.mark.asyncio
+    async def test_render_metrics_serves_the_default_registry(self) -> None:
+        """``render_metrics`` is a provider as it stands: what an accessor recorded is on the route."""
+        from threetears.observe import counter, render_metrics
+
+        name = f"test_health_render_{uuid.uuid4().hex[:8]}"
+        counter(name).inc(2)
+        port = _free_port()
+        server = HealthServer(
+            port=port,
+            service_name="test-service",
+            host="127.0.0.1",
+            checks=[HealthCheck(name="x", probe=lambda: True, tier=HealthTier.LIVE)],
+            metrics_provider=render_metrics,
+        )
+        await server.start()
+        try:
+            status, body = await _http_get("127.0.0.1", port, "/metrics")
+        finally:
+            await server.stop()
+        assert status == 200
+        assert f"{name}_total 2.0" in body
 
     @pytest.mark.asyncio
     async def test_metrics_404s_without_provider(self) -> None:

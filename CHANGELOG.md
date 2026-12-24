@@ -6,6 +6,25 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### observe: `render_metrics()` renders the default registry for a host's `/metrics` route
+
+**New:** `threetears.observe.render_metrics()` returns `(content_type, body)`, prometheus' text exposition of the
+default registry, where `counter`, `histogram`, `gauge` and `metered` register. It is the shape `HealthServer`'s
+`metrics_provider` takes. Without prometheus_client it returns an empty plain-text body. An `InflightRequestsGauge`
+keeps a registry of its own, which its `render` serves, as before.
+
+**Consumers:** a host that imported prometheus_client only to serve `/metrics` can serve `render_metrics()` instead.
+
+### web-chat: `onClose` hears each socket's close and can stop the reconnecting
+
+**New:** `openChatSocket`'s `onClose(event, attempt)` handler is called for each socket's close, before any reopen,
+with the close event (`code`, `reason`, `wasClean`) and the socket's number, from 1. Returning `false` reopens no
+more: the status becomes `stopped`, told through `onStatus`. A throw in it still reopens and is raised again.
+`useChatSocket` forwards every handler the socket calls, `onClose` included, and its `status` can now read `stopped`.
+
+**Consumers:** an app that wrapped the WebSocket constructor to read close codes can return `false` from `onClose`
+for a code that means the socket must not come back.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`
