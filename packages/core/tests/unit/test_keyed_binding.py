@@ -386,7 +386,16 @@ class TestALargeBatchIsMadeDistinctOffTheLoop:
     ) -> None:
         """Flips if a keyed read of a page of keys of several columns codes them on the event loop (:func:`_first_of_each`:
         cleanup's pages of 500 and 2,000 keys held a pool runner's loop 0.36-3.1 s there, #1666), or if the thread's
-        distinct keys differ from the binder's own."""
+        distinct keys differ from the binder's own; or if a read driven inline before it (``run_inline``, whose keys
+        stay where it stands), answered or refused, leaves the loop's own reads coding there too."""
+
+        async def refused() -> None:
+            raise ValueError("refused")
+
+        inline = _repeating_batches(_INLINE_COMPOSITE_KEYS)[-1]
+        run_inline(binding.key_chunks_off_loop(inline, 500, binder_for(object(), inline)))
+        with pytest.raises(ValueError, match="refused"):
+            run_inline(refused())
         coding: list[int] = []
         encode = pc.dictionary_encode
 

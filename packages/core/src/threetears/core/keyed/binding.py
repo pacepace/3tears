@@ -27,6 +27,7 @@ import asyncio
 from collections.abc import Sequence
 from typing import Any, Final
 
+from threetears.core.keyed._inline_drive import DRIVEN_INLINE
 from threetears.core.keyed.inline import InlineDuckDB
 from threetears.core.keyed.threaded import ThreadedDuckDB
 from threetears.core.process_workers import ProcessWorkers
@@ -286,7 +287,9 @@ def _distinct_job(columns: bytes) -> bytes:
 async def key_chunks_off_loop(keys: KeyBatch, batch: int, binder: KeyBinder) -> list[KeyChunk]:
     """:func:`~threetears.interfaces.keyed.rows.key_chunks`, a batch's distinct keys found in a worker process when it
     binds in Arrow and holds :data:`_INLINE_DISTINCT_KEYS` keys or more, on a thread when it is keyed by several columns
-    and holds :data:`_INLINE_COMPOSITE_KEYS` or more; on the loop otherwise, as ``key_chunks``.
+    and holds :data:`_INLINE_COMPOSITE_KEYS` or more; on the loop otherwise, as ``key_chunks``. A read
+    :func:`~threetears.core.keyed.run_inline` drives has no loop to spare and nothing to resume it, so its keys are
+    found where it stands at every size.
 
     :param keys: the keys
     :ptype keys: KeyBatch
@@ -298,6 +301,8 @@ async def key_chunks_off_loop(keys: KeyBatch, batch: int, binder: KeyBinder) -> 
     :rtype: list[KeyChunk]
     :raises ValueError: when ``batch`` is under one
     """
+    if DRIVEN_INLINE.get():
+        return key_chunks(keys, batch, binder)
     named = len(keys.keys[0]) if isinstance(binder, _ArrowKeys) and keys.keys else 0
     if named < _INLINE_DISTINCT_KEYS:
         if len(keys.keys) > 1 and named >= _INLINE_COMPOSITE_KEYS:
