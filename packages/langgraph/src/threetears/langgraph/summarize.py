@@ -37,6 +37,7 @@ from langchain_core.runnables import RunnableConfig
 
 from threetears.observe import get_logger
 from threetears.interfaces.errors import PicklesWhole
+from threetears.langgraph.message_text import message_text
 
 __all__ = ["DEFAULT_SUMMARIZATION_PROMPT", "SummarizationFailedError", "summarize_older_messages"]
 
@@ -59,25 +60,6 @@ DEFAULT_SUMMARIZATION_PROMPT = (
 _MAX_SUMMARY_LENGTH = 2000
 
 
-def _message_text(message: BaseMessage) -> str:
-    """Return a message's text content as a plain string.
-
-    LangChain message ``content`` is ``str | list[...]`` (multi-part). Coalesce:
-    a ``str`` passes through; a list is joined over its text parts
-    (``{"type": "text", "text": ...}`` or bare strings), ignoring non-text parts.
-    """
-    content = message.content
-    if isinstance(content, str):
-        return content
-    parts: list[str] = []
-    for part in content:
-        if isinstance(part, str):
-            parts.append(part)
-        elif isinstance(part, dict) and part.get("type") == "text":
-            parts.append(str(part.get("text", "")))
-    return "".join(parts)
-
-
 def _format_transcript(messages: Sequence[BaseMessage]) -> str:
     """Format messages as a readable transcript for summarization."""
     lines: list[str] = []
@@ -90,7 +72,7 @@ def _format_transcript(messages: Sequence[BaseMessage]) -> str:
             role = "System"
         else:
             role = "Unknown"
-        lines.append(f"{role}: {_message_text(msg)}")
+        lines.append(f"{role}: {message_text(msg)}")
     return "\n\n".join(lines)
 
 
@@ -165,7 +147,7 @@ async def summarize_older_messages(
             f"the model call raised {type(exc).__name__}", message_count=len(older_messages)
         ) from exc
 
-    summary = _message_text(result).strip()
+    summary = message_text(result).strip()
     if not summary:
         log.warning("summary model call answered with no text; no summary is returned", extra=extra)
         raise SummarizationFailedError("the model answered with no text", message_count=len(older_messages))

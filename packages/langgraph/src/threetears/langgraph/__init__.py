@@ -70,6 +70,7 @@ from threetears.langgraph.events import (
     default_registry,
     dispatch_event,
 )
+from threetears.langgraph.message_text import message_text
 from threetears.langgraph.middleware import PromptCachingMiddleware
 from threetears.langgraph.middleware_catalog import ObjectCatalogMiddleware
 from threetears.langgraph.middleware_context import (
@@ -251,6 +252,7 @@ __all__ = [
     "is_never_offload_tool",
     "mark_correction",
     "merge_metadata",
+    "message_text",
     "parse_stream_event",
     "recursion_limit_for",
     "should_bind_tools_fresh",

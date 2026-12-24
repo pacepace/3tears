@@ -280,6 +280,13 @@ class SkillRegistryClient(Protocol):
 # ---------------------------------------------------------------------------
 
 
+#: what a skill that carries nothing is told, by skill_create's schema and by skill_update on the merged skill
+_NO_PAYLOAD = "at least one of body, tool, tool_additions, or tool_restrictions must be non-empty"
+
+#: the rule each payload field's description states, since the description is what the model reads
+_A_PAYLOAD = "Give at least one of body, tool_additions and tool_restrictions, unless the skill calls a tool."
+
+
 class SkillCreateInput(BaseModel):
     """Input schema for the ``skill_create`` tool."""
 
@@ -287,7 +294,7 @@ class SkillCreateInput(BaseModel):
     summary: str = Field(description="One line saying what it is for, shown by skill_list.")
     body: str | None = Field(
         default=None,
-        description="Optional. The steps to follow, in plain words, up to 32KB.",
+        description=f"Optional. The steps to follow, in plain words, up to 32KB. {_A_PAYLOAD}",
     )
     prompt_mode: PromptMode = Field(
         default="additive",
@@ -295,11 +302,11 @@ class SkillCreateInput(BaseModel):
     )
     tool_additions: list[str] = Field(
         default_factory=list,
-        description="Names of tools to give you while the skill is in use.",
+        description=f"Names of tools to give you while the skill is in use. {_A_PAYLOAD}",
     )
     tool_restrictions: list[str] = Field(
         default_factory=list,
-        description="Names of tools to take away while the skill is in use.",
+        description=f"Names of tools to take away while the skill is in use. {_A_PAYLOAD}",
     )
     trigger_keywords: str = Field(
         default="",
@@ -310,6 +317,19 @@ class SkillCreateInput(BaseModel):
         description="Up to 8 labels to sort skills by.",
     )
     enabled: bool = Field(default=True)
+
+    @model_validator(mode="after")
+    def _carries_a_payload(self) -> "SkillCreateInput":
+        # the agent_skills CHECK, refused before the tool runs: a skill with no steps, no tool and no tool list
+        # does nothing when used. ``tool`` is ToolSkillCreateInput's; a skill without one has none
+        if not _at_least_one_payload(
+            body=self.body,
+            tool=getattr(self, "tool", None) or None,
+            tool_additions=self.tool_additions,
+            tool_restrictions=self.tool_restrictions,
+        ):
+            raise ValueError(_NO_PAYLOAD)
+        return self
 
 
 class ToolSkillCreateInput(SkillCreateInput):
@@ -328,6 +348,14 @@ class ToolSkillCreateInput(SkillCreateInput):
         default=None,
         description="Optional. The arguments that tool is called with, as named values. Only with tool.",
     )
+
+    @model_validator(mode="after")
+    def _a_body_or_a_tool(self) -> "ToolSkillCreateInput":
+        # an empty body or tool is none at all, as it is when stored
+        error = skill_shape_error(body=self.body or None, tool=self.tool or None, arguments=self.arguments)
+        if error is not None:
+            raise ValueError(error)
+        return self
 
 
 class SkillListInput(BaseModel):
@@ -386,7 +414,19 @@ class ToolSkillUpdateInput(SkillUpdateInput):
         default=None,
         description="New tool to call. An empty string removes the tool and its arguments.",
     )
-    arguments: dict[str, Any] | None = Field(default=None, description="New arguments for the tool.")
+    arguments: dict[str, Any] | None = Field(
+        default=None, description='New arguments for the tool. Not with tool given as "".'
+    )
+
+    @model_validator(mode="after")
+    def _a_body_or_a_tool(self) -> "ToolSkillUpdateInput":
+        # what no stored skill can make right: a new body and a new tool at once, or arguments for a tool removed.
+        # what the stored skill decides (a body kept beside a new tool) the tool judges on the merged skill
+        if self.body and self.tool:
+            raise ValueError(skill_shape_error(body=self.body, tool=self.tool, arguments=None))
+        if self.tool == "" and self.arguments is not None:
+            raise ValueError(skill_shape_error(body=None, tool=None, arguments=self.arguments))
+        return self
 
 
 class SkillDeleteInput(BaseModel):
@@ -1109,17 +1149,6 @@ def load_skill_create_tool(
                 f"prompt_mode must be 'additive' or 'replace'; got {prompt_mode!r}",
             )
 
-        if not _at_least_one_payload(
-            body=body,
-            tool=stored_tool,
-            tool_additions=additions,
-            tool_restrictions=restrictions,
-        ):
-            return _tool_error(
-                "skill_create",
-                "at least one of body, tool, tool_additions, or tool_restrictions must be non-empty",
-            )
-
         existing = await skills_collection.find_by_name_for_user(
             agent_id=agent_id,
             user_id=user_id,
@@ -1561,10 +1590,7 @@ def load_skill_update_tool(
             tool_additions=merged_additions,
             tool_restrictions=merged_restrictions,
         ):
-            return _tool_error(
-                "skill_update",
-                "at least one of body, tool, tool_additions, or tool_restrictions must be non-empty",
-            )
+            return _tool_error("skill_update", _NO_PAYLOAD)
 
         if tool:
             err = await _check_tool_acl(

@@ -36,6 +36,8 @@ from threetears.agent.skills.tools import (
     SkillIntrospectInput,
     SkillInvokeInput,
     SkillListInput,
+    ToolSkillCreateInput,
+    ToolSkillUpdateInput,
     load_skill_create_tool,
     load_skill_get_tool,
 )
@@ -79,12 +81,12 @@ def _refusal(out: str) -> str:
 
 
 class TestSkillCreateInputSchema:
-    """``SkillCreateInput`` rejects nothing schema-side beyond Pydantic types."""
+    """``SkillCreateInput`` refuses, beyond pydantic's types, only a skill that carries nothing."""
 
     def test_defaults(self) -> None:
-        """``name`` + ``summary`` are required; everything else defaults."""
-        inp = SkillCreateInput(name="deploy", summary="ship it")
-        assert inp.body is None
+        """``name`` + ``summary`` are required, and a payload; everything else defaults."""
+        inp = SkillCreateInput(name="deploy", summary="ship it", body="steps")
+        assert inp.body == "steps"
         assert inp.prompt_mode == "additive"
         assert inp.tool_additions == []
         assert inp.tool_restrictions == []
@@ -247,15 +249,27 @@ class TestAtLeastOnePayload:
         assert _accepted(await _create(body=_OMIT, tool_restrictions=["mcp.dangerous"]))
 
     async def test_all_empty_rejected(self) -> None:
-        assert _refusal(await _create(body=_OMIT)) == _NO_PAYLOAD
+        with pytest.raises(ValidationError, match=_NO_PAYLOAD):
+            await _create(body=_OMIT)
 
     async def test_empty_string_body_rejected(self) -> None:
         # Empty body counts as no body for at-least-one-payload (DB CHECK
         # treats NULL and "" equivalently).
-        assert _refusal(await _create(body="")) == _NO_PAYLOAD
+        with pytest.raises(ValidationError, match=_NO_PAYLOAD):
+            await _create(body="")
 
     async def test_whitespace_body_rejected(self) -> None:
-        assert _refusal(await _create(body="   \n")) == _NO_PAYLOAD
+        with pytest.raises(ValidationError, match=_NO_PAYLOAD):
+            await _create(body="   \n")
+
+    async def test_an_empty_tool_is_no_payload(self) -> None:
+        with pytest.raises(ValidationError, match=_NO_PAYLOAD):
+            await _create(body=_OMIT, tool="")
+
+    @pytest.mark.parametrize("field", ["body", "tool_additions", "tool_restrictions"])
+    def test_the_schema_the_model_reads_says_the_rule(self, field: str) -> None:
+        description = ToolSkillCreateInput.model_json_schema()["properties"][field]["description"]
+        assert "Give at least one of body, tool_additions and tool_restrictions" in description
 
 
 class _RecordingSkills(FakeSkillsCollection):
@@ -364,3 +378,28 @@ class TestToolCallShape:
         assert _refusal(out) == "arguments exceed 32 KB cap"
         assert _accepted(await _create(body=_OMIT, tool="loki.query", arguments={"q": "x"}))
         assert _accepted(await _create(body=_OMIT, tool="loki.query"))
+
+
+class TestToolSkillUpdateInputSchema:
+    """``ToolSkillUpdateInput`` refuses what no stored skill can make right; the merged skill is the tool's to judge."""
+
+    def test_a_new_body_and_a_new_tool_at_once_are_refused(self) -> None:
+        with pytest.raises(ValidationError, match="a skill has a body or a tool, not both"):
+            ToolSkillUpdateInput(skill_id="s", body="steps", tool="loki.query")
+
+    def test_arguments_for_a_tool_removed_are_refused(self) -> None:
+        with pytest.raises(ValidationError, match="arguments need a tool"):
+            ToolSkillUpdateInput(skill_id="s", tool="", arguments={"q": 1})
+
+    @pytest.mark.parametrize(
+        "fields",
+        [
+            {"body": "steps", "tool": ""},
+            {"body": "", "tool": "loki.query"},
+            {"tool": "loki.query", "arguments": {"q": 1}},
+            {"arguments": {"q": 1}},
+            {},
+        ],
+    )
+    def test_what_the_stored_skill_may_settle_is_taken(self, fields: dict[str, Any]) -> None:
+        assert ToolSkillUpdateInput(skill_id="s", **fields).skill_id == "s"

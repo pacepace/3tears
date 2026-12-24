@@ -127,6 +127,65 @@ more: the status becomes `stopped`, told through `onStatus`. A throw in it still
 **Consumers:** an app that wrapped the WebSocket constructor to read close codes can return `false` from `onClose`
 for a code that means the socket must not come back.
 
+### core: a nearest read answers k distinct rows whenever k distinct rows match
+
+**Fixed:** on YugabyteDB a vector read could answer the same row twice (pacepace/3tears#1685). When a filter its
+storage cannot apply (memory's `NOT (tags ? 'retracted')`) drops rows of a `ybhnsw` index scan's page, the scan reads
+a second page, and that page starts with the last rows of the first. With half of a 20,000-memory owner retracted, 56
+of 100 dedup reads at k=40 answered a memory twice and were 92 rows short in all; none at k=5 or k=10, none with no
+such filter, none before the rows were updated (the repeated rows were not the updated ones). `read_nearest` now
+keeps the nearest copy of a row, told by the table's declared primary key (its columns pinned to one value left out,
+any other key column read and dropped after), and asks again for twice the rows while it is short of `limit` and the
+store may hold more: until it has `limit` distinct rows, a page comes back shorter than asked, or twice the rows bring
+no new one. Six doublings at most; past them it answers the distinct rows it holds and logs an ERROR. A read joined in
+one statement keeps each ranked row once inside the statement (`DISTINCT ON` the key, the ranked rows counted before
+it) and limits the joined rows apart from the ranked read. A relation with no declared key is read once, as before.
+PostgreSQL answered no repeat and answers the same rows. With `records=True`, a read that had to add a key column
+answers dicts.
+
+**Consumers:** nothing to change.
+
+### agent-tools, agent-wake, agent-skills, agent-memory: a tool's argument schema refuses the calls its tool refused
+
+**Fixed:** a tool input model admitted an argument combination its tool's body then refused, so the model sent a call
+the schema called valid and learned the rule from an error. Each rule is now the model's, a `model_validator` that
+refuses the call before the tool runs with the fields to give, and each field's description says it, since that is
+what the model reads. A validator adds no JSON-schema keyword, so the schema a provider is sent is the one it took before; the rule is in the field descriptions because the claude-cli path drops a schema's root description (`self_contained_input_schema`).
+`CompleteTodoInput`, `UpdateTodoInput`, `RemoveTodoInput`: a todo_id or a title. `UpdateTodoInput`: new_title,
+is_completed or new_list_name. `WakeFiresInput`: a schedule_id or a subscription_id, one of the two.
+`ScheduleUpdateInput`, `WebhookSubscriptionUpdateInput`: a value and the flag that clears it never together
+(`refuse_set_and_clear`, new in `threetears.agent.wake.tools.schedule_tools`). `SkillCreateInput`,
+`ToolSkillCreateInput` (and so `CreateSkillRequest`): at least one of body, tool, tool_additions and
+tool_restrictions; a body and a tool never both; arguments only with a tool. `ToolSkillUpdateInput`: a new body and a
+new tool never both, and no arguments with tool `""`. `MemoryUpdateInput`: an empty memory_type or alias is no change,
+as the tool reads it. A refused call raises `ValidationError` from the tool, as a refused `MemoryRecallInput` did;
+LangGraph's `ToolNode` and `ToolExecutor` hand its message to the model. Held by
+`tests/enforcement/test_tool_inputs_hold_their_argument_rules.py`: every tool input model the sources name as
+`args_schema=` refuses the empty call unless its tool answers it.
+
+**Consumers:** a `POST /skills` body carrying no body, tool or tool list, or a body and a tool, now fails
+`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. Not changed: the
+TearsTools whose hand-written JSON schemas no validator reads (`date_math`, `timezone_converter`, `unit_converter`,
+`report`, `workspace_create`) and the evals actions' params models.
+
+### agent-memory, agent-tools, langgraph: a thinking model's reply is read by its text blocks
+
+**Fixed:** a model that thinks before it answers replies with `content` as a list of blocks (a `thinking` block,
+then `text`). Memory extraction's worthiness, extraction and resolution calls and Dream consolidation called `str()`
+on that list and parsed the repr as JSON, so the parse failed and the turn's memories, or the cluster's gist, were
+lost (pacepace/3tears#1637). `ToolRouter.route` raised `AttributeError` on such a reply, and `ToolExecutor`'s output
+was the list's repr. Every one now reads the reply through one function, `threetears.langgraph.message_text`, which
+joins a message's `text` blocks and drops every other block, the way `BaseMessage.text` does. A plain string reply
+reads as before. A reply with no text block is a failed model call: `MemoryExtractor.check_worthiness`,
+`extract_candidates` and `resolve_actions` raise `ExtractionModelFailedError` ("the worthiness model's reply held no
+text"), so the turn answers `FAILED`, never "not worth remembering", and Dream logs and skips the cluster.
+`create_context_enrichment_node` searches a message of parts by its text. `ToolExecutor`'s output joins several text
+blocks with nothing between them, as `BaseMessage.text` does, where it put a newline between them.
+
+New: `threetears.langgraph.message_text`.
+
+**Consumers:** nothing to change.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

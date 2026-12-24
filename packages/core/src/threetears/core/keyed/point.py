@@ -19,7 +19,7 @@ IO only: one statement, awaited on the caller's connection (anything with an asy
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from typing import Annotated, Any, Literal, overload
 
 from threetears.core.keyed._filters import (
@@ -38,6 +38,7 @@ from threetears.core.keyed.inline import InlineDuckDB
 from threetears.core.keyed.page import yugabyte_index_hint
 from threetears.core.keyed.threaded import ThreadedDuckDB
 from threetears.interfaces.keyed.filters import (
+    AnyOf,
     Derived,
     by_conditions,
     narrowing,
@@ -46,7 +47,7 @@ from threetears.interfaces.keyed.filters import (
     relation,
     selected_column,
 )
-from threetears.interfaces.keyed.keys import default_projection, stated_literals
+from threetears.interfaces.keyed.keys import default_projection, primary_key, stated_literals
 from threetears.interfaces.keyed.page import Sort
 from threetears.interfaces.keyed.point import (
     Nearest,
@@ -58,6 +59,7 @@ from threetears.interfaces.keyed.point import (
     then_terms,
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
+from threetears.observe import get_logger
 
 __all__ = [
     "read_by",
@@ -66,6 +68,17 @@ __all__ = [
     "read_state_arrow",
     "read_value",
 ]
+
+_logger = get_logger(__name__)
+
+#: how many times a ranked read asks again, each time for twice the rows, while the engine has answered a row twice
+#: and the read is short of its limit. Past it the read answers the distinct rows it has, logged at ERROR. WHY a bound
+#: this high: YugabyteDB repeats the last rows of a vector index scan's page when a filter its storage cannot apply
+#: makes it read a second page (pacepace/3tears#1685), a few rows a read, so a read rarely asks more than once.
+_WIDENINGS = 6
+
+#: the hidden column a joined ranked read counts its ranked rows under, before a repeated row is dropped
+_RANKED_COUNT = "_nearest_ranked"
 
 
 @overload
@@ -272,6 +285,12 @@ async def read_nearest(
     row's joined copies share its rank. Each join is a ``LEFT`` (or counted) one: an inner join would drop rows after
     the limit that the statement dropped before it, so a parent every row has (a foreign key's) is joined ``LEFT``.
 
+    A ranked read of a table with a declared primary key answers each row once, whatever the engine answered: the
+    nearest copy is kept (told by the key's columns not pinned to one value, read and dropped after when ``columns``
+    leaves them out), and while that leaves the read short of ``limit`` and the store may hold more, it asks again for
+    twice the rows (:data:`_WIDENINGS`; WHY there). A relation with no declared key is read once, as the engine answers.
+    With ``records`` and a key column added, the rows are dicts.
+
     :param conn: anything with an asyncpg-shaped ``fetch(query, *params)``
     :ptype conn: Any
     :param table: the table, a TRUSTED identifier
@@ -315,17 +334,28 @@ async def read_nearest(
         sql, params = _pattern_count_statement(read_from, by, nearest, limit, columns, where, joins, guarded)
         rows = list(await sender.fetch(sql, *params))
         return rows if records and not joins else [dict(row) for row in rows]
+    # a row the engine answers twice is answered once, the nearest copy kept, and the read asks again for more rows
+    # while it is short of ``limit`` and the store may hold more (_distinct_ranked): WHY at _WIDENINGS
+    key = _repeat_key(table, by)
     if not joins:
-        sql, params = read_nearest_statement(
-            read_from, by=by, nearest=nearest, limit=limit, columns=columns, where=where
-        )
-        rows = list(await sender.fetch(sql, *params))
-        return rows if records else [dict(row) for row in rows]
+        read, added = _with_key(columns, key)
+
+        async def ranked(ask: int) -> list[Any]:
+            sql, params = read_nearest_statement(
+                read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where
+            )
+            return list(await sender.fetch(sql, *params))
+
+        rows = await _distinct_ranked(ranked, limit, key, table)
+        if records and not added:
+            return rows
+        return [_without(dict(row), added) for row in rows]
     check_joins(table, joins)
     if any(not (join.left or join.counts) for join in joins):
         raise ValueError(f"a ranked read of {table} joins LEFT only (an inner join drops rows past the limit)")
     read, hidden = joined_columns(columns, joins)
-    sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=limit, columns=read, where=where)
+    read, added = _with_key(read, key)
+    hidden = [*hidden, *(column for column in added if column not in hidden)]
     if all(not (join.counts or join.matched) for join in joins) and _ranked_by(nearest) is not None:
         # One statement: the ranked rows, each joined to its parents by key (a LATERAL lookup per ranked row). The
         # ranked read then a keyed batch of the parents (join_rows) cost a second round trip: at real size (20k
@@ -340,14 +370,175 @@ async def read_nearest(
         # within_memory 5.81 / 5.73 / 5.69; semantic 39.9 ms against the old 1567; YugabyteDB at most 1.14x the bare
         # read. Guarded by packages/core/tests/integration/test_nearest_join_leg_speed_live.py (2x the bare read, one
         # statement a read).
-        joined_sql, joined_params = _joined_nearest_statement(sql, list(params), nearest, joins, guarded)
+        rows = await _joined_distinct(sender, read_from, by, nearest, limit, read, where, joins, guarded, key, table)
+        return [_without(row, hidden) for row in rows]
+
+    async def ranked_rows(ask: int) -> list[Any]:
+        sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where)
+        return list(await sender.fetch(sql, *params))
+
+    found = [dict(row) for row in await _distinct_ranked(ranked_rows, limit, key, table)]
+    return (await join_rows(conn, found, joins, batch=batch, hidden=hidden))[:limit]
+
+
+def _repeat_key(table: str, by: Mapping[str, Any]) -> tuple[str, ...] | None:
+    """the columns that tell one row of ``table`` from another among a pinned read's rows: its declared primary key's,
+    less those pinned to one value; None when it declares none, or every key column is pinned to one value (one row).
+
+    :param table: the table read
+    :ptype table: str
+    :param by: the read's pins
+    :ptype by: Mapping[str, Any]
+    :return: the key columns a repeated row is told by, or None
+    :rtype: tuple[str, ...] | None
+    """
+    key = primary_key(table)
+    if key is None:
+        return None
+    varying = tuple(column for column in key if column not in by or isinstance(by[column], AnyOf))
+    return varying or None
+
+
+def _with_key(
+    columns: Sequence[str | Selected] | None, key: tuple[str, ...] | None
+) -> tuple[Sequence[str | Selected] | None, list[str]]:
+    """the columns a ranked read reads so each row carries its key, and the key columns added to them for that.
+
+    :param columns: the read's columns; every one when None
+    :ptype columns: Sequence[str | Selected] | None
+    :param key: the key columns a repeated row is told by, or None
+    :ptype key: tuple[str, ...] | None
+    :return: the columns read, and those added (dropped from the rows after)
+    :rtype: tuple[Sequence[str | Selected] | None, list[str]]
+    """
+    if key is None or columns is None:
+        return columns, []
+    named = {column.alias if isinstance(column, Selected) else column for column in columns}
+    added = [column for column in key if column not in named]
+    return ([*columns, *added] if added else columns), added
+
+
+def _without(row: dict[str, Any], columns: Sequence[str]) -> dict[str, Any]:
+    """``row`` less ``columns``, which the read added for itself."""
+    for column in columns:
+        del row[column]
+    return row
+
+
+def _first_of_each(rows: Sequence[Any], key: tuple[str, ...]) -> list[Any]:
+    """``rows`` with each row after its first copy dropped, a copy told by ``key``: the first is the nearest.
+
+    :param rows: the ranked rows, nearest first
+    :ptype rows: Sequence[Any]
+    :param key: the columns one row is told from another by
+    :ptype key: tuple[str, ...]
+    :return: each row once, in order
+    :rtype: list[Any]
+    """
+    seen: set[tuple[Any, ...]] = set()
+    kept: list[Any] = []
+    for row in rows:
+        told = tuple(row[column] for column in key)
+        if told not in seen:
+            seen.add(told)
+            kept.append(row)
+    return kept
+
+
+async def _widened(read: Callable[[int], Awaitable[tuple[list[Any], int, int]]], limit: int, table: str) -> list[Any]:
+    """the rows of a ranked read asked for again, twice as many each time, until it holds ``limit`` distinct rows or
+    the store has no more: a page shorter than asked, or a page twice as large holding no row the last did not.
+
+    :param read: one read asking for that many ranked rows: its distinct rows, how many it holds, and how many ranked
+        rows the store answered
+    :ptype read: Callable[[int], Awaitable[tuple[list[Any], int, int]]]
+    :param limit: how many rows the caller asked for
+    :ptype limit: int
+    :param table: the table, for the log
+    :ptype table: str
+    :return: the distinct rows, at most ``limit``
+    :rtype: list[Any]
+    """
+    ask = limit
+    held = -1
+    rows: list[Any] = []
+    for _ in range(_WIDENINGS + 1):
+        rows, distinct, answered = await read(ask)
+        if distinct >= limit or answered < ask or distinct <= held:
+            return rows
+        held = distinct
+        ask *= 2
+    _logger.error(
+        "a ranked read still answered repeated rows after asking for many more: answering the distinct rows it holds",
+        extra={"extra_data": {"table": table, "limit": limit, "asked": ask // 2, "distinct": held}},
+    )
+    return rows
+
+
+async def _distinct_ranked(
+    ranked: Callable[[int], Awaitable[list[Any]]], limit: int, key: tuple[str, ...] | None, table: str
+) -> list[Any]:
+    """a ranked read's rows, each once, up to ``limit``, asked again for more while a repeat leaves it short.
+
+    :param ranked: the ranked read, given how many rows to ask for
+    :ptype ranked: Callable[[int], Awaitable[list[Any]]]
+    :param limit: how many rows the caller asked for
+    :ptype limit: int
+    :param key: the columns a repeated row is told by; None reads once, as the engine answers
+    :ptype key: tuple[str, ...] | None
+    :param table: the table, for the log
+    :ptype table: str
+    :return: the rows, nearest first
+    :rtype: list[Any]
+    """
+    if key is None:
+        return await ranked(limit)
+    told = key
+
+    async def read(ask: int) -> tuple[list[Any], int, int]:
+        answered = await ranked(ask)
+        kept = _first_of_each(answered, told)
+        return kept[:limit], len(kept), len(answered)
+
+    return await _widened(read, limit, table)
+
+
+async def _joined_distinct(
+    sender: Any,
+    read_from: str | Derived,
+    by: Mapping[str, Any],
+    nearest: Nearest | TextRank,
+    limit: int,
+    read: Sequence[str | Selected] | None,
+    where: Sequence[Fragment],
+    joins: Sequence[Joined],
+    guarded: frozenset[str],
+    key: tuple[str, ...] | None,
+    table: str,
+) -> list[dict[str, Any]]:
+    """the one-statement joined ranked read (:func:`_joined_nearest_statement`), asked again for more ranked rows while
+    a repeated ranked row, dropped inside the statement, leaves it short of ``limit`` joined rows.
+
+    :return: the joined rows, as dicts, the ranked count dropped
+    :rtype: list[dict[str, Any]]
+    """
+
+    async def joined(ask: int) -> tuple[list[Any], int, int]:
+        sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where)
+        joined_sql, joined_params = _joined_nearest_statement(
+            sql, list(params), nearest, joins, guarded, distinct=key, limit=limit
+        )
         rows = [dict(row) for row in await sender.fetch(joined_sql, *joined_params)]
+        # with no key the statement counts nothing and is read once (below)
+        answered = rows[0][_RANKED_COUNT] if rows and key is not None else len(rows)
         for row in rows:
-            for column in hidden:
-                del row[column]
-        return rows
-    ranked = [dict(row) for row in await sender.fetch(sql, *params)]
-    return (await join_rows(conn, ranked, joins, batch=batch, hidden=hidden))[:limit]
+            row.pop(_RANKED_COUNT, None)
+        # a joined read is complete at ``limit`` rows whatever repeated: each ranked row answers once for each parent
+        return rows, len(rows), answered
+
+    if key is None:
+        return (await joined(limit))[0]
+    return await _widened(joined, limit, table)
 
 
 def _pattern_count_statement(
@@ -455,6 +646,9 @@ def _joined_nearest_statement(
     nearest: Nearest | TextRank,
     joins: Sequence[Joined],
     guarded: frozenset[str] = frozenset(),
+    *,
+    distinct: tuple[str, ...] | None = None,
+    limit: int | None = None,
 ) -> tuple[str, list[Any]]:
     """the ranked statement (:func:`~threetears.interfaces.keyed.read_nearest_statement`'s) as a derived table, each
     of its rows ``LEFT JOIN LATERAL``-ed to the rows of each joined table its columns name (``j1."media_id" =
@@ -471,6 +665,12 @@ def _joined_nearest_statement(
     :ptype joins: Sequence[Joined]
     :param guarded: the joined tables read as stamped L3 tables, each lookup guarded to its live rows
     :ptype guarded: frozenset[str]
+    :param distinct: the key columns a ranked row the engine answered twice is kept once by (``DISTINCT ON``, the
+        ranked rows counted before under :data:`_RANKED_COUNT`, so a caller can tell a short page from a repeat), and
+        the joined rows limited to ``limit`` in place of the ranked read's own; None joins every ranked row
+    :ptype distinct: tuple[str, ...] | None
+    :param limit: the joined rows kept, with ``distinct``
+    :ptype limit: int | None
     :return: the statement and its binds
     :rtype: tuple[str, list[Any]]
     """
@@ -479,9 +679,18 @@ def _joined_nearest_statement(
     binds = list(params)
     joined, laterals = lateral_joins(joins, binds, guarded=guarded)
     selected = ["r.*", *joined]
+    if distinct is None:
+        source, kept = ranked_sql, len(params)
+    else:
+        # the copies of a repeated row are the same row: DISTINCT ON keeps one, whichever; the count is the window's,
+        # taken over the ranked rows before DISTINCT drops a copy
+        on = ", ".join(f"d.{quote_identifier(column)}" for column in distinct)
+        source = f"SELECT DISTINCT ON ({on}) d.*, count(*) OVER () AS {quote_identifier(_RANKED_COUNT)} FROM ({ranked_sql}) AS d"
+        binds.append(limit)
+        kept = len(binds)
     sql = (
-        f"SELECT {', '.join(selected)} FROM ({ranked_sql}) AS r{laterals}"
-        f" ORDER BY r.{quote_identifier(ranked)} DESC LIMIT ${len(params)}"
+        f"SELECT {', '.join(selected)} FROM ({source}) AS r{laterals}"
+        f" ORDER BY r.{quote_identifier(ranked)} DESC LIMIT ${kept}"
     )
     return sql, binds
 

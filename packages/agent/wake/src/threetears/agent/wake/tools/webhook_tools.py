@@ -29,7 +29,7 @@ from uuid import UUID
 from jinja2.exceptions import TemplateError
 from jinja2.sandbox import SandboxedEnvironment
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 from uuid_utils import uuid7
 
 from threetears.agent.wake.collections import WebhookSubscriptionCollection
@@ -44,8 +44,17 @@ from threetears.agent.wake.tools.schedule_tools import (
     WakeRegistryClient,
     skill_label,
     no_change,
+    refuse_set_and_clear,
     tool_error,
     validate_name,
+)
+
+#: webhook_subscription_update's values and the flags that clear them
+_SUBSCRIPTION_SET_AND_CLEAR = (
+    ("rate_limit_per_minute", "clear_rate_limit_per_minute", ""),
+    ("default_skill_id", "detach_default_skill", ", to leave the attachment unchanged"),
+    ("name", "clear_name", ""),
+    ("allowed_source_pattern", "clear_allowed_source_pattern", ""),
 )
 from threetears.observe import contain, get_logger
 
@@ -164,7 +173,7 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     """
 
     subscription_id: str = Field(description="The [webhook:<id>] to change.")
-    name: str | None = None
+    name: str | None = Field(default=None, description="A new name. To remove the name, use clear_name instead.")
     clear_name: bool = Field(
         default=False,
         description="True removes the name. Do not also pass name.",
@@ -178,16 +187,27 @@ class WebhookSubscriptionUpdateInput(BaseModel):
         default=False,
         description="True removes the attached skill. Do not also pass default_skill_id.",
     )
-    allowed_source_pattern: str | None = None
+    allowed_source_pattern: str | None = Field(
+        default=None,
+        description="A new source address pattern. To remove it, use clear_allowed_source_pattern instead.",
+    )
     clear_allowed_source_pattern: bool = Field(
         default=False,
         description="True removes allowed_source_pattern. Do not also pass allowed_source_pattern.",
     )
-    rate_limit_per_minute: int | None = None
+    rate_limit_per_minute: int | None = Field(
+        default=None,
+        description="A new fires-per-minute limit. To go back to the default, use clear_rate_limit_per_minute instead.",
+    )
     clear_rate_limit_per_minute: bool = Field(
         default=False,
         description="True puts the fires-per-minute limit back to the default. Do not also pass rate_limit_per_minute.",
     )
+
+    @model_validator(mode="after")
+    def _set_or_clear(self) -> WebhookSubscriptionUpdateInput:
+        refuse_set_and_clear(self, _SUBSCRIPTION_SET_AND_CLEAR)
+        return self
 
 
 class WebhookSubscriptionIdInput(BaseModel):
@@ -765,30 +785,7 @@ def load_webhook_subscription_update_tool(
         clear_rate_limit_per_minute: bool = False,
     ) -> str:
         """Edit a webhook subscription in place. Pass only fields to change."""
-        if rate_limit_per_minute is not None and clear_rate_limit_per_minute:
-            return tool_error(
-                "webhook_subscription_update",
-                "rate_limit_per_minute and clear_rate_limit_per_minute=true cannot be combined; "
-                "pass exactly one (or neither).",
-            )
-        # Contradictory-input guards.
-        if default_skill_id is not None and detach_default_skill:
-            return tool_error(
-                "webhook_subscription_update",
-                "default_skill_id and detach_default_skill=true cannot be combined; "
-                "pass exactly one (or neither, to leave the attachment unchanged).",
-            )
-        if name is not None and clear_name:
-            return tool_error(
-                "webhook_subscription_update",
-                "name and clear_name=true cannot be combined; pass exactly one (or neither).",
-            )
-        if allowed_source_pattern is not None and clear_allowed_source_pattern:
-            return tool_error(
-                "webhook_subscription_update",
-                "allowed_source_pattern and clear_allowed_source_pattern=true "
-                "cannot be combined; pass exactly one (or neither).",
-            )
+        # WebhookSubscriptionUpdateInput refuses a value passed with the flag that clears it before this runs
 
         parsed = parse_subscription_id(subscription_id)
         if parsed is None:

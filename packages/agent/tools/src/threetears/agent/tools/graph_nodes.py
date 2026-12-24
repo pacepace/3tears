@@ -70,6 +70,7 @@ from langchain_core.messages import SystemMessage, ToolMessage
 from threetears.agent.tools.text_window import window_text
 from threetears.agent.tools.chunker import ChunkResult, chunk_content
 from threetears.agent.tools.context import ToolContextManager
+from threetears.langgraph import message_text
 from threetears.observe import contain, get_logger
 from threetears.search.contracts import SEARCH_RESULTS_METADATA_KEY, SearchResultsMetadata
 
@@ -142,7 +143,7 @@ def create_context_enrichment_node(
             return {"messages": []}
 
         last_msg = messages[-1]
-        content = last_msg.content if hasattr(last_msg, "content") else str(last_msg)
+        content = message_text(last_msg)
 
         if keywords is not None:
             words = set(content.lower().split())
