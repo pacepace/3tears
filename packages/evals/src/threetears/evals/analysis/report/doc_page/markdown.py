@@ -190,7 +190,7 @@ def _lines(page: DocPage) -> Iterator[list[str]]:
     if page.confidence.form == "low":
         yield [inert(f"**{page.confidence.words}**")]
     if page.strip:
-        yield [f"- **{part.title}:** {escaped(one_line(part.text))}" for part in page.strip]
+        yield [f"- **{one_line(part.title)}:** {escaped(one_line(part.text))}" for part in page.strip]
     if page.lede:
         yield paragraphs(page.lede)
     if page.flag:
