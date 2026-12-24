@@ -6,6 +6,72 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: an action's parameters refuse the argument combinations its operation refuses
+
+**Fixed:** an eval action's parameter model admitted a combination of arguments that its handler, or the operation it
+calls, then refused from the arguments alone, so an agent sent a call the tool's schema called valid and learned the
+rule from the refusal. Each rule is now held by the parameter model too, a `model_validator` calling the operation's
+own rule through `refused_as_input` (new in `threetears.evals.actions.params`), so the rule is stated once, where the
+operation states it, and the call is refused before the handler runs. `MountedTool.call` refuses such a call as the
+operation refused it: `validation_failed` (422), the same reason and `remedy:` line, and a recovery naming the
+parameters at fault. The operations keep their rules for a host that calls them directly. No JSON-schema keyword is
+added. The models and their rules:
+
+- `bars_propose`: exactly one of campaign_id and schedule.
+- `report_read`: include_sessions only with format json.
+- `campaign_create`: an aspect in aspects or one adopted with aspects_from.
+- `campaign_update`: something to change (a field given non-null, or control_from_run_id, whose null clears it);
+  short_names not beside aspects; arm_short_names not beside campaign_arms.
+- `campaign_record`, `campaign_disposition`: person exactly with made_by person, call_model exactly with made_by
+  model, on_behalf_of only with a model.
+- `writer_case_mint`: exactly one of campaign_id, analysis_id and snapshot_id; two different set names.
+- `runs_attest`: each coordinate stated in its own parameter; served_model with coordinate served_model.
+- `scope_pivot`: launched_run_ids only with predicted_cost.
+- `scope_export`: export_after_case_id only with export_after_run_id, which is one of export_run_ids when they are
+  named.
+- `campaign_export`: export_after_doc_type and export_after_document_id together, the type one the engine stores.
+- `run_launch`, `launch_estimate`: a case set not beside n_variations; spend_mode monitoring refused (only a
+  schedule's tick launches in it). `sweep_launch`: monitoring refused, and its arms and case set held to the sweep's
+  own arguments (`SweepArguments`), which its handler read.
+- `blind_read_create`: exactly one of campaign_id and run_ids; candidate and read_aspect only with a campaign.
+  `blind_read_answer`, `blind_read_sitting_answer`: a skip carries no verdicts or prefer.
+- `claim_read_create`: exactly one of campaign_id and run_ids; read_aspect only with a campaign; claim_items not beside
+  per_stratum. `claim_read_answer`: a skip carries no claim_answers. `claim_recheck`: exactly one of campaign_id and
+  run_ids; read_aspect only with a campaign.
+- `label_queue_list`: exactly one of campaign_id, run_ids and read_id; criteria not with read_id; rater only with
+  read_id. `label_queue_rate`: one source; draft_by not with read_id; prefer and skip only with read_id; a skip
+  carries no verdicts or prefer.
+- `decision_sensitivity`: range_low at or below range_high; neither below zero for a margin or a floor.
+- `measure_read`: vs_control not read by arm; aspect_filter not by task or cell. `measure_breakdown`: aspect_filter
+  only with slice_by stratum.
+- `settle_cases`: two arms with a measure_key and no criterion_id, hypothetical_line or against; one arm with at most
+  one of those three, and a hypothetical_line with its measure_key.
+
+Each rule is a named function of the operation that states it, which the operation calls where it checked before:
+`refuse_a_baseline_not_named_once`, `refuse_sessions_on_a_page`, `refuse_a_misnamed_decider`,
+`refuse_an_unsayable_change`, `campaign_update_writes`, `refuse_a_definition_of_no_aspect` (`ops.analysis`);
+`refuse_a_campaign_of_no_aspect`, `refuse_an_update_said_wrong` (`analysis.campaigns`); `export_cursor`
+(`analysis.reads`) and `refuse_an_export_start_no_page_has`, `refuse_launched_runs_without_an_estimate`
+(`ops.lenses`); `refuse_an_unreadable_cursor` (`ops.campaign_closure`); `refuse_a_case_set_beside_variations`
+(`run.launch`); `refuse_a_draw_not_over_one_source`, `refuse_a_skip_that_answers` (`ops.blind_reads`, over
+`skip_answers_nothing` in `schema.blind_read`); `refuse_a_claim_draw_not_over_one_source`,
+`refuse_a_claim_skip_that_answers` (`ops.claim_reads`, over `claim_skip_answers_nothing` in `schema.claim_read`);
+`refuse_a_recheck_not_over_one_source` (`ops.claim_rechecks`); `refuse_not_one_source`, `refuse_criteria_of_a_read`,
+`refuse_a_rater_of_outputs`, `refuse_a_draft_of_a_read`, `refuse_a_preference_of_an_output` (`ops.label_queue`);
+`refuse_a_sweep_range`, `refuse_an_aspect_off_strata` (`analysis.analyst.analyses`); `refuse_a_read_no_slice_gives`
+(`analysis.analyst.facts`); `refuse_lines_the_arms_cannot_take` (`analysis.analyst.settle`). `update_campaign`,
+`create_campaign`, `measure_read` and `settle_cases` now apply their argument rules before reading the snapshot or the
+store, so a call breaking one and naming something unknown hears the rule first. Held by
+`tests/enforcement/test_eval_action_params_hold_their_argument_rules.py`: every action of the catalogue, and of
+`definition_drift_actions`, is called with its required parameters alone and with its example on a host that trips on
+first use, and fails when its handler refuses such a call as invalid before using the host.
+
+**Consumers:** nothing to change. A call that breaks one of these rules is refused before its handler runs, with the
+text it was refused with before. Not changed, each a single value the schema admits and the body refuses: a page
+cursor's form (`runs_list`, `campaigns_list`), bars_overridden's `<aspect>/<measure>` form (`campaign_record`), a
+second judge's rubric dimension names (`judge_second`), built_by's `module:callable` form (`campaign_export`),
+predicted_cost's shape (`scope_pivot`), and arm_ids' count and distinctness (`arms_compare`, `settle_cases`).
+
 ### search: content decoding refuses only what it cannot decode, and its failures stay typed
 
 **Fixed:** four ways the standalone transport's own content decoding (v0.98.0) turned a readable answer into a

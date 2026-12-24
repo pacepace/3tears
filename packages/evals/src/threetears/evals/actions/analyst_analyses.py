@@ -22,7 +22,7 @@ from __future__ import annotations
 
 from typing import Annotated, Literal, get_args
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from threetears.evals.actions.catalogue import Action, Caller
 from threetears.evals.actions.params import (
@@ -53,6 +53,9 @@ from threetears.evals.ops.analyst_analyses import (
     decision_sensitivity,
     measure_breakdown,
     options_dominance,
+    refuse_a_sweep_range,
+    refuse_an_aspect_off_strata,
+    refuse_lines_the_arms_cannot_take,
     settle_cases,
 )
 from threetears.evals.ops.host import OpsHost
@@ -123,6 +126,15 @@ class SensitivityParams(EvalBaseModel):
     limit: SizedLimit = None
     offset: Offset = 0
 
+    @model_validator(mode="after")
+    def _a_range_a_sweep_reads(self) -> SensitivityParams:
+        """Refuse a range no sweep of the parameter reads, as the sensitivity does.
+
+        :raises RefusedInput: ``range_low`` above ``range_high``, or either below zero for a margin or a floor.
+        """
+        refuse_a_sweep_range(self.parameter, self.range_low, self.range_high)
+        return self
+
 
 class BreakdownParams(EvalBaseModel):
     """``measure_breakdown``: the measure, the candidate, and how to slice."""
@@ -136,6 +148,15 @@ class BreakdownParams(EvalBaseModel):
     aspect_filter: AspectFilter = None
     limit: SizedLimit = None
     offset: Offset = 0
+
+    @model_validator(mode="after")
+    def _an_aspect_only_of_strata(self) -> BreakdownParams:
+        """Refuse an aspect named for slices no aspect holds, as the breakdown does.
+
+        :raises RefusedInput: ``aspect_filter`` with ``slice_by`` other than ``stratum``.
+        """
+        refuse_an_aspect_off_strata(self.slice_by, self.aspect_filter)
+        return self
 
 
 #: The arms a separation reads: one meaning for both actions that take them.
@@ -201,6 +222,18 @@ class SettleParams(EvalBaseModel):
     bars_as: BarsAsParam = "warnings"
     limit: SizedLimit = None
     offset: Offset = 0
+
+    @model_validator(mode="after")
+    def _lines_the_arms_take(self) -> SettleParams:
+        """Refuse lines a settle of the arms cannot read, as the settle does: two arms apart on a measure and against
+        no line, one arm against one line at most, a hypothetical line on a measure.
+
+        :raises RefusedInput: Naming which.
+        """
+        refuse_lines_the_arms_cannot_take(
+            self.arm_ids, self.measure_key, self.criterion_id, self.hypothetical_line, self.against
+        )
+        return self
 
 
 async def _arms_compare(host: OpsHost, caller: Caller, params: CompareParams) -> ArmsComparison:

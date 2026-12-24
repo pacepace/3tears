@@ -45,7 +45,7 @@ import time
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Literal, Protocol
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Protocol
 
 from pydantic import ValidationError
 
@@ -1352,6 +1352,44 @@ def results_estimate(run: EvalRun) -> int:
     return max(len(run.test_case_ids) * run.k_runs, persisted)
 
 
+class ExportCursor(NamedTuple):
+    """Where an export page starts, as its arguments name it, blanks read as not given."""
+
+    #: The runs named, or None for the scope.
+    requested: set[str] | None
+    #: The run the page starts after, or inside.
+    cursor: str | None
+    #: The case of that run the page starts after.
+    case_cursor: str | None
+
+
+def export_cursor(run_ids: Sequence[str] | None, after_run_id: str | None, after_case_id: str | None) -> ExportCursor:
+    """Where an export page starts, refusing a start no page of it has: :func:`export_results`'s rule over its
+    arguments, which ``scope_export``'s parameters hold too.
+
+    :raises ValidationFailedError: A case to start after with no run to start inside; or a run to start after that is
+        not one of the runs named.
+    """
+    requested = {rid.strip() for rid in run_ids if rid and rid.strip()} if run_ids else None
+    cursor = (after_run_id or "").strip() or None
+    case_cursor = (after_case_id or "").strip() or None
+    if case_cursor is not None and cursor is None:
+        raise ValidationFailedError(
+            "an export starts after a case only inside the run it is one of, and no run was named to start inside",
+            details={"after_case_id": case_cursor},
+            remedy="name the run with the case (export_after_run_id with export_after_case_id), as the page said",
+        )
+    if cursor is not None and requested is not None and cursor not in requested:
+        raise ValidationFailedError(
+            f"run {cursor!r} is not one of the runs this export names ({', '.join(sorted(requested))}), so no page of "
+            "it starts after it",
+            details={"after_run_id": cursor, "run_ids": sorted(requested)},
+            remedy="name the runs with the run (and case) their last page said to start after, or name the runs "
+            "alone to read their first page",
+        )
+    return ExportCursor(requested, cursor, case_cursor)
+
+
 def export_results(
     storage: LensStore,
     scope_id: str,
@@ -1441,23 +1479,7 @@ def export_results(
     except ExportError as e:
         raise ValidationFailedError(e.fault, remedy=e.remedy) from e
     status = _status_filter(status)
-    requested = {rid.strip() for rid in run_ids if rid and rid.strip()} if run_ids else None
-    cursor = (after_run_id or "").strip() or None
-    case_cursor = (after_case_id or "").strip() or None
-    if case_cursor is not None and cursor is None:
-        raise ValidationFailedError(
-            "an export starts after a case only inside the run it is one of, and no run was named to start inside",
-            details={"after_case_id": case_cursor},
-            remedy="name the run with the case (export_after_run_id with export_after_case_id), as the page said",
-        )
-    if cursor is not None and requested is not None and cursor not in requested:
-        raise ValidationFailedError(
-            f"run {cursor!r} is not one of the runs this export names ({', '.join(sorted(requested))}), so no page of "
-            "it starts after it",
-            details={"after_run_id": cursor, "run_ids": sorted(requested)},
-            remedy="name the runs with the run (and case) their last page said to start after, or name the runs "
-            "alone to read their first page",
-        )
+    requested, cursor, case_cursor = export_cursor(run_ids, after_run_id, after_case_id)
 
     all_runs, cohort, archived_run_ids = _corpus_and_cohort(list_runs, scope_id)
     if requested is not None:

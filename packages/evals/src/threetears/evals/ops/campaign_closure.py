@@ -947,8 +947,12 @@ def _page(
     return whole.model_copy(update={"documents": documents, "page": page})
 
 
-def _cursor(paged: bool, after_doc_type: str | None, after_document_id: str | None) -> None:
-    """Refuse a cursor a paged export would misread: half of one, one on a whole export, a type the engine lacks."""
+def refuse_an_unreadable_cursor(paged: bool, after_doc_type: str | None, after_document_id: str | None) -> None:
+    """Refuse a cursor a paged export would misread: half of one, one on a whole export, a type the engine lacks.
+    :func:`campaign_export`'s rule over its arguments, which ``campaign_export``'s parameters hold too.
+
+    :raises ValidationFailedError: Naming which.
+    """
     if after_doc_type is None and after_document_id is None:
         return
     if not paged:
@@ -1006,7 +1010,7 @@ def campaign_export(
     :raises UnreadableRecordError: A run or a result records a judge identity the package's reader refuses.
     """
     built = _checked_built_by(built_by)
-    _cursor(paged, after_doc_type, after_document_id)
+    refuse_an_unreadable_cursor(paged, after_doc_type, after_document_id)
     # Paged, the closure is walked for its keys and links, and only the page's documents are then read whole, so the
     # ceiling bounds a page; whole, every document is held at once, and the ceiling bounds the closure.
     closure = _Closure(host, scope_id, campaign_id, None if paged else max_bytes, walk=paged)

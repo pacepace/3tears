@@ -19,7 +19,7 @@ from typing import Annotated, Any, Literal, get_args
 
 from datetime import datetime
 
-from pydantic import AwareDatetime, Field, ValidationError
+from pydantic import AwareDatetime, Field, ValidationError, model_validator
 from pydantic.fields import FieldInfo
 
 from threetears.evals.kernel.remedies import FIND_JUDGE_CONFIG, SCHEMA_REMEDY
@@ -29,17 +29,27 @@ from threetears.evals.actions.blind_reads import blind_read_actions
 from threetears.evals.actions.label_queue import label_queue_actions
 from threetears.evals.actions.claim_reads import claim_read_actions
 from threetears.evals.actions.catalogue import Action, ActionCatalogue, Caller, ConformanceStage
-from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset
+from threetears.evals.actions.params import AnalysisId, CampaignId, Limit, Offset, refused_as_input
 from threetears.evals.actions.report_writing import campaign_report_writer
 from threetears.evals.kernel.analyst_gap import GapDigest
 from threetears.evals.kernel.list_pages import LIST_PAGE_SIZE
 from threetears.evals.ops.analyst import analyst_gaps_list
 from threetears.evals.schema import EvalRunStatus
-from threetears.evals.kernel import EvalStorage, ResultOutcome, ValidationFailedError
+from threetears.evals.kernel import EvalStorage, RefusedInput, ResultOutcome, ValidationFailedError
 from threetears.evals.schema.base import EvalBaseModel
 from threetears.evals.schema import KnownOutOfRunPurpose
 from threetears.evals.schema.reading_states import AttestableCoordinate
 from threetears.evals.ops.analysis import CAMPAIGN_DISPOSITION_ACTION, CAMPAIGN_NAME_CHARS, CAMPAIGN_RECORD_ACTION
+from threetears.evals.ops.analysis import (
+    refuse_a_baseline_not_named_once,
+    refuse_a_definition_of_no_aspect,
+    refuse_a_misnamed_decider,
+    refuse_an_unsayable_change,
+    refuse_sessions_on_a_page,
+)
+from threetears.evals.ops.campaign_closure import refuse_an_unreadable_cursor
+from threetears.evals.ops.lenses import refuse_an_export_start_no_page_has, refuse_launched_runs_without_an_estimate
+from threetears.evals.run.launch import refuse_a_case_set_beside_variations, refuse_monitoring_without_a_schedule
 from threetears.evals.ops import (
     EXPORT_PAGE_RESULTS,
     CampaignExport,
@@ -463,6 +473,22 @@ class RunLaunchParams(LaunchArguments):
     one description and the one bound, and cannot silently take its default on every launch an agent makes.
     """
 
+    @model_validator(mode="after")
+    def _a_launch_an_action_can_make(self) -> RunLaunchParams:
+        """Refuse what the launch refuses of its arguments alone: a case set beside cases to generate, and the
+        monitoring spend mode, which only a schedule's tick launches in (an action is no schedule's tick).
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_a_case_set_beside_variations(self.case_set, self.n_variations),
+            parameters=("case_set_name", "n_variations"),
+        )
+        refused_as_input(
+            lambda: refuse_monitoring_without_a_schedule(self.spend_mode, None), parameters=("spend_mode",)
+        )
+        return self
+
 
 class JobParams(EvalBaseModel):
     """``job_poll``."""
@@ -516,6 +542,37 @@ class SweepLaunchParams(SweepSettings):
         "siblings.",
     )
 
+    def arguments(self) -> SweepArguments:
+        """The operation's arguments, its arms read as the arms it launches.
+
+        :return: The sweep.
+        :raises ValidationError: An arm does not read as one, two arms are one condition or share a label, or a case
+            set is named without its version; never for parameters that validated, whose validator builds it.
+        """
+        return SweepArguments.model_validate(self.model_dump())
+
+    @model_validator(mode="after")
+    def _a_sweep_an_action_can_launch(self) -> SweepLaunchParams:
+        """Refuse what the sweep refuses of its arguments alone: arms its arguments do not read (one that is no arm,
+        two that are one condition or share a label), a case set without its version, and the monitoring spend mode,
+        which only a schedule's tick launches in (an action is no schedule's tick).
+
+        :raises RefusedInput: Naming which.
+        """
+        try:
+            self.arguments()
+        except ValidationError as invalid:
+            first = invalid.errors()[0]
+            raise RefusedInput(
+                f"invalid sweep: {first['msg']} ({first['loc']})",
+                remedy=SCHEMA_REMEDY,
+                parameters=(str(first["loc"][0]),) if first["loc"] else ("arms", "case_set_name", "case_set_version"),
+            ) from invalid
+        refused_as_input(
+            lambda: refuse_monitoring_without_a_schedule(self.spend_mode, None), parameters=("spend_mode",)
+        )
+        return self
+
 
 class CaseSetMintParams(CaseSetMint):
     """``case_set_mint`` — the operation's own arguments, declared once on :class:`~threetears.evals.ops.CaseSetMint`."""
@@ -563,6 +620,18 @@ class CampaignCreateParams(EvalBaseModel):
     )
     exploratory: Annotated[bool, CampaignDefinition.model_fields["exploratory"]] = False
 
+    @model_validator(mode="after")
+    def _an_aspect_is_named_or_adopted(self) -> CampaignCreateParams:
+        """Refuse a create that names no aspect and adopts none, as the create does.
+
+        :raises RefusedInput: ``aspects`` and ``aspects_from`` are both empty.
+        """
+        refused_as_input(
+            lambda: refuse_a_definition_of_no_aspect(self.aspects, self.aspects_from),
+            parameters=("aspects", "aspects_from"),
+        )
+        return self
+
 
 class CampaignUpdateParams(EvalBaseModel):
     """``campaign_update`` — the operation's own changes (:class:`~threetears.evals.ops.CampaignChanges`), each only when given."""
@@ -587,6 +656,31 @@ class CampaignUpdateParams(EvalBaseModel):
     campaign_arms: Annotated[list[dict[str, Any]] | None, CampaignChanges.model_fields["arms"]] = None
     exploratory: Annotated[bool, CampaignChanges.model_fields["exploratory"]] = False
     control_from_run_id: Annotated[str | None, CampaignChanges.model_fields["control_from_run_id"]] = None
+
+    def changes(self) -> CampaignChanges:
+        """The operation's changes: only what the caller sent, so an omitted field is left as stored and a null
+        ``control_from_run_id`` clears the control; ``campaign_arms`` as the operation's ``arms``, since a sweep's
+        ``arms`` on the tool are launch specs.
+
+        :return: The changes.
+        """
+        sent = self.model_dump(include=self.model_fields_set - {"campaign_id"})
+        if "campaign_arms" in sent:
+            sent["arms"] = sent.pop("campaign_arms")
+        return CampaignChanges.model_validate(sent)
+
+    @model_validator(mode="after")
+    def _a_change_is_given_once(self) -> CampaignUpdateParams:
+        """Refuse an update the operation refuses on its arguments alone: nothing to change, or two changes that
+        exclude each other (``short_names`` beside ``aspects``, ``arm_short_names`` beside ``campaign_arms``).
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_an_unsayable_change(self.changes()),
+            parameters=tuple(name for name in type(self).model_fields if name not in ("campaign_id", "exploratory")),
+        )
+        return self
 
 
 class CampaignRunsParams(EvalBaseModel):
@@ -624,6 +718,9 @@ DecisionModel = Annotated[
     str | None, Field(min_length=1, description="The model that decided, by id; a model's decision only.")
 ]
 
+#: The parameters that say who made a decision on a campaign, as both actions name them.
+_DECIDER_PARAMETERS = ("made_by", "person", "call_model", "on_behalf_of")
+
 #: Whom a model made a decision on a campaign for, as both actions name it.
 DecidedFor = Annotated[
     str | None, Field(min_length=1, description="Who the model decided for; a model's decision only.")
@@ -659,6 +756,21 @@ class CampaignRecordParams(EvalBaseModel):
     call_model: DecisionModel = None
     on_behalf_of: DecidedFor = None
 
+    @model_validator(mode="after")
+    def _the_decider_named_as_said(self) -> CampaignRecordParams:
+        """Refuse a call naming someone it does not say made it, as the operation does.
+
+        :raises RefusedInput: ``person`` exactly when ``made_by`` is not ``person``; ``call_model`` exactly when it is
+            not ``model``; or ``on_behalf_of`` on what no model made.
+        """
+        refused_as_input(
+            lambda: refuse_a_misnamed_decider(
+                self.made_by, self.person, self.call_model, self.on_behalf_of, what="call"
+            ),
+            parameters=_DECIDER_PARAMETERS,
+        )
+        return self
+
 
 class CampaignDispositionParams(EvalBaseModel):
     """``campaign_disposition``."""
@@ -690,6 +802,21 @@ class CampaignDispositionParams(EvalBaseModel):
     person: Annotated[str | None, Field(min_length=1, description=PERSON_DESCRIPTION)] = None
     call_model: DecisionModel = None
     on_behalf_of: DecidedFor = None
+
+    @model_validator(mode="after")
+    def _the_decider_named_as_said(self) -> CampaignDispositionParams:
+        """Refuse a disposition naming someone it does not say made it, as the operation does.
+
+        :raises RefusedInput: ``person`` exactly when ``made_by`` is not ``person``; ``call_model`` exactly when it is
+            not ``model``; or ``on_behalf_of`` on what no model made.
+        """
+        refused_as_input(
+            lambda: refuse_a_misnamed_decider(
+                self.made_by, self.person, self.call_model, self.on_behalf_of, what="disposition"
+            ),
+            parameters=_DECIDER_PARAMETERS,
+        )
+        return self
 
 
 class JudgeConfigsListParams(EvalBaseModel):
@@ -723,8 +850,20 @@ class BarsProposeParams(EvalBaseModel):
         default=None,
         min_length=1,
         description="A schedule whose latest window of completed runs is the baseline, by its name; or name "
-        "campaign_id instead.",
+        "campaign_id instead. Name exactly one of the two.",
     )
+
+    @model_validator(mode="after")
+    def _one_baseline(self) -> BarsProposeParams:
+        """Refuse a proposal naming neither baseline, or both, as the operation does.
+
+        :raises RefusedInput: Neither or both of ``campaign_id`` and ``schedule``.
+        """
+        refused_as_input(
+            lambda: refuse_a_baseline_not_named_once(self.campaign_id, self.schedule),
+            parameters=("campaign_id", "schedule"),
+        )
+        return self
 
 
 class AnalysisArchiveParams(EvalBaseModel):
@@ -765,6 +904,18 @@ class ReportReadParams(EvalBaseModel):
             "every session that wrote it, by name. Refused with markdown or html, which never hold a transcript."
         ),
     )
+
+    @model_validator(mode="after")
+    def _sessions_only_in_json(self) -> ReportReadParams:
+        """Refuse transcripts asked of a page, as the operation does.
+
+        :raises RefusedInput: ``include_sessions`` with a format other than ``json``.
+        """
+        refused_as_input(
+            lambda: refuse_sessions_on_a_page(self.format, self.include_sessions),
+            parameters=("include_sessions", "format"),
+        )
+        return self
 
 
 class AnalystGapsListParams(EvalBaseModel):
@@ -859,31 +1010,40 @@ class WriterCaseMintParams(EvalBaseModel):
         default=_SPLIT["held_out_fraction"].default, gt=0, lt=1, description=_SPLIT["held_out_fraction"].description
     )
 
-    def mint(self) -> WriterCaseMint:
-        """The operation's arguments, refused as the operation refuses them (one source; two set names).
+    @model_validator(mode="after")
+    def _a_mint_the_operation_takes(self) -> WriterCaseMintParams:
+        """Refuse what the operation's arguments refuse: no source or several, or one name for both sets.
 
-        :return: The mint.
-        :raises ValidationFailedError: No source or several are named, or one name is given for both sets.
+        :raises RefusedInput: Naming which.
         """
         try:
-            return WriterCaseMint(
-                template_id=self.template_id,
-                campaign_id=self.campaign_id,
-                analysis_id=self.analysis_id,
-                snapshot_id=self.snapshot_id,
-                withhold=self.withhold,
-                skill=self.skill,
-                group=self.group,
-                stratum=self.stratum,
-                split=WriterSplit(
-                    dev=self.dev_set, held_out=self.held_out_set, held_out_fraction=self.held_out_fraction
-                ),
-            )
+            self.mint()
         except ValidationError as invalid:
-            raise ValidationFailedError(
+            raise RefusedInput(
                 "; ".join(str(error["msg"]).removeprefix("Value error, ") for error in invalid.errors()),
                 remedy="name exactly one of campaign_id, analysis_id and snapshot_id, and two different set names",
+                parameters=("campaign_id", "analysis_id", "snapshot_id", "dev_set", "held_out_set"),
             ) from invalid
+        return self
+
+    def mint(self) -> WriterCaseMint:
+        """The operation's arguments.
+
+        :return: The mint.
+        :raises ValidationError: No source or several are named, or one name is given for both sets; never for
+            parameters that validated, whose validator builds it.
+        """
+        return WriterCaseMint(
+            template_id=self.template_id,
+            campaign_id=self.campaign_id,
+            analysis_id=self.analysis_id,
+            snapshot_id=self.snapshot_id,
+            withhold=self.withhold,
+            skill=self.skill,
+            group=self.group,
+            stratum=self.stratum,
+            split=WriterSplit(dev=self.dev_set, held_out=self.held_out_set, held_out_fraction=self.held_out_fraction),
+        )
 
 
 class WriterCaseArchiveParams(EvalBaseModel):
@@ -935,6 +1095,18 @@ class ScopePivotParams(EvalBaseModel):
         ),
     ] = None
 
+    @model_validator(mode="after")
+    def _launched_runs_beside_their_estimate(self) -> ScopePivotParams:
+        """Refuse launched runs named with no estimate to set them against, as the operation does.
+
+        :raises RefusedInput: ``launched_run_ids`` names runs without ``predicted_cost``.
+        """
+        refused_as_input(
+            lambda: refuse_launched_runs_without_an_estimate(self.predicted_cost, self.launched_run_ids),
+            parameters=("launched_run_ids", "predicted_cost"),
+        )
+        return self
+
 
 class RunsCompareParams(EvalBaseModel):
     """``runs_compare``."""
@@ -985,6 +1157,21 @@ class ScopeExportParams(EvalBaseModel):
     export_after_run_id: ExportAfterRunId = None
     export_after_case_id: ExportAfterCaseId = None
 
+    @model_validator(mode="after")
+    def _a_start_a_page_has(self) -> ScopeExportParams:
+        """Refuse a page start no page of the export has, as the operation does.
+
+        :raises RefusedInput: ``export_after_case_id`` without ``export_after_run_id``; or ``export_after_run_id``
+            outside ``export_run_ids``.
+        """
+        refused_as_input(
+            lambda: refuse_an_export_start_no_page_has(
+                self.export_run_ids, self.export_after_run_id, self.export_after_case_id
+            ),
+            parameters=("export_after_case_id", "export_after_run_id", "export_run_ids"),
+        )
+        return self
+
 
 class CampaignExportParams(EvalBaseModel):
     """``campaign_export``."""
@@ -1010,6 +1197,19 @@ class CampaignExportParams(EvalBaseModel):
             description="The previous page's next_after_document_id, named with export_after_doc_type.",
         ),
     ] = None
+
+    @model_validator(mode="after")
+    def _a_whole_cursor(self) -> CampaignExportParams:
+        """Refuse a cursor the paged export would misread (half of one, or a type the engine stores none of), as the
+        operation does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_an_unreadable_cursor(True, self.export_after_doc_type, self.export_after_document_id),
+            parameters=("export_after_doc_type", "export_after_document_id"),
+        )
+        return self
 
 
 class LaunchEstimateParams(RunLaunchParams):
@@ -1135,6 +1335,13 @@ class RunRemeasureParams(EvalBaseModel):
     ] = False
 
 
+#: The parameter each attestable coordinate is stated in: one entry per value of AttestableCoordinate.
+_ATTESTED_IN: dict[AttestableCoordinate, str] = {
+    "measure_definition": "measure_definitions",
+    "served_model": "served_model",
+}
+
+
 class RunsAttestParams(EvalBaseModel):
     """``runs_attest``."""
 
@@ -1166,6 +1373,31 @@ class RunsAttestParams(EvalBaseModel):
     attestation_note: Annotated[
         str | None, Field(description="Why the host knows what it states of the runs, in its own words.")
     ] = None
+
+    @model_validator(mode="after")
+    def _the_coordinate_stated_in_its_own_parameter(self) -> RunsAttestParams:
+        """Refuse a statement of one coordinate in another's parameter, and one of the served model that names none.
+
+        :raises RefusedInput: ``measure_definitions`` beside ``served_model``'s coordinate, or ``served_model``
+            beside ``measure_definition``'s; or the ``served_model`` coordinate without ``served_model``.
+        """
+        if misplaced := sorted(
+            name
+            for coordinate, name in _ATTESTED_IN.items()
+            if coordinate != self.coordinate and getattr(self, name) is not None
+        ):
+            raise RefusedInput(
+                f"{', '.join(misplaced)} states another coordinate than {self.coordinate}",
+                remedy=f"pass {_ATTESTED_IN[self.coordinate]} alone, or attest the other coordinate in a call of its own",
+                parameters=(*misplaced, "coordinate"),
+            )
+        if self.coordinate == "served_model" and self.served_model is None:
+            raise RefusedInput(
+                "a statement of the served model names the model",
+                remedy="pass served_model",
+                parameters=("served_model",),
+            )
+        return self
 
 
 SecondJudgeModel = Annotated[
@@ -1386,13 +1618,7 @@ async def _run_label(host: OpsHost, caller: Caller, params: RunLabelParams) -> R
 
 
 async def _sweep_launch(host: OpsHost, caller: Caller, params: SweepLaunchParams) -> JobsStarted:
-    try:
-        arguments = SweepArguments.model_validate(params.model_dump())
-    except ValidationError as e:
-        raise ValidationFailedError(
-            f"invalid sweep: {e.errors()[0]['msg']} ({e.errors()[0]['loc']})", remedy=SCHEMA_REMEDY
-        ) from e
-    return await sweep_launch(host, arguments, caller.scope_id, created_by=caller.identity)
+    return await sweep_launch(host, params.arguments(), caller.scope_id, created_by=caller.identity)
 
 
 async def _case_set_mint(host: OpsHost, caller: Caller, params: CaseSetMintParams) -> CaseSetLine:
@@ -1445,16 +1671,12 @@ async def _campaign_update(host: OpsHost, caller: Caller, params: CampaignUpdate
     eval_host = host.eval_host
     # Only what the caller sent: an omitted declared_design leaves the declaration alone, a null one withdraws it.
     # `campaign_arms` on the tool, as campaign_create's, since a sweep's `arms` are launch specs.
-    sent = params.model_dump(include=params.model_fields_set - {"campaign_id"})
-    if "campaign_arms" in sent:
-        sent["arms"] = sent.pop("campaign_arms")
-    changes = CampaignChanges.model_validate(sent)
     return await run_blocking(
         eval_host.blocking_executor,
         campaign_update,
         eval_host,
         params.campaign_id,
-        changes,
+        params.changes(),
         caller.scope_id,
         updated_by=caller.identity,
     )
@@ -1953,23 +2175,8 @@ async def _run_remeasure(host: OpsHost, caller: Caller, params: RunRemeasurePara
 
 async def _runs_attest(host: OpsHost, caller: Caller, params: RunsAttestParams) -> Attested:
     eval_host = host.eval_host
-    # The parameter each attestable coordinate is stated in: one entry per value of AttestableCoordinate.
-    stated_for: dict[AttestableCoordinate, str] = {
-        "measure_definition": "measure_definitions",
-        "served_model": "served_model",
-    }
-    if misplaced := sorted(
-        name
-        for coordinate, name in stated_for.items()
-        if coordinate != params.coordinate and getattr(params, name) is not None
-    ):
-        raise ValidationFailedError(
-            f"{', '.join(misplaced)} states another coordinate than {params.coordinate}",
-            remedy=f"pass {stated_for[params.coordinate]} alone, or attest the other coordinate in a call of its own",
-        )
     if params.coordinate == "served_model":
-        if params.served_model is None:
-            raise ValidationFailedError("a statement of the served model names the model", remedy="pass served_model")
+        assert params.served_model is not None  # RunsAttestParams: the served model's statement names the model
         return await attest_served_model(
             eval_host,
             params.run_ids,

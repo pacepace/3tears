@@ -352,6 +352,23 @@ class _AddressedArm(NamedTuple):
     identity_version: int
 
 
+def refuse_a_campaign_of_no_aspect(*, named: bool, adopted: bool) -> None:
+    """Refuse a create that names no aspect and adopts none: :func:`create_campaign`'s rule, read first over its
+    arguments (which ``campaign_create``'s parameters hold too) and again over what the sources it names hold.
+
+    :param named: Whether the create names an aspect of its own.
+    :param adopted: Whether it adopts one (names a source, or a source holds one).
+    :raises ValidationFailedError: Neither.
+    """
+    if not named and not adopted:
+        raise ValidationFailedError(
+            "a campaign measures its question on at least one aspect, and this create names none and adopts none",
+            remedy=(
+                "name one in aspects ({label?, template_id?, margin, design?, run_ids}) or adopt one with aspects_from"
+            ),
+        )
+
+
 def create_campaign(
     storage: CampaignStore,
     definition: dict[str, Any],
@@ -433,6 +450,7 @@ def create_campaign(
     :raises StorageError: The campaign failed to persist.
     """
     reject_unknown_authoring_fields("create_campaign", definition, CampaignAuthoring, CAMPAIGN_SERVER_FIELDS)
+    refuse_a_campaign_of_no_aspect(named=bool(definition.get("aspects")), adopted=bool(aspects_from))
     try:
         authored = CampaignAuthoring.model_validate(
             {key: value for key, value in definition.items() if key not in CAMPAIGN_SERVER_FIELDS}
@@ -453,13 +471,7 @@ def create_campaign(
         _declared_aspect(storage, scope_id, aspect, label=label, at=now)
         for label, aspect in _labelled(authored.aspects, authored.behavior)
     ]
-    if not adopted and not own:
-        raise ValidationFailedError(
-            "a campaign measures its question on at least one aspect, and this create names none and adopts none",
-            remedy=(
-                "name one in aspects ({label?, template_id?, margin, design?, run_ids}) or adopt one with aspects_from"
-            ),
-        )
+    refuse_a_campaign_of_no_aspect(named=bool(own), adopted=bool(adopted))
     _refuse_collisions(sources, own)
     # Every write stores each declared axis named: an adopted aspect stored before its host named a lever is named here.
     aspects = _named_axes([*adopted, *own], profile)
@@ -1182,6 +1194,48 @@ def declarable_axes(profile: HostProfile) -> DeclarableAxes:
     )
 
 
+def refuse_an_update_said_wrong(
+    updates: Mapping[str, Any], *, control_from_run_id: str | None, clear_control: bool
+) -> None:
+    """Refuse an update its arguments alone show cannot be made: :func:`update_campaign`'s rule over them, which
+    ``campaign_update``'s parameters hold too.
+
+    :param updates: The fields the update writes, as :func:`update_campaign` takes them.
+    :param control_from_run_id: The run it names the control from, or None.
+    :param clear_control: Whether it clears the control.
+    :raises ValidationFailedError: Nothing to change; a field that is not updatable; a control named beside
+        ``clear_control``; ``short_names`` beside ``aspects``; or ``arms`` beside ``arm_short_names``.
+    """
+    if not updates and control_from_run_id is None and not clear_control:
+        raise ValidationFailedError(
+            "the campaign update names nothing to change",
+            remedy=f"name at least one of {', '.join(_CAMPAIGN_UPDATABLE_FIELDS)}, or the control (control_from_run_id)",
+        )
+    if unknown := sorted(set(updates) - set(_CAMPAIGN_UPDATABLE_FIELDS)):
+        raise ValidationFailedError(
+            f"campaign fields not updatable here: {', '.join(unknown)}",
+            remedy=(
+                f"update only {', '.join(_CAMPAIGN_UPDATABLE_FIELDS)}, and name the control with control_from_run_id; "
+                "runs join and leave a campaign through campaign_runs_add and campaign_runs_remove"
+            ),
+        )
+    if control_from_run_id is not None and clear_control:
+        raise ValidationFailedError(
+            "the update both names a control run and clears the control",
+            remedy="send one: control_from_run_id to name the control, or clear_control alone to clear it",
+        )
+    if "short_names" in updates and "aspects" in updates:
+        raise ValidationFailedError(
+            "the update both declares the aspects and names them (short_names)",
+            remedy="give each declared aspect its short_name in aspects, and leave short_names out",
+        )
+    if "arms" in updates and "arm_short_names" in updates:
+        raise ValidationFailedError(
+            "the update both names the arms and names them short (arm_short_names)",
+            remedy="give each arm its short_name in arms, and leave arm_short_names out",
+        )
+
+
 @serialized_campaign_write
 def update_campaign(
     storage: CampaignStore,
@@ -1252,25 +1306,8 @@ def update_campaign(
         map disagrees with its own registry.
     :raises StorageError: The updated campaign failed to persist.
     """
+    refuse_an_update_said_wrong(updates, control_from_run_id=control_from_run_id, clear_control=clear_control)
     names_control = control_from_run_id is not None or clear_control
-    if not updates and not names_control:
-        raise ValidationFailedError(
-            "the campaign update names nothing to change",
-            remedy=f"name at least one of {', '.join(_CAMPAIGN_UPDATABLE_FIELDS)}, or the control (control_from_run_id)",
-        )
-    if unknown := sorted(set(updates) - set(_CAMPAIGN_UPDATABLE_FIELDS)):
-        raise ValidationFailedError(
-            f"campaign fields not updatable here: {', '.join(unknown)}",
-            remedy=(
-                f"update only {', '.join(_CAMPAIGN_UPDATABLE_FIELDS)}, and name the control with control_from_run_id; "
-                "runs join and leave a campaign through campaign_runs_add and campaign_runs_remove"
-            ),
-        )
-    if control_from_run_id is not None and clear_control:
-        raise ValidationFailedError(
-            "the update both names a control run and clears the control",
-            remedy="send one: control_from_run_id to name the control, or clear_control alone to clear it",
-        )
 
     campaign = get_campaign(storage, campaign_id, scope_id)
     writes = _DECLARATION_FIELDS & set(updates)
@@ -1307,11 +1344,6 @@ def update_campaign(
     except (ValidationError, TypeError) as e:
         raise ValidationFailedError(f"invalid campaign update: {e}", remedy=SCHEMA_REMEDY) from e
     if "short_names" in updates:
-        if "aspects" in updates:
-            raise ValidationFailedError(
-                "the update both declares the aspects and names them (short_names)",
-                remedy="give each declared aspect its short_name in aspects, and leave short_names out",
-            )
         aspects = _named(aspects, updates["short_names"])
         changes["aspects"] = aspects
     arm_names = updates.get("arm_short_names")
@@ -1331,11 +1363,6 @@ def update_campaign(
                     "name its control with control_from_run_id, and give its arms short names with arm_short_names; "
                     "or create a campaign that adopts these aspects (aspects_from) and names the arms"
                 ),
-            )
-        if "arm_short_names" in updates:
-            raise ValidationFailedError(
-                "the update both names the arms and names them short (arm_short_names)",
-                remedy="give each arm its short_name in arms, and leave arm_short_names out",
             )
     arms = list(campaign.arms)
     if not declared and not campaign.exploratory and not exploratory:
