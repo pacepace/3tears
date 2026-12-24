@@ -7,6 +7,13 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-24 (what decides a campaign when nobody says).** Asked "When nobody says what decides a campaign, should it be
+each test's pass rate, plus cost, speed or reliability if the question asks about them?", with yes recommended because
+every further reading makes each one harder to call, the owner: "yes". So a campaign that declares nothing is decided by
+each aspect's pass rate, and by the readings on cost, speed or reliability when its question names them; every other
+measure shows its numbers with no word for better or worse. This is question 1 of
+`build-plan-evals-more-than-luck.md`; Chunk 01 rests on it.
+
 **2026-12-24 (a chart's colours are safe for a colour-blind reader).** Shown the round B report pages redrawn before the
 truth wave merges, the owner, with a picture of a two-arm cost chart on the dark theme: "The pages you sent look great,
 except color choices on graphs which I think are not colorblind safe". So the pages stand as drawn and the arm colours
