@@ -943,8 +943,8 @@ alone ([confidence](concepts.md#confidence)). `high` means nothing is open;
 beside the lead, and does not lower the form by itself.
 
 **Cost is stated with where it came from.** The options table gives each arm's cost per run, or per 1,000 runs where any arm's is
-too small for cents, by one rule down the column (each cost to two significant figures; a third where the month beside it
-needs one), with the price source, the provider that served it and the share of
+too small for cents, to the cent under $100 and in whole dollars from it, with the
+price source, the provider that served it and the share of
 calls priced. A partly unpriced arm says how many calls were priced, and never shows a smaller total. Prices are the
 host's ([who sets the prices](cost-and-budgets.md#who-sets-the-prices)). Monthly figures appear only where the
 campaign states a volume (`volume_per_month`, on `campaign_create` or `campaign_update`: an estimate is enough). It is a

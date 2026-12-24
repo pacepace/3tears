@@ -35,7 +35,7 @@ from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.report.words import stratum_name, stratum_names
 from threetears.evals.analysis.style import ArmName, arm_display_name, arm_name, humanize, page_date
 from threetears.evals.kernel.campaign import ReadingKind, VariantIndexEntry
-from threetears.evals.kernel.numbers import ABSENT, MoneyForm
+from threetears.evals.kernel.numbers import ABSENT
 from threetears.evals.kernel.surface import DecisionSurface
 
 
@@ -288,15 +288,14 @@ def _interval_on_delta(
     forms: PageForms,
     level: float | None = None,
     *,
-    form: MoneyForm | None = None,
     places: ContrastPlaces | None = None,
     said_level: str | None = None,
     measure: str,
     kind: str,
 ) -> str | None:
     """An interval on a delta, on the measure's ruler in the unit a change is stated in
-    (:meth:`~threetears.evals.analysis.report.forms.PageForms.ruled_change_interval`): money's ends in the form its
-    change reads in (``form``); any other unit's at its reading's one precision for changes (``places``), both ends
+    (:meth:`~threetears.evals.analysis.report.forms.PageForms.ruled_change_interval`): money's ends each
+    with its ``$``; any other unit's at its reading's one precision for changes (``places``), both ends
     alike (``[-6.9, 11.0] pts``), and never past what a change can be (a score's from -4 to 4 on a 1–5 scale).
 
     The level it holds at is said once, in the table's header, so a cell carries it only where a caller asks — a
@@ -304,9 +303,7 @@ def _interval_on_delta(
     """
     if interval is None:
         return None
-    text = forms.ruled_change_interval(
-        ruler, interval[0], interval[1], form=form, places=places, measure=measure, kind=kind
-    ).text
+    text = forms.ruled_change_interval(ruler, interval[0], interval[1], places=places, measure=measure, kind=kind).text
     if said_level is not None:
         return f"{text} at {said_level}"
     return text if level is None else f"{text} at {_level_text(level, forms)}"

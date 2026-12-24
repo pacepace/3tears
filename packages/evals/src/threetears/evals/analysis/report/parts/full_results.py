@@ -156,16 +156,11 @@ def _table(
     rows: Sequence[Mapping[str, TableCell | ColumnMoney]],
     order: str,
     forms: PageForms,
-    *,
-    by_row: Sequence[str | None] | None = None,
-    reconciles: Collection[str] = (),
 ) -> TableBlock:
-    """A Full results table, each figure type's money in one form chosen from its own values (#993): a column's, or,
-    where ``by_row`` names each row's measure (a slice table, each row one measure across the arms), every row's on
-    that measure, across the table. Every column's head or row names the count its money is drawn per, so it never
-    carries the per-1,000 mark beside it. Every other figure prints its measure's decided text, which no column
-    respells; the page's forms record what each rate's cell prints, and hold the money column rule."""
-    money = forms.money_columns(rows, by_row=by_row, reconciles=reconciles)
+    """A Full results table, its money written by the page's forms. Every column's head or row names the count its money
+    is drawn per, so no amount carries a mark. Every other figure prints its measure's decided text, which no column
+    respells; the page's forms record what each rate's and money cell prints."""
+    money = forms.money_columns(rows)
     laid = forms.as_printed(money, bare=bare_columns(list(columns)), keep=(_LEVEL, "luck"))
     return TableBlock(
         section=WRITER_SECTION,
@@ -495,7 +490,6 @@ def _arms_by_measure(report_input: ReportInput, look: PageLook, forms: PageForms
         rows,
         "in the campaign's arm order",
         forms,
-        reconciles=_beside_a_month(report_input),
     )
     lead = {None, *(aspect.id for aspect in (_measured_aspects(report_input) or report_input.aspects)[:1])}
     return [_with_luck(table, report_input, [(lead, arm) for arm in arms])]
@@ -536,7 +530,6 @@ def _arms_by_aspect_and_measure(
         [cost for held_costs in costs.values() for cost in held_costs.values()],
         per=1000,
         start=1000,
-        reconciles=report_input.meta.volume_per_month is not None,
     )
     costed = not any(forms.measure(key).reads_as == "money" for key in measures) and any(
         arm in costs[aspect.id] for aspect, arm in places
@@ -601,19 +594,9 @@ def _arms_by_aspect_and_measure(
             )
         rows.append(cells)
     table = _table(
-        "arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms, reconciles=_beside_a_month(report_input)
+        "arms_by_measure", columns, rows, ASPECTS_TABLE_ORDER, forms
     )
     return [_with_luck(table, report_input, [({aspect.id}, arm) for aspect, arm in places])]
-
-
-def _beside_a_month(report_input: ReportInput) -> frozenset[str]:
-    """The columns holding the page's cost per 1,000 (its own, and the measure it is read from) where a monthly volume
-    is declared, so each cost reads as the month printed from it does (``reconciles``,
-    :class:`~threetears.evals.kernel.numbers.MoneyForm`); none without a volume."""
-    if report_input.meta.volume_per_month is None:
-        return frozenset()
-    source = cost_basis(report_input).source
-    return frozenset({"cost_per_1k", f"measure:{source}"})
 
 
 # --- the corrected comparisons ---------------------------------------------------------------------------------------
@@ -817,7 +800,6 @@ def _slices_table(
     ]
     arms = [column.key.removeprefix("arm:") for column in columns if column.key.startswith("arm:")]
     rows = []
-    kinds: list[str | None] = []
     for label, cases, per_arm in slices:
         for key in measures:
             if not any(key in per_arm.get(arm, {}) for arm in arms):
@@ -829,9 +811,8 @@ def _slices_table(
             for arm in arms:
                 cells[f"arm:{arm}"] = _stated(report_input, forms, key, per_arm.get(arm, {}).get(key), kind=kind)
             rows.append(cells)
-            kinds.append(key)
     order = "in the input's order, each slice's measures in the order it holds them"
-    return _table(name, columns, rows, order, forms, by_row=kinds)
+    return _table(name, columns, rows, order, forms)
 
 
 def _strata(report_input: ReportInput, look: PageLook, forms: PageForms) -> list[TableBlock]:

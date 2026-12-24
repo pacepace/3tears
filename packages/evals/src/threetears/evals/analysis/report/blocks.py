@@ -1141,26 +1141,23 @@ class ChartBlock(_Block):
         ]
         return BarsChart(rows=rows, domain=(0, 100), fmt="pct", legend=legend)
 
-    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str, int | None]:
+    def _cost_drawn(self) -> tuple[Callable[[float], str], float, str]:
         """How a cost/quality chart draws its costs: the speller of one cost as stored, the scale it is drawn at, and
         the words of the count it is drawn per. Money is on the one owner's ruler over every point's cost and its
         interval's ends (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or
-        per 1,000,000 where a cost is under a cent per 1,000, every amount in the chart's one form; any other unit per
-        1,000 replies by the number rule. The last is money's decimals, which the axis's ticks are written to; None for
-        any other unit."""
+        per 1,000,000 where a cost is under a cent per 1,000; any other unit per 1,000 replies by the number rule."""
         if not is_money(self.unit):
             return (
                 lambda amount: with_unit(amount * _REPLIES_PER_COST_UNIT, self.unit),
                 _REPLIES_PER_COST_UNIT,
                 per_count(REPLIES),
-                None,
             )
         ruler = money_ruler(
             (amount for point in self.points for amount in (point.cost, point.cost_low, point.cost_high)),
             per=1,
             start=_REPLIES_PER_COST_UNIT,
         )
-        return ruler.spell, ruler.scale, ruler.words(REPLIES), ruler.form.decimals
+        return ruler.spell, ruler.scale, ruler.words(REPLIES)
 
     def _cost_quality_scatter(self) -> ScatterChart:
         """A cost/quality chart as the kit's scatter: each arm a point in its colour and mark at its cost per 1,000
@@ -1169,11 +1166,11 @@ class ChartBlock(_Block):
         little below the lowest interval end to a little above the highest, the cost never below zero and the pass
         rate within 0 to 100%, so arms that sit close are drawn apart and their intervals show whether they overlap
         (the review's P46); a scatter reads positions, never lengths from a baseline. Cost is drawn per 1,000 replies,
-        since a reply's own cost is a fraction of a cent an axis cannot print, its ticks in the chart's one money form.
+        since a reply's own cost is a fraction of a cent an axis cannot print.
         No frontier is drawn, since none is tested. Money's ruler is the one owner's over every point's cost and
         interval (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per
-        1,000,000 where a cost is under a cent per 1,000, each tip's cost and its interval in the chart's one form."""
-        cost, scale, per, decimals = self._cost_drawn()
+        1,000,000 where a cost is under a cent per 1,000."""
+        cost, scale, per = self._cost_drawn()
         x_domain = _data_domain(
             [end * scale for point in self.points for end in (point.cost_low, point.cost_high, point.cost)], floor=0.0
         )
@@ -1230,7 +1227,7 @@ class ChartBlock(_Block):
             points=points,
             x_domain=x_domain,
             y_domain=y_domain,
-            x_fmt=f"usd:{decimals}" if decimals is not None else cost_axis_format(x_domain[1], money=False),
+            x_fmt="usd" if is_money(self.unit) else cost_axis_format(x_domain[1]),
             y_fmt="pct",
             x_title=f"Cost {per}{unit}",
             y_title=self.rate_heading or "Pass rate",
@@ -1268,7 +1265,7 @@ class ChartBlock(_Block):
             # other unit is named once in the head.
             money = is_money(self.unit)
             cost = f" ({self.unit})" if self.unit and not money else ""
-            spelled, scale, per, _ = self._cost_drawn()
+            spelled, scale, per = self._cost_drawn()
 
             def said(amount: float) -> str:
                 return spelled(amount) if money else number_in(amount * scale, self.unit)

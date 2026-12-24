@@ -134,7 +134,7 @@ async def _create(evals: MountedTool, fixture: OpsFixture, **more: Any) -> str:
         host=fixture.host,
         caller=CALLER,
     )
-    assert not created.is_error, created.text
+    assert not created.is_error and created.structured is not None, created.text
     return str(created.structured["id"])
 
 

@@ -622,12 +622,7 @@ def cost_ruler(report_input: ReportInput) -> MoneyRuler:
     :param report_input: The report input.
     :return: The ruler.
     """
-    return money_ruler(
-        costs_per_thousand(report_input).values(),
-        per=1000,
-        start=1000,
-        reconciles=report_input.meta.volume_per_month is not None,
-    )
+    return money_ruler(costs_per_thousand(report_input).values(), per=1000, start=1000)
 
 
 def criterion_ruler(report_input: ReportInput, criterion: Criterion, line: Figure) -> tuple[MoneyRuler, int]:
@@ -890,8 +885,8 @@ def _board_figure(row: ScoreboardRow, statistic: str, path: str) -> Figure:
         return _number(path, sum(getattr(row, statistic).values()), f"trials {statistic}", "count")
     if statistic.endswith("_usd"):
         read = replace(_number(path, getattr(row, statistic), f"the {statistic}", "usd"), per=REPLIES)
-        # A run's test cost counts nothing: a total, read to cents whatever its size.
-        return replace(read, total=True) if statistic == "test_cost_usd" else read
+        # A run's test cost counts nothing: a total.
+        return read
     return _number(path, getattr(row, statistic), f"trials {statistic}", "count")
 
 

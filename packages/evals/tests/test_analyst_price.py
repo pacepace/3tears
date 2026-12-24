@@ -39,7 +39,6 @@ from packages.evals.tests.analyst_support import (
     fixture_snapshots,
 )
 from packages.evals.tests.fixtures.report_inputs.misfits import MISFITS, reference_data
-from packages.evals.tests.figure_support import figure_number
 from packages.evals.tests.off_loop import off_loop
 from packages.evals.tests.ops_support import CALLER, TOYHOST_SCOPE, OpsFixture, ops_fixture
 from threetears.evals.actions import Action, MountedTool, analyst_tools, eval_catalogue
@@ -55,7 +54,7 @@ from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.keys.luck import cost_contrast
-from threetears.evals.kernel.numbers import money_form
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.analysis.report.cost_unit import REPLIES, per_count, per_noun
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.figure_keys import (
@@ -163,9 +162,7 @@ def test_r4s_switch_to_the_cheaper_option_reads_its_saving_per_point_lost_a_mont
     expected = _r4_expected(cheaper, dearer)
     key = f"price.{cheaper}.{dearer}.persona"
     assert expected["monthly_cost_gap"] >= 1000, "the control: a saving a month of a thousand dollars or more"
-    # The gap reads in the form of the monthly costs it compares (#993): every one is $10 or more, so whole dollars.
-    months = [figure_number(resolve(f"cost_per_month.{arm.id}", held)) for arm in held.arms]
-    assert render(f"{{{key}.monthly_cost_gap}}", {}, forms=PageForms.of(held)) == money_form(months).spell(
+    assert render(f"{{{key}.monthly_cost_gap}}", {}, forms=PageForms.of(held)) == spell_dollars(
         expected["monthly_cost_gap"], signed=True
     )
     assert _value(f"{key}.monthly_per_point", held) == pytest.approx(expected["monthly_per_point"])
@@ -973,10 +970,9 @@ def _monthly_steps(held: ReportInput) -> Iterator[tuple[str, list[Price]]]:
             yield key, steps
 
 
-def test_a_prices_tables_money_reads_with_its_thousands_grouped_and_a_months_to_cents() -> None:
-    """A step's price a month reads in its prices' one form (#993): each to two significant figures and cents at
-    least, a total of $10 or more to cents too (``$1,239.34``, never ``$1,239``: owner ruling, 2026-11-07). No dollar
-    amount prints four digits ungrouped, in the table or in the bars' values."""
+def test_a_prices_tables_money_reads_by_the_one_rule_with_its_thousands_grouped() -> None:
+    """A step's price a month reads in whole dollars from $100 (``$1,239``) and to the cent under it. No dollar amount
+    prints four digits ungrouped, in the table or in the bars' values."""
     large_seen = small_seen = False
     for name, held in fixture_inputs().items():
         for key, steps in _monthly_steps(held):
@@ -989,13 +985,7 @@ def test_a_prices_tables_money_reads_with_its_thousands_grouped_and_a_months_to_
                 for row in block.rows:
                     assert not any(re.search(r"\$\d{4}", cell) for cell in row.cells), (name, key, row.cells)
             cells = [row.cells[1] for row in table.rows]
-            form = money_form(values)
-            assert cells == [form.spell(value) for value in values], (name, key, cells)
-            for cell, value in zip(cells, values, strict=True):
-                places = len(cell.partition(".")[2])
-                assert places >= 2, (name, key, cell)
-                number = float(cell.lstrip("+-").removeprefix("$").replace(",", ""))
-                assert abs(number - abs(value)) <= 10.0**-places / 2 + 1e-12, (name, key, cell)
+            assert cells == [spell_dollars(value) for value in values], (name, key, cells)
             large_seen |= any(abs(value) >= 1000 for value in values)
             small_seen |= any(abs(value) < 10 for value in values)
     assert large_seen, "the control: some fixture prices a step a month at $1,000 or more"

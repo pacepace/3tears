@@ -1106,8 +1106,8 @@ class WriterEval:
                 forms = PageForms.off_page()
                 cap_stop = (
                     f"Stopped at the spend cap after {len(launched)} of {len(planned)} cases, "
-                    f"{forms.money_total(total).text} spent: the next batch of {size // self.k} would reserve "
-                    f"{forms.money_total(reserve).text} against the {forms.money_total(max(left, 0.0)).text} left of "
+                    f"{forms.money_limit(total).text} spent: the next batch of {size // self.k} would reserve "
+                    f"{forms.money_limit(reserve).text} against the {forms.money_limit(max(left, 0.0)).text} left of "
                     f"{whose}."
                 )
                 log.warning(
@@ -1156,7 +1156,7 @@ class WriterEval:
                 size // self.k,
                 ",".join(arms),
                 reservation,
-                ",".join(f"{arm}:{PageForms.off_page().money_total(cap).text}" for arm, cap in caps.items()),
+                ",".join(f"{arm}:{PageForms.off_page().money_limit(cap).text}" for arm, cap in caps.items()),
             )
             ran = await self._launch_batch(host, template_id, ref, caps, arms)
             for arm, run_id in ran.items():
@@ -1467,7 +1467,7 @@ class WriterEval:
         dearest, model = max(twice)
         if dearest * MIN_TURNS_FOR_A_REPORT <= self.budget.usd:
             return floors, []
-        needed = forms.money_total(dearest * MIN_TURNS_FOR_A_REPORT).text
+        needed = forms.money_limit(dearest * MIN_TURNS_FOR_A_REPORT).text
         return floors, [
             f"the {self.budget.spelled} report budget is under {MIN_TURNS_FOR_A_REPORT} of a first turn's ceiling on "
             f"{model} ({needed}), so the cap may stop a report before its "
@@ -1512,15 +1512,15 @@ class WriterEval:
             costs.arm(cases) * arms / (1 - self.pairwise_share), costs.pairs(cases) * candidates / self.pairwise_share
         )
         forms = PageForms.off_page()
-        admitted = forms.money_total(math.ceil(smallest * 100 - 1e-9) / 100)
+        admitted = forms.money_limit(math.ceil(smallest * 100 - 1e-9) / 100)
         admits = f"a max_cost_usd of {admitted.text} or more admits it"
         which = "the first batch's" if self.stop_when == "separated" else "the"
         if self.budget.usd is not None and cases * self.budget.usd > self._arm_part:
             raise ValueError(
-                f"{which} {cases} report(s) at {forms.money_total(self.budget.usd).text} each could pass an arm's "
-                f"{forms.money_total(self._arm_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text}, after the pairwise pass's "
-                f"{forms.money_total(self.max_cost_usd * self.pairwise_share).text} (pairwise_share "
+                f"{which} {cases} report(s) at {forms.money_limit(self.budget.usd).text} each could pass an arm's "
+                f"{forms.money_limit(self._arm_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text}, after the pairwise pass's "
+                f"{forms.money_limit(self.max_cost_usd * self.pairwise_share).text} (pairwise_share "
                 f"{self.pairwise_share}); {admits}, or lower budget_usd"
             )
         floor = costs.floor
@@ -1534,20 +1534,20 @@ class WriterEval:
         if pass_calls * floor > self._pass_part:
             raise ValueError(
                 f"a pairwise pass's {pass_calls} judge call(s) ({cases} pair(s) in both orders, {JUDGE_CALL_ATTEMPTS} "
-                f"attempts each) are priced at {each}, {forms.money_total(pass_calls * floor).text} in all, above the "
-                f"pass's {forms.money_total(self._pass_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text} (pairwise_share "
+                f"attempts each) are priced at {each}, {forms.money_limit(pass_calls * floor).text} in all, above the "
+                f"pass's {forms.money_limit(self._pass_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text} (pairwise_share "
                 f"{self.pairwise_share}); {admits}, or raise pairwise_share or lower the judge's max_tokens"
             )
         judge_calls = cases * costs.dims * JUDGE_CALL_ATTEMPTS
         if costs.arm(cases) > self._arm_part:
             raise ValueError(
-                f"an arm's {cases} report(s) at {forms.money_total(self.budget.usd or 0).text} and its {judge_calls} "
+                f"an arm's {cases} report(s) at {forms.money_limit(self.budget.usd or 0).text} and its {judge_calls} "
                 "judge call(s) "
                 f"({cases} case(s) x {costs.dims} dimension(s) x {JUDGE_CALL_ATTEMPTS} attempts), priced at {each}, "
-                f"come to {forms.money_total(costs.arm(cases)).text}, above the arm's "
-                f"{forms.money_total(self._arm_part).text} part of max_cost_usd "
-                f"{forms.money_total(self.max_cost_usd).text}; {admits}, or lower budget_usd or the judge's max_tokens"
+                f"come to {forms.money_limit(costs.arm(cases)).text}, above the arm's "
+                f"{forms.money_limit(self._arm_part).text} part of max_cost_usd "
+                f"{forms.money_limit(self.max_cost_usd).text}; {admits}, or lower budget_usd or the judge's max_tokens"
             )
 
     async def _pairwise(
@@ -2315,10 +2315,10 @@ def _over_budget_with_no_page(
             needed = (
                 "that plus one turn's ceiling"
                 if floor is None
-                else f"about {forms.money_total(most + floor).text}, that plus one turn's ceiling of at least "
-                f"{forms.money_total(floor).text}"
+                else f"about {forms.money_limit(most + floor).text}, that plus one turn's ceiling of at least "
+                f"{forms.money_limit(floor).text}"
             )
-            low, high = forms.money_total(spent[0]).text, forms.money_total(most).text
+            low, high = forms.money_limit(spent[0]).text, forms.money_limit(most).text
             span = low if low == high else f"{low} to {high}"
             evidence = (
                 f"the {len(spent)} that stored a page under it spent {span}{' each' if len(spent) > 1 else ''}, so "

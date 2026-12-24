@@ -516,7 +516,7 @@ def _summary_text(summary: MeasureSummary, ruler: MeasureRuler, forms: PageForms
 
     A rate is a share by its shape, so it reads as a percent (:data:`SHARE`) whatever the catalog said of its
     measure; a mean is stated with its unit on the figure, and its spread as a bare number beside it on the same
-    scale, money in the mean's one form (``98.9% ± 6.5``, ``$0.046 ± $0.007``).
+    scale, money with its ``$`` (``98.9% ± 6.5``, ``$4.60 ± $0.70``).
     """
     n = _n_text(summary.n, summary.n_independent)
     name = summary.name

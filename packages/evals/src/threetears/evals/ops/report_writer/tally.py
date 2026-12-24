@@ -444,7 +444,7 @@ class ReportBudget:
     def spelled(self) -> str:
         """The cap in words: ``$20.00``, ``$20.00, 60-turn``, or ``2,000,000-token, 60-turn``."""
         forms = PageForms.off_page()
-        caps = [forms.money_total(self.usd).text] if self.usd is not None else []
+        caps = [forms.money_limit(self.usd).text] if self.usd is not None else []
         caps += [f"{forms.count(self.tokens).text}-token"] if self.tokens is not None else []
         caps += [f"{self.turns}-turn"] if self.turns is not None else []
         return ", ".join(caps)
@@ -478,7 +478,7 @@ class ReportBudget:
             return None
         if ceiling is None:
             return (
-                f"the client cannot bound the next turn's cost, so the report's {forms.money_total(self.usd).text} budget cannot admit it "
+                f"the client cannot bound the next turn's cost, so the report's {forms.money_limit(self.usd).text} budget cannot admit it "
                 "(load the price catalogue, hand the model a pricer, use a model it prices, or declare a token and "
                 "turn budget for a model nothing prices)"
             )
@@ -493,8 +493,8 @@ class ReportBudget:
                 else ""
             )
             return (
-                f"the next turn can cost up to {forms.money_total(ceiling.usd).text}, and "
-                f"{forms.money_total(self._spent).text} of the report's {forms.money_total(self.usd).text} budget is spent; it admitted {self._sent} turn{'' if self._sent == 1 else 's'}"
+                f"the next turn can cost up to {forms.money_limit(ceiling.usd).text}, and "
+                f"{forms.money_limit(self._spent).text} of the report's {forms.money_limit(self.usd).text} budget is spent; it admitted {self._sent} turn{'' if self._sent == 1 else 's'}"
                 f"{whole}, where a report takes at least {MIN_TURNS_FOR_A_REPORT}"
             )
         return None
@@ -517,9 +517,9 @@ class ReportBudget:
         admits = math.ceil(round(ceiling.usd * 100, 6)) / 100
         forms = PageForms.off_page()
         return (
-            f"{priced} can cost up to {forms.money_total(ceiling.usd).text}, above the report's "
-            f"{forms.money_total(self.usd).text} budget, so it cannot admit even one turn of the "
-            f"{MIN_TURNS_FOR_A_REPORT} a report takes; a budget of {forms.money_total(admits).text} or more admits it"
+            f"{priced} can cost up to {forms.money_limit(ceiling.usd).text}, above the report's "
+            f"{forms.money_limit(self.usd).text} budget, so it cannot admit even one turn of the "
+            f"{MIN_TURNS_FOR_A_REPORT} a report takes; a budget of {forms.money_limit(admits).text} or more admits it"
         )
 
     def admitted_on_estimate(self, ceiling: TurnCeiling | None) -> bool:

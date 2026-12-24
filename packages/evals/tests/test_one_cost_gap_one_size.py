@@ -64,6 +64,7 @@ async def test_every_reader_of_one_cost_gap_says_one_size(fails: tuple[int, ...]
     assert contrast is not None and contrast.baseline is not None and contrast.delta is not None
     own = [held.measures[COST].per_arm[arm].mean for arm in ("base", "v2")]
     if fails:
+        assert own[0] is not None and own[1] is not None
         assert own[1] < own[0], "the control: over its own cases the candidate's mean reads the cheaper"
     row = contrast_luck(held, contrast)
     assert row is not None and row.multiple == pytest.approx(1.3)

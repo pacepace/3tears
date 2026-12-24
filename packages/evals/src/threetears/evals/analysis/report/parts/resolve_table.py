@@ -55,10 +55,8 @@ holds, and so does a measure's column the query names: a dash there says the inp
 An arm is the kit's chip (its tag and name); every number is spelled by the package's number rule, an absent one a dash;
 a row an analysis computed (compare, settle, levers) prints each figure as its key reads it, so the table and prose
 citing the key read alike.
-Money reads in one form per column (#993), chosen from every amount the column holds, its intervals' ends included
-(:meth:`~threetears.evals.analysis.report.forms.PageForms.money_columns`, :func:`~threetears.evals.kernel.numbers.money_form`):
-each amount to two significant figures, cents at least, one more only where two would print an interval's ends alike,
-and per 1,000 where one is under a cent; a change column's set is its changes'. A query's arms keep the rows of those
+Money reads by its one rule (:func:`~threetears.evals.kernel.numbers.spell_dollars`), per 1,000 more of what it counts
+where an amount of the column is under a cent. A query's arms keep the rows of those
 arms, on sources whose rows are of no one arm too.
 """
 
@@ -148,7 +146,7 @@ from threetears.evals.analysis.style import humanize, lever_reader_name
 __all__ = ["RESOLVERS"]
 
 
-#: One table row's cells, by column key, as its reader built them: each money amount left to its column's one form.
+#: One table row's cells, by column key, as its reader built them: each money amount left to its table's writer.
 _Row = dict[str, TableCell | ColumnMoney]
 
 #: One table row's cells, laid out: every money amount in its column's form.
@@ -177,7 +175,7 @@ def _arm(context: ChartContext, arm: str) -> TableCell:
 def _number(
     context: ChartContext, value: float | None, unit: str, interval: tuple[float, float] | None = None
 ) -> TableCell | ColumnMoney:
-    """A figure no measure's form decides here, in its unit: money an amount its column's one form spells
+    """A figure no measure's form decides here, in its unit: money an amount its table writes
     (:meth:`~threetears.evals.analysis.report.forms.PageForms.money_columns`), any other at its unit's own precision."""
     if value is None:
         return TableCell(value=None)
@@ -266,7 +264,7 @@ def _figure_cell(
 
 
 def _column_quantity(context: ChartContext, key: str, stats: Iterable[Stat | None]) -> Quantity:
-    """How one measure's column is drawn: from every figure its cells read, so its money reads in one form."""
+    """How one measure's column is drawn: from every figure its cells read, so its money reads on one scale."""
     reads = [stat_value(context.report_input, key, stat) for stat in stats if stat is not None]
     return quantity_of(figure_unit(context.report_input, key), [read[0] for read in reads if read is not None])
 
@@ -305,7 +303,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         # Each unit's changes on the ruler of the amounts they compare (the measure's means, by the one owner of
         # money's scale), in the changes' own form capped by their widest interval (#993).
         drawn_as = {
-            unit: _changes_drawn(report_input, key, unit, [c for arm, c in group.by_arm.items() if units[arm] == unit])
+            unit: _changes_drawn(report_input, key, unit)
             for unit in set(units.values())
         }
         for arm in context.arm_order(group.by_arm):
@@ -358,22 +356,11 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
             }
 
 
-def _changes_drawn(report_input: ReportInput, key: str, unit: str, contrasts: Sequence[Contrast]) -> Quantity:
+def _changes_drawn(report_input: ReportInput, key: str, unit: str) -> Quantity:
     """How a measure's contrasts are drawn: on the ruler of the amounts they compare (every mean the input holds of
-    the measure, by the one owner of money's scale), in the changes' own form, capped by their widest interval; any
-    other unit's change quantity as it is."""
+    the measure, by the one owner of money's scale); any other unit's change quantity as it is."""
     amounts = quantity_of(unit, held_means(report_input, key))
-    if amounts.unit != MONEY:
-        return quantity(unit, change=True)
-    return in_change_form(
-        amounts,
-        [float(c.delta) * amounts.factor for c in contrasts if c.delta is not None],
-        [
-            abs(float(c.interval[1]) - float(c.interval[0])) * amounts.factor
-            for c in contrasts
-            if c.interval is not None
-        ],
-    )
+    return in_change_form(amounts) if amounts.unit == MONEY else quantity(unit, change=True)
 
 
 def _wide(
@@ -726,7 +713,6 @@ def _prices_ruler(context: ChartContext) -> tuple[MoneyRuler | None, int]:
 
 def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
     steps = [(row.item, row.interval) for row in context.rows() if isinstance(row.item, PriceStep)]
-    # One form for the column, its open ends included (#993): each price to two significant figures, cents at least.
     ruler, _own = _prices_ruler(context)
     if ruler is None:
         return
@@ -741,11 +727,11 @@ def _prices(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
         ends = (dollars(interval[0]), dollars(interval[1])) if interval is not None else None
         row: _Row = {
             "step": _words(PRICE_STEP_TEMPLATE.format(first=name(step.first), second=name(step.second))),
-            "per_point": context.forms.money_cell(ruler.form, dollars(step.value), ends),
+            "per_point": context.forms.money_cell(dollars(step.value), ends),
         }
         if step.open_from is not None and context.level:
             # An interval open above has one end, which no cell's two ends hold: its interval cell is laid out here.
-            low = context.forms.money_in(ruler.form, dollars(step.open_from)).text
+            low = context.forms.money_in(dollars(step.open_from)).text
             row[f"per_point{_INTERVAL_COLUMN}"] = _words(OPEN_ABOVE.format(low=low))
         yield row
 
@@ -884,10 +870,7 @@ def _table(context: ChartContext) -> Drawn:
             columns.append(TableColumn(key=key, header=header))
     # Each money column's head names the count it is drawn per, so no amount carries the mark beside it.
     report_input = context.report_input
-    # The page's cost per 1,000, where a monthly volume is declared, reads as the month printed from it does.
-    source = cost_basis(report_input).source
-    beside = {source, f"measure:{source}"} if report_input.meta.volume_per_month is not None else set()
-    money = context.forms.money_columns(rows, reconciles=beside)
+    money = context.forms.money_columns(rows)
     # Every rate prints its measure's decided text, so no column respells it: a table of what an analysis computes
     # prints each figure as its key reads it (this module's docstring), and every other is recorded as it prints.
     laid = money if context.query.source in _AS_KEYED else context.forms.as_printed(money, bare=bare_columns(columns))

@@ -581,7 +581,7 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
     per = per_noun(report_input.measures[basis.cost_key]) if basis.cost_key and not monthly else ""
     field = field.removeprefix(_MONTHLY_PREFIX)
     if field == "cost_gap":
-        return Figure(path=path, kind="number", value=gap * factor, scale=money, change=True, per=per, total=monthly)
+        return Figure(path=path, kind="number", value=gap * factor, scale=money, change=True, per=per)
     points = 100.0 if scale == "share" else 1.0
     if gain == 0 or gap * gain <= 0:
         raise _refuse(
@@ -590,13 +590,11 @@ def _priced(basis: _PriceBasis, report_input: ReportInput, first: str, second: s
             "more, so one is at least as good on both and the move has no price per point",
         )
     if field == "per_point":
-        return Figure(
-            path=path, kind="number", value=gap / (gain * points) * factor, scale=money, per=per, total=monthly
-        )
+        return Figure(path=path, kind="number", value=gap / (gain * points) * factor, scale=money, per=per)
     if interval is None:
         raise _unstated(path, f"names an end of the price's interval, which the input does not state: {unstated}")
     bound = _price_bounds(path, gap, gain * points, (interval[0] * points, interval[1] * points), field)
-    return Figure(path=path, kind="number", value=bound * factor, scale=money, per=per, total=monthly)
+    return Figure(path=path, kind="number", value=bound * factor, scale=money, per=per)
 
 
 def _price(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:
@@ -713,9 +711,9 @@ def _a_month(path: str, amounts: Sequence[float], *, change: bool = False) -> Fi
     """A month's money read on each aspect: from the least to the most, one figure where one aspect holds one. Never a
     sum, since the volume is the whole campaign's and is not split over them."""
     if len(amounts) == 1:
-        return Figure(path=path, kind="number", value=amounts[0], scale="usd", change=change, total=True)
+        return Figure(path=path, kind="number", value=amounts[0], scale="usd", change=change)
     ends = (min(amounts), max(amounts))
-    return Figure(path=path, kind="interval", value=ends, scale="usd", change=change, total=True)
+    return Figure(path=path, kind="interval", value=ends, scale="usd", change=change)
 
 
 def _cost_per_month(report_input: ReportInput, values: tuple[str, ...], path: str) -> Figure:

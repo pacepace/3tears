@@ -627,8 +627,8 @@ async def answer_sheet(
             return "the reviewer's calls spent what nobody priced, which the eval's cost cap cannot bound"
         if (landed := landed_usd + spent) > max_cost_usd:
             return (
-                f"the eval's cost cap stopped it, the eval having landed {forms.money_total(landed).text}, over "
-                f"its {forms.money_total(max_cost_usd).text} cap"
+                f"the eval's cost cap stopped it, the eval having landed {forms.money_limit(landed).text}, over "
+                f"its {forms.money_limit(max_cost_usd).text} cap"
             )
         return None
 

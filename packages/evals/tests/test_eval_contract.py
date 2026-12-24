@@ -775,7 +775,7 @@ async def test_a_model_answers_the_blind_read_and_is_read_as_a_model_never_as_a_
     ) in lines
     # Its calls are spend: on the ledger under their own purpose, and on the print with what they cost.
     assert (
-        "reviewer: a model (scripted/reviewer) read the blind read for $0.00080 over 8 call(s); the cost of checking "
+        "reviewer: a model (scripted/reviewer) read the blind read for under $0.01 over 8 call(s); the cost of checking "
         "the judge, in no candidate's cost"
     ) in str(result).splitlines()
     ledger = off_loop(scope_out_of_run_spend, result.host, result.scope_id, purpose="reviewer")

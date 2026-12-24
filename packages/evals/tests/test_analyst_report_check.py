@@ -577,7 +577,8 @@ def _served(tool: MountedTool) -> list[str]:
 #: and when a cancel was asked (``refusals``, ``cancel_requested_at``, in what each action returning one lists; #1633,
 #: #1274); and when the input schema came to say ``control_from_run_id`` accepts null (#1256). Diffed against the text
 #: served before: nothing else moved.
-_EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051"
+#: The evals tool moved again when campaign_create and campaign_update came to take ``volume_per_month`` (#1126).
+_EVALS_BYTES = "9fcc5da2d8b0ef70116d61ba6369621e7e269ffaeadea6f6c0c2760b210e5911"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -603,7 +604,10 @@ _EVALS_BYTES = "1917a5a7ad63bd88c62dc92b2c8aed05caf211798a6ed1d7069e8756d5cc1051
 #: The editor's alone moved again when a cost source's luck and share of the gap came to be withheld with the luck of the
 #: whole cost: the grammar's line on them says a share is stated only where luck "is measured and" would not easily give
 #: the gap. Diffed against the text served before: nothing else moved.
-_EDITOR_BYTES = "41ef543aa9d3d8368f4962f2a168034cb5e7f3686abd80701849863b4469e3a6"
+#: The editor's and the analyst's moved again when money came to read cents under $100 and whole dollars from it (owner
+#: ruling, 2026-12-24): the `usd` and `usd_whole` lines. The editor's moved too when one cost gap came to be read over the
+#: cases both arms ran, and a monthly cost over several aspects as a range over them (#1126).
+_EDITOR_BYTES = "921b9ee32eb2d9a5501faa992a3c37e58262f7c2943f1e35dbe6659dee81dfed"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -633,8 +637,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: "the examples kept and the trials the pass rule failed".
 #: Moved again when the grammar and the two contrast actions came to say how likely luck is, and again for
 #: the keys of cost sources, multiples and likely ranges, and a contrast between two arms where neither is the control
-#: (see _EDITOR_BYTES).
-_ANALYST_BYTES = "3d6a1b0af8b4e63bea8988410e1f07b59cb3350328d9447892ef387657a4454d"
+#: (see _EDITOR_BYTES), and again for money's one rule (see there too).
+_ANALYST_BYTES = "419e7bbbf4dab64338f24010c4d8eb9c7f74140e2bfada0d9090a7ca032a5aef"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

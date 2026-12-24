@@ -1386,7 +1386,7 @@ async def test_a_model_answers_the_sheet_one_call_per_case_shown_only_what_a_per
         labels_there=False,
     )
     assert (
-        "reviewer: a model (scripted/reviewer) read the blind read for $0.00060 over 6 call(s); the cost of checking "
+        "reviewer: a model (scripted/reviewer) read the blind read for under $0.01 over 6 call(s); the cost of checking "
         "the judge, in no candidate's cost"
     ) in lines
 

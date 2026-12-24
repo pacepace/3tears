@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 import re
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from typing import Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle
@@ -25,7 +25,7 @@ from threetears.evals.analysis.report.unit_once import unit_spaced
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.stats import mean_interval
-from threetears.evals.kernel.numbers import POINT_PLACES, MoneyForm, ends_places, spell_at
+from threetears.evals.kernel.numbers import POINT_PLACES, ends_places, spell_at
 
 
 #: The values a chart draws of its measure, by the field each is held in, whose texts a chart of one measure records
@@ -165,13 +165,11 @@ def _signed_text(text: str, value: float) -> str:
     return f"+{text}" if value > 0 and shown and not text.startswith(("+", "<", ">")) else text
 
 
-def _amount(number: float, unit: str, places: int | None, money: MoneyForm | None, *, change: bool) -> str:
-    """A number of a table cell's, written in the form its builder decided: money in its form; a percent, a bare
+def _amount(number: float, unit: str, places: int | None, *, change: bool) -> str:
+    """A number of a table cell's, written in the form its builder decided: money by its one rule; a percent, a bare
     figure, points or another unit at ``places`` (a level of exactly zero whole, ``0%``, ``0 notices``); with no
     places, in its unit by the number rule (:func:`~threetears.evals.analysis.quantities.with_unit`)."""
-    if money is not None and is_money(unit):
-        return money.spell(number)
-    if places is None:
+    if places is None or is_money(unit):
         return with_unit(number, unit)
     if unit == PERCENT:
         # An exact zero reads whole, ``0%``, which states no precision.
@@ -189,7 +187,6 @@ def _glyph_ends(
     *,
     unit: str,
     places: int | None,
-    money: MoneyForm | None = None,
     change: bool,
 ) -> tuple[str, str]:
     """An interval's two ends as a glyph's title and the line under its table write them beside the cell's figure,
@@ -201,7 +198,6 @@ def _glyph_ends(
     :param high: The high end, in ``unit``.
     :param unit: The unit the ends are read in: the cell's own, else the one its column's head names.
     :param places: The decimals the cell's figure reads at; None where its unit's precision spells it.
-    :param money: Money's form, where the cell's figure is written in one.
     :param change: Whether the figure is a change, whose ends carry their signs.
     :return: The two ends' texts.
     """
@@ -220,7 +216,7 @@ def _glyph_ends(
 
         def spell(number: float) -> str:
             if unit or places is not None:
-                return _amount(number, unit, places, money, change=change)
+                return _amount(number, unit, places, change=change)
             return with_unit(number, unit)
 
         low_text, high_text = spell(low).removesuffix(PERCENT), spell(high).removesuffix(PERCENT)
@@ -262,22 +258,13 @@ def _key_role(figure: Figure) -> Role:
     return "money" if figure.scale in _MONEY_SCALES else "level"
 
 
-def _key_ruler(figure: Figure, *, per: int, start: int = 0, finer: bool = False) -> MoneyRuler:
+def _key_ruler(figure: Figure, *, per: int, start: int = 0) -> MoneyRuler:
     """How a money key's family is stated (#993), by the one owner of money's scale (:func:`money_ruler`): over the
-    family's whole set, never the figure alone; a change in the changes' form on the amounts' ruler, capped by its
-    interval's width. ``finer``: an interval whose two ends would read alike, one significant figure more, for it
-    alone."""
+    family's whole set, never the figure alone; a change on the ruler of the amounts it compares."""
     own = (
         figure.value if isinstance(figure.value, tuple) else (figure.value,) if isinstance(figure.value, float) else ()
     )
-    ruler = money_ruler(
-        figure.amounts or own, per=per, start=start, rate=not figure.total, reconciles=figure.reconciles
-    )
-    if finer and ruler.form.figures is not None:
-        ruler = replace(ruler, form=replace(ruler.form, figures=ruler.form.figures + 1))
-    if not figure.change:
-        return ruler
-    return ruler.for_changes(own, (figure.spread,) if figure.spread is not None else ())
+    return money_ruler(figure.amounts or own, per=per, start=start)
 
 
 def _a_rate_cell(cell: TableCell, bare: bool) -> bool:

@@ -211,21 +211,21 @@ def test_rule_3_and_signs_in_a_static_evidence_title() -> None:
 
 
 def test_a_mean_s_spread_reads_at_the_mean_s_precision() -> None:
-    """A mean ± its standard error: money's spread to the decimals the mean beside it reads to, ``$3.33 ± $0.09``,
-    never ``$0.088``; a spread too small for them takes the figures that keep it off zero."""
+    """A mean ± its standard error: money's spread to the cent, as the mean beside it, ``$3.33 ± $0.09``; one too
+    small for a cent says so rather than read as none."""
     ruler = reply_cost_ruler([0.00333, 0.00543])
     forms = PageForms.off_page()
     assert forms.ruled_level(ruler, 0.00333).text == "$3.33"
     assert forms.ruled_spread(ruler, 0.000088, mean=0.00333).text == "$0.09"
-    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "$0.0012"
+    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "under $0.01"
 
 
 def test_a_cost_per_reply_reads_on_the_ruler_the_campaign_s_tables_state_it_on() -> None:
     """One money measure, one ruler on the page: a cost of two cents a reply reads per 1,000 replies on an aspect's
-    page (``$20``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
+    page (``$20.00``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
     ruler = reply_cost_ruler([0.02, 0.03])
     assert ruler.scaled("Production cost") == "Production cost, per 1,000 replies"
-    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20"
+    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20.00"
 
 
 def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:

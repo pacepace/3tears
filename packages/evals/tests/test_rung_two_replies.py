@@ -89,7 +89,7 @@ STRONGER_READ = [
 ]
 
 #: What the run prints about the judge's examples: each graded twice, as the recording holds it.
-EXAMPLES_GRADED = "judge: 4 of 4 examples graded as they must be on every one of 2 repeats ($0.00090 over 8 call(s))"
+EXAMPLES_GRADED = "judge: 4 of 4 examples graded as they must be on every one of 2 repeats (under $0.01 over 8 call(s))"
 
 
 @pytest.fixture
@@ -413,7 +413,7 @@ def test_the_run_replays_offline_and_prints_each_judge_against_the_reference(
             assert word not in line, line
     page = (replies_dir / ".evals" / "reports" / "replies" / "report.md").read_text(encoding="utf-8")
     assert (
-        "The judge graded 4 of 4 of its examples as they must be on every one of 2 repeats ($0.00090 over 8 call(s))."
+        "The judge graded 4 of 4 of its examples as they must be on every one of 2 repeats (under $0.01 over 8 call(s))."
         in page.splitlines()
     ), "the page states what the examples cost, as the print does"
     # Neither judge is the drafter's family, so nothing warns that a model judged its own answers.

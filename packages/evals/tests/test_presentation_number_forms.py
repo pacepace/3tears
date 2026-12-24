@@ -187,7 +187,7 @@ def _right(case: dict[str, int], answer: str) -> bool:
 
 def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     """Every trial on both arms cost the same, so each arm's own interval is a point and the change is exactly zero; the
-    page printed an interval on it as if it were noise. The row reads ``no variation (all $0.020)``, draws no glyph, and
+    page printed an interval on it as if it were noise. The row reads ``no variation (all $0.02)``, draws no glyph, and
     prints each arm's figure alone."""
     cases = [{"n": index} for index in range(12)]
     result = asyncio.run(
@@ -197,7 +197,7 @@ def test_two_arms_that_never_varied_draw_no_interval_on_their_change() -> None:
     )
     table = _comparisons(campaign_report(result.host, result.campaign_id, result.scope_id))
     (cost,) = [row for row in table.rows if row["reading"].text.startswith("Production cost")]
-    assert cost["interval"].text == "no variation (all $0.020)", cost["interval"].text
+    assert cost["interval"].text == "no variation (all $0.02)", cost["interval"].text
     assert cost["change"].low is None, "no glyph on a change no interval reads"
     assert "[" not in cost["control"].text and "[" not in cost["arm"].text
 
@@ -634,7 +634,7 @@ def test_a_program_s_row_says_no_variation_where_the_page_does() -> None:
     page = campaign_report(result.host, result.campaign_id, result.scope_id)
     (aspect,) = page.aspects
     (cost,) = [row for row in contrast_rows(aspect.report.bundle) if str(row["reading"]).startswith("Production cost")]
-    assert cost["interval"] == "no variation (all $0.020)", cost
+    assert cost["interval"] == "no variation (all $0.02)", cost
 
 
 def test_only_the_statistics_a_table_prints_take_its_precision() -> None:

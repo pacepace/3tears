@@ -13,7 +13,6 @@ from threetears.evals.analysis.report.number_forms.kinds import _MeasureKind, _R
 from threetears.evals.analysis.report.number_forms.policy import policy_percent
 from threetears.evals.analysis.report.parts.look import Quantity
 from threetears.evals.analysis.report.unit_once import interval_alone
-from threetears.evals.kernel.numbers import MoneyForm
 
 
 @dataclass(frozen=True)
@@ -60,8 +59,8 @@ class _PrintedInterval:
 
 @dataclass(frozen=True)
 class ColumnMoney:
-    """An amount of money a table's builder leaves to its set's one form (:meth:`PageForms.money_columns`): the form is
-    chosen over every amount the column (or the row's figure type) holds, which no one cell's builder sees.
+    """An amount of money a table's builder leaves to the table's writer (:meth:`PageForms.money_columns`), which records
+    each as it prints.
 
     :ivar value: The amount, in dollars on the table's ruler.
     :ivar low: Its interval's low end, on the same ruler; None for none.
@@ -166,8 +165,6 @@ class MeasureForm:
     :ivar change_unit: The unit written beside a change (``pts`` for a rate's).
     :ivar factor: What a level as given is multiplied by to be printed (100 for a share read in percent).
     :ivar change_factor: What a change as given is multiplied by to be printed.
-    :ivar money: The form money levels are written in; None for no money.
-    :ivar change_money: The form money changes are written in; None for no money.
     :ivar span: How far a change can reach either way, as printed (100 points, a rubric's width); None for unbounded.
     :ivar levels: How the written page draws a level (its unit, its factor, its money); None on a code page.
     :ivar changes: How the written page draws a change; None on a code page.
@@ -190,8 +187,6 @@ class MeasureForm:
     change_unit: str
     factor: float
     change_factor: float
-    money: MoneyForm | None = None
-    change_money: MoneyForm | None = None
     span: float | None = None
     levels: Quantity | None = field(default=None, compare=False)
     changes: Quantity | None = field(default=None, compare=False)

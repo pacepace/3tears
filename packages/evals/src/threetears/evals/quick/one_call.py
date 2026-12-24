@@ -1950,8 +1950,8 @@ async def grade_judge_examples(
                         )
                     elif (landed := landed_usd + math.fsum(priced)) > max_cost_usd:
                         stopped = (
-                            f"{_EXAMPLES_CAPPED}, the eval having landed {forms.money_total(landed).text}, over its "
-                            f"{forms.money_total(max_cost_usd).text} cap"
+                            f"{_EXAMPLES_CAPPED}, the eval having landed {forms.money_limit(landed).text}, over its "
+                            f"{forms.money_limit(max_cost_usd).text} cap"
                         )
                     if stopped is not None:
                         break

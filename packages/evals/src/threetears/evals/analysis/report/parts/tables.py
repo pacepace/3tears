@@ -9,8 +9,8 @@ column is present where some arm holds it. Which arms and columns it shows is th
 document's.
 
 **Its cost** is per run (per one of what the cost counts), or per 1,000 where the column's
-:func:`~threetears.evals.kernel.numbers.money_form` goes per 1,000 (#993): one form for the whole column, so the header
-says which and every cell is written in it. Beside it, the uplift against the control's, the priced share of the calls
+ruler goes per 1,000 (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`): one scale for the whole column,
+which its header says. Beside it, the uplift against the control's, the priced share of the calls
 the cost counts (``all 897 calls priced``), and the arm's unanswered calls. A partly priced arm states ``n of m calls
 priced`` in place of a cost, which would be a smaller total read as whole; an arm none of whose calls were priced reads
 ``unpriced``, never ``$0``; and an arm that ran no trial on an aspect reads ``not run`` there, since nothing of it was
@@ -183,11 +183,11 @@ def _costs(
     report_input: ReportInput, aspects: Collection[str | None], *, per: int
 ) -> tuple[str, dict[tuple[str | None, str], float], MoneyRuler]:
     """Each arm's cost per ``per`` of what the cost counts on each aspect asked (None for the lead's, the one-aspect
-    column's), by aspect and arm, with the form every cost asked shares and the head that says it (#993).
+    column's), by aspect and arm, with the ruler every cost asked shares and the head that says it (#993).
 
     An arm's cost is its cost per 1,000 of what the cost counts on the aspect
-    (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`) scaled to ``per``. The form is
-    chosen from every cost stated (:func:`~threetears.evals.kernel.numbers.money_form`), never one cell's, so the
+    (:func:`~threetears.evals.analysis.report.figure_keys.aspect_costs_per_thousand`) scaled to ``per``. The ruler is
+    chosen from every cost stated, never one cell's, so the
     aspects' costs read side by side: per 1,000 of what it counts, as every chart of the page states it, or, where some
     cost is under a cent there, per 1,000 times as many, which the header says, so the cells are written without the mark. A partly priced arm
     is left out of the choice and states its priced share in place of a cost.
@@ -201,9 +201,7 @@ def _costs(
             if arm in held:
                 costs[aspect, arm] = held[arm] * per / 1000
     # The one owner of money's scale states the column.
-    ruler = money_ruler(
-        costs.values(), per=per, start=max(per, 1000), reconciles=report_input.meta.volume_per_month is not None
-    )
+    ruler = money_ruler(costs.values(), per=per, start=max(per, 1000))
     noun = cost_basis(report_input).noun
     return COST_HEADER.format(per=per_one(noun) if ruler.counted == 1 else ruler.words(noun)), costs, ruler
 
