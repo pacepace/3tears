@@ -181,7 +181,7 @@ def test_a_call_billed_and_then_refused_by_the_recording_is_in_the_run_s_spend(
 
     said = capsys.readouterr().out
     assert "this call was answered by 'scripted/candidate' at 0.2" in said
-    assert "total spend: $0.000020" in said, "the replayed call's recorded cost and the refused call's"
+    assert "total spend: under $0.01" in said, "the replayed call's recorded cost and the refused call's"
     assert _sent() == ["0.2"]
     assert Path("candidate.jsonl").read_bytes() == held
 

@@ -26,7 +26,6 @@ Every expectation is computed from the input the block reads (r1 to r5, the misf
 from __future__ import annotations
 
 import functools
-import re
 from typing import Any
 
 import pytest
@@ -36,7 +35,7 @@ from packages.evals.tests.report_doc_support import strict_only
 from threetears.evals.analysis.analyst.blocks import block_render
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
-from threetears.evals.kernel.numbers import format_number, group_thousands, money_form
+from threetears.evals.kernel.numbers import format_number, spell_dollars
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import BarsChart, ForestChart
 from threetears.evals.analysis.report.forms import PageForms
@@ -401,10 +400,6 @@ def test_a_check_labelled_by_its_bare_expression_heads_its_column_by_its_name() 
 # Money within one chart
 # =============================================================================
 
-#: A money amount as a chart's label or tick spells one: a sign, a dollar sign, digits with any thousands separators,
-#: and any cents.
-_MONEY = re.compile(r"^[+\-]?\$(\d{1,3}(?:,\d{3})*|\d+)(?:\.(\d+))?$")
-
 
 def _price_charts() -> list[tuple[ReportInput, BarsChart]]:
     found = []
@@ -422,22 +417,14 @@ def _price_charts() -> list[tuple[ReportInput, BarsChart]]:
     return found
 
 
-def test_a_money_charts_labels_and_ticks_share_one_spelling_grouped() -> None:
-    """A price chart's notes and its ticks in the one form of every amount it draws (#993): each amount to two
-    significant figures, a price per 1,000 (a rate) in whole dollars from $10 and a month's (a total) to cents (owner
-    ruling, 2026-11-07); the kit draws its ticks to the largest amount's decimals, thousands grouped."""
-    for held, data in _price_charts():
+def test_a_money_charts_labels_and_ticks_read_by_the_one_rule() -> None:
+    """A price chart's notes read by the one money rule, and its ticks in the kit's ``usd``, which is the same rule."""
+    for _held, data in _price_charts():
         assert data.rows is not None
-        drawn = [end for row in data.rows for end in (row.value, row.lo, row.hi) if end is not None]
-        form = money_form(drawn, rate=held.meta.volume_per_month is None)
-        assert data.fmt == f"usd:{form.decimals}" and data.tick_fmt in (None, data.fmt), (data.fmt, data.tick_fmt)
+        assert data.fmt == "usd" and data.tick_fmt in (None, "usd"), (data.fmt, data.tick_fmt)
         for row in data.rows:
             assert row.note is not None and row.value is not None
-            spelled = _MONEY.match(row.note)
-            assert spelled is not None, row.note
-            digits = row.note.lstrip("+-$").split(" ")[0]
-            assert digits == group_thousands(digits.replace(",", "")), row.note
-            assert row.note.split(" (")[0] == form.spell(row.value), row.note
+            assert row.note.split(" (")[0] == spell_dollars(row.value), row.note
 
 
 # =============================================================================

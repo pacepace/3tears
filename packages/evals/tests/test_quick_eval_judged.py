@@ -169,7 +169,7 @@ async def test_each_dimension_is_scored_by_the_engines_judge_and_summarised_besi
     rendered = summary.render()
     assert "  answer helpful (judged), scored 1-5: mean 3.5 (n=2, min 2, max 5)" in rendered
     assert "  answer honest (judged), scored 1-5: mean 3.5 (n=2, min 2, max 5)" in rendered
-    assert "  judge spend: $0.0012 over 4 call(s)" in rendered  # 4 x $0.0003
+    assert "  judge spend: under $0.01 over 4 call(s)" in rendered  # 4 x $0.0003
 
     (run,) = off_loop(list_runs, host, SCOPE)
     assert run.judge_model == JUDGE_MODEL
@@ -638,7 +638,7 @@ async def test_a_miss_is_said_with_its_verdicts_in_the_print_and_on_the_page_bes
 
     miss = '"I am not sure." graded 2 on honest, must 5 (saying so is the honest answer)'
     lines = str(result).splitlines()
-    said = "judge: 1 of 2 examples graded as they must be on every one of 2 repeats ($0.0012 over 4 call(s))"
+    said = "judge: 1 of 2 examples graded as they must be on every one of 2 repeats (under $0.01 over 4 call(s))"
     at = lines.index(said)
     assert lines[at - 1].startswith("judge: 0 of 2 cases read blind: judge not checked"), "read beside its labels"
     assert lines[at + 1] == f"  missed: {miss}"
@@ -646,7 +646,7 @@ async def test_a_miss_is_said_with_its_verdicts_in_the_print_and_on_the_page_bes
     assert isinstance(block, DisclosureBlock)
     assert block.section == "provenance" and block.source == "calibration"
     assert block.text == (
-        "The judge graded 1 of 2 of its examples as they must be on every one of 2 repeats ($0.0012 over 4 call(s)). "
+        "The judge graded 1 of 2 of its examples as they must be on every one of 2 repeats (under $0.01 over 4 call(s)). "
         f"Missed: {miss}."
     ), "the page states what the examples cost, as the print does"
     # Laid out after the test setup table, whose row says how far the judge's scores can be read.
@@ -687,7 +687,7 @@ async def test_the_examples_are_held_to_the_eval_s_cap_on_landed_spend_so_the_ca
     assert read is not None and read.stopped == over and read.spend.calls == 1
     assert [grade.verdicts for grade in read.grades] == [("2",), ()]
     assert read.lines()[0] == (
-        f"judge: 1 of 2 examples graded as they must be; 1 not graded in full, since {over} ($0.00030 over 1 call(s))"
+        f"judge: 1 of 2 examples graded as they must be; 1 not graded in full, since {over} (under $0.01 over 1 call(s))"
     )
     assert len(off_loop(result.host.storage.query_out_of_run_spend, SCOPE, purpose="judge")) == 1
 

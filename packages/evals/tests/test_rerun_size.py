@@ -49,6 +49,7 @@ from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report_input import CaveatEntry, Pricing, ReportInput
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
+from threetears.evals.kernel.numbers import spell_dollars
 from threetears.evals.kernel import EvalStorage
 from threetears.evals.kernel.errors import RefusedInput
 from threetears.evals.ops import DetectableEffects
@@ -245,8 +246,9 @@ def test_a_run_is_priced_from_todays_cases_the_cases_needed_and_each_arms_measur
         cases = resolve(f"{prefix}.{size}", held).value
         assert isinstance(cases, float)
         priced = resolve(f"{prefix}.{cost}", held)
+        assert isinstance(priced.value, float)
         assert priced.value == pytest.approx(cases * a_case) and priced.scale == "usd"
-        assert format_figure(priced, forms=PageForms.of(held)).startswith("$")
+        assert format_figure(priced, forms=PageForms.of(held)) == spell_dollars(priced.value), "the one money rule"
     margin = f"settle.margin.{aspect}.{candidate}"
     two_sided = resolve(f"{margin}.cases_needed_two_sided_80", held).value
     assert isinstance(two_sided, float)

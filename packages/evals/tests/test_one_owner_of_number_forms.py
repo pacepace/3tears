@@ -249,7 +249,6 @@ _WHOLE_COUNT = "a test that a count is whole, not a printed figure"
 _CSS_WIDTH = "a table column's width in rem, written to the page's CSS, not a figure"
 _CLASSIFIER = "a classifier: it reads a figure's unit to refuse mismatched axes and sets no digits"
 _SVG_FIXED = _KIT_FORMAT + "a number at the format's fixed decimals, as toFixed writes it"
-_SVG_USD = _KIT_FORMAT + "dollars at two significant figures under ten"
 _SVG_TICKS = "axis arithmetic: where a tick falls and how fine the step is, as the kit's script places them"
 _CENT_CEILING = "arithmetic: a budget in cents with its float error cleaned before it is rounded up to the cent"
 _STORED_MEAN = "a stored mean latency, rounded as arithmetic before it is kept"
@@ -325,30 +324,25 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/analysis/report/chart_svg.py", "_tick_labels", "round()"): (1, _SVG_TICKS),
     ("threetears/evals/analysis/report/chart_svg.py", "_ticks_raw", "floor(log10)"): (1, _SVG_TICKS),
     ("threetears/evals/analysis/report/chart_svg.py", "_ticks_raw", "round()"): (1, _SVG_TICKS),
-    ("threetears/evals/analysis/report/chart_svg.py", "_usd", "f-string spec"): (
+    ("threetears/evals/analysis/report/chart_svg.py", "_usd", "spell_dollars()"): (
         1,
-        _KIT_FORMAT + "whole dollars from $10",
-    ),
-    ("threetears/evals/analysis/report/chart_svg.py", "_usd", "floor(log10)"): (1, _SVG_USD),
-    ("threetears/evals/analysis/report/chart_svg.py", "_usdk", "f-string spec"): (
-        1,
-        _KIT_FORMAT + "a whole amount, grouped",
+        _KIT_FORMAT + "the one money rule",
     ),
     ("threetears/evals/analysis/report/charts.py", "_ends", "ends_places()"): (1, _RESPELL),
-    ("threetears/evals/analysis/report/charts.py", "_formatted", "MoneyForm()"): (1, _RESPELL),
+    ("threetears/evals/analysis/report/charts.py", "_formatted", "spell_dollars()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_formatted", "number_in()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_formatted", "signed_with_unit()"): (1, _RESPELL),
-    ("threetears/evals/analysis/report/charts.py", "_formatted", "spell()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_formatted", "spell_at()"): (2, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_formatted", "with_unit()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_heat_detail", "spell_count()"): (1, _HEAT_COUNT),
     ("threetears/evals/analysis/report/charts.py", "_respelled", "group_thousands()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_restates", "signed_with_unit()"): (1, _RESPELL),
     ("threetears/evals/analysis/report/charts.py", "_restates", "with_unit()"): (1, _RESPELL),
-    ("threetears/evals/analysis/report/cost_unit.py", "MoneyRuler.for_changes", "for_changes()"): (1, _COST_UNIT),
-    ("threetears/evals/analysis/report/cost_unit.py", "MoneyRuler.spell", "spell()"): (1, _COST_UNIT),
-    ("threetears/evals/analysis/report/cost_unit.py", "MoneyRuler.spell_ends", "spell_ends()"): (1, _COST_UNIT),
-    ("threetears/evals/analysis/report/cost_unit.py", "money_ruler", "money_form()"): (2, _COST_UNIT),
+    ("threetears/evals/analysis/report/cost_unit.py", "MoneyRuler.spell", "spell_dollars()"): (1, _COST_UNIT),
+    ("threetears/evals/analysis/report/cost_unit.py", "month_dollars", "floor(log10)"): (
+        1,
+        "a number and no text: a month's money kept to what its estimated volume supports, once, where the figure is made",
+    ),
     ("threetears/evals/analysis/report/cost_unit.py", "per_count", "format_number()"): (1, _COST_UNIT),
     ("threetears/evals/analysis/report/cost_unit.py", "per_count", "group_thousands()"): (1, _COST_UNIT),
     ("threetears/evals/analysis/report/html_parts.py", "_head_width", "round()"): (1, _CSS_WIDTH),
@@ -369,17 +363,11 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
     ("threetears/evals/analysis/report/parts/charting.py", "contrast_unit", "quantity()"): (2, _CLASSIFIER),
     ("threetears/evals/analysis/report/parts/charting.py", "contrast_unit_of", "quantity()"): (2, _CLASSIFIER),
     ("threetears/evals/analysis/report/parts/charting.py", "unit_refusal", "quantity()"): (1, _CLASSIFIER),
-    ("threetears/evals/analysis/report/parts/look.py", "_money_text", "format_number()"): (1, _LOOK),
-    ("threetears/evals/analysis/report/parts/look.py", "_money_text", "group_thousands()"): (1, _LOOK),
-    ("threetears/evals/analysis/report/parts/look.py", "_money_text", "round()"): (1, _LOOK),
-    ("threetears/evals/analysis/report/parts/look.py", "_money_text", "spell()"): (1, _LOOK),
-    ("threetears/evals/analysis/report/parts/look.py", "_money_text", "spell_dollars()"): (1, _LOOK),
     ("threetears/evals/analysis/report/parts/look.py", "_round_up", "floor(log10)"): (1, _AXIS),
     ("threetears/evals/analysis/report/parts/look.py", "cost_axis_format", "ceil(log10)"): (1, _AXIS),
     ("threetears/evals/analysis/report/parts/look.py", "figure_text", "signed_with_unit()"): (1, _LOOK),
     ("threetears/evals/analysis/report/parts/look.py", "figure_text", "spell_at()"): (1, _LOOK),
     ("threetears/evals/analysis/report/parts/look.py", "figure_text", "with_unit()"): (1, _LOOK),
-    ("threetears/evals/analysis/report/parts/look.py", "in_change_form", "for_changes()"): (1, _LOOK),
     ("threetears/evals/analysis/report/parts/look.py", "log_domain", "ceil(log10)"): (1, _AXIS),
     ("threetears/evals/analysis/report/parts/look.py", "log_domain", "floor(log10)"): (1, _AXIS),
     ("threetears/evals/analysis/report/parts/look.py", "log_ticks", "round()"): (2, _AXIS),
@@ -435,8 +423,10 @@ _PERMANENT: dict[tuple[str, str, str], tuple[int, str]] = {
 #: numbers side of the analysis package spells by the rule's primitives, as the engine does, so the thirteen entries
 #: that named a ``format_number()`` or ``format_signed()`` call there (a bundle's stored text, a quantity's helper,
 #: a stored reading's figure) name no site. 105: the report input's builder joined the numbers side, so its one
-#: entry (an interval level in the snapshot's text) names no site either.
-_PERMANENT_CEILING = 105
+#: entry (an interval level in the snapshot's text) names no site either. 93: money's one rule (owner ruling,
+#: 2026-12-24) is one call, so the entries that chose a set's money form, its ends and its changes' name no site. 94: a month's
+#: money is rounded once as a number, since its volume is an estimate (#1126).
+_PERMANENT_CEILING = 94
 
 #: The one-line remedy every failure of the rule ends with.
 _REMEDY = (
@@ -1731,8 +1721,7 @@ class TestTheWalkSeesEveryPythonForm:
             ("format_number(v)", ("<module>", "format_number()", "format_number(v)")),
             ("numbers.format_signed(v)", ("<module>", "format_signed()", "numbers.format_signed(v)")),
             ("spell_count(n)", ("<module>", "spell_count()", "spell_count(n)")),
-            ("MoneyForm(decimals=2)", ("<module>", "MoneyForm()", "MoneyForm(decimals=2)")),
-            ("form.spell(v)", ("<module>", "spell()", "form.spell(v)")),
+            ("spell_dollars(v)", ("<module>", "spell_dollars()", "spell_dollars(v)")),
             ("set_places(values)", ("<module>", "set_places()", "set_places(values)")),
             ("figure_places(key)", ("<module>", "figure_places()", "figure_places(key)")),
             ("charts.respell_bare(t, 1)", ("<module>", "respell_bare()", "charts.respell_bare(t, 1)")),
@@ -1831,7 +1820,7 @@ class TestAWrapperIsAPrimitive:
     def test_a_wrapper_method_is_reached_through_self_and_by_a_name_no_other_method_holds(self) -> None:
         source = (
             "class Ruler:\n"
-            "    def figure(self, v):\n        return self.form.spell(v)\n"
+            "    def figure(self, v):\n        return format_number(v)\n"
             "    def head(self, v):\n        return self.figure(v)\n"
             "    def render(self, v):\n        return self.figure(v) + ' ms'\n\n"
             "class Page:\n"
@@ -1839,7 +1828,7 @@ class TestAWrapperIsAPrimitive:
             "def show(ruler, page, v):\n    return ruler.figure(v), ruler.render(v), page.render()\n"
         )
         assert _forms(_python_sites(source)) == [
-            ("Ruler.figure", "spell()", "self.form.spell(v)"),
+            ("Ruler.figure", "format_number()", "format_number(v)"),
             ("Ruler.head", "figure()", "self.figure(v)"),
             ("Ruler.render", "figure()", "self.figure(v)"),
             # ``render`` is also Page's, which returns no form, so ``ruler.render(v)`` is not taken to reach Ruler's.
@@ -2087,8 +2076,8 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
 
     def test_an_annotation_a_class_test_or_a_field_read_is_not(self) -> None:
         source = (
-            "def f(form: MoneyForm, family, kind) -> MoneyForm:\n"
-            "    assert isinstance(form, MoneyForm) and not issubclass(kind, (str, (MoneyForm, int)))\n"
+            "def f(form: quantity_form, family, kind) -> quantity_form:\n"
+            "    assert isinstance(form, quantity_form) and not issubclass(kind, (str, (quantity_form, int)))\n"
             "    level = family.interval_level\n"
             "    return {'level': family.interval_level, 'form': form}\n"
         )
@@ -2117,7 +2106,7 @@ class TestAPrimitiveHandedOnAsAValueIsASite:
     def test_a_class_test_still_sees_a_site_it_is_handed(self) -> None:
         """Only the class it names is read: a figure spelled inside the test, or a primitive handed to a call there,
         is a site as anywhere."""
-        source = "ok = isinstance(format_number(v), str) and isinstance(apply(spell_at), (MoneyForm,))\n"
+        source = "ok = isinstance(format_number(v), str) and isinstance(apply(spell_at), (quantity_form,))\n"
         assert _forms(_python_sites(source)) == [
             ("<module>", "format_number()", "format_number(v)"),
             ("<module>", "spell_at()", "spell_at"),
@@ -2321,14 +2310,14 @@ class TestTheEngineRule:
         assert _imports_analysis("threetears/evals/kernel/surface.py", source) == []
 
     def test_a_numbers_primitive_is_the_route_in_the_engine_and_a_site_above_it(self) -> None:
-        """Called, handed on, a default or a method of the rule's: none is a site in the engine, and a function
+        """Called, handed on or a default: none is a site in the engine, and a function
         returning one is no wrapper there. The same text above the line is a site at every one."""
         body = (
             "from threetears.evals.kernel.numbers import format_number\n\n"
             "def refusal(v):\n    return f'{format_number(v)} over the cap'\n\n"
             "def message(v):\n    return refusal(v)\n\n"
             "SPELL = {'n': format_number}\n\n"
-            "def ends(form, v, spell=format_number):\n    return form.spell(v)\n"
+            "def ends(v, spell=format_number):\n    return spell(v)\n"
         )
         engine = "threetears/evals/run/launch.py"
         above = "threetears/evals/ops/launch_words.py"
@@ -2339,7 +2328,6 @@ class TestTheEngineRule:
             ("message", "refusal()"),
             ("<module>", "format_number()"),
             ("ends", "format_number()"),
-            ("ends", "spell()"),
         ]
 
     def test_a_spec_round_quantize_and_log10_stay_sites_in_the_engine(self) -> None:
@@ -2421,14 +2409,14 @@ class TestTheNumbersSideRule:
             direction.import_graph.cache_clear()  # the package's parsed graph is large, and that file's to keep
 
     def test_a_numbers_primitive_is_the_route_on_the_numbers_side_and_a_site_in_presentation(self) -> None:
-        """Called, handed on, a default or a method of the rule's: none is a site on the numbers side, and a function
+        """Called, handed on or a default: none is a site on the numbers side, and a function
         returning one is no wrapper there. The same text on a page or a printing surface is a site at every one."""
         body = (
             "from threetears.evals.kernel.numbers import format_number, spell_share\n\n"
             "def disclosure(p):\n    return f'p={format_number(p)} at {spell_share(0.95)}'\n\n"
             "def line(p):\n    return disclosure(p)\n\n"
             "SPELL = {'n': format_number}\n\n"
-            "def ends(form, v, spell=format_number):\n    return form.spell(v)\n"
+            "def ends(v, spell=format_number):\n    return spell(v)\n"
         )
         sites = _walk_python({module: body for module in (self._NUMBERS, self._IN_A_NUMBERS_TREE, self._PAGE)})
         assert {site.module for site in sites} == {self._PAGE}
@@ -2438,7 +2426,6 @@ class TestTheNumbersSideRule:
             ("line", "disclosure()"),
             ("<module>", "format_number()"),
             ("ends", "format_number()"),
-            ("ends", "spell()"),
         ]
         assert {site.module for site in _walk_python({self._SURFACE: body})} == {self._SURFACE}
 

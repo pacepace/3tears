@@ -1125,6 +1125,7 @@ def _declared(declared: CampaignDeclaration) -> dict[str, Any]:  # Any: the camp
         "planned_arms": list(declared.planned_arms),
         "aspects": list(declared.aspects),
         "floors": list(declared.floors),
+        "volume_per_month": declared.volume_per_month,
     }
 
 

@@ -379,6 +379,7 @@ class _Builder:
             run_date=max(created)[:10] if created else None,
             provenance=provenance,
             synthetic=False,
+            volume_per_month=bundle.declaration.volume_per_month,
         )
 
     def arms(self) -> list[Arm]:

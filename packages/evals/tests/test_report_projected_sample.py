@@ -209,7 +209,7 @@ def test_at_the_nominal_level_a_floor_needs_fewer_cases_than_the_family_s_level_
 
 
 def test_a_character_shaped_floor_projects_its_cases_with_their_cost() -> None:
-    """121 cases at $0.02557 a case are $3.09, said to two figures as $3.1; 223 are $5.70, $5.7."""
+    """121 cases at $0.02557 a case are $3.09; 223 are $5.70."""
     (verdict,) = _read(RULE, CHARACTER)
     assert verdict.outcome == "unclear"
     projection = floor_projection(verdict, per_case_usd=PER_CASE)
@@ -217,8 +217,8 @@ def test_a_character_shaped_floor_projects_its_cases_with_their_cost() -> None:
         cases=12, if_none=CasesNeeded("more", 121), if_observed=CasesNeeded("more", 223), per_case_usd=PER_CASE
     )
     assert floors_projection([verdict], per_case_usd=PER_CASE) == projection
-    assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "121 cases, $3.1"
-    assert projected_cell(projection, projection.if_observed, forms=PageForms.off_page()) == "223 cases, $5.7"
+    assert projected_cell(projection, projection.if_none, forms=PageForms.off_page()) == "121 cases, $3.09"
+    assert projected_cell(projection, projection.if_observed, forms=PageForms.off_page()) == "223 cases, $5.70"
 
 
 def test_the_note_says_each_count_is_about_and_more_than_the_run_used() -> None:

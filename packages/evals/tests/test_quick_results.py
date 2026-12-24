@@ -484,12 +484,12 @@ async def test_total_spend_splits_by_role_when_more_than_one_role_spent() -> Non
     assert candidate is not None and judge is not None
     (line,) = [line.strip() for line in judged.render().splitlines() if "total spend" in line]
     # Three candidate calls at $0.001; six judge calls (three answers, two dimensions) at $0.0002, read off the rows.
-    assert line == "total spend: $0.0042, the results' cost (candidate $0.0030, judge $0.0012)"
+    assert line == "total spend: under $0.01, the results' cost (candidate under $0.01, judge under $0.01)"
     assert candidate.cost_usd == pytest.approx(0.003) and judge.cost_usd == pytest.approx(0.0012)
 
     alone = await Eval(CASES, priced_hasty, [QUEUE], k=1).run(store=":memory:", scope=SCOPE)
     (line,) = [line.strip() for line in alone.render().splitlines() if "total spend" in line]
-    assert line == "total spend: $0.0030, the results' cost", "one role's total is not split"
+    assert line == "total spend: under $0.01, the results' cost", "one role's total is not split"
 
 
 # parity-with: threetears.evals.schema.CompletionClient
@@ -506,7 +506,7 @@ async def test_an_unpriced_role_leaves_the_total_unsplit_and_never_sums_it_as_ze
         store=":memory:", scope=SCOPE
     )
     (line,) = [line.strip() for line in result.render().splitlines() if "total spend" in line]
-    assert line == "total spend: unknown in full: $0.0030 over the priced calls, plus 6 call(s) unpriced"
+    assert line == "total spend: unknown in full: under $0.01 over the priced calls, plus 6 call(s) unpriced"
 
 
 #: Enough cases for a contrast to be tested, each priced by its length so the spend varies case to case.

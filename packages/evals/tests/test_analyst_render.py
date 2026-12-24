@@ -709,8 +709,8 @@ def _matrix_costs(costs: Sequence[float], fmt: str, unit: str | None = None) -> 
 
 def test_a_matrixs_costs_print_their_numbers_at_one_precision_and_lose_no_digit() -> None:
     assert _matrix_costs([94.0, 96.4], "num") == ["94.0", "96.4"]
-    # Money is never padded: each amount reads to its own two significant figures (owner ruling, 2026-11-07).
-    assert _matrix_costs([0.000616, 1], "usd") == ["$0.000616", "$1"]
+    # Money reads by its own one rule, each amount alone (owner ruling, 2026-12-24).
+    assert _matrix_costs([0.000616, 1, 1240.4], "usd") == ["under $0.01", "$1.00", "$1,240"]
     assert _matrix_costs([0.000616, 1], "num") == ["0.000616", "1"], "past three decimals, nothing is padded"
 
 
@@ -734,26 +734,21 @@ def test_padding_never_states_a_digit_past_the_precision_a_number_was_rounded_to
     most = max(
         _significant(text) for text, value in zip(spelled, _MIXED_MAGNITUDES, strict=True) if value != int(value)
     )
-    for fmt, prefix, suffix in (("usd", "$", ""), ("num", "", " ms")):
-        padded = _matrix_costs(_MIXED_MAGNITUDES, fmt, suffix.strip() or None)
-        for value, before, after in zip(_MIXED_MAGNITUDES, spelled, padded, strict=True):
-            number = after.removeprefix(prefix).removesuffix(suffix).replace(",", "")
-            assert float(number) == pytest.approx(float(before)), (before, after)
-            assert number.startswith(before), f"padding only appends zeros: {before} -> {after}"
-            if abs(value) >= WHOLE_FROM:
-                assert "." not in number, f"a number printed whole gains no decimals: {after}"
-            else:
-                assert _significant(number) <= max(most, _significant(before)), (
-                    f"{before} padded past its figures: {after}"
-                )
-    assert _matrix_costs([1240, 1.655], "usd")[0] == "$1,240"
+    padded = _matrix_costs(_MIXED_MAGNITUDES, "num", "ms")
+    for value, before, after in zip(_MIXED_MAGNITUDES, spelled, padded, strict=True):
+        number = after.removesuffix(" ms").replace(",", "")
+        assert float(number) == pytest.approx(float(before)), (before, after)
+        assert number.startswith(before), f"padding only appends zeros: {before} -> {after}"
+        if abs(value) >= WHOLE_FROM:
+            assert "." not in number, f"a number printed whole gains no decimals: {after}"
+        else:
+            assert _significant(number) <= max(most, _significant(before)), f"{before} padded past its figures: {after}"
     assert _matrix_costs([12.35, 1.235], "num") == ["12.35", "1.235"], "12.35 holds every figure it was rounded to"
 
 
 def test_a_tables_paired_figures_read_at_one_precision() -> None:
     """The prototype's complaint: 98% beside 98.6% in one table reads as a different precision, not a rounder figure.
-    Money reads by one rule of figures instead (owner ruling, 2026-11-07): each amount under a dollar to two
-    significant figures, or three where it reconciles with its month, and every amount from a dollar up to cents."""
+    Money reads by its own one rule instead (owner ruling, 2026-12-24): cents under $100, whole dollars from it."""
     name, held, keys = next(
         (name, held, keys)
         for name, held in _inputs().items()
@@ -764,11 +759,7 @@ def test_a_tables_paired_figures_read_at_one_precision() -> None:
         cells = [row.cells[column] for row in drawn.rows if row.cells[column] not in ("", "—")]
         if cells and all(cell.lstrip("+-").startswith("$") for cell in cells):
             amounts = [cell.split(" ")[0].lstrip("+-").removeprefix("$").replace(",", "") for cell in cells]
-            assert all(len(a.partition(".")[2]) in (0, 2) for a in amounts if float(a) >= 1), (name, cells)
-            assert all(len(a.partition(".")[2]) == 2 for a in amounts if 1 <= float(a) < 10), (name, cells)
-            # Two figures, three only where a cost per 1,000 reconciles with its month beside it (owner ruling, 2026-11-07).
-            figures = {len(a.partition(".")[2].lstrip("0")) for a in amounts if 0 < float(a) < 1}
-            assert figures <= {2, 3}, (name, drawn.columns[column], cells)
+            assert all(len(a.partition(".")[2]) == (2 if float(a) < 100 else 0) for a in amounts if float(a)), cells
             continue
         decimals = {len(cell.split(" ")[0].split(".")[1]) if "." in cell.split(" ")[0] else 0 for cell in cells}
         assert len(decimals) <= 1 or max(decimals) > 3, (name, drawn.columns[column], cells)

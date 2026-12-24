@@ -155,10 +155,11 @@ async def test_rule_3_on_a_page_table_an_interval_alone_ends_on_its_unit_and_bes
 
 
 def test_rule_3_in_a_prose_key_an_interval_alone_ends_on_its_unit() -> None:
-    """A prose key: an interval cited alone writes its unit once, after its high end (``27 to 28%``)."""
+    """A prose key: an interval cited alone writes its unit once, after its high end (``26 to 33%``, each
+    candidate's cost read against the control's over the cases both ran, as its row reads it)."""
     held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
     figure = resolve("cost.uplift_range", held)
-    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "27 to 28%"
+    assert format_figure(figure, ("pct",), forms=PageForms.of(held)) == "26 to 33%"
 
 
 def test_rule_3_in_a_chart_s_tooltip_the_interval_beside_its_figure_carries_no_unit() -> None:
@@ -210,21 +211,21 @@ def test_rule_3_and_signs_in_a_static_evidence_title() -> None:
 
 
 def test_a_mean_s_spread_reads_at_the_mean_s_precision() -> None:
-    """A mean ± its standard error: money's spread to the decimals the mean beside it reads to, ``$3.33 ± $0.09``,
-    never ``$0.088``; a spread too small for them takes the figures that keep it off zero."""
+    """A mean ± its standard error: money's spread to the cent, as the mean beside it, ``$3.33 ± $0.09``; one too
+    small for a cent says so rather than read as none."""
     ruler = reply_cost_ruler([0.00333, 0.00543])
     forms = PageForms.off_page()
     assert forms.ruled_level(ruler, 0.00333).text == "$3.33"
     assert forms.ruled_spread(ruler, 0.000088, mean=0.00333).text == "$0.09"
-    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "$0.0012"
+    assert forms.ruled_spread(ruler, 0.0000012, mean=0.00333).text == "under $0.01"
 
 
 def test_a_cost_per_reply_reads_on_the_ruler_the_campaign_s_tables_state_it_on() -> None:
     """One money measure, one ruler on the page: a cost of two cents a reply reads per 1,000 replies on an aspect's
-    page (``$20``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
+    page (``$20.00``), as the scorecard and the written page state it, never ``$0.020`` beside them."""
     ruler = reply_cost_ruler([0.02, 0.03])
     assert ruler.scaled("Production cost") == "Production cost, per 1,000 replies"
-    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20"
+    assert PageForms.off_page().ruled_level(ruler, 0.02).text == "$20.00"
 
 
 def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:

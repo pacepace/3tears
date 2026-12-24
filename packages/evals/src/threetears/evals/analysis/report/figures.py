@@ -20,7 +20,6 @@ from typing import NamedTuple
 
 from threetears.evals.analysis.quantities import MONEY, PERCENT, display_scale, is_money
 from threetears.evals.analysis.report.cost_unit import money_ruler
-from threetears.evals.kernel.numbers import MoneyForm
 from threetears.evals.kernel.metrics import (
     METRIC_DESCRIPTORS,
     MetricDescriptor,
@@ -87,7 +86,6 @@ class MeasureRuler(NamedTuple):
     factor: float
     unit: str
     per: str = ""
-    money: MoneyForm | None = None
 
     def scaled(self, heading: str) -> str:
         """``heading`` with the scale a reader needs to read its figures, where the figures do not carry it.
@@ -167,12 +165,12 @@ def _is_share(name: str, facts: MeasureFacts, described: MetricDescriptor | None
 def _money_ruler(amounts: Iterable[float | None]) -> MeasureRuler:
     """Money's ruler over the per-reply amounts it will state, by the one owner of money's scale
     (:func:`~threetears.evals.analysis.report.cost_unit.money_ruler`, #993): per 1,000 replies, or per 1,000,000
-    where some amount is under a cent per 1,000, its form chosen from every amount; the ruler the campaign's scorecard
+    where some amount is under a cent per 1,000, the ruler the campaign's scorecard
     and its written page state the measure on, so one measure reads on one ruler on every page (``$20``, never
     ``$0.020`` beside it)."""
     ruler = money_ruler(amounts, per=1, start=1000)
     per = {1000: PER_THOUSAND_REPLIES, 1_000_000: PER_MILLION_REPLIES}.get(ruler.counted, "")
-    return MeasureRuler(ruler.scale, MONEY, per, ruler.form)
+    return MeasureRuler(ruler.scale, MONEY, per)
 
 
 def reply_cost_ruler(costs: Iterable[float | None]) -> MeasureRuler:
