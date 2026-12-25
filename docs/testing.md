@@ -40,29 +40,46 @@ Run everything at the gates: before you open a PR (`./scripts/check-all.sh`, whi
 merges into `develop` (`./scripts/check-all.sh --boundary`, which adds the YugabyteDB suites whatever
 changed). CI runs on every PR as well, except a draft (the YugabyteDB suites run on the merge instead): a draft PR runs no suite, so push to it
 freely, and marking it ready for review runs CI once. On a draft the required `check` is red, saying so
-(never skipped, which would read as a pass), until that run. check-all sends the unit and integration
-suites to the pool first and runs lint, typecheck and the local suites while they run: they wait on the
-pool's runners, not this machine, so one after another only adds their waits up. A red ends it with its
+(never skipped, which would read as a pass), until that run. check-all sends every
+suite to the pool first (unit, integration, the two floors and the sidecar) and runs lint and typecheck while they
+run: the suites wait on the pool's runners, not this machine, so one after another only adds their waits up. A red ends it with its
 status and stops what is still running: a local red at once, a pool red when the local step running
 as it arrives ends. Off the pool route (no testament, CI, `TESTAMENT=off`, or one of `test.sh`'s
 environment gates set) `test.sh` runs the unit suite on this machine, so check-all runs it first and
 alone, before lint: beside the local steps on the same cores, the loop-stall guard and the
-`loop_timing` tests would fail at random.
+`loop_timing` tests would fail at random. There the floors and the sidecar run on this machine too, after
+typecheck, under the same rules: a red ends the gate, and one that exits 2 (its script refused, say for a
+`TESTAMENT=off` with no reason) is named at the end as not run.
 
 `check-all.sh` also runs the two suites CI's `static` job runs beside the unit suite:
 `./scripts/test-mcp-floor.sh` (the MCP tests of 3tears-mcp, 3tears-models and 3tears-evals' fastmcp
 extra on exactly the mcp and fastmcp floors they declare, overlaid on the locked environment; 3tears
 supports MCP SDK 2.x only) and `./scripts/test-otel-floor.sh` (observe's OpenTelemetry tests at its
-declared floors, in an isolated environment). Both set their own dependency versions, so they run
-locally, never on the pool, and `test.sh` alone does not cover them: PR #1087 went red in CI on a
+declared floors, in an isolated environment). Both set their own dependency versions, so
+`test.sh` alone does not cover them: PR #1087 went red in CI on a
 suite of this kind after every local gate was green, because none of them ran it.
+
+Each is a suite of its own on the testament pool (`mcp_floor`, `otel_floor` in `.testament.toml`), whose
+command is the script itself: `./scripts/test-mcp-floor.sh pytest <args>` runs pytest at the floors with
+exactly those arguments, and refuses if the floors did not take. observe is installed editable there, so the
+tests import the checkout's own source: uv does not rebuild a built one when only its source changes, and a
+runner would go on testing an earlier commit's. Run the script and it sends its suite by
+`test.sh`'s own route: the pool where testament is installed, this machine in CI, with no testament, under
+an environment gate, or with `TESTAMENT=off` and a `TESTAMENT_OFF_REASON`. When the pool gives no verdict
+it exits 2 and runs nothing here, as `test.sh` does. The pool leaves out the four live Claude CLI tests
+(`secrets`), which skip in this lane anyway unless `THREETEARS_LIVE_CLAUDE_CLI` is set; setting it keeps the
+run on this machine, with them in it.
 
 ## The sidecar suite
 
 `./scripts/test-sidecar.sh` runs the nodriver sidecar's own tests. nodriver is AGPL-3.0 and never
 enters the workspace venv, so `test.sh` carries `--ignore` for the sidecar and cannot run these.
-Separate but not optional: `check-all.sh` runs it. Until it existed, a ruff autofix wrote a syntax
+Separate but not optional: `check-all.sh` runs it, and CI does not. Until it existed, a ruff autofix wrote a syntax
 error into `hitl.py` that passed lint, mypy, and the entire workspace suite.
+
+It takes `test.sh`'s route, as the floors do: on the pool it is the `sidecar` suite, in the sidecar's own venv
+and on the sidecar's own Python. That is 3.12, which the runner fetches: on the pool image's 3.14 the syntax
+error above is valid.
 
 ## The unit suite runs on four workers
 
@@ -71,7 +88,7 @@ error into `hitl.py` that passed lint, mypy, and the entire workspace suite.
 each package runs in one worker in its usual order, and packages run side by side. A
 single-package run (`./scripts/test.sh core`) stays serial. On the local route (`TESTAMENT=off`, or
 no testament) pass `-n 0` to run the whole suite serially, for a debugger or to rule out the
-parallel run; on the pool route `test.sh` refuses `-n` on anything wider than named test files.
+parallel run; on the pool route `-n` changes nothing, since testament splits the tests itself.
 
 On GitHub's runners CI runs the same thing as parallel shards, through
 `./scripts/ci-unit-tests.sh --shard <name>`: `evals-1` to `evals-8`, `core` (with datasources),
@@ -106,15 +123,22 @@ credential, which never ships to a runner; both run on this machine
 (<yours>)"`. The manifest is `fallback = "pool-only"`: when the pool
 can't take a run, it exits 2 naming the key instead of running the suite on your machine.
 
-`-x`, `--maxfail`, `--lf`, `--ff`, `--sw` and `-n` need one local pytest process, and `-s`,
+`-x`, `--maxfail`, `--lf`, `--ff` and `-n` go to the pool with the run, for named files and whole packages
+alike: it stops a suite after the Nth failure, reads the last failures this machine recorded for the
+worktree's runs, and splits the tests itself. After `-x`'s failure `test.sh` sends no further suite. `--lf`
+is read suite by suite: one with no recorded failure runs whole, as pytest's own `--lf` does, so name the
+failed test's file to rerun it alone. As on any pool run, a named file's integration, `loop_timing`, `docker`
+and `secrets` tests are left out, and `test.sh`'s first line says what runs them.
+`--sw` and `--nf` need one local pytest process, and `-s`,
 `--capture=no`, `--pdb` and `--trace` need this terminal (testament runs those here whatever the
-manifest says), so the pool can't take them either. With only named test files (`.py` files or
+manifest says), so the pool can't take them. With only named test files (`.py` files or
 node ids) the run goes local with them; any wider run (a package, a directory) is refused, exit 2,
 with how to run it. A run gated by an environment variable (`THREETEARS_EVALS_RECORD`, `THREETEARS_LIVE_*`,
 `TAVILY_API_KEY`) stays local, since its tests would skip on runners without it; that is how the
 live Tavily test runs: `TAVILY_API_KEY=... ./scripts/test.sh search packages/search/tests/test_embedded_smoke.py`. Any other run goes local only with
 `TESTAMENT=off` and a stated reason, `TESTAMENT_OFF_REASON="..."`, which `test.sh` prints; without
-the reason it refuses and exits 2.
+the reason it refuses and exits 2. While the pool answers, named test files go there too: on a machine several
+agents share, their few files each under `TESTAMENT=off` add up to its largest local test load.
 
 ### test.sh's verdict over the suites it ran
 
@@ -166,9 +190,13 @@ pool. Testament names the cause:
 `TESTAMENT=off TESTAMENT_OFF_REASON="pool down" ./scripts/test.sh core packages/core/tests/test_x.py`.
 On a machine with room for it (not the laptop), a package works the same way.
 
-**Before a PR.** Run `./scripts/check-all.sh`. With the pool down it still runs lint, typecheck,
-the MCP-floor, OpenTelemetry-floor and sidecar suites, then fails at the end with "Unit suite NOT
-run" and "Integration suite NOT run". Those lines are expected only when the testament error above
+**Before a PR.** Run `./scripts/check-all.sh`. With the pool down it still runs lint and typecheck, then
+fails at the end naming each suite that did "NOT run": unit, integration, MCP floor, OpenTelemetry floor and
+sidecar. The last three can run here if the person agrees, one at a time:
+`TESTAMENT=off TESTAMENT_OFF_REASON="pool down" ./scripts/test-sidecar.sh`, and `test-otel-floor.sh -q` and
+`test-mcp-floor.sh -q` the same way. The sidecar and OpenTelemetry-floor suites are small; the MCP one runs
+thousands of tests on four workers, and CI's `static` job runs both floors whatever the pool does, but never the
+sidecar. Those lines are expected only when the testament error above
 them is one of the pool or machine causes listed here; any other exit 2 (a `TESTAMENT=off` with no
 reason, `path_not_found`, a crash in the code under test) is yours to fix. Every other check above
 them must be green.
@@ -206,8 +234,9 @@ to the shards or a GitHub runner: with the pool down a release waits for it (`do
 
 **Agents** stop and tell the person. They never rerun a unit-suite package or the whole unit suite
 with `TESTAMENT=off`, never run `ci-unit-tests.sh` or raw `pytest`, and never edit `.testament.toml`.
-Named test files under `TESTAMENT=off` are fine. The integration suite's local route above (one
-package at a time, on a machine with Docker) is for the person to choose: an agent asks first.
+While the pool is down, named test files under `TESTAMENT=off` are fine; while it answers they go to it.
+The integration suite's local route above (one package at a time, on a machine with Docker), and the
+floors' and the sidecar's, are for the person to choose: an agent asks first.
 
 ### CI on the testament pool
 
