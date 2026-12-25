@@ -519,7 +519,8 @@ def _parts(step: RemedyStep) -> Iterator[RemedyStep]:
 def test_every_call_a_step_makes_is_one_its_catalogue_action_accepts(remedied: Remedy) -> None:
     """Each call, the step's own and every one that follows it, names only its action's own parameters, typed as it
     takes them; with what the step leaves to the taker, to the arms' launch or to an earlier call filled from the
-    catalogue's own example, the action's parameters accept it. A step that launches runs repeats the arms' set-up,
+    catalogue's own example, which gives a value for everything the taker or an earlier call must give, the action's
+    parameters accept it. A step that launches runs repeats the arms' set-up,
     filling or naming every setting that defines an arm, and joins its runs to a campaign, since a launched run joins
     none: a re-run then takes out what it replaces, and a confirmation creates its campaign before it launches and
     joins the runs to that one. A step that spends is priced by an action that spends nothing, which accepts each
@@ -537,6 +538,11 @@ def test_every_call_a_step_makes_is_one_its_catalogue_action_accepts(remedied: R
             required = {name for name, field in fields.items() if field.is_required()}
             left = [*part.needs, *part.as_launched, *part.after]
             assert part.calls and set(left) <= set(fields), sorted(set(left) - set(fields))
+            # What the taker or an earlier call must give is given, so the call checked is the one the step makes:
+            # left out, an argument rule on it would refuse or admit a call no taker sends. A setting left to the arms'
+            # launch may stay at its default, which is how an arm launched at the default ran.
+            given = {*part.needs, *part.after}
+            assert given <= set(action.example), f"{part.action}'s example lacks {sorted(given - set(action.example))}"
             filled = {name: action.example[name] for name in left if name in action.example}
             assert {name for name in left if name not in filled} <= set(fields) - required
             for call in part.calls:

@@ -88,6 +88,13 @@ The single values a schema admitted and the operation refused on the value alone
 A pattern is put in the schema with `json_schema_extra` from the same compiled expression the rule matches with, so
 the refusal is the rule's own (`validation_failed`, its remedy), not pydantic's pattern error.
 
+Two catalogue examples now give what a remedy step (`RemedyStep`, `next_step` in `analysis.caveats`) leaves to its
+taker, so the step's call completed from its action's example is one the action takes: `campaign_update`'s names the
+control (control_from_run_id, beside a description, since the declaration is frozen once the campaign holds the run a
+control is from), where it amended the question, which name_control's and a confirmation's step had left a call with
+nothing to change; and `campaign_create`'s declares a floor, which a confirmation's step leaves to the taker. Each
+action's help page and a refused call's recovery show the new example.
+
 **Consumers:** nothing to change. A call that breaks one of these rules is refused before its handler runs, with the
 text it was refused with before; a wrong arm count is refused before the snapshot is read, its remedy pointing to
 campaign_overview for the arms, where it listed them. Not changed: a writer_promotion pairwise_job naming no job,

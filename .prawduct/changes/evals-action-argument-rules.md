@@ -29,6 +29,12 @@ built_by's `module:callable` (campaign_export), predicted_cost's two shapes (sco
 distinctness (arms_compare, settle_cases). Where JSON Schema can state the rule (the two patterns) the parameter's
 schema states it, from the expression the rule matches with.
 
+A remedy step's call, completed from its action's catalogue example, is one the action takes: the example gives a
+value for every parameter the step leaves to its taker or to an earlier call (`needs`, `after`), which
+`packages/evals/tests/test_caveat_list.py` asserts. campaign_update's example names the control (control_from_run_id,
+beside a description) where it amended the question, so name_control's step and a confirmation's are no longer an
+update naming nothing to change; campaign_create's declares the floor a confirmation leaves to its taker.
+
 Not covered: a writer_promotion pairwise_job that names no job, which only the job store answers.
 
 ## Consumer note
