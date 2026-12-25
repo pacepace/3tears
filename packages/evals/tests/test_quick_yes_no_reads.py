@@ -17,11 +17,12 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import pytest
+from pydantic import BaseModel, Field
 
-from threetears.evals import Eval, Result, grader
+from threetears.evals import Eval, Result, World, grader
 from threetears.evals.analysis import (
     AnalysisContextBundle,
     CampaignReport,
@@ -48,6 +49,7 @@ from threetears.evals.analysis.report.serialize_md import campaign_report_markdo
 from threetears.evals.analysis.report_input import CaveatEntry
 from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
+from threetears.evals.analysis.style import as_sentence
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.providers import ProviderError
@@ -434,7 +436,14 @@ _WORSE = ("regressed", False, "worse", False, "keep", True)
     [
         ([1] * 100, [1] * 100, ((), ()), 0.05, _INSIDE, "v2 against v1 no worse than the margin (margin 5 pts)"),
         ([1] * 300, [0] * 9 + [1] * 291, ((), ()), 0.05, _DROP_INSIDE, "v2 shown worse than v1, within the margin"),
-        ([0] * 10 + [1] * 90, [1] * 88 + [0] * 12, ((), ()), 0.10, _OPEN, "v2 behind v1, proof pending"),
+        (
+            [0] * 10 + [1] * 90,
+            [1] * 88 + [0] * 12,
+            ((), ()),
+            0.10,
+            _OPEN,
+            "v2 behind v1, but that could be chance; proof pending",
+        ),
         # Every answer of v2's that was graded is right, and the grader could not read the twelve that were not.
         ([1] * 60, [1] * 48 + [0] * 12, ((), range(48, 60)), 0.10, _OPEN, "12 of the arm's 60 trials were not graded"),
         # As many lost on each side, enough of them to take a drop that is shown past the margin.
@@ -920,7 +929,7 @@ async def test_a_pass_rate_the_question_is_not_asked_of_is_a_lead(parted: str, m
     against = "; unclear against the margin" if margin is not None else ""
     level = "65%" if parted == "no answer" else "60%"
     decides = "; the question is decided on Passed score"
-    assert f"{level} · -35 pts (a lead (luck under 0.1%){against}{decides})" in page
+    assert f"{level} · -35 pts (a lead, luck under 0.1%{against}{decides})" in page
     assert "| -35 pts | under 0.1% of the time | a lead | -61 to -9 pts |" in page
     assert (
         f"v2 reads lower than v1, a lead (luck alone would do this under 0.1% of the time){against}{decides}." in page
@@ -953,7 +962,7 @@ async def test_a_lead_beside_a_quick_question_keeps_its_interval_s_level_and_out
     laid = laid_out(table)
     assert (
         laid.said == "6 comparisons: 2 shown; 4 leads"
-        and "fewer than one of these 2 a luck of 5% or less" in " ".join(laid.lead)
+        and "fewer than 1 of these 2 to reach a luck of 5% or less. 2 did." in " ".join(laid.lead)
     )
 
 
@@ -970,7 +979,7 @@ async def test_a_ceiling_that_rules_nothing_out_is_printed_as_no_figure(graded: 
     ((row,),) = [family.comparisons for family in result.report.bundle.multiple_comparisons.families]
     assert row.verdict == "not_separated" and row.bet_luck == 1.0
     page = campaign_report_markdown(result.page)
-    assert "| 0 pts | — | v2 level with v1, " in page
+    assert "| 0 pts | — | no clear difference between v2 and v1" in page
     # The pass rate's own row says it in the scorecard's words, with no bracket after them.
     assert ("50% · 0 pts (no clear difference) |" in page) == (question is not None)
     for figure in ("luck 100%", "100% of the time", "almost always"):
@@ -1131,8 +1140,8 @@ async def test_a_quick_page_says_its_luck_is_a_ceiling_over_every_read() -> None
 @pytest.mark.parametrize(
     ("passes", "said", "print_says"),
     [
-        ([1] * 15 + [0] * 5, "likely worse, not shown (luck 9%)", "v2 behind v1, proof pending"),
-        ([1] * 10 + [0] * 10, "shown worse (luck 0.3%)", "v2 shown worse than v1, decided at"),
+        ([1] * 15 + [0] * 5, "likely worse, not shown, luck 9%", "v2 likely worse than v1, not shown; proof pending"),
+        ([1] * 10 + [0] * 10, "shown worse, luck 0.3%", "v2 shown worse than v1, decided at"),
     ],
     ids=["short of its bar", "called"],
 )
@@ -1147,6 +1156,118 @@ async def test_a_quick_gap_is_shown_exactly_where_it_is_called_and_the_page_says
     assert page.count("A gap is shown when") == 1
     for text in (str(result), page):
         assert not re.search(r"\bclearly\b|\bis clear\b|\blikely (?:better|worse)\b(?!(?: than v1)?, not shown)", text)
+
+
+@pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])
+@pytest.mark.parametrize(
+    ("cases", "v1", "v2", "clause", "cell", "luck"),
+    [
+        (20, 8, 12, "v2 ahead of v1, but that could be chance", "ahead, could be chance", "18%"),
+        (20, 12, 8, "v2 behind v1, but that could be chance", "behind, could be chance", "18%"),
+        # A ceiling so high that it rules nothing out prints no figure.
+        (20, 8, 9, "v2 ahead of v1, but that could be chance", "ahead, could be chance", None),
+        (20, 8, 13, "v2 likely better than v1, not shown", "likely better, not shown", "9%"),
+        (20, 13, 8, "v2 likely worse than v1, not shown", "likely worse, not shown", "9%"),
+        (5, 1, 3, "only 5 cases, too few to tell v2 from v1", "only 5 cases, too few to tell", "62%"),
+    ],
+    ids=["ahead", "behind", "no figure", "likely better", "likely worse", "few cases"],
+)
+async def test_a_comparison_still_open_is_said_one_way_on_the_print_and_all_over_the_page(
+    cases: int, v1: int, v2: int, clause: str, cell: str, luck: str | None, asked: str | None
+) -> None:
+    """The page opened on "v3 ahead of v1, proof pending" over a table that said "no clear difference" of the same gap.
+    What the first sentence, the main table, the fold's head and the table of comparisons say of it is one thing, its
+    direction with how sure it is, in the bands the owner ruled on (2026-12-25), and only a question has a proof to wait
+    for."""
+    arms = {name: _arm(name, [1] * right + [0] * (cases - right)) for name, right in (("v1", v1), ("v2", v2))}
+    result = await _compared(arms, cases, k=1, question=asked)
+    ((row, read),) = _luck_of_all(result)
+    assert row.verdict == "not_separated" and read is not None and not read.shown
+    page = campaign_report_markdown(result.page)
+    opens, pending = ("", "; proof pending") if asked else ("Exploratory: ", "")
+
+    assert f"yes no: {opens}Passed score: {clause}{pending}. Over {cases} paired cases, " in str(result)
+    assert f"Passed score: {clause}{pending}. Over {cases} paired cases, " in page.split("\n## ")[0]
+    assert f" pts ({cell}{f', luck {luck}' if luck else ''}) |" in page
+    aside = f" (luck alone would do this {luck} of the time)" if luck else ""
+    assert f"\n{as_sentence(clause)}{aside}.\n" in page
+    assert f"| {clause}{pending} |" in page and f"| {cell} |" in page
+    assert not re.search(r"no clear difference|undecided[^.]*\|", page.split("Glossary")[0])
+
+
+@pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])
+async def test_two_versions_that_read_alike_are_ahead_of_each_other_nowhere(asked: str | None) -> None:
+    """A gap of nothing runs no way: beside a version that is ahead, one level with the control has no clear difference,
+    on the first sentence as in its row."""
+    arms = {name: _arm(name, [1] * right + [0] * (20 - right)) for name, right in (("v1", 8), ("v2", 17), ("v3", 8))}
+    result = await _compared(arms, 20, k=1, question=asked)
+    pending = "; proof pending" if asked else ""
+    for said in (str(result), campaign_report_markdown(result.page)):
+        assert f"Passed score: no clear difference between v3 and v1{pending}. " in said
+        assert "v3 level with v1" not in said and "v3 ahead" not in said and "v3 behind" not in said
+    assert "| 40% · 0 pts (no clear difference) |" in campaign_report_markdown(result.page)
+
+
+class _Light(BaseModel):
+    """What the agents of the next test act on."""
+
+    lit: Literal["yes", "no"] = Field(description="Whether the light is lit.")
+
+
+def _set_light(state: _Light, to: Literal["yes", "no"]) -> str:
+    """Turn the light on or off."""
+    state.lit = to
+    return to
+
+
+@pytest.mark.parametrize(
+    ("v2", "clause", "led"),
+    [
+        (12, "v2 ahead of v1, but that could be chance", "20 points higher than v1, but that could be chance"),
+        (5, "v2 behind v1, but that could be chance", "15 points lower than v1, but that could be chance"),
+        (13, "v2 likely better than v1, not shown", "25 points higher than v1, likely better, not shown"),
+    ],
+)
+async def test_a_check_of_the_world_still_open_is_said_one_way_too(v2: int, clause: str, led: str) -> None:
+    """The first line leads on no check of the world's state, so it names the closest to shown, where "the evidence
+    leaves v2 and v1 undecided" stood beside a row that says how it leans; the page leads on the pass rate that check
+    is."""
+    world = World(_Light, tools=[_set_light])
+
+    def arm(right: int) -> Any:
+        async def act(case: Mapping[str, Any], light: Any) -> str:
+            if case["n"] < right:
+                await light["_set_light"](to="yes")
+            return "done"
+
+        return world(act)
+
+    cases = [{"n": index, "world": {"lit": "no"}} for index in range(20)]
+    compared = Eval(cases, {"v1": arm(8), "v2": arm(v2)}, ["state.lit == 'yes'"], k=1, name="yes no")
+    result = await compared.run(store=":memory:")
+    assert str(result).splitlines()[0] == (
+        f"yes no: Exploratory: no difference is shown on any reading. The closest to shown is Lit check: {clause}."
+    )
+    page = campaign_report_markdown(result.page)
+    assert f"**Pass rate: v2 is {led}: luck alone would do this " in page
+    assert "undecided" not in page.split("Glossary")[0]
+
+
+async def test_a_score_read_once_and_still_open_is_said_the_same_way() -> None:
+    """A question about a score is called by evidence, its luck a figure of one read, which may be under 5% while the
+    evidence is short of its bar: the word is the call's there too, and the proof is what it waits for."""
+    scored = grader(_scored, range=(0.0, 1.0))
+    for v2, clause in (
+        (11, "v2 ahead of v1, but that could be chance"),
+        (13, "v2 likely better than v1, not shown"),
+    ):
+        arms = {name: _arm(name, [1] * right + [0] * (20 - right)) for name, right in (("v1", 8), ("v2", v2))}
+        result = await _compared(arms, 20, [scored], k=1)
+        ((row, read),) = _luck_of(result)
+        assert row.verdict == "not_separated" and read is not None and not read.at_most
+        page = campaign_report_markdown(result.page)
+        assert f"Scored score: {clause}; proof pending. " in str(result), str(result)
+        assert f"| {clause}; proof pending |" in page and "no clear difference" not in page.split("Glossary")[0]
 
 
 @pytest.mark.parametrize("arms", [1, 2])
@@ -1175,7 +1296,7 @@ async def test_a_pass_rate_that_is_no_one_reading_is_a_lead_where_nothing_is_ask
     result = await _compared(arms, 40, (_passed, _held_too), k=1, question=None)
     page = campaign_report_markdown(result.page)
     (rate,) = [line for line in page.splitlines() if line.startswith("| yes no | 40 |")]
-    assert re.search(r"-4\d pts \(a lead \(luck [^()]+\)\) \|$", rate) and "shown" not in rate, rate
+    assert re.search(r"-4\d pts \(a lead, luck [^()]+\) \|$", rate) and "shown" not in rate, rate
     assert "| shown worse, decided at" in page
 
 

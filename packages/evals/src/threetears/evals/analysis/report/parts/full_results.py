@@ -1334,18 +1334,21 @@ def _are_leads(rows: Sequence[Mapping[str, TableCell]]) -> bool:
 
 
 def _rare_by_luck(rows: Sequence[Mapping[str, TableCell]]) -> str:
-    """How many of the comparisons that hold a luck figure would read 5% or less by luck alone if the arms were
-    identical, beside how many did. A lead beside comparisons that are none is left out. Nothing where a campaign is
-    decided on them, whose figure allows for how many there are."""
+    """How many of the comparisons that hold a luck figure could be expected to read 5% or less if the arms were
+    identical, beside how many did. A lead beside comparisons that are none is left out. Empty where no more than one
+    holds a figure, whose own luck says it all."""
     counted_in = rows if _are_leads(rows) else [row for row in rows if row["luck"].read_as != "lead"]
     held = [luck for row in counted_in if (luck := row["luck"].luck) is not None]
-    count, found = math.floor(len(held) * SIGNIFICANCE_ALPHA + 0.5), sum(luck <= SIGNIFICANCE_ALPHA for luck in held)
+    if len(held) < 2:
+        return ""
+    expected, found = len(held) * SIGNIFICANCE_ALPHA, sum(luck <= SIGNIFICANCE_ALPHA for luck in held)
     return words.RARE_BY_LUCK.format(
         compared=len(held),
-        expected=words.ABOUT.format(count=count) if count else words.FEWER_THAN_ONE,
+        expected=words.FEWER_THAN_ONE
+        if expected < 1
+        else words.AT_MOST_ABOUT.format(count=math.floor(expected + 0.5)),
         edge=_SHOWN_AT,
-        found=found,
-        have="has" if found == 1 else "have",
+        found=found or words.NONE_DID,
     )
 
 
@@ -1422,10 +1425,10 @@ def _comparisons_laid(table: TableBlock, first: str) -> LaidTable:
     if table.name != _EXPLORATORY:
         # Read together, what a campaign is decided on already allows for how many there are.
         parts = [*_by_aspect(table), *_called(table)]
-        lead = () if deciding else (_rare_by_luck(table.rows),)
+        lead = () if deciding else tuple(filter(None, (_rare_by_luck(table.rows),)))
     else:
         rest = [row for row in table.rows if row not in deciding]
-        lead = (words.EXPLORATORY_LEAD, _rare_by_luck(rest)) if rest else ()
+        lead = tuple(filter(None, (words.EXPLORATORY_LEAD, _rare_by_luck(rest)))) if rest else ()
         parts = _by_arm(table.model_copy(update={"rows": rest}), first) if rest else []
         if deciding:
             if parts:

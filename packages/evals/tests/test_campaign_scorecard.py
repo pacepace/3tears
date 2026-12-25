@@ -98,7 +98,7 @@ async def test_an_aspect_asked_nothing_has_its_drop_read_against_zero_and_no_row
     said = _scorecard(page)
     (billing,) = page.readings.on_aspect("billing")
     assert (billing.reading, billing.margin) == ("worse", None)
-    assert "30% · -60 pts (shown worse (luck under 0.1%); floor broken)" in said
+    assert "30% · -60 pts (shown worse, luck under 0.1%; floor broken)" in said
     assert "cannot tell a drop of any size" not in said
     # Its row would be a row of dashes under "To settle": it has no margin to show it within, and its floor is broken.
     assert not [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
@@ -135,7 +135,7 @@ async def test_a_floor_broken_beside_a_row_is_marked_on_its_cell_and_no_sentence
     billing = next(cells for cells in matrix.rows if cells["aspect"].text == "billing")
     # Its level, then its change signed in points, at the pass rate's places (C-15, N-4; visual pass V2).
     assert _by_arm(matrix, billing)[CANDIDATE_LABEL].text == (
-        "30% · -60 pts (shown worse (luck under 0.1%); floor broken)"
+        "30% · -60 pts (shown worse, luck under 0.1%; floor broken)"
     )
     assert "The floor broken on" not in campaign_report_markdown(page)
 
@@ -214,7 +214,7 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     matrix = _table(page, "scorecard")
     (steady,) = matrix.rows
     assert _by_arm(matrix, steady)[CANDIDATE_LABEL].flag == (
-        "no clear difference (luck 50% or more); unclear against the margin; floor held"
+        "no clear difference, luck 50% or more; unclear against the margin; floor held"
     )
     assert "The floor held on" not in campaign_report_markdown(page)
     # The held floor has nothing left to show: only the row is to settle.
@@ -483,7 +483,7 @@ def test_a_change_s_cell_is_its_change_its_interval_against_the_margin_and_its_r
     # Its level, then its change from the control's signed in points (visual pass V2).
     # A shown drop says nothing of a floor, so its broken one is marked beside it (owner ruling, 2026-12-24).
     # Its luck is its call's: over the campaign's 18 comparisons.
-    assert billing["v2"].text == "30% · -60 pts (shown worse (luck 2%); floor broken)"
+    assert billing["v2"].text == "30% · -60 pts (shown worse, luck 2%; floor broken)"
     assert (billing["v2"].low, billing["v2"].high) == v2.interval
     assert billing["v2"].margin == 10 and billing["v2"].zero_line
     # The control's rate carries the count it is computed over.
@@ -500,17 +500,17 @@ def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_oth
         # The control's cell carries its count, never a floor's status.
         "production": "10 of 20 cases",
         # Luck read alone gives its gain 0.8% of the time, and over the campaign's 18 comparisons 25%.
-        "v2": "no worse than the margin (luck 25%); floor unclear",
+        "v2": "no worse than the margin, luck 25%; floor unclear",
         # v3 ran each case twice where production ran it once, so its luck is withheld.
         "v3": "unclear, no luck figure",
-        "v4": "differed on only 2 cases, too few to tell (luck 50% or more); unclear against the margin; floor broken",
+        "v4": "differed on only 2 cases, too few to tell, luck 50% or more; unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
         # Worse is against zero (owner ruling, 2026-12-24), so the cell says beside it that the drop breaks the floor.
-        "v2": "shown worse (luck 2%); floor broken",
-        "v3": "differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin",
-        "v4": "differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin",
+        "v2": "shown worse, luck 2%; floor broken",
+        "v3": "differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin",
+        "v4": "differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin",
     }
 
 

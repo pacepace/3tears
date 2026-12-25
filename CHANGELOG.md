@@ -70,8 +70,21 @@ packages (bumped in lock-step).
   "(could be chance)" or "(a lead)". A lead keeps its number and "a lead", whatever its luck. A page says when a gap is
   shown in one sentence, where it had two. Gate tokens, verdict names and stored fields are unchanged, and a report stored
   before is read by the same words.
+- **A quick comparison still open is said one way.** The first line said "v3 ahead of v1, proof pending" over a table that
+  said "no clear difference" of the same gap. The print, the page's first line, both tables and the head of the fold now say
+  "v3 ahead of v1, but that could be chance", or over 5% to 10% "v3 likely better than v1, not shown", with "; proof
+  pending" where a question is asked. Two versions that read alike have "no clear difference". A line that leads on no
+  reading names the closest to shown. `Verdict.words` and the `verdict` of a row of `Result.contrasts()` say the same;
+  outcomes, gate tokens and exit codes stand.
+- No bracket holds another: "85% · +45 pts (shown better, luck 1%)" in a scorecard's cell, and "v2 costs 33% more than v1:
+  shown, and within the margin (luck alone would do this 2% of the time)" in a sentence.
 - "How sure" counts the tests that are shown and says how the rest lean: "Quality: shown worse on 1 of 3 tests, no clear
   difference on 2", or "undecided. 1 of 3 tests leans worse but is not shown". It said "partly shown" and "partly clear".
+  Over several versions each line says what it is of: "Candidate 1214: cost shown higher; quality no worse than the
+  margin." What no test holds is "in either test" or "in any of 3 tests".
+- Over a list of comparisons that are none of them corrected, the page says "If nothing differed, we would expect fewer than
+  1 of these 18 to reach a luck of 5% or less. 3 did." Ten comparisons read "about 1", which was half of one. Over one
+  comparison it says nothing.
 - Pages say what "shown" promises, once: if the versions behaved alike, at most 1 campaign in 20 would show any gap; and
   how rare a kind of case so few cases may have missed. "How sure" names the
   figure the call stands on, how many comparisons it was read among, and which read this is where none were planned.

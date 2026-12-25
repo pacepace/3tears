@@ -131,8 +131,11 @@ __all__ = [
     "SMALL_COUNTS",
     "STRIP_TITLES",
     "SURE_ALL",
+    "SURE_ANY",
+    "SURE_ARM",
     "SURE_BOTH",
     "SURE_COST",
+    "SURE_EITHER",
     "SURE_FELL",
     "STANDS_ALONE",
     "STANDS_CASES",
@@ -141,6 +144,7 @@ __all__ = [
     "STANDS_LOOK",
     "STANDS_ON",
     "STANDS_OVER",
+    "SURE_LACKS",
     "SURE_LEAD",
     "SURE_LEADS",
     "SURE_LEAD_SHORT",
@@ -415,6 +419,9 @@ SURE_COST: Final = "Cost"
 SURE_QUALITY: Final = "Quality"
 SURE_ALL: Final = "in all {count} tests"
 SURE_BOTH: Final = "in both tests"
+#: The same of what no test holds, which is said of none of them.
+SURE_ANY: Final = "in any of {count} tests"
+SURE_EITHER: Final = "in either test"
 SURE_ON: Final = "on {count} of {tests} tests"
 SURE_ON_MORE: Final = "on {count}"
 #: The tests that lean a way and are not shown to.
@@ -432,7 +439,10 @@ SURE_FELL: Final[dict[str, str]] = {
 }
 #: How sure a measure the campaign is not decided on is: its luck as a number, and no word for it.
 SURE_LEAD: Final = "**{name}:** luck alone would do this {luck} of the time, a lead."
-SURE_LEAD_SHORT: Final = "**{name}:** a lead (luck {luck})"
+#: The same in a line of several arms', which opens on what the arm it is of is, so nothing after it takes a colon.
+SURE_ARM: Final = "{role} {arm}: {said}"
+SURE_LEAD_SHORT: Final = "**{name}** is a lead (luck {luck})"
+SURE_LACKS: Final = "{name} has {said}"
 #: What the call stands on: the surest figure it turns on, among how many comparisons, over how many cases, and which read
 #: this is where no number of them was planned.
 STANDS_ON: Final = "{test}: luck alone would do this {luck}{over}."

@@ -127,6 +127,8 @@ class ChangeLuck:
     :ivar range_level: The level ``range`` is read at, as a share.
     :ivar at_most: Whether its luck is a ceiling over every read it may have, and its range the interval it is called on: a
         quick comparison's, read by a bet.
+    :ivar pending: Whether it is a quick comparison's that its bet has not called and still may, on what the question is
+        decided on: its words then say which way it runs however likely luck is, as the page's advice does.
     """
 
     luck: float
@@ -148,6 +150,7 @@ class ChangeLuck:
     level: bool = False
     range_level: float = 1.0 - LUCK_EDGE
     at_most: bool = False
+    pending: bool = False
 
     @property
     def opposed(self) -> bool:
@@ -168,10 +171,10 @@ class ChangeLuck:
             return LUCK_NOT_READ if self.opposed else LUCK_UNBOUNDED
         return luck_said(self.luck, over=self.over)
 
-    def beside(self, said: str) -> str:
+    def beside(self, said: str, *, in_brackets: bool = False) -> str:
         """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
         where there is none."""
-        return said if self.silent else luck_beside(said, self.luck, over=self.over)
+        return said if self.silent else luck_beside(said, self.luck, over=self.over, in_brackets=in_brackets)
 
     @property
     def alone(self) -> str:
@@ -234,6 +237,13 @@ class ChangeLuck:
         if self.cases is None or self.shown or not could_be_chance(self.luck):
             return False
         return self.cases < self.needs if self.needs is not None else too_few_cases(self.cases)
+
+    @property
+    def runs(self) -> bool:
+        """Whether its words say which way it runs though it could be chance: a quick comparison's that its bet may
+        still call, whose two versions read apart on cases enough to tell."""
+        said_otherwise = self.lead or self.level or self.too_few or self.undecided or self._inside
+        return self.pending and could_be_chance(self.luck) and not said_otherwise
 
     @property
     def undecided(self) -> bool:
@@ -315,15 +325,19 @@ class ChangeLuck:
             cases=self.cases,
             needs=self.needs,
             apart=self.apart,
+            pending=self.runs,
         )
 
-    def clause(self, arm: str, control: str, *, why: bool = True) -> str:
+    def clause(self, arm: str, control: str, *, why: bool = True, figure: bool = True, better_end: str = "") -> str:
         """What the change comes to, said of its two arms with the figure after it
         (:func:`~threetears.evals.analysis.report.luck_words.luck_clause`).
 
         :param arm: The first arm, as the reader knows it.
         :param control: The second.
         :param why: Whether to say which trials keep an undecided change open; False where the sentence does so itself.
+        :param figure: Whether to say the figure where there is one; False where the sentence goes on to the evidence.
+        :param better_end: What the measure's better end is, where the sentence says so
+            (:func:`~threetears.evals.analysis.report.luck_words.luck_clause`).
         :return: The clause, with no closing stop.
         """
         if self.undecided:
@@ -354,7 +368,9 @@ class ChangeLuck:
             needs=self.needs,
             apart=self.apart,
             over=self.over,
-            figure=not self.silent,
+            figure=figure and not self.silent,
+            pending=self.runs,
+            better_end=better_end,
         )
 
 
@@ -439,6 +455,7 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
             level_share(contrast.own_level) or level_share(contrast.level),
         ),
         at_most=contrast.luck_at_most,
+        pending=contrast.luck_at_most and not contrast.lead and contrast.verdict == "not_separated",
     )
 
 
@@ -604,6 +621,10 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
             comparison.interval_level or _family_level(bundle, comparison),
         ),
         at_most=held.get("luck_at_most", False),
+        pending=comparison.evidence_better is not None
+        and comparison.verdict == "not_separated"
+        and not held.get("lead", False)
+        and decided_family(bundle) is None,
     )
 
 

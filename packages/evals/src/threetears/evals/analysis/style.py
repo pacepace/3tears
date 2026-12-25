@@ -779,6 +779,19 @@ def evidence_grade(evidence: float, *, candidates: int = 1) -> str:
 #: copy of them that a rewording would leave behind.
 _UNDECIDED_OPENING = "the evidence leaves "
 
+#: What a gap too likely to be chance comes to, whichever way it runs and whatever it is of: never "the same", which
+#: nothing measured, so its figure goes beside it. And what opens a line that names the closest of its gaps, none of
+#: them shown.
+NO_CLEAR_DIFFERENCE = "no clear difference"
+NO_DIFFERENCE_SHOWN = "no difference is shown"
+
+#: How a clause code writes about its arms opens where it opens on no arm's name: with one of these, or with how few
+#: cases there are.
+_OWN_OPENING = re.compile(
+    "|".join((*map(re.escape, (_UNDECIDED_OPENING, NO_CLEAR_DIFFERENCE, NO_DIFFERENCE_SHOWN)), r"only \d")),
+    re.IGNORECASE,
+)
+
 
 def left_undecided(arms: Sequence[str], control: str) -> str:
     """The undecided reading as a sentence says it, each arm by name and the control last: ``the evidence leaves v2 and
@@ -813,25 +826,25 @@ def all_left_undecided(arms: Sequence[str]) -> str:
 
 
 def as_sentence(said: str) -> str:
-    """``said`` as it opens a sentence: the undecided reading's opening word capitalised (``The evidence leaves v2
-    and v1 undecided``), anything else as given, since an arm's name or a reading's heading opens a sentence as written.
-    The one rule every lead, fold and bold decision capitalises by.
+    """``said`` as it opens a sentence: the opening word of a reading that tells no arm apart capitalised (``The
+    evidence leaves v2 and v1 undecided``, ``No clear difference between v2 and v1``), anything else as given, since an
+    arm's name or a reading's heading opens a sentence as written. The one rule every lead, fold and bold decision
+    capitalises by.
 
     :param said: A clause.
-    :return: The clause, sentence-cased where it opens on the undecided reading.
+    :return: The clause, sentence-cased where it opens on words of code's own.
     """
-    return said[:1].upper() + said[1:] if said.startswith(_UNDECIDED_OPENING) else said
+    return said[:1].upper() + said[1:] if _OWN_OPENING.match(said) else said
 
 
 def as_clause(said: str) -> str:
-    """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the undecided reading's opening word
-    in lower case (``the evidence leaves v2 and v1 undecided``), anything else as given.
+    """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the opening word of a reading that
+    tells no arm apart in lower case (``the evidence leaves v2 and v1 undecided``), anything else as given.
 
     :param said: A clause, maybe sentence-cased.
     :return: The clause.
     """
-    opening = _UNDECIDED_OPENING[:1].upper() + _UNDECIDED_OPENING[1:]
-    return said[:1].lower() + said[1:] if said.startswith(opening) else said
+    return said[:1].lower() + said[1:] if _OWN_OPENING.match(said) else said
 
 
 #: Every term of art a page may use, in one plain sentence each.
@@ -1159,6 +1172,8 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
+    "NO_CLEAR_DIFFERENCE",
+    "NO_DIFFERENCE_SHOWN",
     "unread_trials_said",
     "quick_waits_on_said",
     "unknown_passes_said",

@@ -136,6 +136,9 @@ def test_a_figure_joins_the_tag_a_verdict_carries() -> None:
         "costs 27% more (shown, luck 3%), within the margin"
     )
     assert luck_beside("likely worse, not shown", 0.06) == "likely worse, not shown (luck 6%)"
+    # In brackets of its own the verdict takes the figure after a comma, never a bracket inside one.
+    assert luck_beside("shown better", 0.01, in_brackets=True) == "shown better, luck 1%"
+    assert luck_beside("likely worse, not shown", 0.06, in_brackets=True) == "likely worse, not shown, luck 6%"
     among = luck_beside("no clear difference", 0.7, over=16)
     assert among == "no clear difference (luck 50% or more)", "among several it is the most that luck alone would do"
 

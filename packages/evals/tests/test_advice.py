@@ -161,19 +161,19 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
     )
     # The proof line says its proof is pending, and what proving it needs.
     proof = easy.render().splitlines()[1]
-    assert "v2 ahead of v1, proof pending." in proof
+    assert "v2 ahead of v1, but that could be chance; proof pending." in proof
     assert "The evidence that v2 is better is moderate (5.7); proving it needs evidence of 20." in proof
 
 
 def test_a_level_arm_keeps_the_control_and_never_says_there_is_not_enough_to_say() -> None:
     """Each arm passes 5 of 10 cases: the advice keeps the control and says its action alone, since where v2 stands is
     the tie, true but obvious; the proof under it leads on no tied reading, so it says plainly that nothing tells the
-    arms apart (owner, 2026-12-10)."""
+    arms apart (owner, 2026-12-10), in the words their row carries."""
     level = [1, 0, 0, 1, 0, 1, 1, 0, 1, 0]
     result = asyncio.run(_eval(_HALF, level, "level", question=_QUESTION).run(store=":memory:"))
     first, second = result.render().splitlines()[:2]
     assert first == "level: Advice: keep v1."
-    assert second == "level: The evidence leaves v2 and v1 undecided on any reading the question asks."
+    assert second == "level: No clear difference between v2 and v1 on any reading the question asks."
     assert "not enough" not in result.render()
 
 
@@ -214,8 +214,8 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
     first, second = result.render().splitlines()[:2]
     assert first == "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
     # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
-    # no proof, so the line after the advice says the evidence leaves them undecided, never that one leads.
-    assert second == "gate: The evidence leaves v2 and v1 undecided on any reading the question asks."
+    # no proof, so the line after the advice says there is no clear difference, never that one leads.
+    assert second == "gate: No clear difference between v2 and v1 on any reading the question asks."
 
 
 @pytest.mark.parametrize(

@@ -98,13 +98,13 @@ class TestTheReportCarriesTypedVerdicts:
         typed = comparison.verdicts(kind="contrast")
         # A decided contrast's cell says it by its luck, as the luck column beside it does, then when it was decided: two
         # versions over evidence of 41 is a luck of 4.9%, at most, over every read. An
-        # undecided one the bet read says where the arm stands, in the cell too.
+        # undecided one the bet read says what it comes to by its luck too, in the words of its sentence.
         assert [(verdict.arm, verdict.words) for verdict in typed] == [
-            ("same", "same level with current, undecided"),
+            ("same", "no clear difference between same and current"),
             ("worse", "worse shown worse than current, decided at 11 cases when the evidence reached 41"),
         ]
         assert [row["verdict"] for row in table.values()] == [
-            "same level with current, undecided",
+            "no clear difference between same and current",
             "shown worse, decided at 11 cases when the evidence reached 41",
         ]
         by_arm = {verdict.arm: verdict for verdict in typed}

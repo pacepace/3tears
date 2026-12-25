@@ -491,7 +491,7 @@ def _aspect_line_lead(shape: Any) -> str:
 @pytest.mark.parametrize(
     ("question", "lead_said"),
     [
-        ("", "no clear difference from C for Bad or R-ground on the pass rate."),
+        ("", "No clear difference from C for Bad or R-ground on the pass rate."),
         (QUESTION, "Reply cites policy check: Bad shown worse than C."),
     ],
     ids=["exploratory", "declared"],
@@ -513,7 +513,7 @@ def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_rea
     assert lead == lead_said
     assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
     (fold,) = page.aspects
-    assert fold.shows == lead_said.removesuffix(".")
+    assert as_sentence(fold.shows) == lead_said.removesuffix(".")
     assert len(shape.readings.readings) == 2, "the tied rows stay, as data"
 
 
@@ -622,8 +622,8 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
 async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothing_compared() -> None:
     """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
     nothing separates them: under the advice, which keeps the control and says its action alone, the page's lead and
-    the quick print's line say plainly that the evidence leaves them undecided, naming no measure or check compared
-    (owner, 2026-12-10)."""
+    the quick print's line say plainly that there is no clear difference between them, as their row does, naming no
+    measure or check compared (owner, 2026-12-10)."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
@@ -635,10 +635,10 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
 
     (lead,) = _warned(result.page.blocks, "verdict")
 
-    assert lead == "Advice: keep current. The evidence leaves same and current undecided on any reading."
+    assert lead == "Advice: keep current. No clear difference between same and current on any reading."
     assert result.render().splitlines()[:2] == [
         "current vs same: Advice: keep current.",
-        "current vs same: Exploratory: the evidence leaves same and current undecided on any reading.",
+        "current vs same: Exploratory: no clear difference between same and current on any reading.",
     ]
 
 

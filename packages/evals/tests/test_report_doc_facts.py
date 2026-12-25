@@ -736,12 +736,12 @@ def _untagged(*, luck: float = 0.06, ceiling: bool = False, **fields: str) -> li
 
 
 def test_a_ceiling_that_rules_nothing_out_is_said_to_the_editor_by_its_words_alone() -> None:
-    """A quick comparison's luck of up to all of it is printed nowhere, so the editor is told what the row says and no way
-    it runs."""
+    """A quick comparison's luck of up to all of it is printed nowhere, so the editor is told what the row says and
+    no figure."""
     (held,) = _untagged(headline="Switch.", luck=0.6, ceiling=True)
     (capped,) = _untagged(headline="Switch.", luck=1.0, ceiling=True)
-    assert ": no clear difference, luck 60%. " in f"{held.fact} "
-    assert ": no clear difference. " in f"{capped.fact} "
+    assert ": behind, could be chance, luck 60%. " in f"{held.fact} "
+    assert ": behind, could be chance. " in f"{capped.fact} "
 
 
 def test_the_headline_is_read_beside_the_luck_of_every_row_page_one_compares() -> None:

@@ -292,14 +292,19 @@ def standing_side(delta: float | None, *, higher_is_better: bool) -> _StandingSi
     return "ahead" if (delta > 0) == higher_is_better else "behind"
 
 
-#: Where an arm stands on a question's primary that its bet has not yet decided, which the bet can still decide: what the
-#: proof line says beside the advice above it, never "undecided", which beside an advice to switch reads as "nobody knows
-#: what to do". Filled by :func:`standing_words`.
+#: What a question's primary still waits for, said after what its change comes to so far
+#: (:data:`PROOF_PENDING`, :func:`standing_words`): its bet can yet decide it.
+_PENDING = "proof pending"
+PROOF_PENDING = f"; {_PENDING}"
+
+#: Where an arm stands on a question's primary that its bet has not yet decided, which the bet can still decide, where
+#: no luck speaks for it: what the proof line says beside the advice above it, never "undecided", which beside an advice
+#: to switch reads as "nobody knows what to do". Filled by :func:`standing_words`.
 _UNPROVEN_WORDS = worded(
     {
-        "ahead": "{arm} ahead of {control}{better_end}, proof pending",
-        "behind": "{arm} behind {control}{better_end}, proof pending",
-        "level": "{arm} level with {control}, proof pending",
+        "ahead": "{arm} ahead of {control}{better_end}, " + _PENDING,
+        "behind": "{arm} behind {control}{better_end}, " + _PENDING,
+        "level": "{arm} level with {control}, " + _PENDING,
     },
     _StandingSide,
     "an unproven standing",
@@ -309,8 +314,8 @@ _UNPROVEN_WORDS = worded(
 def standing_words(
     side: _StandingSide, arm: str, control: str, *, higher_is_better: bool = True, provable: bool = False
 ) -> str:
-    """An undecided contrast the bet read, in words: ``v2 ahead of v1, undecided``; on a question's primary, which the bet
-    can still decide (``provable``), ``v2 ahead of v1, proof pending``.
+    """An undecided contrast the bet read that its luck says nothing of, in words: ``v2 ahead of v1, undecided``; on a
+    question's primary, which the bet can still decide (``provable``), ``v2 ahead of v1, proof pending``.
 
     :param side: Where the arm stands (:func:`standing_side`).
     :param arm: The arm read against the control, as the page names it.
@@ -1210,6 +1215,7 @@ __all__ = [
     "advice_worst_words",
     "allowed_words",
     "decided_words",
+    "PROOF_PENDING",
     "proof_bar_words",
     "evidence_sentence",
     "estimate_sentence",

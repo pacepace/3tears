@@ -130,6 +130,7 @@ from threetears.evals.analysis.report.luck_words import (
     LEAD,
     LIKELY_RANGE,
     LUCK_HEADER,
+    LUCK_TAGS,
     LUCK_UNKNOWN,
     SO_HEADER,
     NO_WORSE,
@@ -344,17 +345,17 @@ MARGIN_UNCLEAR = "unclear against the margin"
 
 def _cell_words(row: AspectReading, luck: ChangeLuck | None, held: Withheld | None) -> str:
     """What a row comes to beside its change, with the figure, as no column of the matrix holds it: by its luck where it
-    holds one (``likely worse, not shown (luck 8%)``), then what it is against its margin; one nothing is claimed of, that it is not
-    judged and why (``held``); else what it shows, an undecided row saying it holds no luck figure."""
+    holds one (``likely worse, not shown, luck 8%``), then what it is against its margin; one nothing is claimed of,
+    that it is not judged and why (``held``); else what it shows, an undecided row saying it holds no luck figure."""
     if held is not None:
         return held.short
     if luck is None:
         enough = min(row.control_cases, row.arm_cases) >= SMALL_N_BAND_FLOOR
         return f"{_row_words(row)}, {NO_LUCK}" if row.reading == "unclear" and enough else _row_words(row)
-    said = luck.beside(replace(luck, within=False).said)
+    said = luck.beside(replace(luck, within=False).said, in_brackets=True)
     if row.reading != "unclear":
         # It is decided, so its own word leads.
-        return luck.beside(_shown_words(row))
+        return luck.beside(_shown_words(row), in_brackets=True)
     return f"{said}; {MARGIN_UNCLEAR}" if row.margin is not None else said
 
 
@@ -491,7 +492,8 @@ def row_sentence(
         return f"{stands} {held.aside}"
     if luck is not None and row.reading == "unclear":
         if size is not None:
-            return f"{stands} {luck.said}"
+            # The size has said which way it runs.
+            return f"{stands} {f'but that {LUCK_TAGS["chance"]}' if luck.runs else luck.said}"
         said = luck.clause(row.arm_label, control)
         return said if row.margin is None else f"{said}; {MARGIN_UNCLEAR}"
     if _undecided(row):
@@ -1966,7 +1968,8 @@ def _rows_sentence(
         if not left(row)
     ]
     if decided:
-        clauses.append(", ".join(decided))
+        # A clause with a comma of its own would run into the next arm's.
+        clauses.append(("; " if any(", " in clause for clause in decided) else ", ").join(decided))
     return "; ".join(clauses)
 
 

@@ -71,10 +71,11 @@ _ADVICE = "Advice: switch to v2, though the gap could still be luck. At worst it
 #: The result's sentences on every surface: the decision, then the figures it rests on, as the contrasts table
 #: prints them.
 _LEAD = (
-    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or "
-    "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
-    "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
+    "Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went "
+    "unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows "
+    "v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it "
+    "needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of "
+    "89 for v2."
 )
 
 

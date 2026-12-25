@@ -134,10 +134,11 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 #: Rung 3's result as every surface says it: the decision, what the interval allows, what the whole-invoice check was
 #: met on for each arm.
 _RUNG_3_LEAD = (
-    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or "
-    "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
-    "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
+    "Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went "
+    "unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows "
+    "v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it "
+    "needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of "
+    "89 for v2."
 )
 
 #: What to do on rung 3's result, said above it on the print, the aspect's page and the campaign's.
@@ -195,8 +196,8 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
         bold = [re.sub(r"<[^>]+>", "", said) for said in re.findall(r"<strong>(.*?)</strong>", line, re.S)]
         # The decision and what holds it back: one reply that was no JSON was read on neither side.
         assert bold == [
-            "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm&#x27;s 90 trials went unread on it, "
-            "enough to change this)"
+            "Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm&#x27;s 90 "
+            "trials went unread on it, enough to change this)"
         ], (name, line)
         regular = re.sub(r"<strong>.*?</strong>", "", line, flags=re.S)
         assert "73 of 90 trials" in regular and "likely range allows v2" in regular, (name, line)
@@ -377,12 +378,13 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     (contrasts,) = [block for block in report.blocks if isinstance(block, TableBlock) and block.name == "comparisons"]
     (column,) = [column for column in contrasts.columns if column.key == "verdict"]
     assert column.term == "verdict"
-    cells = {row["reading"].text: row["verdict"].text.split(";")[0] for row in contrasts.rows}
+    cells = {row["reading"].text: row["verdict"].text for row in contrasts.rows}
     # The question's own reading, which its bet can still decide, says its proof is pending, and the one trial that
     # keeps it so; every other reading is secondary and undecided.
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
     assert cells.pop("Whole invoice score") == (
-        "v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this)"
+        "v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went unread on it, enough "
+        "to change this)"
     ), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
     # The page says its changes by their luck, so that is the word it defines.
