@@ -143,7 +143,7 @@ from threetears.evals.analysis.report.parts.words import (
     cases_counted,
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
-    STRICT_READ_ON,
+    CALLED_INTERVAL_NOTE,
     LUCK_WITHHELD_NOTE,
     NO_RANGE_NOTE,
     GRADED_COUNT_TEMPLATE,
@@ -339,9 +339,9 @@ def _luck_captions(
     context: ChartContext, changes: Sequence[_Change], reference: ChartReference | None, *, drawn_level: bool
 ) -> tuple[str, ...]:
     """What a change chart says under it of its changes' luck: which rows hold no luck figure, and why where it was
-    withheld; and, on a chart that draws the strict intervals beside it, what those are (:data:`STRICT_INTERVAL_NOTE`):
-    always where they are drawn for a line a decision is read on, else only where one reaches zero beside a change luck
-    would rarely give.
+    withheld; and, on a chart that draws no likely ranges beside it, what its lines are: always where they are drawn for a
+    line a decision is read on (:data:`STRICT_INTERVAL_NOTE`), else only where one reaches zero beside a change luck
+    would rarely give (:data:`CALLED_INTERVAL_NOTE`).
 
     :param reference: The chart's reference line, if any.
     :param drawn_level: Whether the chart draws its intervals.
@@ -357,11 +357,13 @@ def _luck_captions(
     )
     if beside and (reference is not None or crossing):
         several = compared_together(_drawn_families(context))
-        strict_note = STRICT_INTERVAL_NOTE.format(
-            gate=STRICT_READ_ON.format(line=reference.kind) if reference is not None else "",
-            every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else "",
+        notes.append(
+            STRICT_INTERVAL_NOTE.format(line=reference.kind)
+            if reference is not None
+            else CALLED_INTERVAL_NOTE.format(
+                every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else ""
+            )
         )
-        notes.append(strict_note)
     if any(change.shared for change in changes) and _one_base(changes) is None:
         notes.append(SHARED_CHANGES_NOTE)
     for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
@@ -740,11 +742,9 @@ def _contrast_change(
     here = forms.chart_quantity(figure_unit(report_input, key, kind=kind), change=True, measure=key, kind=kind)
     look = context.look.arm(contrast.arm)
     value = (printed_change(report_input, contrast) or 0.0) * here.factor
-    strict = (
-        (float(contrast.interval[0]) * here.factor, float(contrast.interval[1]) * here.factor)
-        if contrast.interval is not None
-        else None
-    )
+    # A line a decision is read on is read on the margin's own interval, where the contrast is called on another.
+    read = contrast.margin_interval if context.spec.reference and contrast.margin_interval else contrast.interval
+    strict = (float(read[0]) * here.factor, float(read[1]) * here.factor) if read is not None else None
     direction = {"regressed": "worse", "improved": "better"}.get(contrast.verdict, "")
     printed = forms.chart_note(value, here, measure=key, kind=kind)
     levels = contrast_levels(report_input, contrast)

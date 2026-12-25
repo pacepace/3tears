@@ -30,6 +30,7 @@ __all__ = [
     "NO_CLEAR_DIFFERENCE",
     "NO_LUCK",
     "SO_HEADER",
+    "CALLED_AND_LUCK",
     "STRICT_AND_LUCK",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
@@ -103,7 +104,7 @@ LUCK_NOT_READ: Final = "— (not read)"
 #: The head of the column that says what the change comes to, by its luck.
 SO_HEADER: Final = "So"
 
-#: What a change the strict test left undecided comes to where no luck figure is held: never "the same", and never
+#: What a change called neither better nor worse comes to where no luck figure is held: never "the same", and never
 #: that nothing was found. The longer form stands where no luck column or caption says the figure is missing.
 UNDECIDED: Final = "undecided"
 NO_LUCK: Final = "no luck figure"
@@ -112,8 +113,14 @@ UNDECIDED_NO_LUCK: Final = f"{UNDECIDED}, {NO_LUCK}"
 #: What a change shown to lie within its measure's declared margin adds to its verdict, whatever its luck.
 WITHIN_MARGIN: Final = "within the margin"
 
-#: What a change the strict test decided says of both readings, where a sentence states it.
+#: What a change shown to lie within its margin says of that and of its luck, where a sentence states both.
 STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {luck}."
+
+#: The same of a change called better or worse, whose luck here is its own, before the comparisons and looks it is
+#: called over are allowed for.
+CALLED_AND_LUCK: Final = (
+    "It is called over every comparison the campaign is decided on; read alone, luck would do this {luck}."
+)
 
 #: The one line that explains the figure and its bands, near the top of a page, once, off the edges :func:`luck_band`
 #: reads and the words every verdict carries, so a band moved or renamed is moved here too. It opens on the fact, with no

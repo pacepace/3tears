@@ -59,7 +59,7 @@ fingerprint) and every body that prints one is one value for every platform. Unt
 the bundle's statistics, and ``scaled_two_aspects`` held twelve entries a second time for the dev container.
 
 **Two entries are still held twice**, and neither is a fingerprint: ``scaled_two_aspects``' two bundles, each compared
-whole as computed, each holding one raw p-value (``multiple_comparisons.families[0].comparisons[i].p_raw``) that falls
+whole as computed, each holding one raw p-value (``multiple_comparisons.exploratory.comparisons[i].p_raw``) that falls
 on a twelfth-figure rounding boundary, the house rule's one stated exception. ``tpl-support``'s (``i`` 7) is
 ``0.0002075258921915114`` on the pool and ``0.00020752589219149962`` on the aarch64 dev container on glibc 2.39;
 ``tpl-escalation``'s (``i`` 6) is ``0.09776226763706064`` and ``0.0977622676370351``. Those two are the whole difference:

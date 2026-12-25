@@ -1,24 +1,25 @@
-"""What code reads off a campaign: each candidate against the control on every aspect, Holm across its aspects, and
-floors.
+"""What code reads off a campaign: each candidate against the control on every aspect, called with every other row the
+campaign is decided on (owner ruling, 2026-12-24), and floors.
 
-One real run gives the aspect's shape; each test sets the per-case pass shares its aspects read (``varied``), so the
-evidence behind every reading is exact. Twenty cases, each passed on every repeat or on none, so a share is 0 or 1.
-On these, the bounded interval on six cases gained of twenty clears zero at 95% and not at 97.5%; on seven it clears
-at 97.5% and not at 98.3%; on twelve, at every level the step-down reads. A drop mirrors it.
+Each campaign is stored trial by trial and assembled as a host's is, so its rows pass through everything a real one's
+do. Twenty cases, each passed on every repeat or on none, so a pass rate's luck is a coin's: ``n`` cases gained and none
+lost come up by luck once in ``2 ** (n - 1)``. No looks are planned, so a first look may spend half of the 1 in 20 and
+a row's figure is twice its luck, over the rows still to be called: seven cases read alone are shown (3.1%), and in a
+family of two are not (6.3%), where eight are.
 """
 
 from __future__ import annotations
 
 import random
+from collections.abc import Mapping, Sequence
 from typing import Literal
 
 import pytest
 
-from threetears.evals.analysis import AnalysisContextBundle, CampaignReadings, campaign_kind, campaign_readings
-from threetears.evals.analysis.campaign_readings import reading_name
+from threetears.evals.analysis import AnalysisContextBundle, campaign_kind, campaign_readings
+from threetears.evals.analysis.campaign_readings import AspectReading, margin_open, reading_name
 from threetears.evals.analysis.floors import evaluate_floor, floor_projection, floor_readings, floor_subject, read_floor
 from threetears.evals.analysis.stats import (
-    INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     bounded_difference_interval,
     holm_adjust,
@@ -27,353 +28,288 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.kernel import RefusedInput
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.declaration import BarOverride, CampaignArm, Floor, RateDrop
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.campaign_support import (
     CASES,
+    QUESTION,
     REPEATS,
-    MeasuredAspect,
     MeasuredKind,
+    called_as_one,
     joined,
     measured_kind,
-    arms_of,
-    campaign_of,
-    measured_aspect,
-    varied,
 )
+from packages.evals.tests.report_shapes_support import ArmTrials, AspectTrials, Shape, shape_of
 
-#: The run every test varies: both arms pass every case, so nothing but the varied shares separates them.
-_BASE: MeasuredAspect | None = None
-
-
-async def _base() -> MeasuredAspect:
-    """The one real run, measured once for the module."""
-    global _BASE
-    if _BASE is None:
-        _BASE = await measured_aspect("base", production=CASES, candidate=CASES)
-    return _BASE
+#: The attempts passing each case, the control's and then each candidate's.
+Passes = tuple[Sequence[int], ...]
 
 
-def _gained(cases: int) -> tuple[list[float], list[float]]:
+def _gained(cases: int) -> Passes:
     """The control failing every case, the candidate passing the first ``cases`` of them."""
-    return [0.0] * CASES, [1.0] * cases + [0.0] * (CASES - cases)
+    return [0] * CASES, [REPEATS] * cases + [0] * (CASES - cases)
 
 
-def _dropped(cases: int) -> tuple[list[float], list[float]]:
+def _dropped(cases: int) -> Passes:
     """The control passing every case, the candidate failing the first ``cases`` of them."""
-    return [1.0] * CASES, [0.0] * cases + [1.0] * (CASES - cases)
+    return [REPEATS] * CASES, [0] * cases + [REPEATS] * (CASES - cases)
 
 
-def _read(
-    base: MeasuredAspect,
-    shapes: dict[str, tuple[list[float], list[float]]],
+def _campaign(
+    shapes: Mapping[str, Passes],
     *,
-    margins: dict[str, float | None] | None = None,
-    floors: tuple[tuple[str, float], ...] = (),
-    lost: dict[str, int] | None = None,
-    unasked: tuple[str, ...] = (),
-) -> CampaignReadings:
-    """The readings of a campaign of one aspect per ``shapes`` entry, each its shares, its margin and its floors; an
-    ``unasked`` aspect is asked no question, so every reading on it is a lead."""
-    margins = margins or {}
-    campaign = campaign_of(
-        base,
-        [(label, margins.get(label, 10.0)) for label in shapes],
-        floors=[(label, RateDrop(max_points=points)) for label, points in floors],
-    )
-    bundles = {
-        label: varied(base.bundle, aspect=label, control=control, candidate=candidate, lost=(lost or {}).get(label, 0))
-        for label, (control, candidate) in shapes.items()
-    }
-    bundles = {
-        label: bundle.model_copy(
-            update={"reading_scope": bundle.reading_scope.model_copy(update={"questions_declared": False})}
+    margins: Mapping[str, float | None] | None = None,
+    floors: Mapping[str, float] | None = None,
+    lost: tuple[int, int] = (0, 0),
+    apart: bool = False,
+    asked: bool = True,
+) -> Shape:
+    """A campaign of one aspect per ``shapes`` entry: its passes, its margin (10 points where none is named) and its
+    floor. ``lost`` is each side's last cases lost to the test setup, ``apart`` gives every candidate cases of its own,
+    and ``asked`` false asks no question, so every row is a lead's question and still called."""
+    aspects = [
+        AspectTrials(
+            label=label,
+            margin=(margins or {}).get(label, 10.0),
+            floors=[RateDrop(max_points=(floors or {})[label])] if label in (floors or {}) else [],
+            arms=[
+                ArmTrials(
+                    label=arm, k=REPEATS, passes=passes, lost=lost[index > 0], starts=CASES if apart and index else 0
+                )
+                for index, (arm, passes) in enumerate(zip(("production", "v2", "v3"), sides, strict=False))
+            ],
         )
-        if label in unasked
-        else bundle
-        for label, bundle in bundles.items()
-    }
-    return campaign_readings(campaign, bundles, arms=arms_of(base))
+        for label, sides in shapes.items()
+    ]
+    return shape_of("support", aspects, control=True, question=QUESTION if asked else "")
 
 
-def _level(k: int) -> float:
-    return 1.0 - SIGNIFICANCE_ALPHA / k
+def _rows(shape: Shape) -> dict[str, AspectReading]:
+    """A campaign's rows by aspect, one candidate in it."""
+    return {row.aspect: row for row in shape.readings.readings}
 
 
-async def test_gains_step_down_across_three_aspects_each_at_its_own_holm_level() -> None:
-    read = _read(await _base(), {"tone": _gained(12), "speed": _gained(7), "billing": _gained(6)})
-    by = {row.aspect: row for row in read.readings}
-    assert [by[label].reading for label in ("tone", "speed", "billing")] == ["better", "better", "better"]
-    # Twelve clears at a third of α; seven only once tone has left the family; six only once both have.
-    assert by["tone"].gain_confidence == pytest.approx(_level(3))
-    assert by["speed"].gain_confidence == pytest.approx(_level(2))
-    assert by["billing"].gain_confidence == pytest.approx(_level(1))
-    gains = [by[label].gain_p for label in ("tone", "speed", "billing")]
-    assert all(p is not None for p in gains)
-    assert [by[label].gain_p_holm for label in ("tone", "speed", "billing")] == pytest.approx(
-        holm_adjust([p for p in gains if p is not None])
-    )
-    # Each p is on its family's grid, so a row shown has an adjusted p of at most α, exactly, as a host filters it.
-    assert all((row.gain_p_holm or 1.0) <= SIGNIFICANCE_ALPHA for row in read.readings)
+def _luck(cases: int) -> float:
+    """How often luck alone moves ``cases`` cases all one way and none the other."""
+    return 2.0 ** (1 - cases)
+
+
+async def test_every_row_a_campaign_is_decided_on_is_corrected_with_every_other() -> None:
+    shape = _campaign({"tone": _gained(12), "speed": _gained(9), "billing": _gained(7)})
+    by = _rows(shape)
+    lucks = [_luck(12), _luck(9), _luck(7)]
+    rows = [by[label] for label in ("tone", "speed", "billing")]
+    assert shape.readings.family_size == 3
+    assert [row.p for row in rows] == pytest.approx(lucks)
+    # A first look with none planned may spend half of the 5%, so each luck counts double; then Holm over the three.
+    assert [row.p_holm for row in rows] == pytest.approx(holm_adjust([2 * luck for luck in lucks]))
+    assert [row.reading for row in rows] == ["better", "better", "better"]
+    # Every row is called, so every interval is read at the last step's level: what the look may spend, over one row.
+    assert [row.confidence for row in rows] == pytest.approx([1 - SIGNIFICANCE_ALPHA / 2] * 3)
 
 
 async def test_a_gain_alone_shown_is_not_shown_once_the_family_must_correct_for_it() -> None:
-    base = await _base()
-    alone = _read(base, {"billing": _gained(6)})
-    assert alone.readings[0].reading == "better"
-    together = _read(base, {"tone": _gained(12), "speed": _gained(6), "billing": _gained(6)})
-    by = {row.aspect: row for row in together.readings}
+    (alone,) = _campaign({"billing": _gained(7)}).readings.readings
+    assert alone.reading == "better"
+    by = _rows(_campaign({"tone": _gained(12), "speed": _gained(7), "billing": _gained(7)}))
     assert by["tone"].reading == "better"
-    # With tone shown, the step reads the other two at 97.5%, where six of twenty does not clear, and stops there. A
-    # gain of thirty points is no worse than the 10-point margin, which the row says instead.
+    # With tone called, the other two are read over two rows, where seven of twenty comes up too often, and the
+    # correction stops there. A gain of thirty-five points is no worse than the 10-point margin, which the row says.
     assert by["speed"].reading == by["billing"].reading == "within_margin"
-    assert by["billing"].gain_confidence == pytest.approx(_level(2))
-    assert by["billing"].gain_interval is not None and by["billing"].gain_interval[0] <= 0
-    # Its 95% interval clears zero; the reason says which level took the gain away, and blames no lost trials.
-    assert by["billing"].within_interval is not None and by["billing"].within_interval[0] > 0
-    assert by["billing"].reason == (
-        "v2's drop is shown to stay within 10 points; its gain clears zero at 95%, not at the 97.5% its gains are "
-        "read at, corrected across v2's aspects"
+    assert by["billing"].confidence == pytest.approx(1 - SIGNIFICANCE_ALPHA / 4)
+    assert by["billing"].interval is not None and by["billing"].interval[0] == 0
+    assert by["billing"].reason == "v2's drop is shown to stay within 10 points"
+    # Where nothing can be said of a margin, the reason says luck was ruled out on the row alone and not over all.
+    bare = _rows(_campaign({"speed": _dropped(7), "billing": _dropped(7)}, margins={"speed": None, "billing": None}))
+    assert bare["billing"].reading == "unclear"
+    assert bare["billing"].reason == (
+        "v2's drop is more than luck read on its own, and not over every row the campaign is decided on and every look "
+        "it may have"
     )
 
 
-async def test_drops_step_down_on_their_own_family_against_each_margin() -> None:
-    margins: dict[str, float | None] = {"tone": 0.5, "speed": 0.5, "billing": 0.5}
-    read = _read(
-        await _base(),
-        {"tone": _dropped(12), "speed": _dropped(7), "billing": _dropped(6)},
-        margins=margins,
+async def test_a_drop_is_read_against_zero_and_the_margin_is_a_second_fact() -> None:
+    """Owner rulings, 2026-12-24: worse is worse than the control by more than luck, whatever margin was declared, and a
+    row shown worse may be shown within its margin too. Both are said, each by its own test."""
+    by = _rows(
+        _campaign(
+            {"tone": _dropped(12), "speed": _dropped(9), "billing": _dropped(7)},
+            margins={"tone": 0.5, "speed": 80.0, "billing": 60.0},
+        )
     )
-    by = {row.aspect: row for row in read.readings}
     assert [by[label].reading for label in ("tone", "speed", "billing")] == ["worse", "worse", "worse"]
-    assert by["tone"].drop_confidence == pytest.approx(_level(3))
-    assert by["speed"].drop_confidence == pytest.approx(_level(2))
-    assert by["billing"].drop_confidence == pytest.approx(_level(1))
-    drops = [by[label].drop_p for label in ("tone", "speed", "billing")]
-    assert [by[label].drop_p_holm for label in ("tone", "speed", "billing")] == pytest.approx(
-        holm_adjust([p for p in drops if p is not None])
+    assert [by[label].within_margin for label in ("tone", "speed", "billing")] == [False, True, False]
+    assert by["tone"].reason == (
+        "v2's drop below production is shown: its whole interval is below zero; v2 passed 24 of 60 to production's 60, "
+        "a drop that exceeds the margin of 0.5 points on its whole interval (at least 29.9)"
     )
-    # The gains are a family of their own: none of them is shown, and their levels say so.
-    assert all(row.gain_confidence == pytest.approx(_level(3)) for row in read.readings)
+    assert by["speed"].reason == (
+        "v2's drop below production is shown: its whole interval is below zero; v2's drop is shown to stay within 80 "
+        "points (it is at most 75.1)"
+    )
+    # Within the margin is read as a floor reads it: at 95% on its own, by the test that assumes nothing.
+    assert by["speed"].within_interval is not None and by["speed"].within_interval[0] > -80.0
+    assert by["billing"].within_interval is not None and by["billing"].within_interval[0] < -60.0
 
 
-async def test_gains_and_drops_are_corrected_apart() -> None:
-    read = _read(await _base(), {"tone": _gained(6), "billing": _dropped(6)}, margins={"tone": 0.5, "billing": 0.5})
-    by = {row.aspect: row for row in read.readings}
-    # Each direction's family holds two rows, so each is read at 97.5% first, where six of twenty clears neither;
-    # one family of four would read them at 98.75%.
-    assert by["tone"].gain_confidence == pytest.approx(_level(2))
-    assert by["billing"].drop_confidence == pytest.approx(_level(2))
-    # Neither is shown its way: tone's gain is no worse than the half-point margin; billing's drop, not shown past it
-    # corrected, is past it at 95% on its own, so it is not within the margin either.
+async def test_gains_and_drops_are_corrected_together() -> None:
+    by = _rows(_campaign({"tone": _gained(7), "billing": _dropped(7)}))
+    # Either alone is shown; over two rows neither is, whichever way each went.
+    assert by["tone"].p_holm == by["billing"].p_holm == pytest.approx(4 * _luck(7))
     assert (by["tone"].reading, by["billing"].reading) == ("within_margin", "unclear")
-    assert by["billing"].within_interval is not None and by["billing"].within_interval[1] < -0.5
+    by = _rows(_campaign({"tone": _gained(8), "billing": _dropped(8)}))
+    assert (by["tone"].reading, by["billing"].reading) == ("better", "worse")
 
 
-async def test_an_asked_aspect_with_no_margin_is_a_superiority_question_its_drop_read_against_zero() -> None:
+async def test_an_asked_aspect_with_no_margin_is_a_superiority_question() -> None:
     """Owner, 2026-11-06: the question's type decides the margin. Asked with none, a candidate is shown better, shown
-    worse or neither, each against zero and Holm-corrected as a gain is; no margin is assumed, so nothing reads no
-    worse than one and nothing is projected toward one."""
-    base = await _base()
-    (worse,) = _read(base, {"billing": _dropped(15)}, margins={"billing": None}).readings
+    worse or neither; no margin is assumed, so nothing reads no worse than one and nothing is projected toward one."""
+    (worse,) = _campaign({"billing": _dropped(15)}, margins={"billing": None}).readings.readings
     assert worse.confirmatory and worse.margin is None and worse.reading == "worse"
-    assert worse.drop_interval is not None and worse.drop_interval[1] < 0
-    assert worse.drop_p_holm is not None and worse.drop_p_holm <= SIGNIFICANCE_ALPHA
-    assert worse.within_interval is None and worse.projection is None
+    assert worse.interval is not None and worse.interval[1] < 0
+    assert worse.p_holm is not None and worse.p_holm <= SIGNIFICANCE_ALPHA
+    assert worse.within_interval is None and not worse.within_margin and worse.projection is None
     assert worse.reason == "v2's drop below production is shown: its whole interval is below zero"
-    (better,) = _read(base, {"billing": _gained(15)}, margins={"billing": None}).readings
-    assert better.reading == "better" and better.drop_p_holm is not None and better.drop_p_holm > SIGNIFICANCE_ALPHA
-    # Six cases dropped of twenty clear zero at 95%, the level a family of one reads; with a second aspect in the
-    # drops' family the first step reads 97.5%, where six does not clear, so neither direction is shown.
-    (six,) = _read(base, {"billing": _dropped(6)}, margins={"billing": None}).readings
-    assert six.reading == "worse" and six.drop_confidence == pytest.approx(_level(1))
-    pair = _read(base, {"billing": _dropped(6), "tone": _dropped(6)}, margins={"billing": None, "tone": None})
-    by = {row.aspect: row for row in pair.readings}
-    assert by["billing"].reading == by["tone"].reading == "unclear"
-    assert by["billing"].drop_confidence == pytest.approx(_level(2))
-    assert (
-        by["billing"].reason
-        == "v2's drop clears zero at 95%, not at the 97.5% its drops are read at, corrected across v2's aspects"
-    )
-    (even,) = _read(base, {"billing": _dropped(0)}, margins={"billing": None}).readings
-    assert (
-        even.reading == "unclear" and even.reason == "its interval reaches zero, so v2 and production are not separated"
-    )
+    (better,) = _campaign({"billing": _gained(15)}, margins={"billing": None}).readings.readings
+    assert better.reading == "better"
+    (even,) = _campaign({"billing": _dropped(0)}, margins={"billing": None}).readings.readings
+    assert even.reading == "unclear" and even.interval is None and even.p == 1.0
+    assert even.reason == "every case read the same on both arms, so v2 and production are not separated"
 
 
-async def test_an_unasked_aspect_with_no_margin_is_never_shown_worse_and_tests_no_drop() -> None:
-    read = _read(await _base(), {"billing": _dropped(15)}, margins={"billing": None}, unasked=("billing",))
-    (row,) = read.readings
+async def test_a_campaign_that_asks_nothing_is_called_by_the_same_rule() -> None:
+    """Owner ruling, 2026-12-24: undeclared, each aspect's pass rate decides, and a call means the same on every one."""
+    (row,) = _campaign({"billing": _dropped(15)}, margins={"billing": None}, asked=False).readings.readings
     assert not row.confirmatory
-    assert row.reading == "unclear"
-    assert row.margin is None and row.drop_interval is None and row.drop_p is None and row.drop_p_holm is None
-    assert row.projection is None
-    assert "no margin was declared" in row.reason
-    assert row.gain_interval is not None and row.gain_interval[1] < 0
+    assert row.reading == "worse" and row.interval is not None and row.interval[1] < 0
 
 
-async def test_floors_are_read_uncorrected_while_the_readings_are_corrected() -> None:
-    read = _read(
-        await _base(),
-        {"tone": _dropped(12), "speed": _dropped(6), "billing": _dropped(6)},
-        margins={"tone": 0.5, "speed": 0.5, "billing": 0.5},
-        floors=(("billing", 0.5),),
-    )
-    by = {row.aspect: row for row in read.readings}
+async def test_a_gap_every_case_shares_is_called_and_states_no_interval() -> None:
+    """Every case moved by one amount leaves no spread to read an interval from, and the gap is no less shown."""
+    (rose,) = _campaign({"billing": _gained(CASES)}).readings.readings
+    assert rose.reading == "better" and rose.interval is None and rose.confidence is None
+    assert rose.p == pytest.approx(_luck(CASES))
+    assert rose.reason == "v2's gain over production is shown: every case rose by the same amount"
+
+
+async def test_floors_are_read_uncorrected_while_the_rows_are_corrected() -> None:
+    margins = {"tone": 0.5, "speed": 0.5, "billing": 0.5}
+    shapes = {"tone": _dropped(12), "speed": _dropped(7), "billing": _dropped(7)}
+    shape = _campaign(shapes, margins=margins, floors={"billing": 0.5})
+    by = _rows(shape)
     assert by["billing"].reading == "unclear"
-    (status,) = read.floors
+    (status,) = shape.readings.floors
     assert status.aspect == "billing" and status.status == "broken" and status.floor == "billing/rate_drop/*"
-    assert read.broken_floors() == [status]
+    assert shape.readings.broken_floors() == [status]
     assert status.interval is not None and status.interval[1] < -0.5
-    # The reading's interval is wider: read at the family's level, it reaches back within the margin.
-    assert by["billing"].drop_interval is not None and by["billing"].drop_interval[1] > -0.5
+    # The row's own interval is read over the campaign's rows, so it reaches back to zero.
+    assert by["billing"].interval is not None and by["billing"].interval[1] == 0
 
 
-def _shares(rng: random.Random, cases: int, shift: float) -> tuple[list[float], list[float]]:
-    """Random per-case shares in thirds, the candidate's moved by ``shift`` thirds on a random share of cases."""
-    thirds = [0.0, 1 / 3, 2 / 3, 1.0]
-    control = [rng.choice(thirds) for _ in range(cases)]
-    candidate = [min(1.0, max(0.0, value + shift / 3)) if rng.random() < 0.6 else value for value in control]
-    return control, candidate
+def _shares(rng: random.Random, shift: int) -> Passes:
+    """Random passes of three attempts a case, the candidate's moved by ``shift`` attempts on a random share of cases."""
+    control = [rng.randint(0, REPEATS) for _ in range(CASES)]
+    return control, _moved(rng, control, shift)
 
 
-#: The run the two-candidate tests vary: a second candidate, v3, beside v2.
-_BASE3: MeasuredAspect | None = None
+def _moved(rng: random.Random, control: Sequence[int], shift: int) -> list[int]:
+    return [min(REPEATS, max(0, value + shift)) if rng.random() < 0.6 else value for value in control]
 
 
-async def _base3() -> MeasuredAspect:
-    """The one real run with two candidates, measured once for the module."""
-    global _BASE3
-    if _BASE3 is None:
-        _BASE3 = await measured_aspect("base3", production=CASES, candidate=CASES, third=CASES)
-    return _BASE3
-
-
-async def test_a_one_aspect_floor_and_each_candidate_s_reading_on_the_same_rate_and_margin_never_disagree() -> None:
-    base = await _base3()
-    assert base.third is not None
+async def test_a_one_aspect_floor_and_the_row_s_margin_on_the_same_rate_never_disagree() -> None:
     rng = random.Random(846)
-    seen = set()
+    seen: set[tuple[str, bool]] = set()
     for index in range(14):
         margin = rng.choice([5.0, 10.0, 20.0])
-        # Below the case floor one time in four and lost trials one time in three. The first two shapes are one
-        # candidate shown worse beside one shown better, paired and then unpaired, so every reading is met both ways
-        # (an unpaired row left unclear projects slowly, so the random ones are paired).
-        cases = 4 if index % 4 == 3 else CASES
-        paired = index != 1
-        control, v2 = _shares(rng, cases, (-3, -2, -1, 0, 1, 2, 3)[index % 7])
-        _, v3 = _shares(rng, cases, (3, 1, -1, -3, 2, 0, -2)[index % 7])
-        if index < 2:
-            control, v2, v3 = [1.0] * 10 + [0.0] * 10, [0.0] * 20, [1.0] * 20
-        lost = rng.choice([0, 0, 2, 6]) if cases == CASES and index > 1 else 0
-        campaign = campaign_of(base, [("billing", margin)], floors=[("billing", RateDrop(max_points=margin))])
-        bundle = varied(
-            base.bundle,
-            aspect="billing",
-            control=control,
-            candidate=v2,
-            also={base.third: v3},
-            lost=lost,
-            paired=paired,
+        control, v2 = _shares(rng, (-3, -2, -1, 0, 1, 2, 3)[index % 7])
+        v3 = _moved(rng, control, (3, 1, -1, -3, 2, 0, -2)[index % 7])
+        if index == 1:
+            control, v2, v3 = [REPEATS] * 10 + [0] * 10, [0] * CASES, [REPEATS] * CASES
+        shape = _campaign(
+            {"billing": (control, v2, v3)},
+            margins={"billing": margin},
+            floors={"billing": margin},
+            lost=(0, rng.choice([0, 0, 2])) if index > 1 else (0, 0),
+            apart=index == 1,
         )
-        read = campaign_readings(campaign, {"billing": bundle}, arms=arms_of(base))
+        read = shape.readings
         assert len(read.readings) == 2 and len(read.floors) == 2
         for row, status in zip(read.readings, read.floors, strict=True):
             assert row.arm == status.arm
-            # One aspect: each candidate's family is one row, one step, at the floor's own level.
-            assert row.drop_confidence == INTERVAL_LEVEL and row.gain_confidence == INTERVAL_LEVEL
-            readings = floor_readings(bundle, base.control, row.arm)
             verdict = read_floor(
                 Floor(aspect="billing", clause=RateDrop(max_points=margin)),
-                readings,
+                floor_readings(shape.bundles["billing"], shape.key("production"), row.arm),
                 control="production",
                 candidate=row.arm_label,
             )
             pass_rate = next(rate for rate in verdict.rates if rate.rate.measure is None)
-            assert (pass_rate.outcome == "broken") == (row.reading == "worse")
-            # Held is the row no worse than the margin, unless its gain is shown, which says more.
-            assert (pass_rate.outcome == "held") == (row.reading in ("better", "within_margin"))
-            if row.reading == "worse":
-                assert status.status == "broken"
-                assert row.drop_interval is not None and status.interval == pytest.approx(row.drop_interval)
+            # Held is the row's drop shown within its margin, whatever the row is called.
+            assert (pass_rate.outcome == "held") == row.within_margin
+            assert row.within_interval is not None and pass_rate.rate.interval is not None
+            assert row.within_interval == pytest.approx(tuple(100 * end for end in pass_rate.rate.interval))
             if row.reading == "within_margin":
                 # The row is the floor's reading of the pass rate; the floor itself holds only once every rate its
                 # clause reads holds, so it may stay unclear on a check's rate beside the row.
-                assert pass_rate.outcome == "held" and row.reason == pass_rate.reason.stored()
-                assert status.status in ("held", "unclear")
-                assert row.within_interval is not None and pass_rate.rate.interval is not None
-                assert row.within_interval == pytest.approx(tuple(100 * end for end in pass_rate.rate.interval))
-            seen.add(row.reading)
-    assert seen == {"better", "worse", "within_margin", "unclear"}
+                assert row.reason == pass_rate.reason.stored() and status.status in ("held", "unclear")
+            seen.add((row.reading, row.within_margin))
+    assert {reading for reading, _ in seen} == {"better", "worse", "within_margin", "unclear"}
 
 
-async def test_two_candidates_do_not_share_a_family() -> None:
-    base = await _base3()
-    assert base.third is not None
-    control, gained = _gained(6)
-    for labels in (("billing",), ("billing", "tone")):
-        campaign = campaign_of(base, [(label, 10.0) for label in labels])
-        bundles = {
-            label: varied(base.bundle, aspect=label, control=control, candidate=gained, also={base.third: gained})
-            for label in labels
-        }
-        read = campaign_readings(campaign, bundles, arms=arms_of(base))
-        # Each candidate's family holds its own aspects alone: one aspect reads both at 95%, where six of twenty
-        # clears; one family over both candidates would read them at 97.5%, where it does not.
-        rows = [row for row in read.readings if row.aspect == "billing"]
-        assert {row.arm_label for row in rows} == {"v2", "v3"}
-        if labels == ("billing",):
-            assert [row.reading for row in rows] == ["better", "better"]
-            assert all(row.gain_confidence == pytest.approx(_level(1)) for row in rows)
-        else:
-            assert all(row.gain_confidence == pytest.approx(_level(2)) for row in rows)
-            assert all(row.reading == "within_margin" for row in read.readings)
+async def test_two_candidates_are_corrected_together() -> None:
+    """Owner ruling, 2026-12-24: any call at all is what the 1 in 20 is of, so a second candidate counts like a second
+    aspect. Seven cases gained is shown of a lone candidate and of neither of two; eight is shown of both."""
+    control, gained = _gained(7)
+    (alone,) = _campaign({"billing": (control, gained)}).readings.readings
+    assert alone.reading == "better"
+    pair = _campaign({"billing": (control, gained, gained)}).readings
+    assert pair.family_size == 2 and {row.arm_label for row in pair.readings} == {"v2", "v3"}
+    assert [row.reading for row in pair.readings] == ["within_margin", "within_margin"]
+    control, more = _gained(8)
+    assert [row.reading for row in _campaign({"billing": (control, more, more)}).readings.readings] == [
+        "better",
+        "better",
+    ]
 
 
-async def test_a_holm_adjusted_p_is_at_most_alpha_exactly_where_the_row_is_shown() -> None:
-    base = await _base()
+async def test_a_corrected_figure_is_at_most_alpha_exactly_where_the_row_is_called() -> None:
     rng = random.Random(851)
-    for index in range(10):
-        cases = 4 if index % 3 == 2 else CASES
-        shapes = {label: _shares(rng, cases, rng.choice([-3, -2, 0, 2, 3])) for label in ("tone", "speed", "billing")}
+    seen = set()
+    for _ in range(10):
+        shapes = {label: _shares(rng, rng.choice([-3, -2, 0, 2, 3])) for label in ("tone", "speed", "billing")}
         margins = {label: rng.choice([None, 10.0, 20.0]) for label in shapes}
-        read = _read(base, shapes, margins=margins, lost={"speed": rng.choice([0, 9])})
-        for row in read.readings:
-            within = SIGNIFICANCE_ALPHA * (1 + 1e-9)
-            assert ((row.gain_p_holm or 1.0) <= within) == (row.reading == "better")
-            assert ((row.drop_p_holm or 1.0) <= within) == (row.reading == "worse")
+        for row in _campaign(shapes, margins=margins, lost=(0, rng.choice([0, 9]))).readings.readings:
+            assert row.p_holm is not None
+            assert (row.p_holm <= SIGNIFICANCE_ALPHA) == (row.reading in ("better", "worse"))
+            seen.add(row.reading)
+    assert {"better", "worse"} < seen
 
 
-async def test_a_gain_its_lost_trials_could_take_back_has_no_p_below_one() -> None:
-    # The interval on the per-case shares clears zero, but with 45 of the candidate's 60 trials lost and each given its
-    # worst outcome, the candidate could still trail: the gate fails, so the row is not shown better and its p is 1.
-    # Given every lost trial its worst outcome it trails by at most 8.3 points, within the margin, and the row says so.
-    base = await _base()
-    control = [1 / 3] * CASES
-    candidate = [1.0] * 12 + [1 / 3] * 8
-    read = _read(base, {"billing": (control, candidate)}, lost={"billing": 45})
-    (row,) = read.readings
-    assert row.reading == "within_margin"
-    assert row.reason == (
-        "v2's drop is shown to stay within 10 points; its gain clears zero, but the lost trials could still take it back"
-    )
-    assert row.gain_interval is not None and row.gain_interval[0] > 0
-    assert row.gain_p == 1.0 and row.gain_p_holm == 1.0
+async def test_a_gap_the_trials_the_setup_lost_could_close_is_called_nothing() -> None:
+    """The control was lost on eight cases and passed none of the twelve it was read on; the candidate passed eight of
+    those. Were every lost trial a pass the two would tie, so nothing is called, and the row states no interval."""
+    (row,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(8, 0)).readings.readings
+    assert row.reading == "unclear" and row.p == 1.0 and row.p_holm == 1.0 and row.interval is None
+    assert "lost" in row.reason
+    # Two cases lost of the same twenty could not close it, so it is called.
+    (called,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(2, 0)).readings.readings
+    assert called.reading == "better"
 
 
-def test_the_bounded_interval_nests_over_the_step_down_s_levels() -> None:
-    # The step-down never relies on it (a row counts as shown only where every looser level shows it too), but on
-    # realistic shares it holds, so that rule changes nothing a reader would see.
+def test_a_bounded_interval_at_a_stricter_level_holds_every_looser_one() -> None:
     rng = random.Random(7)
+    thirds = [0.0, 1 / 3, 2 / 3, 1.0]
     for _ in range(60):
         cases = rng.choice([5, 8, 12, 20, 30])
         paired = rng.random() < 0.7
-        control, candidate = _shares(rng, cases, rng.choice([-3, -1, 0, 1, 3]))
+        control = [rng.choice(thirds) for _ in range(cases)]
+        shift = rng.choice([-1.0, -1 / 3, 0.0, 1 / 3, 1.0])
+        candidate = [min(1.0, max(0.0, value + shift)) if rng.random() < 0.6 else value for value in control]
         if not paired:
-            candidate = [rng.choice([0.0, 1 / 3, 2 / 3, 1.0]) for _ in range(cases + rng.choice([0, 3]))]
+            candidate = [rng.choice(thirds) for _ in range(cases + rng.choice([0, 3]))]
         wider = None
         for k in range(1, 6):
             interval = bounded_difference_interval(
-                control, candidate, paired=paired, value_range=(0.0, 1.0), confidence=_level(k)
+                control, candidate, paired=paired, value_range=(0.0, 1.0), confidence=1.0 - SIGNIFICANCE_ALPHA / k
             )
             assert interval is not None
             if wider is not None:
@@ -382,42 +318,34 @@ def test_the_bounded_interval_nests_over_the_step_down_s_levels() -> None:
 
 
 async def test_a_reading_and_its_interval_never_contradict() -> None:
-    base = await _base()
     rng = random.Random(3)
+    seen = set()
     for _ in range(12):
         shapes = {
-            label: _shares(rng, CASES, rng.choice([-3, -1, 0, 1, 3]))
+            label: _shares(rng, rng.choice([-3, -1, 0, 1, 3]))
             for label in ("tone", "speed", "billing")[: rng.choice([1, 2, 3])]
         }
         margins = {label: rng.choice([None, 10.0, 20.0]) for label in shapes}
-        read = _read(base, shapes, margins=margins)
-        for row in read.readings:
-            if row.reading == "better":
-                assert row.gain_interval is not None and row.gain_interval[0] > 0
-            if row.reading == "worse":
-                # Past the margin, or past zero where a question asks the aspect with no margin (superiority).
-                assert (row.margin is not None or row.confirmatory) and row.drop_interval is not None
-                assert row.drop_interval[1] < -(row.margin or 0)
-            if row.reading == "within_margin":
-                assert row.margin is not None and row.within_interval is not None
-                assert row.within_interval[0] > -row.margin
-                assert row.gain_interval is None or row.gain_interval[0] <= 0 or "lost" in row.reason
-            if row.reading == "unclear":
-                assert row.gain_interval is None or row.gain_interval[0] <= 0 or "lost" in row.reason
-                assert row.drop_interval is None or row.drop_interval[1] >= -(row.margin or 0) or "lost" in row.reason
-                if row.margin is not None and row.within_interval is not None:
-                    assert row.within_interval[0] <= -row.margin or "lost" in row.reason or "separate" in row.reason
-            # The projection is the unclear row's alone, and only where a margin bounds the drop.
-            assert (row.projection is not None) <= (row.reading == "unclear" and row.margin is not None)
+        for row in _campaign(shapes, margins=margins).readings.readings:
+            if row.interval is None:
+                # Every case read the same on both arms: no spread to read an interval from, and nothing to call.
+                assert row.change == 0 and row.reading in ("within_margin", "unclear")
+            else:
+                assert (row.interval[0] > 0) == (row.reading == "better")
+                assert (row.interval[1] < 0) == (row.reading == "worse")
+                assert row.interval[0] <= row.change <= row.interval[1]
+            within = row.margin is not None and row.within_interval is not None and row.within_interval[0] > -row.margin
+            assert row.within_margin == within
+            if row.reading in ("within_margin", "unclear"):
+                assert (row.reading == "within_margin") == within
+            # The projection is a row's whose margin's own test left it open, one shown worse than zero among them.
+            assert (row.projection is not None) <= margin_open(row)
+            seen.add(row.reading)
+    assert seen == {"better", "worse", "within_margin", "unclear"}
 
 
 async def test_only_an_unclear_row_with_a_margin_carries_the_cases_that_would_settle_it() -> None:
-    read = _read(
-        await _base(),
-        {"tone": _gained(12), "speed": _dropped(12), "billing": _gained(2)},
-        margins={"tone": 10.0, "speed": 10.0, "billing": 10.0},
-    )
-    by = {row.aspect: row for row in read.readings}
+    by = _rows(_campaign({"tone": _gained(12), "speed": _dropped(12), "billing": _gained(2)}))
     assert (by["tone"].reading, by["speed"].reading, by["billing"].reading) == ("better", "worse", "unclear")
     assert by["tone"].projection is None and by["speed"].projection is None
     projection = by["billing"].projection
@@ -428,25 +356,22 @@ async def test_only_an_unclear_row_with_a_margin_carries_the_cases_that_would_se
 async def test_a_row_no_worse_than_the_margin_reads_as_its_floor_does_and_has_nothing_to_settle() -> None:
     # Both arms pass every trial on every aspect: at 95% the drop is at most 19 points, within a 20-point margin on
     # each, so the row reads no worse than the margin on the floor's own interval, uncorrected across the aspects.
-    base = await _base()
-    read = _read(
-        base,
-        {"tone": _dropped(0), "speed": _dropped(0), "billing": _dropped(0)},
-        margins={"tone": 20.0, "speed": 20.0, "billing": 20.0},
-        floors=(("tone", 20.0), ("speed", 20.0), ("billing", 20.0)),
+    labels = ("tone", "speed", "billing")
+    shape = _campaign(
+        dict.fromkeys(labels, _dropped(0)), margins=dict.fromkeys(labels, 20.0), floors=dict.fromkeys(labels, 20.0)
     )
+    read = shape.readings
     assert len(read.readings) == 3 and len(read.floors) == 3
     for row, status in zip(read.readings, read.floors, strict=True):
         assert row.aspect == status.aspect
         assert row.reading == "within_margin" and status.status == "held"
         assert row.within_interval is not None and status.interval == pytest.approx(row.within_interval)
         assert row.within_interval[0] > -20.0 and row.within_interval[0] < -15.0
-        said = status.reason(floor_subject(status.decision, base.bundle), control=read.control_label)
+        said = status.reason(floor_subject(status.decision, shape.bundles[row.aspect]), control=read.control_label)
         assert row.reason == said == "v2's drop is shown to stay within 20 points (it is at most 19)"
         assert row.projection is None
-        # Not shown better: the gain family read it at the family's level, where the interval reaches zero.
-        assert row.gain_confidence == pytest.approx(_level(3))
-        assert row.gain_interval is not None and row.gain_interval[0] <= 0
+        # Nothing differed, so luck gives it every time.
+        assert row.p_holm == 1.0
     assert read.broken_floors() == []
 
 
@@ -454,21 +379,20 @@ async def test_an_unclear_row_s_cases_to_settle_are_its_floor_s_own_count() -> N
     # The candidate fails one case of twenty: at 95% its drop could be as much as 28.4 points, past a 15-point
     # margin, so the row is unclear and counts the cases that would show it within the margin at that same level,
     # the floor's, so the two counts are one.
-    base = await _base()
-    read = _read(base, {"billing": _dropped(1)}, margins={"billing": 15.0}, floors=(("billing", 15.0),))
-    (row,) = read.readings
-    (status,) = read.floors
+    shape = _campaign({"billing": _dropped(1)}, margins={"billing": 15.0}, floors={"billing": 15.0})
+    bundle = shape.bundles["billing"]
+    (row,) = shape.readings.readings
+    (status,) = shape.readings.floors
     assert row.reading == "unclear" and status.status == "unclear"
     assert row.reason == (
         "its interval reaches zero, and v2's drop is not shown to stay within 15 points (it could be as much as 28.4)"
     )
-    assert status.reason(floor_subject(status.decision, base.bundle), control=read.control_label) == (
+    assert status.reason(floor_subject(status.decision, bundle), control=shape.readings.control_label) == (
         "v2's drop is not shown to stay within 15 points (it could be as much as 28.4)"
     )
-    bundle = varied(base.bundle, aspect="billing", control=_dropped(1)[0], candidate=_dropped(1)[1])
     verdict = read_floor(
         Floor(aspect="billing", clause=RateDrop(max_points=15.0)),
-        floor_readings(bundle, base.control, row.arm),
+        floor_readings(bundle, shape.key("production"), row.arm),
         control="production",
         candidate="v2",
     )
@@ -481,7 +405,7 @@ async def test_an_unclear_row_s_cases_to_settle_are_its_floor_s_own_count() -> N
 async def test_a_floor_looser_than_the_margin_can_hold_beside_a_row_left_unclear() -> None:
     # The same evidence against a 10-point margin is unclear, while a 20-point floor holds: the floor and the row
     # read the same interval against different points.
-    read = _read(await _base(), {"billing": _dropped(0)}, margins={"billing": 10.0}, floors=(("billing", 20.0),))
+    read = _campaign({"billing": _dropped(0)}, floors={"billing": 20.0}).readings
     (row,) = read.readings
     (status,) = read.floors
     assert row.reading == "unclear" and status.status == "held"
@@ -489,60 +413,42 @@ async def test_a_floor_looser_than_the_margin_can_hold_beside_a_row_left_unclear
 
 
 async def test_a_row_counts_and_names_both_arms() -> None:
-    base = await _base()
-    read = _read(base, {"billing": _dropped(12)})
-    (row,) = read.readings
-    assert (row.arm, row.arm_label) == (base.candidate, "v2")
-    assert base.campaign.control is not None and read.control == base.campaign.control.variant_key
+    shape = _campaign({"billing": _dropped(12)})
+    (row,) = shape.readings.readings
+    assert (row.arm, row.arm_label) == (shape.key("v2"), "v2")
+    assert shape.readings.control == shape.key("production")
     assert (row.control_passed, row.control_trials, row.arm_passed, row.arm_trials) == (60, 60, 24, 60)
     assert row.change == pytest.approx(-60.0)
     assert (row.control_cases, row.arm_cases) == (CASES, CASES)
     assert row.confirmatory
-    assert read.aspects == ["billing"] and read.alpha == SIGNIFICANCE_ALPHA
+    assert shape.readings.aspects == ["billing"] and shape.readings.alpha == SIGNIFICANCE_ALPHA
 
 
 async def test_a_campaign_with_no_control_reads_no_row_and_no_floor() -> None:
-    base = await _base()
-    campaign = campaign_of(base, [("billing", 10.0)], floors=[("billing", RateDrop(max_points=10))])
-    campaign = campaign.model_copy(update={"arms": []})
-    read = campaign_readings(
-        campaign,
-        {"billing": varied(base.bundle, aspect="billing", control=[1.0] * CASES, candidate=[0.0] * CASES)},
-        arms=[arm for arm in arms_of(base) if arm.role != "control"],
-    )
+    shape = _campaign({"billing": _dropped(CASES)}, floors={"billing": 10.0})
+    campaign = shape.campaign.model_copy(update={"arms": []})
+    read = campaign_readings(campaign, shape.bundles, arms=[arm for arm in shape.arms if arm.role != "control"])
     assert read.control is None and read.control_label == "" and read.readings == [] and read.floors == []
 
 
 async def test_a_bundle_for_each_aspect_is_required_and_each_reads_its_own() -> None:
-    base = await _base()
-    campaign = campaign_of(base, [("billing", 10.0), ("tone", 10.0)])
-    billing = varied(base.bundle, aspect="billing", control=[1.0] * CASES, candidate=[1.0] * CASES)
+    shape = _campaign({"billing": _dropped(0), "tone": _dropped(0)})
+    billing, tone = shape.bundles["billing"], shape.bundles["tone"]
     with pytest.raises(RefusedInput, match="no evidence bundle for aspect"):
-        campaign_readings(campaign, {"billing": billing}, arms=arms_of(base))
+        campaign_readings(shape.campaign, {"billing": billing}, arms=shape.arms)
     with pytest.raises(RefusedInput, match="reads aspect billing"):
-        campaign_readings(campaign, {"billing": billing, "tone": billing}, arms=arms_of(base))
+        campaign_readings(shape.campaign, {"billing": billing, "tone": billing}, arms=shape.arms)
     with pytest.raises(RefusedInput, match="holds no aspect labelled speed"):
-        campaign_readings(
-            campaign,
-            {"billing": billing, "tone": billing.model_copy(update={"aspect": "tone"}), "speed": billing},
-            arms=arms_of(base),
-        )
-
-
-def _floors_match(read: CampaignReadings, bundle: AnalysisContextBundle, base: MeasuredAspect) -> None:
-    """Every floor status is evaluate_floor's own, at its nominal level."""
-    readings = floor_readings(bundle, base.control, base.candidate)
-    for status in read.floors:
-        floor = Floor(aspect=status.aspect, clause=RateDrop(max_points=10))
-        assert status == evaluate_floor(floor, readings, arm=base.candidate, arm_label="v2", control_label="production")
+        campaign_readings(shape.campaign, {"billing": billing, "tone": tone, "speed": billing}, arms=shape.arms)
 
 
 async def test_a_floor_status_is_evaluate_floor_s_own() -> None:
-    base = await _base()
-    bundle = varied(base.bundle, aspect="billing", control=[1.0] * CASES, candidate=[0.0] * 10 + [1.0] * 10)
-    campaign = campaign_of(base, [("billing", 10.0)], floors=[("billing", RateDrop(max_points=10))])
-    read = campaign_readings(campaign, {"billing": bundle}, arms=arms_of(base))
-    _floors_match(read, bundle, base)
+    """Every floor status is evaluate_floor's own, at its nominal level."""
+    shape = _campaign({"billing": _dropped(10)}, floors={"billing": 10.0})
+    readings = floor_readings(shape.bundles["billing"], shape.key("production"), shape.key("v2"))
+    floor = Floor(aspect="billing", clause=RateDrop(max_points=10))
+    (status,) = shape.readings.floors
+    assert status == evaluate_floor(floor, readings, arm=shape.key("v2"), arm_label="v2", control_label="production")
 
 
 def test_a_campaign_s_kind_is_derived_from_its_arms() -> None:
@@ -564,6 +470,9 @@ def test_a_campaign_s_kind_is_derived_from_its_arms() -> None:
 
 _KINDS: dict[str, MeasuredKind] = {}
 
+#: Where every one is stored, so a campaign of several is assembled as one.
+_STORE = InMemoryDocumentStore()
+
 #: The bar every kind's aspects are held to: no reply may cost more than a tenth of a cent. Each arm costs 0.2 cents
 #: a reply unless its name says otherwise, so it misses this bar.
 _COST_BAR = BarOverride(measure_id="cost_usd", threshold=0.001, direction="lower_is_better")
@@ -579,14 +488,16 @@ async def _kind(label: str) -> MeasuredKind:
             "solo": ({"alpha": 15}, True),
         }
         arms, control = shapes[label]
-        _KINDS[label] = await measured_kind(label, arms, control=control, bars=[_COST_BAR], costs={"beta": 0.0005})
+        _KINDS[label] = await measured_kind(
+            label, arms, control=control, bars=[_COST_BAR], costs={"beta": 0.0005}, store=_STORE
+        )
     return _KINDS[label]
 
 
 async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_another() -> None:
     tone, billing = await _kind("tone"), await _kind("billing")
     campaign = joined([tone, billing])
-    read = campaign_readings(campaign, {"tone": tone.bundle, "billing": billing.bundle}, arms=tone.arms())
+    read = campaign_readings(campaign, called_as_one(campaign, [tone, billing]), arms=tone.arms())
     assert read.kind == "choice" and read.readings == [] and read.floors == [] and read.control is None
     by = {pair.aspect: pair for pair in read.pairs}
     assert (by["tone"].first_label, by["tone"].second_label) == ("alpha", "beta")
@@ -595,9 +506,10 @@ async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_an
     assert by["tone"].interval is not None and by["tone"].interval[0] > 0
     assert by["billing"].ahead is None and "no separation" in by["billing"].reason
     assert by["billing"].interval is not None and by["billing"].interval[0] <= 0 <= by["billing"].interval[1]
-    # One direction-free family over both aspects' pairs: tone is shown at 97.5%, billing then read at 95%.
-    assert by["tone"].confidence == pytest.approx(_level(2))
-    assert by["billing"].confidence == pytest.approx(_level(1))
+    # One family over both aspects' pairs: tone leaves it, so both intervals are read at what one row may spend of a
+    # first look with none planned.
+    assert read.family_size == 2
+    assert by["tone"].confidence == by["billing"].confidence == pytest.approx(1 - SIGNIFICANCE_ALPHA / 2)
     assert (by["tone"].p_holm or 1.0) <= SIGNIFICANCE_ALPHA < (by["billing"].p_holm or 1.0)
 
 
@@ -640,11 +552,14 @@ async def test_a_choice_of_three_arms_reads_every_pair_once_in_one_family() -> N
     assert read.kind == "choice"
     pairs = {(pair.first_label, pair.second_label): pair for pair in read.pairs}
     assert list(pairs) == [("alpha", "beta"), ("alpha", "gamma"), ("beta", "gamma")]
-    # One family of three: thirteen cases apart clears at a third of α, seven once it has left, six at α.
-    assert [pair.confidence for pair in pairs.values()] == pytest.approx([_level(3), _level(2), _level(1)])
-    assert [pair.ahead_label for pair in pairs.values()] == ["alpha", "alpha", "gamma"]
-    assert [pair.ahead for pair in pairs.values()] == [trio.keys["alpha"], trio.keys["alpha"], trio.keys["gamma"]]
-    assert all((pair.p_holm or 1.0) <= SIGNIFICANCE_ALPHA for pair in read.pairs)
+    # One family of three: thirteen cases apart is shown, and seven and six are not over the two rows left.
+    assert read.family_size == 3
+    assert [pair.p for pair in pairs.values()] == pytest.approx([_luck(13), _luck(7), _luck(6)])
+    assert [pair.p_holm for pair in pairs.values()] == pytest.approx(
+        holm_adjust([2 * _luck(13), 2 * _luck(7), 2 * _luck(6)])
+    )
+    assert [pair.ahead_label for pair in pairs.values()] == ["alpha", None, None]
+    assert [pair.ahead for pair in pairs.values()] == [trio.keys["alpha"], None, None]
     # Each change is the first arm's minus the second's and lies in its own interval.
     assert [pair.change for pair in pairs.values()] == pytest.approx([65.0, 35.0, -30.0])
     assert all(pair.interval is not None and pair.interval[0] <= pair.change <= pair.interval[1] for pair in read.pairs)
@@ -660,7 +575,8 @@ def _apart(bundle: AnalysisContextBundle, key: str) -> AnalysisContextBundle:
         cell.model_copy(update={"apparatus_class_id": _ELSEWHERE}) if cell.variant_key == key else cell
         for cell in bundle.cells
     ]
-    return bundle.model_copy(update={"cells": cells, "floor_contrasts": []})
+    nothing = bundle.multiple_comparisons.model_copy(update={"families": []})
+    return bundle.model_copy(update={"cells": cells, "floor_contrasts": [], "multiple_comparisons": nothing})
 
 
 def _also_elsewhere(bundle: AnalysisContextBundle) -> AnalysisContextBundle:
@@ -670,11 +586,10 @@ def _also_elsewhere(bundle: AnalysisContextBundle) -> AnalysisContextBundle:
 
 
 async def test_arms_that_share_no_rig_read_no_interval_and_say_why() -> None:
-    base = await _base()
-    bundle = varied(base.bundle, aspect="billing", control=[1.0] * CASES, candidate=[0.0] * 6 + [1.0] * 14)
-    campaign = campaign_of(base, [("billing", 10.0)])
-    (row,) = campaign_readings(campaign, {"billing": _apart(bundle, base.candidate)}, arms=arms_of(base)).readings
-    assert row.reading == "unclear" and row.gain_interval is None and row.drop_interval is None
+    shape = _campaign({"billing": _dropped(7)})
+    apart = _apart(shape.bundles["billing"], shape.key("v2"))
+    (row,) = campaign_readings(shape.campaign, {"billing": apart}, arms=shape.arms).readings
+    assert row.reading == "unclear" and row.interval is None and row.within_interval is None
     assert "ran under no test setup in common" in row.reason
     tone = await _kind("tone")
     choice = campaign_readings(tone.campaign, {"tone": _apart(tone.bundle, tone.keys["beta"])}, arms=tone.arms())
@@ -684,15 +599,12 @@ async def test_arms_that_share_no_rig_read_no_interval_and_say_why() -> None:
 
 
 async def test_a_row_read_under_one_of_several_rigs_names_it_and_its_change_lies_in_its_interval() -> None:
-    base = await _base()
-    bundle = varied(base.bundle, aspect="billing", control=[1.0] * CASES, candidate=[0.0] * 6 + [1.0] * 14)
-    campaign = campaign_of(base, [("billing", 10.0)])
-    alone = campaign_readings(campaign, {"billing": bundle}, arms=arms_of(base)).readings[0]
+    shape = _campaign({"billing": _dropped(7)})
+    bundle = shape.bundles["billing"]
+    (alone,) = shape.readings.readings
     assert alone.rig is None
-    (row,) = campaign_readings(campaign, {"billing": _also_elsewhere(bundle)}, arms=arms_of(base)).readings
-    (contrast,) = [
-        c for c in bundle.floor_contrasts if c.reading == "trial" and c.contrast.variant_key == base.candidate
-    ]
+    (row,) = campaign_readings(shape.campaign, {"billing": _also_elsewhere(bundle)}, arms=shape.arms).readings
+    (contrast,) = [c for c in bundle.floor_contrasts if c.reading == "trial"]
     assert row.rig == contrast.control.apparatus_class_id
-    for interval in (row.gain_interval, row.drop_interval):
+    for interval in (row.interval, row.within_interval):
         assert interval is not None and interval[0] <= row.change <= interval[1]

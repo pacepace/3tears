@@ -7,9 +7,9 @@ reading's change, each arm less the control, two arms compared, one setting's ef
 so one gap never carries a luck in one block and none in the next.
 
 What a gap comes to is its direction, as strongly as its luck supports (:func:`~threetears.evals.analysis.report.
-luck_words.luck_verdict`), never the strict test's verdict: at the case counts an eval runs that test rarely decides, and
-its "undecided" beside a luck of 0.1% reads as a contradiction. Two facts the strict test alone can show are kept: that
-an arm is within its margin, and, where no luck figure is held, which way it decided.
+luck_words.luck_verdict`), never the campaign's own call: a call is over every comparison the campaign is decided on and
+every look it may have, so "undecided" beside a luck of 0.1% reads as a contradiction. Two facts are taken from the
+comparison itself: that an arm is within its margin, and, where no luck figure is held, which way it was called.
 """
 
 from __future__ import annotations
@@ -69,7 +69,7 @@ class ChangeLuck:
     :ivar luck: How often two identical arms would differ by at least the change, 0 to 1.
     :ivar better: Whether the change is in the first arm's favour; None where the measure has no better direction.
     :ivar up: Whether the first arm reads higher.
-    :ivar within: Whether the strict test showed the change within the measure's margin.
+    :ivar within: Whether the change was shown within the measure's margin, by the margin's own test.
     :ivar spend: Whether the measure is money spent, whose change is said as costing more or less.
     :ivar multiple: For money spent, the first arm's cost over the second's, where both are held.
     :ivar range: How big the change could be by the same reading, low then high, from the first arm's side, in the
@@ -159,7 +159,7 @@ class ChangeLuck:
 
     def verdict(self, arm: str = "") -> str:
         """What the change comes to, naming the arm where one is given: ``1214 clearly worse``, and that it is within the
-        margin wherever the strict test showed so, since a clear loss shown too small to matter is another finding than
+        margin wherever the margin's own test showed so, since a clear loss shown too small to matter is another finding than
         a clear loss. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
 
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
@@ -597,8 +597,8 @@ def change_luck(
 
 
 def contrast_said(report_input: ReportInput, contrast: Contrast) -> str:
-    """What a contrast came to, as a sentence or a cell says it of its arm: by its luck where it holds one; else as the
-    strict test read it, an undecided one saying that no luck figure is held.
+    """What a contrast came to, as a sentence or a cell says it of its arm: by its luck where it holds one; else as
+    it was called, an undecided one saying that no luck figure is held.
 
     :param report_input: The report input.
     :param contrast: One of its contrasts, corrected or exploratory.
@@ -629,7 +629,7 @@ def reading_luck(report_input: ReportInput, aspect: str, reading: Reading) -> Ch
         return None
     # A reading is in points, where its contrast is a share.
     points = None if luck.range is None else (luck.range[0] * 100.0, luck.range[1] * 100.0)
-    return replace(luck, within=reading.reading == "within_margin", range=points)
+    return replace(luck, within=reading.within_margin and reading.reading != "better", range=points)
 
 
 def reading_said(report_input: ReportInput, aspect: str, reading: Reading) -> str:

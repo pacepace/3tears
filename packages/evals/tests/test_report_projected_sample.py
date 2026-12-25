@@ -485,11 +485,11 @@ def _page(bundle: AnalysisContextBundle) -> Report:
 async def test_the_bundle_carries_what_the_bounded_interval_read() -> None:
     _, bundle = await _ruled()
     (family,) = bundle.multiple_comparisons.families
-    # An eval of one label: its pass rate is the label's accuracy case for case, so the family reads it once, alone, at
-    # 95%.
+    # An eval of one label: its pass rate is the label's accuracy case for case, so the family reads it once, alone, and
+    # a margin reads its bounded interval at 95%.
     assert not [comparison for comparison in family.comparisons if comparison.reading == "trial"]
     (passed,) = [comparison for comparison in family.comparisons if comparison.name == "accuracy"]
-    assert passed.case_values is not None and family.interval_level == INTERVAL_LEVEL
+    assert passed.case_values is not None and family.bounded_level == INTERVAL_LEVEL
     control, contrast = passed.case_values
     assert sorted(control) == sorted(CONTROL) and sorted(contrast) == sorted(CANDIDATE)
     again = bounded_difference_interval(

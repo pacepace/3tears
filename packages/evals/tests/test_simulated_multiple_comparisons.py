@@ -1,7 +1,7 @@
 """The campaign family's multiple-comparison correction, checked against data with a known truth (#601).
 
-A campaign question's family is every contrast against the control on every reading it asks about,
-Holm-corrected as one, and a verdict is read off the adjusted p. ``test_multiple_comparisons.py`` pins
+A campaign's family is every contrast against the control on every reading it is decided on, Holm-corrected
+as one, and a verdict is read off the adjusted p (owner ruling, 2026-12-24). ``test_multiple_comparisons.py`` pins
 the arithmetic on fixed inputs. This file checks what the correction is for:
 
 - **family-wise error at α**: with no true difference anywhere, the chance that ANY comparison in the
@@ -12,9 +12,10 @@ the arithmetic on fixed inputs. This file checks what the correction is for:
   in the wrong direction.
 
 The simulation runs the family rule composed from the engine's public statistics
-(:func:`~packages.evals.tests.simulation_support.family_verdicts`), because thousands of bundles would take
+(:func:`~packages.evals.tests.simulation_support.campaign_verdicts`), because thousands of bundles would take
 minutes. ``TestTheBundleAppliesTheRule`` closes the gap: on seeded campaigns covering every branch of the
 rule, every comparison the assembled bundle publishes carries exactly the rule's p, adjusted p and verdict.
+Yes/no readings, which the paired sign-flip reads, are counted in ``test_shown_rule_delivers.py``.
 """
 
 from __future__ import annotations
@@ -44,7 +45,7 @@ from packages.evals.tests.simulation_support import (
     at_least,
     at_most,
     case_means,
-    family_verdicts,
+    campaign_verdicts,
     paired_t_power,
     within,
 )
@@ -116,7 +117,7 @@ def _campaign_family(
     are. ``effects[c][r]`` is contrast ``c``'s true shift on reading ``r``, in units of its per-case
     difference SD (d_z).
 
-    :return: The family, contrast-major, as :func:`family_verdicts` takes it (higher is better on every reading).
+    :return: The family, contrast-major, as :func:`campaign_verdicts` takes it (higher is better on every reading).
     :rtype: list[tuple[dict[str, float], dict[str, float], bool]]
     """
     cases = [f"case-{index}" for index in range(design.n_cases)]
@@ -165,7 +166,7 @@ class TestTheCampaignFamilyHoldsTheFamilyWiseError:
             family = _campaign_family(
                 rng, design, contrasts=contrasts, readings=readings, reading_correlation=0.5, effects=null
             )
-            errors += any(verdict.verdict in ("improved", "regressed") for verdict in family_verdicts(family))
+            errors += any(verdict.verdict in ("improved", "regressed") for verdict in campaign_verdicts(family))
         rate = errors / self.REPLICATES
         assert rate <= at_most(SIGNIFICANCE_ALPHA, self.REPLICATES), (
             f"{n_cases} cases x {repeats}, {contrasts} contrasts x {readings} readings: "
@@ -186,7 +187,7 @@ class TestTheCampaignFamilyHoldsTheFamilyWiseError:
         found = wrong_way = null_errors = 0
         for _ in range(self.REPLICATES):
             family = _campaign_family(rng, design, contrasts=1, readings=4, reading_correlation=0.5, effects=effects)
-            verdicts = family_verdicts(family)
+            verdicts = campaign_verdicts(family)
             assert not any(
                 v.verdict in ("improved", "regressed")
                 and v.interval is not None
@@ -229,7 +230,7 @@ class TestEveryVerdictTheFamilyReaches:
         wrong = equivalences = uncovered = 0
         for _ in range(self.REPLICATES):
             family = _campaign_family(rng, design, contrasts=1, readings=4, reading_correlation=0.5, effects=effects)
-            verdicts = family_verdicts(family, margins=margins)
+            verdicts = campaign_verdicts(family, margins=margins)
             wrong += any(v.verdict in ("improved", "regressed") for v in verdicts[:2]) or any(
                 v.verdict == "equivalent" for v in verdicts[2:]
             )
@@ -264,7 +265,7 @@ class TestEveryVerdictTheFamilyReaches:
                 control = {case: sum(rng.random() < rates[case] for _ in range(5)) / 5 for case in cases}
                 contrast = {case: sum(rng.random() < rates[case] + shift for _ in range(5)) / 5 for case in cases}
                 family.append((control, contrast, True))
-            verdicts = family_verdicts(family, margins=[margin] * 4, value_ranges=[(0.0, 1.0)] * 4)
+            verdicts = campaign_verdicts(family, margins=[margin] * 4, value_ranges=[(0.0, 1.0)] * 4)
             wrong += any(v.verdict in ("improved", "regressed") for v in verdicts[:2]) or any(
                 v.verdict == "equivalent" for v in verdicts[2:]
             )
@@ -317,7 +318,7 @@ class TestIdenticalArmsOnPassFailAnswers:
             control, contrast = self._arm(rng, usual_right, 2), self._arm(rng, usual_right, 2)
             # The scorer and accuracy read the same answers, so the family holds one comparison twice.
             family = [(control, contrast, True), (control, contrast, True)]
-            errors += any(v.verdict in ("improved", "regressed") for v in family_verdicts(family))
+            errors += any(v.verdict in ("improved", "regressed") for v in campaign_verdicts(family))
         rate = errors / self.REPLICATES
         assert rate <= at_most(SIGNIFICANCE_ALPHA, self.REPLICATES), (
             f"{n_cases} cases x 2: family-wise false separation {rate:.4f} against α={SIGNIFICANCE_ALPHA}"
@@ -472,7 +473,7 @@ class TestTheBundleAppliesTheRule:
         assert {comparison.name for comparison in family.comparisons} == set(_READINGS), (
             "the family holds exactly the seeded readings, so the rule below sees the whole family"
         )
-        expected = family_verdicts(
+        expected = campaign_verdicts(
             [
                 (
                     written[(names[comparison.control.variant_key], comparison.name)],
@@ -482,6 +483,8 @@ class TestTheBundleAppliesTheRule:
                 for comparison in family.comparisons
             ],
             value_ranges=[_RANGES.get(comparison.name) for comparison in family.comparisons],
+            # No look is planned, so the first may spend half of the 5% (owner ruling, 2026-12-24).
+            share=0.5,
         )
         for comparison, rule in zip(family.comparisons, expected, strict=True):
             where = f"{label}: {names[comparison.contrast.variant_key]} on {comparison.name}"

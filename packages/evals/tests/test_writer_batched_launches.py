@@ -851,6 +851,17 @@ def _witnessed(storage: EvalStorage, run_id: str) -> None:
     storage.save_eval_run(run.model_copy(update={"apparatus_provenance": "witnessed"}))
 
 
+def _less_its_looks(
+    verdicts: list[tuple[str, str, float | None]], *, launches: int
+) -> list[tuple[str, str, float | None]]:
+    """Each contrast's chance of missing with what its looks cost taken out: with no plan, look j may spend 1/(j(j+1)) of
+    the 5% (owner ruling, 2026-12-24), and each batch launched is a look."""
+    return [
+        (kind, name, round((1 - level) * launches * (launches + 1), 9) if kind == "contrast" and level else level)
+        for kind, name, level in verdicts
+    ]
+
+
 async def _verdicts(result: WriterResult) -> list[tuple[str, str, float | None]]:
     """The candidate's gated readings, as its promotion read reads them: each one's kind, name and level."""
     status = await job_poll(OpsHost.reading(result.host), result.pairwise[CANDIDATE].job_id, SCOPE)
@@ -916,11 +927,11 @@ async def test_a_batch_that_stored_no_page_on_either_arm_joins_its_arms_setup_an
     assert len(with_them) == len({name for _, name, _ in with_them})
     # Only the readings an unwritten report carries a value on move: whether the report was finished, and the
     # submissions sent back on the way to writing none. Every other reading, each judged one among them, reads at the
-    # level it reads without the four cases.
+    # level it reads without the four cases, but for what the four more launches' looks cost it.
     moved = {FINISHED_MEASURE, BOUNCES_MEASURE}
-    assert [verdict for verdict in with_them if verdict[1] not in moved] == [
-        verdict for verdict in without if verdict[1] not in moved
-    ]
+    assert [
+        verdict for verdict in _less_its_looks(with_them, launches=CASES + len(UNJUDGED)) if verdict[1] not in moved
+    ] == [verdict for verdict in _less_its_looks(without, launches=CASES) if verdict[1] not in moved]
     assert moved <= {name for _, name, _ in with_them}
     finished = await _finished(result)
     assert finished.delta == pytest.approx(0.0), "both arms left the same four reports unwritten"

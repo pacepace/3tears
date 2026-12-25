@@ -104,18 +104,20 @@ async def test_an_aspect_set_after_its_readings_reads_as_asked_and_its_timing_is
     page = await page_of("billing", "late")
     first = first_screen_markdown(page)
     said = _timing(page)
-    assert said == [_one("late")]
+    # The campaign has one control, named in time on billing, so what came late on this aspect is it and its margin.
+    late_on = _one("late", "The aspect and margin")
+    assert said == [late_on]
     # Criteria set at one time on one aspect share a row.
     assert _criteria(page) == [
-        ("Aspect; control; margin", "1 Jan 2099", "late"),
+        ("Aspect; margin", "1 Jan 2099", "late"),
     ], "billing was set in time, so the row names the aspect it holds on"
-    assert first.index(QUESTION) < first.index(_one("late"))
+    assert first.index(QUESTION) < first.index(late_on)
     assert "a lead" not in first
     assert "The question" not in " ".join(said) and "began" not in first and "after the runs" not in first
     (late,) = page.readings.on_aspect("late")
     assert late.confirmatory and late.reading == "better"
     (tone,) = (await page_of("billing", "tone")).readings.on_aspect("tone")
-    assert (late.reading, late.change, late.gain_interval) == (tone.reading, tone.change, tone.gain_interval)
+    assert (late.reading, late.change, late.interval) == (tone.reading, tone.change, tone.interval)
     timely = await page_of("billing", "tone")
     assert _timing(timely) == [] and _criteria(timely) == [], "set in time: nothing said"
 

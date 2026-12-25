@@ -105,6 +105,7 @@ def promotion_campaign(
     judges: tuple[str, str] = (SCORING_JUDGE, SCORING_JUDGE),
     writer: tuple[WriterMeasures, WriterMeasures] | None = None,
     measures: Sequence[MetricDescriptor] = (),
+    planned_looks: int | None = None,
 ) -> tuple[EvalHost, str]:
     """The toy host holding a campaign of a control and a candidate, its writer cases on ``side``; and its id.
 
@@ -124,6 +125,8 @@ def promotion_campaign(
     :param measures: More measures the profile declares beside the toy host's and the writer's (a guardrail), which
         ``writer`` lands.
     :ptype measures: Sequence[MetricDescriptor]
+    :param planned_looks: How many looks the design plans; none by default, so its first may spend half of the 5%.
+    :ptype planned_looks: int | None
     :return: The host and the campaign's id.
     :rtype: tuple[EvalHost, str]
     """
@@ -191,7 +194,7 @@ def promotion_campaign(
         behavior="extract_invoice_fields",
         template_id="",
         run_ids=run_ids,
-        design=toyhost_aspect_design(bars=[], primary_readings=GATED),
+        design=toyhost_aspect_design(bars=[], primary_readings=GATED, planned_looks=planned_looks),
         created_by="test:fixture",
     )
     host.storage.save_campaign(campaign)

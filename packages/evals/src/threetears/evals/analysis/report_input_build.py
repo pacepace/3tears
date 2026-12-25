@@ -72,6 +72,7 @@ from threetears.evals.analysis.bundle.schema import (
     ArmCases,
     ArmCostSources,
     ArmPricing,
+    ComparisonFamily,
     CostSourceSpend,
     DescriptiveContrast,
     FamilyComparison,
@@ -118,6 +119,7 @@ from threetears.evals.analysis.comparison_luck import (
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
+    REPORT_INPUT_SCHEMA,
     SHARE_UNIT,
     ANALYST_ASPECT_FIELDS,
     ANALYST_CONTRAST_FIELDS,
@@ -342,7 +344,7 @@ class _Builder:
         )
         return ReportInput.model_validate(
             {
-                "schema": "report-input/1",
+                "schema": REPORT_INPUT_SCHEMA,
                 "meta": self.meta(provenance),
                 "arms": self.arms(),
                 "aspects": [self.aspect(aspect, counted=counted) for aspect in bundle.aspects],
@@ -622,8 +624,10 @@ class _Builder:
             reading=row.reading,
             change=row.change,
             within_interval=row.within_interval,
-            gain_interval=row.gain_interval,
-            gain_confidence=row.gain_confidence,
+            within_margin=row.within_margin,
+            interval=row.interval,
+            confidence=row.confidence,
+            p_holm=row.p_holm,
             margin=row.margin,
             control_passed=f"{row.control_passed} of {row.control_trials}",
             arm_passed=f"{row.arm_passed} of {row.arm_trials}",
@@ -1099,13 +1103,12 @@ class _Builder:
         for aspect in self.bundle.aspects:
             rows: list[tuple[tuple[int, float], Contrast]] = []
             for family in aspect.multiple_comparisons.families:
-                level = _level(family.interval_level)
                 for comparison in family.comparisons:
                     rank = (
                         0 if comparison.verdict in SEPARATED_VERDICTS else 1,
                         comparison.p_adjusted if comparison.p_adjusted is not None else 1.0,
                     )
-                    rows.append((rank, self.contrast(aspect, comparison, level, counted=counted)))
+                    rows.append((rank, self.contrast(aspect, family, comparison, counted=counted)))
             contrasts.extend(contrast for _, contrast in sorted(rows, key=lambda row: row[0]))
         return contrasts
 
@@ -1119,8 +1122,7 @@ class _Builder:
             family = aspect.multiple_comparisons.exploratory
             if family is None:
                 continue
-            level = _level(family.interval_level)
-            rows = [self.contrast(aspect, comparison, level, counted=True) for comparison in family.comparisons]
+            rows = [self.contrast(aspect, family, comparison, counted=True) for comparison in family.comparisons]
             found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
         return found
 
@@ -1288,10 +1290,17 @@ class _Builder:
         return found
 
     def contrast(
-        self, aspect: AnalysisContextBundle, comparison: FamilyComparison, level: str | None, *, counted: bool
+        self, aspect: AnalysisContextBundle, family: ComparisonFamily, comparison: FamilyComparison, *, counted: bool
     ) -> Contrast:
-        """One comparison of an arm against the control, as the report input holds it."""
+        """One comparison of an arm against the control, as the report input holds it, with the interval its margin is
+        read on where that is another than the one it is called on."""
         reading = check_reading(comparison.reading, comparison.name)
+        declared = aspect.declared
+        on_the_pass = comparison.reading == "trial" or comparison.whole_pass
+        margined = comparison.equivalence_margin is not None or (
+            on_the_pass and declared is not None and declared.margin is not None
+        )
+        by_margin = comparison.bounded_interval if margined and family.bounded_level is not None else None
         aa = _aa_check(aspect.checks, reading, comparison.contrast.variant_key)
         return Contrast(
             arm=self.arm(comparison.contrast.variant_key),
@@ -1302,7 +1311,10 @@ class _Builder:
             verdict=comparison.verdict,
             delta=comparison.delta,
             interval=comparison.interval,
-            level=level,
+            level=_level(family.interval_level),
+            own_level=_level(comparison.interval_level),
+            margin_interval=by_margin,
+            margin_level=_level(family.bounded_level) if by_margin is not None else None,
             p_adjusted=comparison.p_adjusted,
             materiality=comparison.materiality,
             confounds=[confound.dimension for confound in comparison.mechanism_confounds],

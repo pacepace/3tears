@@ -156,8 +156,8 @@ def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(
                 continue
             prefix = f"settle.margin.{aspect.id}.{reading.arm}"
             assert resolve(f"{prefix}.line", held).value == -float(margin)
-            level = level_share(reading.gain_confidence)
-            if reading.gain_interval is None or level is None:
+            level = level_share(reading.confidence)
+            if reading.interval is None and reading.within_interval is None:
                 with pytest.raises(UnstatedFigure):
                     resolve(f"{prefix}.cases_needed", held)
                 continue
@@ -200,7 +200,7 @@ def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(
 
 def test_some_fixture_settles_a_margin() -> None:
     assert any(
-        reading.gain_interval is not None and (reading.margin is not None or aspect.margin is not None)
+        reading.interval is not None and (reading.margin is not None or aspect.margin is not None)
         for held in MARGIN_INPUTS.values()
         for aspect in held.aspects
         for reading in aspect.readings
@@ -215,7 +215,7 @@ def test_a_floor_on_the_pass_rate_reads_as_the_readings_margin_at_the_floors_own
             continue
         aspect = next((aspect for aspect in held.aspects if aspect.id == read.aspect), None)
         reading = next((r for r in aspect.readings if r.arm == read.arm), None) if aspect is not None else None
-        if reading is None or reading.gain_interval is None:
+        if reading is None or reading.interval is None:
             continue
         prefix = f"settle.floor.{read.aspect}.{read.floor}.{read.arm}"
         assert resolve(f"{prefix}.line", held).value == -float(read.margin)

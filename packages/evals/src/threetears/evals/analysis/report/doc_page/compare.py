@@ -640,7 +640,7 @@ def _missed_said(
 def _strict_reach_said(
     report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
 ) -> str:
-    """How big a gap in pass rate the test that decides would usually call on this many cases."""
+    """How big a gap in pass rate the test a margin is read by would usually call on this many cases."""
 
     def size(aspect: str | None, arm: str) -> float | None:
         key = f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap_strict"

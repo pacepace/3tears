@@ -1178,7 +1178,7 @@ def _control_of(bundle: AnalysisContextBundle) -> str:
 
 
 def _open_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
-    """The contrasts the strict test leaves undecided, a cost's aside, and those a bet read, whose words grade its
+    """The contrasts left undecided, a cost's aside, and those a bet read, whose words grade its
     evidence."""
     return [
         verdict
@@ -1213,7 +1213,7 @@ def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list
 
 
 def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
-    """Each cost the strict test leaves undecided and luck is unlikely to give, as its row says it: a line that said no
+    """Each cost left undecided that luck is unlikely to give, as its row says it: a line that said no
     reading differs would deny it."""
     return [
         f"{verdict.heading}: {verdict.words}"
@@ -1230,7 +1230,7 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
 def _undecided(
     bundle: AnalysisContextBundle, arm: Callable[[str], str], verdicts: Sequence[Verdict], where: str
 ) -> str:
-    """What a line says where the strict test calls no reading, ``where`` naming the readings: the reading luck is least
+    """What a line says where no reading is called, ``where`` naming the readings: the reading luck is least
     likely to give and what it comes to, since "undecided" beside a luck of 2% says less than is known; where none
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`).
 
@@ -1250,7 +1250,7 @@ def _undecided(
             return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
         return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
     said = f"The least likely to be luck is {least.heading}: {least.words}"
-    return f"the stricter test calls no difference{where}. {said}"
+    return f"no difference is shown{where}. {said}"
 
 
 def _where_undecided(bundle: AnalysisContextBundle, *, but_cost: bool = False) -> str:

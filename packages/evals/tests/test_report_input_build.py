@@ -97,11 +97,11 @@ def test_every_arm_and_reading_reaches_the_input(bundles: dict[str, CampaignBund
     assert len(readings) == len(bundle.readings.readings)
     for row in bundle.readings.readings:
         copied = readings[row.aspect, row.arm_label]
-        assert (copied.reading, copied.change, copied.within_interval, copied.gain_interval) == (
+        assert (copied.reading, copied.change, copied.within_interval, copied.interval) == (
             row.reading,
             row.change,
             row.within_interval,
-            row.gain_interval,
+            row.interval,
         )
         assert copied.cases == [row.control_cases, row.arm_cases]
     pairs = [(aspect.id, pair) for aspect in built.aspects for pair in aspect.pairs]

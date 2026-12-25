@@ -613,8 +613,8 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
     """A host serving quick evals (``as_host``) files its own campaigns over a comparison's runs through the action
     catalogue (``campaign_create``): their origin is the host's caller, not the quick path, so each reads as an engine
     campaign does, and the bet reads neither. One filed over runs already read declares its plan of looks after its
-    first look, which is no plan, so it reads at α; one declaring a plan of two looks before its runs joined
-    (``campaign_runs_add``) reads each look at α/2. Neither says it may be read again; the quick path's own campaign
+    first look, which is no plan, so its first look reads at α/2; one declaring a plan of three looks before its runs
+    joined (``campaign_runs_add``) reads each look at α/3. Neither says it may be read again; the quick path's own campaign
     over the same runs is read by the bet."""
     store = InMemoryDocumentStore()
     calls: Counter[tuple[int, str]] = Counter()
@@ -647,7 +647,7 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         subject_id="warm",
         behavior=aspect.label,
         question=question,
-        aspects=[{"label": aspect.label, "run_ids": list(aspect.run_ids), "design": declared(2)}],
+        aspects=[{"label": aspect.label, "run_ids": list(aspect.run_ids), "design": declared(3)}],
         campaign_arms=[{"label": "a", "role": "control", "from_run_ids": [first.arms["a"].run_id]}],
     )
     planned = await act(
@@ -656,7 +656,7 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         subject_id="later",
         behavior=aspect.label,
         question=question,
-        aspects=[{"label": aspect.label, "template_id": aspect.template_id, "run_ids": [], "design": declared(2)}],
+        aspects=[{"label": aspect.label, "template_id": aspect.template_id, "run_ids": [], "design": declared(3)}],
     )
     second = await later.run(host=host, scope="h")
     await act(
@@ -665,7 +665,8 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         run_ids=[summary.run_id for summary in second.arms.values()],
     )
     await act("campaign_update", campaign_id=planned["id"], control_from_run_id=second.arms["a"].run_id)
-    for campaign_id, alpha in ((over_read["id"], SIGNIFICANCE_ALPHA), (planned["id"], SIGNIFICANCE_ALPHA / 2)):
+    # A plan declared over runs already read is none, and a first look with none may spend half of the 5%.
+    for campaign_id, alpha in ((over_read["id"], SIGNIFICANCE_ALPHA / 2), (planned["id"], SIGNIFICANCE_ALPHA / 3)):
         campaign = off_loop(get_campaign, host.storage, str(campaign_id), "h")
         assert campaign.created_by == "host-operator"
         bundle = off_loop(assemble_context_bundle, campaign, storage=host.storage, profile=host.profile)
@@ -673,9 +674,9 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         assert (family.look_alpha if family.look_alpha is not None else family.alpha) == pytest.approx(alpha)
         assert not read_by_bet(family) and REREAD_SENTENCE not in family.disclosure
         (paired,) = [comparison for comparison in family.comparisons if comparison.name == "_correct"]
-        # On 0 to 1 the engine reads it by the bounded test at the count it has, never the bet read again in the
+        # The engine calls a yes/no reading over the same cases by the count of luck, never by the bet read again in the
         # quick path's committed order, whose graded evidence it would carry.
-        assert paired.basis == "bounded" and paired.evidence_better is None and paired.evidence_worse is None
+        assert paired.basis == "sign_flip" and paired.evidence_better is None and paired.evidence_worse is None
 
 
 # --- a run that stopped, run again --------------------------------------------------------------------------------

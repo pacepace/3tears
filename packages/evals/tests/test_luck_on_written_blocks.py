@@ -156,7 +156,7 @@ def test_a_reading_s_verdict_reads_the_luck_of_the_pass_rates_contrast() -> None
     key = f"{{aspects.{aspect}.reading.{_QWEN}.verdict}}"
 
     assert _said(key, _held({(_QWEN, "passed"): 0.055})) == "likely worse, within the margin"
-    assert _said(key, _held({})) == "within_margin", "the pipeline's reading where no luck is held"
+    assert _said(key, _held({})) == "worse", "the pipeline's reading where no luck is held (owner ruling, 2026-12-24)"
 
 
 def test_a_stored_reason_never_teaches_the_retired_phrase() -> None:
@@ -315,7 +315,8 @@ def test_a_chart_with_its_margin_drawn_keeps_the_strict_interval_and_says_what_i
     assert reading.within_interval is not None
     assert (row.lo, row.hi) == pytest.approx(tuple(float(end) for end in reading.within_interval))
     (note,) = [note for note in drawn.notes if explains_strict_intervals(note)]
-    assert "which the margin is read on" in note and "allows for all 16 comparisons" in note
+    # A margin is read at its own level, beside what is called (owner ruling, 2026-12-24), so it allows for no others.
+    assert "which the margin is read on" in note and "allows for" not in note
 
 
 def test_two_arms_compared_draw_the_range_from_the_first_arms_side() -> None:

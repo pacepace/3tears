@@ -64,15 +64,16 @@ __all__ = [
     "SERVED_BY_HEADER",
     "SETTING_HEADER",
     "STORED_HEADER",
-    "STRICTER_LEAD",
-    "STRICTER_LEVEL",
-    "STRICTER_ON_EACH",
-    "STRICTER_SAID",
-    "STRICTER_TITLE",
-    "STRICT_CALLS",
-    "STRICT_CALL_HEADER",
-    "STRICT_INTERVAL",
-    "STRICT_LEVEL_HEADER",
+    "CALLED_HEADER",
+    "CALLED_INTERVAL",
+    "CALLED_LEAD",
+    "CALLED_LEVEL",
+    "CALLED_LEVEL_HEADER",
+    "CALLED_SAID",
+    "CALLED_TITLE",
+    "CALLED_WORDS",
+    "LEADS_SAID",
+    "LEADS_TITLE",
     "TOOLS_HEADER",
     "UNTESTED_NOTE",
     "ZERO_NOTE",
@@ -146,26 +147,29 @@ NOTHING_THERE: Final = "Nothing."
 #: The head of the column that gives the range of real gaps the evidence leaves likely.
 RANGE_HEADER: Final = "Likely range"
 
-#: The stricter test's own fold: its title, by how many comparisons it allows for, what it is for, and its heads.
-STRICTER_TITLE: Final = "Stricter test, allowing for {comparisons}"
-STRICTER_ON_EACH: Final = "{counts} comparisons on each aspect"
-STRICTER_LEAD: Final = (
-    "Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it "
-    "asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be "
-    "real: the luck figure above says how likely."
+#: The fold saying what is called better or worse: its title, what a call takes, and its heads.
+CALLED_TITLE: Final = "What is called better or worse"
+CALLED_LEAD: Final = (
+    "Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they "
+    "ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above "
+    "says how likely."
 )
-STRICTER_SAID: Final = "it calls {called} of {tested}"
-STRICTER_LEVEL: Final = "Its intervals are {level} intervals."
-STRICT_INTERVAL: Final = "Stricter interval"
-STRICT_LEVEL_HEADER: Final = "Its confidence"
-STRICT_CALL_HEADER: Final = "It calls"
-STRICT_CALLS: Final[dict[str, str]] = {
+CALLED_SAID: Final = "{called} of {tested} called"
+CALLED_LEVEL: Final = "The intervals' confidence is {level}."
+CALLED_INTERVAL: Final = "Interval it is called on"
+CALLED_LEVEL_HEADER: Final = "Its confidence"
+CALLED_HEADER: Final = "Called"
+CALLED_WORDS: Final[dict[str, str]] = {
     "improved": "Better",
     "regressed": "Worse",
     "equivalent": "Within the margin",
     "not_separated": "No call",
     "untested": "Not tested",
 }
+#: The fold of the comparisons nothing is decided on: each one's interval, read on its own.
+LEADS_TITLE: Final = "Each one's own interval"
+LEADS_SAID: Final = "nothing here is called better or worse"
+
 #: What else differed from the control, and the arms or aspects a line holds on.
 CONFOUNDS_NOTE: Final = "Also differed from the control{on}: {confounds}."
 ON: Final = " on {places}"

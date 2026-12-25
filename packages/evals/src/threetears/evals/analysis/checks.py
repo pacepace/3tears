@@ -221,9 +221,9 @@ class Looks(_Shape):
         default_factory=list,
         exclude_if=lambda value: not value,
         description=(
-            "The tests the aspect's readings are read by, sorted: ``bounded`` (a pass rate, a judged score, a "
-            "guardrail) and ``t`` (a mean, a measure's score, a cost per reply). What a caveat on looks quotes a "
-            "measured rate for."
+            "The tests the aspect's comparisons are called better or worse by, sorted: ``sign_flip`` (a yes/no reading "
+            "over the same cases), ``bounded`` (one over different cases, a judged score on its scale) and ``t`` (a "
+            "mean, a cost per reply). What a caveat on looks quotes a measured rate for."
         ),
     )
     late_plan: int | None = Field(

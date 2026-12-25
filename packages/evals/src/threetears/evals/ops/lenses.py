@@ -1054,11 +1054,11 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, alph
         f"pass rate, every check counted, of about {gap} points about 4 times in 5, and could miss smaller ones"
     )
     if effect.strict_delta is None:
-        return f"{line}; the stricter test that decides a pass rate cannot call a gap of any size on so few cases"
+        return f"{line}; the stricter test a margin or a floor is read by cannot call a gap of any size on so few cases"
     strict = forms.whole_points(100 * effect.strict_delta).digits
     if int(strict) > int(gap):
         return (
-            f"{line}; the stricter test that decides a pass rate would call a gap of about {strict} points about 4 "
+            f"{line}; the stricter test a margin or a floor is read by would call a gap of about {strict} points about 4 "
             "times in 5 where one comparison is read alone, and needs a larger one where several are read together"
         )
     return line

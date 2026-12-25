@@ -304,7 +304,8 @@ class TestNoneDeclared:
 
 class TestTheDecisionFamily:
     def test_the_declared_reading_is_the_whole_decision_family_and_separates_alone(self) -> None:
-        bundle = _bundle(_TEN, primary=[_dim(0)])
+        # One look planned, so it may spend the whole 5%: a first look with none planned spends half.
+        bundle = _bundle(_TEN, primary=[_dim(0)], planned_looks=1)
 
         family = _decision(bundle)
         assert _readings(family) == [_dim(0)], "the pass rate is not named, so it is not in the decision family"
@@ -545,9 +546,9 @@ class TestThePassRateSCall:
 
         assert reading.change == 75.0
         assert reading.reading == "unclear"
-        assert reading.gain_p is None and reading.gain_p_holm is None and reading.drop_p is None
-        assert reading.gain_interval is not None and reading.gain_interval[0] > 0, "its interval is still shown"
-        assert reading.gain_confidence == 0.95
+        assert reading.p_holm is None, "it is in no family"
+        assert reading.interval is not None and reading.interval[0] > 0, "its interval is still shown"
+        assert reading.confidence == 0.95
         assert reading.reason == (
             "contrast's change is a lead: this aspect is not decided on its pass rate, so it is not called better or "
             "worse"

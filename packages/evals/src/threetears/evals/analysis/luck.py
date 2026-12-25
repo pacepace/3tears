@@ -1,23 +1,45 @@
-"""How likely luck alone is to give a gap: a figure for a reader, and never one a decision is read on.
+"""How likely luck alone is to give a gap between two versions run on the same cases.
 
 :func:`luck_p` is how often two identical arms would differ by at least what was observed, :func:`luck_range` how big the
-difference could be by the same reading, and :func:`luck_misled` when both are withheld. They stand apart from
-:mod:`~threetears.evals.analysis.stats`, whose tests decide: the paired sign-flip is exact for arms that are the same and
-too eager as a test of the mean on skewed values, so no verdict, gate, floor, margin or stopping rule imports this
-module (``tests/test_luck_decides_nothing.py``). How often the figure reads 10% or less, and 1% or less, between identical
-arms, and that the range agrees with it, is certified (``tests/stats_certificate.py``, the ``luck.*`` claims).
+difference could be by the same reading, and :func:`luck_misled` when both are withheld. :func:`paired_luck` reads all
+three for one gap, whatever trials went unread.
+
+**What decides on it.** Whether a campaign shows one version better or worse than another on a yes/no reading over the
+same cases: :mod:`~threetears.evals.analysis.shown` alone, and nothing else (owner ruling, 2026-12-24: "shown" means more
+than luck on the cases tested). A figure on a row nothing is decided on is a reader's.
+
+**What never may.** "No worse than a margin", an equivalence, a floor, a guardrail, a bar and a rule that stops or sizes a
+run. Each is a claim about the mean over cases like these, whatever pattern they fall in, and the paired sign-flip is not
+a test of that: it is exact for arms that behave alike on each case, and too eager on a skewed difference whose mean is
+zero. They read :mod:`~threetears.evals.analysis.stats` (``tests/test_what_each_test_decides.py`` holds both halves).
+
+How often the figure reads 10% or less, and 1% or less, between identical arms, and that the range agrees with it, is
+counted by ``tests/stats_certificate.py`` (the ``luck.*`` claims).
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from fractions import Fraction
-from typing import Final
+from typing import Final, NamedTuple
 
-from threetears.evals.analysis.stats import exact_decimal
+from threetears.evals.analysis.stats import covering_interval, exact_decimal
 
-__all__ = ["LUCK_EDGE", "luck_misled", "luck_p", "luck_range"]
+__all__ = [
+    "LUCK_EDGE",
+    "PairedLuck",
+    "Sides",
+    "gap_way",
+    "luck_misled",
+    "luck_p",
+    "luck_range",
+    "paired_luck",
+    "too_few_cases",
+]
+
+#: One gap's two sides: the control's per-case values and the arm's, aligned.
+type Sides = tuple[Sequence[float], Sequence[float]]
 
 #: How many of the largest differences :func:`luck_p` flips one by one where the values share no step; the rest are read
 #: as one normal sum. ``2 ** 16`` patterns keep a comparison to a few milliseconds.
@@ -30,8 +52,8 @@ _LUCK_STEPS = 1_000
 _LUCK_SUMS = 200_000
 
 
-#: Luck past this could easily give the gap: the edge of a reader's "likely", and the share :func:`luck_range` leaves out,
-#: so a range holds zero exactly where the figure beside it reads as chance.
+#: Luck past this could easily give the gap: the edge of a reader's "likely", and the share a reader's own
+#: :func:`luck_range` leaves out, so it holds zero exactly where the figure beside it reads as chance.
 LUCK_EDGE: Final[float] = 0.10
 
 #: The most cases, and the most whole-number sums over them, whose subset means :func:`luck_range` counts exactly.
@@ -84,13 +106,12 @@ def _luck_on_steps(sizes: Sequence[int], observed: int) -> float:
 def luck_p(control: Sequence[float], contrast: Sequence[float], *, paired: bool) -> float | None:
     """How often two identical arms would differ on average by at least what was observed, either way.
 
-    A descriptive figure for a reader ("luck alone would do this 6% of the time"), never a verdict: the engine decides on
-    :func:`separation_p` and the bounded test. **Its null is that the arms are the same and each case's two values
-    average the same number of trials**, so each case's difference is as likely to carry either sign, and the paired
+    **Its null is that the arms behave alike on each case, and each case's two values average the same number of trials**,
+    so each case's difference is as likely to carry either sign, and the paired
     sign-flip is exact for it. Averaged over different numbers, two identical arms' values differ in shape: the arm run
     less often is the likelier to miss a rare event, so its differences lean one way, and the figure is too eager
     (:func:`luck_misled`, which a caller holding the counts asks first). Nor is it a test that the *mean* did not move:
-    on a skewed difference whose mean is zero it is too eager, which is why no gate, floor or stopping rule reads it.
+    on a skewed difference whose mean is zero it is too eager, which is why no claim about the mean reads it (the module).
 
     Values on a shared step (a share of a case's trials, a mean of whole scores) are counted exactly at any number of
     cases. Others (a cost, a time) flip the ``_LUCK_EXACT`` largest differences in every pattern and read what is left as
@@ -158,7 +179,7 @@ def luck_misled(control_trials: Sequence[int], contrast_trials: Sequence[int]) -
     return max(noises) >= _LUCK_UNEVEN * min(noises) * (1 - 1e-9)
 
 
-def _low_mean_on_steps(whole: Sequence[int], shared: int) -> float:
+def _low_mean_on_steps(whole: Sequence[int], shared: int, edge: float) -> float:
     """The low end of :func:`luck_range`, counted exactly over every subset of differences on one shared step.
 
     A mean moves with its values, so the smallest is taken off every one and put back on the end. How many subsets of
@@ -179,13 +200,13 @@ def _low_mean_on_steps(whole: Sequence[int], shared: int) -> float:
             if count:
                 mean = Fraction(total, size)
                 reached[mean] = reached.get(mean, 0) + count
-    return float((_low_of(sorted(reached.items()), cases) + least) / shared)
+    return float((_low_of(sorted(reached.items()), cases, edge) + least) / shared)
 
 
-def _low_of[T: (float, Fraction)](means: Sequence[tuple[T, int]], cases: int) -> T:
+def _low_of[T: (float, Fraction)](means: Sequence[tuple[T, int]], cases: int, edge: float) -> T:
     """The least centre :func:`luck_p` would not call unlikely: ``means`` are the subset means in order, each with how
     many subsets have it. The empty subset sums to nothing about any centre, so it counts with those at or under it."""
-    allowed, under = Fraction(LUCK_EDGE) * 2**cases / 2, 1
+    allowed, under = Fraction(edge) * 2**cases / 2, 1
     for mean, count in means:
         under += count
         if under > allowed:
@@ -193,7 +214,7 @@ def _low_of[T: (float, Fraction)](means: Sequence[tuple[T, int]], cases: int) ->
     return mean
 
 
-def _low_mean(differences: Sequence[float]) -> float:
+def _low_mean(differences: Sequence[float], edge: float) -> float:
     """The low end of :func:`luck_range` for differences that share no step.
 
     Over few cases every subset is read. Over more, the centre is searched for: about each, the largest gaps are flipped
@@ -206,11 +227,11 @@ def _low_mean(differences: Sequence[float]) -> float:
         for value in differences:
             subsets += [(total + value, size + 1) for total, size in subsets]
         means = sorted((0.0 if abs(total) <= slack / 2 else total / size, 1) for total, size in subsets if size)
-        return _low_of(means, cases)
+        return _low_of(means, cases, edge)
     refused, held = min(differences), math.fsum(differences) / cases
     for _ in range(_RANGE_HALVINGS):
         centre = (refused + held) / 2.0
-        if _share_under(differences, centre) > LUCK_EDGE / 2.0:
+        if _share_under(differences, centre) > edge / 2.0:
             held = centre
         else:
             refused = centre
@@ -231,31 +252,36 @@ def _share_under(differences: Sequence[float], centre: float) -> float:
     return math.fsum(math.erfc((whole - total) / scale) for total in sums) / 2.0 / len(sums)
 
 
-def luck_range(control: Sequence[float], contrast: Sequence[float], *, paired: bool) -> tuple[float, float] | None:
+def luck_range(
+    control: Sequence[float], contrast: Sequence[float], *, paired: bool, edge: float = LUCK_EDGE
+) -> tuple[float, float] | None:
     """How big the average difference could be, by the test :func:`luck_p` reads: every centre it would not call unlikely.
 
-    **It holds zero exactly where luck is over 10%** (:data:`LUCK_EDGE`), since it is that test turned around: about a
+    **It holds zero exactly where luck is over ``edge``**, since it is that test turned around: about a
     centre, each case's difference from it is as likely to fall either side, and the centre stays where luck alone would
-    put the average at least this far from it over 10% of the time. The ends are then the 5% and 95% points of the means
-    of every subset of the cases (Hartigan's typical values), counted exactly where the values share a step, and read by
-    :func:`luck_p`'s own mix of flips and a normal sum where they do not.
+    put the average at least this far from it more often than ``edge``. The ends are then the ``edge / 2`` and
+    ``1 - edge / 2`` points of the means of every subset of the cases (Hartigan's typical values), counted exactly where
+    the values share a step, and read by :func:`luck_p`'s own mix of flips and a normal sum where they do not.
 
-    A descriptive range for a reader, never an interval a decision is read on: no gate, floor, margin or stopping rule
-    reads it. **Its model is one shift**, the same for every case up to noise as likely either way. Where a change comes
-    in a few cases alone, it covers the mean less often than 90% of the time; the engine's interval, by the bounded test,
-    is the one that holds there. By simulation (1,000 runs a figure, 6 trials a case; costs 300), at 20 cases then 8: one
+    A reader's own range is at :data:`LUCK_EDGE`; a called row's is at the level its call was made at
+    (:mod:`~threetears.evals.analysis.shown`). No margin, floor, guardrail or stopping rule reads either.
+    **Its model is one shift**, the same for every case up to noise as likely either way. Where a change comes
+    in a few cases alone, it covers the mean less often than it states; the bounded test's interval holds there. By
+    simulation at :data:`LUCK_EDGE` (1,000 runs a figure, 6 trials a case; costs 300), at 20 cases then 8: one
     shift of 15 points, 90% and 89%; no shift, 92% and 95%; a shift that differs by case, 89% and 90%; a skewed cost, 90%
     and 93%; the whole change in one case of ten, 85% and 66%.
 
     :param control: The control's per-case values.
     :param contrast: The compared arm's, aligned with ``control``.
     :param paired: Whether the two are one-to-one; unpaired arms get none.
+    :param edge: The luck a centre stays in the range past, two-sided.
     :return: Its low and high ends, in the values' unit; None where unpaired, where every case moved alike (no spread to
-        read a range off), and under five cases, where luck is over 10% about any centre at all.
+        read a range off), and on so few cases that no centre at all is that unlikely (under five at
+        :data:`LUCK_EDGE`).
     :raises ValueError: Paired samples of different lengths.
     """
     luck = luck_p(control, contrast, paired=paired)
-    if luck is None or 2.0 ** (1 - len(control)) > LUCK_EDGE:
+    if luck is None or too_few_cases(len(control), edge):
         return None
     differences = [float(exact_decimal(b) - exact_decimal(a)) for a, b in zip(control, contrast)]
     if max(differences) - min(differences) <= 1e-9 * max(abs(value) for value in differences):
@@ -265,20 +291,96 @@ def luck_range(control: Sequence[float], contrast: Sequence[float], *, paired: b
         whole, shared = stepped
         reach = (sum(whole) - len(whole) * min(whole), len(whole) * max(whole) - sum(whole))
         if len(whole) <= _RANGE_CASES and max(reach) * len(whole) <= _RANGE_CELLS:
-            low = _low_mean_on_steps(whole, shared)
-            high = -_low_mean_on_steps([-value for value in whole], shared)
-            return _held_to(luck, low, high, differences)
+            low = _low_mean_on_steps(whole, shared, edge)
+            high = -_low_mean_on_steps([-value for value in whole], shared, edge)
+            return _held_to(luck, low, high, differences, edge)
     # In order of size, so one input reads one range whatever the order of its cases.
     differences.sort()
-    return _held_to(luck, _low_mean(differences), -_low_mean([-value for value in differences]), differences)
+    return _held_to(
+        luck, _low_mean(differences, edge), -_low_mean([-value for value in differences], edge), differences, edge
+    )
 
 
-def _held_to(luck: float, low: float, high: float, differences: Sequence[float]) -> tuple[float, float]:
+def too_few_cases(cases: int, edge: float) -> bool:
+    """Whether so few cases can rule out no gap at all at ``edge``: even every case falling one way is likelier by luck."""
+    return 2.0 ** (1 - cases) > edge
+
+
+def _held_to(luck: float, low: float, high: float, differences: Sequence[float], edge: float) -> tuple[float, float]:
     """A range held to its luck about zero. The two are one test, so they part only where one was counted and the other
     read off a normal sum with the figure on its edge: there the figure stands, and the end nearest zero moves to it."""
     mean = math.fsum(differences) / len(differences)
     low, high = low + 0.0, high + 0.0  # an end on zero carries no sign
-    if luck > LUCK_EDGE:
+    if luck > edge:
         return min(low, 0.0), max(high, 0.0)
     just_off = mean * 1e-6
     return (max(low, just_off), high) if mean > 0 else (low, min(high, just_off))
+
+
+def gap_way(control: Sequence[float], contrast: Sequence[float]) -> int:
+    """Which side the mean of a contrast's per-case values lies on: 1 above the control's, -1 below, 0 on it."""
+    gap = _exact_mean(contrast) - _exact_mean(control)
+    return (gap > 0) - (gap < 0)
+
+
+def _exact_mean(values: Sequence[float]) -> Fraction:
+    return sum((exact_decimal(value) for value in values), Fraction(0)) / len(values)
+
+
+class PairedLuck(NamedTuple):
+    """The luck of one gap over the cases both arms ran, whatever trials of theirs went unread.
+
+    :ivar p: How often luck alone would give it; None where it is withheld (``misled``) and where the unread trials turn
+        the gap round (``opposed``).
+    :ivar misled: Whether the two sides average too different numbers of trials for a figure (:func:`luck_misled`).
+    :ivar opposed: Whether the unread trials, counted at one end and at the other, give gaps that run opposite ways,
+        one of them unlikely to be luck: it is then how often luck gives a gap that way, and no way is shown.
+    :ivar sides: The sides its range covers: the gap's own, or its unread trials' at either end.
+    """
+
+    p: float | None
+    misled: bool
+    opposed: bool
+    sides: tuple[Sides, ...]
+
+    def range_at(self, edge: float) -> tuple[float, float] | None:
+        """How big the gap could be at ``edge`` (:func:`luck_range`), over every reading its unread trials leave open;
+        None where any has none."""
+        return (
+            None
+            if self.misled
+            else covering_interval([luck_range(*each, paired=True, edge=edge) for each in self.sides])
+        )
+
+
+def _paired(control: Sequence[float], contrast: Sequence[float]) -> float | None:
+    return luck_p(control, contrast, paired=True)
+
+
+def paired_luck(
+    sides: Sides,
+    *,
+    trials: tuple[Sequence[int], Sequence[int]] | None,
+    both_ways: tuple[Sides, Sides] | None = None,
+    luck: Callable[[Sequence[float], Sequence[float]], float | None] = _paired,
+) -> PairedLuck:
+    """Read the luck of one paired gap.
+
+    **Where some trial was not read on it**, it is read with every such trial of the arm at the reading's
+    worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
+    two run opposite ways and luck is unlikely to give one of them, there is no luck to give (``opposed``). Where luck
+    would give either, no gap is clear however they are counted, and the larger luck says so.
+
+    :param sides: The control's per-case values and the arm's, aligned, of one case or more.
+    :param trials: How many trials each value averages, on each side; None where not recorded, which withholds nothing.
+        Where ``both_ways`` is given, those of its values, unread trials counted.
+    :param both_ways: The two sides with the unread trials at each end; None where every trial was read.
+    :param luck: One pair of sides' paired :func:`luck_p`, for a caller that remembers what it read.
+    :return: The luck.
+    """
+    read = both_ways or (sides,)
+    if trials is not None and luck_misled(*trials):
+        return PairedLuck(None, True, False, read)
+    lucks = [held for each in read if (held := luck(*each)) is not None]
+    opposed = len({gap_way(*each) for each in read}) > 1 and (len(lucks) < len(read) or min(lucks) <= LUCK_EDGE)
+    return PairedLuck(max(lucks) if lucks and not opposed else None, False, opposed, read)

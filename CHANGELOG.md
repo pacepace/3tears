@@ -6,6 +6,38 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+### evals: better or worse means more than luck, over the whole campaign
+
+**Changed.** Owner rulings, 2026-12-24.
+
+- One rule calls a campaign's versions better or worse, on every page: of campaigns whose versions behave alike, at most 1 in
+  20 calls anything at all, over every aspect, every candidate and every look. A comparison's figure is how often luck
+  alone would give a gap that big somewhere among the comparisons the campaign is decided on, and it is called at 5% or
+  less. The interval beside a call is that test turned around, so it leaves out zero exactly where the call is made.
+- A yes/no reading over the same cases is read by the paired sign-flip, which counts luck exactly. A cost, a time and a
+  score keep the t test, and two arms with no case in common keep the bounded one. At twenty cases run six times, a
+  24-point drop among nine comparisons is found in about 7 campaigns of 10 with one look planned; the test it
+  replaces, corrected over the same nine, found it in fewer than 1 of 100.
+- What decides is what the campaign named. Declared before the first result, its primary readings decide alone. Declared
+  after, every reading they could have been picked from is counted. With none declared, each aspect's pass rate decides,
+  and cost, speed or reliability where the question asks about it. Every other reading is a lead: it keeps its own
+  figure and interval, is called neither better nor worse, and trips no gate.
+- Every look is paid for. Under a plan of looks each may spend an equal part of the 5%, and a look past the plan calls
+  nothing. With no plan the first look may spend half, the second a sixth, the third a twelfth. Looks are counted as
+  before: a launch that was cancelled, or that ran out of its budget, and was then taken up again is two.
+- Worse is read against zero, whatever margin was declared. Staying within the margin is read beside it by the margin's
+  own test, so a version can be shown worse and shown within the margin, and both are said. A drop shown worse and
+  neither inside nor past its margin still gets a row in To settle, with the cases that would place it. Floors, guardrails,
+  equivalence and margins are read as they were.
+- A comparison whose sides ran too different numbers of repeats on a case, or whose lost trials could close its gap, is
+  called nothing and still counts against the others.
+- An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
+- Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.
+
+**Regenerate.** Analyses stored before this build, and reports frozen before it, were called by another rule. They are
+refused by name and must be generated and frozen again (evidence bundle shape 67, campaign bundle shape 5, report input
+schema `report-input/2`).
+
 ### evals: a report says what is true, and a reader can act on it
 
 What a page counts, how wide its ranges are and what it leaves out were wrong in ways a reader could not see. This wave

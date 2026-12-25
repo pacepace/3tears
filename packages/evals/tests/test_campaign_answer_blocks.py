@@ -15,6 +15,7 @@ from threetears.evals.analysis.style import measure_name_of
 
 from packages.evals.tests.style_support import unlinked
 from packages.evals.tests.campaign_support import (
+    called_as_one,
     ASSEMBLED_AT,
     CANDIDATE_LABEL,
     CONTROL_LABEL,
@@ -35,10 +36,11 @@ from packages.evals.tests.campaign_page_support import (
 #: The lead on billing and tone: each aspect's decision, what Accuracy was on each arm, what the interval allows, at
 #: the whole points its intervals of about 35 points set (number policy, rule 2).
 _LEAD = (
-    "Accuracy on billing: v2 worse than production. The stricter test calls it; luck alone would do this under "
-    "0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
+    "Accuracy on billing: v2 worse than production. It is called over every comparison the campaign is decided on; "
+    "read alone, luck would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
     "18 for v2. Over 20 paired cases, the likely range puts v2 between 40 and 80 points worse. Accuracy on tone: v2 "
-    "better than production. The stricter test calls it; luck alone would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
+    "better than production. It is called over every comparison the campaign is decided on; read alone, luck would do "
+    "this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
     "paired cases, the likely range puts v2 between 45 and 83 points better."
 )
 
@@ -138,7 +140,7 @@ async def test_a_recorded_call_names_each_missed_bar_it_overrides_and_each_it_do
     page says both, beside the call."""
     measured = [await kind_fixture(label) for label in ("tone", "billing")]
     campaign = joined(measured)
-    bundles = {one.bundle.aspect: one.bundle for one in measured}
+    bundles = called_as_one(campaign, measured)
     read = campaign_readings(campaign, bundles, arms=measured[0].arms())
     missed = {status.aspect: status for status in read.missed_bars() if status.arm_label == "alpha"}
     assert set(missed) == {"tone", "billing"}

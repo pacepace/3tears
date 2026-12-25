@@ -322,9 +322,8 @@ async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_o
     (row,) = result.page.readings.readings
     lead, _ = _bold(build_campaign_report(unstated, result.page.readings, reports))
     assert lead == (
-        f"**Pass rate: same against current {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would do this "
-        "3% of the time. Of 30 cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 "
-        "points better.**"
+        "**Pass rate: same is 20 points higher than current, likely better: luck alone would do this 3% of the time. Of 30 "
+        "cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 points better.**"
     )
     led, _ = _bold(build_campaign_report(stated, result.page.readings, reports))
     assert led.startswith(f"**{_ADVICE}Right score: ") and led.endswith(".**") and ", a lead" not in led
@@ -397,9 +396,9 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     assert row.confirmatory
     lead, warning = _bold(page)
     assert lead == (
-        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would "
-        "do this under 0.1% of the time. Of 20 cases each, production passed 6 and v2 19. The interval puts v2 between "
-        "28 and 88 points better.**"
+        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. It is called over every comparison the campaign "
+        "is decided on; read alone, luck would do this under 0.1% of the time. Of 20 cases each, production passed 6 and "
+        "v2 19. The interval puts v2 between 38 and 90 points better.**"
     )
     assert warning == "**v2 may do worse than production on the reply polite (judged) guardrail on billing.**"
     html = header_html(page)
@@ -411,17 +410,18 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     [
         (
             19,
-            "v2 against production shown better. The stricter test calls it; luck alone would do this under 0.1% of the "
-            "time",
-            "The likely range puts v2 between 45 and 83 points better.",
+            "v2 against production shown better. It is called over every comparison the campaign is decided on; read "
+            "alone, luck would do this under 0.1% of the time",
+            "The likely range puts v2 between 36 and 75 points better.",
         ),
         (
             0,
-            "v2 against production shown worse. The stricter test calls it; luck alone would do this 3% of the time",
-            "The likely range puts v2 between 11 and 50 points worse.",
+            "v2 against production shown worse. It is called over every comparison the campaign is decided on; read "
+            "alone, luck would do this 0.8% of the time",
+            "The likely range puts v2 between 20 and 60 points worse.",
         ),
         (
-            7,
+            9,
             "v2 is 5 points higher than production, no clear difference: luck alone would do this almost always",
             "The likely range puts v2 between 0 and 12 points better.",
         ),
@@ -435,7 +435,7 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     the lead (owner, 2026-12-09)."""
     shape = shape_of(
         "superiority",
-        [AspectTrials("billing", [ArmTrials("production", passing=6), ArmTrials("v2", passing=passing)], margin=None)],
+        [AspectTrials("billing", [ArmTrials("production", passing=8), ArmTrials("v2", passing=passing)], margin=None)],
         control=True,
     )
     (row,) = shape.readings.readings
@@ -458,7 +458,7 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     }
     page = build_campaign_report(shape.campaign, shape.readings, reports)
     lead, _ = _bold(page)
-    assert lead == f"**Pass rate: {words}. Of 20 cases each, production passed 6 and v2 {passing}. {interval}**"
+    assert lead == f"**Pass rate: {words}. Of 20 cases each, production passed 8 and v2 {passing}. {interval}**"
     markdown = campaign_report_markdown(page)
     assert "no worse than the margin" not in markdown and "No margin was declared" not in markdown
 

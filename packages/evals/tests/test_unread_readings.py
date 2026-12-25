@@ -971,9 +971,10 @@ def test_a_reading_only_unread_trials_hold_open_is_sized_by_no_count_of_cases(
     assert whole.aspects[0].readings[0].open_on_unread == [] and resolve(path, whole).value
 
 
-def test_a_row_and_a_check_that_part_on_the_trials_not_read_say_so() -> None:
+def test_a_row_and_a_check_that_part_on_the_trials_not_read_each_say_why() -> None:
     """``brisk`` cites on every try and is judged on one try in two: the row holds the unjudged tries open and the check
-    does not, over the same per-case values. The interval's strictness is no reason for it."""
+    does not, over the same per-case values. Each row is called once (owner ruling, 2026-12-24), so no line sets the row
+    against a contrast of its own: the pass rate's row says what holds it open, beside the check's call."""
 
     def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
         first = told_where_right(160, short=BRISK, rates=(1, 1), seed=3)(run, candidate=candidate)
@@ -993,10 +994,14 @@ def test_a_row_and_a_check_that_part_on_the_trials_not_read_say_so() -> None:
     asked = asked_campaign((CITED, RESOLVES), asked=True, primary=("passed", CITED), trials=trials)
     campaign, bundle = campaign_of(asked)
 
-    said = next(line for line in code_page(campaign, bundle).splitlines() if "over the same per-case values" in line)
-    assert "brisk's row reads undecided and its contrast on Source cited reads improved" in said
-    assert "160 of brisk's 320 trials were not read on every check, enough to change this" in said
-    assert "bounded interval" not in said
+    page = code_page(campaign, bundle)
+    assert "160 of brisk's 320 trials were not read on every check, enough to change this" in page
+    rows = {row.split("|")[2].strip(): row for row in page.splitlines() if row.startswith("| Q1 |")}
+    assert "| Better |" in rows["Source cited"]
+    assert (
+        "No call: 160 of the arm's 320 trials were not read on every check, enough to change this" in rows["Pass rate"]
+    )
+    assert "over the same per-case values" not in page
 
 
 @pytest.mark.parametrize(("read_on", "said"), [(1, True), (40, False)])

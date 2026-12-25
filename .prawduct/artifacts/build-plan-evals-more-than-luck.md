@@ -108,7 +108,7 @@ stricter one, so the words stay true there. A campaign that decides on a report 
 
 - **Declared primary readings:** those readings, for every candidate, on their aspect.
 - **None declared:** each aspect's pass rate (or the one check it repeats). If the question names cost, speed or reliability, the readings on that axis decide too. An aspect with no pass
-  rate is decided on the readings its question asks about, as today. **This is question 1 for the owner.**
+  rate is decided on the readings its question asks about, as today, and one that asks nothing either decides nothing. Owner ruling, 2026-12-24 (question 1).
 - **A primary named after the results:** the aspect's family becomes every reading it could have been picked from. The page names it. Read alone, a late pick from 14 is
   falsely called 32% of the time; corrected, 1.8%. The rule "said, not demoted" was affordable only while the test spent nothing.
 - **An aspect that asks no question** is in the family and keeps its "a lead" mark. It is read both ways: with one two-sided figure, hiding a drop would hide what was found.
@@ -168,6 +168,9 @@ Fingerprints cover the evidence, not the rule, so they do not move. The shapes d
 What the new shapes must answer without recomputing: which rows decided the campaign and how many; each row's own luck, corrected figure, call, interval and level; which test read it; which read this is, of how many
 planned; which reading was named late; what held a call back. `AspectReading`'s separate gain and drop figures become one interval, level, p and corrected p, as `PairReading` already has.
 
+How many looks an aspect had is in the frozen input's digest and not in the bundle's `v3:` evidence fingerprint. A look counted later with no new evidence (a run recorded late) can move a call and leave that
+fingerprint as it was.
+
 ## What each reader sees
 
 | Reader | Change |
@@ -186,7 +189,8 @@ planned; which reading was named late; what held a call back. `AspectReading`'s 
 
 Two gate cases need saying.
 
-- **A drop that is shown, and shown to be inside the margin the campaign accepted, does not fail a build.** The row's verdict is then the margin's own, so the gate still reads one verdict, and the page says both facts. A drop shown and not shown inside the margin fails. **This is question 2 for the owner.**
+- **A drop that is shown, and shown to be inside the margin the campaign accepted, does not fail a build.** The row's verdict is then the margin's own, so the gate still reads one verdict, and the page says both facts. A drop shown and not shown inside the margin fails. Owner ruling, 2026-12-24 (question 2). "Not shown inside" is `within_margin` false on the row; `campaign_readings.margin_open` says whether the
+  margin's own test left it open or found it broken.
 - **A look past the plan calls nothing**, so a gate that failed at the planned look can read "undecided" after more cases are added. It prints that the plan is spent and what to run instead, and never says it passed.
 
 ## Tests
@@ -369,11 +373,74 @@ Done when: every claim holds or the page states the measured figure instead, the
 
 ## Questions for the owner
 
-Chunk 01 rests on the first, Chunk 03 on the second. Each is built as recommended unless the owner says otherwise.
+Both are answered: the owner said yes to each recommendation (rulings of 2026-12-24 in `.prawduct/owner-rulings.md`). Chunk 01 rests on the first, Chunk 03 on the second.
 
 1. **When nobody says in advance which readings decide a campaign, what should decide it?** Every extra reading makes each one harder to call. A 24-point drop from 60% is called 93% of the time as the only question, 78% among five, 68% among nine. An undeclared campaign can hold dozens. *Recommended:* each aspect's pass rate decides, plus cost, speed or reliability if the question asks about them. Everything else is reported as a lead. The alternative keeps today's rule, where every reading on the asked axes decides, and at 20 cases such a campaign would seldom call anything.
 2. **You said a drop of up to 10 points is acceptable. The new version is shown to be a little worse, and shown to be within those 10 points. Should the build fail?** *Recommended:* no. The page says "shown worse, within the margin", and the build fails only when the drop is not shown to be inside what you accepted. The alternative fails it, so accepting a margin would not stop a red build.
 
+## What building Chunks 01 and 02 settled
+
+None of these changes what a reader is promised.
+
+**What decides**
+
+- `packages/evals/src/threetears/evals/analysis/bundle/deciding.py` is new and owns it. "Has a pass rate" means the aspect holds a check. One check that is the pass, case for case, carries the pass rate's row.
+- A late primary is all or nothing: if any declared reading came after the results, the aspect is decided on every reading it could have been picked from. A declaration with no recorded time counts as late.
+- An aspect that asks nothing and has no pass rate decides nothing.
+- A plan of looks declared after the first result is not in force (as before), so such a campaign is read as one with no plan.
+
+**The rule**
+
+- **The interval's level** is 5% x the share / the rows Holm leaves standing, a held-back row among them. A cost, a time or a score is read the same way by its t test.
+- **A row the bounded test reads** has a figure no smaller than its even part of the 5% gives. Without that, a figure could read under 5% beside an interval that reaches zero.
+- **Every case moved by the same amount** gives a call and no interval, and a chart draws the row as a point.
+- **A row held back** for uneven repeats, lost trials or failures shows no interval. Too few cases that differ gives the whole span.
+- **`detectable_gap_strict`,** the gap the stricter test could find, is read at the level a margin is read at. That test decides margins and floors now, not better or worse, and Method says so.
+- **A drop shown worse and neither inside nor past its margin** keeps its To settle row, and its reason says both parts (`campaign_readings.margin_open`). Question 2's answer makes that size the gate's next step.
+- **The looks caveat.** A call has paid for its looks, so the caveat names one only where its level was not measured: past the plan, a short count, a t test under a plan of two with extensions sized from results, and five
+  or more unplanned looks. A claim of "no worse" does not pay for looks, so it is always named past its plan or on a second unplanned look.
+
+**Limits left as they are**
+
+- **A launch that was stopped and taken up again is two looks.** The count is today's: a cancel, or a run out of its budget, leaves results there to read. It only fed a caveat until now. It now spends the plan, and past the plan nothing
+  is called: a campaign planned for one look calls nothing if its launch ran out of budget and was resumed. **For the owner,** with Chunk 03's words for a spent plan: `[OPEN: keep the count | count a budget stop with its take-up as one look, since nobody chose to stop on the data]`
+- Looks that were never recorded are read as the first look, and a count known to be too low is read as it stands. Either charges a read too little; the page says the count is short.
+- The certificate's take-up claims now include looks past their plan, which call nothing. They hold more loosely.
+
+**Shapes and fixtures**
+
+- The bundle shape moved once, in Chunk 02. A `v2:` fingerprint is still taken over shape 66, so the stored version-2 analyses verify with their assertion unchanged.
+- `fixtures/report_inputs/migrate_bundle_shape_67.py` moved the frozen files. Each keeps the verdicts it was frozen with. Rung 5's cases took new ids, so its recordings were filed again under them; nothing was sent to a model.
+
+**Tests**
+
+- `test_luck_decides_nothing.py` became `test_what_each_test_decides.py`. `test_shown_rule.py` and `test_shown_rule_delivers.py` are new.
+- Of the files that must not change, one assertion did. `test_guardrails.py` held that on a quality question no judged dimension is a lead. Question 1's answer makes one a lead unless it is declared to decide, so the test now holds both. It is
+  about leads, not guardrails, and no guardrail's reading moved. In `test_floors.py`, `test_guardrails.py`, `test_simulated_guardrails.py` and `test_evidence_fingerprint.py` a fixture now asks about cost, or declares what decides, or puts back what version 2
+  held. Their other assertions stand.
+- Every other edited test cites the ruling where a rule it pinned changed. Most declare one planned look, or expect a figure doubled by a first look with none planned.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
+- 2026-12-24: Chunk 01 built (3cbfe7315, f0aa6aa6b). Both questions answered by the owner the same day.
+- 2026-12-25: Chunk 02 built. Not reviewed by the Critic yet: both chunks go to review together, and Chunk 03 waits for it.
+
+**Measured,** through the product's own path at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`):
+
+| Check | Must hold | Planned | Measured |
+|---|---|---|---|
+| Nothing differs, nine rows, at 5%, 50% and 95% | any call in at most 5% | 1.7% | 0%, 2.3%, 0.7% |
+| 24-point drop from 60%, nine rows, one declared look | at least 60% | 68% | 73% |
+| 24-point drop from 90%, the same | at least 85% | 89% | 90.7% |
+| 24-point drop from 60%, first read, no plan | at least 50% | 57% | 62.3% |
+| Five reads with no plan, nothing differing, one row (600 questions) | at most 5% | 2.0% | 2.7% |
+
+- The rule alone, 600 campaigns a cell: any call 3.0%, 0.5% and 0.3% with nothing differing; drops called 73.7%, 89.2% and 60.8%. No interval contradicted its call.
+- Looks, 4,000 runs a cell (`test_simulated_looks.py`): the worst false-call rate by the last look is 3.7%, a t test with no plan. Every upper bound is under 5%.
+- Broken one at a time, the read share, the family, the lost-trials rule and the interval's level each turn at least two named tests red.
+- **Runs, on the pool.** Every file the change reaches, 384 of them: 12,286 passed, 10 failed, 30 skipped. The ten were two stale generated files, a type a public field names and no root exported, a fixture one shape too new, and six tests of the
+  sentence on the stricter test's reach. Fixed; then the 74 files those fixes reach: 4,092 passed, 5 failed (the wording of two tests), 29 skipped, two that hit an `OSError` on one runner passed on another. Those two files and the rule's own:
+  140 passed. Lint and type check pass.
+- **The statistics certificate is stale** and is not rebuilt here (Chunk 08).
+- **Not measured yet:** a candidate added after the first read, and more than four looks on a row read by the t test or the bounded test. Both are Chunk 08's counts.

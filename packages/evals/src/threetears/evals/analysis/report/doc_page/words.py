@@ -270,9 +270,9 @@ MISSED_GAP: Final = (
     "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
     f"likely or clear ({likely_luck()})."
 )
-#: The same of the test that decides, in Method: it asks for more than the page's words do.
+#: The same of the test a margin or a floor is read by, in Method: it asks for more than the page's words do.
 STRICT_REACH: Final = (
-    "The stricter test, the one behind “proven”, would usually call a gap in pass rate{on} only from about {points} points "
+    "The stricter test, which a margin or a floor is read by, would usually call a gap in pass rate{on} only from about {points} points "
     "up{varies} on this many cases."
 )
 MISSED_ON: Final = " on {places}"

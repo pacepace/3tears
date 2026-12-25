@@ -10,10 +10,10 @@
 
 <details><summary>By aspect, arm by arm</summary>
 
-| Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (pts) | Stricter interval (pts) | Margin (pts) | It calls |
+| Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (pts) | Interval it is called on (pts) | Margin (pts) | Called |
 |---|---|---|---|---|---|---|---|---|---|---|---|
-| kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -31 to +27 | — | No call |
-| not shown kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -31 to +27 | — | No call |
+| kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -28 to +23 | — | No call |
+| not shown kept | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | almost always | no clear difference | -18 to +12 | -26 to +21 | — | No call |
 
 </details>
 
@@ -50,20 +50,20 @@ control (control) vs candidate · kept · 1 Nov 2026 · 40 cases × 1 repeat
 | Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
 | Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no clear difference | -18 to +12 pts | 40 paired |
 
-<details><summary>Stricter test and statistics</summary>
+<details><summary>Calls and statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | Stricter 95% interval (adjusted for 3 comparisons) | It calls | Hedges' g | Pairing r | Adjusted p |
+| Question | Reading | Arm | Control mean | Arm mean | 95% interval (adjusted for 3 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
 |---|---|---|---|---|---|---|---|---|---|
-| Q1 | Field accuracy | candidate | 58.2% | 66.7% | -7.1 to +21.9 pts | No call | 1.25 | 0.64 | 0.32 |
+| Q1 | Field accuracy | candidate | 58.2% | 66.7% | -7.1 to +21.9 pts | No call | 1.25 | 0.64 | 0.63 |
 | Q1 | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call | — | — | 1.00 |
-| Q1 | Ok check | candidate | 78% | 75% | -33 to +29 pts | No call | -0.04 | 0.10 | 0.32 |
+| Q1 | Ok check | candidate | 78% | 75% | -28 to +23 pts | No call | -0.04 | 0.10 | 1.00 |
 
 </details>
 
 ### Aspect methods
-Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be real: the luck figure above says how likely.
+Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above says how likely.
 
-3 comparisons this question asks about carried a p and were corrected together by Holm's method at α=0.025; a separation stands only where the adjusted p is below it and the interval excludes zero. Each interval is at 99.17%, so the family's intervals hold together at 95% over the 2 looks its design plans, where each look's cases were fixed before its data; where cases were added as a reading asked, that holds only as far as the caveat on looks says.
+The question is decided on the primary readings its design declared (Field accuracy, Fields stripped, Ok check, Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 3 comparisons, corrected together by Holm's method: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike. This is look 2 of the 2 its design planned, each of which may spend an even share of that 5%. Each interval leaves out zero exactly where its row is called better or worse.
 
 No interval drawn, none computed: Fields stripped.
 
@@ -81,20 +81,20 @@ No interval drawn, none computed: Fields stripped.
 | Fields stripped | 5.0 | 5.0 | 0 | almost always | no clear difference | no variation (all 5.0) | 40 paired |
 | Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | almost always | no clear difference | -18 to +12 pts | 40 paired |
 
-<details><summary>Stricter test and statistics</summary>
+<details><summary>Calls and statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | Stricter interval | It calls | Hedges' g | Pairing r | Adjusted p |
+| Question | Reading | Arm | Control mean | Arm mean | Interval | Called | Hedges' g | Pairing r | Adjusted p |
 |---|---|---|---|---|---|---|---|---|---|
-| Q1 | Field accuracy | candidate | 0.582 | 0.667 | +0.056 to +0.114 | Better | 1.25 | 0.64 | < 0.001 |
+| Q1 | Field accuracy | candidate | 0.582 | 0.667 | +0.057 to +0.112 | Better | 1.25 | 0.64 | < 0.001 |
 | Q1 | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call | — | — | 1.00 |
-| Q1 | Ok check | candidate | 78% | 75% | -33 to +29 pts | No call | -0.04 | 0.10 | 0.31 |
+| Q1 | Ok check | candidate | 78% | 75% | -26 to +21 pts | No call | -0.04 | 0.10 | 1.00 |
 
 </details>
 
 ### Aspect methods
-Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be real: the luck figure above says how likely.
+Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above says how likely.
 
-3 comparisons this question asks about carried a p and were corrected together by Holm's method at α=0.025; a separation stands only where the adjusted p is below it and the interval excludes zero. Each interval is at 99.17%, so the family's intervals hold together at 95% over the 2 looks its design plans, where each look's cases were fixed before its data; where cases were added as a reading asked, that holds only as far as the caveat on looks says.
+The question is decided on the primary readings its design declared (Field accuracy, Fields stripped, Ok check, Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 3 comparisons, corrected together by Holm's method: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike, which is not shown to hold over the looks taken. This is look 2 of the 2 its design planned, each of which may spend an even share of that 5%. Each interval leaves out zero exactly where its row is called better or worse.
 
 95% (adjusted for 3 comparisons) is the level the intervals are read to hold together over the 2 looks the design plans; it holds where each look's cases were fixed before its results, and is not shown where a look's cases were sized from an earlier reading, which is not shown to keep it for Field accuracy.
 
@@ -106,7 +106,7 @@ No interval drawn, none computed: Fields stripped.
 
 ## Methods
 
-Each arm's 2 readings are corrected together. So each interval is read at 98.8%, not 95%. For any one arm, the chance of being wrongly shown better on some aspect is at most 2.5%, and likewise for wrongly shown worse.
+The campaign is decided on 3 comparisons, corrected together. So each interval is read at 98.8% to 99.17%, not 95%. If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most 5%.
 
 A figure across aspects weighs every aspect alike, and its interval takes the aspects as independent.
 

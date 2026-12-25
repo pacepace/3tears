@@ -14,7 +14,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any, Literal
 
-from threetears.evals.analysis.bundle.comparisons import gap_way, unknown_passes_of
+from threetears.evals.analysis.bundle.comparisons import unknown_passes_of
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
@@ -23,7 +23,7 @@ from threetears.evals.analysis.bundle.schema import (
     FloorContrast,
     UnknownPasses,
 )
-from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.luck import luck_misled, luck_p, luck_range, paired_luck
 from threetears.evals.kernel.numbers import round_half_even
 from threetears.evals.analysis.stats import ReadingCounts, contrast_cases, covering_interval
 
@@ -318,12 +318,9 @@ def luck_read(
     """How often luck alone would give a paired gap (:func:`luck_p`), how big the gap could be (:func:`luck_range`), and
     the control's mean over the cases both read, as a contrast holds them; or why the first two are withheld.
 
-    **Where some trial was not read on it**, both are read with every such trial of the arm at the reading's
-    worst and of the control at its best, and the reverse: the luck is the larger and the range covers both. Where the
-    two run opposite ways and luck is unlikely to give one of them, there is no luck to give (``opposed``): it is how
-    often chance would give a gap that way, and no way is shown. Where luck would give either, no gap is clear however
-    they are counted, and the larger luck says so. So no word a page chooses by them is stronger than the trials bear
-    whatever the unread ones held.
+    **Where some trial was not read on it**, both cover it with every such trial at either end of the reading's scale
+    (:func:`~threetears.evals.analysis.luck.paired_luck`), so no word a page chooses by them is stronger than the trials
+    bear whatever the unread ones held.
 
     :param sample: The control's and the arm's per-case values, aligned; None where the arms were not paired, or the
         values are not held.
@@ -336,26 +333,26 @@ def luck_read(
         return {}
     control, arm = sample
     base = {"baseline": math.fsum(control) / len(control), "baseline_n_cases": len(control)}
-    if unknown is not None and unknown.paired:
-        if _withheld(unknown.case_trials):
-            return {**base, "luck_withheld": "repeats"}
-        both_ways = (unknown.at_worst, unknown.at_best)
-        ways = {gap_way(*sides) for sides in both_ways}
-        lucks = [luck for sides in both_ways if (luck := _luck(*sides)) is not None]
-        opposed = len(ways) > 1 and (len(lucks) < len(both_ways) or min(lucks) <= LUCK_EDGE)
-        return {
-            **base,
-            "luck": max(lucks) if lucks and not opposed else None,
-            "luck_range": covering_interval([_range(*sides) for sides in both_ways]),
-            "unknown_passes": {
-                "arm": unknown.contrast,
-                "arm_ran": unknown.contrast_ran,
-                "control": unknown.control,
-                "control_ran": unknown.control_ran,
-                "luck_without": _luck(control, arm),
-                "opposed": opposed,
-            },
-        }
-    if _withheld(observations):
+    counted = unknown if unknown is not None and unknown.paired else None
+    read = paired_luck(
+        sample,
+        trials=observations if counted is None else counted.case_trials,
+        both_ways=None if counted is None else (counted.at_worst, counted.at_best),
+        luck=_luck,
+    )
+    if read.misled:
         return {**base, "luck_withheld": "repeats"}
-    return {**base, "luck": _luck(control, arm), "luck_range": _range(control, arm)}
+    held = {**base, "luck": read.p, "luck_range": covering_interval([_range(*each) for each in read.sides])}
+    if counted is None:
+        return held
+    return {
+        **held,
+        "unknown_passes": {
+            "arm": counted.contrast,
+            "arm_ran": counted.contrast_ran,
+            "control": counted.control,
+            "control_ran": counted.control_ran,
+            "luck_without": _luck(control, arm),
+            "opposed": read.opposed,
+        },
+    }

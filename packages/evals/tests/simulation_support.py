@@ -30,6 +30,7 @@ import random
 import struct
 from collections.abc import Iterator, Sequence
 from dataclasses import dataclass
+from fractions import Fraction
 from statistics import NormalDist
 from typing import Protocol
 
@@ -56,6 +57,7 @@ __all__ = [
     "SeededDraws",
     "at_least",
     "at_most",
+    "campaign_verdicts",
     "case_means",
     "family_verdicts",
     "draw_binary_paired_arms",
@@ -447,7 +449,7 @@ def hedges_correction(df: int) -> float:
 
 
 # ---------------------------------------------------------------------------------------------------
-# The engine's family rule, composed from its public statistics
+# The engine's family rules, composed from its public statistics
 # ---------------------------------------------------------------------------------------------------
 
 
@@ -549,7 +551,9 @@ def family_verdicts(
     value_ranges: Sequence[tuple[float, float] | None] | None = None,
     alpha: float = SIGNIFICANCE_ALPHA,
 ) -> list[FamilyVerdict]:
-    """Decide one family of comparisons by the rule the analysis bundle's ``multiple_comparisons`` states.
+    """Decide one family of comparisons by its own tests, corrected together by Holm's method: the rule the checks of the
+    control against itself are read by, and the one a campaign's equivalences are corrected by. What a campaign calls
+    better or worse is :func:`campaign_verdicts`.
 
     Each comparison is ``(control per-case values, contrast per-case values, higher_is_better)``. It is
     tested paired over the cases both sides ran when they share at least two, else unpaired over each
@@ -570,8 +574,7 @@ def family_verdicts(
     read at: α, or α/L where the aspect's design plans ``L`` looks.
 
     This is composed here so a simulation can run it thousands of times without assembling a bundle each
-    time. ``test_simulated_multiple_comparisons`` pins the bundle to it: on seeded campaigns, every
-    comparison the bundle publishes carries exactly this p, adjusted p, interval and verdict.
+    time. ``test_aa_check.py`` pins the bundle's checks to it.
 
     :return: One verdict per comparison, in order.
     :rtype: list[FamilyVerdict]
@@ -645,4 +648,103 @@ def family_verdicts(
         elif equivalence_adjusted is not None and equivalence_adjusted < alpha:
             verdict = "equivalent"
         verdicts.append(FamilyVerdict(p_raw, p_adjusted, verdict, interval, equivalence_adjusted))
+    return verdicts
+
+
+def sign_flip_p(a: Sequence[float], b: Sequence[float]) -> float:
+    """How often swapping two sides' values case by case, each way by a fair coin, moves their total at least as far as it
+    moved: the paired sign-flip's two-sided p, restated by adding the cases up one at a time in exact arithmetic."""
+    gaps = [exact_decimal(y) - exact_decimal(x) for x, y in zip(a, b, strict=True)]
+    totals: dict[Fraction, int] = {Fraction(0): 1}
+    for gap in gaps:
+        reached: dict[Fraction, int] = {}
+        for total, ways in totals.items():
+            for moved in (total + gap, total - gap):
+                reached[moved] = reached.get(moved, 0) + ways
+        totals = reached
+    observed = abs(sum(gaps, Fraction(0)))
+    as_far = sum(ways for total, ways in totals.items() if abs(total) >= observed)
+    return float(Fraction(as_far, 2 ** len(gaps)))
+
+
+def campaign_verdicts(
+    comparisons: Sequence[tuple[dict[str, float], dict[str, float], bool]],
+    *,
+    margins: Sequence[float | None] | None = None,
+    value_ranges: Sequence[tuple[float, float] | None] | None = None,
+    yes_no: Sequence[bool] | None = None,
+    share: float = 1.0,
+) -> list[FamilyVerdict]:
+    """Decide every row of one read of a campaign by the rule the bundle's families state, restated.
+
+    Each row's luck is the paired sign-flip's (:func:`sign_flip_p`) where ``yes_no`` says its values are shares of trials
+    passed and both sides ran its cases, and :func:`engine_separation`'s elsewhere, its bounded stakes tuned to the row's
+    even part of what the read may spend. The luck over ``share`` is corrected by Holm over the rows, a bounded row's by
+    no less than its even part; a row at 5% or less
+    is called, its interval (the t test's at the level of the rows still standing, the bounded one's at its even part)
+    clear of zero. An equivalence keeps :func:`family_verdicts`'s test and correction, and is read where no call is made.
+
+    :param comparisons: As :func:`family_verdicts` takes them.
+    :param margins: As :func:`family_verdicts` takes them.
+    :param value_ranges: As :func:`family_verdicts` takes them.
+    :param yes_no: Whether each row is a yes/no reading, aligned; None where none is.
+    :param share: The part of the 5% this read may spend: 1/L under a plan of L looks and 0 past them, 1/2 on a first
+        look with none planned.
+    :return: One verdict per row, in order; a row the sign-flip read states no interval here.
+    """
+    ranges = list(value_ranges) if value_ranges is not None else [None] * len(comparisons)
+    rates = list(yes_no) if yes_no is not None else [False] * len(comparisons)
+    sides: list[tuple[list[float], list[float], bool]] = []
+    for control, contrast, _ in comparisons:
+        shared = sorted(set(control) & set(contrast))
+        paired = len(shared) >= 2
+        sides.append(
+            ([control[case] for case in shared], [contrast[case] for case in shared], True)
+            if paired
+            else (list(control.values()), list(contrast.values()), False)
+        )
+
+    def tested(index: int, alpha: float) -> SeparationTest:
+        a, b, paired = sides[index]
+        return engine_separation(a, b, paired=paired, value_range=ranges[index], alpha=alpha)
+
+    first = [tested(index, SIGNIFICANCE_ALPHA) for index in range(len(comparisons))]
+    size = sum(1 for one in first if one.p is not None)
+    even = SIGNIFICANCE_ALPHA * (share or 1.0) / max(1, size)
+    lucks: list[float | None] = []
+    for index, one in enumerate(first):
+        a, b, paired = sides[index]
+        lucks.append(None if one.p is None else sign_flip_p(a, b) if rates[index] and paired else tested(index, even).p)
+    figures = iter(holm_adjust([min(1.0, luck / share) if share else 1.0 for luck in lucks if luck is not None]))
+    adjusted = [None if luck is None else next(figures) for luck in lucks]
+    standing = sum(1 for figure in adjusted if figure is not None and figure > SIGNIFICANCE_ALPHA)
+    step = SIGNIFICANCE_ALPHA * share / max(1, standing)
+    for index, (luck, figure) in enumerate(zip(lucks, adjusted, strict=True)):
+        if share and luck is not None and figure is not None and first[index].basis == "bounded":
+            if not (rates[index] and sides[index][2]):
+                adjusted[index] = max(figure, min(1.0, luck / share * size))
+    beside = family_verdicts(comparisons, margins=margins, value_ranges=value_ranges) if margins is not None else None
+
+    verdicts = []
+    for index, (luck, figure) in enumerate(zip(lucks, adjusted, strict=True)):
+        (a, b, paired), value_range, basis = sides[index], ranges[index], first[index].basis
+        equivalence = None if beside is None else beside[index].equivalence_p_adjusted
+        if luck is None or figure is None:
+            verdicts.append(FamilyVerdict(None, None, "not_separated" if first[index].refusal else "untested"))
+            continue
+        interval = None
+        if share and not (rates[index] and paired):
+            level = 1.0 - (even if basis == "bounded" else step)
+            interval = (
+                bounded_difference_interval(a, b, paired=paired, value_range=value_range, confidence=level)
+                if basis in ("bounded", "identical") and value_range is not None
+                else difference_interval(a, b, paired=paired, confidence=level)
+            )
+        delta = sum(b) / len(b) - sum(a) / len(a)
+        verdict = "not_separated"
+        if figure <= SIGNIFICANCE_ALPHA and delta and interval_permits_separation(interval):
+            verdict = "improved" if (delta > 0) == comparisons[index][2] else "regressed"
+        elif equivalence is not None and equivalence < SIGNIFICANCE_ALPHA:
+            verdict = "equivalent"
+        verdicts.append(FamilyVerdict(luck, figure, verdict, interval, equivalence))
     return verdicts

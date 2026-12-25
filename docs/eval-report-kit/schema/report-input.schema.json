@@ -1,6 +1,6 @@
 {
  "$schema": "https://json-schema.org/draft/2020-12/schema",
- "$id": "report-input/1",
+ "$id": "report-input/2",
  "title": "Report input",
  "description": "Normalized campaign results. Produced from the pipeline's campaign bundle by threetears.evals.analysis.report_input_build.report_input (the kit's adapters/bundle_to_report.py is its first draft, reading a writer message). Statistics are copied through, never recomputed. A control-and-candidates campaign fills the core fields; the optional tasks, factors and configs, target_matrix and cells, confusion, human_pref, criteria and named strata carry what other comparison structures need (GENERATOR.md section 1). The model threetears.evals.analysis.report_input.ReportInput states the same fields, required sets and enums, and a test holds the two together. The r1-r4 references' own JSON is page-shaped synthetic data, not this schema; their report inputs are packages/evals/tests/fixtures/report_inputs/r1-r4/input.json.",
  "type": "object",
@@ -16,7 +16,7 @@
   "caveats"
  ],
  "properties": {
-  "schema": {"type": "string", "const": "report-input/1", "description": "The document's schema."},
+  "schema": {"type": "string", "const": "report-input/2", "description": "The document's schema."},
   "meta": {"$ref": "#/$defs/Meta"},
   "arms": {"type": "array", "items": {"$ref": "#/$defs/Arm"}, "minItems": 1},
   "aspects": {"type": "array", "items": {"$ref": "#/$defs/Aspect"}},
@@ -636,10 +636,70 @@
      "items": {"type": "number"},
      "minItems": 2,
      "maxItems": 2,
-     "description": "The corrected interval on the delta; none when untested."
+     "description": "The interval on the delta, which leaves out zero exactly where the verdict calls the contrast; none when untested, where something could take a call back, and past the last look planned."
     },
-    "level": {"type": ["string", "null"], "description": "The interval's level: its family's."},
-    "p_adjusted": {"type": ["number", "null"], "description": "The adjusted p."},
+    "level": {"type": ["string", "null"], "description": "The level its family's intervals are read at: this one's, unless own_level states another."},
+    "own_level": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The level this interval is at, where its test fixes one of its own; none where it is level."
+    },
+    "margin_interval": {
+     "anyOf": [
+      {
+       "maxItems": 2,
+       "minItems": 2,
+       "prefixItems": [
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        },
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        }
+       ],
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The interval a claim that the arm is no worse by more than the margin is read on, by a test that assumes nothing about how results vary; none where no margin is read on the contrast, or interval is that one."
+    },
+    "margin_level": {
+     "anyOf": [
+      {
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The level margin_interval is at."
+    },
+    "p_adjusted": {"type": ["number", "null"], "description": "How often luck alone would give a change this big somewhere among the family's contrasts, over every look they may have: the verdict calls it at 5% or less. None on a lead."},
     "materiality": {"type": ["string", "null"], "description": "Whether the delta is material."},
     "confounds": {
      "type": "array",
@@ -817,7 +877,7 @@
     },
     "correction": {"type": ["string", "null"], "description": "The correction method, e.g. holm, none."},
     "alpha": {"type": ["number", "null"], "description": "The family's alpha."},
-    "family_size": {"type": ["integer", "null"], "description": "Contrasts in the family."},
+    "family_size": {"type": ["integer", "null"], "description": "How many contrasts were corrected together, over every aspect of the campaign."},
     "disclosure": {
      "type": ["string", "null"],
      "description": "What the correction means, in plain words."
@@ -825,7 +885,7 @@
     "level": {"type": ["string", "null"], "description": "Each interval's level."}
    },
    "additionalProperties": false,
-   "description": "One family of contrasts corrected together."
+   "description": "One aspect's part of the contrasts its campaign is decided on, which are corrected together over every aspect."
   },
   "Criterion": {
    "type": "object",
@@ -1544,16 +1604,76 @@
      "maxItems": 2,
      "description": "The interval on the change at the nominal level, low then high, in points: what within_margin is read on. None where the aspect declares no margin."
     },
-    "gain_interval": {
-     "type": ["array", "null"],
-     "items": {"type": "number"},
-     "minItems": 2,
-     "maxItems": 2,
-     "description": "The interval on the change at gain_confidence, low then high, in points: what a gain is read on."
+    "within_margin": {
+     "default": false,
+     "description": "Whether the drop is shown to stay within the margin, whatever the verdict: a reading may be shown worse and shown within the margin.",
+     "type": "boolean"
     },
-    "gain_confidence": {
-     "type": ["number", "null"],
-     "description": "The gain interval's confidence level."
+    "interval": {
+     "anyOf": [
+      {
+       "maxItems": 2,
+       "minItems": 2,
+       "prefixItems": [
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        },
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        }
+       ],
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The interval on the change at confidence, low then high, in points: it leaves out zero exactly where the reading is better or worse. None where something could take a call back, and past the last look planned."
+    },
+    "confidence": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "The level `interval` is read at."
+    },
+    "p_holm": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "How often luck alone would give a change this big somewhere among the rows the campaign is decided on, over every look it may have; the reading is better or worse at 5% or less. None for a lead."
     },
     "margin": {
      "type": ["number", "null"],
@@ -2486,8 +2606,24 @@
      "default": null,
      "description": "For a caveat on looks: the aspect's looks, planned and taken, or that they were not recorded (`Aspect.looks`)."
     },
+    "call_alpha": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "default": null,
+     "description": "For a caveat on looks: the chance of a false call this look of the aspect may spend on calling anything better or worse, as a share. A look pays for the ones before it: with no plan the first may spend 0.025, the second about 0.008 and the third about 0.004, so all of them together stay under 0.05; past a plan it is 0, and nothing is called. A claim of no worse than a margin, and a floor or guardrail held, is not read this way. None where the looks were not recorded.",
+     "title": "Call Alpha"
+    },
     "false_separation": {
-     "description": "For a caveat on looks: per test the aspect's readings are read by, a reference false-separation rate from a simulation of that test, plan and count, with the setting it was simulated in, or why none is quoted. A reference figure, never this campaign's own rate, which is not known and can be higher. Empty where the looks counted are a lower count (more may have been taken, so no row is the situation's: the count is shown alone), or were not recorded.",
+     "description": "For a caveat on looks: per test the claims it names are read by, a reference false-separation rate from a simulation of that test, plan and count, with the setting it was simulated in, or why none is quoted. A reference figure, never this campaign's own rate, which is not known and can be higher. Empty where the looks counted are a lower count (more may have been taken, so no row is the situation's: the count is shown alone), or were not recorded.",
      "items": {
       "$ref": "#/$defs/FalseSeparation"
      },
@@ -2581,9 +2717,10 @@
    "description": "A reference figure for one test the aspect's readings are read by: how often a test with no true difference\nseparated at some look in a simulation of that test, plan and count, in the setting stated beside it\n(:func:`~threetears.evals.analysis.significance.looks_false_separation`). It is never this campaign's own rate,\nwhich is not known, and it is no limit on it: a campaign launched smaller, extended by more cases a step, or\nreading several claims at once can err more. For a claim of held (one tail) it is the two-sided separation rate.",
    "properties": {
     "test": {
-     "description": "The test the reference simulates: bounded or t.",
+     "description": "The test the reference simulates: bounded, sign_flip or t.",
      "enum": [
       "bounded",
+      "sign_flip",
       "t"
      ],
      "type": "string"
@@ -3505,10 +3642,11 @@
      "description": "The most cases one later occasion added to any contrast of the aspect. None where not counted."
     },
     "tests": {
-     "description": "The tests the aspect's readings are read by, sorted: ``bounded`` (a pass rate, a judged score, a guardrail) and ``t`` (a mean, a measure's score, a cost per reply). What a caveat on looks quotes a measured rate for.",
+     "description": "The tests the aspect's comparisons are called better or worse by, sorted: ``sign_flip`` (a yes/no reading over the same cases), ``bounded`` (one over different cases, a judged score on its scale) and ``t`` (a mean, a cost per reply). What a caveat on looks quotes a measured rate for.",
      "items": {
       "enum": [
        "bounded",
+       "sign_flip",
        "t"
       ],
       "type": "string"

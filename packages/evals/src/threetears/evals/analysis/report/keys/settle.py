@@ -102,6 +102,7 @@ from threetears.evals.analysis.separation import (
     stat_spread,
     wrong_side_share,
 )
+from threetears.evals.analysis.significance import looks_confidence
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, paired_detectable_difference
 
 
@@ -398,13 +399,16 @@ def _settle_margin_figure(report_input: ReportInput, values: tuple[str, ...], pa
     arms = _change_arms(report_input, arm_id)
     if field == "cases":
         return _cases_today(report_input, aspect_id, arms, path)
-    stated = level_share(reading.gain_confidence)
-    if reading.gain_interval is None or stated is None:
+    if reading.interval is None and reading.within_interval is None:
         raise _unstated(
             path, f"reads {arm_id}'s reading on {aspect_id} by its interval, which the reading does not state"
         )
+    # A row held back from a call states no interval of its own, and its margin's stands.
     level = reading_rerun_level(
-        stated, change=float(reading.change), line=-margin, planned_looks=_planned_looks(aspect)
+        level_share(reading.confidence),
+        change=float(reading.change),
+        line=-margin,
+        planned_looks=_planned_looks(aspect),
     )
     read = _reading_change(report_input, aspect, reading, level, path)
     return _settle_change(
@@ -642,8 +646,8 @@ def _read_between(report_input: ReportInput, aspect_id: str, arm_id: str, other:
             )
             for reading in aspect.readings
             if reading.arm == candidate
-            and reading.gain_interval is not None
-            and (level := level_share(reading.gain_confidence)) is not None
+            and reading.interval is not None
+            and (level := level_share(reading.confidence)) is not None
         ]
     else:
         read = [
@@ -776,7 +780,7 @@ def _detectable_gap(
 ) -> Figure:
     """The smallest true gap in pass rate a run of today's size usually shows, in points, on a paired row: by a plain
     paired test at 95%, four times in five (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`),
-    or (``detectable_gap_strict``) by the strict test that decides the reading, at the reading's level
+    or (``detectable_gap_strict``) by the strict test a margin or a floor is read by, at the level a margin is read at
     (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). Smaller gaps could be missed."""
     if apart.unsized:
         raise _unstated(path, f"reads a change with no spread: {apart.unsized}")
@@ -795,7 +799,8 @@ def _detectable_gap(
         gap = paired_detectable_difference(cases, per_case, alpha=1.0 - INTERVAL_LEVEL, power=POWER)
         what = "the smallest gap a plain paired test at 95% finds four times in five at today's size"
         return _number(path, min(gap, 100.0), what, "points")
-    strict = reading_detectable_gap(per_case, cases, apart.level, power=POWER)
+    level = looks_confidence(INTERVAL_LEVEL, _planned_looks(aspect_of(report_input, aspect_id)))
+    strict = reading_detectable_gap(per_case, cases, level, power=POWER)
     if strict is None:
         raise _unstated(
             path, f"names the gap the strict test could call on {cases} cases, and it can call none on so few"
@@ -1089,8 +1094,8 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "(the cases, each run as often as today, at each arm's measured spend a case on the aspect, judging "
         "included): a next step that asks for a run states all three; `detectable_gap` the smallest true gap, "
         "in points, a run of today's size usually shows (a plain paired test at 95% finds it four times in five; "
-        "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test that "
-        "decides the reading, each on a paired row; "
+        "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test a margin or a "
+        "floor is read by, each on a paired row; "
         "`repeats` the trials each case ran today; `basis` the count basis, and it says which: paired where the "
         "two arms ran the same cases and something states the spread of their case differences (a candidate's "
         "reading against the control, or with no control the two arms' pair reading), and then the sizes are the "

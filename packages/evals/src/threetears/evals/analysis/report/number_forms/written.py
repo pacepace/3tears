@@ -114,8 +114,7 @@ def _written_stated(
                     for reading in aspect.readings
                     for width in _reading_widths(
                         reading.within_interval,
-                        reading.gain_interval,
-                        None,
+                        reading.interval,
                         _precision_half_width(reading),
                     )
                 ]

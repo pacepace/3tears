@@ -104,7 +104,16 @@ _REPINNED: dict[str, str] = {
     # the control's mean it was read on, every other comparison on an aspect is listed
     # beside them, and late criteria name their aspects. Each is read off evidence the input held, no figure it stated
     # moved, and the run's recording replays to the same document on it.
-    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:2a659f03a26c5d1abc1627093714ad97",
+    # 2026-12-24: a report input of shape 2 states one interval a contrast, the campaign's call, and beside it what a
+    # margin reads (owner ruling, "better or worse" means more than luck). Every evidence figure is the run's own, each
+    # verdict the frozen input held is kept, and each run's recording replays to the same document on it.
+    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:e3f51262a5aaeef534ec1c7cf046c96b",
+    "report-snapshot:0d5f1d10bda1a44e6a0a2c413ea25524": "report-snapshot:4d8f596d15851d6eff1dab9823a69ed0",
+    "report-snapshot:2a90e345ecfc153d2ff24f1452d4eda0": "report-snapshot:f03955f716b9ef8282132e01ef91b3f3",
+    "report-snapshot:2e61d231b0d76ff45bb0bb6140895ce0": "report-snapshot:93dbc5255d150ce61c73b30d181ee472",
+    "report-snapshot:c8b23ae16d7d0a2739fb9746039006be": "report-snapshot:444ff27a403888389df50519d91d6adc",
+    "report-snapshot:1ff63b67139636c90e1b2ae74e2ae1fe": "report-snapshot:9de3b75e1f1e473d0d7741eb28ee5816",
+    "report-snapshot:f415cf1cf53877f61c6710e31d14e4c9": "report-snapshot:5fb43ef0e98c630b8638a4b91e8654e0",
 }
 
 

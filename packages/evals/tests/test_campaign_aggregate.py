@@ -432,7 +432,7 @@ def test_a_bundle_and_a_frame_frozen_at_shape_2_or_3_are_refused_as_frozen_befor
     bundle = build_campaign_bundle(
         shape.campaign, list(shape.bundles.values()), arms=shape.arms, readings=shape.readings
     )
-    assert CAMPAIGN_BUNDLE_SHAPE == 4 and bundle.readings.aggregate is not None
+    assert CAMPAIGN_BUNDLE_SHAPE == 5 and bundle.readings.aggregate is not None
     # This build's own shape reads back whole, fingerprinting alike.
     read = CampaignBundle.from_dict(bundle.to_dict())
     assert read.schema_version == CAMPAIGN_BUNDLE_SHAPE
@@ -440,7 +440,7 @@ def test_a_bundle_and_a_frame_frozen_at_shape_2_or_3_are_refused_as_frozen_befor
     assert CampaignBundle.from_frame(bundle.frame(), bundle.aspects).fingerprint() == bundle.fingerprint()
     # A shape 2 or 3 copy worded its floors' reasons and spelled its derived arms when frozen: refused, naming why.
     why = "frozen before names left the readings"
-    named = (f"evidence of shape {frozen_shape}", "this build's shape (4)")
+    named = (f"evidence of shape {frozen_shape}", "this build's shape (5)")
     with pytest.raises(RefusedInput, match=why) as refused:
         CampaignBundle.from_dict(_frozen_at(frozen_shape, bundle.to_dict()))
     assert all(part in str(refused.value) for part in named)

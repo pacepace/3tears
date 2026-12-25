@@ -550,8 +550,8 @@ engine comparison its operator interrupts does not lean) needs tens of thousands
   it states) would pass with chance about one in a million.
   The luck figure a page prints is certified too (`luck.*`, counted by `luck_nulls.py`), on paired identical arms only:
   it reads 10% or less, and 1% or less, no more often than that (within a stated tolerance on costs, whose values never
-  tie), and the likely range beside it holds zero exactly where it is over 10%. It decides nothing
-  (`test_luck_decides_nothing.py`).
+  tie), and the likely range beside it holds zero exactly where it is over 10%. A campaign calls better or worse on it
+  in one place; no margin, floor, guardrail or stopping rule reads it (`test_what_each_test_decides.py`).
 
 **Run the simulations** when a statistical method changes (a bet, its stakes, an interval, a stopping rule, what a
 family is made of) or a claim is added. Nothing asks for a run: no build, tag, release or consumer pin waits on one, and

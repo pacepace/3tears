@@ -1,0 +1,291 @@
+"""Move what a file froze to aspect bundle shape 67, campaign bundle shape 5 and report input schema 2, and check it.
+
+These shapes call every row a campaign is decided on together (owner ruling, 2026-12-24), and a change's row is its
+aspect's contrast on the pass rate: one interval, one level, one figure and one word, with whether the drop is shown
+within the margin beside it. A frozen file is evidence of the build that froze it, so nothing is tested again: every
+contrast keeps the verdict, the interval and the figure it was frozen with, and only what a row holds is read again, off
+the contrast the file holds beside it:
+
+- each aspect bundle's ``schema_version`` becomes 67, and nothing else of it moves (every field the shape gained is one
+  a comparison read by the earlier rule does not state);
+- each row of a campaign's readings, and of an input's, copies its contrast on the pass, or on the one check a pass is,
+  whose delta is the row's change: ``interval``, ``confidence``, ``p`` and
+  ``p_holm`` in place of ``gain_*`` and ``drop_*``, and ``better`` or ``worse`` where its contrast is ``improved`` or
+  ``regressed``. A row that was neither keeps ``within_margin`` or ``unclear``; ``within_margin`` says on every row
+  whether its nominal interval lies wholly above minus its margin;
+- a campaign's readings say how many comparisons its aspects' families held (``family_size``), and drop the level and
+  the count of a plan's looks, which each aspect's family states;
+- the campaign bundle's ``schema_version`` becomes 5, and an input's ``schema`` ``report-input/2``.
+
+A row no contrast is beside is refused, and the file is frozen again from its campaign instead; but an input that leaves
+its undecided contrasts out may hold a row called nothing beside none, which then states no interval.
+
+An input's digest moves, and with it the snapshot id that hashes it, wherever the file records either; a campaign's
+fingerprint covers its readings, so it moves wherever it is recorded.
+
+It takes a whole campaign bundle, a report input, a stored analysis record (``{"analysis": ..., ...}``), a writer case
+(``{"format": "writer-case/1", "snapshot": ...}``) or a captured store (a JSON list of stored documents), and leaves a
+writer case's bundle of an earlier shape than 66 as it stands: no build reads it, and its input is what the case is.
+Before it writes, the script reads every moved part back as this build does. Run from the repository root::
+
+    uv run python -m packages.evals.tests.fixtures.report_inputs.migrate_bundle_shape_67 <file.json | file.json.gz>...
+
+A file is written in the serialization it was read in, and one that holds nothing to move is refused.
+"""
+
+from __future__ import annotations
+
+import gzip
+import json
+import math
+import sys
+from collections.abc import Mapping, Sequence
+from pathlib import Path
+from typing import Any
+
+from threetears.evals.analysis import AnalysisContextBundle
+from threetears.evals.analysis.bundle.schema import evidence_digest
+from threetears.evals.analysis.campaign_bundle import CampaignBundle
+from threetears.evals.analysis.report_input import ReportInput, report_input_document_digest
+from threetears.evals.kernel.report_snapshot import report_snapshot_id
+
+__all__ = ["main", "migrate"]
+
+Document = dict[str, Any]
+
+#: The shapes and the schema this reads, and those it writes.
+_FROM_ASPECT, _TO_ASPECT = 66, 67
+_FROM_CAMPAIGN, _TO_CAMPAIGN = 4, 5
+_FROM_INPUT, _TO_INPUT = "report-input/1", "report-input/2"
+
+#: What a row held for the two directions it was tested in.
+_BY_DIRECTION = frozenset(
+    f"{direction}_{field}" for direction in ("gain", "drop") for field in ("interval", "confidence", "p", "p_holm")
+)
+
+#: What a contrast's verdict calls the row that copies it.
+_CALLED = {"improved": "better", "regressed": "worse"}
+
+
+def _beside(
+    row: Document, compared: Sequence[tuple[Any, str, Mapping[str, Any]]]
+) -> list[tuple[Any, Mapping[str, Any]]]:
+    """The contrasts a row could copy, each with what holds it: those on the pass, else those on a check whose delta is
+    the row's change."""
+    on_pass = [(held, one) for held, kind, one in compared if kind == "trial"]
+    return on_pass or [
+        (held, one)
+        for held, _, one in compared
+        if one.get("delta") is not None and math.isclose(100 * one["delta"], row["change"], abs_tol=1e-9)
+    ]
+
+
+def _row(row: Document, contrast: Mapping[str, Any], confidence: float | None, *, with_p: bool) -> Document:
+    """One row as its contrast calls it, in points."""
+    margin, within = row.get("margin"), row.get("within_interval")
+    held = margin is not None and within is not None and within[0] > -margin
+    interval = contrast.get("interval")
+    moved = {key: value for key, value in row.items() if key not in _BY_DIRECTION}
+    moved["reading"] = _CALLED.get(contrast["verdict"]) or ("within_margin" if held else "unclear")
+    moved["interval"] = None if interval is None else [100 * interval[0], 100 * interval[1]]
+    moved["confidence"] = None if interval is None else confidence
+    moved["p_holm"] = contrast.get("p_adjusted")
+    if with_p:
+        moved["p"] = contrast.get("p_raw")
+    if with_p or held:
+        moved["within_margin"] = held
+    return moved
+
+
+def _campaign_readings(readings: Document, aspects: Sequence[Document]) -> Document:
+    """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass."""
+    families = {aspect["aspect"]: aspect["multiple_comparisons"]["families"] for aspect in aspects}
+    rows = []
+    for row in readings.get("readings") or []:
+        compared = [
+            (family, one["reading"], one)
+            for family in families[row["aspect"]]
+            for one in family["comparisons"]
+            if one["contrast"]["variant_key"] == row["arm"]
+        ]
+        found = _beside(row, compared)
+        if len(found) != 1:
+            raise SystemExit(f"row {row['arm']!r} on {row['aspect']!r} has {len(found)} contrasts; freeze it again")
+        ((family, one),) = found
+        rows.append(_row(row, one, family.get("interval_level"), with_p=True))
+    moved = {key: value for key, value in readings.items() if key not in ("look_alpha", "planned_looks")}
+    moved["readings"] = rows
+    moved["family_size"] = len(readings.get("pairs") or []) or sum(
+        family["family_size"] for held in families.values() for family in held
+    )
+    return moved
+
+
+def _aspect(bundle: Document) -> Document:
+    if bundle.get("schema_version") != _FROM_ASPECT:
+        raise SystemExit(f"an aspect bundle is at shape {bundle.get('schema_version')}, not {_FROM_ASPECT}")
+    return {**bundle, "schema_version": _TO_ASPECT}
+
+
+def _campaign(data: Document) -> Document:
+    """A whole campaign bundle at shape 5."""
+    if data.get("schema_version") != _FROM_CAMPAIGN:
+        raise SystemExit(f"a campaign bundle is at shape {data.get('schema_version')}, not {_FROM_CAMPAIGN}")
+    moved = {
+        **data,
+        "schema_version": _TO_CAMPAIGN,
+        "readings": _campaign_readings(data["readings"], data["aspects"]),
+        "aspects": [_aspect(aspect) for aspect in data["aspects"]],
+    }
+    CampaignBundle.from_dict(moved)
+    return moved
+
+
+def _level(contrast: Mapping[str, Any], families: Sequence[Mapping[str, Any]]) -> float | None:
+    """The level an input's contrast states, or its one family does, as a share."""
+    said = contrast.get("level") or (families[0].get("level") if len(families) == 1 else None)
+    return None if said is None else float(str(said).rstrip("%")) / 100
+
+
+def _input(data: Document) -> Document:
+    """A report input at schema 2, each row read off the input's contrast on the pass."""
+    if data.get("schema") != _FROM_INPUT:
+        raise SystemExit(f"a report input is of schema {data.get('schema')!r}, not {_FROM_INPUT!r}")
+    aspects = []
+    for aspect in data["aspects"]:
+        rows = []
+        for row in aspect.get("readings") or []:
+            compared = [
+                (None, str(one.get("kind")), one)
+                for one in data["contrasts"]
+                if one["arm"] == row["arm"] and one.get("aspect") in (None, aspect["id"])
+            ]
+            found = _beside(row, compared)
+            if len(found) != 1 and (found or row["reading"] in ("better", "worse")):
+                raise SystemExit(f"row {row['arm']!r} on {aspect['id']!r} has {len(found)} contrasts; freeze it again")
+            contrast = found[0][1] if found else {"verdict": "untested"}
+            level = _level(contrast, data.get("contrast_families") or [])
+            rows.append(_row(row, contrast, level, with_p=False))
+        aspects.append({**aspect, "readings": rows} if "readings" in aspect else aspect)
+    moved = {**data, "schema": _TO_INPUT, "aspects": aspects}
+    ReportInput.model_validate(moved)
+    return moved
+
+
+def _snapshot(snapshot: Document) -> tuple[Document, dict[str, str]]:
+    """A report snapshot with its input and its bundle moved, and each id and digest of it that moved with them."""
+    moved = {**snapshot, "report_input": _input(snapshot["report_input"])}
+    moved["report_input_digest"] = report_input_document_digest(moved["report_input"])
+    moved["id"] = report_snapshot_id(snapshot["campaign_id"], moved["report_input_digest"])
+    bundle = snapshot.get("bundle")
+    if bundle is not None and bundle.get("schema_version") == _FROM_CAMPAIGN:
+        moved["bundle"] = _campaign(bundle)
+        moved["bundle_fingerprint"] = CampaignBundle.from_dict(moved["bundle"]).fingerprint()
+    kept = ("id", "report_input_digest", "bundle_fingerprint")
+    return moved, {str(snapshot[key]): str(moved[key]) for key in kept if snapshot.get(key) != moved.get(key)}
+
+
+def _analysis(stored: Document) -> Document:
+    """A stored analysis with its frozen bundles, its frame and the fingerprints over them moved."""
+    aspects = []
+    for aspect in stored["aspects"]:
+        bundle = _aspect(aspect["bundle"])
+        aspects.append({**aspect, "bundle": bundle, "bundle_fingerprint": evidence_digest(bundle)})
+    fingerprints = {aspect["label"]: aspect["bundle_fingerprint"] for aspect in aspects}
+    held = stored["campaign_bundle"]
+    if held.get("schema_version") != _FROM_CAMPAIGN:
+        raise SystemExit(f"an analysis's frame is at shape {held.get('schema_version')}, not {_FROM_CAMPAIGN}")
+    frame = {
+        **held,
+        "schema_version": _TO_CAMPAIGN,
+        "readings": _campaign_readings(held["readings"], [aspect["bundle"] for aspect in aspects]),
+        "aspects": [{**entry, "fingerprint": fingerprints[entry["aspect"]]} for entry in held["aspects"]],
+    }
+    whole = CampaignBundle.from_frame(frame, [AnalysisContextBundle.from_dict(aspect["bundle"]) for aspect in aspects])
+    generation = {
+        **stored["generation"],
+        "bundle_fingerprint": whole.fingerprint(),
+        "bundle_schema_version": _TO_ASPECT,
+    }
+    return {**stored, "aspects": aspects, "campaign_bundle": frame, "generation": generation}
+
+
+def _renamed(value: Any, names: Mapping[str, str]) -> Any:
+    """``value`` with every id and digest in ``names`` where it stands in a text, each as it now is."""
+    if isinstance(value, dict):
+        return {key: _renamed(item, names) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_renamed(item, names) for item in value]
+    if isinstance(value, str):
+        for old, new in names.items():
+            value = value.replace(old, new)
+    return value
+
+
+def _store(documents: Sequence[Document]) -> list[Document]:
+    """A captured store with each stored analysis and report snapshot moved, and what named a snapshot naming it still."""
+    moved: list[Document] = []
+    names: dict[str, str] = {}
+    for document in documents:
+        if document.get("doc_type") == "eval_report_snapshot":
+            snapshot, renamed = _snapshot(document)
+            names.update(renamed)
+            moved.append(snapshot)
+        elif document.get("doc_type") == "eval_analysis":
+            moved.append(_analysis(document))
+        else:
+            moved.append(document)
+    return [_renamed(document, names) for document in moved]
+
+
+def migrate(data: Document | list[Document]) -> Document | list[Document]:
+    """One file's document with everything it froze moved.
+
+    :param data: A campaign bundle, a report input, an analysis record, a writer case or a captured store.
+    :return: It, moved.
+    :raises SystemExit: It holds a shape this does not read, or a row with no contrast beside it.
+    """
+    if isinstance(data, list):
+        return _store(data)
+    if "analysis" in data:
+        return {**data, "analysis": _analysis(data["analysis"])}
+    if "snapshot" in data:
+        return {**data, "snapshot": _snapshot(data["snapshot"])[0]}
+    return _input(data) if "schema" in data else _campaign(data)
+
+
+def _read(path: Path) -> tuple[Any, int | None, bool, bool]:
+    """A file's document, its indent (None for compact), whether it escaped every character past ASCII, and whether it
+    ends in a newline."""
+    raw = path.read_bytes()
+    text = (gzip.decompress(raw) if path.suffix == ".gz" else raw).decode("utf-8")
+    lines = text.splitlines()
+    indent = None if len(lines) < 2 else len(lines[1]) - len(lines[1].lstrip(" "))
+    return json.loads(text), indent, text.isascii(), text.endswith("\n")
+
+
+def _write(path: Path, data: Any, *, indent: int | None, ascii_only: bool, newline: bool) -> None:
+    """Write a document in the serialization it was read in; a gzipped one at level 9 with no timestamp."""
+    separators = (",", ":") if indent is None else None
+    text = json.dumps(data, indent=indent, separators=separators, ensure_ascii=ascii_only) + ("\n" if newline else "")
+    if path.suffix == ".gz":
+        path.write_bytes(gzip.compress(text.encode("utf-8"), compresslevel=9, mtime=0))
+    else:
+        path.write_text(text, encoding="utf-8")
+
+
+def main(paths: list[str]) -> None:
+    """Migrate each file in place, once what it moved reads back.
+
+    :param paths: The files.
+    """
+    for name in paths:
+        path = Path(name)
+        before, indent, ascii_only, newline = _read(path)
+        after = migrate(before)
+        _write(path, after, indent=indent, ascii_only=ascii_only, newline=newline)
+        print(f"{path}: moved")
+
+
+if __name__ == "__main__":
+    main(sys.argv[1:])

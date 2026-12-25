@@ -165,8 +165,10 @@ def test_a_writer_the_judge_scores_higher_is_kept_out_when_its_own_measures_are_
     worse: WriterMeasures, regressed: str
 ) -> None:
     """The judge scores the candidate's pages higher and every reading but the writer's own improves; the writer
-    bounces more, leaves more must-fix findings open, or finishes fewer reports than the control, and is kept out."""
-    read = _read(_JUDGED_HIGH, _JUDGED_LOW, writer=(_STEADY_WRITER, worse))
+    bounces more, leaves more must-fix findings open, or finishes fewer reports than the control, and is kept out. The
+    campaign plans the one look it takes: with none planned a first look may spend half of the 5%, and the judge's gain
+    over so few cases is short of that (owner ruling, 2026-12-24)."""
+    read = _read(_JUDGED_HIGH, _JUDGED_LOW, writer=(_STEADY_WRITER, worse), planned_looks=1)
     assert read.decision == "keep", read.why
     outcomes = {verdict.name: verdict.outcome for verdict in read.verdicts if verdict.kind == "contrast"}
     assert outcomes["extraction.layout_fidelity"] == "improved"

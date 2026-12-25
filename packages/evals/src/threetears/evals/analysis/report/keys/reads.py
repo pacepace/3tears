@@ -313,10 +313,10 @@ def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, stat
         return _number(path, reading.margin, "the reading's margin", "points")
     if statistic == "level":
         # The level of the interval `interval`, `low` and `high` read (within_interval): the nominal one, tightened by
-        # a plan of looks and by nothing else. gain_confidence is the gain interval's, which no reading key reads.
+        # a plan of looks and by nothing else. `confidence` is `interval`'s, which no reading key reads.
         planned = aspect.looks.planned if aspect.looks is not None else None
         stated = looks_confidence(INTERVAL_LEVEL, planned) if reading.within_interval is not None else None
-        return at_each_look(report_input, aspect.id, _level(path, stated, "the interval's level"))
+        return at_each_look(report_input, aspect.id, _level(path, stated, "the interval's level"), margin=True)
     if statistic == "verdict":
         return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
     if statistic == "why":
@@ -410,7 +410,9 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
             raise _unstated(path, "names a cost as a multiple of the control's, and the two are no money both spent")
         return Figure(path=path, kind="number", value=multiple, scale="plain", unit=MULTIPLE_UNIT)
     if statistic == "level":
-        return at_each_look(report_input, contrast.aspect, _text(path, contrast.level, "the interval's level"))
+        return at_each_look(
+            report_input, contrast.aspect, _text(path, contrast.own_level or contrast.level, "the interval's level")
+        )
     if statistic in ("n_cases", "control_n_cases"):
         cases = getattr(contrast, statistic)
         if cases is None:

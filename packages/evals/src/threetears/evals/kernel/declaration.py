@@ -745,8 +745,9 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         exclude_if=lambda looks: looks is None,
         description=(
             "How many times this aspect's contrasts are planned to be read, declared before the first: each read "
-            "after more runs join is one more look, and a test looked at more often than planned is read at a "
-            "looser level than it states. None = no plan stated."
+            "after more runs join is one more look. Calling anything better or worse is paid for by the look: each look "
+            "planned may spend an even share of the 5% chance of a false call, and one past the plan calls nothing. None "
+            "= no plan stated: the first look may spend half of it, the second a sixth, the third a twelfth, and on."
         ),
     )
     measure_order: list[str] = Field(

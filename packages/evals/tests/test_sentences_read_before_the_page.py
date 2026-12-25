@@ -12,7 +12,7 @@ import pytest
 from pydantic import ValidationError
 
 from packages.evals.tests.campaign_page_support import campaign_fixture
-from packages.evals.tests.campaign_support import arms_of
+from packages.evals.tests.campaign_support import arms_of, called_as_one
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.campaign_readings import campaign_readings, reading_reason
 from threetears.evals.analysis.lenses.frontier import PassHatKCellReading, pass_hat_k_cell_lines
@@ -22,7 +22,7 @@ from threetears.evals.analysis.report.forms import PageForms
 
 async def test_a_row_s_reason_read_again_is_the_sentence_its_readings_froze() -> None:
     campaign, measured = await campaign_fixture("billing", "tone", "steady", margins={"billing": 70.0})
-    bundles = {one.bundle.aspect: one.bundle for one in measured}
+    bundles = called_as_one(campaign, measured)
     read = campaign_readings(campaign, bundles, arms=arms_of(measured[0]))
     assert read.readings
     for row in read.readings:
@@ -32,7 +32,7 @@ async def test_a_row_s_reason_read_again_is_the_sentence_its_readings_froze() ->
 
 async def test_a_row_s_reason_is_not_read_from_another_aspect_s_evidence() -> None:
     campaign, measured = await campaign_fixture("billing", "tone")
-    bundles = {one.bundle.aspect: one.bundle for one in measured}
+    bundles = called_as_one(campaign, measured)
     read = campaign_readings(campaign, bundles, arms=arms_of(measured[0]))
     row = read.on_aspect("billing")[0]
     with pytest.raises(ValueError, match="holds no row of aspect 'billing'"):

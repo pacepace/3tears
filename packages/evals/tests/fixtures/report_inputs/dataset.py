@@ -13,7 +13,9 @@
   scan's completeness sentence (a page words it from the scan's counts), held each trial's failed check by its
   measure's key and each judged dimension by its id where they held names, and moved the shape; the same script moved
   the retired writers' stored analyses (``fixtures/retired_writers``), the held-out writer cases and the hot-path
-  oracle's ``toyhost_doc`` capture, and the fingerprints each records over its bundles.
+  oracle's ``toyhost_doc`` capture, and the fingerprints each records over its bundles. At shape 67 it was
+  ``migrate_bundle_shape_67.py kairo-round2-bundle.json.gz``, over the shape-66 file and the same others: every verdict
+  holds, and each campaign row reads its one interval and figure off its aspect's contrast.
 
 The plans the retired report planner stored beside these inputs, and its scoring dataset, left with it. The charts a
 few of those plans stored are kept for the chart resolver's tests (``fixtures/plan_charts/``).

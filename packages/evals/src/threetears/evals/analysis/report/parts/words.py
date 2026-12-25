@@ -33,6 +33,8 @@ __all__ = [
     "PLAN_UNCOUNTED_CLAUSE",
     "ONE_LOOK_LEVEL_TEMPLATE",
     "ONE_LOOK_PAST_CLAUSE",
+    "UNPLANNED_LEVEL_TEMPLATE",
+    "UNPLANNED_UNCOUNTED_CLAUSE",
     "AT_EACH_LOOK",
     "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
@@ -133,7 +135,7 @@ __all__ = [
     "NO_LUCK_FOR_ANY",
     "NO_LUCK_NOTE",
     "STRICT_INTERVAL_NOTE",
-    "STRICT_READ_ON",
+    "CALLED_INTERVAL_NOTE",
     "SHARED_CHANGES_NOTE",
     "LUCK_WITHHELD_NOTE",
     "NO_RANGE_NOTE",
@@ -383,7 +385,7 @@ FAMILY_LEVEL_TEMPLATE = "{joint} (adjusted for {size} comparisons)"
 #: intervals hold it (``each arm's`` where a correction runs per arm only), the plan, and one clause saying why it is
 #: not shown, naming the readings behind it. No clause says the level holds for a reading.
 PLAN_LEVEL_TEMPLATE = (
-    "{level} is the level {intervals} are read to hold together over the {planned} looks the design plans{clause}."
+    "{level} is the level the intervals are read to hold together over the {planned} looks the design plans{clause}."
 )
 #: Within the plan, a test not shown to keep the level where a look's cases were sized from an earlier reading
 #: (:func:`~threetears.evals.analysis.significance.plan_kept`).
@@ -397,13 +399,18 @@ PLAN_PAST_CLAUSE = "; the most looks any contrast behind {readings} had is {take
 PLAN_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more than planned may have been taken, and it is not shown"
 )
-#: The same where the design plans no second look, so the level was only ever one look's: read again, it is not the
-#: level over the looks taken.
-ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {intervals} are read to hold together at each look{clause}."
-#: Read more than once with no second look planned.
+#: The same where the design plans one look and no second.
+ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level the intervals are read to hold together at the one look planned{clause}."
+#: Read more than once with one look planned.
 ONE_LOOK_PAST_CLAUSE = (
     "; the most looks any contrast behind {readings} had is {taken}, and the design plans no second one, so it is not "
     "shown to hold over them"
+)
+#: The same where the design plans no number of looks, so each look pays for the ones before it.
+UNPLANNED_LEVEL_TEMPLATE = "{level} is the level the intervals are read to hold together over every look taken{clause}."
+#: Under no plan, the count of looks is a lower one or was not recorded, so a look may have paid for too few.
+UNPLANNED_UNCOUNTED_CLAUSE = (
+    "; not every look behind {readings} was counted, so more may have been taken than were paid for, and it is not shown"
 )
 #: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
 #: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
@@ -601,30 +608,33 @@ def luck_status(luck: float, better: bool | None) -> Literal["good", "warn", "ba
 
 #: What a caption about a chart's strict intervals opens on.
 _STRICT_OPENING = "The lines are a stricter test's"
+#: What one about the intervals each change is called on opens on.
+_CALLED_OPENING = "Each line is the interval its change is called better or worse on"
 
-#: The caption under a change chart that draws the interval the engine decides on beside its luck: where a margin, a
-#: floor or a budget is drawn, which that interval alone is read against (``gate``, :data:`STRICT_READ_ON`), or where its
-#: rows are read several ways. Every other change chart draws its likely ranges, which agree with the luck by
-#: construction and need no caption. The strict interval reaches zero where luck is unlikely mostly for what it does not
-#: assume, not for the comparisons it allows for (``every``, :data:`EVERY_COMPARISON`, where its family corrects some):
-#: uncorrected, it reaches zero as well.
+#: The caption under a change chart that draws a margin, a floor or a budget beside its rows' luck: its lines are the
+#: intervals the ``line`` is read on, the bounded test's, which reach zero where luck is unlikely for what they do not
+#: assume. Every other change chart draws its likely ranges, which agree with the luck by construction and need no
+#: caption.
 STRICT_INTERVAL_NOTE = (
-    _STRICT_OPENING + "{gate}. It assumes nothing about how results vary{every}, so they can reach zero where luck is "
-    "unlikely."
+    _STRICT_OPENING + ", which the {line} is read on. It assumes nothing about how results vary, so they can reach zero "
+    "where luck is unlikely."
 )
-STRICT_READ_ON = ", which the {line} is read on"
-EVERY_COMPARISON = " and allows for all {n} comparisons"
+#: The caption under one with no such line whose rows are read several ways, so it draws the intervals the engine calls
+#: a change on: they reach zero where luck is unlikely for the comparisons (``every``, :data:`EVERY_COMPARISON`, where
+#: its family corrects some) and looks they allow for.
+CALLED_INTERVAL_NOTE = _CALLED_OPENING + ". It allows for {every}every look taken, so it can reach zero where luck is unlikely."
+EVERY_COMPARISON = "all {n} comparisons and "
 
 
 def explains_strict_intervals(note: str) -> bool:
-    """Whether a caption is the one saying what a strict interval beside a luck figure is
-    (:data:`STRICT_INTERVAL_NOTE`, however filled): it explains the page's marks, not one chart's figures, so a page
-    says it once.
+    """Whether a caption is one saying what an interval that is no likely range is, beside a luck figure
+    (:data:`STRICT_INTERVAL_NOTE` and :data:`CALLED_INTERVAL_NOTE`, however filled): it explains the page's marks, not one
+    chart's figures, so a page says it once.
 
     :param note: A caption.
     :return: Whether it is that one.
     """
-    return note.startswith(_STRICT_OPENING)
+    return note.startswith((_STRICT_OPENING, _CALLED_OPENING))
 
 
 #: A change with its luck's short tag, as a narrow chart's row ends.
@@ -648,7 +658,9 @@ NO_LUCK_FOR_ANY = "these changes"
 LUCK_WITHHELD_NOTE = "No luck figure for {which}: the two ran different numbers of repeats."
 
 #: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.
-NO_RANGE_NOTE = "A mark with no line has no range: its cases all moved alike, or were fewer than five."
+NO_RANGE_NOTE = (
+    "A mark with no line has no range: its cases all moved alike, were fewer than five, or were tried too unevenly."
+)
 
 
 # --- the gate family's charts (GENERATOR §3, §5.1) ---------------------------------------------------------------

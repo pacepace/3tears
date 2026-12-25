@@ -342,8 +342,8 @@ class TestASecondSetUpWithNothingToReadAgainst:
 
 
 class TestOneFamilyOverEveryAspect:
-    """The control run twice on two aspects is one pair: its readings on both are corrected together, once, and the
-    aspects' contrasts keep their own families."""
+    """The control run twice on two aspects is one pair: its readings on both are corrected together, once, apart from the
+    comparisons the campaign is decided on, which are one family of their own (owner ruling, 2026-12-24)."""
 
     def _two_aspects(self, drifts: tuple[float, float]) -> tuple[EvalCampaign, ToyhostStorage, list[Any]]:
         parts = [
@@ -386,7 +386,9 @@ class TestOneFamilyOverEveryAspect:
                 assert check.p_adjusted == pytest.approx(rule.p_adjusted, rel=1e-9, abs=1e-12), (bundle.aspect, name)
         assert _on(bundles[1], "field_accuracy")[0].result == "not_met", "the drifted aspect separates"
 
-    def test_the_aspects_contrasts_keep_their_own_families_and_one_assembled_alone_holds_no_check(self) -> None:
+    def test_the_aspects_contrasts_are_one_family_and_one_assembled_alone_calls_nothing_and_holds_no_check(
+        self,
+    ) -> None:
         campaign, storage, _ = self._two_aspects((0.0, 0.25))
 
         together = assemble_aspects(campaign, storage=storage, profile=_profile())
@@ -395,7 +397,15 @@ class TestOneFamilyOverEveryAspect:
         ]
 
         for joined, single in zip(together, alone, strict=True):
-            assert joined.multiple_comparisons == single.multiple_comparisons
+            (family,), (own,) = joined.multiple_comparisons.families, single.multiple_comparisons.families
+            assert family.family_size == 2 * len(family.comparisons), "both aspects' readings, and no check"
+            assert {one.p_adjusted for one in own.comparisons} == {None}
+            assert {one.interval for one in own.comparisons} == {None}
+            assert {one.verdict for one in own.comparisons} == {"not_separated"}
+            assert own.disclosure == (
+                "This aspect was read on its own, and its campaign calls every aspect's rows together, so nothing is "
+                "called here."
+            )
             assert single.checks == [], "the family is the campaign's: an aspect read alone cannot hold it"
             assert joined.checks
 

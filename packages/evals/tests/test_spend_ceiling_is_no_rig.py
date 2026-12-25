@@ -201,7 +201,7 @@ class TestARelaunchAtARaisedCapContinuesTheComparisonAsOneTestSetup:
         # Production passes all twenty cases and the candidate the first six: 30% - 100% is -70 points.
         assert row.change == pytest.approx(-70.0)
         assert row.reading == "worse"
-        assert row.drop_interval is not None and row.drop_interval[0] <= -70.0 <= row.drop_interval[1]
+        assert row.interval is not None and row.interval[0] <= -70.0 <= row.interval[1]
         assert rig
 
 

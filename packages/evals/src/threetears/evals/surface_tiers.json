@@ -1157,6 +1157,7 @@
 "threetears.evals.analysis.HeatmapChart": "provisional",
 "threetears.evals.analysis.HeatmapPanel": "provisional",
 "threetears.evals.analysis.HeatmapRow": "provisional",
+"threetears.evals.analysis.HeldBack": "provisional",
 "threetears.evals.analysis.HeldFixedReading": "provisional",
 "threetears.evals.analysis.history": "provisional",
 "threetears.evals.analysis.HistoryResult": "provisional",

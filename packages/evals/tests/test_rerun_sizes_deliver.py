@@ -387,7 +387,8 @@ def test_a_reading_rests_on_the_cases_both_arms_ran_not_on_the_smaller_arm_s_own
     assert resolve(f"{prefix}.cases", held).value == resolve(f"settle.margin.{aspect.id}.new.cases", held).value == 10
     plain, strict = (resolve(f"{prefix}.detectable_gap{which}", held).value for which in ("", "_strict"))
     assert plain == pytest.approx(stats.paired_detectable_difference(10, spread, alpha=0.05))
-    level = float(reading.gain_confidence or 0)
+    # The strict test's reach is at the level a margin is read at, the claim it decides (owner ruling, 2026-12-24).
+    level = stats.INTERVAL_LEVEL
     supported, overstated = (reading_detectable_gap(spread, cases, level, power=POWER) for cases in (10, 15))
     assert supported is not None and overstated is not None
     assert strict == pytest.approx(supported) and supported > 1.2 * overstated

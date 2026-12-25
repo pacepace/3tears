@@ -20,12 +20,14 @@ from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignCall, OverriddenBar, RateDrop
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.campaign_support import (
     ASSEMBLED_AT,
     CANDIDATE_LABEL,
     MeasuredAspect,
     arms_of,
+    called_as_one,
     measured_aspect,
 )
 
@@ -109,11 +111,12 @@ async def test_the_call_line_counts_the_runs_added_since_the_call() -> None:
 async def test_two_aspects_whose_labels_read_alike_as_ids_write_two_bundles(tmp_path: Any) -> None:
     """``Tone`` and ``tone`` are two aspects; their ids read alike, so the second is numbered, and each aspect's
     bundle is written to its own file and reads back as that aspect's."""
-    upper = await measured_aspect("Tone", production=6, candidate=19)
-    lower = await measured_aspect("tone", production=6, candidate=19)
+    store = InMemoryDocumentStore()
+    upper = await measured_aspect("Tone", production=6, candidate=19, store=store)
+    lower = await measured_aspect("tone", production=6, candidate=19, store=store)
     aspects = [*upper.campaign.aspects, *lower.campaign.aspects]
     campaign = upper.campaign.model_copy(update={"aspects": aspects})
-    read = campaign_readings(campaign, {"Tone": upper.bundle, "tone": lower.bundle}, arms=arms_of(upper))
+    read = campaign_readings(campaign, called_as_one(campaign, [upper, lower]), arms=arms_of(upper))
     page = _page([upper, lower], campaign, _call(upper), read)
     assert page.fold_ids == ["tone", "tone-2"]
 

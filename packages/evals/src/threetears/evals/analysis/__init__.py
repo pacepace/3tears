@@ -156,6 +156,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
 from threetears.evals.analysis.significance import (
     SeparationTest,
 )
+from threetears.evals.analysis.shown import HeldBack
 from threetears.evals.analysis.gate import (
     GateOutcome,
     GateResult,
@@ -642,6 +643,7 @@ __all__ = [
     "ComparisonSet",
     "ComparisonSetsResult",
     "ComparisonVerdict",
+    "HeldBack",
     "Confound",
     "ConfusionCount",
     "HeldFixedReading",

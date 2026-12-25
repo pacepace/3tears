@@ -150,6 +150,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
     ),
     _CLAUSE: (
         "FamilyComparison.advice",
+        "analysis/shown.py:HeldBack",
         "analysis/campaign_readings.py:BarState",
         "analysis/campaign_readings.py:ShownReading",
         "analysis/floors.py:FloorOutcome",
@@ -164,7 +165,9 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "ops/report_writer/writer_promotion.py:PromotionDecision",
     ),
     _KIND: (
+        "ComparisonFamily.decided_by",
         "ComparisonFamily.lean",
+        "GuardrailCheck.interval_basis",
         "analysis/bundle/schema.py:ComparisonReading",
         "analysis/bundle/schema.py:CriterionKind",
         "analysis/bundle/schema.py:FloorContrastReading",

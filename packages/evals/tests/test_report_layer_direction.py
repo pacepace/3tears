@@ -259,6 +259,7 @@ _NUMBERS_MODULES = frozenset(
         "run_ending",
         "said",
         "separation",
+        "shown",
         "significance",
         "state_words",
         "stats",

@@ -152,7 +152,7 @@ def test_the_production_minted_case_is_the_first_real_one() -> None:
         "discodon-dj-character",
         "host",
         [],
-        "report-snapshot:de914e5e66bb9ac748f9e753210aff29",
+        "report-snapshot:e3499f196fcb9ba36fff142cc27f1e3d",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 2
@@ -165,7 +165,7 @@ def test_the_second_production_minted_case_is_the_judge_shortlist() -> None:
         "discodon-judge-shortlist",
         "host",
         [],
-        "report-snapshot:7e6a1af7d990096595843eb8f1f4f26f",
+        "report-snapshot:a4fa8dd4bdd6875e3967940bfc1ef548",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 2
@@ -178,7 +178,7 @@ def test_the_third_production_minted_case_is_kairo_models_pilot() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:e0a71713362c27521787292b03d1a15f",
+        "report-snapshot:1bf81ddb533e208e29e6e52dca231a46",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 13
@@ -191,7 +191,7 @@ def test_the_fourth_production_minted_case_is_1017_reasoning_effort() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:ef124642639ad38eb722f746f3621670",
+        "report-snapshot:a66bd3a918d107c6ab3e9370346ff9fc",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 11
@@ -204,7 +204,7 @@ def test_the_fifth_production_minted_case_is_planted_effect() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:6aeeefc093054d1d54012f80805739a4",
+        "report-snapshot:42fece5b8e6b8a1adf45f87ee8ad2a67",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 11
@@ -217,7 +217,7 @@ def test_the_sixth_production_minted_case_is_kairo_directives_ab() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:c06d084cbed5c085dccbc65d77531547",
+        "report-snapshot:06a8b98113d6cfa5383760ae0208b0f4",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 10
@@ -230,7 +230,7 @@ def test_the_seventh_production_minted_case_is_kairo_persona_r1() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:7fba39b1797487dc8ae8cf79a6e9c794",
+        "report-snapshot:80e7dc3b27b9bc67da8820934b15fb68",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 12

@@ -1,7 +1,7 @@
 """The report snapshot: one campaign's evidence frozen as the report input every analyst tool reads.
 
 The analyst and its editor investigate a campaign through tools, and each tool takes a ``snapshot_id``: the id of an
-:class:`EvalReportSnapshot`, a stored, immutable document holding the report input (``report-input/1``) whole, as it
+:class:`EvalReportSnapshot`, a stored, immutable document holding the report input (``report-input/2``) whole, as it
 was built at freeze. Every tool is a pure function of that input and its own parameters, so an analyst's calls, an
 editor's in a fresh context, and a replay of either read the same figures.
 
@@ -90,7 +90,7 @@ class EvalReportSnapshot(EvalDocumentModel):
         default=None, description="Reference → EvalAnalysis.id: the analysis frozen, for source `analysis` alone."
     )
     report_input: VerbatimJsonObject = Field(
-        description="The report input every tool reads, as `report-input/1` JSON by alias, frozen whole."
+        description="The report input every tool reads, as `report-input/2` JSON by alias, frozen whole."
     )
     report_input_digest: str = Field(
         min_length=1, description="sha256 of the report input as canonical JSON, re-checked on every read."

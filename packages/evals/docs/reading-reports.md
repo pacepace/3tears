@@ -133,7 +133,7 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. The stricter test calls it; luck alone would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. The stricter test calls it; luck alone would do this 0.8% of the time.**
+**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. It is called over every comparison the campaign is decided on; read alone, luck would do this under 0.1% of the time. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. It is called over every comparison the campaign is decided on; read alone, luck would do this 0.8% of the time.**
 
 “Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
@@ -163,8 +163,8 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck under 0.1%)) | 85% · -5 pts (no clear difference (luck 100%); unclear against the margin) | 95% · +5 pts (no clear difference (luck 100%); unclear against the margin) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (shown better (luck 0.8%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (no clear difference (luck 50%); unclear against the margin; floor broken) |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck under 0.1%); floor broken) | 85% · -5 pts (no clear difference (luck 100%); unclear against the margin) | 95% · +5 pts (no clear difference (luck 100%); unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (no worse than the margin (luck 0.8%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (no clear difference (luck 50%); unclear against the margin; floor broken) |
 | refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck 6%)) | 0% · 0 pts (no clear difference (luck 100%); unclear against the margin) | 10% · +10 pts (no clear difference (luck 50%); unclear against the margin) |
 | All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | 45% · -2 pts | 48% · +2 pts |
 ```

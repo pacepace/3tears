@@ -230,7 +230,7 @@ def test_a_paired_pass_rate_row_is_sized_for_the_strict_test_and_says_so() -> No
     aspect, candidate, control = _pair(held)
     (reading,) = [r for a in held.aspects if a.id == aspect for r in a.readings if r.arm == candidate]
     prefix = f"settle.passed.{aspect}.{candidate}.{control}"
-    level = float(reading.gain_confidence or 0)
+    level = float(reading.confidence or 0)
     for field, power in (("cases_needed", 0.5), ("cases_needed_80", 0.8)):
         assert resolve(f"{prefix}.{field}", held).value == reading_cases_to_settle(
             _SPREAD, float(reading.change), 0.0, level, sided=2, power=power
@@ -372,7 +372,7 @@ def _planned(repeats: int, *, graded: bool = True) -> DetectableEffects:
 def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own_family() -> None:
     """The pass rate was in no planning reading, and every reading was corrected over all of them, so an operator
     buying 20 cases at 6 tries was never told the run finds only gaps of about 16 points. It is planned as the one
-    comparison a candidate's question is decided on, at 5% uncorrected, with the strict test's figure beside it."""
+    comparison a candidate's question is decided on, at 5% uncorrected, with the figure of the stricter test a margin is read by beside it."""
     block = _planned(6)
     assert TRIAL_PASS_NAME not in {effect.name for effect in block.effects}, "the other readings are as they were"
     planned = block.pass_rate
@@ -383,7 +383,7 @@ def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own
     assert block.lead == (
         "20 cases, 6 tries each: a plain paired test at the 5% level would find a gap in the pass rate, every check "
         f"counted, of about {round(100 * planned.delta)} points about 4 times in 5, and could miss smaller ones; the "
-        f"stricter test that decides a pass rate would call a gap of about {round(100 * planned.strict_delta)} points "
+        f"stricter test a margin or a floor is read by would call a gap of about {round(100 * planned.strict_delta)} points "
         "about 4 times in 5 where one comparison is read alone, and needs a larger one where several are read together"
     )
     lines = detectable_effect_lines(block)
@@ -456,7 +456,7 @@ def test_a_step_that_adds_cases_and_the_settle_keys_size_one_rerun_alike() -> No
             assert step.planned_cases == max(total for total in totals if total is not None)
             sized += 1
     assert sized >= 2, "the control: a margined and an unmargined aspect are both sized"
-    levels = {reading.gain_confidence for aspect in bare.aspects for reading in aspect.readings}
+    levels = {reading.confidence for aspect in bare.aspects for reading in aspect.readings}
     assert any(level is not None and float(level) > 0.95 for level in levels), "the control: a corrected level is read"
 
 

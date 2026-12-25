@@ -172,7 +172,7 @@ def _two_aspects() -> ReportInput:
     figures = {"base": {"m": {"mean": 0.8}}, "a": {"m": {"mean": 0.7}}}
     return ReportInput.model_validate(
         {
-            "schema": "report-input/1",
+            "schema": "report-input/2",
             "meta": {"campaign": "Two", "kind": "change"},
             "arms": [
                 {"id": "base", "role": "control", "settings": {}},

@@ -6,7 +6,9 @@ read back), never on entries built by hand:
 - **The list returns exactly what the page's reads returned before it.** For every report input a fixture holds,
   stored or built (``caveat_pins``), the stated caveats (:func:`~threetears.evals.analysis.caveats.from_legacy`), the
   implied ones, which stated caveats code proved immaterial and the options code's read calls are what the tree before
-  the list computed (``fixtures/caveat_list/before.json``); and the page's thin reads of the list say the same.
+  the list computed (``fixtures/caveat_list/before.json``); and the page's thin reads of the list say the same. One pin
+  has moved since: the scaled campaign's calls name no arm, a campaign's comparisons being called together (owner
+  ruling, 2026-12-24).
 - **Each of the sixteen reasons raises one caveat** with its class, reach, state and reason, from a reading's state
   on a stored input.
 - **The bundle's facts raise theirs**: an arm read per answering model is withheld, split on the served model; a run

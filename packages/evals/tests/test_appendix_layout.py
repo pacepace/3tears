@@ -189,11 +189,12 @@ def _headers(table: TableBlock | None) -> list[str]:
     return [column.header for column in table.columns]
 
 
-def test_a_comparison_says_its_luck_and_what_it_comes_to_and_the_stricter_test_sits_in_a_fold_of_its_own() -> None:
-    """The strict test's adjusted p beside "clearly better" reads as a contradiction, so it is never a column there."""
+def test_a_comparison_says_its_luck_and_what_it_comes_to_and_what_is_called_sits_in_a_fold_of_its_own() -> None:
+    """The adjusted p beside "clearly better" reads as a contradiction, so it is never a column there. What is called is
+    called over every comparison of the campaign (owner ruling, 2026-12-24), and its fold says so."""
     table, laid = _laid("contrasts")
     assert [row["measure"].text for row in table.rows] == ["Noise", "Leap"], "the table keeps the input's order"
-    decided, stricter = laid.parts
+    decided, called = laid.parts
     assert _headers(decided.table) == ["Arm", "Measure", "Change", "Luck alone would do this", "So"]
     assert decided.table is not None and not decided.fold
     leap, noise = decided.table.rows
@@ -202,11 +203,12 @@ def test_a_comparison_says_its_luck_and_what_it_comes_to_and_the_stricter_test_s
     assert (noise["luck"].text, noise["verdict"].text) == ("40% of the time", "No clear difference")
     assert noise["verdict"].status == "neutral", "what could be chance is no regression"
     assert laid.said == "2 comparisons: 1 clear, 1 could be chance"
-    assert (stricter.heading, stricter.fold) == ("Stricter test, allowing for 2 comparisons", "it calls 1 of 2")
-    assert _headers(stricter.table) == ["Arm", "Measure", "Stricter interval", "Adjusted p", "It calls"]
-    assert stricter.table is not None
-    assert [row["strict"].text for row in stricter.table.rows] == ["Better", "No call"]
-    assert stricter.lead[-1] == "Its intervals are 99.9% intervals."
+    assert (called.heading, called.fold) == ("What is called better or worse", "1 of 2 called")
+    assert _headers(called.table) == ["Arm", "Measure", "Interval it is called on", "Adjusted p", "Called"]
+    assert called.table is not None
+    assert [row["called"].text for row in called.table.rows] == ["Better", "No call"]
+    assert "right about all the comparisons at once and at every look" in called.lead[0]
+    assert called.lead[-1] == "The intervals' confidence is 99.9%."
 
 
 def test_a_comparisons_table_says_how_many_luck_alone_would_make_and_how_many_there_are() -> None:
@@ -251,7 +253,7 @@ def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_w
         ("A · qwen3.8-flash", "Could be chance", True),
         ("B · 1017", "In its favour", False),
         ("B · 1017", "Against it", False),
-        ("", "Stricter test, allowing for 6 comparisons", True),
+        ("", "Each one's own interval", True),
     ]
     assert laid_out(table, first="1017").parts[0].group == "B · 1017", "the arm the page compares comes first"
     favour, against, neither, chance = laid.parts[:4]

@@ -232,10 +232,10 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
     assert f'title="{escape(GLOSSARY[EVIDENCE_TERM])}"' in header
 
 
-def test_a_margin_lead_opens_on_its_cell_s_reading_then_says_an_arm_lies_below_the_control() -> None:
-    """qwen3.8-flash's interval on its drop lies wholly below zero and within the 15-point margin: the lead opens on the
-    reading in the scorecard cell's own term, as 1017's does, then says it lies below September, September the
-    subject of its own count. Every figure reads at the pass rate's tenth of a point, as Kairo's pages print it (number
+def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_and_for_one_not_shown() -> None:
+    """qwen3.8-flash's drop is shown and lies within the 15-point margin: the lead opens on the reading in the scorecard
+    cell's own term, as 1017's does, September the subject of its own count (owner ruling, 2026-12-24: a drop shown worse
+    says so, and says beside it that it is within the margin the campaign accepted). Every figure reads at the pass rate's tenth of a point, as Kairo's pages print it (number
     policy, rule 2: two significant figures of its narrowest interval's width, 7.0 points)."""
     page = kairo_page()
     (lead,) = _said(page.blocks, "verdict", "answer")
@@ -244,9 +244,9 @@ def test_a_margin_lead_opens_on_its_cell_s_reading_then_says_an_arm_lies_below_t
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
     # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
     assert lead.text == (
-        "Pass rate: qwen3.8-flash against September no worse than the margin, though below September. The stricter "
-        "test calls it; luck alone would do this under 0.1% of the time. Of 897 trials, "
-        "September passed 765. Of 895 graded, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 3.4 and 10.8 "
+        "Pass rate: qwen3.8-flash against September shown worse, within the margin. It is called over every comparison "
+        "the campaign is decided on; read alone, luck would do this under 0.1% of the time. Of 897 trials, September "
+        "passed 765. Of 895 graded, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 1.8 and 12.9 "
         "points worse. Pass rate: 1017 against September no worse than the margin. The stricter test calls it; "
         "luck alone would do this 5% of the time. Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "

@@ -56,10 +56,11 @@ _FLOOR_WARNING = "Adopting v2 overrides the 10-point floor it breaks on billing.
 #: The lead a change over billing and tone opens on, on every page: each aspect's reading on its first measure, what
 #: what Accuracy was on each arm and what the interval allows.
 _CHANGE_LEAD = (
-    "Accuracy on billing: v2 worse than production. The stricter test calls it; luck alone would do this under "
-    "0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
+    "Accuracy on billing: v2 worse than production. It is called over every comparison the campaign is decided on; "
+    "read alone, luck would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
     "18 for v2. Over 20 paired cases, the likely range puts v2 between 40 and 80 points worse. Accuracy on tone: v2 "
-    "better than production. The stricter test calls it; luck alone would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
+    "better than production. It is called over every comparison the campaign is decided on; read alone, luck would do "
+    "this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
     "paired cases, the likely range puts v2 between 45 and 83 points better."
 )
 

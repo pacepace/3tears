@@ -19,6 +19,8 @@ from threetears.evals.analysis.report.parts.words import (
     AT_EACH_LOOK,
     ONE_LOOK_LEVEL_TEMPLATE,
     ONE_LOOK_PAST_CLAUSE,
+    UNPLANNED_LEVEL_TEMPLATE,
+    UNPLANNED_UNCOUNTED_CLAUSE,
     PLAN_LEVEL_TEMPLATE,
     PLAN_PAST_CLAUSE,
     PLAN_SIZED_CLAUSE,
@@ -295,9 +297,7 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
     return (1.0 - float(alpha), size)
 
 
-def plan_unshown(
-    looks: Looks | None, tests: Iterable[SeparationTest] | None = None, *, planned: int | None = None
-) -> UnkeptPlan | None:
+def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = None) -> UnkeptPlan | None:
     """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
     (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
 
@@ -307,24 +307,37 @@ def plan_unshown(
 
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
-    :param planned: The plan the readings were read under where not the aspect's own; None for the aspect's.
     :return: Why the level is not shown, or None.
     """
-    if looks is None or (looks.taken is None and (planned or looks.planned or 1) < 2):
+    if looks is None or (looks.taken is None and (looks.planned or 1) < 2):
         return None
-    return unkept_plan(looks, tests, planned=planned)
+    return unkept_plan(looks, tests)
 
 
-def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, per_arm: bool = False) -> str:
+def margin_unshown(looks: Looks | None) -> bool:
+    """Whether the level a claim of no worse than a margin is read at is not shown to hold over the looks an aspect had.
+
+    A call of better or worse pays for the looks before it, planned or not; a margin's claim is read at one level at
+    every look, which only a plan tightens. So a look past the plan, or a second with none, loosens it, as does whatever
+    leaves the level of the bounded test it is read by not shown (:func:`plan_unshown`).
+
+    :param looks: The aspect's looks; None for none.
+    :return: Whether a page says that level of each look.
+    """
+    if looks is None:
+        return False
+    return (looks.taken or 0) > (looks.planned or 1) or plan_unshown(looks, ("bounded",)) is not None
+
+
+def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str]) -> str:
     """The sentence a page states in place of a level it cannot show held (:func:`plan_unshown`): the level, the plan it
-    is for (or that it is one look's, where the design plans no second), and why it is not shown, naming the readings
+    is for (or that it is over every look taken, where the design plans no number), and why it is not shown, naming the readings
     behind that, every word from :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds
     for a reading.
 
     :param level: The level as the page prints it (``95% (adjusted for 16 comparisons)``).
     :param unkept: The plan, and why its level is not shown.
     :param readings: What the page calls the readings behind it, at least one.
-    :param per_arm: Whether the correction runs per arm only (several candidates): the level is each arm's intervals'.
     :return: The sentence.
     """
     named = readings[0] if len(readings) == 1 else f"{', '.join(readings[:-1])} and {readings[-1]}"
@@ -332,11 +345,14 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, p
     clause = {
         "sized": PLAN_SIZED_CLAUSE,
         "past": PLAN_PAST_CLAUSE if several else ONE_LOOK_PAST_CLAUSE,
-        "uncounted": PLAN_UNCOUNTED_CLAUSE,
+        "uncounted": UNPLANNED_UNCOUNTED_CLAUSE if unkept.planned is None else PLAN_UNCOUNTED_CLAUSE,
     }[unkept.why]
-    return (PLAN_LEVEL_TEMPLATE if several else ONE_LOOK_LEVEL_TEMPLATE).format(
+    if unkept.planned is None:
+        template = UNPLANNED_LEVEL_TEMPLATE
+    else:
+        template = PLAN_LEVEL_TEMPLATE if several else ONE_LOOK_LEVEL_TEMPLATE
+    return template.format(
         level=level,
-        intervals="each arm's intervals" if per_arm else "the intervals",
         planned=unkept.planned,
         clause=clause.format(readings=named, taken=f"at least {unkept.taken}" if unkept.at_least else unkept.taken),
     )
@@ -379,7 +395,7 @@ def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
     return next((looks for looks in held if plan_unshown(looks) is not None), held[0] if held else None)
 
 
-def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure) -> Figure:
+def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure, *, margin: bool = False) -> Figure:
     """An interval's level as a key cites it: as it stands where it is shown to hold over the looks the aspect's
     comparisons had, else said of each look (``97.5% at each look``), so no sentence citing it states a level repeated
     reading has spent.
@@ -387,9 +403,11 @@ def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure) 
     :param report_input: The report input.
     :param aspect: The aspect the interval is read on; None for a family's that names none.
     :param figure: The level, a number or as the input's text.
+    :param margin: Whether the interval is one a margin is read on, which no look pays for (:func:`margin_unshown`).
     :return: The figure, said of each look where the level is not shown to hold over them all.
     """
-    if plan_unshown(looks_of(report_input, aspect)) is None:
+    looks = looks_of(report_input, aspect)
+    if not (margin_unshown(looks) if margin else plan_unshown(looks)):
         return figure
     if figure.kind == "text":
         return replace(figure, value=f"{figure.value}{AT_EACH_LOOK}")
@@ -467,5 +485,6 @@ __all__ = [
     "joint_level",
     "on_lead_aspect",
     "plan_condition",
+    "margin_unshown",
     "plan_unshown",
 ]

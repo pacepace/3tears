@@ -132,23 +132,22 @@ _STORED_REASON_WORDS: dict[str, str] = {
 
 #: The same reason in a written report, which says how likely luck is and never that two arms cannot be told apart.
 _UNIFORM_MOVE_WRITTEN = (
-    "every case moved by the same amount, and the measure declares no range, so the strict test cannot rule out a rare "
+    "every case moved by the same amount, and the measure declares no range, so the test cannot rule out a rare "
     "large move the other way; declaring value_range on the measure lets it be tested"
 )
 
 
-#: A campaign reading's stored reason for a superiority row whose interval reaches zero
-#: (``its interval reaches zero, so v2 and v1 are not separated``), stored with an analysis's readings (its frame):
-#: the arms it names, ``{arm} and {control}``, are kept and said in the glossary's sentence (:func:`left_undecided`).
-_STORED_UNSEPARATED = re.compile(r"its interval reaches zero, so (?P<arms>.+?) are not separated")
+#: How a campaign reading's stored reason ends for a superiority row called nothing (``its interval reaches zero, so v2
+#: and v1 are not separated``), stored with an analysis's readings (its frame): the arms it names, ``{arm} and
+#: {control}``, are kept and said in the glossary's sentence (:func:`left_undecided`).
+_STORED_UNSEPARATED = re.compile(r", so (?P<arms>[^,;]+?) are not separated")
 
-#: A stored reason naming the level a corrected family read a row at (``clears zero at 95%, not at the 97.5% its gains
-#: are read at, corrected across v2's aspects``): a page says what the correction does, never the adjusted level,
-#: which is the Method's (owner ruling, level in headings).
+#: A reason stored with an analysis's readings while a row was corrected across its arm's aspects alone, naming the level
+#: that read it at (``clears zero at 95%, not at the 97.5% its gains are read at, corrected across v2's aspects``): a page
+#: says what the correction does, never the adjusted level, which is the Method's (owner ruling, level in headings).
 _STORED_CORRECTED_LEVEL = re.compile(
     r"clears zero at (?P<nominal>\S+%), not at the \S+% its (?P<side>gain|drop)s are read at, corrected across "
 )
-
 
 #: A family's stored disclosure naming its per-interval level beside its joint one (``Each interval is at 99.55%, so
 #: the family's intervals hold together at 95%.``).
@@ -159,28 +158,39 @@ _STORED_PER_INTERVAL = re.compile(
 #: The same sentence's claim, which is one look's: a family under a plan of looks states its own over the plan.
 _STORED_JOINT = re.compile(r"(so the family's intervals hold together at \S+%)\.")
 
+#: A campaign's stored disclosure saying how often it calls anything wrongly, which its looks may not be shown to hold.
+_STORED_CALLED = re.compile(r"(in at most \S+% of campaigns whose versions behave alike)\.")
+
+#: Its sentence on each interval's own level.
+_STORED_OWN_LEVEL = re.compile(
+    r"Each interval is read on its own, at \S+% unless it states another level: every difference its row's test does not "
+    r"reject there, so it leaves out zero exactly where the row is called\."
+)
+
 
 def disclosure_at_each_look(disclosure: str) -> str:
     """A family's stored disclosure where its level is not shown to hold over the looks taken
-    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`): what its intervals hold together at is
-    said of each look. One under a plan of looks already says what its level rests on, and reads unchanged. The stored
-    sentence is not reworded: looks are counted after it, and are no part of the input's digest.
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`): how often a campaign calls anything wrongly
+    is said not to be shown over them, and what a quick comparison's intervals hold together at is said of each look. The
+    stored sentence is not reworded: looks are counted after it, and are no part of the input's digest.
 
     :param disclosure: The disclosure as stored.
-    :return: The disclosure, its joint level said of each look.
+    :return: The disclosure, its level said to be shown no further than it is.
     """
-    return _STORED_JOINT.sub(rf"\g<1>{AT_EACH_LOOK}.", disclosure)
+    said = _STORED_JOINT.sub(rf"\g<1>{AT_EACH_LOOK}.", disclosure)
+    return _STORED_CALLED.sub(r"\g<1>, which is not shown to hold over the looks taken.", said)
 
 
 def disclosure_words(disclosure: str) -> str:
-    """A family's disclosure, as the bundle stores it, as a page says it: what the family's intervals guarantee
-    together, never each interval's own adjusted level, which is the Method's and the glossary's (owner ruling, level
-    in headings). Any other disclosure reads unchanged.
+    """A family's disclosure, as the bundle stores it, as a page says it: what the family guarantees together, never each
+    interval's own adjusted level, which is the Method's and the glossary's (owner ruling, level in headings). Any other
+    disclosure reads unchanged.
 
     :param disclosure: The disclosure as stored.
     :return: The disclosure in the page's words.
     """
-    return _STORED_PER_INTERVAL.sub(r"The family's intervals hold together at \g<joint>.", disclosure)
+    said = _STORED_PER_INTERVAL.sub(r"The family's intervals hold together at \g<joint>.", disclosure)
+    return _STORED_OWN_LEVEL.sub("Each interval leaves out zero exactly where its row is called better or worse.", said)
 
 
 def reason_words(reason: str | None) -> str | None:
@@ -196,20 +206,20 @@ def reason_words(reason: str | None) -> str | None:
     for stored, said in _STORED_REASON_WORDS.items():
         reason = reason.replace(stored, said)
     reason = _STORED_CORRECTED_LEVEL.sub(r"clears zero at \g<nominal> on its own, not once corrected across ", reason)
-    return _STORED_UNSEPARATED.sub(r"its interval reaches zero, so the evidence leaves \g<arms> undecided", reason)
+    return _STORED_UNSEPARATED.sub(r", so the evidence leaves \g<arms> undecided", reason)
 
 
 def written_reason(reason: str | None) -> str | None:
     """A reason a bundle stores, as a written report's figures say it: as :func:`reason_words`, but where the reason is
     that a pass rate's interval reaches zero, that much alone, never that its two arms cannot be told apart: the report
-    says how likely luck is, and the interval is a stricter test's.
+    says how likely luck is, and the interval allows for every comparison the campaign is decided on.
 
     :param reason: The reason as the bundle stores it, or None where it stores none.
     :return: The reason in the report's words, or None.
     """
     if reason is None:
         return None
-    reason = _STORED_UNSEPARATED.sub("its interval, a stricter test's, reaches zero", reason)
+    reason = _STORED_UNSEPARATED.sub("", reason)
     reason = reason.replace(UNIFORM_MOVE_NEEDS_RANGE, _UNIFORM_MOVE_WRITTEN)
     return reason_words(reason)
 

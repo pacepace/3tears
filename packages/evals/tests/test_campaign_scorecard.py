@@ -15,8 +15,6 @@ from threetears.evals.analysis import AnalysisContextBundle, CampaignReadings, b
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.campaign_readings import AggregateFigure, reading_name
-from threetears.evals.analysis.bundle.schema import FamilyComparison
-from threetears.evals.analysis.stats import difference_interval
 from threetears.evals.analysis.lenses.frontier import FrontierCostDecision, FrontierCostTie, FrontierVerdict
 from threetears.evals import Answer, Eval
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
@@ -29,7 +27,6 @@ from threetears.evals.analysis.report.model import (
     CampaignReport,
     ChartBlock,
     DisclosureBlock,
-    Report,
     TableBlock,
     TableCell,
 )
@@ -94,22 +91,23 @@ def _unasked(label: str) -> Callable[[AnalysisContextBundle], AnalysisContextBun
     return change
 
 
-async def test_an_aspect_with_no_margin_is_said_to_leave_a_drop_undecided_and_has_no_row_to_settle() -> None:
+async def test_a_lead_with_no_margin_reads_its_drop_against_zero_and_has_no_row_to_settle() -> None:
+    """An aspect asked nothing reads its pass rate as every other does, over every comparison the campaign is decided on,
+    and marks what it shows a lead (owner ruling, 2026-12-24)."""
     page = await page_of("billing", "tone", margins={"billing": None}, bundle=_unasked("billing"))
     said = _scorecard(page)
-    # What the aspect lacks changes how its row reads, so one line says what a drop there reads as.
-    assert (
-        "On billing, the evidence cannot tell a drop of any size from no change: a drop is read against a margin, "
-        "and the aspect declares none." in said
-    )
     (billing,) = page.readings.on_aspect("billing")
-    assert billing.reading == "unclear" and "no margin was declared" in billing.reason
+    assert (billing.reading, billing.margin) == ("worse", None)
+    assert "30% · -60 pts (shown worse (luck under 0.1%), a lead; floor broken)" in said
+    assert "cannot tell a drop of any size" not in said
     # Its row would be a row of dashes under "To settle": it has no margin to show it within, and its floor is broken.
     assert not [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
     assert "To settle" not in said
 
 
-async def test_an_unclear_row_with_a_margin_is_still_to_settle_beside_one_without() -> None:
+async def test_a_row_open_against_its_margin_is_still_to_settle_beside_one_without() -> None:
+    """A drop shown worse and not shown inside its margin still has that to show, and more cases could show it."""
+
     def tone_unclear(readings: CampaignReadings) -> CampaignReadings:
         rows = [
             row.model_copy(update={"reading": "unclear"}) if row.aspect == "tone" else row for row in readings.readings
@@ -118,30 +116,31 @@ async def test_an_unclear_row_with_a_margin_is_still_to_settle_beside_one_withou
 
     page = await page_of("billing", "tone", margins={"billing": 70.0, "tone": None}, readings=tone_unclear)
     assert {row.aspect: (row.reading, row.margin) for row in page.readings.readings} == {
-        "billing": ("unclear", 70.0),
+        "billing": ("worse", 70.0),
         "tone": ("unclear", None),
     }
     settle = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle")
     assert [row["aspect"].text for row in settle.rows] == ["billing"]
 
 
-async def test_a_floor_broken_beside_a_row_not_shown_worse_is_marked_on_its_cell_and_no_sentence_recites_it() -> None:
+async def test_a_floor_broken_beside_a_row_is_marked_on_its_cell_and_no_sentence_recites_it() -> None:
     """A16: a sentence saying the floor reads "its pass rate" while the row reads "only the pass rate" read as a
     contradiction. The cell says the floor's status beside the row's reading instead."""
-    # A 70-point margin on billing: its 60-point drop is not past it, while the 10-point floor is broken.
+    # A 70-point margin on billing: its 60-point drop is shown, not past the margin, and breaks the 10-point floor. A
+    # drop is called against zero whatever the margin (owner ruling, 2026-12-24).
     page = await page_of("billing", "tone", margins={"billing": 70.0})
     (row,) = page.readings.on_aspect("billing")
-    assert row.reading == "unclear"
+    assert row.reading == "worse" and not row.within_margin
     matrix = _table(page, "scorecard")
     billing = next(cells for cells in matrix.rows if cells["aspect"].text == "billing")
     # Its level, then its change signed in points, at the pass rate's places (C-15, N-4; visual pass V2).
     assert _by_arm(matrix, billing)[CANDIDATE_LABEL].text == (
-        "30% · -60 pts (clearly worse (luck under 0.1%); unclear against the margin; floor broken)"
+        "30% · -60 pts (shown worse (luck under 0.1%); floor broken)"
     )
     assert "The floor broken on" not in campaign_report_markdown(page)
 
 
-async def test_an_unclear_row_s_cases_show_it_no_worse_than_the_margin_and_not_better() -> None:
+async def test_an_open_row_s_cases_show_it_no_worse_than_the_margin_and_not_better() -> None:
     page = await page_of("billing", "tone", margins={"billing": 70.0})
     settle = _table(page, "to_settle")
     assert settle.title == "To settle"
@@ -165,18 +164,15 @@ async def test_a_row_no_worse_than_the_margin_reads_so_beside_its_held_floor_and
     assert not any(isinstance(block, TableBlock) and block.name == "to_settle" for block in page.blocks)
     said = _methods(page)
     # How the intervals were read is one paragraph, in the page's methods (P5): the level, the error rate, then the
-    # rows no worse.
-    # The one corrected row is tone's, read in v2's family of two at 97.5%, so it is not called a floor's level; the
-    # error-rate sentence is said whatever the rows read.
+    # rows no worse. Every comparison the campaign is decided on is one family, over its aspects and its arms alike
+    # (owner ruling, 2026-12-24), so the error rate is the campaign's; it is said whatever the rows read.
     assert (
-        "Each arm's 2 readings are corrected together. So each interval is read at 97.5%, not 95%. For any one arm, "
-        "the chance of being wrongly shown better on some aspect is at most 2.5%, and likewise for wrongly shown "
-        "worse. A row no worse than the margin reads 95%, uncorrected: an arm is no worse only where it holds on "
-        "every asked aspect at once." in said
+        "The campaign is decided on 2 comparisons, corrected together. So each interval is read at 97.5%, not 95%. If "
+        "the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most "
+        "5%. A row no worse than the margin reads 95%, uncorrected: an arm is no worse only where it holds on every "
+        "asked aspect at once." in said
     )
     assert "Where such an interval sits above zero" not in said
-    # One arm: nothing is said across arms.
-    assert "not across the" not in said
     markdown = campaign_report_markdown(page)
     steady = markdown[markdown.index("## steady") : markdown.index("## tone")]
     assert "v2 no worse than the margin." in steady
@@ -186,9 +182,7 @@ async def test_a_row_no_worse_than_the_margin_reads_so_beside_its_held_floor_and
     )
 
 
-async def test_a_page_whose_every_row_is_no_worse_still_states_the_error_rate_and_that_nothing_corrects_across_arms() -> (
-    None
-):
+async def test_a_page_whose_every_row_is_no_worse_still_states_the_campaign_s_error_rate() -> None:
     def all_within(readings: CampaignReadings) -> CampaignReadings:
         rows = [
             row.model_copy(update={"reading": "within_margin", "within_interval": (1.3, 62.7), "projection": None})
@@ -199,15 +193,12 @@ async def test_a_page_whose_every_row_is_no_worse_still_states_the_error_rate_an
     page = await page_of("steady", "tone", readings=all_within)
     said = _methods(page)
     assert "interval is read at" not in said and "corrected together" not in said
+    # Two arms, one error rate: the correction runs across them (owner ruling, 2026-12-24).
     assert (
-        "For any one arm, the chance of being wrongly shown better on some aspect is at most 2.5%, and likewise for "
-        "wrongly shown worse." in said
+        "If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at "
+        "most 5%." in said
     )
-    # Two arms: the bound across them is the page's count of arms times each one's.
-    assert (
-        "The correction does not run across the 2 arms, so the chance that some arm is wrongly shown better is up to "
-        "5%, and likewise for worse." in said
-    )
+    assert "across the 2 arms" not in said
     # The clause that the recommendation does not rest on it is wrong: a recommendation can rest on a corrected gain.
     assert "does not rest on it" not in said and "do not rest on it" not in said
     assert "Where such an interval sits above zero, as for v2 on steady" in said
@@ -490,8 +481,9 @@ def test_a_change_s_cell_is_its_change_its_interval_against_the_margin_and_its_r
     billing = _by_arm(matrix, matrix.rows[0])
     (v2,) = [row for row in shape.readings.on_aspect("billing") if row.arm_label == "v2"]
     # Its level, then its change from the control's signed in points (visual pass V2).
-    assert billing["v2"].text == "30% · -60 pts (shown worse (luck under 0.1%))"
-    assert (billing["v2"].low, billing["v2"].high) == v2.drop_interval
+    # A shown drop says nothing of a floor, so its broken one is marked beside it (owner ruling, 2026-12-24).
+    assert billing["v2"].text == "30% · -60 pts (shown worse (luck under 0.1%); floor broken)"
+    assert (billing["v2"].low, billing["v2"].high) == v2.interval
     assert billing["v2"].margin == 10 and billing["v2"].zero_line
     # The control's rate carries the count it is computed over.
     assert billing["production"].text == "90% (18 of 20 cases)"
@@ -499,21 +491,23 @@ def test_a_change_s_cell_is_its_change_its_interval_against_the_margin_and_its_r
 
 
 def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_otherwise() -> None:
-    """A16 on S1: tone's floor reads `reply.cites_policy` alone, so v4 breaks it while its pass rate is unclear, and v2's
-    gain is shown while that check leaves the floor unclear. Billing's floor reads as its rows do, so it marks none."""
+    """A16 on S1: tone's floor reads `reply.cites_policy` alone, so v4 breaks it while its pass rate is unclear, and v2
+    holds its margin while that check leaves the floor unclear. v2's drop on billing is shown and breaks its floor."""
     matrix = _table(s1_change().page(), "scorecard")
     flags = {row["aspect"].text: {arm: cell.flag for arm, cell in _by_arm(matrix, row).items()} for row in matrix.rows}
     assert flags["tone"] == {
         # The control's cell carries its count, never a floor's status.
         "production": "10 of 20 cases",
-        "v2": "shown better (luck 0.8%); floor unclear",
+        # Luck read alone gives its gain 0.8% of the time, and over the campaign's 17 comparisons more than 5%.
+        "v2": "no worse than the margin (luck 0.8%); floor unclear",
         # v3 ran each case twice where production ran it once, so its luck is withheld.
         "v3": "unclear, no luck figure",
         "v4": "no clear difference (luck 50%); unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
-        "v2": "shown worse (luck under 0.1%)",
+        # Worse is against zero (owner ruling, 2026-12-24), so the cell says beside it that the drop breaks the floor.
+        "v2": "shown worse (luck under 0.1%); floor broken",
         "v3": "no clear difference (luck 100%); unclear against the margin",
         "v4": "no clear difference (luck 100%); unclear against the margin",
     }
@@ -613,22 +607,21 @@ def test_a_floor_whose_unclear_rate_has_nothing_to_project_names_no_rate_and_no_
     assert floor["why"].value  # the floor's own reason, so the row still says why it is open
 
 
-async def test_the_level_line_counts_only_the_readings_corrected_together() -> None:
-    """With no margin on billing, v2's drops are read on tone alone while its gains are read on both: the line says
-    each family's own size."""
+async def test_the_level_line_counts_every_comparison_the_campaign_is_decided_on() -> None:
+    """An aspect with no margin, or asked nothing, reads its pass rate in the one family the campaign is decided on (owner
+    ruling, 2026-12-24)."""
     said = _methods(await page_of("billing", "tone", margins={"billing": None}, bundle=_unasked("billing")))
-    assert "Each arm's gains on 2 aspects, and its drops on 1, are each corrected together." in said
+    assert "The campaign is decided on 2 comparisons, corrected together." in said
 
 
 async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_never_says_it_cannot_be_worse() -> None:
-    """A superiority question (asked with no margin): billing's drop joins the drops' family against zero, so both
-    families hold both aspects, no line says billing is never shown worse, and its row reads in the superiority
-    question's words."""
+    """A superiority question (asked with no margin): billing's drop is read against zero in the campaign's one family,
+    no line says billing is never shown worse, and its row reads in the superiority question's words."""
     page = await page_of("billing", "tone", margins={"billing": None})
     assert "On billing, the evidence cannot tell a drop of any size from no change" not in _scorecard(page)
-    assert "Each arm's 2 readings are corrected together." in _methods(page)
+    assert "The campaign is decided on 2 comparisons, corrected together." in _methods(page)
     (billing,) = page.readings.on_aspect("billing")
-    assert billing.confirmatory and billing.margin is None and billing.drop_p is not None
+    assert billing.confirmatory and billing.margin is None and billing.p is not None
     # The fold's heading says what the row read, in the superiority question's words.
     assert (
         aspect_shows(page.readings, "billing")
@@ -639,7 +632,7 @@ async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_ne
         }[billing.reading]
     )
     # A superiority row that read no interval, or too few cases, separated nothing either way: it stays unclear.
-    unread = billing.model_copy(update={"reading": "unclear", "gain_interval": None})
+    unread = billing.model_copy(update={"reading": "unclear", "interval": None})
     few = billing.model_copy(update={"reading": "unclear", "control_cases": 2, "arm_cases": 2})
     for row in (unread, few):
         rows = [row if other.aspect == "billing" else other for other in page.readings.readings]
@@ -709,144 +702,53 @@ def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_th
     assert not [key for key in rows if key[:2] == ("refunds", "v2")]
 
 
-@pytest.mark.parametrize("build", [s1_change, s4_change], ids=["s1", "s4"])
-def test_the_level_lines_are_counted_off_the_page_s_own_arms_and_aspects(build: Callable[[], Shape]) -> None:
-    shape = build()
-    said = _methods(shape.page())
-    arms = len({row.arm for row in shape.readings.readings})
-    if arms == 1:
-        # S4: one candidate on one aspect is a family of one, read as a floor reads.
-        assert "The interval is read at 95%, as a floor's is." in said
-        assert "For any one arm, the chance of being wrongly shown better is at most 2.5%" in said
-        assert "not across the" not in said
-    else:
-        # A level as text reads its distance from 100% to two significant figures (owner ruling, 2026-11-14): 98.33%
-        # reads 98.3%.
-        assert "Each arm's 3 readings are corrected together. So each interval is read at 98.3%, not 95%." in said
-        assert (
-            f"not run across the {arms} arms, so the chance that some arm is wrongly shown better is up to 7.5%" in said
-        )
+@pytest.mark.parametrize(
+    ("build", "level"),
+    [
+        # Three aspects by three arms, and tone's other declared readings: every one is in the family, over arms and
+        # aspects alike. A level as text reads its distance from 100% to two significant figures (owner ruling,
+        # 2026-11-14).
+        (
+            s1_change,
+            "The campaign is decided on 17 comparisons, corrected together. So each interval is read at 99.83%, not 95%.",
+        ),
+        # One candidate on one aspect corrects nothing, and a first look with none planned spends half of the 5%.
+        (s4_change, "The interval is read at 97.5%, not 95%: a look may spend only its part of the 5% chance"),
+    ],
+    ids=["s1", "s4"],
+)
+def test_the_level_lines_are_counted_off_the_comparisons_the_campaign_is_decided_on(
+    build: Callable[[], Shape], level: str
+) -> None:
+    said = _methods(build().page())
+    assert level in said
+    assert "the chance that anything is wrongly shown better or worse is at most 5%" in said
+    assert "Each arm's" not in said and "across the 3 arms" not in said
     assert "does not rest on it" not in said
 
 
-def _with_trial_contrast(
-    shape: Shape, aspect: str, arm: str, change: Callable[[FamilyComparison], FamilyComparison]
-) -> dict[str, Report]:
-    """The shape's aspect pages, the one on ``aspect`` with its pass-rate contrast of ``arm`` changed."""
-    key = shape.key(arm)
-    bundle = shape.bundles[aspect]
-    families = [
-        family.model_copy(
-            update={
-                "comparisons": [
-                    change(comparison)
-                    if comparison.reading == "trial" and comparison.contrast.variant_key == key
-                    else comparison
-                    for comparison in family.comparisons
-                ]
-            }
-        )
-        for family in bundle.multiple_comparisons.families
-    ]
-    changed = bundle.model_copy(
-        update={"multiple_comparisons": bundle.multiple_comparisons.model_copy(update={"families": families})}
-    )
-    return {**shape.reports, aspect: shape.reports[aspect].model_copy(update={"bundle": changed})}
-
-
-def _lines(page: CampaignReport) -> list[str]:
-    return [
-        block.text
-        for block in page.blocks
-        if isinstance(block, DisclosureBlock) and "same per-case values" in block.text
-    ]
-
-
-def _on(lines: list[str], prefix: str) -> list[str]:
-    return [line for line in lines if line.startswith(prefix)]
-
-
-#: How tone's v2 row and its pass-rate contrast read the same per-case values: the row shown better on its bounded
-#: interval corrected across v2's aspects, the contrast on the same method at its family's stricter level.
-_TONE_PASS_RATE = "On tone, v2's row reads shown better and its contrast on the pass rate reads undecided"
-
-
-def test_a_contrast_reading_a_row_s_own_values_to_another_verdict_is_reconciled_in_one_line() -> None:
-    """A19: tone's v2 row is shown better, and its fold's pass-rate contrast, over the very same per-case values, is not
-    separated: both read the bounded interval, the contrast at its family's stricter level, which reaches zero. The
-    scorecard says both and how each interval was read, once for the pass rate and once for the check that decides it."""
-    page = s1_change().page()
-    lines = _lines(page)
-    (line,) = _on(lines, _TONE_PASS_RATE)
-    assert line.startswith(
-        f"{_TONE_PASS_RATE}, over the same per-case values. The row reads a bounded interval corrected across v2's "
-        "aspects; the contrast a bounded interval corrected within the aspect's family."
-    )
-    # What each interval guarantees, never its own adjusted level (owner ruling, level in headings).
-    # 98.33% as a level's text prints it (owner ruling, 2026-11-14), and as the input holds it.
-    assert "98.3" not in line and "99." not in line
-    assert line in _scorecard(page)
-    (check,) = _on(lines, "On tone, v2's row reads shown better and its contrast on Reply total check")
-    assert len(lines) == 2, "no other row and contrast part"
-    assert check in _scorecard(page)
-
-
-def test_a_contrast_showing_a_drop_the_row_does_not_say_the_row_counts_one_only_past_its_margin() -> None:
+def test_a_row_reads_what_its_own_contrast_reads_so_the_page_reconciles_nothing() -> None:
+    """A19, by the owner's ruling of 2026-12-24: a row is its aspect's pass-rate contrast read once, so the two state one
+    verdict, one figure and one interval, and no line on the page explains how they differ."""
     shape = s1_change()
-    assert _on(_lines(shape.page()), "On refunds") == []
-    reports = _with_trial_contrast(shape, "refunds", "v2", lambda c: c.model_copy(update={"verdict": "regressed"}))
-    (line,) = _on(_lines(build_campaign_report(shape.campaign, shape.readings, reports)), "On refunds")
-    assert line.startswith(
-        "On refunds, v2's row reads no worse than the margin and its contrast on the pass rate reads regressed"
-    )
-    assert "a bounded interval at 95% on its own;" in line
-    assert line.endswith("The row counts a drop only past the 10-point margin.")
-
-
-def test_a_shape_64_rate_contrast_drawn_on_its_t_interval_is_named_a_t_interval() -> None:
-    """A stored shape-64 contrast on a rate was drawn on the t interval of the test its p came from (``basis`` ``t``)
-    and records no ``interval_basis``, which 65 added. Read as stored, the reconciliation names the interval it was
-    drawn on, a t interval, never the bounded one a rate is drawn on now. The interval is the one 64 drew, the t
-    interval at the family's level over the stored per-case values; the verdict is forced to differ from the row, as
-    the test above forces it, since every 64 verdict on this shape agrees with its row."""
-    shape = s1_change()
-    level = next(
-        family.interval_level
-        for family in shape.bundles["refunds"].multiple_comparisons.families
-        if any(comparison.reading == "trial" for comparison in family.comparisons)
-    )
-    assert level is not None
-
-    def at_64(comparison: FamilyComparison) -> FamilyComparison:
-        assert comparison.case_values is not None
-        control, contrast = comparison.case_values
-        interval = difference_interval(
-            list(control), list(contrast), paired=comparison.test == "paired", confidence=level, value_range=(0.0, 1.0)
-        )
-        assert interval is not None and interval != comparison.bounded_interval
-        # 64 read a rate's p by the t test, as its `basis` records.
-        return comparison.model_copy(
-            update={"basis": "t", "interval": interval, "interval_basis": None, "verdict": "regressed"}
-        )
-
-    reports = _with_trial_contrast(shape, "refunds", "v2", at_64)
-    (line,) = _on(_lines(build_campaign_report(shape.campaign, shape.readings, reports)), "On refunds")
-    # Named by its basis and what corrects it, never by its own adjusted level (owner ruling, level in headings).
-    assert "; the contrast a t interval corrected within" in line and "the contrast a bounded interval" not in line
-
-
-def test_a_contrast_over_other_values_is_not_reconciled_whatever_its_verdict() -> None:
-    def elsewhere(comparison: FamilyComparison) -> FamilyComparison:
-        assert comparison.case_values is not None
-        control, contrast = comparison.case_values
-        return comparison.model_copy(
-            update={"verdict": "not_separated", "case_values": (control, [1.0 - contrast[0], *contrast[1:]])}
-        )
-
-    shape = s1_change()
-    assert len(_on(_lines(shape.page()), _TONE_PASS_RATE)) == 1
-    reports = _with_trial_contrast(shape, "tone", "v2", elsewhere)
-    assert _on(_lines(build_campaign_report(shape.campaign, shape.readings, reports)), _TONE_PASS_RATE) == []
+    read = 0
+    for row in shape.readings.readings:
+        (contrast,) = [
+            comparison
+            for family in shape.bundles[row.aspect].multiple_comparisons.families
+            for comparison in family.comparisons
+            if comparison.reading == "trial" and comparison.contrast.variant_key == row.arm
+        ]
+        called = {"improved": "better", "regressed": "worse"}.get(contrast.verdict)
+        assert called == (row.reading if row.reading in ("better", "worse") else None), (row.aspect, row.arm_label)
+        assert (row.p, row.p_holm) == (contrast.p_raw, contrast.p_adjusted)
+        if contrast.interval is None:
+            assert row.interval is None
+        else:
+            assert row.interval == pytest.approx([100 * end for end in contrast.interval])
+        read += called is not None
+    assert read, "the shape shows a row"
+    assert "same per-case values" not in _scorecard(shape.page())
 
 
 # =============================================================================
@@ -1021,11 +923,10 @@ async def test_a_measurement_s_money_reads_per_a_million_replies_in_one_form_nev
 
 
 def test_a_choice_s_pairs_state_their_joint_guarantee_never_each_pair_s_own_level() -> None:
-    """s2's pairs were tested at their own step-down levels (97.5% to 98.33%); the package's words under the table state
-    what the family holds together, as every heading does (owner ruling, level in headings), and leave each pair's own
-    level to the Method."""
+    """s2's pairs are read at their own level; the package's words under the table state what the family is called at
+    together, as every heading does (owner ruling, level in headings), and leave each pair's own level to the Method."""
     said = campaign_report_markdown(s2_choice().page())
-    assert "The intervals hold together at 95% (adjusted for 3 comparisons)." in said.splitlines()
+    assert "Which arm is shown ahead is read at 95% (adjusted for 3 comparisons)." in said.splitlines()
     assert "98.3" not in said and "tested at, from" not in said
 
 

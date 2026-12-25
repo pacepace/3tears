@@ -590,7 +590,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: an internal id printed on a page.
 #: The evals tool moved again when campaign_runs_add came to put a run already in an aspect on its arm where it was on
 #: none. Diffed against the text served before: that action's detail alone.
-_EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37"
+#: It moved again when a campaign came to be decided on what it named (owner ruling, 2026-12-24). Diffed against the text
+#: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
+_EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -651,7 +653,10 @@ _EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37
 #: Both moved again when a cost came to read per 1,000,000 wherever cents cannot tell its family apart, and when
 #: ``pass_check_unread`` came to be said of any share of an arm's trials, not of none alone. Diffed against the text
 #: served before: the three money lines and that kind's words.
-_EDITOR_BYTES = "5531f1961329d1bfd50fd882f5f09bc2896fbc334fca97a8f2722bc8125bbd37"
+#: Both moved again when better and worse came to mean more than luck over the whole campaign (owner ruling, 2026-12-24).
+#: Diffed against the text served before: what ``contrasts_list`` says its interval is, and, in the editor's, what the
+#: grammar's ``contrast.`` line says it is and what its ``settle.passed.`` line says ``detectable_gap_strict`` reads.
+_EDITOR_BYTES = "9bed435a15d455a9763c51b7a37206b1413022c6695c3de37c988b5c3f9314b0"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -687,7 +692,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: 7f95a5103 had left the pin by that line.
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
 #: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
-_ANALYST_BYTES = "0a370ab96939c5aeeeb6400e63ef6c5aa209fb7e892b7206159ee5fd69faeba9"
+#: Moved again for ``contrasts_list``'s interval (see _EDITOR_BYTES).
+_ANALYST_BYTES = "a55672b0f70231a1a195607a0a9a341423cca123de440a6b471e49c0b2e07b00"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

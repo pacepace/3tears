@@ -790,8 +790,8 @@ GLOSSARY: dict[str, str] = {
     ),
     "pairing r": "How much a case's result on one arm predicts its result on the other; high means pairing helped.",
     "adjusted p": (
-        "The chance of a change this large with no real difference, raised to allow for every comparison tested; "
-        "under 0.05 the stricter test calls the change."
+        "The chance of a change this large with no real difference, raised for every comparison decided on together and "
+        "every look at them. At 0.05 or less the change is called better or worse."
     ),
     "decision": "What the guardrail or bar came to on this arm: held or breached, cleared or missed, else undecided.",
     "stratum": "A named group of cases the author set apart, read on its own beside the whole.",

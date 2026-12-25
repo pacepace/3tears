@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import functools
 import math
+import re
 from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
@@ -65,15 +66,16 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,
     LUCK_UNKNOWN,
     SO_HEADER,
+    CALLED_AND_LUCK,
     STRICT_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
 )
 from threetears.evals.analysis.report.parts.appendix_words import (
     RANGE_HEADER,
-    STRICT_CALL_HEADER,
-    STRICT_CALLS,
-    STRICTER_LEAD,
+    CALLED_HEADER,
+    CALLED_LEAD,
+    CALLED_WORDS,
     listed,
 )
 from threetears.evals.analysis.report.parts.words import (
@@ -167,12 +169,7 @@ def aspect_verdict(
 _RANGE_SAID = "The likely range"
 
 #: What a drawn margin is read on, said once under a table that draws likely ranges on its other rows.
-MARGIN_DRAWN = "Where a row draws a margin, its line is the stricter test's interval, which the margin is read on."
-
-
-def _uncapped(head: str) -> str:
-    """A header as the words after an adjective: ``interval``, ``95% interval``."""
-    return head[:1].lower() + head[1:]
+MARGIN_DRAWN = "Where a row draws a margin, its line is the interval the margin is read on, not its likely range."
 
 
 def _tested(
@@ -274,8 +271,9 @@ def contrast_evidence(
             ]
             return " ".join([*lead, *said])
         if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
-            # An undecided contrast's own words say its luck; a decided one's say what the stricter test called.
-            said.insert(0, STRICT_AND_LUCK.format(luck=luck.figure))
+            # An undecided contrast's own words say its luck; a decided one's say what called it.
+            called = STRICT_AND_LUCK if comparison.verdict == "equivalent" else CALLED_AND_LUCK
+            said.insert(0, called.format(luck=luck.figure))
         if paired and luck is not None and comparison.verdict == "not_separated":
             size = page.ruled_change_size(
                 ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
@@ -750,9 +748,10 @@ def _side_text(
 def _family_guarantee(
     bundle: AnalysisContextBundle, family: ComparisonFamily, forms: PageForms, *, noun: str = ""
 ) -> str | None:
-    """What a family's intervals guarantee, as a heading or a cell says it (owner ruling, level in headings): the
-    joint level its correction holds them at, over its size (``95% (adjusted for 11 comparisons)``), never its
-    per-interval level, which is the family's disclosure's and the glossary's; a family of one at its own level. A
+    """What a family's calls guarantee together, as the heading of its intervals or a cell says it (owner ruling, level
+    in headings): the joint level its correction holds them at, over its size (``95% (adjusted for 11 comparisons)``),
+    never its per-interval level, which is the family's disclosure's and the glossary's; a family of one at its own
+    level. A
     ``noun`` follows the level, as a column's head names what it holds (``95% interval (adjusted for 11
     comparisons)``). None where the family is not shown to hold that level over the looks taken (:func:`_unkept`): the
     head and the cell then print no level, and :func:`_plan_lines` states it with its condition."""
@@ -762,7 +761,7 @@ def _family_guarantee(
 
 
 def _joint_text(family: ComparisonFamily, forms: PageForms, *, noun: str = "") -> str:
-    """The joint level a family's intervals are read to hold together at, as :func:`_family_guarantee` prints it."""
+    """The joint level a family is read to hold together at, as :func:`_family_guarantee` prints it."""
     after = f" {noun}" if noun else ""
     guarantee = joint_guarantee(family.alpha, family.family_size, corrected=family.interval_level is not None)
     if guarantee is None:
@@ -783,15 +782,16 @@ def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPl
 
 
 def _disclosed(bundle: AnalysisContextBundle, surface: DecisionSurface, family: ComparisonFamily) -> str:
-    """A family's disclosure in the page's words: each primary reading it names as the page heads it, and what its
-    intervals hold together at said of each look where they are not shown to over the looks taken (:func:`_unkept`)."""
+    """A family's disclosure in the page's words: each primary reading it names as the page heads it, and how often it
+    calls anything wrongly said not to be shown over the looks taken where it is not (:func:`_unkept`)."""
     said = family.disclosure
     named = {reading: _primary_heading(bundle, surface, reading) for reading in family.primary_readings}
     said = said.replace(f"({', '.join(named)})", f"({', '.join(named.values())})")
     # One no contrast carried is named again on its own, where a check's expression is no name either.
     for reading, heading in named.items():
         if goal_check_measure(reading) in bundle.measure_catalog:
-            said = said.replace(reading, heading)
+            # The whole name alone: a check called ``ok`` is no part of the word "look".
+            said = re.sub(rf"(?<!\w){re.escape(reading)}(?!\w)", lambda _, heading=heading: heading, said)  # type: ignore[misc]
     unkept = _unkept(bundle, family) is not None
     return disclosure_words(disclosure_at_each_look(said) if unkept else said)
 
@@ -994,7 +994,9 @@ def contrast_verdicts(
                     # Nothing was compared with an arm that answered nothing, so no figure of a test is stated.
                     delta=None if nothing else comparison.delta,
                     interval=None if nothing else comparison.interval,
-                    interval_level=family.interval_level if comparison.interval is not None and not nothing else None,
+                    interval_level=(comparison.interval_level or family.interval_level)
+                    if comparison.interval is not None and not nothing
+                    else None,
                     p_adjusted=None if nothing else comparison.p_adjusted,
                     margin=margin,
                     margin_source=comparison.margin_source,
@@ -1031,8 +1033,8 @@ def _verdict_cell(
     verdict: Verdict, comparison: FamilyComparison, family: ComparisonFamily, luck: ChangeLuck | None, added: str
 ) -> str:
     """What a contrast came to as the contrasts table's cell says it, the arms left to the row's own columns: by its
-    luck where it holds one, the luck column beside it holding the figure; else that it is undecided, or what the
-    strict test called. A contrast its bet speaks for keeps its whole words.
+    luck where it holds one, the luck column beside it holding the figure; else that it is undecided, or what it is
+    called. A contrast its bet speaks for keeps its whole words.
 
     :param verdict: The contrast's verdict.
     :param comparison: The comparison it was read from.
@@ -1048,9 +1050,9 @@ def _verdict_cell(
     return UNDECIDED_NO_LUCK + added if verdict.outcome == "not_separated" else verdict.words
 
 
-def _strict_cell(verdict: Verdict, comparison: FamilyComparison) -> str:
-    """What the stricter test calls a contrast, and why where it could call none."""
-    called = STRICT_CALLS.get(verdict.outcome, verdict.outcome)
+def _called_cell(verdict: Verdict, comparison: FamilyComparison) -> str:
+    """What a contrast is called, and why where it is called nothing."""
+    called = CALLED_WORDS.get(verdict.outcome, verdict.outcome)
     why = written_reason(comparison.not_separated_reason)
     return f"{called}: {why}" if why else called
 
@@ -1111,8 +1113,8 @@ def _added_words(
     """What a contrast's words add to its decision: when its bet decided it, why it was not tested or not decided, its
     margin, its materiality, and the trials it was decided without, as its measure declares no range.
 
-    :param by_luck: Whether the decision is said by its luck: why the stricter test did not call it is then that test's
-        own (:func:`_strict_cell`), never the change's.
+    :param by_luck: Whether the decision is said by its luck: why it is called nothing is then said beside the call
+        (:func:`_called_cell`), never of the change.
     """
     on_runs = ", declared on the runs" if comparison.margin_source == "run" else ""
     left_out = unread_trials_said(0, sum(comparison.unread_left_out or ()), comparison.failed_left_out)
@@ -1148,8 +1150,8 @@ class _ContrastRows(NamedTuple):
     bracketed: bool
     #: What every shown interval guarantees, one entry per guarantee.
     levels: set[str | None]
-    #: Whether a row holds a luck figure: the table then says each change by it, and the stricter test's interval sits
-    #: with its p and what it calls, in the statistics.
+    #: Whether a row holds a luck figure: the table then says each change by it, and the interval it is called on sits
+    #: with its p and the call, in the statistics.
     lucky: bool
     #: Whether a row holds a likely range, which the table then draws and gives a column.
     ranged: bool
@@ -1233,9 +1235,12 @@ def _contrast_table_rows(
                     unknown.append(f"{heading}: {held_open}.")
             margin = _contrast_margin(bundle, comparison)
             # A row draws how big the change could be by its luck, which holds zero exactly where its luck is over 10%;
-            # one whose margin is drawn draws the stricter interval, the one the margin is read on.
+            # one whose margin is drawn draws the one the margin is read on.
             likely = luck.range if luck is not None else None
-            drawn = likely if ranged and margin is None else comparison.interval
+            on_margin = comparison.bounded_interval if family.bounded_level is not None else None
+            drawn = (
+                (on_margin or comparison.interval if margin is not None else likely) if ranged else comparison.interval
+            )
             # The interval is drawn in the row only where both arms have the cases and one was computed.
             arm_ok = charts.drawable(
                 comparison.contrast.variant_key,
@@ -1328,7 +1333,7 @@ def _contrast_table_rows(
                     ),
                     "p_adjusted": _fixed_cell(forms.p(comparison.p_adjusted)),
                     "interval": shown[-1]["interval"],
-                    "strict": TableCell(value=_strict_cell(verdict, comparison)),
+                    "called": TableCell(value=_called_cell(verdict, comparison)),
                 }
             )
     if lucky:
@@ -1432,7 +1437,7 @@ def _comparison_blocks(
         ]
         blocks += _withheld_note(laid)
         if laid.lucky:
-            blocks.append(_note(STRICTER_LEAD))
+            blocks.append(_note(CALLED_LEAD))
             if any(
                 _contrast_margin(bundle, one) is not None
                 for family in comparisons.families
@@ -1708,15 +1713,15 @@ def _contrasts_tables(
         ),
         TableColumn(key="cases", header="Cases", term="cases"),
     ]
-    stricter = (
+    called = (
         [
-            TableColumn(key="interval", header=f"Stricter {_uncapped(interval_head)}", term="interval"),
-            TableColumn(key="strict", header=STRICT_CALL_HEADER),
+            TableColumn(key="interval", header=interval_head, term="interval"),
+            TableColumn(key="called", header=CALLED_HEADER),
         ]
         if laid.lucky
         else []
     )
-    titled = "Stricter test and statistics" if laid.lucky else "Statistics"
+    titled = "Calls and statistics" if laid.lucky and not exploratory else "Statistics"
     against = f"against {arm(control)}" if control is not None else "against the control"
     return [
         TableBlock(
@@ -1744,13 +1749,13 @@ def _contrasts_tables(
                 TableColumn(key="contrast", header="Arm"),
                 TableColumn(key="control_mean", header="Control mean", term="control mean"),
                 TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
-                *stricter,
+                *called,
                 TableColumn(key="hedges_g", header="Hedges' g", term="Hedges' g"),
                 TableColumn(key="pairing_r", header="Pairing r", term="pairing r"),
                 TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
             ],
             rows=[
-                {key: cell for key, cell in row.items() if laid.lucky or key not in ("interval", "strict")}
+                {key: cell for key, cell in row.items() if laid.lucky or key not in ("interval", "called")}
                 for row in statistics
             ],
             order="row for row as the contrasts above",
@@ -1807,7 +1812,7 @@ def contrast_rows(
             places = forms.contrast_places(comparison.name, comparison.reading)
             # A program's row has no header to carry the interval's level, so the cell says it; where neither arm
             # varied, it says so, as the page's row does. A contrast under the case floor states neither.
-            level = family.interval_level
+            level = comparison.interval_level or family.interval_level
             interval = (
                 None
                 if untold

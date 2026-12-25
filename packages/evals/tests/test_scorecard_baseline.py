@@ -245,11 +245,11 @@ def test_a_control_level_that_is_not_its_trials_passed_says_what_it_is_a_mean_of
     pages: dict[str, CampaignReport],
 ) -> None:
     """Scaled's control passed 167 of 828 trials (20.2%) over 418 cases, while every change reads the 380 cases both
-    arms ran, on which the control's mean is 20.5%: its cell prints the change's own baseline, at the pass rate's whole
-    percents, and says so. Trips on ``20 (167 of 828 trials, 418 cases)``."""
+    arms ran, on which the control's mean is 20.5%: its cell prints the change's own baseline, at the pass rate's
+    tenth of a percent, and says so. Trips on ``20 (167 of 828 trials, 418 cases)``."""
     page = pages["scaled"]
     (row,) = _matrix(page).rows
-    assert row[f"arm:{page.readings.control}"].text == "21% (mean of 380 cases)"
+    assert row[f"arm:{page.readings.control}"].text == "20.5% (mean of 380 cases)"
     # The trials passed stay one step down, in the fold.
     folded = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects")
     assert {cells["control"].text for cells in folded.rows} == {"167 of 828 graded trials, 8 trials not graded"}
@@ -296,8 +296,9 @@ def test_where_candidates_read_different_cases_each_names_its_own_baseline(
 
 #: The places each page's pass rate reads at, set by the narrowest interval a reader compares across its campaign
 #: (owner ruling, set digits: a pooled aggregate never sets them), its width to two significant figures (owner ruling,
-#: 2026-11-14): whole points on every page but Kairo's, whose narrowest interval, 7.0 points wide, reads a tenth.
-_CHANGE_PLACES = {"rung3": 0, "kairo": 1, "scaled": 0, "scaled_two_aspects": 0, "s1": 0, "uneven": 0}
+#: 2026-11-14): whole points on every page but two that read a tenth: Kairo's, whose narrowest interval is 7.0 points
+#: wide, and scaled's, whose sign-flip interval over 380 cases is narrower than ten (owner ruling, 2026-12-24).
+_CHANGE_PLACES = {"rung3": 0, "kairo": 1, "scaled": 1, "scaled_two_aspects": 0, "s1": 0, "uneven": 0}
 
 
 @pytest.mark.parametrize("name", _CHANGE_PAGES)

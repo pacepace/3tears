@@ -60,6 +60,7 @@ from threetears.evals.analysis.bundle.evidence import (
     unnamed_levels,
     unpresented,
 )
+from threetears.evals.analysis.shown import HeldBack
 from threetears.evals.analysis.stats import (
     MIN_PAIRS_FOR_CORRELATION,
     MULTIPLE_COMPARISON_CORRECTION,
@@ -2176,33 +2177,50 @@ class FamilyComparison(EvalDocumentModel):
     interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The interval on `delta` at the family's `interval_level`: simultaneous over the family, so every "
-            "interval in it covers its true difference together at least 95% of the time. A separation needs it to "
-            "exclude zero. On a rate (the pass rate, a check's, a goal check's or accuracy's rate, or a judged "
-            "dimension scored pass or fail) it is `bounded_interval`, the method every reading of a rate is read by, "
-            "from shape 65; on any other reading it is the t interval of "
-            "the test `p_raw` came from, except where the values have no spread (every shared case moved by one "
-            "amount, or each side constant), where it is the bounded test's on the declared range (`basis` "
-            "`bounded`). None when no test ran."
+            "The interval on `delta` at `interval_level`: every difference the row's own test (`basis`) does not reject "
+            "there, so it excludes zero exactly where `verdict` calls the row better or worse. On a yes/no reading over "
+            "the same cases that is the paired sign-flip turned around, whose model is one shift alike on every case; "
+            "every other row's is its test's. None when no test ran, when a row can claim nothing (`held_back`), past "
+            "the last read planned, and where every case moved by the same amount, `delta`."
         ),
     )
     # Left out of the document when unset, so a comparison no test ran on serializes as it did before the field.
-    interval_basis: Literal["t", "bounded"] | None = Field(
+    interval_basis: Literal["t", "bounded", "sign_flip"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "Which method `interval` was drawn by: `bounded` = the bounded test's on the declared range (a rate's, "
-            "or a reading whose values have no spread), so `interval` is `bounded_interval`; `t` = the t interval "
-            "of the test `p_raw` came from. None where `interval` is."
+            "Which method `interval` was drawn by: `sign_flip` = the paired sign-flip turned around; `bounded` = the "
+            "bounded test's on the declared range; `t` = the t interval of the test `p_raw` came from. None where "
+            "`interval` is."
+        ),
+    )
+    interval_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The level `interval` is at, where it is not its family's `interval_level`: a row read by the bounded "
+            "test, which fixes its level before the campaign's rows are corrected."
+        ),
+    )
+    held_back: HeldBack | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Why a row that decides can claim nothing whatever its gap, so its `p_raw` is 1: `repeats` = its two sides "
+            "average too different numbers of trials; `unread` = the trials nobody could read turn its gap round, "
+            "counted at one end and at the other; `lost` = the trials the setup lost could close it; `failed` = the "
+            "side it favours failed trials on a measure that declares no range. It stays in the family all the same. "
+            "None on every other row."
         ),
     )
     bounded_interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The bounded test's interval on `delta` on the reading's declared range, at the family's `interval_level`: "
-            "valid for every distribution on the range at every n, where a t interval is not. A claim that the "
-            "contrast is no worse than the control by more than a margin, such as a floor on a rate, reads this one. On a rate it is `interval` itself. None when no test ran, when "
-            "the reading declares no range, and in a bundle before shape 55."
+            "The bounded test's interval on `delta` on the reading's declared range, at its family's `bounded_level`: "
+            "valid for every distribution on the range at "
+            "every n, where a t interval and the sign-flip's are not. A claim that the contrast is no worse than the "
+            "control by more than a margin reads this test, never `interval`. None when no test ran and when the "
+            "reading declares no range."
         ),
     )
     case_values: tuple[list[float], list[float]] | None = Field(
@@ -2279,10 +2297,11 @@ class FamilyComparison(EvalDocumentModel):
             "cases, and where either side has no spread."
         ),
     )
-    basis: Literal["t", "bounded", "identical"] | None = Field(
+    basis: Literal["t", "bounded", "identical", "sign_flip"] | None = Field(
         default=None,
         description=(
-            "Which test produced `p_raw`: `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
+            "Which test produced `p_raw`: `sign_flip` = how often luck alone would give the gap if the two versions "
+            "behaved alike on each case (`luck.luck_p`), on a yes/no reading of a deciding row over the same cases; `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
             "min(n) − 1 degrees of freedom when unpaired; `bounded` = the bounded test by betting on the reading's "
             "declared range, valid for the mean at every n: on a reading on 0 to 1 whatever its spread, and on any "
             "other range where the values have no spread (every shared case moved by one amount, or each side "
@@ -2292,15 +2311,18 @@ class FamilyComparison(EvalDocumentModel):
     p_raw: float | None = Field(
         default=None,
         description=(
-            "The test's own two-sided p, before correction. Kept for audit; never the figure a verdict rests on, "
-            "and withheld from the analysis writer. None when no p exists."
+            "The test's own two-sided p, before correction: on a deciding row, how often luck alone would give this "
+            "row's gap. Kept for audit; never the figure a verdict rests on, and withheld from the analysis writer. "
+            "None when no p exists."
         ),
     )
     p_adjusted: float | None = Field(
         default=None,
         description=(
-            "The Holm-adjusted p within this comparison's family — the one figure a separation rests on. None on a "
-            "lead, which is corrected with nothing."
+            "The one figure a call rests on. On a campaign's deciding row: `p_raw` over the part of the 5% this read of "
+            "the aspect may spend, Holm-adjusted over every deciding row of the campaign, so it says how often luck "
+            "alone would give a gap this big somewhere among them, however often it was read. On a quick comparison, "
+            "Holm-adjusted within its family. None on a lead, which is corrected with nothing."
         ),
     )
     equivalence_margin: float | None = Field(
@@ -2342,8 +2364,8 @@ class FamilyComparison(EvalDocumentModel):
     )
     verdict: ComparisonVerdict = Field(
         description=(
-            "improved or regressed when `p_adjusted` is below the family's alpha and `interval` excludes zero, in the "
-            "direction `delta` moved on this reading; else equivalent when `equivalence_p_adjusted` is below it; else "
+            "improved or regressed when `p_adjusted` is at most the family's alpha and `interval` excludes zero, in the "
+            "direction `delta` moved on this reading, whatever the margin; else equivalent when `equivalence_p_adjusted` is below it; else "
             "not_separated, which says nothing about whether the arms differ; untested when no test could run. A lead "
             "(`MultipleComparisons.exploratory`) is not_separated whatever its figures: it is called nothing."
         )
@@ -2356,9 +2378,10 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Set when `verdict` is not_separated with no test run: every shared case moved by the same amount (or "
             "each side is constant) on a reading that declares no `value_range`, where no test of the mean can call "
-            "the gap, or a value lies outside the declared range; the sentence names the remedy. Set too where "
-            "`p_adjusted` is below the family's alpha but `interval` reaches zero, or a rate has none, which "
-            "withholds the separation; the sentence says so. On a lead, that it is one. None otherwise."
+            "the gap, or a value lies outside the declared range; the sentence names the remedy. Set too on a row "
+            "`held_back`, past the last read planned, and where `p_adjusted` is at most the family's alpha but "
+            "`interval` reaches zero, which withholds the call; the sentence says so. On a lead, that it is one. None "
+            "otherwise."
         ),
     )
     materiality: Materiality | None = Field(
@@ -2480,11 +2503,12 @@ class FamilyComparison(EvalDocumentModel):
 
 
 class ComparisonFamily(EvalDocumentModel):
-    """Every comparison the aspect is decided on, corrected as one family; or its leads, corrected with nothing.
+    """The comparisons one aspect is decided on, its part of the campaign's one family; or its leads, corrected with nothing.
 
     Ten comparisons at α=0.05 find a "difference" by chance more often than not, so the readings an aspect is decided
-    on (each contrast against the control, on each of them) are few, are adjusted together, and a verdict stands only
-    on the adjusted p. Which they are: :func:`~threetears.evals.analysis.bundle.deciding.what_decides`.
+    on (each contrast against the control, on each of them) are few, are corrected together over every aspect of the
+    campaign (:mod:`~threetears.evals.analysis.shown`), and a verdict stands only on the corrected p. Which they are:
+    :func:`~threetears.evals.analysis.bundle.deciding.what_decides`. A quick comparison's family is its aspect's alone.
     """
 
     aspect: str | None = Field(
@@ -2504,49 +2528,56 @@ class ComparisonFamily(EvalDocumentModel):
     alpha: float = Field(
         default=SIGNIFICANCE_ALPHA,
         description=(
-            "The family-wise error rate the plan is for: the verdicts hold it over every look the aspect's plan allows "
-            "whose size was fixed before its data; over extends sized by the planner from the readings, only where "
-            "the simulation of looks shows it (`significance.plan_kept`: on the bounded test in the simulated "
-            "setting, not on the t test). Under a plan each look is read at `look_alpha`."
+            "The family-wise error rate: of campaigns whose versions behave alike, at most this share calls any row "
+            "better or worse, over every read whose size was fixed before its data; over extends sized by the planner "
+            "from the readings, as far as the simulation of looks shows it (`significance.plan_kept`)."
         ),
     )
-    # Left out with no plan, so a family read at alpha dumps as it did.
+    # Left out where the read may spend all of alpha.
     look_alpha: float | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "The level each look's verdicts are read at under a plan of L looks (`AspectDesign.planned_looks`): "
-            "alpha / L, so the family holds `alpha` over all L where each look's size was fixed before its data (over "
-            "planner-sized extends, only where `significance.plan_kept` shows it). Its intervals are at "
-            "1 − look_alpha / family_size. "
-            "None with no plan in force, where each look reads at `alpha`."
+            "What this read of the aspect may spend of alpha, on a campaign's family (`significance.read_share`): "
+            "alpha / L under a plan of L looks (`AspectDesign.planned_looks`), 0 past the L-th, where nothing is "
+            "called; with no plan, alpha / (j(j+1)) at the j-th look. On its leads, the level one look is read at: "
+            "alpha / L under a plan. None where that is alpha itself, and on a quick comparison's family."
         ),
     )
     family_size: int = Field(
         ge=0,
         description=(
-            "How many comparisons carried a separation p and were corrected together — the m the adjustment "
-            "divides by, and the most hypotheses that can be true at once when equivalence tests join them. 0 for an "
-            "aspect's leads, which are corrected with nothing."
+            "How many comparisons were corrected together: every deciding row of the campaign, over every aspect; on a "
+            "quick comparison, the family's own. 0 for an aspect's leads, which are corrected with nothing."
         ),
     )
     n_equivalence_tests: int = Field(
         default=0,
         ge=0,
         description=(
-            "Equivalence tests corrected in the same family, one per paired comparison on a measure that declares "
-            "a margin. A comparison's difference is either zero or at least its margin, never both, so the two "
-            "tests of one comparison cannot both be wrong and the family's error stays at alpha over every verdict."
+            "Equivalence tests, one per paired comparison on a measure that declares a margin, corrected together "
+            "over the aspect, apart from what calls a row better or worse. A comparison's difference is either zero or "
+            "at least its margin, never both, so the two tests of one comparison cannot both be wrong."
         ),
     )
     interval_level: float | None = Field(
         default=None,
         description=(
-            "The level of each comparison's `interval`: 1 − alpha / family_size, Bonferroni's, so the family's "
-            "intervals hold together at 1 − alpha (under a plan of looks, 1 − look_alpha / family_size, so they hold "
-            "together at 1 − alpha over its looks where each look's size was fixed before its data; over "
-            "planner-sized extends, only where `significance.plan_kept` shows it). A lead's interval is read on its own, "
-            "at 1 − alpha, or 1 − look_alpha under a plan. None when no comparison carried a p."
+            "The level of each comparison's `interval` that states no `interval_level` of its own. On a campaign's "
+            "family it is one minus what this read may spend over the campaign's rows not called (over none, where "
+            "every row is), the level at which each row's test calls it exactly where its interval excludes zero: each "
+            "interval holds at it alone, never all of them together. On a quick comparison, 1 − alpha / family_size. "
+            "A lead's interval is read on its own, at 1 − alpha, or 1 − look_alpha under a plan. None when no "
+            "comparison carried a p, and past the last read planned."
+        ),
+    )
+    bounded_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a campaign's family, the level of each comparison's `bounded_interval`, which a claim of no worse than a "
+            "margin reads: 1 − alpha over the aspect's own deciding rows, and over the looks planned where any are. None "
+            "on leads and quick comparisons, whose `bounded_interval` is at `interval_level`."
         ),
     )
     n_untested: int = Field(ge=0, description="Comparisons in the family that could run no test, so carry no p.")
@@ -2586,6 +2617,16 @@ class ComparisonFamily(EvalDocumentModel):
             "declared before it, on every reading they could have been picked from (`disclosure` says which). Empty "
             "where none is declared, and the family is the pass rate and the readings on each axis but quality the "
             "question names, or, with no pass rate, every reading on the asked axes."
+        ),
+    )
+    decided_by: Literal["declared", "late", "pass_rate", "asked", "nothing"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What settled which readings are in this family (`deciding.what_decides`): primary readings `declared` "
+            "before the first result; ones declared `late`, so the family is every reading they could have been picked "
+            "from; the `pass_rate`, with the readings on each axis but quality the question names; every reading "
+            "`asked` about, where the aspect has no pass rate; or `nothing`. None on leads and quick comparisons."
         ),
     )
     advice_bar: float | None = Field(
@@ -2998,6 +3039,19 @@ _FROZEN_WITH_NAMES = (
 )
 
 
+#: The first bundle shape called by the one rule over the whole campaign (owner ruling, 2026-12-24): a bundle of an
+#: earlier shape holds verdicts, corrected figures and intervals read within each aspect by another rule, which this
+#: build's pages would state as this rule's, so none is read, and a stored analysis frozen over one is regenerated once.
+_CALLED_OVER_THE_CAMPAIGN: Final[int] = 67
+
+#: Why a bundle frozen before :data:`_CALLED_OVER_THE_CAMPAIGN` is refused, in a reader's words.
+_CALLED_BY_ANOTHER_RULE = (
+    "{what} holds an evidence bundle of shape {shape}, whose verdicts were called within each aspect: this build (shape "
+    "{current}) calls every comparison a campaign is decided on together, over its aspects and its looks, so it cannot "
+    "read them as its own"
+)
+
+
 def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, remedy: str) -> None:
     """Refuse a stored bundle of any shape but this build's, naming what holds it and the remedy.
 
@@ -3013,7 +3067,8 @@ def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, reme
     :raises RefusedInput: The bundle's ``schema_version`` is missing, or is not this build's
         (``AnalysisContextBundle.schema_version``'s default); one frozen before :data:`ASPECT_BUNDLE_SHAPE` is refused
         saying it predates a bundle reading one aspect, one frozen before :data:`_NAMES_LEFT_THE_EVIDENCE` saying it
-        was frozen with names.
+        was frozen with names, one frozen before :data:`_CALLED_OVER_THE_CAMPAIGN` saying its verdicts were called by
+        another rule.
     """
     shape = data.get("schema_version")
     current = AnalysisContextBundle.model_fields["schema_version"].default
@@ -3025,6 +3080,8 @@ def refuse_a_bundle_of_another_shape(data: Mapping[str, Any], *, what: str, reme
         )
     if shape < _NAMES_LEFT_THE_EVIDENCE:
         raise RefusedInput(_FROZEN_WITH_NAMES.format(what=what, shape=shape, current=current), remedy=remedy)
+    if shape < _CALLED_OVER_THE_CAMPAIGN:
+        raise RefusedInput(_CALLED_BY_ANOTHER_RULE.format(what=what, shape=shape, current=current), remedy=remedy)
     if shape != current:
         raise RefusedInput(
             f"{what} holds an evidence bundle of shape {shape}, and this build reads shape {current} only, so it "
@@ -3909,7 +3966,7 @@ class AnalysisContextBundle(EvalDocumentModel):
     # they say of the trials a candidate failed (`n_failed_left_out`, `failed_left_out`, `n_ran`). Where one is,
     # the figures moved with it, and the fingerprint does too.
     schema_version: int = Field(
-        default=66, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
+        default=67, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
 
     # --- Campaign keys ---
@@ -5173,6 +5230,9 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
 #: no build wrote a version 2 fingerprint after cell model 15.
 _V2_CELL_MODEL_VERSION: Final[int] = 14
 
+#: The bundle shape a version 2 fingerprint hashed: the last a build stored one under.
+_V2_SCHEMA_VERSION: Final[int] = 66
+
 
 def _known_fingerprint(fingerprint: str) -> bool:
     """Whether ``fingerprint`` is of a version this build computes (``v3:`` or ``v2:``).
@@ -5226,6 +5286,9 @@ def evidence_digest(document: Mapping[str, Any], *, like: str | None = None) -> 
     if isinstance(manifest, Mapping) and not (like is not None and like.startswith(_V2_PREFIX)):
         return manifest_fingerprint(manifest)
     evidence = {key: value for key, value in document.items() if key in _V2_FIELDS}
+    if isinstance(shape := evidence.get("schema_version"), int) and shape > _V2_SCHEMA_VERSION:
+        # The shape is the package's too.
+        evidence["schema_version"] = _V2_SCHEMA_VERSION
     if isinstance(stamped := evidence.get("cell_model_version"), int) and stamped > _V2_CELL_MODEL_VERSION:
         # The cell model's version is the package's, not evidence, and version 2 hashed it: put back, as each
         # Hedges' g is, so a version 2 fingerprint is matched by the same evidence assembled under a later model.

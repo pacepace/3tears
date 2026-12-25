@@ -637,7 +637,8 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
     spreads: tuple[float | None, ...], said: str
 ) -> None:
     """Of the page's own words: a plain paired test at the edge of "likely", whose level the line names, since a launch
-    estimate reads the same run at another; never the test that decides, whose size is in Method under its own name."""
+    estimate reads the same run at another; never the stricter test, whose size is in Method under what it reads, a margin
+    or a floor (owner ruling, 2026-12-24: it no longer decides better or worse)."""
     given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
     held = _input(*given)
     stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
@@ -655,8 +656,9 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
         assert form(page).count(line) == 1
         assert form(page).index(line) < form(page).index("true change likely lies")
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
-    assert "the one behind “proven”, would usually call a gap in pass rate" in method and max(strict) > max(gaps)
-    assert all(f"{points}" in method for points in strict) and "“proven”" not in above_appendix_text(page)
+    assert "which a margin or a floor is read by, would usually call a gap in pass rate" in method
+    assert max(strict) > max(gaps) and all(f"{points}" in method for points in strict)
+    assert "would usually call a gap in pass rate" not in above_appendix_text(page)
 
 
 def _in_common(shared: int, *, of: int) -> _Change:
@@ -686,14 +688,14 @@ def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated() -> None:
     assert page.compare is not None and page.compare.missed == ""
 
 
-def test_the_missed_gap_is_said_alike_with_no_control_and_the_test_that_decides_is_not() -> None:
-    """The size is read on two arms' paired change, one case at a time, whether or not one of them is the control. No test
-    decides anything in a campaign with none, so Method states no reach of one."""
+def test_the_missed_gap_is_said_alike_with_no_control_and_the_stricter_test_s_reach_is_not() -> None:
+    """The size is read on two arms' paired change, one case at a time, whether or not one of them is the control. A
+    campaign with none has no margin to read, so Method states no reach of the test that reads one."""
     given = _spreads(20.0)
     controlled, chosen = _page(given=(given,)), _page(given=(given, _no_control))
     assert controlled.compare is not None and chosen.compare is not None
     assert chosen.compare.missed == controlled.compare.missed != ""
-    assert "“proven”" in controlled.compare.aside and "“proven”" not in chosen.compare.aside
+    assert "stricter test" in controlled.compare.aside and "stricter test" not in chosen.compare.aside
 
 
 def test_a_next_step_prints_what_its_rerun_costs() -> None:

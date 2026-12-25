@@ -40,7 +40,11 @@ from threetears.evals.analysis.report.model import Report
 from threetears.evals.analysis.report.verdict import interval_words
 from threetears.evals.analysis.report.serialize_html import campaign_report_html
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
+from threetears.evals.kernel.metrics import MeritAxis
 from threetears.evals.schema.models import RoleUsage
+
+#: What a question that asks about cost beside quality names.
+_COST_TOO: tuple[MeritAxis, ...] = ("quality", "cost")
 
 
 def _table(report: Report, name: str) -> TableBlock:
@@ -105,13 +109,13 @@ def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
         assert RETIRED_UNDECIDED.search(said) is None
 
 
-def test_the_stricter_test_s_figures_sit_together_apart_from_the_luck() -> None:
+def test_the_campaign_s_calls_sit_together_apart_from_the_luck() -> None:
     (aspect, *_) = kairo_bundle().aspects
     report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
     table, statistics = _table(report, "comparisons"), _table(report, "comparison_statistics")
     shown = [column.key for column in table.columns]
     assert {"luck", "verdict", "range"} <= set(shown) and "interval" not in shown
-    assert {"interval", "strict", "p_adjusted"} <= {column.key for column in statistics.columns}
+    assert {"interval", "called", "p_adjusted"} <= {column.key for column in statistics.columns}
     assert statistics.details, "folded under the table it is about"
     assert len(table.rows) == len(statistics.rows) > 0
 
@@ -167,32 +171,42 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
 
 
 @pytest.mark.parametrize(
-    ("cases", "dearer", "said"),
+    ("asks", "cases", "dearer", "said"),
     [
-        (20, 13, "No clear difference between fast and base on any reading the question asks."),
+        (_COST_TOO, 20, 13, "No clear difference between fast and base on any reading the question asks."),
         (
+            _COST_TOO,
             20,
             14,
             "No clear difference between fast and base on every reading but cost; Production cost: fast costs 18% more "
             "than base (luck alone would do this 7% of the time).",
         ),
-        (5, 4, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
+        (_COST_TOO, 5, 4, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
         (
+            _COST_TOO,
             5,
             5,
             "Only 5 cases, too few to tell fast from base on every reading but cost; Production cost: fast costs 45% "
             "more than base (luck alone would do this 6% of the time).",
         ),
+        ((), 20, 14, "No clear difference between fast and base on the pass rate."),
+        ((), 5, 5, "Only 5 cases, too few to tell fast from base on the pass rate."),
     ],
     ids=[
         "luck would give the cost gap 18% of the time",
         "luck would give it 7% of the time",
         "too few cases for a gap luck would give 38% of the time",
         "too few cases but for the cost, which luck would give 6% of the time",
+        "a question that asks nothing of cost",
+        "too few cases, and nothing asked of cost",
     ],
 )
-def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, dearer: int, said: str) -> None:
-    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest."""
+def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(
+    asks: tuple[MeritAxis, ...], cases: int, dearer: int, said: str
+) -> None:
+    """The arms pass the same ``cases``, and the candidate costs more on ``dearer`` of them and less on the rest. A cost
+    decides only where the question asks about it (owner ruling, 2026-12-24); elsewhere it is a lead, and the line speaks
+    for the pass rate alone."""
     trials = []
     for arm in ("base", "fast"):
         run, results = run_of(arm), []
@@ -201,7 +215,7 @@ def test_the_opening_line_names_a_cost_gap_luck_is_unlikely_to_give(cases: int, 
             usage = [RoleUsage(role="candidate", model=arm, cost_usd=cost, call_count=1)]
             results.append(result_of(run, index, cost_usd=cost, usage=usage))
         trials.append((run, results))
-    _, bundle, _ = aspect_bundle(trials)
+    _, bundle, _ = aspect_bundle(trials, merit_axes=asks)
     labels = dict(zip([board.variant_key for board in bundle.scoreboard], ("base", "fast"), strict=True))
     assert aspect_verdict(bundle, arm_labels=labels).text.startswith(said)
 

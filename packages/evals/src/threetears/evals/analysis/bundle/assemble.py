@@ -115,6 +115,7 @@ from threetears.evals.analysis.bundle.schema import (
     LeverFacts,
     RunSummary,
     AnalysisContextBundle,
+    ComparisonFamily,
     ClaimCheckReading,
     ClaimQuestionCheck,
     host_declarations_digest,
@@ -185,6 +186,9 @@ from threetears.evals.analysis.bundle.cell_notes import (
 from threetears.evals.analysis.bundle.comparisons import (
     multiple_comparisons,
     aspect_looks,
+    Undecided,
+    called_nothing,
+    called_together,
     aspect_tests,
     reading_scope,
 )
@@ -416,10 +420,11 @@ def assemble_context_bundle(
 ) -> AnalysisContextBundle:
     """Assemble the closed context bundle for a campaign's runs.
 
-    **Its A/A checks are the campaign's.** An arm set up again is read as one family over every aspect
-    (:func:`~threetears.evals.analysis.aa_check.aa_checks`), so a bundle holds its checks where that family is this
-    aspect's alone, a campaign of one aspect; a campaign of several fills every aspect's in
-    :func:`assemble_aspects`, and an aspect of it assembled here alone holds none.
+    **What it calls, and its A/A checks, are the campaign's.** The rows a campaign is decided on are called together over
+    every aspect (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`), and an arm set up again is read as
+    one family over them too (:func:`~threetears.evals.analysis.aa_check.aa_checks`). So a bundle holds both where the
+    campaign has this aspect alone; a campaign of several fills every aspect's in :func:`assemble_aspects`, and an aspect
+    of it assembled here alone calls nothing, each row saying why, and holds no check.
 
     Loads the campaign's member runs + their results from the campaign's own
     ``scope_id`` — the only scope its members can live in — composes the ``reporting`` lenses
@@ -460,10 +465,40 @@ def assemble_context_bundle(
         :data:`~threetears.evals.analysis.reads.BUNDLE_READ_BUDGET` results by their matrices (refused before any
         result is read), or their read returned more than it.
     """
-    bundle, pairs = _assembled(campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile)
-    if len(campaign.aspects) <= 1 and pairs:
-        (bundle.checks,) = aa_checks([pairs])
+    bundle, pairs, undecided = _assembled(
+        campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile
+    )
+    if len(campaign.aspects) <= 1:
+        if pairs:
+            (bundle.checks,) = aa_checks([pairs])
+        _call_together([(bundle, undecided)])
+    elif undecided is not None:
+        (family,) = bundle.multiple_comparisons.families
+        _put_families(bundle, [called_nothing(family)])
     return bundle
+
+
+def _call_together(campaign: Sequence[tuple[AnalysisContextBundle, Undecided | None]]) -> None:
+    """Call every row a campaign is decided on together, over all its aspects, and write each aspect's back
+    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A quick comparison's rows are decided
+    already, and an aspect with no control compares nothing here.
+
+    :param campaign: Every aspect's bundle, with its deciding comparisons, in the campaign's order.
+    """
+    open_ = [(bundle, undecided) for bundle, undecided in campaign if undecided is not None]
+    families = called_together([(bundle.multiple_comparisons.families[0], undecided) for bundle, undecided in open_])
+    for (bundle, _), family in zip(open_, families, strict=True):
+        _put_families(bundle, [family])
+
+
+def _put_families(bundle: AnalysisContextBundle, families: list[ComparisonFamily]) -> None:
+    """Hold ``families`` as what the aspect is decided on, and the tests its readings are now read by."""
+    bundle.multiple_comparisons = bundle.multiple_comparisons.model_copy(update={"families": families})
+    if (looks := bundle.reading_scope.looks) is not None:
+        tests = aspect_tests(families, bundle.guardrails, bundle.floor_contrasts)
+        bundle.reading_scope = bundle.reading_scope.model_copy(
+            update={"looks": looks.model_copy(update={"tests": tests})}
+        )
 
 
 def assemble_aspects(
@@ -473,9 +508,10 @@ def assemble_aspects(
     insights_as_of: str | None = None,
     profile: HostProfile,
 ) -> list[AnalysisContextBundle]:
-    """Assemble every aspect's bundle of a campaign, in its order, each holding its A/A checks: each aspect as
-    :func:`assemble_context_bundle` assembles it, and every arm set up again read as one family over every aspect
-    (:func:`~threetears.evals.analysis.aa_check.aa_checks`), corrected here once.
+    """Assemble every aspect's bundle of a campaign, in its order: each aspect as :func:`assemble_context_bundle`
+    assembles it, every row the campaign is decided on called together over every aspect
+    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`), and every arm set up again read as one family
+    over every aspect too (:func:`~threetears.evals.analysis.aa_check.aa_checks`).
 
     :param campaign: The campaign.
     :param storage: Eval storage — the read surface for runs, results, and insights.
@@ -487,10 +523,12 @@ def assemble_aspects(
         _assembled(campaign, aspect=aspect.label, storage=storage, insights_as_of=insights_as_of, profile=profile)
         for aspect in campaign.aspects
     ]
-    if any(pairs for _bundle, pairs in assembled):
-        for (bundle, _pairs), checks in zip(assembled, aa_checks([pairs for _bundle, pairs in assembled]), strict=True):
+    if any(pairs for _bundle, pairs, _undecided in assembled):
+        read = aa_checks([pairs for _bundle, pairs, _undecided in assembled])
+        for (bundle, _pairs, _undecided), checks in zip(assembled, read, strict=True):
             bundle.checks = checks
-    return [bundle for bundle, _pairs in assembled]
+    _call_together([(bundle, undecided) for bundle, _pairs, undecided in assembled])
+    return [bundle for bundle, _pairs, _undecided in assembled]
 
 
 def _with_shortfall(summaries: list[RunSummary], runs: Sequence[EvalRun], paused: Collection[str]) -> list[RunSummary]:
@@ -516,9 +554,10 @@ def _assembled(
     storage: CampaignReadStore,
     insights_as_of: str | None,
     profile: HostProfile,
-) -> tuple[AnalysisContextBundle, list[AaPair]]:
-    """One aspect's bundle, as :func:`assemble_context_bundle` documents it, with no A/A check, and its arms set up
-    again, tested and not yet corrected."""
+) -> tuple[AnalysisContextBundle, list[AaPair], Undecided | None]:
+    """One aspect's bundle, as :func:`assemble_context_bundle` documents it, with no A/A check and nothing called; its arms
+    set up again, tested and not yet corrected; and the comparisons it is decided on, tested and not yet called, None on a
+    quick comparison and with no control."""
     view = aspect_view(campaign, aspect)
     declared = view.declared
     declared_design = declared.design if declared is not None else None
@@ -1112,7 +1151,7 @@ def _assembled(
     reread_order = bet_places(campaign.created_by, runs, results, planned_looks=planned_looks)
     # What the aspect is decided on: settled by what was declared and what it grades, before any figure is read.
     deciding = what_decides(declared, rated=holds_a_check(bundle), first_result_at=first_result_at)
-    bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts = multiple_comparisons(
+    bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts, undecided = multiple_comparisons(
         view.aspect,
         declared,
         design,
@@ -1132,6 +1171,7 @@ def _assembled(
         # the question's family when one is asked with a margin, and for the floors whatever the family holds.
         standard=standard,
         planned_looks=planned_looks,
+        taken_looks=looks.taken if looks is not None else 1,
         # A quick-path comparison (filed by the quick path over runs of kinds only it launches, no arm observing a case
         # twice, and no plan of looks) reads its paired contrasts on a range by the mixture bet, over the cases in the
         # order the comparison observed them, launch by launch: the quick path continues one comparison by running only
@@ -1285,7 +1325,7 @@ def _assembled(
         retracted_insights=retracted,
         claim_reads=claim_reads,
     )
-    return bundle, pairs
+    return bundle, pairs, undecided
 
 
 def _checked_claim_reads(reads: Sequence[ClaimRead], results: Sequence[ResultView]) -> list[ClaimRead]:

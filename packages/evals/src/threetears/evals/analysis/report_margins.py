@@ -188,11 +188,11 @@ def flip_margin(reading: Reading) -> float | None:
 def _corrected_interval(
     report_input: ReportInput, aspect: Aspect, reading: Reading
 ) -> tuple[tuple[float, float], str | None] | None:
-    """The multiplicity-corrected interval on a reading's change, in points, where the input holds one: the pass-rate
-    contrast of the arm against the control (kind ``trial``, how each trial ended) on the reading's aspect, which its
-    family corrected together. The plain interval a reading carries (``within_interval``) is at the nominal level with
-    no correction, so it can end well short of where the corrected one does; where both exist the worst case is read on
-    the corrected one.
+    """The multiplicity-corrected interval a margin is read on, on a reading's change, in points, where the input holds
+    one: that of the pass-rate contrast of the arm against the control (kind ``trial``, how each trial ended) on the
+    reading's aspect (``margin_interval``, else the one it is called on). The plain interval a reading carries
+    (``within_interval``) is at the nominal level with no correction, so it can end well short of where the corrected one
+    does; where both exist the worst case is read on the corrected one.
 
     :param report_input: The report input.
     :param aspect: The aspect the reading is on.
@@ -201,15 +201,17 @@ def _corrected_interval(
         corrected interval for the reading (no such contrast, an untested one, or an end that is not finite).
     """
     for contrast in report_input.contrasts:
-        if contrast.kind != "trial" or contrast.arm != reading.arm or contrast.interval is None:
+        read = contrast.margin_interval or contrast.interval
+        if contrast.kind != "trial" or contrast.arm != reading.arm or read is None:
             continue
         # A contrast naming no aspect speaks for the report's one aspect.
         if contrast.aspect != aspect.id and not (contrast.aspect is None and len(report_input.aspects) == 1):
             continue
-        low, high = (float(end) * 100.0 for end in contrast.interval)
+        low, high = (float(end) * 100.0 for end in read)
         if not (math.isfinite(low) and math.isfinite(high)):
             continue
-        level = contrast.level or next(
+        own = contrast.margin_level if contrast.margin_interval is not None else contrast.own_level or contrast.level
+        level = own or next(
             (
                 family.level
                 for family in report_input.contrast_families

@@ -186,9 +186,9 @@ async def test_a_few_engine_comparisons_interrupted_and_taken_up_finish_whole_an
 ) -> None:
     """The unit suite's smoke check of every simulation: a few comparisons each, every launch held through its
     interrupts and take-ups to an end where every cell has one row and none runs again (inside
-    ``engine_take_up._launched``; a drained launch's take-ups run no cell again), each read by the bounded test, at α at a
-    fixed count and at α/L under the plan, exactly as an uninterrupted comparison whose answers were the draws that
-    stood. Which cells a cut strikes follows the clock, so how many of a few cut comparisons separate differs from run
+    ``engine_take_up._launched``; a drained launch's take-ups run no cell again), each read by the paired sign-flip, at α/2
+    at a fixed count and at α/L under the plan, where a look past it calls nothing (owner ruling, 2026-12-24), exactly
+    as an uninterrupted comparison whose answers were the draws that stood. Which cells a cut strikes follows the clock, so how many of a few cut comparisons separate differs from run
     to run; what each reads on the draws it kept does not. Drained, the draws are the tag's alone, and at most one of
     the few separates."""
     separated, holdings = 0, 0
@@ -244,7 +244,7 @@ async def test_a_cell_drawn_again_takes_a_new_coin_and_the_reading_is_held_to_th
         compared.verdict in ("improved", "regressed"),
         1,
         Cuts(again={arm: sum(cell[0] == arm for cell in redrawn) for arm in "ab"}),
-        ((8, compared.p_raw, family.alpha),),
+        ((8, compared.p_raw, family.look_alpha or family.alpha),),
         draws,
     )
     assert read_as_standing(outcome) is None

@@ -36,6 +36,7 @@ from packages.evals.tests.figure_support import figure_number
 from threetears.evals.analysis.analyst.settle import SettleRow, settle_cases
 from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.report.figure_keys import key_subjects, passed_aspects, resolve
+from threetears.evals.analysis.report.number_forms.policy import policy_level
 from threetears.evals.analysis.report_input import ReportInput, ScoreboardRow
 from threetears.evals.analysis.separation import level_share, reading_cases_to_settle
 from threetears.evals.kernel.errors import RefusedInput
@@ -85,8 +86,8 @@ def test_a_candidate_against_the_control_is_settled_on_the_aspects_own_paired_re
             (reading,) = [
                 r for aspect_ in held.aspects if aspect_.id == aspect for r in aspect_.readings if r.arm == candidate
             ]
-            assert reading.gain_interval is not None
-            level = level_share(reading.gain_confidence)
+            assert reading.interval is not None
+            level = level_share(reading.confidence)
             assert level is not None
             sign = 1.0 if arms[0] == candidate else -1.0
             harmonic = len(reading.cases) / sum(1 / count for count in reading.cases)
@@ -102,7 +103,7 @@ def test_a_candidate_against_the_control_is_settled_on_the_aspects_own_paired_re
             assert row.wrong_side.value == pytest.approx(_NORMAL.cdf(-abs(difference) / se))
             # The level is a number the page's forms print, said with its sidedness.
             assert row.level is not None and row.level.value == pytest.approx(level)
-            assert row.level.reads == f"{level * 100:g}% two-sided"
+            assert row.level.reads == f"{policy_level(level * 100)} two-sided"
             _holds_its_count_basis(held, row, aspect, arms, basis="paired")
 
 
@@ -165,8 +166,9 @@ def _holds_its_count_basis(held: ReportInput, row: SettleRow, aspect: str, arms:
 
 
 def _rows_by_basis() -> dict[str, list[tuple[ReportInput, SettleRow]]]:
-    """Every pass-rate row two arms of a fixture settle, by its basis: paired or independent."""
-    inputs = dict(fixture_inputs())
+    """Every pass-rate row two arms of a fixture settle, by its basis: paired or independent. A stored input states no
+    spread of one case's change, which a paired size is read from, so each is given one."""
+    inputs = {name: with_case_spreads(held, _CASE_SPREAD) for name, held in fixture_inputs().items()}
     inputs[KAIRO] = _kairo()
     rows: dict[str, list[tuple[ReportInput, SettleRow]]] = {"paired": [], "independent": []}
     for held in inputs.values():
