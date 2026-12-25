@@ -124,6 +124,10 @@ failure, and two ways a decoding failure escaped untyped (#1623, #1624, #1625):
   decoded page away as corrupt. Another member now starts only where the rest begins `1f 8b`; anything else ends the
   body, as zlib and httpx's decoder treat it. A member that begins `1f 8b` and does not decode still fails the read.
   Bytes after a `deflate` stream's end are still refused, as before.
+- **A read's byte cap bounds what each content coding hands the next, not only the decoded body.** A body coded twice
+  (`Content-Encoding: gzip, gzip`) could decode to a small page and still cost far more than the cap allows, because
+  zero padding, empty gzip members and stray bytes between the two codings leave no output and were never counted. Such
+  a read is now refused with `LocalCapExceeded`, and a response naming more than five codings is undecodable, with why.
 - **A provider's error answer whose body does not decode reaches the adapter as its status.** `StandaloneTransport.request`
   raised a plain `TransportFailed` for any undecodable body, so a 401, 429 or 5xx lost its status and `Retry-After`
   (a 429 became `TransportFailed`, not `RateLimited`). It now raises only for a 2xx; a non-2xx comes back with its

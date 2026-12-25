@@ -518,6 +518,47 @@ async def test_stacked_codings_are_refused_at_the_cap_without_holding_what_they_
 
 _WIRE_SHA1 = sha1_base32(b"x")
 
+_PADDING = 32 << 20
+_EMPTY_MEMBER = gzip.compress(b"")
+
+
+@pytest.mark.parametrize(
+    "filler",
+    [bytes(1 << 20), _EMPTY_MEMBER * ((1 << 20) // len(_EMPTY_MEMBER)), b"x" * (1 << 20)],
+    ids=["zero-padding", "empty-members", "bytes-past-the-body"],
+)
+def test_what_a_coding_hands_the_next_one_counts_against_the_cap(filler: bytes) -> None:
+    """``gzip, gzip`` around a small page and 32 MiB that decode to nothing: refused at the cap, not read to its end."""
+    squeeze = zlib.compressobj(9, zlib.DEFLATED, zlib.MAX_WBITS | 16)
+    wire = squeeze.compress(gzip.compress(_HELLO[0]))
+    wire += b"".join(squeeze.compress(filler) for _ in range(_PADDING // len(filler))) + squeeze.flush()
+    cap = 1 << 20
+    assert len(wire) < cap, "the received bytes are inside the cap, so only the decoding can refuse them"
+
+    decoded, _, undecodable, past_cap = as_the_pool(received_body, (wire,), ("gzip", "gzip"), cap)
+
+    assert (decoded, undecodable) == (b"", None)
+    assert past_cap is not None
+    assert cap < past_cap <= cap + (64 << 10), "the read stopped within one piece of the cap"
+
+
+@pytest.mark.parametrize("layers", [2, 5])
+def test_stacked_codings_inside_the_cap_are_undone(layers: int) -> None:
+    wire = _HELLO[0]
+    for _ in range(layers):
+        wire = gzip.compress(wire)
+
+    assert as_the_pool(received_body, (wire,), ("gzip",) * layers, 1 << 10)[0] == _HELLO[0]
+
+
+@pytest.mark.parametrize("layers", [6, 2000])
+def test_more_codings_than_any_server_stacks_are_refused_with_why(layers: int) -> None:
+    """Each coding may cost a cap's worth of work, so how many a header names is bounded too."""
+    decoded, fingerprint, undecodable, past_cap = as_the_pool(received_body, (b"x",), ("gzip",) * layers, 1 << 10)
+
+    assert (decoded, fingerprint, past_cap) == (b"", _WIRE_SHA1, None)
+    assert undecodable == f"it names {layers} content codings, more than the 5 this transport undoes"
+
 
 @pytest.mark.parametrize(
     ("facts", "refusal"),
