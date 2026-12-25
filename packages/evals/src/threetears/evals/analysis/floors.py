@@ -1772,13 +1772,16 @@ class SampleProjection:
     the trials that were read clears, and only those that were not keep it open, both sides are ``unread``: no number of
     cases shows it until the checks are recorded. ``per_case_usd`` is
     what one case costs over the two arms compared (:func:`case_cost_usd`), None where unpriced. A count is of cases:
-    repeats of a case narrow an interval far less than new cases, and none is counted.
+    repeats of a case narrow an interval far less than new cases, and none is counted. ``new_campaign`` says the claim can
+    be read only in a new campaign, so every case counted is new: an aspect's margin whose campaign has no look left, or
+    whose control or question was set after its results. A floor is read whatever looks were planned.
     """
 
     cases: int
     if_none: CasesNeeded
     if_observed: CasesNeeded
     per_case_usd: float | None = None
+    new_campaign: Annotated[bool, Field(exclude_if=lambda value: not value)] = False
 
     def cost(self, need: CasesNeeded) -> float | None:
         """What running the cases ``need`` counts over the two arms costs; None where unpriced or it counts none."""

@@ -100,8 +100,8 @@ run has not finished"), and still counts against the others:
 - A plan of looks that is spent never passes a gate: it reads undecided and says to ask the question again in a new
   campaign. The report writer's promotion read then neither promotes nor keeps. Where not every look could be counted,
   the gate says how many there were at least.
-- `strong-evidence-worse` asks for evidence of 10 for each comparison tested together, twice that on a score with no
-  question asked, which is exactly where the page says "strong". So a build may now pass where the evidence prints
+- `strong-evidence-worse` asks for evidence of 10 for each comparison tested together, 20 on a score with no question or
+  one set after the results, as the page's "strong" does. So a build may now pass where the evidence prints
   "moderate", and over several candidates it fails at most one build in ten together, where it was one in ten for each.
   On a quick question it is raised only for a score, or an arm with too different numbers of trials: the verdict itself
   catches such a drop on a yes/no one.
@@ -127,6 +127,9 @@ run has not finished"), and still counts against the others:
   to this.
 - A switch advised before the gap is called says so: "Advice: switch to v2, though the gap could still be luck." The
   advice takes evidence of 3, a call 20.
+- With no question asked, the advice counts every comparison tested together, as the word beside it does: a switch takes
+  moderate evidence, or strong with `undo="hard"`, and never weak. It counted the candidates alone, so over two graders
+  it could advise a switch on evidence the page called weak. A stored comparison keeps the bar it holds.
 - A question with a margin is advised by its margin, unless the version is called better. A drop shown worse and not
   shown inside it keeps the control, as its build fails; and so does one that waits for lost trials that could take it
   past.

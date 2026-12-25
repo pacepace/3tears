@@ -224,10 +224,10 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     ]
     note = page.blocks[page.blocks.index(settle) + 1]
     assert isinstance(note, DisclosureBlock)
-    # A count is a whole run's cases, not cases to add to this one, and how often a run of it settles the row is said.
+    # The one look planned is taken, so a count is a new campaign's, and how often a run of it settles the row is said.
     assert note.text.startswith(
-        "Each count is the cases a run needs in all, not cases to add. Four runs in five of that many rule out a drop "
-        "past the margin"
+        "Each count is the cases a run needs in a new campaign that plans one look, since this one can no longer settle the "
+        "margin. Four runs in five of that many rule out a drop past the margin"
     )
     # Every case of both arms passed, so no share of reruns can be promised: the counts are the fewest that could.
     assert {(cells["none"].text, cells["observed"].text) for cells in settle.rows} == {

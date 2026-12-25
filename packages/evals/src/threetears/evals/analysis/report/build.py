@@ -456,7 +456,7 @@ def _page(
                 else None
             ),
         ),
-        *luck_blocks([bundle], names=on_page, section="header"),
+        *luck_blocks([bundle], names=on_page, section="header", whole=False),
         *_floor_warning_blocks(bundle, arm, printed, forms),
         *caveat_blocks([bundle], section="header", names=on_page),
         *_scoreboard_blocks(

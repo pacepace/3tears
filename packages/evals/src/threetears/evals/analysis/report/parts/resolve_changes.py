@@ -161,6 +161,7 @@ from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.luck_words import (
     LUCK_UNKNOWN,
     LUCK_WITHHELD,
+    TOO_FEW_END,
     RangeKind,
     RangeLine,
     RangeMark,
@@ -319,8 +320,10 @@ def _draws_ranges(context: ChartContext, lucks: Iterable[ChangeLuck | None], *, 
 
 def _row_note(change: _Change) -> str:
     """A change's note as the picture prints it at the row's end: its value, then what it comes to, with its luck
-    (``-10 pts, shown worse (luck 3%)``)."""
-    so = change.luck.beside(change.so) if change.luck is not None else change.so
+    (``-10 pts, shown worse (luck 3%)``). A row's end holds two lines, so where too few cases came out differently it counts
+    them and leaves "too few to tell" to the values table: ``-10 pts, only 2 of 20 cases differed (luck 50% or more)``."""
+    comes_to = change.so.replace(f" differed, {TOO_FEW_END}", " differed")
+    so = change.luck.beside(comes_to) if change.luck is not None else comes_to
     return ", ".join(part for part in (change.note, so) if part)
 
 

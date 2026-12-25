@@ -339,6 +339,10 @@ def pairs_past_plan(bundle: AnalysisContextBundle | None) -> tuple[int, int] | N
 #: What the page's lead says to do next where a plan is spent, once.
 ASK_AGAIN = "Ask the question again in a new campaign."
 
+#: Where the cases a next step counts are run when this campaign can no longer read them. A size is for a campaign whose one
+#: look may spend the whole 1 in 20: with no plan its first look has half of that, and the same cases show the gap less often.
+_NEW_CAMPAIGN = "in a new campaign that plans one look"
+
 
 def next_steps(
     rows: Sequence[tuple[AspectReading, ChangeLuck | None, AnalysisContextBundle, str]],
@@ -347,8 +351,9 @@ def next_steps(
     forms: PageForms,
 ) -> list[str]:
     """What the page's lead says to do about its rows left open, after all of them: the cases that would show one open
-    against its margin inside it, or a likely gap with no margin, with the price; then, beside an arm's size, each aspect
-    where no number of cases would do, so nobody pays for a run that cannot settle it. The To settle table has the rest.
+    against its margin inside it, or a likely gap with no margin, four times in five, in this campaign or in a new one,
+    with the price; then, beside an arm's size, each aspect where no number of cases would do, so nobody pays for a run
+    that cannot settle it. The To settle table has the rest.
 
     :param rows: The rows the lead states, each with its luck, its aspect's evidence, and what the page calls the aspect
         after ``on``, opening on its space (`` on tone``); empty on a page of one aspect.
@@ -359,14 +364,13 @@ def next_steps(
     said: dict[str, list[str]] = {}
     never: dict[str, list[str]] = {}
 
-    def sized(
-        arm: str, shown: str, cases: int, cost: float | None, *, where: str = "in all", least: bool = False
-    ) -> None:
+    def sized(arm: str, shown: str, cases: int, cost: float | None, *, anew: bool, least: bool, if_so: str) -> None:
         priced = "" if cost is None else f" ({forms.money_in(cost).text})"
         takes = (
-            f"To show {arm} {shown} takes {'at least' if least else 'about'} {forms.count(cases).text} cases {where}"
+            f"To show {arm} {shown} {'takes at least' if least else 'four times in five takes about'} "
+            f"{forms.count(cases).text} cases {_NEW_CAMPAIGN if anew else 'in all'}"
         )
-        because = ": every case read alike here." if least else ", if it differs as it did here."
+        because = ": every case read alike here." if least else f", {if_so}."
         said.setdefault(arm, []).append(f"{takes}{priced}{because}")
 
     for row, luck, bundle, on in rows:
@@ -375,9 +379,16 @@ def next_steps(
                 continue
             rerun: GapRerun | None = gap_rerun(row, bundle, rows=family_size)
             if rerun is not None:
-                where = "in a new campaign" if rerun.new_campaign else "in all"
                 way = f"{'better' if row.change > 0 else 'worse'}{on}"
-                sized(row.arm_label, way, rerun.cases, rerun.cost_usd, where=where)
+                sized(
+                    row.arm_label,
+                    way,
+                    rerun.cases,
+                    rerun.cost_usd,
+                    anew=rerun.new_campaign,
+                    least=False,
+                    if_so="if it differs as it did here",
+                )
             continue
         projection = reading_projection(row, bundle) if margin_open(row) else None
         if projection is None:
@@ -385,9 +396,10 @@ def next_steps(
         need, margin = projection.if_observed, forms.declared(row.margin).text
         points = f"{margin} {'point' if margin == '1' else 'points'}"
         if need.kind == "more":
-            sized(
-                row.arm_label, f"no more than {points} worse{on}", need.cases, projection.cost(need), least=need.least
-            )
+            shown = f"at most {points} worse{on}"
+            cost, anew = projection.cost(need), projection.new_campaign
+            # Two words shorter than a gap's, which leaves room for the points and the aspect in one plain sentence.
+            sized(row.arm_label, shown, need.cases, cost, anew=anew, least=need.least, if_so="if it differs as here")
         elif need.kind == "never" and on:
             why = f"{row.arm_label} is already {'past' if -row.change > row.margin else 'at'} the {points}"
             never.setdefault(row.arm_label, []).append(f"On{on.removeprefix(' on')} no number of cases would: {why}.")
@@ -588,7 +600,7 @@ def row_sentence(
         and margin
         and (row.reading == "within_margin" or (row.reading == "worse" and row.within_margin))
     ):
-        return f"{stands} {accepted_words(margin, worse=row.reading == 'worse')}"
+        return f"{stands} {accepted_words(margin, worse=row.reading == 'worse', ahead=row.change > 0)}"
     said = f"{stands} {_shown_words(row)}"
     interval, _ = _shown_interval(row)
     if size is None and row.reading == "within_margin" and interval is not None and interval[1] < 0:
@@ -1765,7 +1777,7 @@ def settle_blocks(
             order=f"as the matrix, each arm's reading on {words.noun} before its floors",
             total_rows=len(rows),
         ),
-        DisclosureBlock(section="scorecard", source="comparisons", text=_settle_note(sizings, words)),
+        DisclosureBlock(section="scorecard", source="comparisons", text=_settle_note(sizings, names, words)),
     ]
 
 
@@ -1838,7 +1850,8 @@ def _floor_sizings(
             and deciding is not None
             and deciding.rate.measure is None
             and clause.max_points == row.margin
-            and projection == own.projection
+            and own.projection is not None
+            and projection == replace(own.projection, new_campaign=False)
         ):
             # The floor's count is the row's own: the pass rate, at the margin's points, over the same cases. One
             # quantity is one row, saying both what it shows and that the floor holds.
@@ -1890,10 +1903,27 @@ def _rate_words(rate: RateVerdict, words: RateWords = PASS_WORDS) -> str:
     return words.heading if rate.rate.measure is None else rate.rate.name
 
 
-def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> str:
-    """The sentences under the sizing table, each said only where a row needs it: what a count is and how often a run of
-    it settles, what each side assumes, why a floor's count can exceed the pass rate's, what ``none would`` and
-    ``re-run the lost trials``, ``record the checks`` and ``a new comparison`` mean, and how rough a count is."""
+def _whose_cases(sizings: Sequence[_Sizing], names: AspectNames) -> str:
+    """What each count under To settle is the cases of: a whole run of this campaign, or a new one where only that can read the
+    margin (:attr:`~threetears.evals.analysis.floors.SampleProjection.new_campaign`), naming the aspects where some of the
+    table's can still be read here."""
+    counted = [one for one in sizings if one.projection is not None and one.projection.counts()]
+    anew = [one for one in counted if one.projection is not None and one.projection.new_campaign]
+    if anew and len(anew) == len(counted):
+        return f"Each count is the cases a run needs {_NEW_CAMPAIGN}, since this one can no longer settle the margin."
+    said = "Each count is the cases a run needs in all, not cases to add."
+    if not anew:
+        return said
+    aspects = {one.aspect for one in sizings}
+    on = f" on {_listed(list(dict.fromkeys(names(one.aspect) for one in anew)))}" if len(aspects) > 1 else ""
+    return f"{said} A count against the margin{on} is one {_NEW_CAMPAIGN}, since this one can no longer settle it."
+
+
+def _settle_note(sizings: Sequence[_Sizing], names: AspectNames, words: RateWords = PASS_WORDS) -> str:
+    """The sentences under the sizing table, each said only where a row needs it: what a count is (:func:`_whose_cases`)
+    and how often a run of it settles, what each side assumes, why a floor's count can exceed the pass rate's, what
+    ``none would``, ``re-run the lost trials``, ``record the checks`` and ``a new comparison`` mean, and how rough a count
+    is."""
     needs = [
         need
         for sizing in sizings
@@ -1902,8 +1932,8 @@ def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> s
     ]
     floors = any(sizing.floor for sizing in sizings)
     said = [
-        "Each count is the cases a run needs in all, not cases to add. Four runs in five of that many rule out a drop "
-        "past the margin or the floor's points.",
+        f"{_whose_cases(sizings, names)} Four runs in five of that many rule out a drop past the margin or the floor's "
+        "points.",
         "The no-difference count assumes the arms truly do not differ, and the as-observed count that they differ as "
         "this run saw.",
     ]

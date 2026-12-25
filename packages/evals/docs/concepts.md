@@ -636,7 +636,8 @@ margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 
 program reads
 it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and on a question about a score fails too on advice to
 keep the control that rests on strong evidence the candidate is worse. With several candidates every bar is multiplied by
-their number. See
+their number; with no question asked, by every comparison tested together, one for each candidate on every reading. On a
+score with no question, or one set after the results, it is doubled. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict

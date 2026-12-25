@@ -23,6 +23,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     question_margin,
     read_by_bet,
     reading_range,
+    tested_together,
 )
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.cells import cell_ref, unread_arms
@@ -78,6 +79,7 @@ from threetears.evals.analysis.report.keys.luck import (
 )
 from threetears.evals.analysis.report.luck_words import (
     CALLED_INTERVAL,
+    LEAD,
     SHOWN_WORSE_WITHIN,
     WITHIN_MARGIN,
     accepted_words,
@@ -146,6 +148,7 @@ from threetears.evals.analysis.report.words import (
 )
 from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle, rerun_read
 from threetears.evals.analysis.stats import (
+    ADVICE_BARS,
     DECLARED_DIRECTION_SHARE,
     EQUIVALENCE_NEEDS_RANGE,
     EVIDENCE_STEPS,
@@ -364,7 +367,7 @@ def contrast_evidence(
                     # That bet leans no way, so its evidence never points the other way from the question.
                     lean=family.lean if family.primary and not by_direction else None,
                     bar=_proof_bar(family, comparison),
-                    together=_read_together(family, comparison),
+                    together=tested_together(family, comparison),
                 )
             )
             lead = [
@@ -520,13 +523,16 @@ def contrast_advice(
             return f"{action} {caveat}"
         evidence = comparison.evidence_better
         bar = family.advice_bar
-        advised = sum(1 for one in family.comparisons if one.advice is not None)
         if evidence is None or bar is None:
             return action
+        together = tested_together(family, comparison)
+        # An analysis stored while the bar counted the arms alone keeps the bar it holds.
+        counted = bar in {step * together for step in ADVICE_BARS.values()}
+        advised = together if counted else sum(1 for one in family.comparisons if one.advice is not None)
         caveat = advice_held_words(
             standing_side(gain((verdict, comparison, family)), higher_is_better=True),
             verdict.arm,
-            grade=evidence_grade(evidence, together=_read_together(family, comparison)),
+            grade=evidence_grade(evidence, together=together),
             figure=page.multiple(min(evidence, _EVIDENCE_SHOWN_TO)).text,
             bar=page.declared(bar).text,
             hard=bar / max(1, advised) >= EVIDENCE_STEPS[1],
@@ -613,14 +619,6 @@ def _margin_test_lines(
     return lines
 
 
-def _read_together(family: ComparisonFamily, comparison: FamilyComparison) -> int:
-    """How many times over each step of the evidence is on a contrast: once for each comparison its luck and its call are
-    counted over, so its word, its luck and its call follow from one figure. A score nothing is asked of stakes half on
-    each side and is called on the two together (``FamilyComparison.bet_luck``), so one side's evidence counts at half."""
-    size = max(1, family.family_size)
-    return size if comparison.basis == "direction" or comparison.bet_luck is None else 2 * size
-
-
 def _proof_bar(family: ComparisonFamily, comparison: FamilyComparison) -> float | None:
     """The evidence for the better side a question's undecided primary needs to be proven, on the scale its evidence is
     printed on: the figure at which the bet's tilted capital (staked :data:`DECLARED_DIRECTION_SHARE` toward the better
@@ -664,7 +662,8 @@ def _evidence_sentences(
     strong evidence is never left to read as an answer to the question. A question's undecided primary says, after its
     evidence for the better side, what proving it needs (``bar``, :func:`_proof_bar`; :func:`proof_bar_words`); on a
     yes/no reading the direction bet decides, after the side its estimate leans to, since that bet decides either side at
-    one bar. ``together`` is how many times over each grade's step is (:func:`_read_together`)."""
+    one bar. ``together`` is how many times over each grade's step is
+    (:func:`~threetears.evals.analysis.bundle.comparisons.tested_together`)."""
     better, worse = comparison.evidence_better, comparison.evidence_worse
     if better is None or worse is None:
         return []
@@ -1249,9 +1248,11 @@ def contrast_verdicts(
 def _strong_evidence_worse(family: ComparisonFamily, comparison: FamilyComparison) -> bool:
     """Whether an undecided contrast is advised against on strong evidence: its advice is to keep the control, and its
     evidence that the arm is worse is what the page calls strong (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`,
-    as many times over as :func:`_read_together` says), so a gate on this fails a build exactly where the print calls it so.
+    as many times over as :func:`~threetears.evals.analysis.bundle.comparisons.tested_together` says). A gate on this fails a
+    build only where the print calls it so, not everywhere it does: a yes/no reading's own verdict calls such a drop, and a
+    reading no advice is on, as the second score a first line turns to when the first ties, can print "strong" and pass.
     Evidence reaches a figure by chance at most one time in it, so over every arm together that is a build whose arms are all
-    the control at most one time in ten. A reading no advice is on is never one."""
+    the control at most one time in ten."""
     if comparison.basis == "direction" or comparison.held_back is not None:
         # Its verdict already calls the drop this was added to catch, at evidence that luck alone seldom reaches; and one
         # that can claim nothing fails no build on what it would have claimed.
@@ -1260,7 +1261,7 @@ def _strong_evidence_worse(family: ComparisonFamily, comparison: FamilyCompariso
         comparison.verdict == "not_separated"
         and comparison.advice == "keep"
         and comparison.evidence_worse is not None
-        and comparison.evidence_worse >= EVIDENCE_STEPS[1] * _read_together(family, comparison)
+        and comparison.evidence_worse >= EVIDENCE_STEPS[1] * tested_together(family, comparison)
     )
 
 
@@ -1313,12 +1314,14 @@ def _verdict_cell(
     return UNDECIDED_NO_LUCK + added if verdict.outcome == "not_separated" else verdict.words
 
 
-def _called_cell(verdict: Verdict, comparison: FamilyComparison) -> str:
+def _called_cell(verdict: Verdict, comparison: FamilyComparison, *, instead: str | None = None) -> str:
     """What a contrast is called, both facts where it is shown worse and within the margin, and why where it is called
-    nothing."""
+    nothing: for a lead beside the reading its question is decided on, that it is one, and that reading (``instead``), as the
+    contrasts table says it."""
     shown_worse = verdict.outcome == "equivalent" and verdict.shown_worse
     called = SHOWN_WORSE_WITHIN.capitalize() if shown_worse else CALLED_WORDS.get(verdict.outcome, verdict.outcome)
-    why = written_reason(comparison.not_separated_reason)
+    lead = instead is not None and verdict.outcome == "not_separated"
+    why = f"{LEAD}; {instead}" if lead else written_reason(comparison.not_separated_reason)
     return f"{called}: {why}" if why else called
 
 
@@ -1628,7 +1631,13 @@ def _contrast_table_rows(
                     ),
                     "p_adjusted": _fixed_cell(forms.p(comparison.p_adjusted)),
                     "interval": shown[-1]["interval"],
-                    "called": TableCell(value=_called_cell(verdict, comparison)),
+                    "called": TableCell(
+                        value=_called_cell(
+                            verdict,
+                            comparison,
+                            instead=decided_instead(bundle) if _beside_its_primary(family, comparison) else None,
+                        )
+                    ),
                 }
             )
     if lucky:

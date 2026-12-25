@@ -248,6 +248,21 @@ def test_a_change_charts_rows_say_their_luck_and_none_is_picked_out(kind: str) -
         assert row.strong is None and getattr(row, "muted", None) is None, "bold would pick out the largest gap"
 
 
+def test_a_change_too_few_cases_apart_to_tell_counts_them_in_two_short_lines_at_the_row_s_end() -> None:
+    """A row's end holds two lines, and the whole reason ran the first past the chart's card on a narrow page. It counts the
+    cases and gives the luck; the values table says the reason whole."""
+    held = _held({(_OTHER, _CHARACTER): 0.6}, baseline_n_cases=20, apart_on=2, needs_cases=6)
+    drawn = _drawn(held, "forest", source="contrasts", measures=[_CHARACTER])
+    note = _rows(drawn)[_OTHER].note
+    assert note.endswith(", only 2 of 20 cases differed (luck 60%)"), note
+    assert isinstance(drawn.chart, ChartBlock)
+    printed = re.findall(r"<tspan[^>]*>([^<]*)</tspan>", chart_drawing(drawn.chart) or "")
+    counted = [line for line in printed if "only 2 of" in line or "differed" in line]
+    # The longest of today's two lines at a row's end, on the narrowest page that draws them, holds 28 letters.
+    assert counted and max(map(len, counted)) <= 28, counted
+    assert "only 2 of 20 cases differed, too few to tell" in [row[-1] for row in drawn.chart.values_table()[1]]
+
+
 @pytest.mark.parametrize("kind", ["forest", "diverging_bars", "dot_interval"])
 def test_a_change_charts_values_table_prints_luck_and_verdict_in_columns_of_their_own(kind: str) -> None:
     drawn = _drawn(_held(_LUCKS), kind, source="contrasts", measures=[_CHARACTER])

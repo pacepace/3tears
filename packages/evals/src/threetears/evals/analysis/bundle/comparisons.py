@@ -2233,10 +2233,30 @@ def _reached(one: _Tested) -> float:
     return max(1.0, min((most for most in held if most is not None), default=1.0))
 
 
+def tested_together(family: ComparisonFamily, comparison: FamilyComparison) -> int:
+    """How many times over a quick comparison's evidence has to reach a step before it counts as that step: the one count its
+    word (:func:`~threetears.evals.analysis.style.evidence_grade`), its advice and a gate on strong evidence are read at, so
+    evidence that is enough to switch is never called weak.
+
+    Once for each comparison the family decides together: the arms where a question is asked, and with none every reading of
+    every arm. A score's bet that leaned toward no side before its results, since nothing was asked of it by then, stakes half
+    on each and is called on the two together (``FamilyComparison.bet_luck``), so one side's evidence counts at half: twice
+    over. A yes/no reading's bet decides either side on its own.
+
+    :param family: The comparison's family.
+    :param comparison: The comparison.
+    :return: The count, at least 1.
+    """
+    size = max(1, family.family_size)
+    either_side = comparison.basis != "direction" and (family.lean is None or comparison.bet_luck is not None)
+    return 2 * size if either_side else size
+
+
 def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
     """``family`` with its advice read beside its verdicts: on each contrast of the advised reading the bet read
     (:func:`_advice_of`), at the family's ``advice_bar``, the bar the switch's ease of undoing names
-    (:data:`~threetears.evals.analysis.stats.ADVICE_BARS`) times the arms read, so the chance any arm that is not
+    (:data:`~threetears.evals.analysis.stats.ADVICE_BARS`) as many times over as the evidence's word is graded at
+    (:func:`tested_together`; one bar for the family, the highest any of its arms asks), so the chance any arm that is not
     better is advised stays the bar's; where a lowering declared after the results was ignored, the disclosure says so
     (:data:`~threetears.evals.analysis.style.UNDO_LOWERING_IGNORED_SENTENCE`). Every other reading, and a family no bet
     read (an engine campaign's), is left with none."""
@@ -2252,7 +2272,7 @@ def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceR
     }
     if not advised:
         return family
-    bar = ADVICE_BARS[rule.undo] * len(advised)
+    bar = ADVICE_BARS[rule.undo] * max(tested_together(family, one.comparison) for one in advised.values())
     comparisons = []
     for comparison in family.comparisons:
         one = advised.get((comparison.contrast.variant_key, comparison.contrast.apparatus_class_id))
@@ -5052,6 +5072,7 @@ __all__ = [
     "identical_arms_family",
     "identical_arms_readings",
     "described_measures",
+    "tested_together",
     "multiple_comparisons",
     "late_question_said",
     "read_by_bet",

@@ -1298,7 +1298,7 @@ A review drew the pages again and found 21 faults, and the guides' writer four m
 
 Goldens: those of `hot_path_oracle/`, and the held-out writer cases that hold a reworded sentence. The five pages and their evidence were drawn before and after and compared line by line: words moved, and no figure.
 
-**Left.** A campaign that asks no question does not use the number of looks its design plans, so it pays for looks it may never take, which is on the safe side. A page of several versions on several aspects still opens on one paragraph of every reading (issue #1696).
+**Left.** A page of several versions on several aspects still opens on one paragraph of every reading (issue #1696).
 
 **Three sentences after that.** `[DECISION, the coordinator's: three lines left in the engine's words are said plainly, and the tests that quoted them move with them | the words were wrong, not the facts | user can veto]`
 
@@ -1307,6 +1307,30 @@ Goldens: those of `hot_path_oracle/`, and the held-out writer cases that hold a 
 - Why no guardrail was checked: "No version is named the control, so no guardrail was checked, which is not the same as held.", or "The version named the control has no results here, so …".
 
 Moved with them: `test_campaign_provenance.py`, `test_campaign_freeze.py`, `test_eval_contract.py`, `test_one_memo_per_decision.py`, `test_campaign_planned_arms.py` (its check that nothing late is said looks for words both forms share), `test_guardrails.py`, `test_report_doc_facts.py`. No golden, stored case or guide moved.
+
+**Two sentences and a test's helper after the merge with the guides.** With no version named the control, a written report opened on "a rerun has to confirm any difference" beside a pair it shows better; it now says the versions are compared with each other, two at a time. A quick comparison with no question opened its Methods on a campaign's sentence, and now says that every reading decides it. A campaign with no question was thought not to use the looks its design plans: it does. The tests' helper dated its design after the results, and is mended.
+
+### The closing list
+
+What verifying the pages and the statistics left. Nobody reviews after it, so each item below was seen on a drawn page, before and after.
+
+- **A margin's size under a spent plan is one for a new campaign.** The page said "about 72 cases in all", and a simulation showed the margin in 0 of 25 campaigns extended to that, since a look past the plan shows nothing. The size now says "in a new campaign that plans one look" and is counted for that one look; the note under To settle says it of the margin's counts, and a floor's count, which this campaign can still settle, stays "in all".
+- `[DECISION, the coordinator's: a size for a new campaign says that it plans one look, and that it shows the gap four times in five | the count assumes both: 30 cases show the gap in 79% with that plan and in 66% with none | user can veto]`
+- The margin's size is said in fewer words, "at most 10 points worse on tone … if it differs as here", so that it stays one sentence of 28 words.
+- **Luck is explained wherever a figure of it or a word for it stands above the folds**, so on a comparison of numeric scores too, which printed "likely worse" and no line. An arm read in parts, one for each answering model, still has none, since only a fold lays its figures out.
+- `[DECISION, the coordinator's: one count for the word, the gate and the advice | with no question the advice counted the candidates alone, so over two graders it advised a switch at evidence of 5.7, which the page calls weak. Its bar is now 3, or 10 for a switch hard to undo, for each comparison tested together, twice on a score with no question or one set after the results. An advice in time for its question never moves: over 472 readings of the tests' own comparisons every bar and advice was the same | user can veto]` A stored comparison keeps the bar it holds.
+- **An aspect's own page promises no more than its campaign's page can.** Billing declared before the runs promised "at most 1 campaign in 20" on its own page where tone was chosen after its results. The aspect's page cannot see that, so it leaves the sentence off when its campaign has other aspects.
+- **Beside a gain, a margin is said as what was shown:** "v2 is 40 points higher than production, and shown not to be worse by more than the 10 points you accept."
+- **A chart's row counts the cases that differed and leaves "too few to tell" to the values table**, since the longer reason crossed the card's border at 688 px, and breaking it after "cases" would have made its second line the longer one.
+- **The statistics fold's "Called" column** says a lead as the contrasts table does: "No call: a lead; the question is decided on Passed score".
+- **Left:** the claim `shown.choice.7x1`, which holds at 1.7% with or without the correction and so guards little. Dropping it takes a count again. No claim reads the advice with no question over several graders, so no shard was counted again.
+
+| Test | What moved, and by which decision |
+|---|---|
+| `test_one_figure_behind_the_words.py`, `test_presentation_one_reading.py`, `test_campaign_scorecard.py` | the size for a new campaign, in the first line and under To settle; four times in five in every size. New: a spent plan's margin beside its gap, a floor that is not sent to a new campaign with it, the size counted for one look, a margin beside a gain, an aspect's own page, and the luck line on four pages of numeric scores |
+| `test_advice.py` | the glossary's words for the advice. New: with no question the word and the advice agree, on two checks and on a score, at both bars, asked late too |
+| `test_quick_yes_no_reads.py` | a lead in the statistics fold. With two checks a switch takes 6, so the comparison that waits for its lost trials now holds five wins, where four reached the old bar; what it asserts is the same |
+| `test_luck_on_written_blocks.py` | new: the note of a change that too few cases hold up |
 
 ## Chunk 07, as built
 

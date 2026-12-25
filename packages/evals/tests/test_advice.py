@@ -9,6 +9,7 @@ candidate that is not better is advised at most one time in three, or ten) is ce
 from __future__ import annotations
 
 import asyncio
+import re
 from collections.abc import Mapping, Sequence
 from fractions import Fraction
 from pathlib import Path
@@ -48,8 +49,8 @@ def test_the_bars_are_the_evidence_words_own_steps() -> None:
 
 def test_the_promise_is_said_where_the_advice_is_defined() -> None:
     assert GLOSSARY["advice"] == (
-        "What to do beside the proof: switch while the candidate leads and its evidence reaches 3 per version read, 10 for a "
-        "switch hard to undo; else keep."
+        "Switch while the candidate leads and the evidence for it is at least moderate, or strong for a switch that is hard "
+        "to undo; else keep."
     )
     assert GLOSSARY["advice promise"] == (
         "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
@@ -390,6 +391,67 @@ def test_several_arms_raise_the_bar_by_their_count(undo: Literal["easy", "hard"]
         assert "The evidence that v3 is better is weak (3.0); proving it needs evidence of 60." in result.render()
     alone = asyncio.run(_arms_eval({"v1": _HALF, "v3": _AHEAD_SOME}, "one", question=_QUESTION).run(store=":memory:"))
     assert [(row["contrast"], row["advice"]) for row in alone.contrasts()] == [("v3", "switch")]
+
+
+def _unasked(better: int, *, scored: bool, undo: Literal["easy", "hard"] = "easy", asked_late: bool = False) -> Result:
+    """v2 passes ``better`` of twenty cases more than v1, with no question asked, or one asked after the results: on two
+    yes/no checks, the second of which every version passes, or on one score alone."""
+    cases = [{"id": f"c{at:02d}", "n": at} for at in range(20)]
+
+    def runner(name: str, below: int) -> Any:
+        def run(case: dict[str, Any]) -> str:
+            return "wrong" if case["n"] < below else "right"
+
+        run.__name__ = name
+        return run
+
+    def right(case: Mapping[str, Any], out: Any) -> bool:
+        return bool(out == "right")
+
+    def answered(case: Mapping[str, Any], out: Any) -> bool:
+        return bool(out)
+
+    def mark(case: Mapping[str, Any], out: Any) -> float:
+        return float(out == "right")
+
+    graders = [grader(mark, range=(0.0, 1.0))] if scored else [right, answered]
+    arms = {"v1": runner("v1", better), "v2": runner("v2", 0)}
+
+    async def read() -> Result:
+        first = await Eval(cases, arms, graders, k=1, name="unasked", undo=undo).run(store=":memory:")
+        return await first.against("v1", question=_QUESTION, undo=undo) if asked_late else first
+
+    return asyncio.run(read())
+
+
+@pytest.mark.parametrize("asked_late", [False, True], ids=["no question", "a question asked late"])
+@pytest.mark.parametrize("undo", ["easy", "hard"])
+@pytest.mark.parametrize("better", [4, 5, 6])
+@pytest.mark.parametrize("scored", [False, True], ids=["two checks", "a score"])
+def test_with_no_question_the_word_for_the_evidence_and_the_advice_go_together(
+    scored: bool, better: int, undo: Literal["easy", "hard"], asked_late: bool
+) -> None:
+    """The bar counts what the word counts: every comparison tested together, twice over on a score nothing leaned toward a
+    side before its results. So the page never advises a switch on evidence it calls weak, nor, for one hard to undo, on
+    less than strong, and never keeps the control beside evidence of that word."""
+    said = _unasked(better, scored=scored, undo=undo, asked_late=asked_late).render()
+    word = re.search(r"evidence that v2 is better is (\w+)", said)
+    # A gap that is called holds more than strong evidence, and says so instead.
+    grade = "strong" if "v2 shown better" in said else word and word[1]
+    enough = {"easy": ("moderate", "strong"), "hard": ("strong",)}[undo]
+    assert ("Advice: switch to v2" in said) == (grade in enough), said
+
+
+def test_with_no_question_a_switch_says_the_bar_it_needs_over_every_comparison() -> None:
+    """Two checks over one candidate are two comparisons, so 3 is asked of each: 6 of a switch, whose 5.7 is weak. A score
+    stakes half on each side, so 6 is asked of one alone, and 20 where the switch is hard to undo."""
+    first = _unasked(4, scored=False).render().splitlines()[0]
+    assert first == "unasked: Advice: keep v1. v2 is ahead, but a switch needs evidence of 6 and this is weak (5.7)."
+    hard = _unasked(5, scored=True, undo="hard").render().splitlines()[0]
+    assert hard == (
+        "unasked: Advice: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 20 and this is moderate "
+        "(13)."
+    )
 
 
 def _faded(control: list[int], arm: list[int], name: str, **declared: Any) -> Result:

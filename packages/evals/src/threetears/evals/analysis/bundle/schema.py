@@ -2714,10 +2714,12 @@ class ComparisonFamily(EvalDocumentModel):
         gt=1.0,
         exclude_if=lambda value: value is None,
         description=(
-            "With a `primary` the bet read: the evidence its advice switches at (`stats.ADVICE_BARS`): 3 where the "
-            "switch is easy to undo (the default), 10 where it was declared hard to undo before the results, each "
-            "times the arms read against the control. A switch that was declared hard to undo after the results "
-            "reads the default, and `disclosure` says so. None where no advice is read."
+            "On a quick comparison the bet read: the evidence its advice switches at (`stats.ADVICE_BARS`): 3 where the "
+            "switch is easy to undo (the default), 10 where it was declared hard to undo, each for every comparison the "
+            "family decides together, twice over on a score nothing was asked of before its results "
+            "(`comparisons.tested_together`); an earlier build counted the arms alone. A switch declared easy to undo "
+            "after the results, over an earlier hard one, is ignored, and `disclosure` says so. None where no advice is "
+            "read."
         ),
     )
 

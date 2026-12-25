@@ -2777,7 +2777,7 @@ def advice_path(
     :param sample_a: The control's per-case values, in the order bet on.
     :param sample_b: The arm's, aligned with ``sample_a``, the side whose rising mean the advice switches to.
     :param value_range: The reading's declared inclusive bounds.
-    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, times the arms read).
+    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, once for each comparison read together).
     :param margin: How far below ``a`` the declared question lets ``b`` fall, in the reading's units; 0 for a question
         that asks whether ``b`` does better.
     :return: The advice after each pair (True for switch), in order; None with fewer than two pairs, samples of
@@ -3287,8 +3287,9 @@ EVIDENCE_STEPS = (3.0, 10.0)
 #: The evidence the advice switches at (:func:`advice_path`), by how easy the switch is to undo: the evidence words' own
 #: steps, so the bars never drift from the grades a reader sees. ``easy`` (the default) switches at moderate evidence and
 #: says switch to an arm that is not better at most one time in three, however often it is read; ``hard`` at strong, at
-#: most one time in ten. With several arms read against one control the bar is this times their count, so the chance any
-#: arm that is not better is advised stays the same (the mean of their e-values is an e-value).
+#: most one time in ten. With several comparisons read together the bar is this times their count
+#: (``comparisons.tested_together``), so the chance any arm that is not better is advised stays the same (the mean of their
+#: e-values is an e-value).
 ADVICE_BARS: Mapping[Literal["easy", "hard"], float] = MappingProxyType(
     {"easy": EVIDENCE_STEPS[0], "hard": EVIDENCE_STEPS[1]}
 )

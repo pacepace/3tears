@@ -240,6 +240,11 @@ def build_campaign_report_in_aspect_forms(
     names = AspectNames.of(bundles, campaign=campaign.name or None)
     # Every figure the page states is decided once, by its measure, before any part is laid out.
     forms = PageForms.of_campaign(readings, reports)
+    leading = (
+        _lead_blocks(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms)
+        if lead is None
+        else lead
+    )
     # The first screen is the decision: the question, what the page compares, the lead, then where the campaign's
     # report is where it has one, then what warns, one line per arm, and each report-wide caveat once.
     blocks: list[ReportBlock] = [
@@ -248,11 +253,7 @@ def build_campaign_report_in_aspect_forms(
         # An aspect with a run that did not finish has no verdict to lead with: what stopped it opens the page, before
         # code's lead on the aspects that finished and before a caller's own lead.
         *_stopped_blocks(campaign, readings, reports, names=names),
-        *(
-            _lead_blocks(campaign, readings, reports, names=names, forms=forms, aspect_forms=aspect_forms)
-            if lead is None
-            else lead
-        ),
+        *leading,
         *_unplaced_blocks(campaign, reports, names=names),
         *luck_blocks(
             bundles,
@@ -262,6 +263,8 @@ def build_campaign_report_in_aspect_forms(
             rowed=any(
                 row_luck(row, reports[row.aspect].bundle, readings.control) is not None for row in readings.readings
             ),
+            led=" ".join(block.text for block in leading if isinstance(block, DisclosureBlock)),
+            in_parts={split.aspect for split in readings.answer_splits},
         ),
         *unread_analysis_blocks(unread_analysis_id, unread_report_doc_id, line=unread_line),
         *bar_warnings(readings, names=names),

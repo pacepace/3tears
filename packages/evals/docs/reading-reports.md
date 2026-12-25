@@ -526,7 +526,10 @@ reading, asked or not, fixed before anything runs:
   most you accept.`, `It is worse, but by less than the 25 points you accept.`, or, keeping v1, `v2 could be worse by
   more than the 5 points you accept.` The margin is read on the reading's own scale: 5 points are 0.05 of a pass rate
   and 0.2 of a 1 to 5 score.
-- **With several candidates** each bar is multiplied by their number, and the advice names the best of those it advises.
+- **Tested together, each bar counts every comparison**: one for each candidate where you asked a question, one for each
+  candidate on every reading where you did not. On a score with no question, or one set after the results, it counts
+  them twice. So moderate evidence is enough to switch (strong with `undo="hard"`), and weak evidence never is. With
+  several candidates the advice names the best of those it advises.
 - **The promise.** However often anyone looks, if no candidate is really better (with a margin: if each is worse by more
   than it), the advice says switch at most one time in three, or one in ten for a switch declared hard to undo. Nothing
   bounds how often it keeps a candidate that is better: on eight cases a moderate gain is often kept.
@@ -546,9 +549,10 @@ how strong the evidence is:
   one for each candidate on every reading where you did not. Until then the line says what luck makes of the gap so far,
   that the proof is pending, and what it needs (`v2 ahead of v1, but that could be chance; proof pending.` … `The
   evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate
-  from 3 and strong from 10, each times the same number, and doubled for a score where you asked no question. Once shown
-  it stays shown as cases are added, unless they come to disagree, and the line says when it was: `v2 shown better than
-  v1, decided at 7 cases when the evidence reached 32.`
+  from 3 and strong from 10, for each comparison tested together. On a score with no question, or one set after the
+  results, moderate starts at 6 for each and strong at 20. Once shown it stays shown as cases are added, unless they
+  come to disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence
+  reached 32.`
 - **The interval holds every gap no read so far has ruled out**, at 95% over all of those comparisons. The page calls it
   the likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero
   exactly where the gap was shown.

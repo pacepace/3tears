@@ -32,7 +32,7 @@ found by the marks those carry, never by their words.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Final, Literal
 
 from threetears.evals.analysis.arms import arm_names, short_digest
@@ -51,11 +51,11 @@ from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.aspect.contrasts import RANGE_LEVEL_ANCHOR
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
-from threetears.evals.analysis.promise import promise
+from threetears.evals.analysis.promise import is_whole_campaign, promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.comparison_luck import decided_family
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, luck_explained
-from threetears.evals.analysis.report.luck_words import shown_means
+from threetears.evals.analysis.report.luck_words import says_luck, shown_means
 from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
@@ -164,11 +164,16 @@ def luck_blocks(
     section: Literal["header", "answer"],
     pairs: Mapping[str, Sequence[ChangeLuck]] | None = None,
     rowed: bool = True,
+    led: str = "",
+    whole: bool = True,
+    in_parts: Collection[str] = (),
 ) -> list[ReportBlock]:
     """The line that explains the luck figure and its bands, near the top of the page, then what "shown" promises where a
-    campaign is decided on what it lays out; nothing where the page prints no figure above its folds: no comparison there holds
-    one (one under the case floor states no change), or only a fold lays out those that do, as it does for an arm read per
-    model. A lead says what it is in its own row, so neither line speaks of one.
+    campaign is decided on what it lays out. It stands wherever a comparison that is judged holds a figure, in a row of the
+    page's own table or not (a quick comparison whose graders all give numbers has no such row), and wherever the page's first
+    line speaks of luck (:func:`~threetears.evals.analysis.report.luck_words.says_luck`), over a lead too. Nothing where the
+    page prints none: no comparison there holds one (one under the case floor states no change), only leads do and no row or
+    first line gives theirs, or an arm is read in parts (one per answering model), which only a fold lays out.
 
     :param bundles: The evidence the page reads.
     :param names: What the page calls each aspect.
@@ -176,6 +181,12 @@ def luck_blocks(
     :param pairs: The luck of each pair of versions compared, by aspect, where the campaign names no control
         (:func:`~threetears.evals.analysis.report.campaign.scorecard.pair_lucks`).
     :param rowed: Whether a row of the page's own table prints a figure, a lead's among them.
+    :param led: The page's first line, as printed.
+    :param whole: Whether ``bundles`` are every aspect of the campaign, as its own page's are. An aspect's own page holds one,
+        and says how often the campaign would call anything only where no other aspect could change it
+        (:func:`~threetears.evals.analysis.promise.is_whole_campaign`).
+    :param in_parts: The aspects where an arm is read in parts (``CampaignReadings.answer_splits``), whose other arms have
+        their figures in the page's table.
     :return: The lines, or nothing.
     """
     on = {
@@ -191,7 +202,13 @@ def luck_blocks(
     if paired:
         on = {aspect: list(changes) for aspect, changes in (pairs or {}).items()}
     held = [change for changes in on.values() for change in changes]
-    if not held or not (rowed or paired):
+    judged = any(
+        not change.lead and not change.silent
+        for bundle in bundles
+        if bundle.aspect not in in_parts
+        for change in on[bundle.aspect]
+    )
+    if not held or not (rowed or paired or judged or says_luck(led)):
         return []
     over = next((change.over for change in held if change.over is not None), None)
     decided = [family for bundle in bundles if (family := decided_family(bundle)) is not None]
@@ -199,7 +216,7 @@ def luck_blocks(
         {names(aspect): changes for aspect, changes in on.items()},
         rereads=_read_again(bundles) if paired else any(family.look_alpha is not None for family in decided),
     )
-    means = _shown_said(bundles, pairs=paired) if over is not None else ""
+    means = _shown_said(bundles, pairs=paired, whole=whole) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),
         *([DisclosureBlock(section=section, source="comparisons", text=means, anchor=_SHOWN_ANCHOR)] if means else []),
@@ -212,9 +229,10 @@ def _read_again(bundles: Sequence[AnalysisContextBundle]) -> bool:
     return any(one is None or read_share(one.planned, one.taken) < 1 for one in looks)
 
 
-def _shown_said(bundles: Sequence[AnalysisContextBundle], *, pairs: bool) -> str:
+def _shown_said(bundles: Sequence[AnalysisContextBundle], *, pairs: bool, whole: bool) -> str:
     """What "shown" promises over a campaign's aspects (:func:`~threetears.evals.analysis.report.luck_words.shown_means`);
-    empty where an aspect does not count its cases."""
+    empty where an aspect does not count its cases. Without the campaign's other aspects a rate is left out, though why there
+    is none to give is said whichever aspect it is of."""
     cases = [
         board.depth.cases
         for bundle in bundles
@@ -224,7 +242,8 @@ def _shown_said(bundles: Sequence[AnalysisContextBundle], *, pairs: bool) -> str
     if not cases:
         return ""
     promised = promise(bundles, pairs=pairs)
-    return shown_means(promised.at_most, fewest=min(cases), unknown=promised.unknown, apart=promised.apart)
+    rate = whole or promised.at_most is None or all(map(is_whole_campaign, bundles))
+    return shown_means(promised.at_most, fewest=min(cases), unknown=promised.unknown, apart=promised.apart, rate=rate)
 
 
 def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlock]:
