@@ -82,8 +82,9 @@ LuckBand = Literal["clear", "likely", "chance"]
 _CLEAR: Final = 0.01
 _LIKELY: Final = LUCK_EDGE
 
-#: What a page calls how big a change could be, by the reading luck takes: it holds zero exactly where luck is past
-#: :data:`_LIKELY`, so the picture and the words beside it never disagree. A gate's interval is never called this.
+#: What a page calls how big a change could be, by the reading luck takes: it leaves out zero exactly where luck is 5% or
+#: less, or on a quick comparison's luck of one read :data:`_LIKELY`, so the picture and the figure beside it never
+#: disagree. A gate's interval is never called this.
 LIKELY_RANGE: Final = "likely range"
 
 #: What a gap comes to past :data:`_LIKELY`, whichever way it runs and whatever it is of: never "the same", which nothing

@@ -1129,6 +1129,23 @@ The verify of the tests and wording (T1 to T6, and what was left of N1, N5, N6 a
 | `test_rerun_sizes_deliver.py` | `test_an_even_chance_s_size_under_twenty_cases_takes_no_more_of_them` is gone with the size it pinned (by the 30-case decision). New: none is given on five designs that would have had one, and five sizes that are given deliver 38% to 66%. The first of the five designs a rerun's size is counted on had an even-chance size under 30, so it is refused one (same decision) |
 | `test_invoices_rung.py`, and two printed rows of `ladder.md` that `test_doc_blocks.py` replays | the pass rate over every check reads "a lead" where it read "no clear difference": the question is asked of the whole invoice |
 
+### Four leftovers the guides' writer found
+
+- A margin is said one way wherever the code describes it: the drop below the control you accept, and a version shown within it is no worse than the margin. "Before it is shown worse" stood in eight places, the five named and `analysis/aspects.py`, `analysis/campaigns.py` and
+  `kernel/declaration.py`, and as an error in `quick/result.py`. Two of them also said that with no question asked a drop is never shown worse, which is gone too.
+  The check on retired rules now reads `reference.md` and `surface.md` as well, which amends Chunk 07's decision to leave them out.
+- `[DECISION, the builder's: in a campaign with no control, a pair of arms' pass rates is listed as "corrected", its reason says the campaign is decided on it, and one held back says nothing is claimed of it | the pair was called and tagged beside "a lead, never a finding" | user can veto]`
+  `contrasts_list` gives such pairs first. The stored field `verdict` stays "untested", since no test against a control ran.
+- Four comments and docstrings that described the old rule are corrected, and rung 3b of the ladder says its two sizes are on the safe side for a quick comparison.
+
+| Test | What moved, and on what ground |
+|---|---|
+| `test_no_control_comparisons.py` | new: a deciding pair says so and is listed "corrected", its cost is a lead, and a pair held back claims nothing. The listing's standings gain "corrected" (the decision above) |
+| `test_skill_retired_wording.py` | the scan reads the generated guides too |
+| `test_analyst_report_check.py` | the digest of the served help: the sentence on a margin, diffed against the text served before |
+| `test_held_out_cases.py`'s files `s2` and `toyhost` | built again: the reasons of their pairs, and nothing else, by the decision above |
+| `test_appendix_layout.py` | one phrase of the line over the called table, which the five small fixes reworded and this file was not run for: the old line was untrue of a reading that declares no range |
+
 ## Chunk 07, as built
 
 **The rule is explained once.** `measuring-soundly.md`, "When a gap is shown, and what that promises", says what "shown" means, why to ask few comparisons, what to name before the first run, when a call waits and what the promise does not cover.
@@ -1183,6 +1200,8 @@ The ledger entry says it is not measured.
 - 2026-12-25: what the two verifies left (G1 to G3, V01 to V11) is built on `evals/more-than-luck-margin`. The new tests were run on the source before it and failed there. The 697 files the change reaches and every guard were run once. What failed beyond the same four was
   expectations and goldens the decisions move, each in the table of that round, and one reader missed: the launch estimate's stricter gap was still counted at 95%. The files those touched were then run again with every guard: 19,193 passed, 1 skipped, and only the four stay red. Lint and type check pass.
 - 2026-12-25: five small fixes built ("Five small fixes"). The 284 test files they reach and every guard under `tests/enforcement/`: 25,785 passed, 22 skipped. Lint and type check pass.
+- 2026-12-25: Chunk 07 merged, and four leftovers built ("Four leftovers the guides' writer found"). The files they reach and every guard under `tests/enforcement/`, 26,728 tests: two failed, the held-out files to build again and one phrase the round before had moved.
+  Both are mended and pass. Two tests on the server images failed on one runner and passed on another.
 - 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
   16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 

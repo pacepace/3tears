@@ -252,9 +252,9 @@ class Result:
         leads on the first of these the contrasts tested; empty when the result was built without them.
     :ivar question: The one sentence the comparison answers, as the eval declared it and its campaign asks it; ``None``
         when none was declared, and every reading is a lead.
-    :ivar margin: How far the pass rate may fall below the control before it is shown worse, in the measure's units (a
-        share of 0 to 1), as the eval declared it: a non-inferiority question's. ``None`` declares none: a question
-        with no margin asks whether a candidate does better (a superiority question), read against zero.
+    :ivar margin: The drop below the control the eval accepts in the pass rate, in the measure's units (a share of 0 to
+        1): a version shown within it is no worse than the margin. A non-inferiority question's; ``None`` declares none: a
+        question with no margin asks whether a candidate does better (a superiority question), read against zero.
     :ivar judge: The eval's judge, or ``None``.
     :ivar disclosures: What the run must say about how it was run, beside its readings: a tool recording replayed or
         made, a logged runner's file.
@@ -1256,8 +1256,8 @@ class Result:
 
         The engine tests every arm against one control, so in a factorial the effect of one factor at the control's
         level of the other is in :attr:`report`, and its effect at another level is read here — the prompt's effect on
-        the second model is the contrast against the first prompt on that model. Each campaign Holm-corrects its own
-        contrasts, so the two reports are two families, not one.
+        the second model is the contrast against the first prompt on that model. Each campaign calls its own
+        contrasts together, so the two reports are two families, not one.
 
         A question (or its margin) declared here is asked of runs whose readings already exist, as an exploratory run
         read again once its question sharpens is: never refused, and read as asked, its page saying once that its
@@ -1376,8 +1376,7 @@ def refuse_an_unusable_margin(margin: float | None, question: str | None) -> Non
         )
     if question is None:
         raise ValueError(
-            "margin= is how far a candidate may fall below the control before the question's answer reads it worse, "
-            "and this eval asks no question for it to apply to: pass question= with it, or leave margin out"
+            "margin= is the drop below the control the question accepts, and this eval asks no question for it to apply to: pass question= with it, or leave margin out"
         )
 
 

@@ -27,7 +27,12 @@ from packages.evals.tests.run_facts_support import run_of as control_run_of
 from threetears.evals.analysis.analyst.cited import contrast_key
 from threetears.evals.analysis.analyst.facts import contrasts_list
 from threetears.evals.analysis.analyst.snapshot import analyst_input
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME, evidence_digest
+from threetears.evals.analysis.bundle.schema import (
+    FLOOR_COST_MEASURE,
+    TRIAL_PASS_NAME,
+    VersionsCounted,
+    evidence_digest,
+)
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.doc_page.compare import compare_table
@@ -102,6 +107,38 @@ def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range
     assert cost[DEAR].candidate.change is not None and cost[FIRST].candidate.change is None
 
 
+def test_a_pair_the_choice_is_decided_on_says_so_and_only_the_rest_are_leads() -> None:
+    """A choice is decided on its arms' pass rates, two by two. Such a pair is called, so neither its reason nor its place
+    in the listing may say it is a lead; its cost is one."""
+    held = analyst_input(no_control_bundle(cases=20))
+    passed, cost = _held(DEAR, TRIAL_PASS_NAME, held), _held(DEAR, FLOOR_COST_MEASURE, held)
+    assert passed.luck_over and not passed.lead and cost.lead
+    assert passed.reason == (
+        "The campaign names no control: it is decided on the pass rate of every two arms, and this is one of those."
+    )
+    assert cost.reason == "The campaign names no control and is not decided on this comparison: a lead."
+
+    listing = contrasts_list(held)
+    standings = {(row.measure, row.standing) for row in listing.contrasts if row.arm.value == DEAR}
+    assert {(TRIAL_PASS_NAME, "corrected"), (FLOOR_COST_MEASURE, "exploratory")} <= standings
+    assert (FIELD_COUNT_ERROR, "descriptive") in standings
+
+
+@pytest.mark.parametrize("why", ["unfinished", "late"])
+def test_a_pair_held_back_says_that_nothing_is_claimed_of_it(why: str) -> None:
+    """A version with a run to finish, or one named too late to count: its pair is neither called nor a lead."""
+    bundle = no_control_bundle(cases=20)
+    (aspect,) = bundle.aspects
+    counted = VersionsCounted.model_validate({why: [fixture_variant_key(DEAR)]})
+    waiting = bundle.model_copy(update={"aspects": [aspect.model_copy(update={"versions_counted": counted})]})
+    held = analyst_input(waiting)
+    passed = _held(DEAR, TRIAL_PASS_NAME, held)
+    assert passed.luck_withheld == why and not passed.lead and passed.luck_over is None
+    assert passed.reason == "The campaign names no control, and nothing is claimed of this comparison."
+    (row,) = [one for one in contrasts_list(held, arm_filter=DEAR).contrasts if one.measure == TRIAL_PASS_NAME]
+    assert row.standing == "corrected"
+
+
 def test_the_comparisons_are_the_analyst_s_alone() -> None:
     bare = report_input(no_control_bundle())
     assert bare.every_contrast == [] and bare.caveats.stopped == []
@@ -145,7 +182,7 @@ def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> Non
 
 def test_the_listing_names_the_arm_each_is_read_against() -> None:
     listing = contrasts_list(analyst_input(no_control_bundle()), arm_filter=DEAR)
-    assert listing.contrasts and {row.standing for row in listing.contrasts} == {"exploratory", "descriptive"}
+    assert {row.standing for row in listing.contrasts} == {"corrected", "exploratory", "descriptive"}
     assert {row.against.value for row in listing.contrasts if row.against is not None} == {FIRST}
     assert all(row.against is not None and row.figures for row in listing.contrasts)
 

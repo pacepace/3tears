@@ -592,7 +592,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: none. Diffed against the text served before: that action's detail alone.
 #: It moved again when a campaign came to be decided on what it named (owner ruling, 2026-12-24). Diffed against the text
 #: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
-_EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199"
+#: Moved again when a margin came to be said as the drop you accept. Diffed against the text served before: the sentence on
+#: what a margin is, in ``campaign_create``'s detail and in its and ``campaign_update``'s ``aspects``.
+_EVALS_BYTES = "62069baf49db61bd0607c3a05e96fe94ddac4e53f9a118a6b1bdfd5c512f8fa1"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).

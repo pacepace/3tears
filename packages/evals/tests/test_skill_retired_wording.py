@@ -19,8 +19,9 @@ Every rung-5 writer recording is keyed by its digest (and the lead-first arm's, 
 changed there leaves all 14 reports unreplayable until they are recorded again at a model's price.
 
 **The retired rules** (:data:`~packages.evals.tests.retired_wording_support.RETIRED_RULES`) are read over the same skill
-files and over every guide written by hand: the package's (``docs/``), its README and its examples', and the report kit's.
-The generated ones (:data:`GENERATED`) repeat the code's own descriptions, so a retired rule there is the code's to mend.
+files and over every guide: the package's (``docs/``), its README and its examples', and the report kit's.
+The generated ones, ``reference.md`` and ``surface.md``, repeat the code's own descriptions, so a retired rule found there
+is mended in the code.
 A guide names a retired rule nowhere, the design rationale included: it says what was rejected once and why it is chosen
 now, in words that state the rule as it is.
 
@@ -59,9 +60,6 @@ AVOIDED: Final = '"cannot tell apart", "not separated" or "separated from zero"'
 NAMING_FILES: Final = ("editor.md", "writing.md")
 
 
-#: The guides a generator writes from the code's docstrings and descriptions.
-GENERATED: Final = frozenset({"reference.md", "surface.md"})
-
 #: The report kit's guides, which a host building a page reads.
 KIT: Final = PACKAGE.parents[1] / "docs" / "eval-report-kit"
 
@@ -92,9 +90,9 @@ def _skill_files() -> Iterator[Path]:
 
 
 def _guides() -> Iterator[Path]:
-    """Every guide written by hand that says how a comparison is read."""
+    """Every guide that says how a comparison is read, those a generator writes included."""
     yield PACKAGE / "README.md"
-    yield from (path for path in (PACKAGE / "docs").glob("*.md") if path.name not in GENERATED)
+    yield from (PACKAGE / "docs").glob("*.md")
     yield from (path for path in (PACKAGE / "examples").rglob("README.md") if FROZEN not in path.parents)
     yield from (KIT / name for name in ("README.md", "GENERATOR.md", "ANALYST.md", "kit/API.md"))
 
@@ -135,10 +133,10 @@ def test_each_retired_rule_is_found_as_it_was_once_said_and_across_a_line_end() 
     ]
 
 
-def test_the_scan_reads_every_guide_written_by_hand() -> None:
+def test_the_scan_reads_every_guide_and_those_generated_from_the_code() -> None:
     files = {path.relative_to(PACKAGE.parents[1]).as_posix() for path in _guides()}
-    assert {"packages/evals/docs/measuring-soundly.md", "docs/eval-report-kit/GENERATOR.md"} <= files
-    assert all((PACKAGE / "docs" / name).is_file() for name in GENERATED), "a generated guide moved"
+    read = {f"packages/evals/docs/{name}.md" for name in ("measuring-soundly", "reference", "surface")}
+    assert read | {"docs/eval-report-kit/GENERATOR.md"} <= files
     assert all((PACKAGE.parents[1] / path).is_file() for path in files), "a guide the scan names is gone"
 
 

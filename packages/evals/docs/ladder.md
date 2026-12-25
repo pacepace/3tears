@@ -337,7 +337,8 @@ margin: Whole invoice score: low behind high, proof pending. Over 30 paired case
 
 **The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
 leave room for low effort to be 14 points worse. The second row is the page's **To settle** table: about 178 invoices if
-the two really are alike, 293 if they differ as much as this run saw, and either costs cents to run.
+the two really are alike, 293 if they differ as much as this run saw. Both are on the safe side for a quick comparison,
+and either costs cents to run.
 
 Before you write 150 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
 margin allows 50 more of those 1,000 to need a person. At these prices no case count makes that a good trade, and you

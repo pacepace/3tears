@@ -98,6 +98,8 @@ packages (bumped in lock-step).
   still be luck." The advice takes evidence of 3, a call 20. On a question with a margin the advice rests on the margin.
 - **A quick row whose luck is up to always prints no figure for it.** The figure is a ceiling, and "no clear difference (luck
   100%)" read as an estimate that luck did it. The words stand alone, and the luck column holds a dash.
+- **A campaign with no control says which pairs decide it.** Two arms' pass rates were called while the reason beside them said
+  "a lead, never a finding". `contrasts_list` lists such a pair as `corrected`, and only the other comparisons as leads.
 - **A pass rate a quick question is not asked of is a lead,** a number and no word, as a campaign's is. The page said "clearly
   worse" of it beside "it is not called better or worse". It is one where the question is asked of a check and a pass takes
   more than that check, or some trials got no answer.

@@ -988,7 +988,7 @@ class UnknownTrials(_Part):
 
 class Contrast(_Part):
     """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
-    campaign with no control, against the arm it names, and untested."""
+    campaign with no control, against the arm it names, its verdict untested and its luck what says how it is read."""
 
     arm: str = Field(description="The arm's id.")
     control: str | None = Field(
@@ -2159,8 +2159,9 @@ class ReportInput(_Part):
         exclude_if=lambda value: not value,
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
         "least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no "
-        "control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms "
-        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension.",
+        "control, each arm against the reference arm; with no reference either, every pair of up to eight arms "
+        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension. Such a "
+        "campaign is decided on those pass rates, and the rest are leads (`lead`).",
     )
     descriptive: list[Contrast] = Field(
         default_factory=list,

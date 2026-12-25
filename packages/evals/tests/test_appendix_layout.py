@@ -207,7 +207,7 @@ def test_a_comparison_says_its_luck_and_what_it_comes_to_and_what_is_called_sits
     assert _headers(called.table) == ["Arm", "Measure", "Interval it is called on", "Adjusted p", "Called"]
     assert called.table is not None
     assert [row["called"].text for row in called.table.rows] == ["Better", "No call"]
-    assert "right about all the comparisons at once and at every look" in called.lead[0]
+    assert "ask for more evidence the more comparisons are decided together" in called.lead[0]
     assert called.lead[-1] == "The intervals' confidence is 99.9%."
 
 
