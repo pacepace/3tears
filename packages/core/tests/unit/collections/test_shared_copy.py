@@ -5,6 +5,7 @@ no Python object a row."""
 
 from __future__ import annotations
 
+import ast
 import asyncio
 import math
 import os
@@ -12,7 +13,7 @@ import sys
 import threading
 import tracemalloc
 from concurrent.futures.process import BrokenProcessPool
-from collections.abc import AsyncIterator, Callable, Iterable, Sequence
+from collections.abc import AsyncIterator, Callable, Iterable, Mapping, Sequence
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -26,9 +27,11 @@ from prometheus_client import REGISTRY
 
 from packages.core.tests.copy_workers_support import as_the_pool
 from packages.core.tests.unit.collections import copy_hooks
+from packages.core.tests.unit.collections.loop_reads import VERSION_READERS, loop_reads
 from threetears.core import arrow_keys
 from threetears.core.collections.copy_key_work import epoch_plan_job, ipc_bytes, merged_answer, merged_job
 from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
+from threetears.core.collections.keyed_parts import KeyedRows
 from threetears.core.collections.delta_files import NO_FLOOR, ORDERED_METADATA, TableDelta, write_delta_file
 from threetears.core.collections.shared_copy import (
     COPY_STAMP_COLUMN,
@@ -49,7 +52,7 @@ from threetears.core.collections.shared_copy import (
     record_version_entries,
 )
 from threetears.core.ddl.row_epoch import EPOCH_COLUMN, cleanup_floor, epoch_wall_ms
-from threetears.core.shared_arrow import JobContext, Parts, SharedArrowStore, read_version
+from threetears.core.shared_arrow import JobContext, MappedVersion, Parts, SharedArrowStore, read_version
 
 _STATES = pa.array(["AZ", "GA", "NC", "PA", "VA"], pa.string())
 
@@ -99,29 +102,71 @@ def _rows(count: int, seed: int, *, races: int | None = None) -> pa.Table:
     return rows.take(pa.array(arrow_keys.last_rows(rows, _KEY)))
 
 
-def _version_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.Table:
-    """a table's rows as the current version holds them, every part's together."""
+async def _in_version[T](store: SharedArrowStore, read: Callable[[MappedVersion], T]) -> T:
+    """``read`` of the current version, mapped, on a thread: every read of a version's files in this module's async
+    tests is the test's own work, never the loop's, so each goes through this or another async helper below.
+
+    **Why** (2026-12-17, 2026-12-25): on the loop, the 1,100,000 rows' read held it 0.395 s of loop-thread CPU in one
+    turn on a pool host (the 0.97.0 release's unit gate, host factor 1.00, past the loop-stall guard's 0.25 s), where a
+    warm laptop takes 8.5 ms: the parts' pages faulted in from a cold page cache. A part's pages fault in from a cold
+    cache whatever its row count, so a 5,000-row read past the guard failed a test on a busy pool runner too. The same
+    holds for every whole read of the parts below (:func:`_parts_in_key_order`, :func:`_locator_bound`, :func:`_held`),
+    which the async tests run on a thread."""
     current = store.current
     assert current is not None
-    with read_version(store.root, current.name) as mapped:
+    name = current.name
+
+    def mapped_read() -> T:
+        with read_version(store.root, name) as mapped:
+            return read(mapped)
+
+    return await asyncio.to_thread(mapped_read)
+
+
+async def _version_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.Table:
+    """a table's rows as the current version holds them, every part's together, read on a thread
+    (:func:`_in_version`' why)."""
+
+    def combined(mapped: MappedVersion) -> pa.Table:
         rows = mapped.tables.get(table, schema.empty_table())
         return pa.table({name: rows[name].combine_chunks() for name in schema.names}, schema=schema)
 
+    return await _in_version(store, combined)
 
-async def _copy_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.Table:
-    """:func:`_version_rows` on a thread, for a copy of a million rows: every part's file mapped and its columns
-    combined is the test's own read, never the loop's.
 
-    **Why** (2026-12-17): on the loop, the 1,100,000 rows' read held it 0.395 s of loop-thread CPU in one turn on a
-    pool host (the 0.97.0 release's unit gate, host factor 1.00, past the loop-stall guard's 0.25 s), where a warm
-    laptop takes 8.5 ms: the parts' pages faulted in from a cold page cache. The same holds for every whole read of
-    the parts below (:func:`_parts_in_key_order`, :func:`_locator_bound`)."""
-    return await asyncio.to_thread(_version_rows, store, table, schema)
+async def _parts(store: SharedArrowStore, table: str, version: str | None = None) -> Mapping[str, Path]:
+    """the parts of ``table`` ``version`` (the current one by default) holds, with their files: its manifest read on a
+    thread (:func:`_in_version`' why)."""
+    if version is None:
+        current = store.current
+        assert current is not None
+        version = current.name
+    return await asyncio.to_thread(held_parts, store.root, version, table)
+
+
+async def _part(path: Path) -> pa.Table:
+    """one part's file read whole, on a thread (:func:`_in_version`' why)."""
+    return await asyncio.to_thread(_held, path)
+
+
+async def _keyed(store: SharedArrowStore, rule: PartRule, keys: pa.Table, version: str | None = None) -> KeyedRows:
+    """``keyed_version_rows`` of ``keys`` in ``version`` (the current one by default), on a thread: the version's
+    manifest and the asked keys' parts read there (:func:`_in_version`' why)."""
+    if version is None:
+        current = store.current
+        assert current is not None
+        version = current.name
+    return await asyncio.to_thread(keyed_version_rows, store.root, version, rule, keys)
+
+
+async def _publish(store: SharedArrowStore, version: str, tables: Mapping[str, Parts], *, base: str) -> None:
+    """``store.publish`` on a thread: its parts written whole and the version before's linked, never on the loop."""
+    await asyncio.to_thread(store.publish, version, tables, base=base)
 
 
 def _parts_in_key_order(store: SharedArrowStore, table: str, key: Sequence[str], *, sorted_too: bool = False) -> None:
     """each part of ``table`` the current version holds says it is in ``key`` order (and, ``sorted_too``, is): every
-    part read whole, so the async tests run it on a thread (:func:`_copy_rows`' why)."""
+    part read whole, so the async tests run it on a thread (:func:`_in_version`' why)."""
     current = store.current
     assert current is not None
     for path in held_parts(store.root, current.name, table).values():
@@ -141,11 +186,17 @@ def _sorted(rows: pa.Table, key: Sequence[str]) -> pa.Table:
     return rows.sort_by([(column, "ascending") for column in key]).combine_chunks()
 
 
-def _files(store: SharedArrowStore, table: str) -> dict[str, tuple[Path, int]]:
-    """each part of ``table`` the current version holds: its file and the file's inode."""
+async def _files(store: SharedArrowStore, table: str) -> dict[str, tuple[Path, int]]:
+    """each part of ``table`` the current version holds: its file and the file's inode, the manifest read and each
+    file stated on a thread (:func:`_in_version`' why)."""
     current = store.current
     assert current is not None
-    return {part: (path, os.stat(path).st_ino) for part, path in held_parts(store.root, current.name, table).items()}
+    name = current.name
+
+    def stated() -> dict[str, tuple[Path, int]]:
+        return {part: (path, os.stat(path).st_ino) for part, path in held_parts(store.root, name, table).items()}
+
+    return await asyncio.to_thread(stated)
 
 
 @pytest.fixture
@@ -212,8 +263,7 @@ class TestTheApplyRunsInTheWorker:
         applied = await by_state.apply([ChangePage(ROWS, "results", _rows(100, 1))], mark=41)
         current = store.current
         assert current is not None and current.name == applied.version
-        with read_version(store.root, current.name) as mapped:
-            assert mapped.tables[MARK_TABLE]["mark"].to_pylist() == [41]
+        assert await _in_version(store, lambda mapped: mapped.tables[MARK_TABLE]["mark"].to_pylist()) == [41]
 
 
 class TestAChangeRewritesOnlyItsParts:
@@ -221,15 +271,15 @@ class TestAChangeRewritesOnlyItsParts:
         self, by_state: SharedCopyBackend, store: SharedArrowStore
     ) -> None:
         await by_state.apply([ChangePage(ROWS, "results", _rows(5_000, 1))])
-        before = _files(store, "results")
+        before = await _files(store, "results")
         assert sorted(before) == _STATES.to_pylist()
-        held = _version_rows(store, "results", SCHEMA)
+        held = await _version_rows(store, "results", SCHEMA)
         va = held.filter(pc.equal(held["state"], "VA"))
         changed = va.slice(0, 3).set_column(3, "votes", pa.array([7, 8, 9], pa.int64()))
         applied = await by_state.apply(
             [ChangePage(ROWS, "results", changed), ChangePage(KEYS, "results", va.slice(3, 2).select(_KEY))]
         )
-        after = _files(store, "results")
+        after = await _files(store, "results")
         assert applied.parts == {"results": {"VA": True}}
         for state in ("AZ", "GA", "NC", "PA"):
             assert after[state] == before[state]
@@ -240,11 +290,11 @@ class TestAChangeRewritesOnlyItsParts:
     ) -> None:
         rows = _rows(1_000, 1)
         await by_state.apply([ChangePage(ROWS, "results", rows)])
-        before = _files(store, "results")
+        before = await _files(store, "results")
         az = rows.filter(pc.equal(rows["state"], "AZ")).select(_KEY)
         applied = await by_state.apply([ChangePage(KEYS, "results", az)])
         assert applied.parts == {"results": {"AZ": False}}
-        after = _files(store, "results")
+        after = await _files(store, "results")
         assert sorted(after) == ["GA", "NC", "PA", "VA"]
         assert all(after[state] == before[state] for state in after)
 
@@ -270,33 +320,33 @@ class TestAScopeLetGoWhole:
         rows = _rows(3_000, 1)
         three = rows.filter(pc.is_in(rows["state"], value_set=pa.array(["AZ", "GA", "NC"], pa.string())))
         await by_state.apply([ChangePage(ROWS, "results", three)])
-        before = _files(store, "results")
+        before = await _files(store, "results")
         assert sorted(before) == ["AZ", "GA", "NC"]
-        kept_bytes = {state: before[state][0].read_bytes() for state in ("AZ", "NC")}
+        kept_bytes = {state: await asyncio.to_thread(before[state][0].read_bytes) for state in ("AZ", "NC")}
         applied = await by_state.publish_reload(_scopes_let_go(by_state, "results", "state", ["GA"]))
         assert applied.parts == {"results": {"GA": False}}
         assert (applied.rows, applied.written_bytes) == (0, 0)
-        after = _files(store, "results")
+        after = await _files(store, "results")
         assert sorted(after) == ["AZ", "NC"]
         for state in ("AZ", "NC"):
             assert after[state][1] == before[state][1]
-            assert after[state][0].read_bytes() == kept_bytes[state]
-        held = _version_rows(store, "results", SCHEMA)
+            assert await asyncio.to_thread(after[state][0].read_bytes) == kept_bytes[state]
+        held = await _version_rows(store, "results", SCHEMA)
         assert pc.sum(pc.equal(held["state"], "GA")).as_py() in (None, 0)
         assert held.num_rows == pc.sum(pc.is_in(three["state"], value_set=pa.array(["AZ", "NC"]))).as_py()
         current = store.current
         assert current is not None
         gone = three.filter(pc.equal(three["state"], "GA")).select(list(BY_STATE.key))
-        assert keyed_version_rows(store.root, current.name, BY_STATE, gone).rows.num_rows == 0
+        assert (await _keyed(store, BY_STATE, gone, current.name)).rows.num_rows == 0
 
     async def test_a_scope_not_held_lets_nothing_go(self, by_state: SharedCopyBackend, store: SharedArrowStore) -> None:
         """Flips if letting go a scope the version does not hold drops, rewrites or re-links any part."""
         await by_state.apply([ChangePage(ROWS, "results", _rows(1_000, 1))])
-        before = _files(store, "results")
+        before = await _files(store, "results")
         applied = await by_state.publish_reload(_scopes_let_go(by_state, "results", "state", ["WY"]))
         assert applied.parts == {}
         assert (applied.rows, applied.written_bytes) == (0, 0)
-        assert _files(store, "results") == before
+        assert await _files(store, "results") == before
 
     async def test_a_small_tables_change_rewrites_its_own_states_rows_and_locator_alone(
         self, store: SharedArrowStore
@@ -310,23 +360,23 @@ class TestAScopeLetGoWhole:
             rows = _rows(400, 3, races=40)
             await backend.apply([ChangePage(ROWS, "results", rows)])
             tables = ("results", f"{_LOCATED}results")
-            before = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            before = {(table, part): held for table in tables for part, held in (await _files(store, table)).items()}
             assert (
-                sorted(_files(store, "results"))
-                == sorted(_files(store, f"{_LOCATED}results"))
+                sorted(await _files(store, "results"))
+                == sorted(await _files(store, f"{_LOCATED}results"))
                 == sorted(set(rows["state"].to_pylist()))
             )
             ga = rows.filter(pc.equal(rows["state"], "GA"))
             moved = ga.set_column(3, "votes", pc.add(ga["votes"], 1))
             applied = await backend.apply([ChangePage(ROWS, "results", moved)])
             assert applied.parts["results"] == {"GA": True}
-            after = {(table, part): held for table in tables for part, held in _files(store, table).items()}
+            after = {(table, part): held for table in tables for part, held in (await _files(store, table)).items()}
             assert after.keys() == before.keys()
             rewritten = {key for key, (_, inode) in after.items() if inode != before[key][1]}
             assert ("results", "GA") in rewritten
             # the locator's GA part at most (its races placed again where they were), never another state's file
             assert rewritten <= {("results", "GA"), (f"{_LOCATED}results", "GA")}, sorted(rewritten)
-            counted = pa.ipc.open_file(pa.memory_map(str(after[("results", "GA")][0]))).read_all()
+            counted = await _part(after[("results", "GA")][0])
             assert counted.num_rows == ga.num_rows
         finally:
             await backend.close()
@@ -371,7 +421,7 @@ class TestTheVersionEqualsDuckDB:
             held = _rows(3_000, 1, races=400)
             for step in range(8):
                 fresh = _rows(400, 100 + step, races=400)
-                current = _version_rows(store, "results", SCHEMA) if step else held
+                current = await _version_rows(store, "results", SCHEMA) if step else held
                 some = current.take(pa.array(rng.choice(current.num_rows, 200, replace=False)))
                 again = some.slice(0, 100).set_column(3, "votes", pa.array(rng.integers(0, 9, 100), pa.int64()))
                 # a page naming a key twice keeps its last row; a key deleted, then written again, is back
@@ -389,16 +439,16 @@ class TestTheVersionEqualsDuckDB:
                 await backend.apply(pages, whole={"results"} if whole else ())
                 _duckdb_apply(db, "results", rule.key, pages, whole)
                 expected = _sorted(db.execute("SELECT * FROM results").fetch_arrow_table().cast(SCHEMA), _KEY)
-                assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(expected), f"step {step}"
+                assert _sorted(await _version_rows(store, "results", SCHEMA), _KEY).equals(expected), f"step {step}"
             if rule.locator is not None:
                 current = store.current
                 assert current is not None
                 # the locator is a part a state like its table (a change rewrites its own states' locator alone),
                 # each part holding the races of its state, every race the version holds placed once
-                located = held_parts(store.root, current.name, f"{_LOCATED}results")
-                assert set(held_parts(store.root, current.name, "results")) <= located.keys()
+                located = await _parts(store, f"{_LOCATED}results", current.name)
+                assert set(await _parts(store, "results", current.name)) <= located.keys()
                 for state, path in located.items():
-                    pairs = pa.ipc.open_file(pa.memory_map(str(path))).read_all()
+                    pairs = await _part(path)
                     assert set(pairs["part"].to_pylist()) == {state}
         finally:
             db.close()
@@ -421,7 +471,7 @@ class TestTheVersionEqualsDuckDB:
                 pages = [ChangePage(ROWS, "runs", rows)]
                 await backend.apply(pages)
                 _duckdb_apply(db, "runs", _RUN_KEY, pages, False)
-            before = _files(store, "runs")
+            before = await _files(store, "runs")
             assert len(before) == 24
             merged = await backend.merge()
             assert merged is not None
@@ -433,7 +483,7 @@ class TestTheVersionEqualsDuckDB:
             assert merged.parts == tuple(
                 tier_part("NC", 0, run, run, origin="c", seq=run - 1, ordinal=0) for run in range(1, 11)
             )
-            after = _files(store, "runs")
+            after = await _files(store, "runs")
             assert sorted(set(after) - set(before)) == [merged.into]
             assert all(after[part] == before[part] for part in after if part != merged.into)
             # a key of a merged run that no part holds (NC holds candidates 50-99) lands in the change's arrival
@@ -451,9 +501,9 @@ class TestTheVersionEqualsDuckDB:
             applied = await backend.apply(pages)
             _duckdb_apply(db, "runs", _RUN_KEY, pages, False)
             assert applied.parts == {"runs": {tier_part("NC", 0, 3, 3, origin="c", seq=13, ordinal=0): True}}
-            assert _files(store, "runs")[merged.into] == after[merged.into]
+            assert (await _files(store, "runs"))[merged.into] == after[merged.into]
             expected = _sorted(db.execute("SELECT * FROM runs").fetch_arrow_table().cast(RUN_SCHEMA), _RUN_KEY)
-            assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(expected)
+            assert _sorted(await _version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(expected)
         finally:
             db.close()
             await backend.close()
@@ -465,15 +515,15 @@ class TestShapeAndHooks:
         try:
             rows = _rows(2_000, 1)
             await backend.apply([ChangePage(ROWS, "results", rows)])
-            assert sorted(_files(store, "results")) == [WHOLE_PART]
+            assert sorted(await _files(store, "results")) == [WHOLE_PART]
             backend.use_rules({"results": BY_STATE})
             more = _rows(10, 5)
             applied = await backend.apply([ChangePage(ROWS, "results", more)])
             assert applied.parts["results"][WHOLE_PART] is False
-            assert sorted(_files(store, "results")) == _STATES.to_pylist()
+            assert sorted(await _files(store, "results")) == _STATES.to_pylist()
             both = pa.concat_tables([rows, more])
             expected = _sorted(both.take(pa.array(arrow_keys.last_rows(both, _KEY))), _KEY)
-            assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(expected)
+            assert _sorted(await _version_rows(store, "results", SCHEMA), _KEY).equals(expected)
         finally:
             await backend.close()
 
@@ -491,8 +541,8 @@ class TestShapeAndHooks:
             va = rows.filter(pc.equal(rows["state"], "VA"))
             second = await backend.apply([ChangePage(KEYS, "results", va.slice(0, 10).select(_KEY))])
             assert int(second.version.split("-")[1]) == int(first.version.split("-")[1]) + 1
-            totals = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
-            held = _version_rows(store, "results", SCHEMA)
+            totals = await _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            held = await _version_rows(store, "results", SCHEMA)
             by_state = {
                 state: pc.sum(held.filter(pc.equal(held["state"], state))["votes"]).as_py()
                 for state in _STATES.to_pylist()
@@ -521,13 +571,13 @@ class TestATableKeptAcrossScopes:
             rows = _rows(2_000, 1)
             first = await backend.apply([ChangePage(ROWS, "results", rows)])
             assert first.derived_keys[copy_hooks.TOTALS].column("state").to_pylist() == sorted(_STATES.to_pylist())
-            before = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            before = await _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
             va = rows.filter(pc.equal(rows["state"], "VA"))
             second = await backend.apply([ChangePage(KEYS, "results", va.slice(0, 10).select(_KEY))])
             assert dict(second.derived_keys) == {copy_hooks.TOTALS: second.derived_keys[copy_hooks.TOTALS]}
             assert second.derived_keys[copy_hooks.TOTALS].column("state").to_pylist() == ["VA"]
             assert second.parts[copy_hooks.TOTALS] == {WHOLE_PART: True}
-            after = _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            after = await _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
             unchanged = pc.not_equal(before["state"], "VA")
             assert after.filter(pc.not_equal(after["state"], "VA")).equals(before.filter(unchanged))
             # a change the hooks derive nothing of the table from names none
@@ -549,7 +599,7 @@ class TestATableKeptAcrossScopes:
                 ValueError, match="totals is kept across scopes at most 4 rows; this change leaves it 5"
             ):
                 await bounded.apply([ChangePage(ROWS, "results", _rows(2_000, 1))])
-            assert store.current is None or not _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
+            assert store.current is None or not await _version_rows(store, copy_hooks.TOTALS, copy_hooks.TOTALS_SCHEMA)
         finally:
             await bounded.close()
         whole = await _backend(
@@ -767,7 +817,7 @@ class TestAnInstantInAKey:
                 schema=SNAP_SCHEMA,
             )
             await backend.apply([ChangePage(ROWS, "snaps", rows)])
-            held = _version_rows(store, "snaps", SNAP_SCHEMA)
+            held = await _version_rows(store, "snaps", SNAP_SCHEMA)
             assert sorted(held["source_timestamp"].to_pylist()) == [
                 "2026-11-03T22:00:00.000000+00:00",
                 "2026-11-03T23:59:00.000000+00:00",
@@ -782,7 +832,7 @@ class TestAnInstantInAKey:
             )
             applied = await backend.apply([ChangePage(KEYS, "snaps", keys)])
             assert applied.parts == {"snaps": {"VA": True, "NC": False}}
-            assert _version_rows(store, "snaps", SNAP_SCHEMA)["votes"].to_pylist() == [11]
+            assert (await _version_rows(store, "snaps", SNAP_SCHEMA))["votes"].to_pylist() == [11]
         finally:
             await backend.close()
 
@@ -806,9 +856,9 @@ class TestAWholeChangeLandsInItsFinalTiers:
             await backend.apply([ChangePage(ROWS, "runs", rows)], whole={"runs"})
             # each state's runs as the shared planner cuts them (run_pieces.whole_cut, order C6): filled to a part's
             # cap, a run never split, so VA's 25 small runs are one part and NC's three another, never a part a run
-            assert sorted(_files(store, "runs")) == sorted([tier_part("VA", 0, 1, 25), tier_part("NC", 0, 1, 3)])
+            assert sorted(await _files(store, "runs")) == sorted([tier_part("VA", 0, 1, 25), tier_part("NC", 0, 1, 3)])
             assert await backend.merge() is None
-            assert _sorted(_version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(_sorted(rows, _RUN_KEY))
+            assert _sorted(await _version_rows(store, "runs", RUN_SCHEMA), _RUN_KEY).equals(_sorted(rows, _RUN_KEY))
             # a change after it lands in the part holding its key
             fix = rows.slice(30, 1).set_column(3, "votes", pa.array([-1], pa.int64()))
             applied = await backend.apply([ChangePage(ROWS, "runs", fix)])
@@ -846,7 +896,7 @@ class TestAnyScopeValueNamesAPart:
                 }
             )
             await backend.apply([ChangePage(ROWS, "results", rows)])
-            parts = sorted(_files(store, "results"))
+            parts = sorted(await _files(store, "results"))
             assert parts == sorted(part_name(scope) for scope in _ODD_SCOPES)
             assert sorted(scope for scope in (scope_of_part(part) for part in parts) if scope is not None) == sorted(
                 scope for scope in _ODD_SCOPES if len(scope) < 90
@@ -855,7 +905,7 @@ class TestAnyScopeValueNamesAPart:
             gone = rows.slice(0, 1).select(list(rule.key))
             applied = await backend.apply([ChangePage(KEYS, "results", _as_text(gone))])
             assert applied.parts == {"results": {part_name(_ODD_SCOPES[0]): False}}
-            assert _sorted(_version_rows(store, "results", SCHEMA), _KEY).equals(_sorted(rows.slice(1), _KEY))
+            assert _sorted(await _version_rows(store, "results", SCHEMA), _KEY).equals(_sorted(rows.slice(1), _KEY))
         finally:
             await backend.close()
 
@@ -970,7 +1020,7 @@ class TestAChangeFindsItsLocatorValuesByKey:
             await backend.apply([ChangePage(ROWS, "items", counted_items)], whole={"items"})
             current = store.current
             assert current is not None
-            located = held_parts(store.root, current.name, f"{_LOCATED}items")
+            located = await _parts(store, f"{_LOCATED}items", current.name)
             assert len(located) == _SCOPES
             bound = await asyncio.to_thread(_locator_bound, located.values())
             # three held items written again where they are, one new, one moved to another scope
@@ -987,7 +1037,7 @@ class TestAChangeFindsItsLocatorValuesByKey:
             assert 0 < applied.located <= change.num_rows * bound, (applied.located, change.num_rows * bound)
             # item 12 left P00 for P30, the new item landed in P10: those parts' locator alone
             assert applied.parts[f"{_LOCATED}items"] == {"P00": True, "P10": True, "P30": True}
-            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == count + 1
+            assert (await _version_rows(store, "items", _ITEMS)).num_rows == count + 1
         finally:
             await backend.close()
 
@@ -1004,6 +1054,12 @@ def _content(path: Path) -> tuple[bytes, bool]:
     with pa.ipc.new_stream(sink, rows.schema) as writer:
         writer.write_table(rows)
     return sink.getvalue().to_pybytes(), marked
+
+
+def _contents(files: Mapping[str, Path]) -> dict[str, tuple[bytes, bool]]:
+    """:func:`_content` of each part in ``files``: every part read whole, so the async tests run it on a thread
+    (:func:`_in_version`' why)."""
+    return {part: _content(path) for part, path in files.items()}
 
 
 def _expected(locator: Locator) -> dict[str, bytes]:
@@ -1092,8 +1148,8 @@ class TestTheLocatorPartsWrittenAreTheWholeWritersOwn:
                 after = locator.extended(rule, written)
                 current = store.current
                 assert current is not None
-                files = held_parts(store.root, current.name, f"{_LOCATED}items")
-                contents = {part: _content(path) for part, path in files.items()}
+                files = await _parts(store, f"{_LOCATED}items", current.name)
+                contents = await asyncio.to_thread(_contents, files)
                 assert all(marked for _, marked in contents.values()), step
                 assert {part: body for part, (body, _) in contents.items()} == _expected(after), step
                 assert set(applied.parts.get(f"{_LOCATED}items", {})) == _moved_parts(locator, after), step
@@ -1140,7 +1196,7 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             await backend.apply([ChangePage(ROWS, "items", million_located)], whole={"items"})
             current = store.current
             assert current is not None
-            located = held_parts(store.root, current.name, located_name)
+            located = await _parts(store, located_name, current.name)
             # the parts' whole reads and the unordered part's write on a thread (:func:`_copy_rows`' why)
             unordered = await asyncio.to_thread(lambda: _unordered(_held(located["P20"]), 7))
             bound = await asyncio.to_thread(_locator_bound, located.values())
@@ -1150,7 +1206,7 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
                 {located_name: Parts(Locator().located.schema, {"P20": unordered})},
                 base=current.name,
             )
-            old = held_parts(store.root, "old-1", located_name)["P20"]
+            old = (await _parts(store, located_name, "old-1"))["P20"]
             assert (await asyncio.to_thread(_content, old))[1] is False
             # two held items written again where they are: one in the unordered part, one elsewhere
             same = np.array([20 * per + 3, 5 * per + 9])
@@ -1163,11 +1219,11 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             assert 0 < applied.located <= change.num_rows * bound, (applied.located, change.num_rows * bound)
             after = store.current
             assert after is not None
-            files = held_parts(store.root, after.name, located_name)
+            files = await _parts(store, located_name, after.name)
             assert await asyncio.to_thread(lambda: all(_content(path)[1] for path in files.values()))
             repaired = await asyncio.to_thread(_held, files["P20"])
             assert repaired.replace_schema_metadata(None).equals(_sorted(unordered, ("value",)))
-            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == count
+            assert (await _version_rows(store, "items", _ITEMS)).num_rows == count
             # the next change finds the repaired part in order: nothing left to repair
             again = await backend.apply([ChangePage(ROWS, "items", _items(same[:1], _scope_names(same[:1], per)))])
             assert again.reordered == 0
@@ -1183,9 +1239,9 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
             current = store.current
             assert current is not None
-            held = held_parts(store.root, current.name, "results")
-            unordered = _unordered(_held(held["VA"]), 9)
-            store.publish("old-1", {"results": Parts(SCHEMA, {"VA": unordered})}, base=current.name)
+            held = await _parts(store, "results", current.name)
+            unordered = _unordered(await _part(held["VA"]), 9)
+            await _publish(store, "old-1", {"results": Parts(SCHEMA, {"VA": unordered})}, base=current.name)
             # one held row of VA written again with other votes: replaced in its place
             change = unordered.slice(0, 1).set_column(3, "votes", pa.array([123_456], pa.int64()))
             repaired_before = _reordered_count("apply")
@@ -1195,7 +1251,7 @@ class TestAPartWithoutItsOrderIsRepairedAlone:
             assert applied.parts["results"] == {"VA": True}
             after = store.current
             assert after is not None
-            written = _held(held_parts(store.root, after.name, "results")["VA"])
+            written = await _part((await _parts(store, "results", after.name))["VA"])
             assert arrow_keys.states_key_order(written.schema, _KEY)
             assert written.replace_schema_metadata(None).equals(_sorted(written, _KEY))
             assert 123_456 in written["votes"].to_pylist()
@@ -1246,21 +1302,21 @@ class TestAChangeNeverPublishesAPartUnmarked:
             await backend.apply([ChangePage(ROWS, "results", _rows(4_000, 3))], whole={"results"})
             current = store.current
             assert current is not None
-            held = _held(held_parts(store.root, current.name, "results")["VA"]).replace_schema_metadata(None)
+            held = (await _part((await _parts(store, "results", current.name))["VA"])).replace_schema_metadata(None)
             newer = held.slice(0, 1).set_column(3, "votes", pa.array([999_999], pa.int64()))
             twice = pa.concat_tables([_unordered(held, 9), newer]).combine_chunks()
-            store.publish("old-1", {"results": Parts(SCHEMA, {"VA": twice})}, base=current.name)
+            await _publish(store, "old-1", {"results": Parts(SCHEMA, {"VA": twice})}, base=current.name)
             # a new key of VA: the part is rewritten (not one for one), its held rows kept
             fresh = held.slice(1, 1).set_column(2, "candidate_id", pa.array([(1 << 41) + 1], pa.int64()))
             applied = await backend.apply([ChangePage(ROWS, "results", fresh)])
             after = store.current
             assert after is not None
-            written = _held(held_parts(store.root, after.name, "results")["VA"])
+            written = await _part((await _parts(store, "results", after.name))["VA"])
             assert arrow_keys.states_key_order(written.schema, _KEY)
             assert written.replace_schema_metadata(None).equals(_sorted(written, _KEY))
             assert written.num_rows == held.num_rows + 1
             assert applied.superseded == 1
-            found = keyed_version_rows(store.root, after.name, BY_STATE, held.slice(0, 1).select(list(_KEY)))
+            found = await _keyed(store, BY_STATE, held.slice(0, 1).select(list(_KEY)), after.name)
             assert found.rows["votes"].to_pylist() == [999_999]
         finally:
             await backend.close()
@@ -1367,7 +1423,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             # a token kept or not by the changed rows' own columns: three rows rewritten in place, every column of
             # theirs compared with the held row's
             assert applied.stamped <= change.num_rows * len(_ITEMS), applied.stamped
-            held = await _copy_rows(store, "items", _ITEMS)
+            held = await _version_rows(store, "items", _ITEMS)
             assert held.num_rows == _MILLION + (1 if rule.locator is not None else 2)
             await asyncio.to_thread(_parts_in_key_order, store, "items", rule.key, sorted_too=True)
         finally:
@@ -1402,9 +1458,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             await asyncio.to_thread(_parts_in_key_order, store, "items", rule.key)
             current = store.current
             assert current is not None
-            found = await asyncio.to_thread(
-                keyed_version_rows, store.root, current.name, rule, change.slice(0, 1).select(list(rule.key))
-            )
+            found = await _keyed(store, rule, change.slice(0, 1).select(list(rule.key)), current.name)
             assert found.rows["n"].to_pylist() == change["n"].to_pylist()[:1]
         finally:
             await backend.close()
@@ -1436,12 +1490,10 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert applied.stamped <= change.num_rows * len(schema), applied.stamped
             current = store.current
             assert current is not None
-            kept = await asyncio.to_thread(
-                keyed_version_rows, store.root, current.name, rule, change.slice(0, 1).select(list(rule.key))
-            )
+            kept = await _keyed(store, rule, change.slice(0, 1).select(list(rule.key)), current.name)
             assert kept.rows["n"].to_pylist() == [million_items["n"][7].as_py()]
             assert kept.rows["epoch"].to_pylist() == [20]
-            assert (await _copy_rows(store, "items", schema)).num_rows == _MILLION + (
+            assert (await _version_rows(store, "items", schema)).num_rows == _MILLION + (
                 1 if rule.locator is not None else 2
             )
         finally:
@@ -1474,11 +1526,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 if flagged:
                     current = store.current
                     assert current is not None
-                    found = (
-                        await asyncio.to_thread(
-                            keyed_version_rows, store.root, current.name, _BY_ITEM, moved.select(["item"])
-                        )
-                    ).rows
+                    found = (await _keyed(store, _BY_ITEM, moved.select(["item"]), current.name)).rows
                     places = dict(
                         zip(
                             found["item"].to_pylist(),
@@ -1487,7 +1535,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                         )
                     )
                     assert places == {24: ("P00", 20), 2 * (10 * _PER + 5): ("P40", 25)}, places
-                    assert (await _copy_rows(store, "items", schema)).num_rows == _MILLION
+                    assert (await _version_rows(store, "items", schema)).num_rows == _MILLION
             finally:
                 await backend.close()
         applied, unflagged = runs[True], runs[False]
@@ -1527,7 +1575,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
             assert applied.matched <= matched, (applied.matched, matched)
             # every part grew: no column of one compared
             assert applied.stamped == 0, applied.stamped
-            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == _MILLION + _NEW
+            assert (await _version_rows(store, "items", _ITEMS)).num_rows == _MILLION + _NEW
             for table, key in (("items", rule.key), (f"{_LOCATED}items", ("value",))):
                 await asyncio.to_thread(_parts_in_key_order, store, table, key)
         finally:
@@ -1551,7 +1599,7 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 schema=_ITEMS,
             )
             await backend.apply([ChangePage(ROWS, "items", pa.concat_tables([million_items, small]))], whole={"items"})
-            before = _files(store, "items")
+            before = await _files(store, "items")
             assert len(before) == _SCOPES + 1
             applied = await backend.publish_reload(_scopes_let_go(backend, "items", "scope", ["Q"]))
             assert applied.parts == {"items": {"Q": False}}
@@ -1568,9 +1616,9 @@ class TestAChangeCostsItsOwnRowsAtAMillion:
                 applied.compared,
             )
             assert counted == (0,) * len(counted), counted
-            after = _files(store, "items")
+            after = await _files(store, "items")
             assert after == {part: held for part, held in before.items() if part != "Q"}
-            assert (await _copy_rows(store, "items", _ITEMS)).num_rows == _MILLION
+            assert (await _version_rows(store, "items", _ITEMS)).num_rows == _MILLION
         finally:
             await backend.close()
 
@@ -1608,7 +1656,7 @@ class TestATableKeptAcrossScopesCostsItsPartNotTheCopy:
                 ("P17", str(bucket))
             ]
             assert applied.parts == {"items": {"P17": True}, copy_hooks.COUNTS: {WHOLE_PART: True}}
-            counts = _version_rows(store, copy_hooks.COUNTS, copy_hooks.COUNTS_SCHEMA)
+            counts = await _version_rows(store, copy_hooks.COUNTS, copy_hooks.COUNTS_SCHEMA)
             assert counts.num_rows == 357
         finally:
             await backend.close()
@@ -1670,26 +1718,26 @@ def _by_item(rows: pa.Table) -> dict[tuple[str, int], tuple[int, int | None]]:
     }
 
 
-def _heard(store: SharedArrowStore) -> set[tuple[str, int]]:
-    rows = _version_rows(store, copy_hooks.HEARD, copy_hooks.HEARD_SCHEMA)
+async def _heard(store: SharedArrowStore) -> set[tuple[str, int]]:
+    rows = await _version_rows(store, copy_hooks.HEARD, copy_hooks.HEARD_SCHEMA)
     return set(zip(rows["scope"].to_pylist(), rows["item"].to_pylist(), strict=True))
 
 
-def _touched(store: SharedArrowStore) -> list[str]:
-    return sorted(_version_rows(store, copy_hooks.HEARD_TOUCHED, copy_hooks.HEARD_TOUCHED_SCHEMA)["scope"].to_pylist())
+async def _touched(store: SharedArrowStore) -> list[str]:
+    return sorted(
+        (await _version_rows(store, copy_hooks.HEARD_TOUCHED, copy_hooks.HEARD_TOUCHED_SCHEMA))["scope"].to_pylist()
+    )
 
 
-def _heard_gone(store: SharedArrowStore) -> set[tuple[str, int]]:
-    rows = _version_rows(store, copy_hooks.HEARD_GONE, copy_hooks.HEARD_GONE_SCHEMA)
+async def _heard_gone(store: SharedArrowStore) -> set[tuple[str, int]]:
+    rows = await _version_rows(store, copy_hooks.HEARD_GONE, copy_hooks.HEARD_GONE_SCHEMA)
     return set(zip(rows["scope"].to_pylist(), rows["item"].to_pylist(), strict=True))
 
 
-def _found(store: SharedArrowStore, items: Sequence[int]) -> dict[int, tuple[str, int | None]]:
-    """each item's (scope, epoch) as a keyed read through the located table's locator finds it."""
-    current = store.current
-    assert current is not None
+async def _found(store: SharedArrowStore, items: Sequence[int]) -> dict[int, tuple[str, int | None]]:
+    """each item's (scope, epoch) as a keyed read through the located table's locator finds it, on a thread."""
     keys = pa.table({"item": pa.array(items, pa.int64())})
-    rows = keyed_version_rows(store.root, current.name, _BY_ITEM, keys).rows
+    rows = (await _keyed(store, _BY_ITEM, keys)).rows
     return {
         item: (scope, epoch)
         for item, scope, epoch in zip(
@@ -1732,9 +1780,9 @@ class TestTheCopyKeepsTheNewerRow:
             assert (applied.compared, applied.turned_away) == (5, 1)
             # the rows upserted: the four that landed, and the hooks' four heard rows and one touched scope
             assert applied.rows == 4 + 4 + 1
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
-            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
-            assert _touched(store) == ["P00"]
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert await _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+            assert await _touched(store) == ["P00"]
         finally:
             await backend.close()
 
@@ -1745,8 +1793,8 @@ class TestTheCopyKeepsTheNewerRow:
             await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
             applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)])
             assert (applied.compared, applied.turned_away) == (0, 0)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE)
-            assert _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE)
+            assert await _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
         finally:
             await backend.close()
 
@@ -1757,9 +1805,9 @@ class TestTheCopyKeepsTheNewerRow:
             await backend.apply([ChangePage(ROWS, "items", _held_epoched().drop_columns(["epoch"]))], whole={"items"})
             applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE.drop_columns(["epoch"]))], keep_newer=True)
             assert (applied.compared, applied.turned_away) == (0, 0)
-            rows = _version_rows(store, "items", _ITEMS)
+            rows = await _version_rows(store, "items", _ITEMS)
             assert rows.filter(pc.equal(rows["item"], 1))["n"].to_pylist() == [-1]
-            assert _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
+            assert await _heard(store) == {("P00", item) for item in (1, 2, 3, 8, 4)}
         finally:
             await backend.close()
 
@@ -1771,14 +1819,14 @@ class TestTheCopyKeepsTheNewerRow:
             await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
             current = store.current
             assert current is not None
-            unordered = _unordered(_held(held_parts(store.root, current.name, "items")["P00"]), 3)
-            store.publish("old-1", {"items": Parts(_EPOCHED, {"P00": unordered})}, base=current.name)
+            unordered = _unordered(await _part((await _parts(store, "items", current.name))["P00"]), 3)
+            await _publish(store, "old-1", {"items": Parts(_EPOCHED, {"P00": unordered})}, base=current.name)
             applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)], keep_newer=True)
             # the fallback's join hashes the held part whole (its rows, ``matched``); the splice searches by key
             assert applied.matched == unordered.num_rows, "the change did not take the fallback path"
             assert (applied.compared, applied.turned_away) == (5, 1)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
-            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert await _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
         finally:
             await backend.close()
 
@@ -1792,8 +1840,8 @@ class TestTheCopyKeepsTheNewerRow:
             applied = await backend.apply([ChangePage(ROWS, "items", _CHANGE)], keep_newer=True)
             assert applied.parts["items"].get(WHOLE_PART) is True, applied.parts
             assert (applied.compared, applied.turned_away) == (5, 1)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
-            assert _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _expected_after(_CHANGE, [("P00", 1)])
+            assert await _heard(store) == {("P00", 2), ("P00", 3), ("P00", 8), ("P00", 4)}
         finally:
             await backend.close()
 
@@ -1806,7 +1854,7 @@ class TestTheCopyKeepsTheNewerRow:
         backend = await _heard_backend(store)
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
-            before = _files(store, "items")
+            before = await _files(store, "items")
             change = pa.concat_tables(
                 [
                     _epoched("P00", [1, 2, 50], [-1, -2, -50], [12, 25, 1]),
@@ -1821,11 +1869,11 @@ class TestTheCopyKeepsTheNewerRow:
             assert (applied.compared, applied.turned_away) == (3, 2)
             expected = _expected_after(change, [("P00", 1), ("P01", 101)])
             del expected[("P00", 5)]
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == expected
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == expected
             assert "P01" not in applied.parts["items"], applied.parts
-            assert _files(store, "items")["P01"] == before["P01"]
-            assert _heard(store) == {("P00", 2), ("P00", 50), ("P02", 200)}
-            assert _touched(store) == ["P00", "P02"]
+            assert (await _files(store, "items"))["P01"] == before["P01"]
+            assert await _heard(store) == {("P00", 2), ("P00", 50), ("P02", 200)}
+            assert await _touched(store) == ["P00", "P02"]
         finally:
             await backend.close()
 
@@ -1838,15 +1886,15 @@ class TestTheCopyKeepsTheNewerRow:
         backend = await _heard_backend(store, rule=_BY_ITEM)
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_epoched())], whole={"items"})
-            before, located = _files(store, "items"), _files(store, f"{_LOCATED}items")
+            before, located = await _files(store, "items"), await _files(store, f"{_LOCATED}items")
             moved = _epoched("P01", [3], [-3], [12])
             applied = await backend.apply([ChangePage(ROWS, "items", moved)], keep_newer=True)
             assert (applied.compared, applied.turned_away) == (1, 1)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _by_item(_held_epoched())
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _by_item(_held_epoched())
             assert not applied.parts.get("items") and not applied.parts.get(f"{_LOCATED}items"), applied.parts
-            assert _files(store, "items") == before and _files(store, f"{_LOCATED}items") == located
-            assert _found(store, [3]) == {3: ("P00", 20)}
-            assert (_heard(store), _heard_gone(store), _touched(store)) == (set(), set(), [])
+            assert await _files(store, "items") == before and await _files(store, f"{_LOCATED}items") == located
+            assert await _found(store, [3]) == {3: ("P00", 20)}
+            assert (await _heard(store), await _heard_gone(store), await _touched(store)) == (set(), set(), [])
         finally:
             await backend.close()
 
@@ -1859,9 +1907,13 @@ class TestTheCopyKeepsTheNewerRow:
             moved = _epoched("P01", [3], [-3], [25])
             applied = await backend.apply([ChangePage(ROWS, "items", moved)], keep_newer=True)
             assert (applied.compared, applied.turned_away) == (1, 0)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _moved_after({("P00", 3): moved})
-            assert _found(store, [3]) == {3: ("P01", 25)}
-            assert (_heard(store), _heard_gone(store), _touched(store)) == ({("P01", 3)}, set(), ["P00", "P01"])
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _moved_after({("P00", 3): moved})
+            assert await _found(store, [3]) == {3: ("P01", 25)}
+            assert (await _heard(store), await _heard_gone(store), await _touched(store)) == (
+                {("P01", 3)},
+                set(),
+                ["P00", "P01"],
+            )
         finally:
             await backend.close()
 
@@ -1874,9 +1926,9 @@ class TestTheCopyKeepsTheNewerRow:
             applied = await backend.apply([ChangePage(ROWS, "items", moved)], keep_newer=True)
             assert (applied.compared, applied.turned_away) == (2, 0)
             expected = _moved_after({("P00", 3): moved.slice(0, 1), ("P00", 8): moved.slice(1, 1)})
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == expected
-            assert _found(store, [3, 8]) == {3: ("P01", None), 8: ("P01", 5)}
-            assert _heard(store) == {("P01", 3), ("P01", 8)}
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == expected
+            assert await _found(store, [3, 8]) == {3: ("P01", None), 8: ("P01", 5)}
+            assert await _heard(store) == {("P01", 3), ("P01", 8)}
         finally:
             await backend.close()
 
@@ -1889,9 +1941,9 @@ class TestTheCopyKeepsTheNewerRow:
             moved = _epoched("P01", [3], [-3], [12])
             applied = await backend.apply([ChangePage(ROWS, "items", moved)])
             assert (applied.compared, applied.turned_away) == (0, 0)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == _moved_after({("P00", 3): moved})
-            assert _found(store, [3]) == {3: ("P01", 12)}
-            assert (_heard(store), _touched(store)) == ({("P01", 3)}, ["P00", "P01"])
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == _moved_after({("P00", 3): moved})
+            assert await _found(store, [3]) == {3: ("P01", 12)}
+            assert (await _heard(store), await _touched(store)) == ({("P01", 3)}, ["P00", "P01"])
         finally:
             await backend.close()
 
@@ -1912,8 +1964,8 @@ class TestTheCopyKeepsTheNewerRow:
             assert (applied.compared, applied.turned_away) == (4, 3)
             expected = _moved_after({("P00", 5): into_p01.slice(1, 1)})
             expected[("P02", 50)] = (-50, 1)
-            assert _by_item(_version_rows(store, "items", _EPOCHED)) == expected
-            assert _found(store, [1, 3, 5, 50, 101]) == {
+            assert _by_item(await _version_rows(store, "items", _EPOCHED)) == expected
+            assert await _found(store, [1, 3, 5, 50, 101]) == {
                 1: ("P00", 20),
                 3: ("P00", 20),
                 5: ("P01", 30),
@@ -1922,8 +1974,8 @@ class TestTheCopyKeepsTheNewerRow:
             }
             assert applied.parts["items"] == {"P00": True, "P01": True, "P02": True}, applied.parts
             assert set(applied.parts[f"{_LOCATED}items"]) == {"P00", "P01", "P02"}, applied.parts
-            assert _heard(store) == {("P01", 5), ("P02", 50)}
-            assert (_heard_gone(store), _touched(store)) == (set(), ["P00", "P01", "P02"])
+            assert await _heard(store) == {("P01", 5), ("P02", 50)}
+            assert (await _heard_gone(store), await _touched(store)) == (set(), ["P00", "P01", "P02"])
         finally:
             await backend.close()
 
@@ -1991,7 +2043,7 @@ class TestTheRecordOfRecentDeletes:
             stamps = pa.array([_stamp(_MINUTE, 30), _stamp(_MINUTE, 10), _stamp(_MINUTE, 20)], pa.int64())
             page = backend.record_page("results", entries, stamps, pa.array([False, False, True]))
             await backend.apply([ChangePage(ROWS, record, page)])
-            held = _version_rows(store, record, schema)
+            held = await _version_rows(store, record, schema)
             assert [tuple(row.values()) for row in held.to_pylist()] == [
                 (_MINUTE, 0, "", "", 0, _stamp(_MINUTE, 10), False),
                 (_MINUTE, 1, "VA", "", 0, _stamp(_MINUTE, 20), True),
@@ -2002,10 +2054,10 @@ class TestTheRecordOfRecentDeletes:
             ]
             current = store.current
             assert current is not None
-            (path,) = held_parts(store.root, current.name, record).values()
-            assert arrow_keys.states_key_order(_held(path).schema, rule.key)
+            (path,) = (await _parts(store, record, current.name)).values()
+            assert arrow_keys.states_key_order((await _part(path)).schema, rule.key)
             # a probe at each depth, filled as the page fills, finds that entry alone by key
-            found = keyed_version_rows(store.root, current.name, rule, page.select(list(rule.key)).slice(1, 1))
+            found = await _keyed(store, rule, page.select(list(rule.key)).slice(1, 1), current.name)
             assert found.rows.column(1).to_pylist() == [0]
         finally:
             await backend.close()
@@ -2028,7 +2080,7 @@ class TestTheRecordOfRecentDeletes:
                 for at in range(20)
             ]
             await backend.apply([ChangePage(ROWS, record, page) for page in held])
-            before = _files(store, record)
+            before = await _files(store, record)
             assert sorted(before) == [str(_MINUTE + at) for at in range(20)]
             change = pa.concat_tables(
                 [
@@ -2042,13 +2094,13 @@ class TestTheRecordOfRecentDeletes:
             )
             applied = await backend.apply([ChangePage(ROWS, record, change)])
             assert applied.parts == {record: {str(_MINUTE + 3): True, str(_MINUTE + 11): True}}
-            after = _files(store, record)
+            after = await _files(store, record)
             assert after.keys() == before.keys()
             assert all(after[part] == before[part] for part in after if part not in applied.parts[record])
             width = len(backend.rules[record].key)
             assert 0 < applied.ordered <= 2 * change.num_rows * (_log(1_000) + 4) * width, applied.ordered
             assert applied.matched <= 2 * change.num_rows * (_log(1_000) + 2) * width, applied.matched
-            assert _version_rows(store, record, backend.schemas[record]).num_rows == 20_005
+            assert (await _version_rows(store, record, backend.schemas[record])).num_rows == 20_005
         finally:
             await backend.close()
 
@@ -2091,8 +2143,8 @@ class TestTheApplyWritesTheRecord:
                 stamps = pa.array([_stamp(_MINUTE, 1), _stamp(_MINUTE, 2)], pa.int64())
                 page = backend.record_page("results", entries, stamps, pa.array([False, False]))
                 await backend.apply([ChangePage(ROWS, "results", row), ChangePage(ROWS, record, page)])
-                rows = _version_rows(store, "results", SCHEMA)
-                entries_held = _version_rows(store, record, backend.schemas[record])
+                rows = await _version_rows(store, "results", SCHEMA)
+                entries_held = await _version_rows(store, record, backend.schemas[record])
                 assert rows.column("office_key").to_pylist() == [held]
                 assert sorted(entries_held.column("office_key").to_pylist()) == ["", held]
             finally:
@@ -2122,7 +2174,7 @@ class TestTheApplyWritesTheRecord:
             page = backend.record_page("results", entries, _stamps(_MINUTE, 2), pa.array([False, False]))
             applied = await backend.apply([ChangePage(KEYS, "results", gone), ChangePage(ROWS, record, page)])
             assert applied.parts[record] == {str(_MINUTE): True}
-            heard = _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA).to_pylist()
+            heard = (await _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA)).to_pylist()
             assert heard, "the hooks heard nothing"
             assert not [row for row in heard if row["name"].startswith("__record__")], heard
             assert sorted(row["name"] for row in heard if row["where"] == "touched") == ["VA"]
@@ -2175,8 +2227,7 @@ class TestTheApplyWritesTheRecord:
                 applied = await backend.apply({"table": change, "both": [*change, *record], "record": record}[pages])
                 current = store.current
                 assert current is not None
-                with read_version(store.root, current.name) as mapped:
-                    names = sorted(mapped.tables)
+                names = await _in_version(store, lambda mapped: sorted(mapped.tables))
                 outcomes[name] = (applied, names, backend.records, backend.record_spec("results"))
             finally:
                 await backend.close()
@@ -2215,12 +2266,13 @@ def _one_a_minute(backend: SharedCopyBackend, minutes: Sequence[int]) -> pa.Tabl
     return backend.record_page("results", entries, stamps, pa.array([False] * len(minutes)))
 
 
-def _probe(store: SharedArrowStore, record: str, minute: int) -> int:
-    """the record entries a keyed probe for the key deleted in ``minute`` finds."""
+async def _probe(store: SharedArrowStore, record: str, minute: int) -> int:
+    """the record entries a keyed probe for the key deleted in ``minute`` finds, read on a thread."""
     current = store.current
     assert current is not None
     keys = pa.table({"state": ["VA"], "office_key": [f"k{minute}"], "candidate_id": [str(minute)]})
-    return int(record_version_entries(store.root, current.name, record, keys).rows.num_rows)
+    found = await asyncio.to_thread(record_version_entries, store.root, current.name, record, keys)
+    return int(found.rows.num_rows)
 
 
 class TestTheRecordWindowLetsOldBucketsGo:
@@ -2240,23 +2292,23 @@ class TestTheRecordWindowLetsOldBucketsGo:
             record = backend.record_table("results")
             minutes = [_MINUTE + at for at in range(1, 23)]
             await backend.apply([ChangePage(ROWS, record, _one_a_minute(backend, minutes))])
-            before = _files(store, record)
+            before = await _files(store, record)
             assert sorted(before) == [str(minute) for minute in minutes]
             row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
             floor = _floor_minute(_stamp(_MINUTE + 22, 5))
             assert floor == _MINUTE + 2
             applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", floor)])
             assert applied.parts[record] == {str(_MINUTE + 1): False}
-            after = _files(store, record)
+            after = await _files(store, record)
             assert after == {part: held for part, held in before.items() if part != str(_MINUTE + 1)}
-            assert _version_rows(store, "results", SCHEMA).num_rows == 1
-            assert _probe(store, record, _MINUTE + 1) == 0
-            assert _probe(store, record, _MINUTE + 2) == 1
+            assert (await _version_rows(store, "results", SCHEMA)).num_rows == 1
+            assert await _probe(store, record, _MINUTE + 1) == 0
+            assert await _probe(store, record, _MINUTE + 2) == 1
             floor = _floor_minute(_stamp(_MINUTE + 25, 5))
             applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", floor)])
             assert applied.parts[record] == {str(_MINUTE + at): False for at in (2, 3, 4)}
-            assert sorted(_files(store, record)) == [str(_MINUTE + at) for at in range(5, 23)]
-            assert [_probe(store, record, _MINUTE + at) for at in (4, 5)] == [0, 1]
+            assert sorted(await _files(store, record)) == [str(_MINUTE + at) for at in range(5, 23)]
+            assert [await _probe(store, record, _MINUTE + at) for at in (4, 5)] == [0, 1]
         finally:
             await backend.close()
 
@@ -2267,11 +2319,11 @@ class TestTheRecordWindowLetsOldBucketsGo:
         try:
             record = backend.record_table("results")
             await backend.apply([ChangePage(ROWS, record, _one_a_minute(backend, [_MINUTE - 10_000, _MINUTE]))])
-            before = _files(store, record)
+            before = await _files(store, record)
             row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
             applied = await backend.apply([ChangePage(ROWS, "results", row)])
             assert record not in applied.parts
-            assert _files(store, record) == before
+            assert await _files(store, record) == before
         finally:
             await backend.close()
 
@@ -2307,7 +2359,7 @@ class TestTheRecordWindowLetsOldBucketsGo:
             row = pa.table({"state": ["VA"], "office_key": ["x"], "candidate_id": [1], "votes": [1]}, schema=SCHEMA)
             applied = await backend.apply([ChangePage(ROWS, "results", row), _trim(backend, "results", _MINUTE + 2)])
             assert applied.parts[record] == {str(_MINUTE + 1): False}
-            heard = _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA).to_pylist()
+            heard = (await _version_rows(store, copy_hooks.HEARD_TABLES, copy_hooks.HEARD_TABLES_SCHEMA)).to_pylist()
             assert heard, "the hooks heard nothing"
             assert not [row for row in heard if row["name"].startswith("__record__")], heard
             assert not [row for row in heard if row["where"] == "reloaded"], heard
@@ -2336,7 +2388,7 @@ class TestTheRecordWindowLetsOldBucketsGo:
             stamps = pa.array([_stamp(minute, 1) for minute in minutes], pa.int64())
             page = backend.record_page("items", entries, stamps, pa.array([False] * len(minutes)))
             await backend.apply([ChangePage(ROWS, record, page)])
-            items, kept = _files(store, "items"), _files(store, record)
+            items, kept = await _files(store, "items"), await _files(store, record)
             applied = await backend.apply([_trim(backend, "items", _MINUTE + 6)])
             assert applied.parts == {record: {str(_MINUTE + at): False for at in range(1, 6)}}
             counted = (
@@ -2352,8 +2404,10 @@ class TestTheRecordWindowLetsOldBucketsGo:
                 applied.compared,
             )
             assert counted == (0,) * len(counted), counted
-            assert _files(store, "items") == items
-            assert _files(store, record) == {part: held for part, held in kept.items() if int(part) >= _MINUTE + 6}
+            assert await _files(store, "items") == items
+            assert await _files(store, record) == {
+                part: held for part, held in kept.items() if int(part) >= _MINUTE + 6
+            }
         finally:
             await backend.close()
 
@@ -2389,15 +2443,21 @@ class TestARecordedKeyIsFoundInAnySpelling:
                 assert current is not None
                 keys = pa.table({"state": ["VA", "VA"], "office_key": [asked, "other"], "candidate_id": ["4", "4"]})
                 spelled = {**dict.fromkeys(spec.instants, "timestamptz"), **dict(spec.canonical)}
-                entries = record_version_entries(store.root, current.name, spec.name, keys, spelled=spelled).rows
+                entries = (
+                    await asyncio.to_thread(
+                        record_version_entries, store.root, current.name, spec.name, keys, spelled=spelled
+                    )
+                ).rows
                 assert entries.num_rows == 1, (written, asked)
                 # the floors the copy's merge seeds from those entries: the asked key's upsert a step below the
                 # delete's stamp is turned away and one at it lands (its floor is the stamp); the other key's upsert at
                 # the least int64 lands (no entry floors it)
                 volume = tmp_path / f"volume-{at}"
                 below = {asked: stamp - 1, "other": NO_FLOOR}
-                assert _landed(volume, "below", spec.plain(), entries, below) == {"other"}, (written, asked)
-                assert _landed(volume, "at", spec.plain(), entries, {asked: stamp}) == {asked}, (written, asked)
+                landed_below = await asyncio.to_thread(_landed, volume, "below", spec.plain(), entries, below)
+                assert landed_below == {"other"}, (written, asked)
+                landed_at = await asyncio.to_thread(_landed, volume, "at", spec.plain(), entries, {asked: stamp})
+                assert landed_at == {asked}, (written, asked)
             finally:
                 await backend.close()
 
@@ -2406,7 +2466,8 @@ def _landed(volume: Path, write: str, record: Any, entries: pa.Table, upserts: d
     """one pass of the copy's merge job (``copy_key_work.merged_job``, the worker's) over the keys ``(VA, office_key,
     4)`` of ``upserts``, handed the table's record (plain) and the record's entries read for the keys as the follower
     hands them: the copy holding none of the keys, one file upserting each at its stamp. The office keys whose row
-    lands."""
+    lands. A delta file written and read and the worker's job run in this process, so the async test runs it on a
+    thread (:func:`_in_version`' why)."""
     offices = sorted(upserts)
     keys = pa.table({"state": ["VA"] * len(offices), "office_key": offices, "candidate_id": ["4"] * len(offices)})
     types = {**dict(zip(SCHEMA.names, SCHEMA.types, strict=True)), EPOCH_COLUMN: pa.int64()}
@@ -2445,3 +2506,15 @@ def test_the_copy_stamp_column_is_the_row_epoch_column() -> None:
     """Flips if the copy's public stamp name drifts from the column the copy holds the row epoch in: a consumer that
     leaves ``COPY_STAMP_COLUMN`` out of what readers see would then ship the stamp to them."""
     assert COPY_STAMP_COLUMN == EPOCH_COLUMN
+
+
+#: what reads or writes a copy's files, or runs a worker's file job, in this process: wider than the version readers
+#: every copy test is held to (``loop_reads.VERSION_READERS``), as this module also reads part files whole, publishes
+#: versions of its own and runs a merge job in the test's process
+_FILE_WORK = VERSION_READERS | {"open_file", "memory_map", "read_bytes", "publish", "write_delta_file", "as_the_pool"}
+
+
+def test_no_async_function_here_does_file_work_on_its_loop() -> None:
+    """Flips if an async test or helper of this module reads or writes the copy's files on its loop (:data:`_FILE_WORK`,
+    or a sync helper over one) rather than through :func:`_in_version` and the async helpers beside it."""
+    assert loop_reads(ast.parse(Path(__file__).read_text(encoding="utf-8")), _FILE_WORK) == {}
