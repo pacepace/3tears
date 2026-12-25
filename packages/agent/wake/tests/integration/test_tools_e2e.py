@@ -1100,7 +1100,9 @@ async def test_a_webhook_is_read_in_full_its_changes_are_said_and_its_refusals_a
         assert changed.endswith("Changed: name: pushes -> all pushes; rate limit per minute: 5 -> the default"), changed
         same = await update.ainvoke({"subscription_id": str(sub_id), "name": "all pushes"})
         assert same.startswith("[NO CHANGE] webhook_subscription_update: every value given is the one"), same
-        with pytest.raises(ValidationError, match="rate_limit_per_minute and clear_rate_limit_per_minute were given together"):
+        with pytest.raises(
+            ValidationError, match="rate_limit_per_minute and clear_rate_limit_per_minute were given together"
+        ):
             await update.ainvoke(
                 {"subscription_id": str(sub_id), "rate_limit_per_minute": 3, "clear_rate_limit_per_minute": True}
             )
