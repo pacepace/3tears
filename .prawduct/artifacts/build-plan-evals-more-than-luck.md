@@ -1129,6 +1129,32 @@ The verify of the tests and wording (T1 to T6, and what was left of N1, N5, N6 a
 | `test_rerun_sizes_deliver.py` | `test_an_even_chance_s_size_under_twenty_cases_takes_no_more_of_them` is gone with the size it pinned (by the 30-case decision). New: none is given on five designs that would have had one, and five sizes that are given deliver 38% to 66%. The first of the five designs a rerun's size is counted on had an even-chance size under 30, so it is refused one (same decision) |
 | `test_invoices_rung.py`, and two printed rows of `ladder.md` that `test_doc_blocks.py` replays | the pass rate over every check reads "a lead" where it read "no clear difference": the question is asked of the whole invoice |
 
+## Chunk 07, as built
+
+**The rule is explained once.** `measuring-soundly.md`, "When a gap is shown, and what that promises", says what "shown" means, why to ask few comparisons, what to name before the first run, when a call waits and what the promise does not cover.
+Every other guide links there and says only what its own reader needs: `reading-reports.md` what each word and figure on a page means, `serving.md` what fails a build, `design.md` why. The quick path's section is rewritten around the one running score.
+
+**`design.md`** gains a short section on what a page may call better or worse: the two choices it once rejected (the sign-flip, one family over every candidate) are now the chosen ones, each with why it was turned down and why that no longer decides it.
+
+**The analyst and the editor** are told that on what the campaign is decided on the luck figure is the one its call is made by, that every other difference is a lead, and that a gate, floor or margin keeps its own stricter test. The rubric's seven lines are unchanged.
+The ledger entry says it is not measured.
+
+`[DECISION: a lead may stand on page one | where it bears on the call and passes the test the instructions already had: its luck times the comparisons read on that arm stays under 10%, or it leans one way on every aspect, three or more. It is cited by its numbers and called a lead. The call never rests on one, cost aside, since a cost gap luck cannot explain is often the whole reason to keep what runs today | user can veto]`
+
+`[DECISION: the round-b note's headline says "1214 shows no clear gain in quality and costs 2.6 to 3.9 times as much", where the owner approved "quality is mixed" on 2026-12-23 | corrected over the campaign, none of its three pass rates is under 10% and what leaned each way is a lead, so "mixed" would teach the overclaim the editor sends back. It still gives both sides of the trade | user can veto]`
+
+`[DECISION: the editor is not told to send back a page that lacks the sentence on what "shown" promises | code prints that sentence, and the editor may raise only what the analyst's document can change | user can veto]`
+
+`[DECISION: open-problems.md gains one entry, "What more cases cannot rule out" | it held two of the four limits. A kind of case too rare to be in the set, and something else changing between the runs, were only in this plan's Risks | user can veto]`
+
+**The check** is `test_skill_retired_wording.py`: fourteen retired rules, each by the words its sentence cannot do without (`retired_wording_support.RETIRED_RULES`), looked for in every guide written by hand, the report kit's and every skill file, over line ends. Each is held to find the sentence as it was once said.
+
+`[DECISION: the check leaves out reference.md and surface.md | they repeat the code's own descriptions. Five of those still say a margin is how far a candidate may fall "before it is shown worse", which is false since a drop is read against zero, and are the code's to mend: actions/engine.py, harness/writer_eval.py, ops/analysis.py, quick/contract.py and quick/result.py | user can veto]`
+
+**Tests changed, by the ruling of 2026-12-24:** two of `test_analyst_skill.py`, which held "per comparison and uncorrected", "not the engine's verdict" and a lead "kept off page one", and the round-b headline and tags.
+
+**Not built here:** the words for the bands and the interval heads are with the owner, so the guides describe what is printed today.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -1157,6 +1183,8 @@ The verify of the tests and wording (T1 to T6, and what was left of N1, N5, N6 a
 - 2026-12-25: what the two verifies left (G1 to G3, V01 to V11) is built on `evals/more-than-luck-margin`. The new tests were run on the source before it and failed there. The 697 files the change reaches and every guard were run once. What failed beyond the same four was
   expectations and goldens the decisions move, each in the table of that round, and one reader missed: the launch estimate's stricter gap was still counted at 95%. The files those touched were then run again with every guard: 19,193 passed, 1 skipped, and only the four stay red. Lint and type check pass.
 - 2026-12-25: five small fixes built ("Five small fixes"). The 284 test files they reach and every guard under `tests/enforcement/`: 25,785 passed, 22 skipped. Lint and type check pass.
+- 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
+  16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 
 **Measured,** at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`). The first five rows are counted on finished rows, by the arithmetic the product calls rows with; a stored campaign holds that arithmetic to the product. The last three go through the bundles,
 which are assembled for every campaign a call was possible in:

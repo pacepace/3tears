@@ -187,6 +187,18 @@ called apart, lowest and highest design:
 The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
 column of the scoreboard before leaning on a gap of a few points.
 
+### What more cases cannot rule out (accepted limit)
+
+"Shown better" says the gap is more than luck on the cases tested. Two things can still make it wrong, and more cases cure
+neither:
+
+- **A kind of case too rare to be in the set.** Where one version collapses on such a kind, "better" is false in up to 18%
+  of simulated comparisons read alone, and 7% in a campaign decided on nine. Twenty cases may hold none of a kind rarer
+  than about 1 in 7. Add the rare kinds you fear by hand, as a stratum.
+- **Something else that changed between the runs.** If a version scores 3 points apart from one run to the next, two copies
+  of it are called apart in 8% to 12% of comparisons at 20 cases, and 29% to 44% at 100. Run the control twice: the
+  [A/A check](concepts.md#aa-check) shows what the setup alone moves.
+
 ### Two choices a count of looks does not pay for
 
 A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and

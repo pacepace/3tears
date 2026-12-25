@@ -79,7 +79,8 @@ triage_eval = Eval("emails.jsonl", runner=triage, grader=["category", "urgent", 
   is read as a classifier: a confusion matrix, and each label's precision and recall with an interval counted over
   cases, not repeats. Any other field is a pass rate.
 - **A function is a grader.** `escalates` fails only an email a person must see that the triage left alone. That
-  rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it.
+  rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it. Have it
+  return a fail for an answer it cannot read, never raise: a trial with no grade can hold back the whole comparison.
 - **Reserved keys.** A case's `id` names it, its `stratum` (here `plain` or `lookalike`) splits every reading in the
   report, and its `world` is where its world starts ([rung 4a](#rung-4a-an-agent-graded-on-the-world-it-leaves)). None of the
   three reaches the runner or a grader: they say what the case is, never what the product is asked. If your function
@@ -411,16 +412,16 @@ if __name__ == "__main__":
 `cd examples/3-invoices && python ci.py` exits 4, on the guardrail. Past runs are kept in `.evals/`, so leave it out of
 the repository and the CI cache: a build that starts empty tests the code as it is.
 
-**The lesson: a gate fails on what you decided matters.** By default that is four things: v2 shown worse on the
-question, strong evidence that it is, a guardrail breached, and a guardrail not shown held. A second check's drop is on
-the page and fails nothing, so make it the question or a guardrail if it should.
+**The lesson: a gate fails on what you decided matters.** By default that is v2 shown worse on the question, a guardrail
+breached, and a guardrail not shown held. (A question about a score also fails on strong evidence that v2 is worse.) A
+second check's drop is on the page and fails nothing, so make it the question or a guardrail if it should.
 
 A guardrail you cannot settle yet keeps the build red. Add cases, or say in the code that you accept not knowing:
 
 `raise SystemExit(result.exit_code() == 1 or result.gate(fail_on=["regressed", "strong-evidence-worse", "breached"]).failed)`
 
 A breach still fails that build, and the page still says the guardrail is undecided. To go the other way, and stop a
-version until it is shown better, add `not-separated` to the default four. [Serving](serving.md#gate) has every outcome,
+version until it is shown better, add `not-separated` to the defaults. [Serving](serving.md#gate) has every outcome,
 and gates a comparison stored earlier.
 
 ## Rung 3e: two levers at once

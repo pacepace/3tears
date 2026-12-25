@@ -117,15 +117,14 @@ candidate is measured whole or never begun.
   which cases it never started is chance, but how many is not, and two stopped arms lack different cases. A paired
   contrast reads only the cases both arms ran, so it rests on fewer cases than either arm's count, and on the
   unpaired test below two shared. A cell never started has no result: it is in no lost-trial count, so
-  `differential_exclusions` does not flag it and no floor or campaign reading bounds it. The run's stop line
+  `differential_exclusions` does not flag it, no floor bounds it and it holds no call back. The run's stop line
   (`cells_not_started`) is the only place it is counted.
 - **Setting judging aside lowers the pass rate of what is left.** A trial whose judging the cap set aside is lost
   to the pass rate and pass^k (cause `cost_cap`) unless a check had already failed it: that trial stays failed, since
   no judge could rescue it. The trials set aside therefore leave behind every failure a check decided and none of
   the passes a judge would have confirmed, and the arm's pass rate over its usable trials reads below what all of
-  them would have given. A floor and a campaign reading give the lost trials their best and worst outcomes, so
-  they stay honest and read `undecided` more often; a bar, the frontier's pass^k and an aspect page's contrasts do
-  not. A re-judge (`result_regrade` with `apply`) removes the bias, since it scores the set-aside trials.
+  them would have given. A floor gives the lost trials their best and worst outcomes, and a gap they could close is
+  not called; a bar and the frontier's pass^k read only what is left. A re-judge (`result_regrade` with `apply`) removes the bias, since it scores the set-aside trials.
 
 Give every arm a cap its whole matrix fits (the launch estimate prices each arm), so that a cap is a guard that
 does not bind, never the thing that ends a comparison.
@@ -441,7 +440,7 @@ noise, and how far two arms disagree about one case (measured where two earlier 
 shared cases; otherwise one arm's case-to-case spread, counted twice). With no earlier run, or no repeated
 cases, a reading says it cannot estimate and why; no default variance is ever used. The block states its
 assumptions, among them near-normal per-case differences and that only the one comparison differs. **For a share that is no yes or no (a share of an answer's claims) Δ is the least the launch could detect, not what it
-will.** The figure plans the paired t-test, and such a share is separated only where its bounded interval excludes zero too
+will.** The figure plans the paired t-test, and such a share is called only where its bounded interval excludes zero too
 ([why](measuring-soundly.md#a-floor-is-held-only-on-the-bounded-interval)); that interval needs more cases. At the
 stated Δ, 20 to 80 planned cases separated a rate 37–62% of the time in simulation, against the 80% stated, and
 the bounded interval reached 80% at one and a half to two times the cases. Each such line says so. The trial pass rate leads
