@@ -39,7 +39,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 from uuid import UUID
 
 from langchain_core.tools import BaseTool, tool
@@ -75,6 +75,12 @@ from threetears.agent.wake.tools.validators import (
     validate_schedule_config,
 )
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import (
+    ArgumentRule,
+    HoldsArgumentRules,
+    at_least_one_of,
+    never_together,
+)
 
 __all__ = [
     "DEFAULT_MAX_ACTIVE_SCHEDULES_PER_AGENT",
@@ -275,7 +281,7 @@ class ScheduleCreateInput(BaseModel):
     )
 
 
-class ScheduleUpdateInput(BaseModel):
+class ScheduleUpdateInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``wake_schedule_update``.
 
     Every non-``schedule_id`` field is optional; only fields the LLM
@@ -289,6 +295,13 @@ class ScheduleUpdateInput(BaseModel):
     - ``clear_name=true`` clears the optional human-readable name.
     """
 
+    # a value and the flag that clears it say two things, and neither may win silently
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        never_together("skill_id", "detach_skill"),
+        never_together("name", "clear_name"),
+        never_together("context_from_schedule_id", "detach_context_from"),
+    )
+
     schedule_id: str = Field(description="The [schedule:<id>] to change.")
     schedule_type: _ScheduleTypeLiteral | None = None
     schedule_config: dict[str, Any] | None = None
@@ -298,19 +311,22 @@ class ScheduleUpdateInput(BaseModel):
     )
     detach_skill: bool = Field(
         default=False,
-        description="True removes the attached skill. Do not also pass skill_id.",
+        description="True removes the attached skill.",
     )
     missed_fire_policy: Literal["coalesce", "catch_up"] | None = None
     task_prompt: str | None = None
-    name: str | None = None
+    name: str | None = Field(default=None, description="A new name. To remove the name, use clear_name instead.")
     clear_name: bool = Field(
         default=False,
-        description="True removes the name. Do not also pass name.",
+        description="True removes the name.",
     )
-    context_from_schedule_id: str | None = None
+    context_from_schedule_id: str | None = Field(
+        default=None,
+        description="A [schedule:<id>] whose last result it reads. To remove it, use detach_context_from instead.",
+    )
     detach_context_from: bool = Field(
         default=False,
-        description="True removes context_from_schedule_id. Do not also pass context_from_schedule_id.",
+        description="True removes context_from_schedule_id.",
     )
     include_conversation_history: bool | None = Field(
         default=None,
@@ -1092,26 +1108,7 @@ def load_wake_schedule_update_tool(
         include_conversation_history: bool | None = None,
     ) -> str:
         """Edit a wake schedule in place. Pass only fields to change."""
-        # Contradictory-input guards. Attach value + detach flag is
-        # ambiguous; reject before touching the DB.
-        if skill_id is not None and detach_skill:
-            return tool_error(
-                "wake_schedule_update",
-                "skill_id and detach_skill=true cannot be combined; "
-                "pass exactly one (or neither, to leave the attachment unchanged).",
-            )
-        if name is not None and clear_name:
-            return tool_error(
-                "wake_schedule_update",
-                "name and clear_name=true cannot be combined; "
-                "pass exactly one (or neither, to leave the name unchanged).",
-            )
-        if context_from_schedule_id is not None and detach_context_from:
-            return tool_error(
-                "wake_schedule_update",
-                "context_from_schedule_id and detach_context_from=true "
-                "cannot be combined; pass exactly one (or neither).",
-            )
+        # ScheduleUpdateInput refuses a value passed with the flag that clears it before this runs
 
         parsed = parse_schedule_id(schedule_id)
         if parsed is None:
@@ -1462,13 +1459,20 @@ def load_wake_schedule_get_tool(
 # ---------------------------------------------------------------------------
 
 
-class WakeFiresInput(BaseModel):
-    """Input schema for ``wake_fires``."""
+class WakeFiresInput(HoldsArgumentRules, BaseModel):
+    """Input schema for ``wake_fires``: a schedule or a webhook subscription, exactly one of the two.
+
+    The rule is the schema's (``argument_rules``), so a call giving neither or both is refused before the tool runs,
+    with the fields to give, and each field's description says it, since that is what the model reads.
+    """
+
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        at_least_one_of("schedule_id", "subscription_id"),
+        never_together("schedule_id", "subscription_id"),
+    )
 
     schedule_id: str | None = Field(default=None, description="The [schedule:<id>] whose fires to read.")
-    subscription_id: str | None = Field(
-        default=None, description="Or the [webhook:<id>] whose deliveries to read. Give one of the two."
-    )
+    subscription_id: str | None = Field(default=None, description="Or the [webhook:<id>] whose deliveries to read.")
     limit: int = Field(default=10, ge=1, le=50, description="How many of the newest to show, 1 to 50.")
 
 
@@ -1629,8 +1633,7 @@ def load_wake_fires_tool(
     @tool("wake_fires", args_schema=WakeFiresInput)
     async def wake_fires(schedule_id: str | None = None, subscription_id: str | None = None, limit: int = 10) -> str:
         """Read how a wake's past fires went, or a webhook subscription's deliveries."""
-        if bool(schedule_id) == bool(subscription_id):
-            return tool_error("wake_fires", "give a schedule_id or a subscription_id, one of the two")
+        # WakeFiresInput refuses a call giving neither id, or both, before this runs
         limit = max(1, min(int(limit), 50))
         if schedule_id:
             return await _of_schedule(schedule_id, limit)

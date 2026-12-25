@@ -12,6 +12,7 @@ table it changed in part.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import pickle
 from collections.abc import AsyncIterator, Callable
@@ -152,7 +153,7 @@ async def test_the_group_is_the_last_written_for_the_cut(writer: FileSetWriter, 
         assert found.version == last
         assert found.rows.equals(expected[last].replace_schema_metadata({"table": _GROUP}))
         assert found.files_opened == 1
-    live = json.loads((file_set_dir(root, _SET, "TX") / "live.json").read_bytes())["live"]
+    live = json.loads(await asyncio.to_thread((file_set_dir(root, _SET, "TX") / "live.json").read_bytes))["live"]
     assert any(entry["kind"].endswith("b1") for entry in live["files"]), "the chain holds a bundle"
     assert found.name == "md/7-8.arrow"
     assert found.rows.num_rows == 4
@@ -171,7 +172,7 @@ async def test_a_walk_back_opens_an_exact_count(writer: FileSetWriter, root: Pat
         await writer.write_version(spec, version, {_OTHER: _other(version)}, {}, data_time=_at(version))
     recorded = _read(root, "OH")
     assert (recorded.version, recorded.files_opened) == (2, 1)
-    _forget_definitions(root, "OH")
+    await asyncio.to_thread(_forget_definitions, root, "OH")
     unrecorded = _read(root, "OH")
     assert (unrecorded.version, unrecorded.files_opened) == (2, passed + 1)
     assert unrecorded.rows.equals(recorded.rows)
@@ -230,7 +231,7 @@ async def test_a_version_above_live_is_not_read(writer: FileSetWriter, root: Pat
         spec, 2, {_GROUP: _group("FL", 2, 3)}, {}, data_time=_at(2), cleared={_GROUP: [_state("FL")]}
     )
     live = file_set_dir(root, _SET, "FL") / "live.json"
-    listed = live.read_bytes()
+    listed = await asyncio.to_thread(live.read_bytes)
     await writer.write_version(
         spec, 3, {_GROUP: _group("FL", 3, 9)}, {}, data_time=_at(3), cleared={_GROUP: [_state("FL")]}
     )
@@ -287,7 +288,7 @@ async def test_a_singles_groups_are_read_by_its_name(writer: FileSetWriter, root
     cleared = pa.table({"state": pa.array(["TX", "WY"], pa.string())})
     await writer.write_version(spec, 2, {_GROUP: _group("TX", 2, 2)}, {}, data_time=_at(2), cleared={_GROUP: [cleared]})
     await writer.write_version(spec, 3, {_OTHER: _other(3)}, {}, data_time=_at(3))
-    live = json.loads((file_set_dir(root, _SET, "TX") / "live.json").read_bytes())["live"]
+    live = json.loads(await asyncio.to_thread((file_set_dir(root, _SET, "TX") / "live.json").read_bytes))["live"]
     singles = {int(entry["to"]): str(entry["name"]) for entry in live["files"] if entry["kind"] in ("d", "md")}
     ((table, (groups, rows)),) = read_file_set_groups(root, _SET, "TX", singles[2], grouped).items()
     assert table == _GROUP
@@ -317,7 +318,7 @@ async def _five_rows_changed(writer: FileSetWriter, root: Path, cut: str, groups
         data_time=_at(2),
         cleared={_GROUP: [_state("G0003")]},
     )
-    live = json.loads((file_set_dir(root, _SET, cut) / "live.json").read_bytes())["live"]
+    live = json.loads(await asyncio.to_thread((file_set_dir(root, _SET, cut) / "live.json").read_bytes))["live"]
     (name,) = [str(entry["name"]) for entry in live["files"] if entry["kind"] in ("d", "md") and int(entry["to"]) == 2]
     return name
 

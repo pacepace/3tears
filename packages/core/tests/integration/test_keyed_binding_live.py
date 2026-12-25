@@ -10,6 +10,7 @@ a YugabyteDB URL to run them there.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -73,11 +74,17 @@ async def seeded(db_container: str) -> AsyncIterator[_Seeded]:
 async def _keys(conn: asyncpg.Connection, count: int) -> tuple[list[list[Any]], list[str]]:
     """``count`` composite keys and ``count`` UUIDs, spread over their tables."""
     step = _STATES * _GEOS * _IDS // count
-    composite: list[list[Any]] = [
-        [f"S{(n // (_GEOS * _IDS)) + 1:02d}" for n in range(0, step * count, step)],
-        [f"{((n // _IDS) % _GEOS) + 1:03d}" for n in range(0, step * count, step)],
-        [(n % _IDS) + 1 for n in range(0, step * count, step)],
-    ]
+
+    def named() -> list[list[Any]]:
+        return [
+            [f"S{(n // (_GEOS * _IDS)) + 1:02d}" for n in range(0, step * count, step)],
+            [f"{((n // _IDS) % _GEOS) + 1:03d}" for n in range(0, step * count, step)],
+            [(n % _IDS) + 1 for n in range(0, step * count, step)],
+        ]
+
+    # on a thread, as the batches made of them and the answers sorted below: a test's own work over 50,000 keys is
+    # never a turn of its loop (0.509 s in one turn on brooks-14th-mbp, 2026-12-22: #1631)
+    composite = await asyncio.to_thread(named)
     held = await conn.fetch("SELECT id::text AS id FROM ku WHERE v % $1 = 0", _UUID_ROWS // count)
     return composite, [row["id"] for row in held][:count]
 
@@ -117,7 +124,12 @@ def _no_seq_scan(plan: Any) -> bool:
 async def _rows(conn: Any, composite: KeyBatch, ids: KeyBatch) -> tuple[list[tuple[Any, ...]], list[tuple[Any, ...]]]:
     by_key = await read_keyed(conn, "kc", keys=composite, columns=["state", "geo", "id", "v"])
     by_id = await read_keyed(conn, "ku", keys=ids, columns=["id", "v"])
-    return sorted(tuple(row.values()) for row in by_key), sorted(tuple(row.values()) for row in by_id)
+    return await asyncio.to_thread(_in_order, by_key), await asyncio.to_thread(_in_order, by_id)
+
+
+def _in_order(rows: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+    """the rows' values, sorted."""
+    return sorted(tuple(row.values()) for row in rows)
 
 
 @pytest.mark.parametrize("count", _COUNTS)
@@ -133,7 +145,7 @@ async def test_arrow_mode_plans_as_the_plain_lists_plan_and_reads_by_the_key(see
     counts: dict[bool, tuple[int, int]] = {}
     for arrow in (True, False):
         # plain lists bind as plain lists whether or not pyarrow imports (binder_for)
-        keys = _arrow(composite, ids) if arrow else _plain(composite, ids)
+        keys = await asyncio.to_thread(_arrow, composite, ids) if arrow else _plain(composite, ids)
         recorder = PlanRecorder(seeded.conn)
         rows[arrow] = await _rows(recorder, *keys)
         writes = _Writes(seeded.conn)
@@ -152,7 +164,8 @@ async def test_arrow_mode_plans_as_the_plain_lists_plan_and_reads_by_the_key(see
                 assert plan_uses_index(plan, index) and _no_seq_scan(plan), (plan.sql[:200], plan.plan)
             for plan in writes.plans:
                 assert _no_seq_scan(plan), json.dumps(plan.plan)[:600]
-    assert [len(found) for found in rows[True]] == [count, count] and rows[True] == rows[False]
+    assert [len(found) for found in rows[True]] == [count, count]
+    assert await asyncio.to_thread(lambda: rows[True] == rows[False])
     assert counts[True] == counts[False] == (count, count)
     # the same plan, or, where a composite batch's bounds are made once a statement (an InitPlan the planner cannot
     # read ahead), a read by the key's index where the plain lists' constants planned a scan: never the reverse
@@ -183,7 +196,7 @@ async def test_arrow_mode_costs_the_serving_process_less_cpu(seeded: _Seeded) ->
     read spends in this process (binding, the driver's encoding, the answer), composite or UUID-keyed: the speed
     budget Arrow mode keeps."""
     composite, ids = await _keys(seeded.conn, 50_000)
-    arrow_keys, plain_keys = _arrow(composite, ids), _plain(composite, ids)
+    arrow_keys, plain_keys = await asyncio.to_thread(_arrow, composite, ids), _plain(composite, ids)
     for at, table, columns in ((0, "kc", ["v"]), (1, "ku", ["v"])):
         arrow = await best_cpu_seconds(
             lambda: read_keyed(seeded.conn, table, keys=arrow_keys[at], columns=columns, records=True)
@@ -227,7 +240,7 @@ async def test_a_50k_composite_read_on_yugabyte_is_within_its_budget(seeded: _Se
     cost a batch's statement gains there."""
     assert seeded.yugabyte, "a yugabyte_only test ran on another engine"
     composite, ids = await _keys(seeded.conn, 50_000)
-    keys, _ = _arrow(composite, ids)
+    keys, _ = await asyncio.to_thread(_arrow, composite, ids)
     rows = await read_keyed(seeded.conn, "kc", keys=keys, columns=["v"], records=True)
     assert len(rows) == 50_000
     best = float("inf")

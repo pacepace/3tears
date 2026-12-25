@@ -1039,14 +1039,17 @@ async def test_a_record_table_is_out_of_the_checkpoint_and_untouched_by_the_star
     minute = 29_480_000
     stamps = pa.array([((minute * 60_000 + at) << 15) + 1 for at in range(3)], pa.int64())
     await backend.apply([ChangePage(ROWS, record, backend.record_page(_TABLE, entries, stamps, pa.array([False] * 3)))])
-    held, parts = shared.rows(record), _record_parts(shared, record)
+    held, parts = shared.rows(record), await asyncio.to_thread(_record_parts, shared, record)
     assert len(held) == 3 and list(parts) == [str(minute)]
     assert await follower.catch_up()  # the whole settle
     assert not backend.whole_settle_due
     assert shared.rows(copy_hooks.VOTE_TOTALS) == [("IL", 10, "whole"), ("VA", 10, "whole")]
     assert shared.rows(record) == held
-    assert _record_parts(shared, record) == parts
+    # the write before any other await: the settle asked for the follower's own checkpoint write, which takes the
+    # lock at the loop's next turn, and this one must hold it. A write publishes no version, so the parts read after
+    # it are the settle's
     written = await checkpoints.write(follower.current)
+    assert await asyncio.to_thread(_record_parts, shared, record) == parts
     assert written is not None
     assert set(written.tables) == {_TABLE}
     assert not any(record in name for name in objects.objects)
@@ -1333,7 +1336,7 @@ async def test_the_record_window_never_goes_down_and_a_quiet_tables_record_keeps
     base = 29_480_000
     for minute in range(base + 1, base + 23):
         await copy.backend.apply([ChangePage(ROWS, record, _record_entries(shared, minute, [("VA", minute, 2)]))])
-    held = _record_parts(shared, record)
+    held = await asyncio.to_thread(_record_parts, shared, record)
     newer, older = _minute_stamp(base + 22, 5), _minute_stamp(base + 5, 5)
     rows = f"{STAGE_PREFIX}{_TABLE}__rows"
     window: int | None = None
@@ -1347,12 +1350,12 @@ async def test_the_record_window_never_goes_down_and_a_quiet_tables_record_keeps
     assert record_window(older, newer, older) == (newer, base + 2)
     # the newer change let minute 1 go (wholly below its floor, minute 2); the older one's trim was the newer's floor
     trimmed = {part: inode for part, inode in held.items() if part != str(base + 1)}
-    assert _record_parts(shared, record) == trimmed
+    assert await asyncio.to_thread(_record_parts, shared, record) == trimmed
     # a quiet table: a clock a year ahead, passes with nothing heard, and the record keeps every bucket it held
     ahead = 365 * 24 * 3600.0
     real = time.time
     monkeypatch.setattr(time, "time", lambda: real() + ahead)
     for _ in range(3):
         await follower.catch_up()
-    assert _record_parts(shared, record) == trimmed
+    assert await asyncio.to_thread(_record_parts, shared, record) == trimmed
     assert follower.newest_applied(_TABLE) is None

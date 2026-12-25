@@ -36,6 +36,7 @@ from typing import TYPE_CHECKING, Any, Final
 from google.api_core import exceptions as google_exceptions
 from google.cloud import bigquery
 
+from threetears.core.backends import schema_sql
 from threetears.core.backends.bigquery.errors import is_concurrent_abort, unique_violation_text
 from threetears.core.backends.bigquery.statement import googlesql, quoted_name, string_literal
 from threetears.core.backends.bigquery.values import column_type
@@ -60,9 +61,6 @@ _LOCK_COLUMN: Final = "n"
 _PLAIN_NAME: Final = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 _NOW_DEFAULTS: Final = frozenset({"now()", "current_timestamp", "clock_timestamp()", "transaction_timestamp()"})
 _UUID_DEFAULT: Final = re.compile(r"gen_random_uuid\(\)\s*(?:::\s*(?:text|uuid|varchar))?", re.IGNORECASE)
-_LITERAL_DEFAULT: Final = re.compile(
-    r"\s*(?:'((?:[^']|'')*)'|(-?\d+(?:\.\d+)?))\s*(?:::\s*[A-Za-z_][A-Za-z0-9_. ]*)?\s*", re.IGNORECASE
-)
 _ARRAY: Final = re.compile(r"ARRAY<(.+)>")
 _NUMERIC: Final = re.compile(r"NUMERIC\((\d+), (\d+)\)")
 #: the names the tables API answers a type under, by the name GoogleSQL writes it with
@@ -128,17 +126,59 @@ def _default_expression(column: Column) -> str | None:
         return lowered.upper()
     if _UUID_DEFAULT.fullmatch(expression.strip()) is not None:
         return "GENERATE_UUID()"
-    matched = _LITERAL_DEFAULT.fullmatch(expression)
-    if matched is not None:
-        text, number = matched.group(1), matched.group(2)
-        if number is not None:
-            return number
-        literal = string_literal(text.replace("''", "'"))
-        return f"JSON {literal}" if column.column_type == "jsonb" else literal
-    raise BigQueryStoreFormatError(
-        f"column {column.name!r}: the BigQuery store cannot spell the default {expression!r} "
-        "(it spells now(), true, false, gen_random_uuid() and a constant)"
-    )
+    text = schema_sql.default_literal(expression)
+    if text is None:
+        raise BigQueryStoreFormatError(
+            f"column {column.name!r}: the BigQuery store cannot spell the default {expression!r} "
+            "(it spells now(), true, false, gen_random_uuid() and a constant)"
+        )
+    try:
+        return _constant_expression(column, text, schema_sql.default_value(column, text))
+    except ValueError as exc:
+        raise BigQueryStoreFormatError(
+            f"column {column.name!r}: the BigQuery store cannot spell the default {expression!r}: {exc}"
+        ) from exc
+
+
+def _constant_expression(column: Column, text: str, value: Any) -> str | None:
+    """a constant default as GoogleSQL writes it for ``column``'s stored type, or None for none to declare.
+
+    WHY typed: BigQuery takes a default of the column's type, and a quoted literal is a ``STRING``; a date or an
+    instant is written as its typed literal, a boolean as itself, a uuid as its canonical text (as the store binds
+    one), so a row the default fills compares as one written with the value.
+
+    :param column: the column
+    :ptype column: Column
+    :param text: the constant as the default writes it (:func:`~threetears.core.backends.schema_sql.default_literal`)
+    :ptype text: str
+    :param value: that constant read for the column (:func:`~threetears.core.backends.schema_sql.default_value`)
+    :ptype value: Any
+    :return: the expression; None for an empty array, which a row of an array column holds without a default
+    :rtype: str | None
+    :raises ValueError: for an array other than the empty one, or bytes, which this store spells no default of
+    """
+    kind = column.column_type
+    if kind in ("string_list", "vector"):
+        if value:
+            raise ValueError("BigQuery keeps an array column with no default; only the empty array is taken")
+        return None
+    if kind == "bytes":
+        raise ValueError("a bytes default is not spelled for BigQuery; supply the value")
+    if kind == "date":
+        return f"DATE {string_literal(value.isoformat())}"
+    if kind == "datetimetz":
+        return f"TIMESTAMP {string_literal(value.isoformat())}"
+    if kind == "bool":
+        return "TRUE" if value else "FALSE"
+    if kind == "jsonb":
+        return f"JSON {string_literal(text)}"
+    if kind in ("int", "bigint"):
+        return str(value)
+    if kind == "numeric":
+        return format(value, "f")
+    if kind == "float":
+        return repr(value)
+    return string_literal(str(value))
 
 
 def _field(column: Column, *, required: bool) -> bigquery.SchemaField:

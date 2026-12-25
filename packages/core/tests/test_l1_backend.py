@@ -467,18 +467,21 @@ def test_a_failed_sqlite_write_leaves_no_transaction_open() -> None:
         backend.reset()
 
 
-def test_a_write_sqlite_rolled_back_itself_raises_its_own_error() -> None:
+def test_a_write_sqlite_rolled_back_itself_raises_its_own_error(monkeypatch: pytest.MonkeyPatch) -> None:
     """a full disk makes SQLite roll the transaction back itself; the error is the full disk, not the rollback."""
     import sqlite3
 
     from threetears.core.cache.sqlite import SQLiteBackend
 
+    # the page limit is the store's own (``SQLiteBackend.hold_reserve``): one a test set on the connection is
+    # replaced by the store's when a refused write measures the volume again, and the write is then taken whenever
+    # the volume's free bytes moved (seen on the pool, 1 run in 1). A reserve no volume's free bytes reach holds the
+    # store's limit at the pages the file has, which is the full disk this test needs
+    monkeypatch.setenv("THREETEARS_L1_RESERVE_BYTES", str(2**60))
     backend = SQLiteBackend(db_name=f"test_{uuid.uuid4().hex[:8]}")
     backend.initialize(_make_metadata())
     try:
         conn = backend.get_connection()
-        pages = conn.execute("PRAGMA page_count").fetchone()[0]
-        conn.execute(f"PRAGMA max_page_count = {pages + 2}")
         with pytest.raises(sqlite3.OperationalError, match="full"):
             backend.upsert_many("test_entities", [{**_sample_row(), "name": "x" * 4000} for _ in range(200)])
         assert not conn.in_transaction

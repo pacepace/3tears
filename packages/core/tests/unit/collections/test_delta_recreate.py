@@ -605,7 +605,7 @@ async def test_a_copy_finding_a_changes_file_missing_or_unreadable_reads_no_l3_a
     world.db.delete(_RESULTS, ("VA", 4))
     name = f"{_RESULTS}/lost.arrow"
     if damage is not None:
-        good = (_volume / _save(_volume, _RESULTS, "lost", [updated], [("VA", 4)])).read_bytes()
+        good = await asyncio.to_thread((_volume / _save(_volume, _RESULTS, "lost", [updated], [("VA", 4)])).read_bytes)
         (_volume / name).write_bytes(_UNREADABLE[damage](good, _volume))
         with pytest.raises(DeltaFileUnreadableError):
             read_delta_file(_volume / name, table=_RESULTS)
@@ -1599,7 +1599,7 @@ async def test_the_recreate_mark_is_inside_the_checksum_and_every_reader_reads_a
 
     # the mark's own bytes are under the checksum: flipped, the file is refused, never read as an original
     path = _volume / marked
-    body = bytearray(path.read_bytes())
+    body = bytearray(await asyncio.to_thread(path.read_bytes))
     at = body.index(b"2026-12-02T03:54")
     body[at] ^= 0x01
     path.write_bytes(bytes(body))
@@ -1770,7 +1770,7 @@ async def test_a_failed_loads_lost_unconfirmed_file_is_rebuilt_from_its_prefix_a
     world = _world()
     await _warmed(world)
     for index in range(20):
-        _bulk(world.db, _RESULTS, f"S{index:02d}", 50)
+        await asyncio.to_thread(_bulk, world.db, _RESULTS, f"S{index:02d}", 50)
     name, epoch = _failed_load(world, _volume, landed=4, lost=lost)
     writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
     recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=50)

@@ -34,10 +34,11 @@ import math
 import operator
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from contextlib import AbstractContextManager, asynccontextmanager, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from types import MappingProxyType
 from typing import Annotated, Any, Final, Literal, TYPE_CHECKING
 from urllib.parse import urlparse, urlsplit
@@ -79,6 +80,7 @@ from threetears.core.backends.row_filter import (
     PostgresSpelling,
     RowFilter,
     conditions,
+    delete_named,
     filters_to_delete,
     nearest_checked,
     projected,
@@ -102,6 +104,7 @@ from threetears.core.ddl.run_markers import record_table_reset, run_markers_inse
 from threetears.core.ddl.tenant_moves import moves_returned, note_moves
 from threetears.core.ddl.session import ConnectionSession
 from threetears.core.keyed._filters import binds_native_arrays
+from threetears.core.keyed.binding import binder_for
 from threetears.core.keyed.point import read_nearest, read_row
 from threetears.core.keyed.rows import KeyBatch
 from threetears.core.keyed.writes import delete_keyed, update_keyed
@@ -109,6 +112,8 @@ from threetears.interfaces.keyed.filters import Fragment, Selected
 from threetears.interfaces.keyed.point import Nearest
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.sql_fragments import as_written, quote_identifier
+from threetears.core.utils._run_again import committing_in_parts, committing_in_parts_if_several
+from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
 try:
     import httpx
@@ -931,6 +936,19 @@ def _load_groups(files: Sequence[LoadFile], rows_per_transaction: int) -> list[r
 #: transaction's own touch batches them (``CallerTransaction``)
 _TOUCH_BATCH: Final = 500
 
+#: the runs of one of a direct pool's load transactions before YugabyteDB's conflict is raised, and the wait before the
+#: second, in seconds (doubled each time). A load touches its scopes' rows just before its COMMIT, and every other
+#: writer of those scopes locks the same rows: each commit wakes every waiter to a conflict, YugabyteDB re-runs the
+#: statement itself, and a waiter that loses 60 times running (``yb_max_query_layer_retries``) is refused with 40001.
+#: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes met it (2026-12-24, YugabyteDB
+#: 2026.1.0.0-b118). Run again whole after a wait, all of 5,600 transactions committed, by the second run; and all of
+#: 2,800 by the fifth with the database held to 3 re-runs, where a first wait of 20 ms left 28 of 1,600 refused.
+#: PostgreSQL never refuses the touch: one run. Each run keeps the load's stamp, minted before the first: runs that each
+#: take most of a long ``timeout_ms`` and are then refused can commit it past the age a ``CallerTransaction`` refuses
+#: (``MAX_TRANSACTION_AGE_MS``), as a load of many transactions already may
+_LOAD_CONFLICT_ATTEMPTS: Final = 5
+_LOAD_CONFLICT_FIRST_WAIT: Final = 0.1
+
 
 #: a bulk statement binding more parameters than this has its text and parameters laid out on a thread
 #: (:func:`_bulk_statement`), as the rail's connection builds and encodes its request (``_OFFLOAD_PARAMS``)
@@ -1559,6 +1577,24 @@ class _LedRead:
         return read.rows
 
 
+def _in_parts(what: str, statements: int, conn: Any) -> AbstractContextManager[None]:
+    """the context of a bulk write of ``statements`` statements: :func:`committing_in_parts` when each commits by itself
+    (more than one, on no caller's connection and no request's), else none: one statement, or a transaction, landed
+    nothing when it was refused, and says so with the database's own error.
+
+    :param what: the write, for the message
+    :ptype what: str
+    :param statements: the statements it sends
+    :ptype statements: int
+    :param conn: the caller's connection; None for the pool
+    :ptype conn: Any
+    :return: the context
+    :rtype: AbstractContextManager[None]
+    """
+    alone = conn is None and _request_l3_conn.get() is None
+    return committing_in_parts_if_several(what, statements) if alone else nullcontext()
+
+
 class SqlL3Backend:
     """An :class:`L3Backend` + :class:`DurableStore` over an asyncpg-shaped pool.
 
@@ -1727,7 +1763,13 @@ class SqlL3Backend:
     async def execute_batch(
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
-        """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``."""
+        """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``; else each commits as it
+        runs, and a batch of more than one statement never raises an error that asks for it to be run again
+        (:func:`committing_in_parts`). A batch of one keeps the database's own error: nothing of it landed.
+
+        Under a request's bound connection the batch joins that request's transaction whichever ``transaction`` says:
+        nothing of it commits by itself, so a refusal is raised as the database's own error.
+        """
         bound = _request_l3_conn.get()
         if bound is not None:
             # already inside the request transaction; run every statement on the bound conn so
@@ -1739,8 +1781,9 @@ class SqlL3Backend:
         out: list[Any] = []
         with _unmask_asyncpg_release_race():
             if not transaction:
-                for q in queries:
-                    out.append(await self._pool.execute(q["query"], *q.get("params", [])))
+                with committing_in_parts_if_several("a batch run statement by statement", len(queries)):
+                    for q in queries:
+                        out.append(await self._pool.execute(q["query"], *q.get("params", [])))
             else:
                 async with self._pool.acquire() as conn, conn.transaction():
                     for q in queries:
@@ -1913,6 +1956,8 @@ class SqlL3Backend:
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, or the rows disagree on
             which columns they supply
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed (:func:`committing_in_parts`)
         """
         schema = self._schemas.get(table)
         if schema is None:
@@ -2065,7 +2110,8 @@ class SqlL3Backend:
                 if len(batch) * len(columns) > _STATEMENT_ON_THREAD_PARAMS
                 else _bulk_statement(schema, columns, batch, texts)
             )
-            await self._execute(sql, *params, conn=conn)
+            with _in_parts("a bulk upsert", len(batches), conn):
+                await self._execute(sql, *params, conn=conn)
             written += len(batch)
         return written
 
@@ -2650,6 +2696,8 @@ class SqlL3Backend:
             open, or a file lacks a column or holds a different number of rows than declared; when ``lane`` is not
             a lane's name or comes without ``write_version``
         :raises asyncpg.UniqueViolationError: when a row names a key the table already holds
+        :raises DataLayerUnavailableError: when the database refuses one of the load's transactions with a conflict or
+            a deadlock every time it is run: the transactions before it stay committed (:func:`committing_in_parts`)
         """
         if _request_l3_conn.get() is not None:
             raise ValueError(f"a load of {table!r} commits its own transactions; a request's bound connection is open")
@@ -2738,17 +2786,28 @@ class SqlL3Backend:
                 )
                 counts.append(held)
             records.sort(key=lambda record: tuple(record[position] for position in key_positions))
-            for start in range(0, len(records), rows_per_transaction):
-                batch = records[start : start + rows_per_transaction]
-                with _unmask_asyncpg_release_race():
-                    async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
-                        await conn.copy_records_to_table(table, records=batch, columns=names)
-                        if start == 0:
-                            # a versioned table's group touches every scope its rows name in the transaction that
-                            # first commits them, after the copy and before its COMMIT, as a pod's own transaction does
-                            await self._touch_loaded_scopes(
-                                conn, schema, names, records, lane=lane, version=write_version
-                            )
+            with committing_in_parts(f"a load of {table!r}"):
+                for start in range(0, len(records), rows_per_transaction):
+                    # a transaction YugabyteDB refused with a conflict left nothing written, so the whole of it is run again
+                    await retry_serialization_conflicts(
+                        partial(
+                            self._load_batch,
+                            table,
+                            records[start : start + rows_per_transaction],
+                            names,
+                            # a versioned table's group touches every scope its rows name in the transaction that first
+                            # commits them
+                            touching=records if start == 0 else (),
+                            schema=schema,
+                            timeout_ms=timeout_ms,
+                            lane=lane,
+                            version=write_version,
+                        ),
+                        attempts=_LOAD_CONFLICT_ATTEMPTS,
+                        first_wait=_LOAD_CONFLICT_FIRST_WAIT,
+                        what="a load's transaction",
+                        extra={"table": table},
+                    )
             loaded.extend(FileLoad(index=index, rows_loaded=count) for index, count in zip(group, counts))
         result = LoadResult(row_count=sum(file.rows_loaded for file in loaded), files=tuple(loaded))
         _logger.info(
@@ -2756,6 +2815,47 @@ class SqlL3Backend:
             extra={"extra_data": {"table": table, "files": len(loaded), "rows": result.row_count}},
         )
         return result
+
+    async def _load_batch(
+        self,
+        table: str,
+        batch: Sequence[Any],
+        names: Sequence[str],
+        *,
+        touching: Sequence[Any],
+        schema: TableSchema,
+        timeout_ms: int,
+        lane: str | None,
+        version: int | None,
+    ) -> None:
+        """copy one transaction's rows of a load on a direct pool and commit them, on a connection of its own: a unit
+        safe to run again when the database refused it, since it opens the transaction and nothing it wrote outlives
+        a refusal.
+
+        :param table: the table
+        :ptype table: str
+        :param batch: the transaction's records
+        :ptype batch: Sequence[Any]
+        :param names: the columns each record holds, in order
+        :ptype names: Sequence[str]
+        :param touching: the records whose scopes the transaction touches, after the copy and before its COMMIT, as a
+            pod's own transaction does: its whole group's in the group's first transaction, none in a later one
+        :ptype touching: Sequence[Any]
+        :param schema: the table's schema
+        :ptype schema: TableSchema
+        :param timeout_ms: the most time the transaction may take, in milliseconds
+        :ptype timeout_ms: int
+        :param lane: the writer lane; None the default one
+        :ptype lane: str | None
+        :param version: the lane's write in progress; required with ``lane``
+        :ptype version: int | None
+        :return: nothing
+        :rtype: None
+        """
+        with _unmask_asyncpg_release_race():
+            async with asyncio.timeout(timeout_ms / 1000), self._pool.acquire() as conn, conn.transaction():
+                await conn.copy_records_to_table(table, records=batch, columns=names)
+                await self._touch_loaded_scopes(conn, schema, names, touching, lane=lane, version=version)
 
     @staticmethod
     async def _touch_loaded_scopes(
@@ -2919,10 +3019,13 @@ class SqlL3Backend:
         :rtype: int
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one,
             a key is not as wide as the table's key, or no key column has an array form
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed (:func:`committing_in_parts`)
         """
         _, named, statements = await self._planned_delete(table, keys, max_rows=max_rows)
-        for sql, args in statements:
-            await self._execute(sql, *args, conn=conn)
+        with _in_parts("a bulk delete", len(statements), conn):
+            for sql, args in statements:
+                await self._execute(sql, *args, conn=conn)
         _logger.debug(
             "key-led delete",
             extra={"extra_data": {"table": table, "keys": len(named), "statements": len(statements)}},
@@ -2956,6 +3059,9 @@ class SqlL3Backend:
         :rtype: dict[tuple[Any, ...], dict[str, Any]]
         :raises ValueError: when no schema is registered for ``table``, ``max_rows`` is under one, a key is
             not as wide as the table's key, or no key column has an array form
+        :raises DataLayerUnavailableError: when, on no transaction, one of several statements is refused with a
+            conflict or a deadlock: those before it stay committed, and the rows they returned are lost with the call
+            (:func:`committing_in_parts`)
         """
         schema, named, statements = await self._planned_delete(table, keys, max_rows=max_rows)
         # each key as the caller named it under the key bound, and each statement's returned rows read, on a worker
@@ -2969,7 +3075,8 @@ class SqlL3Backend:
         )
         found: dict[tuple[Any, ...], dict[str, Any]] = {}
         for sql, args in statements:
-            rows = await self._fetch(schema_sql.returning_rows_sql(schema, sql), *args, conn=conn)
+            with _in_parts("a bulk delete returning its rows", len(statements), conn):
+                rows = await self._fetch(schema_sql.returning_rows_sql(schema, sql), *args, conn=conn)
             if len(rows) * len(schema.columns) > _STATEMENT_ON_THREAD_PARAMS:
                 await asyncio.to_thread(
                     _returned_rows_emptied, schema, rows, callers, found, asyncio.get_running_loop()
@@ -3206,8 +3313,17 @@ class SqlL3Backend:
         """
         epoch_column = quote_identifier(EPOCH_COLUMN)
         gone = quote_identifier(GONE_COLUMN)
+        # on the pool with no caller's connection, a request's bound one or not, each statement commits by itself.
+        # More than one is sent only for more than max_rows distinct keys: a key named twice is one key of a statement
+        in_parts = conn is None and len(columns[0]) > max_rows
+        if in_parts:
+            named = KeyBatch(tuple(schema.pk_columns), keys=list(columns), casts=tuple(casts))
+            in_parts = len(binder_for(self._pool, named).distinct(named)[0]) > max_rows
         # every row carries the delete's one stamp, and each statement says so
-        with stamping_write(_stamp_of(schema, epoch), table=schema.name):
+        with (
+            committing_in_parts("a bulk gone mark") if in_parts else nullcontext(),
+            stamping_write(_stamp_of(schema, epoch), table=schema.name),
+        ):
             await update_keyed(
                 self._pool if conn is None else conn,
                 schema.name,
@@ -3808,9 +3924,10 @@ class SqlL3Backend:
         """delete every row of ``table`` that ``where`` names; the rows deleted
         (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
 
-        A page of the named rows' keys is read and those rows deleted by key, until none is left, so every
-        statement is led by the key and bounded by a page. All of it runs in one transaction: the caller's, or one
-        opened here.
+        Each filter judges the rows as they were before the delete began: the keys of every row a filter the delete
+        can change names (a membership in the table itself) are read first, a page a statement, and the other filters
+        are read a page of keys at a time; the rows are deleted by key, a page a statement, so every statement is led
+        by the key and bounded by a page. All of it runs in one transaction: the caller's, or one opened here.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -3836,8 +3953,8 @@ class SqlL3Backend:
             return await self._delete_named(table, schema, filters, own)
 
     async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
-        """delete the rows ``filters`` name on ``conn``: a page of their keys read, those rows deleted by key, again
-        until a filter names none.
+        """delete the rows ``filters`` name on ``conn`` by key, a page a statement
+        (:func:`~threetears.core.backends.row_filter.delete_named`).
 
         :param table: the table
         :ptype table: str
@@ -3850,22 +3967,26 @@ class SqlL3Backend:
         :return: the rows deleted
         :rtype: int
         """
-        key = list(schema.pk_columns)
         cap = self.rows_per_statement
         page = max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1)
-        deleted = 0
-        for one in filters:
-            while True:
-                named = await self.fetch_where(table, one, columns=key, limit=page, conn=conn)
-                if not named:
-                    break
-                keys = [[row[column] for column in key] for row in named]
-                _, _, statements = await self._planned_delete(table, keys, max_rows=page)
-                for sql, args in statements:
-                    deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
-                if len(named) < page:
-                    break
-        return deleted
+
+        async def delete_keys(keys: list[tuple[Any, ...]]) -> int:
+            _, _, statements = await self._planned_delete(table, keys, max_rows=page)
+            deleted = 0
+            for sql, args in statements:
+                deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
+            return deleted
+
+        return await delete_named(
+            self,
+            table,
+            schema.pk_columns,
+            filters,
+            conn,
+            page=page,
+            schema_of=self._schemas.get,
+            delete_keys=delete_keys,
+        )
 
     async def _update_fenced(
         self,

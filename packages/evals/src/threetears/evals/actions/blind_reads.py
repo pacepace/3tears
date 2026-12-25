@@ -12,11 +12,11 @@ from collections.abc import Mapping
 from functools import partial
 from typing import Annotated, Any, Literal, get_args
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from threetears.evals.actions import render
 from threetears.evals.actions.catalogue import Action, Caller, ConformanceStage
-from threetears.evals.actions.params import CampaignId, ReadAspect
+from threetears.evals.actions.params import CampaignId, ReadAspect, refused_as_input
 from threetears.evals.kernel.offload import run_blocking
 from threetears.evals.ops.blind_reads import (
     BLIND_READ_ANSWER_ACTION,
@@ -35,6 +35,8 @@ from threetears.evals.ops.blind_reads import (
     blind_read_sitting_answer,
     blind_read_sitting_create,
     blind_reads_list,
+    refuse_a_draw_not_over_one_source,
+    refuse_a_skip_that_answers,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.ops.jobs import JobsStarted
@@ -85,6 +87,21 @@ class BlindReadCreateParams(EvalBaseModel):
     planned_items: PlannedItems = None
     read_name: ReadName = None
     reviewer: DeclaredReviewer = None
+
+    @model_validator(mode="after")
+    def _one_source(self) -> BlindReadCreateParams:
+        """Refuse a draw naming neither source or both, or a campaign's arm or aspect without the campaign, as the
+        operation does.
+
+        :raises RefusedInput: Naming which.
+        """
+        refused_as_input(
+            lambda: refuse_a_draw_not_over_one_source(
+                self.campaign_id, self.run_ids, candidate=self.candidate, aspect=self.read_aspect
+            ),
+            parameters=("campaign_id", "run_ids", "candidate", "read_aspect"),
+        )
+        return self
 
 
 class BlindReadSittingCreateParams(EvalBaseModel):
@@ -166,6 +183,17 @@ AnswerSkip = Annotated[
 AnswerReason = Annotated[str, Field(description="The person's own words for the answer, where given.")]
 
 
+def _skip_answers_nothing(item: str, skip: bool, verdicts: Mapping[str, str], prefer: str | None) -> None:
+    """Refuse a skip carrying a verdict or a preference, as the read does: the rule both answering actions hold.
+
+    :raises RefusedInput: ``skip`` with ``verdicts`` or ``prefer``.
+    """
+    refused_as_input(
+        lambda: refuse_a_skip_that_answers(item, skipped=skip, verdicts=verdicts, prefer=prefer),
+        parameters=("skip", "verdicts", "prefer"),
+    )
+
+
 class BlindReadAnswerParams(EvalBaseModel):
     """``blind_read_answer``."""
 
@@ -176,6 +204,12 @@ class BlindReadAnswerParams(EvalBaseModel):
     prefer: AnswerPrefer = None
     skip: AnswerSkip = False
     answer_reason: AnswerReason = ""
+
+    @model_validator(mode="after")
+    def _a_skip_answers_nothing(self) -> BlindReadAnswerParams:
+        """:raises RefusedInput: ``skip`` with ``verdicts`` or ``prefer`` (:func:`_skip_answers_nothing`)."""
+        _skip_answers_nothing(self.item, self.skip, self.verdicts, self.prefer)
+        return self
 
 
 class BlindReadSittingAnswerParams(EvalBaseModel):
@@ -188,6 +222,12 @@ class BlindReadSittingAnswerParams(EvalBaseModel):
     prefer: AnswerPrefer = None
     skip: AnswerSkip = False
     answer_reason: AnswerReason = ""
+
+    @model_validator(mode="after")
+    def _a_skip_answers_nothing(self) -> BlindReadSittingAnswerParams:
+        """:raises RefusedInput: ``skip`` with ``verdicts`` or ``prefer`` (:func:`_skip_answers_nothing`)."""
+        _skip_answers_nothing(self.item, self.skip, self.verdicts, self.prefer)
+        return self
 
 
 class BlindReadParams(EvalBaseModel):

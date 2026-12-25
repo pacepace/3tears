@@ -12,6 +12,7 @@ read did.
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import AsyncIterator, Mapping
 from datetime import UTC, datetime
@@ -125,7 +126,7 @@ async def test_a_scopes_full_at_night_size_maps_that_scopes_parts_alone_and_hold
     # the copy rows written are the copy tables' rows the full holds, counted after the cut's filter
     assert done.read.rows_written == sum(written[table].num_rows for table, _scope in TABLES if table in written)
     assert done.read.rows_written == va + 4 + 3 + 2
-    assert _live_version(tmp_path / "files", "VA") == 1
+    assert await asyncio.to_thread(_live_version, tmp_path / "files", "VA") == 1
 
 
 async def test_the_full_is_byte_for_byte_what_write_full_writes_of_the_same_rows(
@@ -143,19 +144,26 @@ async def test_the_full_is_byte_for_byte_what_write_full_writes_of_the_same_rows
         ),
         MADE: pa.table({"item_key": ["VA-G", "VA-H", "VA-S"], "seen": pa.array([1, 1, 1])}),
     }
-    with copy.store.lease(copy.version):
-        files = version_parts(copy.store.root, copy.version)
-        for table in (LSF_TABLE, RACES_TABLE):
-            with pa.memory_map(str(files[table].parts["VA"].path), "r") as source:
-                mapped = pa.ipc.open_file(source).read_all()
-            by_hand[table] = mapped.select(list(spec.tables[table].schema.names)).replace_schema_metadata(None)
+
+    def va_parts() -> dict[str, Any]:
+        # the version's manifest and VA's parts read whole: on a thread, never on the loop
+        found: dict[str, Any] = {}
+        with copy.store.lease(copy.version):
+            files = version_parts(copy.store.root, copy.version)
+            for table in (LSF_TABLE, RACES_TABLE):
+                with pa.memory_map(str(files[table].parts["VA"].path), "r") as source:
+                    mapped = pa.ipc.open_file(source).read_all()
+                found[table] = mapped.select(list(spec.tables[table].schema.names)).replace_schema_metadata(None)
+        return found
+
+    by_hand.update(await asyncio.to_thread(va_parts))
     plain = FileSetWriter(tmp_path / "plain", workers=workers, handoff=store)
     expected = await plain.write_full(spec, 1, by_hand, data_time=_RESULTS_TIME)
     assert done.data_time == _RESULTS_TIME
     assert done.record.written == expected.written
     name = expected.written[0]["name"]
-    ours = (file_set_dir(tmp_path / "parts", "items", "VA") / name).read_bytes()
-    theirs = (file_set_dir(tmp_path / "plain", "items", "VA") / name).read_bytes()
+    ours = await asyncio.to_thread((file_set_dir(tmp_path / "parts", "items", "VA") / name).read_bytes)
+    theirs = await asyncio.to_thread((file_set_dir(tmp_path / "plain", "items", "VA") / name).read_bytes)
     assert ours == theirs
 
 
@@ -193,23 +201,23 @@ async def test_a_full_that_fails_part_way_leaves_the_old_version_served_and_the_
     before = store.segments()
     with pytest.raises(RuntimeError, match="died part way"):
         await _full(writer, copy, "VA", 2, Made(fail=True))
-    assert _live_version(root, "VA") == 1
+    assert await asyncio.to_thread(_live_version, root, "VA") == 1
     assert not (file_set_dir(root, "items", "VA") / "versions" / "2.json").exists()
     assert store.segments() == before
     done = await _full(writer, copy, "VA", 2, Made(), last_time=_RESULTS_TIME)
-    assert _live_version(root, "VA") == 2
+    assert await asyncio.to_thread(_live_version, root, "VA") == 2
     assert not done.record.already_existed
 
     # a writer that died after its record and before the listing moved: the listing still names version 2's
     # predecessor, and the next call for version 3 finds its record and moves the listing to it
     live = file_set_dir(root, "items", "VA") / "live.json"
-    held = live.read_bytes()
+    held = await asyncio.to_thread(live.read_bytes)
     await _full(writer, copy, "VA", 3, Made())
     live.write_bytes(held)
-    assert _live_version(root, "VA") == 2
+    assert await asyncio.to_thread(_live_version, root, "VA") == 2
     again = await _full(writer, copy, "VA", 3, Made())
     assert again.record.already_existed
-    assert _live_version(root, "VA") == 3
+    assert await asyncio.to_thread(_live_version, root, "VA") == 3
 
 
 async def test_the_data_time_is_the_rows_newest_never_before_the_cuts_last(
@@ -277,7 +285,7 @@ async def test_a_spec_learnt_from_produce_is_taken_after_it_and_one_still_missin
         )
     written = read_file_set_full(root, "items", "VA", done.record.live["files"][0]["name"])
     assert written[MADE].num_rows == 3
-    assert _live_version(root, "VA") == 1
+    assert await asyncio.to_thread(_live_version, root, "VA") == 1
 
     never = _Learnt(learns=False)
     other = tmp_path / "never"

@@ -18,6 +18,7 @@ from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import asyncpg
 import pytest
 
 from threetears.core.backends import (
@@ -30,7 +31,10 @@ from threetears.core.backends import (
     parse_rowcount,
 )
 from threetears.core.collections.schema_backed import STRING_TYPE, Column, TableSchema
+from threetears.core.ddl.row_epoch import ROW_STAMPED
+from threetears.core.exceptions import DataLayerUnavailableError
 from threetears.core.testing.l1_tables import TEST_L1_TABLE
+from threetears.core.utils import retry_serialization_conflicts
 
 
 #: a registered table for the scan tests: a scan reads only a table whose key the store knows
@@ -605,6 +609,129 @@ async def test_execute_batch_runs_on_bound_conn_in_the_request_transaction() -> 
         await backend.execute_batch([{"query": "INSERT 1"}, {"query": "INSERT 2", "params": ["p"]}])
     assert conn.calls == [("INSERT 1", ()), ("INSERT 2", ("p",))]
     assert pool.calls == []
+
+
+@pytest.mark.parametrize("refusal", [asyncpg.SerializationError, asyncpg.DeadlockDetectedError])
+async def test_a_batch_run_statement_by_statement_is_run_once_when_refused_part_way(
+    refusal: type[asyncpg.PostgresError],
+) -> None:
+    """Flips if a direct pool's batch, refused after a statement of it committed, raises the error that says nothing
+    landed, run it again: the committed statement would be run twice. The rail's batch answers alike
+    (test_nats_proxy_run_again.py)."""
+
+    class _RefusesTheSecond:
+        def __init__(self) -> None:
+            self.ran: list[str] = []
+
+        async def execute(self, query: str, *params: Any) -> str:
+            self.ran.append(query)
+            if query == "UPDATE 2":
+                raise refusal("could not serialize access")
+            return "UPDATE 1"
+
+    pool = _RefusesTheSecond()
+
+    async def unit() -> list[Any]:
+        return await SqlL3Backend(pool).execute_batch([{"query": "UPDATE 1"}, {"query": "UPDATE 2"}], transaction=False)
+
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access"):
+        await retry_serialization_conflicts(unit, attempts=3, first_wait=0)
+    assert pool.ran == ["UPDATE 1", "UPDATE 2"]
+
+
+@pytest.mark.parametrize("refusal", [asyncpg.SerializationError, asyncpg.DeadlockDetectedError])
+async def test_a_batch_of_one_statement_refused_keeps_the_database_s_error_and_is_run_again(
+    refusal: type[asyncpg.PostgresError],
+) -> None:
+    """Flips if a one-statement batch on no transaction, refused, is reported as possibly part-committed: the refused
+    statement was the whole batch, nothing landed, and the bulk writes keep the database's error for one statement."""
+
+    class _RefusesTheFirst:
+        def __init__(self) -> None:
+            self.sent = 0
+
+        async def execute(self, query: str, *params: Any) -> str:
+            self.sent += 1
+            if self.sent == 1:
+                raise refusal("could not serialize access")
+            return "UPDATE 1"
+
+    with pytest.raises(refusal, match="could not serialize access"):
+        await SqlL3Backend(_RefusesTheFirst()).execute_batch([{"query": "UPDATE 1"}], transaction=False)
+
+    pool = _RefusesTheFirst()
+
+    async def unit() -> list[Any]:
+        return await SqlL3Backend(pool).execute_batch([{"query": "UPDATE 1"}], transaction=False)
+
+    assert await retry_serialization_conflicts(unit, attempts=2, first_wait=0) == ["UPDATE 1"]
+    assert pool.sent == 2
+
+
+class _RefusesStatement:
+    """a direct pool whose ``at``-th statement is refused as YugabyteDB refuses a contended one."""
+
+    def __init__(self, at: int) -> None:
+        self.at = at
+        self.sent = 0
+
+    def _send(self) -> None:
+        self.sent += 1
+        if self.sent == self.at:
+            raise asyncpg.SerializationError("could not serialize access")
+
+    async def execute(self, query: str, *params: Any) -> str:
+        self._send()
+        return "UPDATE 1"
+
+    async def fetch(self, query: str, *params: Any) -> list[dict[str, Any]]:
+        self._send()
+        return []
+
+
+_PLAIN = TableSchema(name="widgets", primary_key="id", columns=[Column("id", STRING_TYPE)], l1_eviction=TEST_L1_TABLE)
+_STAMPED = TableSchema(
+    name="stamped_widgets",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE)],
+    row_epoch=ROW_STAMPED,
+    l1_eviction=TEST_L1_TABLE,
+)
+
+
+@pytest.mark.parametrize("write", ["upsert_many", "delete_many", "delete_many_returning", "mark_gone"])
+async def test_a_bulk_write_on_no_transaction_refused_part_way_is_run_once(write: str) -> None:
+    """Flips if a bulk write of several statements handed no connection, each its own commit, raises the error that says
+    nothing landed once a statement of it committed: run again, a delete would answer without the rows its first run
+    deleted, and a plain insert would meet its own. Of one statement, nothing landed, and the database's error says so."""
+
+    async def sent(pool: _RefusesStatement, max_rows: int, second: str = "b") -> None:
+        store = SqlL3Backend(pool)
+        for schema in (_PLAIN, _STAMPED):
+            store.register_schema(schema.name, schema)
+        keys = [["a"], [second]]
+
+        async def unit() -> None:
+            if write == "upsert_many":
+                await store.upsert_many("widgets", [{"id": "a"}, {"id": "b"}], max_rows=max_rows, max_bytes=1 << 20)
+            elif write == "mark_gone":
+                await store.mark_gone("stamped_widgets", keys, epoch=7, scope=None, max_rows=max_rows, conn=None)
+            else:
+                await getattr(store, write)("widgets", keys, max_rows=max_rows)
+
+        await retry_serialization_conflicts(unit, attempts=2, first_wait=0)
+
+    several = _RefusesStatement(at=2)
+    with pytest.raises(DataLayerUnavailableError, match="could not serialize access"):
+        await sent(several, 1)
+    assert several.sent == 2
+    one = _RefusesStatement(at=1)
+    await sent(one, 10)
+    assert one.sent == 2, "one statement, nothing landed: run again"
+    if write == "mark_gone":
+        repeated = _RefusesStatement(at=1)
+        await sent(repeated, 1, second="a")
+        assert repeated.sent == 2, "a key named twice is one statement, however few keys one may name: run again"
 
 
 class _CuttingSqlitePool:

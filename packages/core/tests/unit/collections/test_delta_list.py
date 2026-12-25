@@ -24,6 +24,7 @@ The contract this pins:
 
 from __future__ import annotations
 
+import asyncio
 import json
 import math
 import pickle
@@ -273,7 +274,9 @@ async def test_what_the_list_has_not_reached_comes_from_the_log_numbered_on_and_
     assert [(r.token, r.position) for r in answer.span.records] == [(t, k) for k, t in enumerate(tokens, 1)][1:]
     assert answer.reached == DeltaListPosition(tokens[4], 5)
     _write(tmp_path, _listed(log)[3:])
-    assert [e[:2] for e in _entries_on_disk(tmp_path)] == [(k, t) for k, t in enumerate(tokens, 1)]
+    assert [e[:2] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == [
+        (k, t) for k, t in enumerate(tokens, 1)
+    ]
     later = log.commit(_T, f"{_T}/v1-a6.arrow")
     assert [r.position for r in (await _at(log, tmp_path, workers, answer.reached, later)).span.records] == [6]
     # the list stopped at 5 and the log aged past it before the writer listed 6: typed, not aged_out
@@ -1201,7 +1204,9 @@ async def test_the_writer_lists_every_record_of_the_table_in_log_order_numbered_
     publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=f"{_INC}:0")})
     log = _Log()
     folds = await _started(tmp_path, log, workers)
-    assert _entries_on_disk(tmp_path) == [] and as_the_pool(delta_list_head_job, str(tmp_path), _T, _INC) == (
+    assert await asyncio.to_thread(_entries_on_disk, tmp_path) == [] and as_the_pool(
+        delta_list_head_job, str(tmp_path), _T, _INC
+    ) == (
         0,
         f"{_INC}:0",
         f"{_INC}:0",
@@ -1216,8 +1221,8 @@ async def test_the_writer_lists_every_record_of_the_table_in_log_order_numbered_
     await folds.wait()
     log.add(_T, keys_unknown=True, delta_file=_save(tmp_path, "hub1", version=6))  # another writer's, never told
     await _told(folds, log, _save(tmp_path, "w0003"))
-    assert _entries_on_disk(tmp_path) == _listed(log)
-    assert [e[0] for e in _entries_on_disk(tmp_path)] == [1, 2, 3, 4, 5]
+    assert await asyncio.to_thread(_entries_on_disk, tmp_path) == _listed(log)
+    assert [e[0] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == [1, 2, 3, 4, 5]
     await folds.close()
 
 
@@ -1236,7 +1241,7 @@ async def test_a_commit_a_crash_kept_off_the_list_is_listed_by_the_next_writer_a
     log.commit(_T, landed)  # committed and recorded: the writer died before telling its fold
     never = _save(tmp_path, "w0003")  # saved, then the commit failed: no record
     again = await _started(tmp_path, log, workers, version=6)
-    listed = _entries_on_disk(tmp_path)
+    listed = await asyncio.to_thread(_entries_on_disk, tmp_path)
     assert listed == _listed(log)
     assert [e[2] for e in listed].count(landed) == 1 and never not in [e[2] for e in listed]
     await again.close()
@@ -1283,7 +1288,7 @@ async def test_a_new_holding_reads_the_list_s_head_again_so_another_holding_s_en
     folds = await _started(tmp_path, log, workers)
     await _told(folds, log, _save(tmp_path, "w0001"))
     await _told(folds, log, _save(tmp_path, "w0002"))
-    ours = _entries_on_disk(tmp_path)
+    ours = await asyncio.to_thread(_entries_on_disk, tmp_path)
     assert [e[0] for e in ours] == [1, 2]
     theirs = _listed_by_another_holding(log, tmp_path, 3)
     reset = _rolled_up(log, tmp_path)
@@ -1291,7 +1296,7 @@ async def test_a_new_holding_reads_the_list_s_head_again_so_another_holding_s_en
     failed = _list_failures()
     await folds.start(_NoL3(), log, changes=log, version=7)
     await folds.wait()
-    assert _entries_on_disk(tmp_path) == [*ours, theirs, delta_list_entry(4, reset)]
+    assert await asyncio.to_thread(_entries_on_disk, tmp_path) == [*ours, theirs, delta_list_entry(4, reset)]
     assert _list_failures() == failed, "no list round of the new holding failed"
     await folds.close()
 
@@ -1307,17 +1312,23 @@ async def test_a_list_that_refuses_the_writer_s_entry_within_a_holding_is_read_a
     log = _Log()
     folds = await _started(tmp_path, log, workers)
     await _told(folds, log, _save(tmp_path, "w0001"))
-    ours = _entries_on_disk(tmp_path)
+    ours = await asyncio.to_thread(_entries_on_disk, tmp_path)
     theirs = _listed_by_another_holding(log, tmp_path, 2)
     reset = _rolled_up(log, tmp_path)
     failed = _list_failures()
     refused = await _told(folds, log, _save(tmp_path, "w0002"))
     assert _list_failures() == failed + 1, "the round numbering the reset where the other's entry stands is refused"
-    assert _entries_on_disk(tmp_path) == [*ours, theirs]
+    assert await asyncio.to_thread(_entries_on_disk, tmp_path) == [*ours, theirs]
     after = await _told(folds, log, _save(tmp_path, "w0003"))
     assert _list_failures() == failed + 1, "the next round is not refused again"
-    assert [e[1] for e in _entries_on_disk(tmp_path)] == [ours[0][1], theirs[1], reset.token, refused, after]
-    assert [e[0] for e in _entries_on_disk(tmp_path)] == [1, 2, 3, 4, 5]
+    assert [e[1] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == [
+        ours[0][1],
+        theirs[1],
+        reset.token,
+        refused,
+        after,
+    ]
+    assert [e[0] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == [1, 2, 3, 4, 5]
     await folds.close()
 
 
@@ -1345,7 +1356,7 @@ async def test_a_commit_s_entry_carries_its_bracket_and_an_older_writer_s_record
     log.records[log.seq] = read_epoch_change_body(body, _T, older)
     folds.committed({_T: older_file}, {_T: older}, version=5, in_flight_from=None)
     await folds.wait()
-    listed = _entries_on_disk(tmp_path)
+    listed = await asyncio.to_thread(_entries_on_disk, tmp_path)
     assert [(entry[1], entry[2], entry[9], entry[10]) for entry in listed] == [
         (token, bracketed, s_min, s_min + 9),
         (older, older_file, s_min + 20, None),
@@ -1370,7 +1381,7 @@ async def test_records_that_left_the_log_before_any_round_heard_them_are_a_gap_t
     publish_full_manifest(tmp_path, term=5, tables={_T: FullTable(version=lost)})
     again = await _started(tmp_path, log, workers, version=6)
     after = await _told(again, log, _save(tmp_path, "w0003"))
-    listed = _entries_on_disk(tmp_path)
+    listed = await asyncio.to_thread(_entries_on_disk, tmp_path)
     assert [e[0] for e in listed] == [1, 2, 3]
     assert listed[1][1] == lost and listed[1][11] == first and listed[1][2] is None
     assert listed[2][1] == after
@@ -1441,7 +1452,7 @@ async def test_a_record_the_log_dropped_before_the_writer_listed_it_is_a_gap_and
     folds.committed({_T: gone_file}, {_T: gone}, version=5, in_flight_from=None)
     await folds.wait()
     after = await _told(folds, log, _save(tmp_path, "w0003"))
-    listed = _entries_on_disk(tmp_path)
+    listed = await asyncio.to_thread(_entries_on_disk, tmp_path)
     assert [e[0] for e in listed] == [1, 2, 3], "the list moved on past the drop"
     assert listed[1][1] == gone and listed[1][11] == first and listed[1][2] is None, "the dropped span is a gap"
     assert listed[2][1] == after
@@ -1461,8 +1472,11 @@ async def test_a_list_started_now_holds_every_record_the_log_still_holds(
     kept = [log.commit(_T, _save(tmp_path, f"w000{n}")) for n in range(1, 3)]
     publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept[-1])})
     folds = await _started(tmp_path, log, workers)
-    assert [e[1] for e in _entries_on_disk(tmp_path)] == kept
-    assert json.loads(delta_list_block_path(tmp_path, _T, _INC, 0).read_bytes())["starts_after"] == gone
+    assert [e[1] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == kept
+    assert (
+        json.loads(await asyncio.to_thread(delta_list_block_path(tmp_path, _T, _INC, 0).read_bytes))["starts_after"]
+        == gone
+    )
     answer = await _at(log, tmp_path, workers, DeltaListPosition(f"{_INC}:0", 0), kept[-1])
     assert answer.span.reason == "before_list"
     await folds.close()
@@ -1506,7 +1520,9 @@ async def test_a_fileless_reset_the_full_already_covers_is_listed_as_history_and
     publish_full_manifest(tmp_path, term=1, tables={_T: FullTable(version=kept[-1])})
     met = _fileless_met()
     folds = await _started(tmp_path, log, workers)
-    assert [e[1] for e in _entries_on_disk(tmp_path)] == [reset, *kept], "listed: the list follows the log"
+    assert [e[1] for e in await asyncio.to_thread(_entries_on_disk, tmp_path)] == [reset, *kept], (
+        "listed: the list follows the log"
+    )
     assert _fileless_met() == met, "history, not a fault: not counted"
     token = await _folded(folds, log, tmp_path, "w0003", 5)
     assert token == f"{_INC}:{log.seq}", "the table's next commit is folded"
@@ -1810,7 +1826,7 @@ async def test_the_owner_hears_an_owed_file_as_its_list_follows_the_table_and_wr
     read = read_delta_key_rows(tmp_path / owed, state_column="state", table=_T)
     assert read.confirmed and read.prefixes.column(PREFIX_WIDTH).to_pylist() == [0]
     assert log.walks - walks == 1, "heard on the list's own walk"
-    listed = {entry[1]: entry for entry in _entries_on_disk(tmp_path)}
+    listed = {entry[1]: entry for entry in await asyncio.to_thread(_entries_on_disk, tmp_path)}
     assert reset in listed
     await folds.close()
 

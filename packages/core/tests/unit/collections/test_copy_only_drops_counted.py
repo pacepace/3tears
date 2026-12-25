@@ -176,14 +176,16 @@ async def test_a_copy_only_drop_adds_exactly_the_rows_it_removed_to_the_let_go_c
     dashboard reading the count would not see the writer's drops (the owner's ruling of 2026-12-03)."""
     world = await asyncio.to_thread(_World, _volume)
     async with _copy(world, tmp_path) as (backend, store, caught_up):
-        assert _runs(store) == {_OLDER: RUN_ROWS, _KEPT: RUN_ROWS}
+        assert await asyncio.to_thread(_runs, store) == {_OLDER: RUN_ROWS, _KEPT: RUN_ROWS}
         before = _let_go_rows(LSF)
         delta = world.delta()
         delta.arrow(lsf_runs(0, 2, 1), _NAMES)
         delta.copy_clears([{"state": _STATE, "run_id": _OLDER}])
         world.commit(delta, "drop-older", _NEWER)
         await caught_up()
-        assert _runs(store) == {_KEPT: RUN_ROWS, _NEWER: RUN_ROWS}, "the older run dropped from the copy"
+        assert await asyncio.to_thread(_runs, store) == {_KEPT: RUN_ROWS, _NEWER: RUN_ROWS}, (
+            "the older run dropped from the copy"
+        )
         assert backend.let_go == {LSF: RUN_ROWS}
         assert _let_go_rows(LSF) == before + RUN_ROWS
 
@@ -206,7 +208,7 @@ async def test_a_key_a_later_epoch_writes_again_is_neither_removed_nor_counted(_
         rewriting.deletes([tuple(kept.column(column)[0].as_py() for column in LSF_KEY)])
         world.commit(rewriting, "write-older-again", _OLDER)
         await caught_up()
-        assert _runs(store) == {_OLDER: again, _KEPT: RUN_ROWS - 1, _NEWER: RUN_ROWS}
+        assert await asyncio.to_thread(_runs, store) == {_OLDER: again, _KEPT: RUN_ROWS - 1, _NEWER: RUN_ROWS}
         assert backend.let_go == {LSF: RUN_ROWS - again}
         assert _let_go_rows(LSF) == before + RUN_ROWS - again
 
@@ -222,7 +224,7 @@ async def test_an_ordinary_clear_adds_nothing_to_the_let_go_count(_volume: Path,
         delta.arrow(lsf_runs(0, 2, 1), _NAMES)
         world.commit(delta, "replace-older", _NEWER)
         await caught_up()
-        assert _runs(store) == {_KEPT: RUN_ROWS, _NEWER: RUN_ROWS}
+        assert await asyncio.to_thread(_runs, store) == {_KEPT: RUN_ROWS, _NEWER: RUN_ROWS}
         assert backend.let_go == {}
         assert _let_go_rows(LSF) == before
 
@@ -239,6 +241,12 @@ _RESULTS_SCHEMA = pa.schema(
 _RESULTS_KEY = ("state", "office_key", "candidate_id")
 _OTHER = "other"
 _OTHER_SCHEMA = pa.schema([pa.field("id", pa.int64())])
+
+
+def _candidates(store: SharedArrowStore, version: str) -> list[int]:
+    """the candidates ``results`` holds in ``version``, sorted: a mapped read, so the async tests call it on a thread."""
+    with read_version(store.root, version) as mapped:
+        return sorted(mapped.tables["results"].column("candidate_id").to_pylist())
 
 
 def _results(candidates: range) -> Any:
@@ -280,8 +288,7 @@ async def test_a_row_a_hook_lets_go_and_a_drop_removes_in_the_same_apply_is_coun
         assert _let_go_rows("results") == before + 3
         current = store.current
         assert current is not None
-        with read_version(store.root, current.name) as mapped:
-            held = sorted(mapped.tables["results"].column("candidate_id").to_pylist())
+        held = await asyncio.to_thread(_candidates, store, current.name)
         assert held == [0, 1, 2, 6, 7, 8, 9]
     finally:
         await backend.close()
@@ -319,8 +326,7 @@ async def test_a_caller_staging_directly_marks_its_copy_only_drops_and_they_coun
         assert _let_go_rows("results") == before + 4
         current = store.current
         assert current is not None
-        with read_version(store.root, current.name) as mapped:
-            held = sorted(mapped.tables["results"].column("candidate_id").to_pylist())
+        held = await asyncio.to_thread(_candidates, store, current.name)
         assert held == list(range(4, 12))
     finally:
         await copy.close()

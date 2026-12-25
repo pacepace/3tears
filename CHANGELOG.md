@@ -6,6 +6,534 @@ packages (bumped in lock-step).
 
 ## Unreleased
 
+## v0.102.0 -- 2026-12-24
+
+### evals: an action's parameters refuse the argument combinations its operation refuses
+
+**Fixed:** an eval action's parameter model admitted a combination of arguments that its handler, or the operation it
+calls, then refused from the arguments alone, so an agent sent a call the tool's schema called valid and learned the
+rule from the refusal. Each rule is now held by the parameter model too, a `model_validator` calling the operation's
+own rule through `refused_as_input` (new in `threetears.evals.actions.params`), so the rule is stated once, where the
+operation states it, and the call is refused before the handler runs. `MountedTool.call` refuses such a call as the
+operation refused it: `validation_failed` (422), the same reason and `remedy:` line, and a recovery naming the
+parameters at fault. The operations keep their rules for a host that calls them directly. No JSON-schema keyword is
+added. The models and their rules:
+
+- `bars_propose`: exactly one of campaign_id and schedule.
+- `report_read`: include_sessions only with format json.
+- `campaign_create`: an aspect in aspects or one adopted with aspects_from.
+- `campaign_update`: something to change (a field given non-null, or control_from_run_id, whose null clears it);
+  short_names not beside aspects; arm_short_names not beside campaign_arms.
+- `campaign_record`, `campaign_disposition`: person exactly with made_by person, call_model exactly with made_by
+  model, on_behalf_of only with a model.
+- `writer_case_mint`: exactly one of campaign_id, analysis_id and snapshot_id; two different set names.
+- `runs_attest`: each coordinate stated in its own parameter; served_model with coordinate served_model.
+- `scope_pivot`: launched_run_ids only with predicted_cost.
+- `scope_export`: export_after_case_id only with export_after_run_id, which is one of export_run_ids when they are
+  named.
+- `campaign_export`: export_after_doc_type and export_after_document_id together, the type one the engine stores.
+- `run_launch`, `launch_estimate`: a case set not beside n_variations; spend_mode monitoring refused (only a
+  schedule's tick launches in it). `sweep_launch`: monitoring refused, and its arms and case set held to the sweep's
+  own arguments (`SweepArguments`), which its handler read.
+- `blind_read_create`: exactly one of campaign_id and run_ids; candidate and read_aspect only with a campaign.
+  `blind_read_answer`, `blind_read_sitting_answer`: a skip carries no verdicts or prefer.
+- `claim_read_create`: exactly one of campaign_id and run_ids; read_aspect only with a campaign; claim_items not beside
+  per_stratum. `claim_read_answer`: a skip carries no claim_answers. `claim_recheck`: exactly one of campaign_id and
+  run_ids; read_aspect only with a campaign.
+- `label_queue_list`: exactly one of campaign_id, run_ids and read_id; criteria not with read_id; rater only with
+  read_id. `label_queue_rate`: one source; draft_by not with read_id; prefer and skip only with read_id; a skip
+  carries no verdicts or prefer.
+- `decision_sensitivity`: range_low at or below range_high; neither below zero for a margin or a floor.
+- `measure_read`: vs_control not read by arm; aspect_filter not by task or cell. `measure_breakdown`: aspect_filter
+  only with slice_by stratum.
+- `settle_cases`: two arms with a measure_key and no criterion_id, hypothetical_line or against; one arm with at most
+  one of those three, and a hypothetical_line with its measure_key.
+
+Each rule is a named function of the operation that states it, which the operation calls where it checked before:
+`refuse_a_baseline_not_named_once`, `refuse_sessions_on_a_page`, `refuse_a_misnamed_decider`,
+`refuse_an_unsayable_change`, `campaign_update_writes`, `refuse_a_definition_of_no_aspect` (`ops.analysis`);
+`refuse_a_campaign_of_no_aspect`, `refuse_an_update_said_wrong` (`analysis.campaigns`); `export_cursor`
+(`analysis.reads`) and `refuse_an_export_start_no_page_has`, `refuse_launched_runs_without_an_estimate`
+(`ops.lenses`); `refuse_an_unreadable_cursor` (`ops.campaign_closure`); `refuse_a_case_set_beside_variations`
+(`run.launch`); `refuse_a_draw_not_over_one_source`, `refuse_a_skip_that_answers` (`ops.blind_reads`, over
+`skip_answers_nothing` in `schema.blind_read`); `refuse_a_claim_draw_not_over_one_source`,
+`refuse_a_claim_skip_that_answers` (`ops.claim_reads`, over `claim_skip_answers_nothing` in `schema.claim_read`);
+`refuse_a_recheck_not_over_one_source` (`ops.claim_rechecks`); `refuse_not_one_source`, `refuse_criteria_of_a_read`,
+`refuse_a_rater_of_outputs`, `refuse_a_draft_of_a_read`, `refuse_a_preference_of_an_output` (`ops.label_queue`);
+`refuse_a_sweep_range`, `refuse_an_aspect_off_strata` (`analysis.analyst.analyses`); `refuse_a_read_no_slice_gives`
+(`analysis.analyst.facts`); `refuse_lines_the_arms_cannot_take` (`analysis.analyst.settle`). `update_campaign`,
+`create_campaign`, `measure_read` and `settle_cases` now apply their argument rules before reading the snapshot or the
+store, so a call breaking one and naming something unknown hears the rule first. Held by
+`tests/enforcement/test_eval_action_params_hold_their_argument_rules.py`: every action of the catalogue, and of
+`definition_drift_actions`, is called with its required parameters alone and with its example on a host that trips on
+first use, and fails when its handler refuses such a call as invalid before using the host.
+
+The single values a schema admitted and the operation refused on the value alone are held the same way:
+
+- `runs_list`, `campaigns_list`: a cursor that decodes, is the listing's own, and was read with the call's filters
+  (`runs_list_filters`, `runs_list_after` in `ops.runs`; `campaigns_list_after` in `ops.analysis`, both over
+  `decode_list_cursor`, which reads nothing). The schema cannot state it: the cursor is opaque.
+- `campaign_record`: each bars_overridden entry `<aspect>/<measure>`, its items' schema stating the pattern the
+  validator holds (`CampaignRecordParams.bars`, which the handler now reads the bars through).
+- `judge_second`, `judge_second_estimate`, `judge_drift_check`: the second judge validates, so each dimension of
+  second_judge_config_ids is `<context>.<dim>` (`SecondJudge`'s own rule); the description says so.
+- `campaign_export`: built_by is `module:callable`, the schema stating the pattern `checked_built_by` holds
+  (`BUILT_BY_FORM`, `ops.campaign_closure`).
+- `scope_pivot`: predicted_cost reads as a launch estimate or a cost estimate (`read_predicted_cost`, `ops.lenses`).
+  The schema cannot state it: a flat parameter list holds no nested model.
+- `arms_compare` (two), `settle_cases` (one or two): arm_ids name that many arms, none twice once each is read to its
+  id (`refuse_an_arm_count`, `analysis.analyst.compare`, which `refuse_arms` calls with the snapshot's arms for the
+  remedy). The tool's shared arm_ids schema already bounds it to one or two.
+
+A pattern is put in the schema with `json_schema_extra` from the same compiled expression the rule matches with, so
+the refusal is the rule's own (`validation_failed`, its remedy), not pydantic's pattern error.
+
+Two catalogue examples now give what a remedy step (`RemedyStep`, `next_step` in `analysis.caveats`) leaves to its
+taker, so the step's call completed from its action's example is one the action takes: `campaign_update`'s names the
+control (control_from_run_id, beside a description, since the declaration is frozen once the campaign holds the run a
+control is from), where it amended the question, which name_control's and a confirmation's step had left a call with
+nothing to change; and `campaign_create`'s declares a floor, which a confirmation's step leaves to the taker. Each
+action's help page and a refused call's recovery show the new example.
+
+**Consumers:** nothing to change. A call that breaks one of these rules is refused before its handler runs, with the
+text it was refused with before; a wrong arm count is refused before the snapshot is read, its remedy pointing to
+campaign_overview for the arms, where it listed them. Not changed: a writer_promotion pairwise_job naming no job,
+which only the job store can answer.
+
+### search: content decoding refuses only what it cannot decode, and its failures stay typed
+
+**Fixed:** four ways the standalone transport's own content decoding (v0.98.0) turned a readable answer into a
+failure, and two ways a decoding failure escaped untyped (#1623, #1624, #1625):
+
+- **An undecodable `robots.txt` no longer allows every page.** `extract` parsed the empty body `StandaloneTransport.fetch`
+  answers for bytes it could not decode (`Content-Encoding: br` sent unasked, a cut or corrupt gzip body) as a robots
+  file with no rules. After the status checks, such a body is now an unreadable robots file, so the host's
+  `robots_unreadable` decides: under `deny` the page is not read ("try again"), under `allow` it is read and the note
+  says why the robots file could not be read.
+- **A page worker that dies decoding a body is a typed failure of that read.** `StandaloneTransport.fetch` and
+  `StandaloneTransport.request` let the host pool's `BrokenProcessPool` out raw, so `extract` (and `web_fetch`) raised
+  it, and because the pool is shared every body in its hands failed the call that held it. Each such read now raises
+  `TransportFailed` ("try again"), which `extract` records as a failed read; the host's pool (3tears-core's
+  `ProcessWorkers`) replaces itself at its next job, so the next body in the same call decodes.
+- **A `Content-Encoding` token that names no coding is read past** (`utf-8`, `none`, anything not a coding), as
+  httpx's decoder read past it, and the body is decoded by the codings that are named. Only a coding in the IANA
+  registry the transport cannot undo is refused: `br`, `zstd`, `compress`, `x-compress`, `aes128gcm`, `dcb`, `dcz`,
+  `exi`, `pack200-gzip`. `x-gzip` is now read as gzip (RFC 9110 §8.4.1.3); before, it was refused, and httpx returned
+  it still compressed. The record's `content_encoding` still lists the header's tokens as sent.
+- **Stray bytes after a complete gzip body keep the page.** `received_body` took them for another member and threw the
+  decoded page away as corrupt. Another member now starts only where the rest begins `1f 8b`; anything else ends the
+  body, as zlib and httpx's decoder treat it. A member that begins `1f 8b` and does not decode still fails the read.
+  Bytes after a `deflate` stream's end are still refused, as before.
+- **A provider's error answer whose body does not decode reaches the adapter as its status.** `StandaloneTransport.request`
+  raised a plain `TransportFailed` for any undecodable body, so a 401, 429 or 5xx lost its status and `Retry-After`
+  (a 429 became `TransportFailed`, not `RateLimited`). It now raises only for a 2xx; a non-2xx comes back with its
+  status and headers, an empty body and `TransportResponse.content_undecodable` saying why.
+- **A heavy fetcher's undecodable answer is a failed read, not a `ValidationError`.** When a `HeavyFetcher`'s answer
+  carried received facts and `content_undecodable`, `extract` built a `FetchRecord` the record refuses (a rendered page
+  has no received bytes) and raised. It now records the read failed with no fetch record, as for a transport that
+  states no received facts.
+
+**Consumers:** nothing to change. A search adapter now sees an error status whose body did not decode as that status
+(`RateLimited`, `AuthFailed`, ...) where it saw `TransportFailed`.
+
+### core: filtered reads and deletes, decimals on SQLite, constant defaults and a saved empty list agree on every store
+
+**Fixed:** seven faults in core's row filters, DDL and tiers (pacepace/3tears#1661), each reproduced on the stores
+it touches before the fix:
+
+- `delete_where` (`SqlL3Backend`, `SqliteL3Backend`, `FilterDeletingStore`) ran its filters one after another a page
+  at a time, so a `within` membership in the table deleted from judged what earlier pages had left: deleting
+  parents and their children (`[equals kind x, within parent_id in kind x]`) deleted the parents and left every
+  child. A filter the delete can change, one with a `within` membership in the table deleted from or in a table
+  whose declared foreign keys delete or null its rows when a row the delete reaches goes (`ON DELETE CASCADE` /
+  `SET NULL`), now has the key of every row it names read before any row goes; every other filter names the same rows
+  however much went before it, so it is still read and deleted a page of keys at a time, holding one page (new
+  `threetears.core.backends.row_filter.delete_named`, which both stores call). Every filter judges the rows as they
+  were before the delete began. On BigQuery one statement already did; a delete whose filters spill past one job's
+  parameters and name rows by a membership in the table itself in a later job is now refused with a `ValueError`
+  saying to give such filters first (`BigQueryL3Backend.delete_where`).
+- `fetch_where` and `scan` lost every row past one holding a null in a column of the index they paged by:
+  `TableSchema.keyset_order` now never pages on an index whose columns after the filters' lead hold a nullable
+  column (a key column, or one declared not nullable, only).
+- A `None` in `RowFilter.among` was ignored and one in `not_among` made the filter match no row (`NOT IN` over a
+  null). A `None` now names the null, as in `equals`: `among=[a, None]` reads `a` and the nulls, `not_among=[a,
+  None]` every row that is neither, and a `None` is never bound into a set (BigQuery binds no array holding one).
+- On SQLite a `NUMERIC` compared and ordered as its text: `newest_by` put `9.00` above `100.00`, `equals 9` missed
+  `9.00`, and `min`/`max`, a decimal key and a unique index went by text. Every `NUMERIC` column the
+  `SqliteL3Backend` creates is now declared with an exact decimal collation (`Decimal`, never a float), so every
+  comparison, order, aggregate and index of it is by value, as on Postgres; `1.5` and `1.50` are one key. The file
+  then needs the collation to compare those columns: a connection the store did not open (a script that inspects or
+  migrates the file, another program, the `sqlite3` shell) reads the rows but is refused any statement that compares,
+  orders or indexes such a column (`no such collation sequence`). New:
+  `threetears.core.backends.sqlite_file.register_decimal_collation(conn)` registers it on a `sqlite3` connection, the
+  store's own included, and `SqliteStoreFormatError`'s "Migrate the file" now names it.
+  `docs/adoption/core-sqlite.md` says what needs the collation and how a script migrates a table made before it. Kept
+  over an order-preserving text encoding, which needs no collation: one that keeps the written text holds `1.5` and
+  `1.50` as two keys, one written at the column's scale has no form for a `NUMERIC` declared without one, and either
+  would change the file's format again.
+- `fetch_where` with a `limit` and no `newest_by` answered the first rows of whichever index the equality filters led
+  on Postgres and SQLite, and of the key on BigQuery. A limited read is now paged by the primary key on every store,
+  so a limit names the same rows on each (`FilteredReadingStore.fetch_where`).
+- A `server_default` was spelled without looking at the column's type. `Column` now refuses, when declared, a date
+  column's default that is not a quoted ISO date (`now()` and `CURRENT_DATE` depend on a zone the column does not
+  hold) and a string-list column's that is not the empty list (`'{}'`, `ARRAY[]::text[]`). The SQLite store reads a
+  constant default as Postgres reads it for the column's type and keeps it in its own form (a boolean `'t'` as `1`, a
+  uuid's canonical text, an instant's UTC text, a list as JSON) and takes `NULL`; the BigQuery store writes it as
+  its typed literal (`DATE '...'`, `TIMESTAMP '...'`, `TRUE`, a uuid's canonical text) and declares no default on an
+  array column, whose rows hold the empty array; a constant either cannot keep is refused when the table is
+  registered. New: `schema_sql.default_literal`, `schema_sql.default_value`.
+- A string-list column saved as `None` read back `None` from the saving process's L1 and `[]` everywhere else. Rows
+  are now kept in L1 through `schema_sql.read_string_list`, the one rule `normalize_read_value` and
+  `decode_l2_value` read by, so the saving process reads `[]` too.
+
+**Consumers:** a SQLite store file holding a table with a `NUMERIC` column, created before this release, is refused
+when the collection is built (`SqliteStoreFormatError`, naming the column): that column compares as text and SQLite
+cannot change a column's collation in place, so the table is rebuilt (create it anew under the declared schema and
+copy its rows, on a connection that has called `register_decimal_collation`: `docs/adoption/core-sqlite.md`,
+"Migrating a file") or the file moved aside. A date or string-list column declaring another default now raises
+`ValueError` at import. A caller that relied on `fetch_where(limit=...)` following an index's order gets key order.
+
+### langgraph: a written tool call's corrective round is marked, and `without_corrections` leaves it out
+
+**New:** `WrittenToolCallMiddleware` marks both messages of a corrective round, the model's rejected written reply
+(swapped in place by its id) and the `HumanMessage` asking it again, through `threetears.langgraph.mark_correction`.
+`threetears.langgraph.without_corrections(messages)` returns a thread's messages without them, for a host rendering
+the history to the person. The model reads both on later turns as before, and the mark (a key in `additional_kwargs`)
+is not sent to the provider.
+
+**Consumers:** a host that ran the middleware with `max_corrections=0` so its rendered history showed no re-ask can
+render `without_corrections(messages)` and keep the corrective rounds.
+
+### langgraph: `langgraph-checkpoint` is 4.2.0 or newer
+
+**Changed:** `3tears-langgraph` requires `langgraph-checkpoint>=4.2.0` (was `>=4.0`). An earlier checkpoint builds
+langchain's `Reviver` without `allowed_objects`, so a current `langchain-core` (1.8) raises a
+`LangChainPendingDeprecationWarning` at every import of `threetears.langgraph.serde`.
+
+**Consumers:** a lock holding an older `langgraph-checkpoint` moves to 4.2.0 or newer when it takes this release; a
+warning filter for that import can go.
+
+### models: a `UsageAccumulator` built without rates prices each call at its own model's prices
+
+**Changed:** `UsageAccumulator` built with no price at all prices each call, as it ends, at the prices
+`get_capabilities` holds for the call's model, a registered capability override included, where it reported no cost.
+`create_chat_model` stamps the catalogue id it was given on every call's run metadata (`threetears_model_id`) so the
+accumulator finds it; a model built elsewhere is found by langchain's `ls_model_name`. One call whose model has no
+input and output price makes `cost_usd` `None`. Built with any price, it prices every call at those prices, as before;
+built with prices that lack an input or an output price (only `cost_per_request`, say), it prices no call and now logs
+a WARNING saying so when it is built, where it switched off pricing by model in silence. A model's prices are read
+out of its capabilities in one place, new `TokenRates.of(capabilities)` (with `TokenRates.prices_a_call` and
+`TokenRates.as_arguments()`), by the accumulator and by `create_chat_model`'s tracker callback alike, so a price added
+to `TokenRates` reaches both.
+
+**Consumers:** a host that builds the accumulator before it resolves the model gets `cost_usd` with no rates of its
+own, once the model's prices are registered (as capabilities or an override).
+
+### observe: `render_metrics()` renders the default registry for a host's `/metrics` route
+
+**New:** `threetears.observe.render_metrics()` returns `(content_type, body)`, prometheus' text exposition of the
+default registry, where `counter`, `histogram`, `gauge` and `metered` register. It is the shape `HealthServer`'s
+`metrics_provider` takes. Without prometheus_client it returns an empty plain-text body and logs one WARNING, at its
+first render, naming the extra to install (`3tears-observe[prometheus]`). An `InflightRequestsGauge`
+keeps a registry of its own, which its `render` serves, as before.
+
+**Consumers:** a host that imported prometheus_client only to serve `/metrics` can serve `render_metrics()` instead.
+
+### web-chat: `onClose` hears each socket's close and can stop the reconnecting
+
+**New:** `openChatSocket`'s `onClose(event, attempt)` handler is called for each socket's close, before any reopen,
+with the close event (`code`, `reason`, `wasClean`) and the socket's number, from 1. Returning `false` reopens no
+more: the status becomes `stopped`, told through `onStatus`. A throw in it still reopens and is raised again.
+`useChatSocket` forwards every handler the socket calls, `onClose` included, and its `status` can now read `stopped`.
+
+**Consumers:** an app that wrapped the WebSocket constructor to read close codes can return `false` from `onClose`
+for a code that means the socket must not come back.
+
+### core, interfaces: a nearest read answers its rows nearest first on every store
+
+**Fixed:** a vector read's rows could come back out of distance order. `read_nearest_statement` wraps the read
+(`SELECT ... FROM (<the read> LIMIT k) AS n ORDER BY n._nearest_distance`) to re-sort the kept rows by distance, but
+the subquery is ordered by the very distance it selects as that column, so neither PostgreSQL nor YugabyteDB planned a
+sort above it and the answer's order was the index scan's. On PostgreSQL that is `hnsw.iterative_scan =
+relaxed_order`'s: 31 of 100 dedup reads at k=40 of a 20,000-memory owner with half its rows retracted answered a row
+after a less similar one. On YugabyteDB a `ybhnsw` scan that reads a second page (pacepace/3tears#1685's world): 2 of
+100 (a similarity of 0.8908 after 0.8897). The wrapper now orders by `n._nearest_distance + 0`, an order the subquery
+does not claim, so the plan sorts the kept rows on both engines (pgvector's relaxed-order recipe writes the same `+ 0`).
+`read_nearest` keeps a row's first copy in that order, so its answer is nearest first after the dedupe and widening too.
+
+**Consumers:** nothing to change. A statement pinned as text in a consumer's test ends in `+ 0` now.
+
+### core: a nearest read answers k distinct rows whenever k distinct rows match
+
+**Fixed:** on YugabyteDB a vector read could answer the same row twice (pacepace/3tears#1685). When a filter its
+storage cannot apply (memory's `NOT (tags ? 'retracted')`) drops rows of a `ybhnsw` index scan's page, the scan reads
+a second page, and that page starts with the last rows of the first. With half of a 20,000-memory owner retracted, 56
+of 100 dedup reads at k=40 answered a memory twice and were 92 rows short in all; none at k=5 or k=10, none with no
+such filter, none before the rows were updated (the repeated rows were not the updated ones). `read_nearest` now
+keeps the nearest copy of a row, told by the table's declared primary key (its columns pinned to one value left out,
+any other key column read and dropped after), and asks again for twice the rows while it is short of `limit` and the
+store may hold more: until it has `limit` distinct rows, a page comes back shorter than asked, or twice the rows bring
+no new one. Six doublings at most; past them it answers the distinct rows it holds and logs an ERROR. Each ask again
+is counted in `threetears_nearest_widenings_total{table}`, so how often a store's repeats make a read send a costlier
+statement is a rate to watch, not only the ERROR past the last. A read joined in
+one statement keeps each ranked row once inside the statement (`DISTINCT ON` the key, the ranked rows counted before
+it) and limits the joined rows apart from the ranked read. A relation with no declared key is read once, as before.
+PostgreSQL answered no repeat and answers the same rows. With `records=True`, a read that had to add a key column
+answers dicts.
+
+**Added:** `threetears.core.testing.keyed_statements.decode_nearest` reads back a ranked read `read_nearest` sent,
+and its `NearestStatement.answer(rows)` answers it over the rows a test's store ranks (nearest or best first) as the
+database does: the ranked read's `LIMIT`, and the joined statement's `DISTINCT ON` and ranked count.
+
+**Consumers:** a unit test whose fake pool answers a joined ranked read (`joins=` over a table with a declared key)
+with canned rows now fails with a `KeyError` on the ranked count the statement selects. Answer it with
+`decode_nearest(sql, args).answer(rows)`, never by naming the count's column. Nothing else to change.
+
+### tool-contract, agent-tools, agent-workspace: a TearsTool's argument rules hold at the call boundary
+
+**Fixed:** five TearsTools refused, in their bodies, argument combinations their hand-written JSON schemas admitted,
+and no validator reads such a schema: `date_math` (`add` with `until`), `timezone_converter` (neither zone),
+`unit_converter` (no value, quantity or from_unit; a value without from_unit, which converted a dimensionless number),
+`report` (neither content nor findings) and `workspace_create` (`from_template` with `from_workspace`). A TearsTool
+now declares such rules as `argument_rules` (`TearsTool.argument_rules`, built with `at_least_one_of`,
+`never_together` and `needs` from the new `threetears.tool_contract.argument_rules`, re-exported by
+`threetears.agent.tools.base_tool`); `TearsTool.run` refuses a call that breaks one before `execute` runs, as a failed
+`ToolResult` coded `MALFORMED_REQUEST` whose text opens with `TOOL_ERROR_PREFIX` (now the contract's,
+`threetears.tool_contract.tool.TOOL_ERROR_PREFIX`; `threetears.agent.tools.utils.TOOL_ERROR_PREFIX` is the same object) and
+names the arguments to give. `with_argument_rules` writes each rule into the description of each argument it names,
+and the base applies it to whatever a subclass's `mcp_schema` returns (`TearsTool.__init_subclass__` wraps each
+class's own `mcp_schema`), so every reader of the schema (`run`'s coercion, `ToolServer`'s registration manifest,
+`threetears.tool_contract.mcp_face.mcp_tool`, `threetears.agent.tools.langchain_adapter.to_langchain_tool`, a
+consumer's own call) is told the rules a tool declares, and no tool applies them itself; an `mcp_schema` that is a
+property, classmethod or staticmethod is refused when the class is made. An argument counts as given unless it is absent, `None`,
+a blank string, an empty list or object, or the value its schema declares as its `default` (`given_arguments`). The
+body checks the rules now hold are gone from `date_math`,
+`timezone_converter` and `workspace_create`. `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py` now
+walks every TearsTool too: each declared rule names arguments its schema declares and is said in their descriptions,
+and a schema that requires nothing with no at-least-one rule is listed with what its tool does with the empty call.
+
+New: `ArgumentRule`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules`, `given_arguments`,
+`HoldsArgumentRules` in `threetears.tool_contract`; `TOOL_ERROR_PREFIX` in `threetears.tool_contract.tool`.
+
+**Consumers:** a refused call to these five tools is now coded `MALFORMED_REQUEST` (HTTP 400 on the platform's faces)
+and refused before the tool runs; `WorkspaceCreateTool.execute` called directly, past `run`, no longer refuses both
+sources. A consumer TearsTool may declare its own rules the same way, and its schema says them without its
+`mcp_schema` doing anything.
+
+### agent-tools, agent-wake, agent-skills, agent-memory: a tool's argument schema refuses the calls its tool refused
+
+**Fixed:** a tool input model admitted an argument combination its tool's body then refused, so the model sent a call
+the schema called valid and learned the rule from an error. Each rule is now the model's, declared with the TearsTools'
+rule type: the model mixes in `HoldsArgumentRules` (`threetears.tool_contract.argument_rules`) and declares
+`argument_rules`, so validation refuses the call before the tool runs in the words `ArgumentRule.refusal` writes for a
+TearsTool, naming the fields to give, and each field the rule is on ends its description with the rule's sentence,
+since that is what the model reads. "Given" means what it means for a TearsTool: present, not blank or empty, and not
+the field's default (a clear flag left `false` is not given). A rule adds no JSON-schema keyword, so the schema a provider is sent is the one it took before; the rule is in the field descriptions because the claude-cli path drops a schema's root description (`self_contained_input_schema`).
+`CompleteTodoInput`, `UpdateTodoInput`, `RemoveTodoInput`: a todo_id or a title. `UpdateTodoInput`: new_title,
+is_completed or new_list_name. `WakeFiresInput`: a schedule_id or a subscription_id, one of the two.
+`ScheduleUpdateInput`, `WebhookSubscriptionUpdateInput`: a value and the flag that clears it never together.
+`SkillCreateInput`, `ToolSkillCreateInput` (and so `CreateSkillRequest`): at least one of body, tool_additions and
+tool_restrictions (and tool, where tool skills are offered); a body and a tool never both; arguments only with a tool.
+`ToolSkillUpdateInput`: a new body and a new tool never both (now said in both descriptions), and no arguments with
+tool `""`. `MemoryUpdateInput`: at least one of content, memory_type and alias (now said in their descriptions); a
+blank one is no change. `MemorySearchInput` (query, ids or alias) and `MemoryRecallInput` (memory_id or alias; at most
+one chunk mode) hold theirs the same way and say them. A refused call raises `ValidationError` from the tool, as a
+refused `MemoryRecallInput` did; LangGraph's `ToolNode` and `ToolExecutor` hand its message to the model, and
+`ToolExecutor.invoke_with_tools` logs it at INFO ("Tool call refused by its input schema"), keeping ERROR ("Tool
+execution failed") for a failure inside the tool. Held by
+`tests/enforcement/test_tool_inputs_hold_their_argument_rules.py`: every tool input model the sources name as
+`args_schema=` refuses the empty call unless its tool answers it, says each rule it declares in its fields'
+descriptions, and holds a hand-written model validator only to judge one value (listed with what it checks).
+
+**Consumers:** a `POST /skills` body carrying no body, tool or tool list, or a body and a tool, now fails
+`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. agent-wake, agent-skills
+and agent-memory now depend on 3tears-tool-contract, and agent-memory on 3tears-interfaces. The TearsTools whose
+hand-written JSON schemas no validator reads hold their rules through `TearsTool.argument_rules` (the entry above). Not
+changed: the evals actions' params models.
+
+### langgraph, agent-tools: a tool result of content blocks is offloaded and saved whole, never as a repr
+
+**Fixed:** a tool result whose content is a list of blocks (an MCP tool's text and image) was read with `str()`.
+`ToolResultOffloadMiddleware` measured and stored the list's Python repr, and rewrote a result under the threshold to
+that repr, so the model lost its blocks even when nothing was offloaded. It now leaves a result it does not offload as
+it was, and measures and stores text blocks as their text and any other list as its JSON, every block's weight counted
+and every block recoverable. `create_context_save_node` saves a result of blocks as its text blocks
+(`threetears.interfaces.message_text.message_text`), not the repr with an image's data in it. The streaming token reader reads
+content blocks through `message_text` too, where it held a copy of it.
+
+**Consumers:** nothing to change.
+
+### agent-memory, agent-tools, langgraph, interfaces, models: a thinking model's reply is read by its text blocks
+
+**Fixed:** a model that thinks before it answers replies with `content` as a list of blocks (a `thinking` block,
+then `text`). Memory extraction's worthiness, extraction and resolution calls and Dream consolidation called `str()`
+on that list and parsed the repr as JSON, so the parse failed and the turn's memories, or the cluster's gist, were
+lost (pacepace/3tears#1637). `ToolRouter.route` raised `AttributeError` on such a reply, and `ToolExecutor`'s output
+was the list's repr. Every one now reads the reply through one function, `threetears.interfaces.message_text.message_text`,
+which joins a message's `text` blocks and bare strings and drops every other block, the way `BaseMessage.text` does. It
+lives in 3tears-interfaces, needing only the stdlib, so 3tears-models reads a reply through it too:
+`promote_written_tool_calls` (`threetears.models.written_tool_calls`) finds and cuts a written tool call in a content
+list's bare-string item, where its own reader dropped those items. A plain string reply
+reads as before. A reply with no text block is a failed model call: `MemoryExtractor.check_worthiness`,
+`extract_candidates` and `resolve_actions` raise `ExtractionModelFailedError` ("the worthiness model's reply held no
+text"), so the turn answers `FAILED`, never "not worth remembering", and Dream logs and skips the cluster.
+`create_context_enrichment_node` searches a message of parts by its text. `ToolExecutor`'s output joins several text
+blocks with nothing between them, as `BaseMessage.text` does, where it put a newline between them.
+
+New: `threetears.interfaces.message_text.message_text`.
+
+**Consumers:** nothing to change.
+
+### git-store: a folder's op-log is trimmed once origin has the commit its newest trailer is on
+
+**Fixed:** nothing trimmed a git-store op-log. `OpLog`'s stream sets no `max_age`, `max_msgs` or `max_bytes`, and
+nothing purged it, so every folder's stream grew in broker memory until a restart wiped it. Now, after each push
+origin takes, `GitRepo` tells every pending tail whose folder the push carried a commit for (new protocol
+`PushedTail`, `pushed(repo)`), and `OpLogTail.pushed` drops the logged ops below the one the newest trailer under the
+folder names, keeping that op, through the new `OpLog.trim(keep_from=N)` (a JetStream purge up to, not including,
+`N`: `first_seq` becomes `N`, `last_seq` and the numbering stay). Nothing is trimmed for a push that failed, for a
+folder whose newest trailer is stale, at 0 or absent, or before origin has the commit, so a process taking the
+repository over from origin still reads back the op its trailer names. A push that trims nothing of a folder's log
+says why at DEBUG (`git_store.tail.trim_skipped`: no trailer, one at 0, a stale one and why it is stale, or a log
+with no `trim`), so a folder whose trailer stays stale, its log growing, can be found. A trim that fails is logged at
+WARNING (`git_store.tail.trim_failed`, naming the folder) and the commit and the push stand; the next push trims again.
+`OpLogTail` trims only a log with a `trim(keep_from=)` method, so an `OpLogLike` without one keeps every op, as
+before.
+
+A takeover that cannot rebuild a folder's saved edits no longer raises out of the claim. The case the trim makes
+likely: a process wins the writer lease on its own clone, cannot fetch origin, and its clone's newest trailer names an
+op the log has since trimmed. Before, the replay's `OpLogError` propagated out of `WriterRole.claim`, so
+`GitRepo.open()` failed and nothing claimed again, a forwarded change got the `OpLogError` instead of
+`NotTheWriterError`, and the watch loop logged it as a failed tick. Now `GitRepo`'s takeover puts every tail's folder
+back as HEAD has it, logs `git_store.takeover.deferred` at WARNING (the folder, whether origin was fetched, the
+sequence the replay asked for and the first one the log holds), and raises the new `TakeoverDeferredError`.
+`WriterRole.claim` gives the lease back and returns `False`, so the process stays a reader and the next claim (the
+watch loop's, or a change that finds no writer) tries again. Without NATS, where the process is always the writer,
+`GitRepo.open()` raises `TakeoverDeferredError`. New in `threetears.nats`: `OpLogTrimmedError`, an `OpLogError`
+that `OpLog.replay` raises for a `from_seq` below the stream's first op, with `from_seq`, `first_seq` and
+`last_seq`.
+
+**Consumers:** nothing to change. A repository with no origin, or `push="never"` and no explicit push, never trims.
+Code that catches `OpLogError` from a replay still catches the refusal. A caller of `GitRepo.open()` without NATS
+may catch `TakeoverDeferredError` (a `GitStoreError`) and open again later.
+
+### core: an L1 on a full volume can delete again
+
+**Fixed:** a `SQLiteBackend` whose volume reached 0 bytes free could never free any. The file is a WAL database: a
+delete appends to the WAL and a checkpoint grows the database by what the WAL holds, so at 0 free every delete,
+every eviction and every `wal_checkpoint` raised `database or disk is full`, as writes did, until the process ended.
+A consumer's cull loop and the ledger's own eviction of `EVICTABLE` rows were both stuck. Reads kept working.
+
+The database now stops growing while a reserve of the volume is still free: `THREETEARS_L1_RESERVE_BYTES`, 8 MiB
+(twice the WAL's kept size) unless set, `0` to hold nothing back. It is SQLite's own page limit
+(`PRAGMA max_page_count`), set from the volume's free bytes as the file is opened, at every ledger measure (30 s) and
+when a write is refused. A write that needs a page past it raises the same `sqlite3.OperationalError`
+(`database or disk is full`) it raised at 0 free; a write that fits pages a delete freed is taken; a delete is never
+refused. The first refusal is logged at ERROR (`L1 volume reserve reached`), once until there is room again.
+
+Measured on a 32 MB tmpfs `/dev/shm` (Linux, `python:3.14-slim`), 64 KiB rows written until refused, then a rewrite,
+a delete of 20 rows and a write:
+
+| | refused at | free then | rewrite a row | delete 20 rows | write after the delete |
+|---|---|---|---|---|---|
+| 0.101.0 | row 449 | 0 bytes | refused | refused | refused |
+| this change | row 347 | 7.1 MB | taken | taken | taken |
+
+The reading of the volume is the ledger's (`L1Ledger.volume_free`): once a directory for a process that opens one L1
+after another, as its budget is read once, and again whenever another store has a file there. No write and no read
+touches the file system for it.
+
+**Consumers:** nothing to change. An L1 volume gives 8 MiB less to rows than it did, so a volume sized with no
+headroom fills that much sooner; the `L1 sizing failure` line and the budget are unchanged. A consumer that catches
+`database or disk is full` from an L1 write sees it earlier and can now delete its way out. The reserve guards the
+database's own growth: another process filling the same volume can still take it to 0.
+
+### core: a load runs its transaction again when YugabyteDB refuses its touch with a conflict
+
+**Fixed:** two kinds of transaction stopped at the first conflict YugabyteDB asks its client to retry (SQLSTATE 40001):
+a load's on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
+(`LoadDelta.replaces`), on a direct pool or through the hub's broker. Every writer of a scope locks that scope's row
+just before its COMMIT, each commit wakes the waiters to a conflict, and a session that loses the database's own 60
+re-runs is refused: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such
+transaction, and one refused as a deadlock (40P01), is now run again whole, five times at most, 0.1 s before the
+second. PostgreSQL refuses none of these for a conflict.
+
+**Changed:** through the hub's broker, a failed reply that names one of those two SQLSTATEs (`sqlstate`) is now raised
+as `asyncpg.SerializationError` or `asyncpg.DeadlockDetectedError`, as on a direct pool, where it was
+`DataLayerUnavailableError`: a read as well as a write, a statement as well as a COMMIT.
+
+**Changed:** a call that commits as it goes raises `DataLayerUnavailableError` for those two refusals, because what
+committed before the refusal stays, and running the call again could write it twice. The refusal is the error's
+`__cause__`. Each such call:
+
+- a load from files (`load_files`, a collection's or a store's), whichever step was refused, the delete of the prefixes
+  it replaces included: on a direct pool it raised the asyncpg error;
+- a batch of more than one statement run statement by statement (`execute_batch(..., transaction=False)`, on
+  `SqlL3Backend`, `BigQueryL3Backend` and `NatsProxyL3Backend`): on a direct pool and on BigQuery it raised the
+  asyncpg error. A batch of one statement still does, on each, since nothing of it landed;
+- `SqlL3Backend`'s `upsert_many`, `delete_many`, `delete_many_returning` and a stamped table's `mark_gone`, given no
+  connection and sent as more than one statement: on a direct pool they raised the asyncpg error. Sent as one statement,
+  or on a transaction, they still do, since nothing landed.
+
+**Consumers:** the hub must name `sqlstate` on the failed reply of a statement or a COMMIT refused with 40001 or 40P01
+(`l3.tx.*` and the statement doors), as it does for a constraint violation. Until it does, a pod still sees
+`DataLayerUnavailableError` and the delete of a load's replaced prefixes still stops at the first refusal. Code that
+catches only `DataLayerUnavailableError` around any statement, a read or a write, to try it again, catches
+`asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` as well: the `retry_on=` a pod gives
+`BackgroundOperation.start_when_needed` or `CoalescedOperation.start_when_needed` among them. Code over a direct pool
+that ran one of the calls above again on one of the two types, or over BigQuery a batch run statement by statement,
+catches `DataLayerUnavailableError`, and first reads what landed. Code that already runs such a call again on
+`DataLayerUnavailableError`, as an outage, now does so for these refusals too, and reads what landed first as well. A
+`CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is safe to
+run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+
+### core: work the database refused and that is run again says so
+
+**Added:** `retry_serialization_conflicts` logs a WARNING at a unit's first refusal, with its SQLSTATE, and an INFO with
+the runs and seconds when a later run answers, two lines at most a unit; and counts every refusal run again in
+`threetears_serialization_reruns_total{what}`. It takes `what` (the unit, a fixed phrase: a metric label) and `extra`
+(what else the log names), both optional. A load, a load's replaced prefixes, an index rebuild, a keyed copy's read and
+the ACL ensures name theirs.
+
+**Consumers:** nothing to change. A caller of your own can name its unit with `what=`.
+
+### core: the unusable-index repair runs a statement again on YugabyteDB's schema version mismatch
+
+**Fixed:** `rebuild_unusable_indexes`, which every migrate run calls, raised the serialization conflict YugabyteDB
+answers a statement right after a failed index build ("schema version mismatch for table ...: expected 3, got 2",
+SQLSTATE 40001), so the migrate run failed. Its duplicate check, and each index's drop and build, are run again on a
+serialization conflict or a deadlock, six times at most, with 3.1 s of waits. Any other error is still raised at once.
+
+**Consumers:** nothing to change.
+
+### core: a page of composite keys, and a keep record's rows, no longer hold the event loop
+
+**Fixed:** a keyed read bound in Arrow made a page of 100 to 10,000 keys of several columns distinct on the caller's
+event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
+millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
+
+**Fixed:** a keyed read driven by `run_inline` does its work where it stands, whatever its size or its answer's form. It
+raised "no running event loop" from 10,000 Arrow keys on, whose distinct keys were found in a worker process, and for
+`read_changed(types=...)` with a changed row, whose table was made on a thread. (`ThreadedDuckDB` and `ThreadedSQLite`
+send each statement to a thread by design; `run_inline` takes `InlineDuckDB` and `InlineSQLite`.)
+
+**Consumers:** nothing to change.
+
+### mcp: the grant cache's cold fill no longer copies every row twice
+
+**Fixed:** `McpToolGrantCollection.load_all_grants` copied each row its backend had already returned as a dict. It
+returns the backend's rows now: 20,000 grants read in about 24 ms, from 27. The rows are the same.
+
+### core: the event-loop stall guard works under a pinned wall clock
+
+**Fixed:** `threetears.core.testing.loop_stall` placed each stall in its test by `time.time()`. A suite whose wall
+clock is pinned (`[suites.<name>.pin]` in `.testament.toml`) read every stall as weeks older than its test and dropped
+it, so the guard failed nothing; stalls are now placed by the monotonic clock. An outermost import that raised is no
+longer charged with the modules it had loaded before it raised, which stay loaded (#1557).
+
+**Consumers:** a suite that loads the guard and pins its clock starts judging stalls again, and may show one that was
+hidden.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

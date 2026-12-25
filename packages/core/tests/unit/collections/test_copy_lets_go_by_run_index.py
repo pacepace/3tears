@@ -236,10 +236,9 @@ async def test_a_run_held_in_a_range_named_part_and_an_overlapping_arrival_part_
         assert not pc.any(pc.and_(pc.equal(now["state"], "VA"), pc.equal(now["run_id"], _FIRST_RUN + 17))).as_py(), (
             "a row of the let-go run is left"
         )
-        assert now.equals(_sorted(_without_run(held, ("VA",), 17)))
+        assert now.equals(await asyncio.to_thread(lambda: _sorted(_without_run(held, ("VA",), 17))))
         for part in rewritten:
-            with pa.memory_map(after[part], "r") as source:
-                listed = run_list_of(pa.ipc.open_file(source).schema.metadata)
+            listed = await asyncio.to_thread(_run_list_at, after[part])
             assert listed is not None and _FIRST_RUN + 17 not in listed.column("run").to_pylist()
         let_go = lines.said("a change's let-go written")
         assert len(let_go) == 1, lines.lines
@@ -281,6 +280,12 @@ async def test_a_let_go_of_three_states_runs_maps_only_the_parts_their_lists_nam
         await backend.close()
 
 
+def _run_list_at(path: str) -> pa.Table | None:
+    """the run list a part's file footer carries: the async tests read it on a thread, never on the loop."""
+    with pa.memory_map(path, "r") as source:
+        return run_list_of(pa.ipc.open_file(source).schema.metadata)
+
+
 def _settled_parts(store: SharedArrowStore) -> dict[str, list[int]]:
     """each held ``settle_runs`` part's runs, from its footer list (as indexes from the first run)."""
     found: dict[str, list[int]] = {}
@@ -309,7 +314,7 @@ async def test_derived_runs_land_in_arrival_parts_and_a_thinning_step_rewrites_o
     try:
         await backend.apply([ChangePage(ROWS, "lsf", pa.concat_tables([_run_rows("VA", 2), _run_rows("VA", 9)]))])
         await backend.apply([ChangePage(ROWS, "lsf", pa.concat_tables([_run_rows("VA", 4), _run_rows("VA", 5)]))])
-        settled = _settled_parts(store)
+        settled = await asyncio.to_thread(_settled_parts, store)
         assert sorted(settled.values()) == [[2, 9], [4, 5]], settled
         assert all(re.search(r"-0-c\d+\.\d+$", part) for part in settled), settled
         assert not lines.said("a change's let-go written")
@@ -318,12 +323,12 @@ async def test_derived_runs_land_in_arrival_parts_and_a_thinning_step_rewrites_o
         assert line["parts_read"] == 1, line
         assert line["rows_lost"] == {"settle_runs": 1}, line
         assert line["written_by_table"]["settle_runs"]["rows_written"] == 1, line
-        settled = _settled_parts(store)
+        settled = await asyncio.to_thread(_settled_parts, store)
         assert sorted(settled.values()) == [[2], [4, 5], [6]], settled
         assert all(re.search(r"-0-c\d+\.\d+$", part) for part in settled), settled
-        assert _held(store, "settle_runs", copy_hooks.SETTLED_RUNS)["run_id"].to_pylist() == [
-            _FIRST_RUN + run for run in (2, 4, 5, 6)
-        ]
+        assert (await asyncio.to_thread(_held, store, "settle_runs", copy_hooks.SETTLED_RUNS))[
+            "run_id"
+        ].to_pylist() == [_FIRST_RUN + run for run in (2, 4, 5, 6)]
     finally:
         await backend.close()
 
@@ -370,7 +375,8 @@ async def test_a_long_scope_at_the_tier_limit_holding_only_range_less_parts_keep
         await backend.apply([ChangePage(ROWS, "lsf", written)])
         files = await asyncio.to_thread(_files, store)
         assert len(files) <= 24, sorted(files)
-        assert (await asyncio.to_thread(_held, store)).equals(_sorted(pa.concat_tables([held, written])))
+        now = await asyncio.to_thread(_held, store)
+        assert now.equals(await asyncio.to_thread(_sorted, pa.concat_tables([held, written])))
     finally:
         await backend.close()
 

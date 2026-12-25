@@ -265,7 +265,9 @@ async def test_a_copy_started_from_the_volume_labels_a_dead_writes_withheld_scop
                 f"pass {attempt + 1} after the start labelled IL held by a write in progress, not only withheld"
             )
             assert stamp.epoch("state:IL") == lock.epochs["state:IL"]
-        assert world.votes("IL") == [20] * _ROWS, "the dead write's rows of a withheld scope were applied"
+        assert await asyncio.to_thread(world.votes, "IL") == [20] * _ROWS, (
+            "the dead write's rows of a withheld scope were applied"
+        )
         assert world.l3.statements == 0
 
 
@@ -308,7 +310,7 @@ async def test_a_copy_started_from_the_volume_never_calls_a_scope_only_withheld_
             assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held, stamp
             # today the copy holds IL's last commit back with the dead write's; a copy that applied it would hold IL at
             # its last committed epoch, and could say so
-            if 30 not in world.votes("IL"):
+            if 30 not in await asyncio.to_thread(world.votes, "IL"):
                 assert "state:IL" not in stamp.withheld, (
                     f"pass {attempt + 1} called IL only withheld while the copy lacks IL's last commit"
                 )
@@ -369,6 +371,6 @@ async def test_a_copy_started_from_the_volume_serves_no_row_of_a_dead_write_the_
             await world.follower.catch_up()
         stamp = world.follower.stamp
         assert isinstance(stamp, PartialStamp) and "state:IL" in stamp.held, "the case: IL is withheld"
-        assert _DEAD_VOTES not in world.votes("IL"), (
+        assert _DEAD_VOTES not in await asyncio.to_thread(world.votes, "IL"), (
             "the copy serves rows of a write that never committed: the fold took them into IL's part"
         )

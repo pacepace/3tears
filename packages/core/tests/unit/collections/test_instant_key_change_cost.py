@@ -31,7 +31,7 @@ from threetears.core.collections.shared_copy import (  # noqa: E402
     SharedCopyBackend,
     apply_job,
 )
-from threetears.core.shared_arrow import JobContext, SharedArrowStore, read_version  # noqa: E402
+from threetears.core.shared_arrow import JobContext, SegmentSlot, SharedArrowStore, read_version  # noqa: E402
 
 _SCHEMA = pa.schema(
     [
@@ -93,6 +93,24 @@ def night() -> Any:
     return _night()
 
 
+def _applied(
+    store: SharedArrowStore, version: str, pages: dict[str, Any], slot: SegmentSlot, plan: ApplyPlan
+) -> tuple[Any, int]:
+    """:func:`apply_job` of ``plan`` over ``version``, the pages handed over and the version mapped on the calling
+    thread, and the peak bytes of Python objects the job made: the tests call it on a thread, as the copy's worker
+    runs a part rewrite off the loop, and as a version's mapping is (its parts' pages fault in from a cold cache)."""
+    with store.handing(pages) as handed, handed.mapped() as tables:
+        with read_version(store.root, version) as mapped:
+            context = JobContext(version=mapped, result=slot, tables=tables)
+            tracemalloc.start()
+            try:
+                outcome = apply_job(context, plan)
+                _, peak = tracemalloc.get_traced_memory()
+            finally:
+                tracemalloc.stop()
+    return outcome, peak
+
+
 async def test_a_five_row_change_beside_the_night_spells_five_keys(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night: Any
 ) -> None:
@@ -124,16 +142,9 @@ async def test_a_five_row_change_beside_the_night_spells_five_keys(
         instants=tuple(_INSTANTS.items()),
     )
     slot = store.reserve(256 << 20)
-    with store.handing({f"p{at}": page.rows for at, page in enumerate(pages)}) as handed, handed.mapped() as tables:
-        with read_version(store.root, current.name) as version:
-            context = JobContext(version=version, result=slot, tables=tables)
-            tracemalloc.start()
-            try:
-                # on a thread, as the copy's worker runs it off the loop: a part rewrite is never the loop's turn
-                outcome = await asyncio.to_thread(apply_job, context, plan)
-                _, peak = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
+    outcome, peak = await asyncio.to_thread(
+        _applied, store, current.name, {f"p{at}": page.rows for at, page in enumerate(pages)}, slot, plan
+    )
     segment = store.claim(slot)
     assert segment is not None
     try:
@@ -154,14 +165,13 @@ _BOTH = {"snaps": frozenset({"source_timestamp", "upload_timestamp"})}
 
 
 async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outside_the_key_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night: Any
 ) -> None:
     """an instant outside the key costs the change's rows as the key's does: the five rows' texts spelled, and each
     written row's held text read beside it to keep an unchanged instant's spelling (``arrow_keys.held_spellings``),
     never the part's or the table's"""
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
     backend = SharedCopyBackend(store, {"snaps": _UPLOADED}, {"snaps": _RULE}, pack_below=0, instants=_BOTH)
-    night = _night()
     held = night.append_column("upload_timestamp", night["source_timestamp"])
     try:
         await backend.apply([ChangePage(ROWS, "snaps", held)])
@@ -194,16 +204,7 @@ async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outsid
         instants=tuple(_BOTH.items()),
     )
     slot = store.reserve(256 << 20)
-    with store.handing({"p0": rows}) as handed, handed.mapped() as tables:
-        with read_version(store.root, current.name) as version:
-            context = JobContext(version=version, result=slot, tables=tables)
-            tracemalloc.start()
-            try:
-                # on a thread, as the copy's worker runs it off the loop: a part rewrite is never the loop's turn
-                outcome = await asyncio.to_thread(apply_job, context, plan)
-                _, peak = tracemalloc.get_traced_memory()
-            finally:
-                tracemalloc.stop()
+    outcome, peak = await asyncio.to_thread(_applied, store, current.name, {"p0": rows}, slot, plan)
     segment = store.claim(slot)
     assert segment is not None
     try:

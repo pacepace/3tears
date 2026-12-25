@@ -37,7 +37,12 @@ from typing import Any, AsyncIterator
 from threetears.interfaces.media import ObjectHandle
 from threetears.observe import contain, get_logger
 
-from threetears.agent.tools.base_tool import MCPToolDefinition, TearsTool, ToolResult
+from threetears.agent.tools.base_tool import (
+    MCPToolDefinition,
+    TearsTool,
+    ToolResult,
+    at_least_one_of,
+)
 from threetears.agent.tools.call_scope import current_scope
 from threetears.agent.tools.config import get_report_timeout
 from threetears.agent.tools.produce import (
@@ -345,6 +350,9 @@ class ReportTool(TearsTool):
         :class:`PdfRenderer`
     :ptype pdf_renderer: PdfRenderer | None
     """
+
+    # a report is rendered from Markdown or compiled from findings; with neither there is nothing to render
+    argument_rules = (at_least_one_of("content", "findings"),)
 
     def __init__(self, name: str = _DEFAULT_NAME, *, pdf_renderer: PdfRenderer | None = None) -> None:
         """Initialize the tool with its registered name and PDF renderer.

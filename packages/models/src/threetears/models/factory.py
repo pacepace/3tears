@@ -32,12 +32,13 @@ from threetears.models.capabilities import ModelCapabilities, get_capabilities
 from threetears.models.circuit_breaker import CircuitBreaker, CircuitBreakerRegistry
 from threetears.models.enums import ModelType
 from threetears.models.pooled import PooledChatModel
-from threetears.models.pricing import UnpricedModelError
+from threetears.models.pricing import TokenRates, UnpricedModelError
 from threetears.models.providers.anthropic import create_anthropic_chat
 from threetears.models.providers.openai import create_openai_chat, create_openai_embedding
 from threetears.models.providers.openrouter import OPENROUTER_PROVIDER_NAME, create_openrouter_chat
 from threetears.models.providers.voyageai import create_voyageai_embedding
 from threetears.models.tracking import LlmPurpose, UsageTracker, default_usage_tracker
+from threetears.models.usage import MODEL_ID_METADATA_KEY
 
 if TYPE_CHECKING:
     from langchain_core.callbacks import BaseCallbackHandler
@@ -186,13 +187,9 @@ def _build_callbacks(
             provider_name=provider_name,
             purpose=purpose,
             tier=tier,
-            cost_per_input_token=capabilities.cost_per_input_token if capabilities is not None else None,
-            cost_per_output_token=capabilities.cost_per_output_token if capabilities is not None else None,
             # every price the capabilities carry, so the tracker's cost_usd prices cache reads and
             # writes at their own rates rather than at the input rate
-            cost_per_cache_read_token=capabilities.cost_per_cache_read_token if capabilities is not None else None,
-            cost_per_cache_write_token=capabilities.cost_per_cache_write_token if capabilities is not None else None,
-            cost_per_request=capabilities.cost_per_request if capabilities is not None else None,
+            **TokenRates.of(capabilities).as_arguments(),
             credential_label=credential_label,
         ),
     )
@@ -368,7 +365,12 @@ def create_chat_model(
     # return type to `Runnable` instead would be the wrong trade: `with_structured_output` is
     # not on `Runnable`, so it would break every caller in the workspace to describe an object
     # that does in fact have it.
-    configured = cast("BaseChatModel", _CallbacksKeptBinding(bound=model, config={"callbacks": callbacks}))
+    configured = cast(
+        "BaseChatModel",
+        _CallbacksKeptBinding(
+            bound=model, config={"callbacks": callbacks, "metadata": {MODEL_ID_METADATA_KEY: model_id}}
+        ),
+    )
     return configured
 
 
@@ -460,7 +462,9 @@ def _pooled_chat_model(
             extra_callbacks=extra_callbacks,
             credential_label=spec.label,
         )
-        return _CallbacksKeptBinding(bound=model, config={"callbacks": callbacks})
+        return _CallbacksKeptBinding(
+            bound=model, config={"callbacks": callbacks, "metadata": {MODEL_ID_METADATA_KEY: model_id}}
+        )
 
     pooled = PooledChatModel(
         key_pool,

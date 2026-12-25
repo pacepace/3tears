@@ -30,6 +30,19 @@ __all__ = ["DECODABLE_CODINGS", "body_sha256", "received_body"]
 #: unasked is answered with what it sent, and why.
 DECODABLE_CODINGS: Final[tuple[str, ...]] = ("gzip", "deflate")
 
+#: The other names of a coding this module decodes: RFC 9110 §8.4.1.3 has a recipient read ``x-gzip`` as ``gzip``.
+_ALIASES: Final[dict[str, str]] = {"x-gzip": "gzip"}
+
+#: Every coding in the IANA HTTP Content Coding Registry that this module cannot undo. Bytes coded one of these are
+#: not the page, so they are refused. Any other token (``utf-8``, ``none``) names no coding at all: it is read past, as
+#: httpx's decoder reads past a token it does not know, and the bytes are decoded by the codings that are named.
+_UNDECODED_CODINGS: Final[frozenset[str]] = frozenset(
+    {"aes128gcm", "br", "compress", "dcb", "dcz", "exi", "pack200-gzip", "x-compress", "zstd"}
+)
+
+#: The first two bytes of every gzip member (RFC 1952 §2.3.1).
+_GZIP_MAGIC: Final[bytes] = b"\x1f\x8b"
+
 
 class _Undecodable(Exception):
     """The received bytes do not decode by the codings their header names."""
@@ -60,6 +73,10 @@ class _Inflater:
         self._raw_fallback = coding == "deflate"
         self._started = False
         self._inflate = zlib.decompressobj(_wbits(coding))
+        #: bytes after a finished gzip member too few to say whether another member starts: a lone ``1f``
+        self._held = b""
+        #: a finished gzip body was followed by bytes that start no member: everything after it is not the body
+        self._past_the_body = False
 
     def decode(self, chunk: bytes) -> Iterator[bytes]:
         """Decode one chunk of the stream, in pieces of at most :data:`_DECODE_PIECE` bytes.
@@ -93,18 +110,33 @@ class _Inflater:
     def _next_member(self, data: bytes) -> bytes:
         """What follows a finished stream: a gzip body's next member, or bytes that refuse the body.
 
+        RFC 1952 lets a gzip file hold several members, each decoded in turn, and zero bytes after one are padding.
+        Bytes that do not begin another member (``1f 8b``) are not the body: zlib leaves them unused and httpx's decoder
+        dropped them, so the page decoded so far stands and they are read past. A lone ``1f`` at the end of a chunk is
+        held until the next byte says which it is.
+
         :param data: the bytes after the finished stream
         :ptype data: bytes
-        :return: the bytes left to decode with a fresh decompressor; empty for gzip's zero padding
+        :return: the bytes left to decode with a fresh decompressor; empty for padding, a held byte, or bytes past the
+            body
         :rtype: bytes
         :raises _Undecodable: for bytes after a deflate stream's end
         """
         if self._coding != "gzip":
             raise _Undecodable(f"the {self._coding} stream has bytes after its end")
-        # RFC 1952 lets a gzip file hold several members, each decoded in turn; zero bytes after one are padding
-        rest = data.lstrip(b"\x00")
-        if rest:
-            self._inflate = zlib.decompressobj(_wbits(self._coding))
+        if self._past_the_body:
+            return b""
+        rest = (self._held + data).lstrip(b"\x00")
+        self._held = b""
+        if rest == _GZIP_MAGIC[:1]:
+            self._held = rest
+            return b""
+        if not rest:
+            return b""
+        if not rest.startswith(_GZIP_MAGIC):
+            self._past_the_body = True
+            return b""
+        self._inflate = zlib.decompressobj(_wbits(self._coding))
         return rest
 
     def flush(self) -> bytes:
@@ -126,19 +158,21 @@ class _ContentDecoder:
     """The codings a response names, undone in the reverse of the order they were applied."""
 
     def __init__(self, codings: tuple[str, ...]) -> None:
-        """Build the chain, refusing a coding this transport does not decode.
+        """Build the chain, refusing a registered coding this transport does not decode and reading past a token that
+        names no coding.
 
         :param codings: the response's codings, in the order applied
         :ptype codings: tuple[str, ...]
-        :raises _Undecodable: for a coding not in :data:`DECODABLE_CODINGS`
+        :raises _Undecodable: for a coding in :data:`_UNDECODED_CODINGS`
         """
-        unknown = [coding for coding in codings if coding not in DECODABLE_CODINGS]
-        if unknown:
+        lacking = [coding for coding in codings if coding in _UNDECODED_CODINGS]
+        if lacking:
             raise _Undecodable(
-                f"it is coded {', '.join(unknown)}, which this transport does not decode "
+                f"it is coded {', '.join(lacking)}, which this transport does not decode "
                 f"(it decodes {', '.join(DECODABLE_CODINGS)})"
             )
-        self._chain = [_Inflater(coding) for coding in reversed(codings)]
+        named = (_ALIASES.get(coding, coding) for coding in reversed(codings))
+        self._chain = [_Inflater(coding) for coding in named if coding in DECODABLE_CODINGS]
 
     def decode(self, chunk: bytes) -> Iterator[bytes]:
         """Decode one received chunk through every coding, a bounded piece at a time.

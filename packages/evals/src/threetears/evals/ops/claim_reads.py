@@ -86,6 +86,7 @@ from threetears.evals.schema.claim_read import (
     ClaimStratum,
     ClaimStratumDraw,
     ClaimVerdict,
+    claim_skip_answers_nothing,
     ShownEvidence,
 )
 from threetears.evals.schema.completion import CompletionProtocolDefect, CompletionResult
@@ -502,6 +503,37 @@ def _seed(digest: str, stratify_by: ClaimStratifier, questions: Sequence[ClaimQu
     )
 
 
+def refuse_a_claim_draw_not_over_one_source(
+    campaign_id: str | None,
+    run_ids: Sequence[str] | None,
+    *,
+    aspect: str | None,
+    planned_items: int | None,
+    planned: Mapping[ClaimStratum, int] | None,
+) -> None:
+    """Refuse a draw naming neither or both of its sources, an aspect without its campaign, or both plans:
+    :func:`claim_read_create`'s rule over its arguments, which ``claim_read_create``'s parameters hold too.
+
+    :raises ValidationFailedError: Neither or both of ``campaign_id`` and ``run_ids``; an aspect without a campaign;
+        both ``planned_items`` and ``planned``.
+    """
+    if (campaign_id is None) == (run_ids is None):
+        raise ValidationFailedError(
+            "a claim read is drawn over a campaign (campaign_id) or over runs (run_ids), one of the two",
+            remedy="name the campaign, and an aspect to read one of its aspects; or the runs",
+        )
+    if campaign_id is None and aspect is not None:
+        raise ValidationFailedError(
+            "an aspect is part of a campaign, and the read names none",
+            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
+        )
+    if planned_items is not None and planned is not None:
+        raise ValidationFailedError(
+            "a claim read plans its items in all (claim_items) or per stratum (per_stratum), one of the two",
+            remedy="name one plan",
+        )
+
+
 def claim_read_create(
     host: EvalHost,
     scope_id: str,
@@ -546,21 +578,9 @@ def claim_read_create(
     :raises NotFoundError: A campaign or run named is not stored.
     :raises ConflictError: Another read over the same claims was drawn at the same moment; ask again.
     """
-    if (campaign_id is None) == (run_ids is None):
-        raise ValidationFailedError(
-            "a claim read is drawn over a campaign (campaign_id) or over runs (run_ids), one of the two",
-            remedy="name the campaign, and an aspect to read one of its aspects; or the runs",
-        )
-    if campaign_id is None and aspect is not None:
-        raise ValidationFailedError(
-            "an aspect is part of a campaign, and the read names none",
-            remedy="name the campaign (campaign_id) with the aspect, or the runs alone",
-        )
-    if planned_items is not None and planned is not None:
-        raise ValidationFailedError(
-            "a claim read plans its items in all (claim_items) or per stratum (per_stratum), one of the two",
-            remedy="name one plan",
-        )
+    refuse_a_claim_draw_not_over_one_source(
+        campaign_id, run_ids, aspect=aspect, planned_items=planned_items, planned=planned
+    )
     if campaign_id is not None:
         campaign = host.storage.load_campaign(campaign_id, scope_id)
         if campaign is None:
@@ -698,6 +718,22 @@ def _rewrite(host: EvalHost, read_id: str, scope_id: str, apply: _Apply) -> Clai
     raise AssertionError("unreachable: the last attempt returns or raises")
 
 
+#: What a person whose answer a claim read refuses does instead.
+_ANSWER_REMEDY: Final = "answer what the sheet asks of one of its items, or skip it"
+
+
+def refuse_a_claim_skip_that_answers(item: str, *, skipped: bool, answers: Mapping[str, str] | None) -> None:
+    """Refuse a skip that carries a verdict, as the answer stored (:class:`ClaimAnswer`) refuses it: the rule over a
+    person's answer that its arguments alone decide, which ``claim_read_answer``'s parameters hold.
+
+    :raises ValidationFailedError: ``skipped`` with an answer.
+    """
+    try:
+        claim_skip_answers_nothing(item, skipped=skipped, answered=bool(answers))
+    except ValueError as unasked:
+        raise ValidationFailedError(str(unasked), remedy=_ANSWER_REMEDY) from unasked
+
+
 def claim_read_answer(
     host: EvalHost,
     read_id: str,
@@ -762,9 +798,7 @@ def claim_read_answer(
             )
         except ValueError as unasked:
             # A pydantic ValidationError is a ValueError too: a skip carrying an answer is refused the same way.
-            raise ValidationFailedError(
-                str(unasked), remedy="answer what the sheet asks of one of its items, or skip it"
-            ) from unasked
+            raise ValidationFailedError(str(unasked), remedy=_ANSWER_REMEDY) from unasked
         return read.model_copy(update={"answers": [*kept, answer]})
 
     return _line_of(host, _rewrite(host, read_id, scope_id, apply))
