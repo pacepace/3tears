@@ -171,9 +171,9 @@ RANGE_HEADER: Final = "Likely range"
 #: The fold saying what is called better or worse: its title, what a call takes, and its heads.
 CALLED_TITLE: Final = "What is called better or worse"
 CALLED_LEAD: Final = (
-    "Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they "
-    "ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above "
-    "says how likely."
+    "Automatic gates read these calls. They ask for more evidence the more comparisons are decided together, and on a pass "
+    "rate, or a score with a declared range, enough to hold however often it is read. What is left uncalled may still be "
+    "real."
 )
 #: The same where a campaign's own figure calls them: that figure allows for the rest already.
 CALLED_LEAD_DECIDED: Final = (

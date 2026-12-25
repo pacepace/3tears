@@ -134,12 +134,10 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_UNKNOWN,
     SO_HEADER,
     NO_WORSE,
-    MARGIN_AND_LUCK,
     NO_LUCK,
     WITHIN_MARGIN,
     Withheld,
     likely_range_level,
-    luck_aside,
     not_judged,
 )
 from threetears.evals.analysis.report.parts.appendix_words import (
@@ -431,7 +429,7 @@ def row_figures(
     if luck is not None and row.reading != "unclear" and not luck.opposed and row.change:
         several = luck.over is not None and luck.over > 1
         found = (
-            MARGIN_AND_LUCK.format(luck=luck_aside(luck.luck, over=luck.over))
+            luck.inside_margin
             if row.reading == "within_margin"
             else (LUCK_AMONG if several else LUCK_ALONE).format(luck=luck.figure, over=luck.over)
         )

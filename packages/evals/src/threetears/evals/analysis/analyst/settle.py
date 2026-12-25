@@ -255,7 +255,8 @@ class SettleRow(BaseModel):
         "estimate, what_would says what would); None between arms or with no distance."
     )
     cases_needed: CitedFigure | None = Field(
-        description="The size at which half such designs settle it, sized at the level's sidedness."
+        description="The size at which half such designs settle it, sized at the level's sidedness. None between arms "
+        "where it would be under 30 cases, too few to say that of any size."
     )
     cases_needed_80: CitedFigure | None = Field(description="The size at which four in five such designs do.")
     cases_needed_two_sided: CitedFigure | None = Field(
@@ -304,7 +305,9 @@ class SettleRow(BaseModel):
         description="The trials each case ran today, for each arm whose count is trials over its stated cases."
     )
     basis: list[CitedFigure] = Field(description="What each arm's spread was read from.")
-    unsettled: str = Field(description="Why no design size is read here; empty where one is.")
+    unsettled: str = Field(
+        description="Why no design size is read here, or none for an even chance; empty where both are."
+    )
     what_would: str = Field(
         default="",
         description="Where today's estimate sits exactly on its line (or two arms read alike), what would settle it "

@@ -1103,7 +1103,8 @@ class Contrast(_Part):
         default=False,
         exclude_if=lambda value: not value,
         description="Whether the contrast is a lead: a number, called neither better nor worse whatever its luck, since the "
-        "question is not decided on it, or its test can read no gap like it.",
+        "question is not decided on it, or its test can read no gap like it. On a quick comparison, the pass rate beside "
+        "the check its question is asked of.",
     )
     needs_cases: int | None = Field(
         default=None,

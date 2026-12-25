@@ -1326,9 +1326,11 @@ def _are_leads(rows: Sequence[Mapping[str, TableCell]]) -> bool:
 
 def _likely_by_luck(rows: Sequence[Mapping[str, TableCell]]) -> str:
     """How many of the comparisons that hold a luck figure would read likely or better, and clear, by luck alone if the
-    arms were identical, beside how many did; of leads, how many would read 5% or less. Nothing where a campaign is
-    decided on them, whose figure allows for how many there are."""
-    held = [row["luck"].luck for row in rows if row["luck"].luck is not None]
+    arms were identical, beside how many did; of leads, how many would read 5% or less. A lead beside comparisons that are
+    none is left out, as it is of how many read each. Nothing where a campaign is decided on them, whose figure allows for
+    how many there are."""
+    counted_in = rows if _are_leads(rows) else [row for row in rows if row["luck"].read_as != "lead"]
+    held = [row["luck"].luck for row in counted_in if row["luck"].luck is not None]
     bands = [luck_band(luck) for luck in held if luck is not None]
 
     def about(share: float) -> str:

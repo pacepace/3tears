@@ -580,7 +580,8 @@ class TableCell(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "What that gap is to its campaign: one it is decided on, whose luck allows for every other, or a lead, whose "
-            "luck is its own and which is called neither better nor worse. None on a quick comparison."
+            "luck is its own and which is called neither better nor worse. On a quick comparison, None on every gap but "
+            "a lead."
         ),
     )
     status: ChartStatus | None = Field(

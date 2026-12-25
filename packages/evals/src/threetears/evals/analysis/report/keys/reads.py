@@ -71,6 +71,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     looks_of,
     plan_unshown,
 )
+from threetears.evals.analysis.report.luck_words import rules_nothing_out
 from threetears.evals.analysis.report.number_forms.kinds import Role
 from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK, PLANNED_ALPHA_TEMPLATE
@@ -385,6 +386,12 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
     if statistic == "p_adjusted":
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
     if statistic == "luck":
+        if contrast.luck_at_most and contrast.luck is not None and rules_nothing_out(contrast.luck):
+            raise _unstated(
+                path,
+                "names how often luck alone would give the delta, which here is the most it could, over every read, and "
+                "rules nothing out",
+            )
         read = _number(path, contrast.luck, "how often luck alone would give the delta", "share")
         return replace(read, luck=True, luck_over=contrast.luck_over, luck_lead=contrast.lead)
     if statistic in ("aa_delta", "aa_luck"):

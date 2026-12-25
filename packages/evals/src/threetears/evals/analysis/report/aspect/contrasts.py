@@ -78,9 +78,7 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_ALONE,
     LUCK_AMONG,
     inside_clause,
-    luck_aside,
     not_judged,
-    MARGIN_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
 )
@@ -320,7 +318,7 @@ def contrast_evidence(
             several = luck.over is not None and luck.over > 1
             said.insert(
                 0,
-                MARGIN_AND_LUCK.format(luck=luck_aside(luck.luck, over=luck.over))
+                luck.inside_margin
                 if comparison.verdict == "equivalent"
                 else (LUCK_AMONG if several else LUCK_ALONE).format(luck=luck.figure, over=luck.over),
             )

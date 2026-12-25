@@ -27,6 +27,8 @@ from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_a
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LUCK_NOT_READ,
+    LUCK_UNBOUNDED,
+    MARGIN_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
     WITHIN_MARGIN,
@@ -35,11 +37,13 @@ from threetears.evals.analysis.report.luck_words import (
     inside_verdict,
     lead_clause,
     lead_verdict,
+    luck_aside,
     luck_band,
     luck_beside,
     luck_clause,
     luck_said,
     luck_verdict,
+    rules_nothing_out,
     too_few_cases,
 )
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, UnknownTrials
@@ -90,7 +94,8 @@ class ChangeLuck:
     :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.
     :ivar over: How many comparisons its luck is read among, where the campaign is decided on it; None where the luck is its
         own.
-    :ivar lead: Whether the campaign is not decided on it, so it is called neither better nor worse.
+    :ivar lead: Whether the campaign is not decided on it, or a quick comparison's question is not asked of it, so it is
+        called neither better nor worse.
     :ivar needs: The fewest cases that must come out differently on the two before any change can be shown among so many.
     :ivar apart: How many did.
     :ivar level: Whether the two read the same.
@@ -123,15 +128,28 @@ class ChangeLuck:
         return self.unknown is not None and self.unknown.opposed
 
     @property
+    def silent(self) -> bool:
+        """Whether there is no figure to print beside its words: none (:attr:`opposed`), or a ceiling so high that it rules
+        nothing out (:func:`~threetears.evals.analysis.report.luck_words.rules_nothing_out`)."""
+        return self.opposed or (self.at_most and rules_nothing_out(self.luck))
+
+    @property
     def figure(self) -> str:
         """How often luck alone would do this, as a cell prints it (:func:`~threetears.evals.analysis.report.luck_words.
-        luck_said`), or that it was not read."""
-        return LUCK_NOT_READ if self.opposed else luck_said(self.luck, over=self.over)
+        luck_said`); a dash where there is no figure to print, saying so where it was not read."""
+        if self.silent:
+            return LUCK_NOT_READ if self.opposed else LUCK_UNBOUNDED
+        return luck_said(self.luck, over=self.over)
 
     def beside(self, said: str) -> str:
         """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
         where there is none."""
-        return said if self.opposed else luck_beside(said, self.luck, over=self.over)
+        return said if self.silent else luck_beside(said, self.luck, over=self.over)
+
+    @property
+    def inside_margin(self) -> str:
+        """What a sentence says of its luck where its margin's test shows it inside the margin, after that."""
+        return MARGIN_AND_LUCK.format(aside="" if self.silent else f" ({luck_aside(self.luck, over=self.over)})")
 
     @property
     def band(self) -> LuckBand | Literal["lead"]:
@@ -262,6 +280,7 @@ class ChangeLuck:
                 control,
                 up=None if self.level else self.up,
                 multiple=self.multiple if self.spend else None,
+                figure=not self.silent,
             )
         if self._inside:
             said = inside_clause(arm, control, worse=self._worse_inside, multiple=self.multiple if self.spend else None)
@@ -278,7 +297,7 @@ class ChangeLuck:
             needs=None if self.within else self.needs,
             apart=self.apart,
             over=self.over,
-            figure=not self.opposed,
+            figure=not self.silent,
         )
 
 
@@ -342,11 +361,11 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
 
 
 def _range_level(called: bool, lead: bool, own: float | None) -> float:
-    """The level a change's range is read at: its interval's where it is the one it is ``called`` on, 95% on a lead, and
-    elsewhere the one the words turn at."""
-    if lead:
-        return 1.0 - SIGNIFICANCE_ALPHA
-    return own if called and own is not None else 1.0 - LUCK_EDGE
+    """The level a change's range is read at: its interval's where that is its range (one it is ``called`` on, or a quick
+    comparison's), 95% on a campaign's lead, and elsewhere the one the words turn at."""
+    if called and own is not None:
+        return own
+    return 1.0 - (SIGNIFICANCE_ALPHA if lead else LUCK_EDGE)
 
 
 def _family_level(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:

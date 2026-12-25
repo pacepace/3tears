@@ -108,7 +108,8 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
     nothing by it, and so does one the campaign is decided on that is left untested. **A quick comparison's** holds the luck
     its evidence is called at and the interval it is called on (``FamilyComparison.bet_luck``, ``luck_at_most``): a ceiling
     over every read it may have, so it too is under 5% exactly where the row is called. Where no bet reads it, or one that
-    leans toward the side its question asks about, it holds its own.
+    leans toward the side its question asks about, it holds its own. A pass rate beside the check its question is asked of is
+    a lead: that row is called nothing, however rare its gap.
 
     No luck is held on a comparison nothing is claimed of, and ``luck_withheld`` says why: one a campaign waits on, one that
     came late, one past the last look planned, one read without its campaign's other aspects, one whose every case changed by
@@ -149,6 +150,9 @@ def _as_bet(held: Mapping[str, Any], comparison: FamilyComparison) -> dict[str, 
     """The luck a quick comparison's row is called by (``FamilyComparison.bet_luck``) and its interval, in place of its own
     (``held``), which would read its cases once as if nobody had looked before."""
     found = {**_level(held), "luck": comparison.bet_luck, "luck_range": comparison.interval, "luck_at_most": True}
+    if comparison.reading == "trial":
+        # A quick question is asked of a check, and a pass rate that is that check case for case is no row of its own.
+        found["lead"] = True
     unknown = held.get("unknown_passes")
     if unknown is None:
         return found

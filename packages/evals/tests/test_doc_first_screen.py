@@ -191,6 +191,30 @@ def test_a_quick_page_says_where_its_luck_is_a_ceiling_and_where_it_counts_one_r
     assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in said(lambda aspect: True)
 
 
+def test_a_written_page_prints_no_figure_for_a_ceiling_that_rules_nothing_out() -> None:
+    """A quick comparison's figure is the most luck alone would do. At all of it, "luck: almost always" would say that luck
+    did it: the row's words stand alone, whether its question is asked of the measure or it is a lead."""
+
+    def capped(luck: float, *, lead: bool) -> DocPage:
+        def change(held: dict[str, Any]) -> None:
+            for contrast in held["contrasts"]:
+                if (contrast["arm"], contrast["measure"]) == (_OTHER, "passed"):
+                    contrast.update(luck_at_most=True, lead=lead)
+
+        return _page(given=(_tests((luck, 0.02)), make_quick, change))
+
+    for lead, so in ((False, "no clear difference"), (True, "a lead")):
+        for luck, figure in ((0.6, "60%"), (1.0, None)):
+            page = capped(luck, lead=lead)
+            assert page.compare is not None
+            (row,) = page.compare.groups[0].rows
+            assert row.so.removeprefix("1017").removeprefix(", ").strip() == so
+            assert row.luck == ("60% of the time" if figure else "—")
+            html, sure = doc_page_html(page), _strip(page)["sure"][1]
+            assert ("luck: 60% of the time" in html) == bool(figure) and "luck: —" not in html
+            assert "100%" not in sure and "always" not in sure and ("60%" in sure) == (lead and bool(figure))
+
+
 def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:
     _, text = _strip(_page(arms=(_QWEN, _OTHER)))["sure"]
 

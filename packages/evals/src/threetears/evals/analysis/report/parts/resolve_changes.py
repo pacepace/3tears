@@ -296,7 +296,7 @@ def _read_by_luck(
         so=luck.said,
         strong=None,
         likely=likely is not None,
-        tip=[*change.tip, luck.said if luck.opposed else LUCK_TIP.format(said=luck.figure, so=luck.said)],
+        tip=[*change.tip, luck.said if luck.silent else LUCK_TIP.format(said=luck.figure, so=luck.said)],
     )
 
 

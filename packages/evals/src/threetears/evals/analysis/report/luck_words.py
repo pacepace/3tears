@@ -33,6 +33,7 @@ __all__ = [
     "LIKELY_RANGE",
     "LUCK_HEADER",
     "LUCK_NOT_READ",
+    "LUCK_UNBOUNDED",
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
@@ -58,6 +59,7 @@ __all__ = [
     "inside_verdict",
     "Withheld",
     "not_judged",
+    "rules_nothing_out",
     "lead_clause",
     "lead_verdict",
     "likely_luck",
@@ -219,6 +221,9 @@ def not_judged(why: str | None) -> Withheld | None:
 #: alone would give it is no question to answer.
 LUCK_NOT_READ: Final = "— (not read)"
 
+#: The same where the figure is a ceiling that rules nothing out (:func:`rules_nothing_out`).
+LUCK_UNBOUNDED: Final = "—"
+
 #: The head of the column that says what the change comes to, by its luck.
 SO_HEADER: Final = "So"
 
@@ -240,7 +245,7 @@ SHOWN_WORSE_WITHIN: Final = f"shown worse, {WITHIN_MARGIN}"
 NO_WORSE: Final = "no worse than the margin"
 
 #: What is said of the luck of a change its margin's test shows inside the margin, after that: its gap is no finding.
-MARGIN_AND_LUCK: Final = "The gap itself could be luck ({luck})."
+MARGIN_AND_LUCK: Final = "The gap itself could be luck{aside}."
 
 #: How a sentence says a change's luck beside its call: on its own, and where it is read among several comparisons.
 LUCK_ALONE: Final = "Luck alone would do this {luck}."
@@ -402,6 +407,16 @@ def luck_said(luck: float, *, over: int | None = None) -> str:
     return "almost always" if luck >= _ALWAYS else f"{luck_share(luck)} of the time"
 
 
+def rules_nothing_out(ceiling: float) -> bool:
+    """Whether a figure that is the most luck alone would do is so high that it says nothing: up to almost always is up to any
+    share at all, and printed it would read as an estimate that luck did it.
+
+    :param ceiling: The figure, 0 to 1.
+    :return: True where a page prints the words beside it alone.
+    """
+    return ceiling >= _ALWAYS
+
+
 def luck_aside(luck: float, *, over: int | None = None) -> str:
     """The figure as a bracket states it, beside words that say what it is.
 
@@ -505,7 +520,8 @@ def luck_clause(
     :param needs: As :func:`luck_verdict` reads it.
     :param apart: As :func:`luck_verdict` reads it.
     :param over: As :func:`luck_verdict` reads it.
-    :param figure: Whether the figure is said after it; False where there is none to say (:data:`LUCK_NOT_READ`).
+    :param figure: Whether the figure is said after it; False where there is none to say (:data:`LUCK_NOT_READ`,
+        :data:`LUCK_UNBOUNDED`).
     :return: ``v2 likely worse than v1 (luck alone would do this 6% of the time)``, ``no clear difference between v2
         and v1 (luck alone would do this 46% of the time)``, ``v2 costs 2.6× as much as v1 (luck alone would do this
         under 0.1% of the time)``, ``only 5 cases, too few to tell v2 from v1 (…)``; with no closing stop.
@@ -585,7 +601,9 @@ def lead_verdict(arm: str, *, level: bool = False, multiple: float | None = None
     return f"{said}, {LEAD}" if said and multiple != 1.0 else said or LEAD
 
 
-def lead_clause(luck: float, arm: str, control: str, *, up: bool | None, multiple: float | None = None) -> str:
+def lead_clause(
+    luck: float, arm: str, control: str, *, up: bool | None, multiple: float | None = None, figure: bool = True
+) -> str:
     """The same where a sentence says it of its two arms, with the figure after it.
 
     :param luck: The share, 0 to 1.
@@ -593,6 +611,7 @@ def lead_clause(luck: float, arm: str, control: str, *, up: bool | None, multipl
     :param control: The arm it is read against.
     :param up: Whether the arm reads higher; None where the two read alike.
     :param multiple: As :func:`luck_verdict` reads it.
+    :param figure: As :func:`luck_clause` reads it.
     :return: ``v2 reads higher than v1, a lead (luck alone would do this 3% of the time)``; with no closing stop.
     """
     if multiple is not None:
@@ -602,7 +621,7 @@ def lead_clause(luck: float, arm: str, control: str, *, up: bool | None, multipl
         return f"{arm} {_THE_SAME} as {control}"
     else:
         said = f"{arm} reads {'higher' if up else 'lower'} than {control}"
-    return f"{said}, {LEAD} (luck alone would do this {luck_said(luck)})"
+    return f"{said}, {LEAD} (luck alone would do this {luck_said(luck)})" if figure else f"{said}, {LEAD}"
 
 
 def _spend_verdict(band: _Told, multiple: float) -> str:

@@ -96,6 +96,11 @@ packages (bumped in lock-step).
   that holds one beside others says so.
 - **A switch advised before the gap is called says so,** in the same sentence: "Advice: switch to v2, though the gap could
   still be luck." The advice takes evidence of 3, a call 20. On a question with a margin the advice rests on the margin.
+- **A quick row whose luck is up to always prints no figure for it.** The figure is a ceiling, and "no clear difference (luck
+  100%)" read as an estimate that luck did it. The words stand alone, and the luck column holds a dash.
+- **A pass rate a quick question is not asked of is a lead,** a number and no word, as a campaign's is. The page said "clearly
+  worse" of it beside "it is not called better or worse". It is one where the question is asked of a check and a pass takes
+  more than that check, or some trials got no answer.
 - **A gap that lost trials leave open is called nothing and advised no switch,** on campaign and quick rows alike: where they
   could close it, as before, and now where one version lost clearly more of them than the other. The page says how many
   each lost. On a question with a margin a quick comparison waits for the trials that could take the version past it, or
@@ -107,11 +112,13 @@ packages (bumped in lock-step).
   100%." It stands beside a call or an advised switch, on the quick print, the campaign page and under a written report's
   table, and changes no call.
 - **A quick question with a margin is advised by its margin,** unless the version is called better. A drop shown worse and
-  shown inside the margin fails no build there either, and the page says both. How far behind the version could be is one
+  shown inside the margin fails no build there either, and the page says both. One shown worse and not shown inside it keeps
+  the control, as its build fails, however near the margin's own evidence is. How far behind the version could be is one
   figure, the bet's own, in the print, the page's interval and the reason a row is still open.
 - **A rerun's size is for the test that will read the rerun,** at the level of the look that will: 1.1 times the paired t
   test's, two cases more under 20. The line says "N cases in all". A row held for lost trials, or whose cases disagree,
-  gets no size and says what to do. The launch estimate says about how big a gap in the pass rate would be called better or
+  gets no size and says what to do. Two arms apart get no even-chance size (`cases_needed`) under 30 cases, where runs of
+  such a size called the gap in anywhere from 2% to all of them. The launch estimate says about how big a gap in the pass rate would be called better or
   worse 4 times in 5.
 - A quick comparison read while a case is still to run reads every figure of a row over the same cases, up to that one in
   its order, and says how many wait on it. It could show a change over cases its evidence and interval had not read.

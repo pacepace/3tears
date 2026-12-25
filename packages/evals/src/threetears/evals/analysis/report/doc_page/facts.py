@@ -1197,9 +1197,11 @@ def _luck_said(report_input: ReportInput, contrast: Contrast) -> list[_Part]:
     name = "pass rate" if contrast.kind == "trial" else _measure_said(report_input, contrast.measure)
     on = "" if contrast.aspect is None else f" on {_aspect_name(report_input, contrast.aspect)}"
     stem = contrast_key(report_input, contrast)
-    if not _resolves(f"{stem}.luck", report_input):
+    if contrast.luck is None:
         return [_arm(contrast.arm), f", {name}{on}: {_way(report_input, contrast)}, no luck figure held"]
-    return [_arm(contrast.arm), f", {name}{on}: ", _Key(f"{stem}.verdict"), ", luck ", _Key(f"{stem}.luck")]
+    said: list[_Part] = [_arm(contrast.arm), f", {name}{on}: ", _Key(f"{stem}.verdict")]
+    # A ceiling that rules nothing out is held and never printed.
+    return [*said, ", luck ", _Key(f"{stem}.luck")] if _resolves(f"{stem}.luck", report_input) else said
 
 
 def _joined(lines: Sequence[list[_Part]]) -> list[_Part]:

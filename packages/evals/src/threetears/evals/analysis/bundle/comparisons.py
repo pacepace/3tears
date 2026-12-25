@@ -2275,8 +2275,9 @@ def _advice_of(
     tilted capital at 1/α, carried by the upward side, puts that side's evidence at 10 over its share, at least 11).
 
     **A question with a margin is answered by the margin** (owner ruling, 2026-12-24): a drop, called or not, is no reason to
-    keep the control while the arm is no worse than the margin allows, so the margin's own evidence alone says so. Called
-    better, an arm is no worse by any margin, and the advice switches.
+    keep the control while the arm is no worse than the margin allows, so the margin's own evidence says so. Called
+    better, an arm is no worse by any margin, and the advice switches. Called worse and not shown inside the margin, it
+    fails its build, so the advice keeps the control however near that evidence is (:func:`_inside_its_margin`).
 
     On a yes/no reading asked with no margin it is read off the same evidence the decision is
     (:meth:`~threetears.evals.analysis.stats.DirectionBet.advises`); with one, off the mixture bet's, since "no worse than
@@ -2328,7 +2329,9 @@ def _inside_its_margin(family: ComparisonFamily, tested: Sequence[_Tested], rule
     """``family``, a quick comparison's, with what each row shows of the margin accepted on it held where every page and gate
     reads it, as a campaign's is: ``equivalent`` for one called neither better nor worse, and
     ``FamilyComparison.within_margin`` beside a call that it is worse. So the verdict, the print, the gate and the advice of
-    a question with a margin are one reading of it, the test that margin has (:func:`_shown_inside`).
+    a question with a margin are one reading of it, the test that margin has (:func:`_shown_inside`). A row called worse
+    that is not inside fails its build, so it is advised to keep the control: less evidence advises a switch than shows a
+    drop inside its margin, and a page must not advise what its build refuses.
 
     :param family: The family.
     :param tested: Its comparisons as they were tested, in its order.
@@ -2337,9 +2340,13 @@ def _inside_its_margin(family: ComparisonFamily, tested: Sequence[_Tested], rule
     """
 
     def marked(comparison: FamilyComparison, one: _Tested) -> FamilyComparison:
-        if comparison.verdict not in ("regressed", "not_separated") or not _shown_inside(family, comparison, one, rule):
+        if comparison.verdict not in ("regressed", "not_separated"):
             return comparison
-        if comparison.verdict == "regressed":
+        worse = comparison.verdict == "regressed"
+        if not _shown_inside(family, comparison, one, rule):
+            against = worse and comparison.advice == "switch"
+            return comparison.model_copy(update={"advice": "keep"}) if against else comparison
+        if worse:
             return comparison.model_copy(update={"within_margin": True})
         return comparison.model_copy(update={"verdict": "equivalent", "not_separated_reason": None})
 

@@ -105,6 +105,9 @@ in 74% to 93% of runs of the size where it is twenty cases or more; 1.1 times th
 twenty cases that size falls short as often as not (68% on average, and as low as 12%, over 60 designs with gaps of 20 to
 85 points), so a four-in-five size there is two cases more, up to twenty: over 221 such designs it was called in 52% to
 100% of runs, 89% on average, and in under 70% on 13 of them, each a gap of 60 points or more read once a case.
+**An even chance's size is given from thirty cases up.** There it was called in 29% to 57% of runs, 46% on average, over 266
+designs of one to six tries; under thirty, in anywhere from 2% to every one of them, so no size there could be called an
+even chance, and the refusal names the four-in-five one.
 No size is under the fewest cases at which every one falling the same way would be called.
 :func:`shown_gap` reads it the other way: the smallest gap a run of a given size is called on that often.
 
@@ -226,6 +229,10 @@ _SIGN_FLIP_LOSS = 1.1
 #: Under how many cases a four-in-five size of better or worse is given more, and how many more: over so few the sign-flip's
 #: luck moves in steps too wide to land near a level, and a t test's size takes a case's spread for better known than it is.
 _FEW_CASES, _FEW_MORE = 20, 2
+
+#: Under how many cases no size of better or worse is given for an even chance: the same steps put it anywhere from nearly
+#: never to always.
+_EVEN_CASES = 30
 
 #: The runs of cases an unpaired arm's stakes are followed in, each at its middle case's stake: stakes settle as the
 #: variance is learned, so a size in the thousands is read as fast as one in the dozens.
@@ -849,6 +856,7 @@ def _sign_flip_cases_to_call(per_case: float, change: float, alpha: float, power
     :raises NoSpread: The change is none, or the spread is not a number.
     :raises EveryCaseAlike: One case carries no spread.
     :raises PastAnyPlan: It needs more than :data:`_SIZE_CAP` cases.
+    :raises NoSpread: An even chance's size is asked for, and it is under :data:`_EVEN_CASES` cases.
     """
     gap = abs(change)
     if gap <= 1e-9 * (_CHANGE_RANGE[1] - _CHANGE_RANGE[0]) or not math.isfinite(gap):
@@ -872,7 +880,12 @@ def _sign_flip_cases_to_call(per_case: float, change: float, alpha: float, power
     while paired_t_power(cases, gap, per_case, alpha=alpha) < power:
         cases += 1
     size = max(math.ceil(_SIGN_FLIP_LOSS * cases - 1e-9), fewest)
-    return size if size >= _FEW_CASES or power <= 0.5 else min(size + _FEW_MORE, _FEW_CASES)
+    if power <= 0.5 and size < _EVEN_CASES:
+        raise NoSpread(
+            f"under {spell_count(_EVEN_CASES)} cases the test's luck moves in steps too wide to say which size calls the "
+            "change half the time; plan on the size that calls it four times in five"
+        )
+    return size if size >= _FEW_CASES else min(size + _FEW_MORE, _FEW_CASES)
 
 
 def shown_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:

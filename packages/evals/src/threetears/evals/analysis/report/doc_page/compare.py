@@ -714,7 +714,7 @@ def _lead_lucks(
     look: PageLook,
 ) -> dict[tuple[str, str], str]:
     """How often luck alone would give an arm's gap on a measure the campaign is not decided on, the least to the most over
-    its tests, by the arm's name and the measure."""
+    its tests, by the arm's name and the measure; none where no test has a figure to print."""
     found = {}
     for arm in arms:
         for measure in measures:
@@ -724,6 +724,7 @@ def _lead_lucks(
                 if (one := _contrast(compared, place, arm, measure)) is not None
                 and (luck := contrast_luck(report_input, one)) is not None
                 and luck.lead
+                and not luck.silent
             ]
             if read:
                 low, high = luck_share(min(read)), luck_share(max(read))

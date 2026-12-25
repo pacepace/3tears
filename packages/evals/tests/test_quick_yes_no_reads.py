@@ -36,6 +36,10 @@ from threetears.evals.analysis.caveats import UnkeptPlan, plan_of
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import resolve
+from threetears.evals.analysis.report.block_spec import block_look
+from threetears.evals.analysis.report.fact_arms import fact_arms
+from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.parts.full_results import every_table, laid_out
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_WITHHELD, QUICK_LUCK
@@ -863,11 +867,14 @@ async def test_malformed_answers_do_not_make_an_arm_the_better_one() -> None:
     ) in str(row.not_separated_reason)
 
 
-@pytest.mark.parametrize(("margin", "within"), [(0.25, True), (0.05, False)], ids=["inside", "past"])
+@pytest.mark.parametrize(
+    ("margin", "within"), [(0.25, True), (0.09, False), (0.05, False)], ids=["inside", "nearly inside", "past"]
+)
 async def test_a_margin_question_s_drop_is_judged_by_the_margin_everywhere(margin: float, within: bool) -> None:
     """Sixty cases six times each, 360 of 360 against 346: v2 is shown worse, and by 4 points. Allowed 25, it is within the
     margin, and the advice, the page and the build all go by that while the page still says it is worse. Allowed 5, its own
-    test leaves it up to 10, so the control is kept and the build fails."""
+    test leaves it up to 10, so the control is kept and the build fails. Allowed 9, that test holds evidence enough to advise
+    a switch and too little to show the drop inside: the build fails, so the advice keeps the control there too."""
     arms = {"v1": _arm("v1", [6] * 60), "v2": _arm("v2", [5] * 14 + [6] * 46)}
     result = await _compared(arms, 60, k=6, question="Is v2 no worse than v1?", margin=margin)
     (row,) = _rows(result)
@@ -877,9 +884,94 @@ async def test_a_margin_question_s_drop_is_judged_by_the_margin_everywhere(margi
         assert advice == "yes no: Advice: switch to v2. At worst it is 10 points behind v1."
         assert "v2 worse than v1, within the margin, decided at " in proof
     else:
-        assert advice == "yes no: Advice: keep v1. v2 could be up to 10 points behind v1, past the 5 points you allow."
+        allowed = f"past the {100 * margin:.0f} points you allow"
+        assert advice == f"yes no: Advice: keep v1. v2 could be up to 10 points behind v1, {allowed}."
         assert "v2 worse than v1, decided at " in proof and "within the margin" not in proof
     assert row.advice == ("switch" if within else "keep") and result.exit_code() == (0 if within else 4)
+
+
+def _held_too(case: Mapping[str, Any], answer: Any) -> bool:
+    """A second check, which passes two wrong answers of every three."""
+    return bool(answer) or case["n"] % 3 != 0
+
+
+@pytest.mark.parametrize("margin", [None, 0.1], ids=["no margin", "a margin"])
+@pytest.mark.parametrize("parted", ["no answer", "two checks"])
+async def test_a_pass_rate_the_question_is_not_asked_of_is_a_lead(parted: str, margin: float | None) -> None:
+    """A question asked of a check is not asked of a pass rate that is more than that check: v2 has no answer on 14 cases,
+    which the check leaves unread and the pass rate counts as failed, or a pass takes a second check too. However rare the
+    rate's drop is by luck, it is a number and no word on the page and to a writer, since the page says beside it that it
+    is not called."""
+    broke = _raising("v2", [1] * 40, at=range(14)) if parted == "no answer" else _arm("v2", [0] * 14 + [1] * 26)
+    graders = (_passed,) if parted == "no answer" else (_passed, _held_too)
+    arms = {"v1": _arm("v1", [1] * 40), "v2": broke}
+    result = await _compared(arms, 40, graders, k=1, question="Is v2 no worse than v1?", margin=margin)
+    (rate,) = [
+        row for row in result.report.bundle.multiple_comparisons.families[0].comparisons if row.reading == "trial"
+    ]
+    assert rate.verdict == "not_separated" and rate.bet_luck is not None and rate.bet_luck < 0.001
+    luck = comparison_change(result.report.bundle, rate)
+    assert luck is not None and (luck.lead, luck.at_most, luck.said) == (True, True, "a lead")
+    # Its range is the interval its bet leaves, at that interval's level, as a decided row's is.
+    assert luck.range == rate.interval and luck.range_level == pytest.approx(0.95)
+
+    page = campaign_report_markdown(result.page)
+    against = "; unclear against the margin" if margin is not None else ""
+    assert f"65% · -35 pts (a lead (luck under 0.1%){against})" in page
+    assert "| -35 pts | under 0.1% of the time | a lead | -61 to -9 |" in page
+    assert f"v2 reads lower than v1, a lead (luck alone would do this under 0.1% of the time){against}." in page
+    # What the question is asked of keeps its word, where it is called.
+    clearly = [line for line in page.splitlines() if "clearly" in line]
+    assert all(line.startswith("| Passed score |") for line in clearly)
+    assert bool(clearly) == (parted == "two checks")
+
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    (read,) = [one for one in held.contrasts if one.kind == "trial"]
+    assert read.lead and read.luck == rate.bet_luck
+
+
+async def test_a_lead_beside_a_quick_question_keeps_its_interval_s_level_and_out_of_what_luck_would_give() -> None:
+    """With two versions compared every interval is at 97.5%, the lead's too. And the line on how many of the comparisons
+    luck alone would make read likely counts none that is given no such word."""
+    broke = [0] * 14 + [1] * 26
+    arms = {"v1": _arm("v1", [1] * 40), "v2": _arm("v2", broke), "v3": _arm("v3", broke)}
+    result = await _compared(arms, 40, (_passed, _held_too), k=1, question="Is any version better than v1?")
+    bundle = result.report.bundle
+    (family,) = bundle.multiple_comparisons.families
+    rates = [comparison_change(bundle, row) for row in family.comparisons if row.reading == "trial"]
+    assert family.interval_level == pytest.approx(0.975) and len(rates) == 2
+    assert [None if luck is None else luck.range_level for luck in rates] == [family.interval_level] * 2
+
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    look = block_look(held, fact_arms(held))
+    (table,) = [one for one in every_table(held, look, forms=PageForms.of(held)) if one.name == "contrasts"]
+    laid = laid_out(table)
+    assert laid.said.endswith("2 leads") and "of these 4 read likely" in " ".join(laid.lead)
+
+
+@pytest.mark.parametrize(
+    ("graded", "question"),
+    [(_passed, "Does v2 pass more often than v1?"), (grader(_scored, range=(0.0, 1.0)), None)],
+    ids=["yes/no", "a score"],
+)
+async def test_a_ceiling_that_rules_nothing_out_is_printed_as_no_figure(graded: Any, question: str | None) -> None:
+    """Two versions that pass as often leave no evidence either way, so the most luck could do is all of it: "luck 100%"
+    beside "no clear difference", or "almost always", would be said of a figure that measured nothing."""
+    arms = {"v1": _arm("v1", [1, 0] * 10), "v2": _arm("v2", [1, 0] * 10)}
+    result = await _compared(arms, 20, (graded,), k=1, question=question)
+    ((row,),) = [family.comparisons for family in result.report.bundle.multiple_comparisons.families]
+    assert row.verdict == "not_separated" and row.bet_luck == 1.0
+    page = campaign_report_markdown(result.page)
+    assert "| 0 pts | — | v2 level with v1, " in page
+    # The pass rate's own row says it in the scorecard's words, with no bracket after them.
+    assert ("50% · 0 pts (no clear difference) |" in page) == (question is not None)
+    for figure in ("luck 100%", "100% of the time", "almost always"):
+        assert figure not in page, figure
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    (read,) = [one for one in held.contrasts if one.luck_at_most]
+    assert read.luck == 1.0
+    with pytest.raises(UnstatedFigure, match="rules nothing out"):
+        resolve(f"contrast.{read.arm}.{read.measure}.luck", held)
 
 
 async def test_a_margin_a_tie_could_still_be_past_says_how_far() -> None:
