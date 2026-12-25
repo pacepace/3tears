@@ -182,7 +182,7 @@ function explore(){for(const [id,k] of [["e-m","m"],["e-b","b"],["e-r","r"]])doc
     note.textContent=why.length?`Not eligible: ${why.join(" and ")}.`:`Eligible, but ${fmt.usd(c.cost)} per 1k calls is ${Math.round((c.cost/REC.cost-1)*100)}% more than the recommended configuration.`;}
   redrawTypes&&redrawTypes();}
 explore();
-redrawTypes=chart(document.getElementById("e-types"),(el,w)=>{const c=C[`${sel.m}.${sel.b}.r${sel.r}`];const rowH=32,m={l:Math.min(170,w*.38),r:56,t:24,b:24};const h=m.t+m.b+rowH*TT.length;const s=svgIn(el,w,h);const x=lin(85,100,m.l,w-m.r);
+redrawTypes=chart(document.getElementById("e-types"),(el,w)=>{const c=C[`${sel.m}.${sel.b}.r${sel.r}`];const rowH=32,m={l:Math.max(Math.min(170,w*.38),Math.ceil(Math.max(...TT.map(t=>textW(t.name,12))))+8),r:56,t:24,b:24};const h=m.t+m.b+rowH*TT.length;const s=svgIn(el,w,h);const x=lin(85,100,m.l,w-m.r);
   S("text",{x:0,y:12,class:"lbl-strong",text:"Pass rate by task type"},s);
   for(const v of [85,90,95,100]){S("line",{x1:x(v),x2:x(v),y1:m.t,y2:h-m.b,class:"grid"},s);S("text",{x:x(v),y:h-6,"text-anchor":"middle",class:"tick",text:v+"%"},s);}
   S("line",{x1:x(97),x2:x(97),y1:m.t-4,y2:h-m.b,class:"floor"},s);
