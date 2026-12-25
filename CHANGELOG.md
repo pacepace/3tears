@@ -51,7 +51,7 @@ packages (bumped in lock-step).
   called nothing and still counts against the others.
 - An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
 - A drop that is shown, and is also shown to be inside the margin the campaign accepts, no longer fails a build: its typed
-  verdict is `equivalent`, the margin's, and its words say both, `v2 worse than v1, within the margin`. A drop not shown to
+  verdict is `equivalent`, the margin's, and its words say both, `v2 shown worse than v1, within the margin`. A drop not shown to
   be inside the margin still fails.
 - A plan of looks that is spent never passes a gate. The gate reads undecided, says the plan is spent and says to ask the
   question again of a new campaign. The report writer's promotion read then neither promotes nor keeps.

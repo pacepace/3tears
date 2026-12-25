@@ -832,7 +832,7 @@ def _luck_claims() -> list[Claim]:
     for row, cases in LUCK_ROWS:
         untied, lost = row in luck.UNTIED, row in luck.LOST
         shown_at = "A pass/fail gap is shown better or worse at 5% or less."
-        likely_at = "From 5 to 10% it is `likely better, not shown`, over 10% `no clear difference`."
+        likely_at = "From 5 to 10% it is `likely better, not shown`, over 10% it could be chance."
         for field_name, edge, tolerance, told, words in (
             ("shown", luck.SHOWN_EDGE, LUCK_SHOWN_TOLERANCE, "half a point", shown_at),
             ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point", likely_at),
