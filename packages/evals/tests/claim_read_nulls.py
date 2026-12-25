@@ -82,20 +82,18 @@ def _mixed(arms: int) -> tuple[Arm, ...]:
 #: The rows, by name: arms alike; arms whose verdict mixes, base rates and cell sizes differ sharply, the instrument fair,
 #: on truth and on groundedness; and one arm whose instrument catches 45% of its false claims against one at 80%, at 400
 #: labels, for the test's power. A null row reads four thousand draws at the planned 200 labels: a false lean's rate sits at
-#: the test's 5% level, so the 95% upper bound a claim reads needs that many to show a one-point tolerance. Groundedness at
-#: four arms reads eight thousand: its exact permutation sits at its level, and four thousand drew 5.4% and left the bound
-#: at 6.15%.
+#: the test's 5% level, so the 95% upper bound a claim reads needs that many to show a one-point tolerance.
 ROWS: Final[Mapping[str, Row]] = MappingProxyType(
     {
         "equal.2-arms": Row((Arm(),) * 2, "true", 200, 4000),
         **{f"mixed.{n}-arms": Row(_mixed(n), "true", 200, 4000) for n in (2, 4)},
-        **{f"mixed-grounded.{n}-arms": Row(_mixed(n), "grounded", 200, 8000 if n == 4 else 4000) for n in (2, 4)},
+        "mixed-grounded.2-arms": Row(_mixed(2), "grounded", 200, 4000),
         "lopsided-80-45": Row((Arm(recall=0.8), Arm(recall=0.45)), "true", 400, 1000),
     }
 )
 
 #: The rows the certification counts. The rest are the fast test's (``test_simulated_claim_read.py``).
-COUNTED: Final = ("equal.2-arms", "mixed.4-arms", "mixed-grounded.4-arms")
+COUNTED: Final = ("equal.2-arms", "mixed.4-arms")
 
 #: Groundedness, fair: the instrument fails 80% of the claims people find ungrounded and 10% of those they find grounded.
 _GROUND_RECALL: Final = 0.8

@@ -179,7 +179,7 @@ though none moved: that fingerprint covers what the readings called.
 
 ### evals: the statistics certification holds only what a page or a guide tells a reader
 
-**Changed, for maintainers only.** The certification counts 164 claims in 632 shards, where it counted 260 in about 2,300,
+**Changed, for maintainers only.** The certification counts 161 claims in 552 shards, where it counted 260 in about 2,300,
 and takes some ten minutes of the pool, where it took 25.
 
 - **Every claim names the sentence it holds,** and `test_stats_certificate.py` fails when those words are gone or give
@@ -206,8 +206,9 @@ and takes some ten minutes of the pool, where it took 25.
   60 cases, `engine.null.unpaired.*` at 90% and at 12, 48 and three looks of 30; `engine.drain.*` where the slower version is
   4 times slower, four of the other eight and every `.separates`; `engine.cut.*`; `engine.second.*` on a grade;
   `claim-loss.equal-10.*`, `.lopsided-0-30`, `.equal-3` at three and four arms, `.one-repeat` and `.clustered` at two and three,
-  `.sparse-clustered` at three; `claim-read.equal` at three and four arms, `claim-read.mixed` and `.mixed-grounded` at two and
-  three, `claim-read.lopsided-80-45.lean`. The last is still tested on every build.
+  `.sparse-clustered` at three; `claim-read.equal` at three and four arms, `claim-read.mixed` at two and
+  three, `claim-read.mixed-grounded` at every number of arms, `claim-read.lopsided-80-45.lean`. Groundedness at two arms and
+  the last are still tested on every build.
 - **Reworded:** `luck.range.*.agrees` holds the 90% range too. `luck.*.clear`, luck of 1% or less, is now `luck.*.shown`,
   luck of 5% or less, the edge a page names.
 

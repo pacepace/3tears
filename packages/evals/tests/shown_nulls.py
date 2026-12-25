@@ -677,7 +677,8 @@ SCORE_READS: Final = (8, 16, 32, 64, 100)
 def _score_intervals(name: str, indices: Sequence[int]) -> dict[str, int]:
     """``low`` and ``high``: the true gap below the lower end, or above the upper, of a score's interval at some read. The
     arm gains a third of the range on three cases in four and loses all of it on the fourth, or the control does, so the
-    true gap is none and the changes are far from even."""
+    true gap is none and the changes are far from even. An interval that has ruled every gap out is not drawn, and is
+    counted at both ends."""
     counts = {"n": len(indices), "low": 0, "high": 0}
     for index in indices:
         draw = random.Random(f"{name}-{index}")
@@ -690,8 +691,8 @@ def _score_intervals(name: str, indices: Sequence[int]) -> dict[str, int]:
             ends = bounded_difference_interval(
                 control, arm, paired=True, value_range=_RATE_RANGE, confidence=1 - 2 * SIGNIFICANCE_ALPHA, mixture=True
             )
-            assert ends is not None
-            low, high = low or ends[0] > 0.0, high or ends[1] < 0.0
+            low = low or ends is None or ends[0] > 0.0
+            high = high or ends is None or ends[1] < 0.0
         counts["low"] += low
         counts["high"] += high
     return counts

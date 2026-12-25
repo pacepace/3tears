@@ -438,6 +438,11 @@ def test_the_first_draws_of_each_design_count_as_pinned(kind: str, name: str) ->
     assert shown_nulls.count(kind, name, range(pinned["n"])) == pinned
 
 
+def test_a_score_interval_that_has_ruled_every_gap_out_counts_as_missed_at_both_ends() -> None:
+    """Draw 1163 leaves the true gap out at sixteen cases, and by a hundred no gap is left to draw an interval round."""
+    assert shown_nulls.count("score-interval", "score-interval", [1163]) == {"n": 1, "low": 1, "high": 1}
+
+
 def test_every_design_the_certification_counts_has_its_first_draws_pinned() -> None:
     assert set(_FIRST_DRAWS) == {(one.kind, one.name) for one in COUNTED}
 

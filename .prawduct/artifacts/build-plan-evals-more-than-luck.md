@@ -1232,14 +1232,14 @@ The ledger entry says it is not measured.
 
 The count itself waits until the code is final. What follows is what will be counted, and what counting it here first turned up.
 
-**A claim is there because a sentence is.** `Claim.said` names the words it holds, in a guide or on a type a host reads, and `test_stats_certificate.py` fails when they are gone or give another figure. 260 claims in about 2,300 shards become 164 in 632: 93 kept,
-71 new, 167 merged, retired or dropped, each named in the change record.
+**A claim is there because a sentence is.** `Claim.said` names the words it holds, in a guide or on a type a host reads, and `test_stats_certificate.py` fails when they are gone or give another figure. 260 claims in about 2,300 shards become 161 in 552: 90 kept,
+71 new, 170 merged, retired or dropped, each named in the change record.
 
 `[DECISION: a third kind of claim, "states" | a figure the text prints is held to its digits. The limits are held this way: they are not promises, and when one moves the text is what to change | user can veto]`
 
 `[DECISION: a claim that no sentence states is dropped, however true | the owner asked whether the certificate is worth its time. Dropped so: the horizon's two, a comparison re-run whole, the cut stops' rates but for the second interrupt's two, most cells between two kept ones | user can veto]`
 
-`[DECISION: the claim-read rows stay at three | they hold the levels a claim check prints and promises. The largest is over a third of the whole count and sits at its level, 5.4% against a stated 6%. It is the one to drop if the count must be shorter | user can veto]`
+`[DECISION: the claim-read rows are two, and groundedness at four arms is dropped | it took 34.5% of the count's time, over the third it was allowed, and no sentence rests on it alone. Its last count held: 5.2% false leans of 8,000, at most 5.7%, against a stated 6%. The fast test reads groundedness at two arms on every build | user can veto]`
 
 | The nine groups | What holds each |
 |---|---|
@@ -1346,3 +1346,7 @@ which are assembled for every campaign a call was possible in:
   140 passed. Lint and type check pass.
 - 2026-12-25: the claims for Chunk 08 written ("Chunk 08, first half, as built"). The count waits until the code is final.
 - **Measured since,** by the claims' own counts: nine aspects added one at a time with no plan, 4.3% of 40,000 campaigns at 20 cases and 5.5% of 40,000 at 60, inside the 7.1% the page states; 24 reads with no plan, 0.5% of 20,000 on a skewed cost and none of 10,000 on a score.
+- 2026-12-25: merged with the one word for a gap that is called (17cd3c0c4), and the luck claims moved to 5%. The 454 test files the merge reaches, with every guard under `tests/enforcement/`: 32,477 passed, 40 skipped. Lint and type check pass.
+- 2026-12-25: **counted, and every claim holds.** 164 claims in 632 shards, 34,000 test-seconds, 16 minutes on a pool shared with other work. One shard failed on a fault in its simulation: a score's interval that has ruled every gap out is not drawn, and the simulation
+  took that for impossible. It now counts as a miss at both ends, and that job was counted again (29 claims, 2 minutes). Groundedness at four arms was then dropped, which leaves 161 in 552. No certificate is committed.
+- **Nearest their limits,** as the count's 95% upper end against the limit: on a quick question read once between two identical versions, called worse 2.49% against 2.5%, and any gap 4.81% against 5%; a claim check's lower end over four arms, 5.85% against 6%.
