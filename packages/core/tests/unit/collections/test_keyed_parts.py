@@ -494,7 +494,9 @@ class TestEveryWriterMarksOrder:
         try:
             await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 500)))])
             await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows("VA", 50, start=1_000)))])
-            assert _marks(store, "votes") == {"VA": True} == await _ordered(store, "votes", _KEY)
+            assert (
+                await asyncio.to_thread(_marks, store, "votes") == {"VA": True} == await _ordered(store, "votes", _KEY)
+            )
         finally:
             await backend.close()
 
@@ -503,7 +505,7 @@ class TestEveryWriterMarksOrder:
         try:
             rows = _shuffled(pa.concat_tables([_state_rows(state, 200) for state in ("VA", "NC", "GA")]))
             await backend.apply([ChangePage(ROWS, "votes", rows)], whole={"votes"})
-            assert _marks(store, "votes") == dict.fromkeys(("GA", "NC", "VA"), True)
+            assert await asyncio.to_thread(_marks, store, "votes") == dict.fromkeys(("GA", "NC", "VA"), True)
         finally:
             await backend.close()
 
@@ -539,7 +541,7 @@ class TestEveryWriterMarksOrder:
                 await shared.copy.apply_staged([change])
 
             await VolumeFulls(root, [followed]).stage(shared.copy, manifest=manifest, apply_each=apply_each)
-            marks = _marks(shared.store, "tallies")
+            marks = await asyncio.to_thread(_marks, shared.store, "tallies")
             assert marks == {"NC": True, "VA": True} == await _ordered(shared.store, "tallies", ("state", "geo_id"))
         finally:
             await shared.close()
@@ -558,7 +560,7 @@ class TestEveryWriterMarksOrder:
                 scopes={"votes": ReloadScope("state", frozenset({"VA"}))},
             )
             await reload.done
-            assert _marks(store, "votes") == {"NC": True, "VA": True}
+            assert await asyncio.to_thread(_marks, store, "votes") == {"NC": True, "VA": True}
         finally:
             await reloads.close()
             await lane.close()
@@ -581,13 +583,13 @@ class TestEveryWriterMarksOrder:
                 ]
             )
             await backend.apply([ChangePage(ROWS, "tallies", _shuffled(_tally_rows(450, 100, "VA")))])
-            assert _marks(store, located_table) == {"NC": True, "VA": True}
+            assert await asyncio.to_thread(_marks, store, located_table) == {"NC": True, "VA": True}
             assert await _ordered(store, located_table, _LOCATED_KEY) == {"NC": True, "VA": True}
-            assert _marks(store, "tallies") == {"NC": True, "VA": True}
+            assert await asyncio.to_thread(_marks, store, "tallies") == {"NC": True, "VA": True}
             current = store.current
             assert current is not None
             asked = pa.table({"geo_id": pa.array([7, 320, 460, 9_999], pa.int64())})
-            read = keyed_version_rows(store.root, current.name, BY_GEO, asked)
+            read = await asyncio.to_thread(keyed_version_rows, store.root, current.name, BY_GEO, asked)
             assert sorted(zip(read.rows["geo_id"].to_pylist(), read.rows["state"].to_pylist(), strict=True)) == [
                 (7, "VA"),
                 (320, "NC"),
@@ -617,9 +619,17 @@ class TestEveryWriterMarksOrder:
             assert applied.let_go.rows == {"votes": 2}
             current = store.current
             assert current is not None and current.name == applied.let_go.version
-            assert _marks(store, "votes") == {"NC": True, "VA": True} == await _ordered(store, "votes", _KEY)
-            read = keyed_version_rows(
-                store.root, current.name, BY_STATE, _keys(_key("VA", 103), _key("VA", 104), _key("VA", 204))
+            assert (
+                await asyncio.to_thread(_marks, store, "votes")
+                == {"NC": True, "VA": True}
+                == await _ordered(store, "votes", _KEY)
+            )
+            read = await asyncio.to_thread(
+                keyed_version_rows,
+                store.root,
+                current.name,
+                BY_STATE,
+                _keys(_key("VA", 103), _key("VA", 104), _key("VA", 204)),
             )
             assert read.rows["votes"].to_pylist() == [104]
             assert read.absent.num_rows == 2
@@ -635,7 +645,7 @@ class TestEveryWriterMarksOrder:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             merged = await backend.merge()
             assert merged is not None
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert marks[merged.into] is True
             assert marks == await _ordered(store, "runs", _RUN_KEY)
         finally:
@@ -654,7 +664,7 @@ class TestEveryWriterMarksOrder:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             merged = await backend.merge()
             assert merged is not None
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert marks[merged.into] is True
             assert marks == await _ordered(store, "runs", key)
             bound = _merge_bound([40] * len(merged.parts), len(key))
@@ -669,7 +679,7 @@ class TestEveryWriterMarksOrder:
                     "run_id": pa.array([2, 5], pa.int64()),
                 }
             )
-            read = keyed_version_rows(store.root, current.name, rule, asked)
+            read = await asyncio.to_thread(keyed_version_rows, store.root, current.name, rule, asked)
             assert sorted(read.rows["votes"].to_pylist()) == [2, 5]
         finally:
             await backend.close()
@@ -687,14 +697,14 @@ class TestEveryWriterMarksOrder:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             current = store.current
             assert current is not None
-            first = min(held_parts(store.root, current.name, "runs"))
+            first = min(await asyncio.to_thread(held_parts, store.root, current.name, "runs"))
             unmarked = _shuffled(_run_rows("VA", 1, 40))
             store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: unmarked})}, base=current.name)
-            assert _marks(store, "runs")[first] is False
+            assert (await asyncio.to_thread(_marks, store, "runs"))[first] is False
             merged = await backend.merge()
             assert merged is not None and first in merged.parts
             assert (merged.reordered, merged.reordered_rows) == (1, 40)
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert marks[merged.into] is True
             assert marks == await _ordered(store, "runs", key)
         finally:
@@ -708,7 +718,7 @@ class TestEveryWriterMarksOrder:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 10))])
             merged = await backend.merge()
             assert merged is not None
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert all(marks.values()) and marks == await _ordered(store, "runs", _RUN_KEY)
         finally:
             await backend.close()
@@ -743,11 +753,11 @@ class TestEveryWriterMarksOrder:
 
             # made on a thread: the second case's 270,000 rows are the test's setup, never a turn of its loop
             await backend.apply([ChangePage(ROWS, "runs", await asyncio.to_thread(shuffled))])
-            assert set(_marks(store, "runs")) == set(states)
+            assert set(await asyncio.to_thread(_marks, store, "runs")) == set(states)
             backend.use_rules({"runs": BY_RUN})
             merged = await backend.merge()
             assert merged is not None
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             by_state = {state: sorted(part for part in marks if tier_scope(part) == state) for state in states}
             assert all(len(parts) == parts_a_state for parts in by_state.values()), by_state
             assert set(marks) == {part for parts in by_state.values() for part in parts}, sorted(marks)
@@ -764,7 +774,7 @@ class TestEveryWriterMarksOrder:
                 await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows(state, 20)))])
             while await backend.merge() is not None:
                 pass
-            marks = _marks(store, "votes")
+            marks = await asyncio.to_thread(_marks, store, "votes")
             assert any(part.startswith("k.") for part in marks)
             assert all(marks.values()) and marks == await _ordered(store, "votes", _KEY)
         finally:
@@ -816,18 +826,18 @@ class TestAMergeNeverPublishesAPartUnmarked:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             current = store.current
             assert current is not None
-            first, second = sorted(held_parts(store.root, current.name, "runs"))[:2]
+            first, second = sorted(await asyncio.to_thread(held_parts, store.root, current.name, "runs"))[:2]
             # the run-2 tier also holds run 1's candidate 5, a newer row of it: each tier in key order, each key once
             crafted = _marked(pa.concat_tables([_run_rows("VA", 2, 40), _run_row("VA", 1, 5, 777)]), _RUN_KEY)
             store.publish("old-1", {"runs": Parts(schema=crafted.schema, parts={second: crafted})}, base=current.name)
-            assert _marks(store, "runs")[second] is True
+            assert (await asyncio.to_thread(_marks, store, "runs"))[second] is True
             merged = await backend.merge()
             assert merged is not None and {first, second} <= set(merged.parts)
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert marks[merged.into] is True
             assert marks == await _ordered(store, "runs", _RUN_KEY)
             assert merged.superseded == 1
-            assert _run_votes(store, BY_RUN, "VA", 1, 5) == [777]
+            assert await asyncio.to_thread(_run_votes, store, BY_RUN, "VA", 1, 5) == [777]
         finally:
             await backend.close()
 
@@ -840,16 +850,16 @@ class TestAMergeNeverPublishesAPartUnmarked:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             current = store.current
             assert current is not None
-            first = min(held_parts(store.root, current.name, "runs"))
+            first = min(await asyncio.to_thread(held_parts, store.root, current.name, "runs"))
             twice = pa.concat_tables([_shuffled(_run_rows("VA", 1, 40)), _run_row("VA", 1, 5, 888)]).combine_chunks()
             store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: twice})}, base=current.name)
             merged = await backend.merge()
             assert merged is not None and first in merged.parts
-            marks = _marks(store, "runs")
+            marks = await asyncio.to_thread(_marks, store, "runs")
             assert marks[merged.into] is True
             assert marks == await _ordered(store, "runs", _RUN_KEY)
             assert (merged.reordered, merged.superseded) == (1, 1)
-            assert _run_votes(store, BY_RUN, "VA", 1, 5) == [888]
+            assert await asyncio.to_thread(_run_votes, store, BY_RUN, "VA", 1, 5) == [888]
         finally:
             await backend.close()
 
@@ -864,7 +874,7 @@ class TestAMergeNeverPublishesAPartUnmarked:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("VA", run, 40))])
             current = store.current
             assert current is not None
-            first = min(held_parts(store.root, current.name, "runs"))
+            first = min(await asyncio.to_thread(held_parts, store.root, current.name, "runs"))
             nulled = pa.concat_tables([_run_rows("VA", 1, 40), _run_row("VA", 1, 0, None)]).combine_chunks()
             store.publish("old-1", {"runs": Parts(schema=RUN_SCHEMA, parts={first: nulled})}, base=current.name)
             with pytest.raises(NullKeyError) as refused:
@@ -885,18 +895,18 @@ class TestAMergeNeverPublishesAPartUnmarked:
                 await backend.apply([ChangePage(ROWS, "votes", _shuffled(_state_rows(state, 20)))])
             current = store.current
             assert current is not None
-            assert "WY" in held_parts(store.root, current.name, "votes")
+            assert "WY" in await asyncio.to_thread(held_parts, store.root, current.name, "votes")
             newer = _state_rows("WY", 1, start=3).set_column(3, "votes", pa.array([999], pa.int64()))
             twice = pa.concat_tables([_shuffled(_state_rows("WY", 20)), newer]).combine_chunks()
             store.publish("old-1", {"votes": Parts(schema=SCHEMA, parts={"WY": twice})}, base=current.name)
             while await backend.merge() is not None:
                 pass
-            marks = _marks(store, "votes")
+            marks = await asyncio.to_thread(_marks, store, "votes")
             assert any(part.startswith("k.") for part in marks)
             assert all(marks.values()) and marks == await _ordered(store, "votes", _KEY)
             after = store.current
             assert after is not None
-            read = keyed_version_rows(store.root, after.name, BY_STATE, _keys(_key("WY", 3)))
+            read = await asyncio.to_thread(keyed_version_rows, store.root, after.name, BY_STATE, _keys(_key("WY", 3)))
             assert read.rows["votes"].to_pylist() == [999]
         finally:
             await backend.close()
@@ -916,7 +926,9 @@ class TestTheReadOverAVersion:
             current = store.current
             assert current is not None
             keys = _keys(_key("S02", 17), _key("S05", 399), _key("S05", 400))
-            direct = keyed_version_rows(store.root, current.name, BY_STATE, keys, columns=["state", "votes"])
+            direct = await asyncio.to_thread(
+                keyed_version_rows, store.root, current.name, BY_STATE, keys, columns=["state", "votes"]
+            )
             with store.lease(current.name):
                 done = await pool.run(
                     keyed_rows_job,
@@ -962,7 +974,7 @@ class TestAStartedPodHoldsOnlyMarkedParts:
         held = os.open(root / "versions" / "c-7" / ".lock", os.O_RDONLY)
         fcntl.flock(held, fcntl.LOCK_SH)
         try:
-            assert _marks(first, "votes") == {"VA": False}
+            assert await asyncio.to_thread(_marks, first, "votes") == {"VA": False}
             second = SharedArrowStore(root, max_bytes=1 << 30)
             assert second.current is None
             assert "c-7" in second.versions(), "the earlier process's version is kept while it is mapped"
@@ -972,8 +984,14 @@ class TestAStartedPodHoldsOnlyMarkedParts:
                 await backend.apply([ChangePage(ROWS, "votes", rows)], whole={"votes"})
                 current = second.current
                 assert current is not None and current.name != "c-7"
-                assert _marks(second, "votes") == {"NC": True, "VA": True} == await _ordered(second, "votes", _KEY)
-                read = keyed_version_rows(second.root, current.name, BY_STATE, _keys(_key("VA", 250), _key("NC", 39)))
+                assert (
+                    await asyncio.to_thread(_marks, second, "votes")
+                    == {"NC": True, "VA": True}
+                    == await _ordered(second, "votes", _KEY)
+                )
+                read = await asyncio.to_thread(
+                    keyed_version_rows, second.root, current.name, BY_STATE, _keys(_key("VA", 250), _key("NC", 39))
+                )
                 assert sorted(read.rows["votes"].to_pylist()) == [39, 250]
             finally:
                 await backend.close()
@@ -1004,10 +1022,10 @@ class TestAStartedPodHoldsOnlyMarkedParts:
             await published.apply_staged([StagedChange("votes", _KEY, rows=f"{STAGE_PREFIX}votes")])
             current = published.store.current
             assert current is not None
-            assert _marks(published.store, "votes") == {"NC": True, "VA": True}
+            assert await asyncio.to_thread(_marks, published.store, "votes") == {"NC": True, "VA": True}
             assert await _ordered(published.store, "votes", _KEY) == {"NC": True, "VA": True}
-            read = keyed_version_rows(
-                published.store.root, current.name, BY_STATE, _keys(_key("VA", 17), _key("NC", 40))
+            read = await asyncio.to_thread(
+                keyed_version_rows, published.store.root, current.name, BY_STATE, _keys(_key("VA", 17), _key("NC", 40))
             )
             assert read.rows["votes"].to_pylist() == [17]
             assert read.absent.to_pylist() == [_key("NC", 40)]
@@ -1157,7 +1175,7 @@ class TestAVersionInAnotherShapeIsRefused:
             current = store.current
             assert current is not None
             with pytest.raises(MisshapenTableError, match="not cut by run"):
-                keyed_version_rows(store.root, current.name, BY_RUN, _RUN_ASKED)
+                await asyncio.to_thread(keyed_version_rows, store.root, current.name, BY_RUN, _RUN_ASKED)
         finally:
             await backend.close()
 
@@ -1171,8 +1189,10 @@ class TestAVersionInAnotherShapeIsRefused:
             assert await backend.merge() is not None
             current = store.current
             assert current is not None
-            assert keyed_version_rows(store.root, current.name, BY_RUN, _RUN_ASKED).rows.num_rows == 1
+            assert (
+                await asyncio.to_thread(keyed_version_rows, store.root, current.name, BY_RUN, _RUN_ASKED)
+            ).rows.num_rows == 1
             with pytest.raises(MisshapenTableError, match="cut by run"):
-                keyed_version_rows(store.root, current.name, old, _RUN_ASKED)
+                await asyncio.to_thread(keyed_version_rows, store.root, current.name, old, _RUN_ASKED)
         finally:
             await backend.close()

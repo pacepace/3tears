@@ -247,11 +247,11 @@ async def test_a_located_table_reloaded_whole_from_the_writers_full_keeps_its_lo
         night.publish(2, token, first)
         await night.waited()
         await night.caught_up()
-        assert night.votes() == [1] * _ROWS
+        assert await asyncio.to_thread(night.votes) == [1] * _ROWS
         assert night.located_parts() == ["LA"], "the reload wrote no locator part, as a cold start does"
         assert await night.by_key(first) == _ROWS
         later = _rows(votes=2)
         night.too_big(later)
         await night.caught_up()
-        assert night.votes() == [2] * _ROWS
+        assert await asyncio.to_thread(night.votes) == [2] * _ROWS
         assert await night.by_key(later) == _ROWS

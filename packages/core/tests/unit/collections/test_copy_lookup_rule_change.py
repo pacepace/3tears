@@ -11,6 +11,7 @@ parts were cut by, in the table's columns file, and a lookup reads by that.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -107,14 +108,14 @@ async def test_a_lookup_reads_by_its_versions_rule_across_a_rule_change(
     must land and be read by the new rule."""
     backend, queries, store = copy
     await backend.apply([ChangePage(ROWS, "runs", rows) for rows in (_rows("VA", 1, 1), _rows("VA", 2, 2))])
-    assert _parts(store) == ["VA"]
+    assert await asyncio.to_thread(_parts, store) == ["VA"]
     backend.use_rules({"runs": _BY_RUN})
     # the window: the backend tiers the table, the version still holds a part a state
     assert await _votes(queries, ("VA", 1, 3), ("VA", 2, 4), ("VA", 9, 0)) == [(1, 1), (2, 2)]
     # the change's keys read from the copy first, as the follower reads them, then the change lands and re-cuts
     assert await _votes(queries, ("VA", 2, 5)) == [(2, 2)]
     await backend.apply([ChangePage(ROWS, "runs", _rows("VA", 2, 20))])
-    parts = _parts(store)
+    parts = await asyncio.to_thread(_parts, store)
     assert parts and all(tier_of(part) is not None for part in parts), parts
     assert await _votes(queries, ("VA", 1, 3), ("VA", 2, 4), ("VA", 9, 0)) == [(1, 1), (2, 20)]
 
@@ -143,7 +144,7 @@ async def test_a_store_started_on_a_copy_published_before_rules_records_every_ta
     # maps it ("shared Arrow 'h-...' is gone", CI on a loaded runner 2026-12-14)
     old.settle()
     with pytest.raises(LookupError):
-        recorded_rule(version_files(root, "c-0"), "seats")
+        recorded_rule(await asyncio.to_thread(version_files, root, "c-0"), "seats")
 
     store = SharedArrowStore(root, max_bytes=1 << 28)
     assert store.current is None
@@ -159,7 +160,7 @@ async def test_a_store_started_on_a_copy_published_before_rules_records_every_ta
         await backend.apply([ChangePage(ROWS, "runs", _rows("VA", 1, 1))])
         current = store.current
         assert current is not None
-        files = version_files(root, current.name)
+        files = await asyncio.to_thread(version_files, root, current.name)
         assert {table: recorded_rule(files, table) for table in ("runs", "seats")} == {
             "runs": _BY_STATE,
             "seats": _SEATS_RULE,
@@ -242,7 +243,7 @@ async def test_an_empty_table_its_first_version_records_no_rule_for_is_read_as_n
         await stages.backend.apply([ChangePage(ROWS, "runs", _rows("VA", 1, 1))])
         current = store.current
         assert current is not None and current.name != "c-0"
-        files = version_files(root, current.name)
+        files = await asyncio.to_thread(version_files, root, current.name)
         assert recorded_rule(files, "runs") == _BY_STATE
         with pytest.raises(LookupError):
             recorded_rule(files, "seats")
@@ -267,7 +268,7 @@ async def test_an_empty_table_its_first_version_records_no_rule_for_is_read_as_n
         assert await stages.apply_staged([StagedChange(table="seats", key=_SEATS_KEY, rows=stage)], mark=1) == 2
         current = store.current
         assert current is not None
-        assert recorded_rule(version_files(root, current.name), "seats") == _SEATS_RULE
+        assert recorded_rule(await asyncio.to_thread(version_files, root, current.name), "seats") == _SEATS_RULE
         after = await reads.rows_of_keys(_SEATS_FOLLOWED, list(_SEATS_KEY), asked, ["seat_id", "holder"])
         assert after.to_pylist() == [{"seat_id": 7, "holder": "h7"}]
     finally:

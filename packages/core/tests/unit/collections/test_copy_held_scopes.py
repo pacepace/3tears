@@ -188,7 +188,7 @@ class TestExactAfterEachKindOfChange:
         """Flips if a scope with rows is missed, one without is named, or the names are not prefix plus value."""
         rng = np.random.default_rng(1)
         await backend.apply([ChangePage(ROWS, "results", _rows(rng, 200, ("AZ", "GA", "NC")))])
-        assert _agrees(backend)["results"] == _scopes("AZ", "GA", "NC")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "GA", "NC")
 
     async def test_an_upsert_adds_a_new_scope_and_keeps_the_rest(self, backend: SharedCopyBackend) -> None:
         """Flips if an upsert into a new scope is missed, or one into held rows changes the answer."""
@@ -197,9 +197,9 @@ class TestExactAfterEachKindOfChange:
         await backend.apply([ChangePage(ROWS, "results", rows)])
         changed = rows.slice(0, 5).set_column(3, "votes", pa.array([9] * 5, pa.int64()))
         await backend.apply([ChangePage(ROWS, "results", changed)])
-        assert _agrees(backend)["results"] == _scopes("AZ", "GA")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "GA")
         await backend.apply([ChangePage(ROWS, "results", _rows(rng, 20, ("VA",)))])
-        assert _agrees(backend)["results"] == _scopes("AZ", "GA", "VA")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "GA", "VA")
 
     async def test_a_delete_of_a_scopes_last_row_takes_the_scope_out(self, backend: SharedCopyBackend) -> None:
         """Flips if a scope whose every row was deleted is still answered (its emptied part left in the version)."""
@@ -207,7 +207,7 @@ class TestExactAfterEachKindOfChange:
         rows = _rows(rng, 300, ("AZ", "GA", "NC"))
         await backend.apply([ChangePage(ROWS, "results", rows)])
         await backend.apply([ChangePage(KEYS, "results", _of(rows, "GA").select(list(_KEY)))])
-        assert _agrees(backend)["results"] == _scopes("AZ", "NC")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "NC")
 
     async def test_a_delete_leaving_rows_keeps_the_scope(self, backend: SharedCopyBackend) -> None:
         """Flips if a scope that still holds a row after a delete is dropped from the answer."""
@@ -216,8 +216,10 @@ class TestExactAfterEachKindOfChange:
         await backend.apply([ChangePage(ROWS, "results", rows)])
         ga = _of(rows, "GA")
         await backend.apply([ChangePage(KEYS, "results", ga.slice(1).select(list(_KEY)))])
-        assert _read(backend.store, _now(backend.store), "results").num_rows == _of(rows, "AZ").num_rows + 1
-        assert _agrees(backend)["results"] == _scopes("AZ", "GA")
+        assert (await asyncio.to_thread(_read, backend.store, _now(backend.store), "results")).num_rows == _of(
+            rows, "AZ"
+        ).num_rows + 1
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "GA")
 
     async def test_a_let_go_emptying_a_part_takes_its_scope_out(self, store: SharedArrowStore) -> None:
         """Flips if a scope whose every row a let-go took is still answered; a let-go leaving rows keeps it."""
@@ -225,10 +227,13 @@ class TestExactAfterEachKindOfChange:
         try:
             rng = np.random.default_rng(5)
             await made.apply([ChangePage(ROWS, "results", _rows(rng, 300, ("AZ", "WY")))])
-            assert _agrees(made)["results"] == _scopes("AZ", "WY")
+            assert (await asyncio.to_thread(_agrees, made))["results"] == _scopes("AZ", "WY")
             # a change carrying runs' rows lets every WY row of results go
             await made.apply([ChangePage(ROWS, "runs", _run_rows(rng, 30, ("AZ",), 1))])
-            assert _agrees(made, ("results", "runs")) == {"results": _scopes("AZ"), "runs": _scopes("AZ")}
+            assert await asyncio.to_thread(_agrees, made, ("results", "runs")) == {
+                "results": _scopes("AZ"),
+                "runs": _scopes("AZ"),
+            }
         finally:
             await made.close()
 
@@ -240,9 +245,9 @@ class TestExactAfterEachKindOfChange:
             rows = _rows(rng, 300, ("AZ", "GA"))
             await made.apply([ChangePage(ROWS, "results", rows)])
             await made.apply([ChangePage(ROWS, "runs", _run_rows(rng, 30, ("AZ",), 1))])
-            held = _read(made.store, _now(made.store), "results")
+            held = await asyncio.to_thread(_read, made.store, _now(made.store), "results")
             assert held.num_rows < rows.num_rows
-            assert _agrees(made)["results"] == _scopes("AZ", "GA")
+            assert (await asyncio.to_thread(_agrees, made))["results"] == _scopes("AZ", "GA")
         finally:
             await made.close()
 
@@ -252,9 +257,9 @@ class TestExactAfterEachKindOfChange:
         rng = np.random.default_rng(7)
         await backend.apply([ChangePage(ROWS, "results", _rows(rng, 300, ("AZ", "GA", "NC")))])
         await backend.apply([ChangePage(ROWS, "results", _rows(rng, 100, ("NC", "VA")))], whole={"results"})
-        assert _agrees(backend)["results"] == _scopes("NC", "VA")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("NC", "VA")
         await backend.apply([ChangePage(ROWS, "results", SCHEMA.empty_table())], whole={"results"})
-        assert _agrees(backend)["results"] == frozenset()
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == frozenset()
 
     async def test_a_per_scope_reload_replaces_its_scopes_alone(self, backend: SharedCopyBackend) -> None:
         """Flips if a per-scope reload's scope left empty is still answered, or one it brings rows to is missed."""
@@ -262,7 +267,7 @@ class TestExactAfterEachKindOfChange:
         await backend.apply([ChangePage(ROWS, "results", _rows(rng, 300, ("AZ", "GA", "NC")))])
         # a scope let go whole: a per-scope reload staging no part
         await backend.publish_reload(_scopes_let_go(backend, "results", ["GA"]))
-        assert _agrees(backend)["results"] == _scopes("AZ", "NC")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "NC")
         # a per-scope reload staged in a worker: NC reloaded empty, VA reloaded with rows
         pool = SharedArrowPool(backend.store, workers=1, private_bytes=1 << 28, name="held-scopes-reload")
         try:
@@ -278,7 +283,7 @@ class TestExactAfterEachKindOfChange:
                 await staged.close()
         finally:
             await pool.close()
-        assert _agrees(backend)["results"] == _scopes("AZ", "VA")
+        assert (await asyncio.to_thread(_agrees, backend))["results"] == _scopes("AZ", "VA")
 
     async def test_tiers_of_one_scope_are_one_scope(self, backend: SharedCopyBackend) -> None:
         """Flips if a per-run table's tiers are answered as parts rather than their one scope, or a scope's last run
@@ -289,10 +294,10 @@ class TestExactAfterEachKindOfChange:
             await backend.apply([ChangePage(ROWS, "runs", rows)])
         names = backend.store.part_names(_now(backend.store), ["runs"])["runs"].parts
         assert len(names) > 2, names  # several tiers a scope
-        assert _agrees(backend, ("runs",))["runs"] == _scopes("AZ", "GA")
+        assert (await asyncio.to_thread(_agrees, backend, ("runs",)))["runs"] == _scopes("AZ", "GA")
         ga = pa.concat_tables([_of(rows, "GA") for rows in runs]).select(list(_RUN_KEY))
         await backend.apply([ChangePage(KEYS, "runs", ga)])
-        assert _agrees(backend, ("runs",))["runs"] == _scopes("AZ")
+        assert (await asyncio.to_thread(_agrees, backend, ("runs",)))["runs"] == _scopes("AZ")
 
 
 class TestCannotSayIsItsOwnAnswer:
@@ -488,13 +493,13 @@ async def test_over_random_changes_the_answer_is_a_whole_reads_scopes(store: Sha
         rng = np.random.default_rng(seed)
         await made.apply([ChangePage(ROWS, "results", _rows(rng, 50, _STATES))])
         for _ in range(24):
-            for step, given in _changes(rng, made):
+            for step, given in await asyncio.to_thread(_changes, rng, made):
                 if step == "apply":
                     pages, whole = given
                     await made.apply(pages, whole=whole)
                 else:
                     await made.publish_reload(_scopes_let_go(made, "results", given))
-            _agrees(made, ("results", "runs"))
+            await asyncio.to_thread(_agrees, made, ("results", "runs"))
     finally:
         await made.close()
 
