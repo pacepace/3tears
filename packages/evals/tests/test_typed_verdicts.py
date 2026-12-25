@@ -47,6 +47,11 @@ def correct(case: Mapping[str, Any], answer: str) -> bool:
     return answer == "right"
 
 
+def _score(case: Mapping[str, Any], answer: str) -> float:
+    """The same check read as a score, which the bet that leans the way the question asks reads."""
+    return float(answer == "right")
+
+
 def _answers(wrong_below: int) -> Any:
     async def candidate(case: Mapping[str, Any]) -> str:
         return "wrong" if case["n"] < wrong_below else "right"
@@ -93,11 +98,11 @@ class TestTheReportCarriesTypedVerdicts:
         # undecided one the bet read says where the arm stands, in the cell too.
         assert [(verdict.arm, verdict.words) for verdict in typed] == [
             ("same", "same level with current, undecided"),
-            ("worse", "worse worse than current, decided at 13 cases when the evidence reached 132"),
+            ("worse", "worse worse than current, decided at 11 cases when the evidence reached 41"),
         ]
         assert [row["verdict"] for row in table.values()] == [
             "same level with current, undecided",
-            "clearly worse, decided at 13 cases when the evidence reached 132",
+            "clearly worse, decided at 11 cases when the evidence reached 41",
         ]
         by_arm = {verdict.arm: verdict for verdict in typed}
         assert (by_arm["worse"].outcome, by_arm["worse"].reason) == ("regressed", "separated")
@@ -109,7 +114,7 @@ class TestTheReportCarriesTypedVerdicts:
         comparison = await _compare({"current": 0, "worse": 30})
         (row,) = comparison.contrasts("correct")
         assert row["outcome"] == "regressed" and row["verdict"] == (
-            "worse worse than current, decided at 11 cases when the evidence reached 42"
+            "worse worse than current, decided at 9 cases when the evidence reached 21"
         )
         assert comparison.verdicts("Correct score") == comparison.verdicts("correct")
         assert comparison.verdicts("correct", kind="guardrail") == []
@@ -175,10 +180,12 @@ class TestTheGate:
     async def test_the_exit_code_agrees_with_the_advice_the_print_opens_on(
         self, wrong: dict[str, int], exits: int
     ) -> None:
-        """A build is not green under "keep v1" and strong evidence that v2 is worse, though the proof is not in: the
-        gate read the proof alone and passed it. Advice to keep on weaker evidence, a tie's among it, fails nothing."""
+        """On a score, a build is not green under "keep v1" and strong evidence that v2 is worse, though the proof is not
+        in: the gate read the proof alone and passed it. Advice to keep on weaker evidence, a tie's among it, fails
+        nothing."""
         arms = {name: _answers(count) for name, count in {"v1": 0, **wrong}.items()}
-        result = await Eval(CASES[:20], arms, [correct], k=1, name="shipping", question="Is v2 better than v1?").run(
+        scored = [grader(_score, range=(0.0, 1.0))]
+        result = await Eval(CASES[:20], arms, scored, k=1, name="shipping", question="Is v2 better than v1?").run(
             store=":memory:"
         )
 
@@ -195,16 +202,43 @@ class TestTheGate:
             assert why is None
 
     async def test_each_arm_compared_raises_the_evidence_a_build_fails_on(self) -> None:
-        """Evidence reaches ten by luck one time in ten, for each arm: over two arms a build that failed at ten would fail
-        on luck one time in five."""
+        """On a score, evidence reaches ten by luck one time in ten, for each arm: over two arms a build that failed at ten
+        would fail on luck one time in five."""
         for others, exits in (({}, EXIT_GATE_FAILED), ({"v3": 0}, EXIT_OK)):
             arms = {name: _answers(count) for name, count in {"v1": 0, "v2": 5, **others}.items()}
-            result = await Eval(CASES[:20], arms, [correct], k=1, name="arms", question="Is v2 better than v1?").run(
+            scored = [grader(_score, range=(0.0, 1.0))]
+            result = await Eval(CASES[:20], arms, scored, k=1, name="arms", question="Is v2 better than v1?").run(
                 store=":memory:"
             )
 
             assert "that v2 is worse is strong (13)" in result.render(), "between ten and twenty, whatever the arms"
             assert result.exit_code() == exits, others
+
+    @pytest.mark.parametrize(
+        ("wrong", "outcome", "said", "exits"),
+        [
+            pytest.param({"v2": 6}, "regressed", "worse than v1, decided at", EXIT_GATE_FAILED, id="proven"),
+            pytest.param({"v2": 5}, "not_separated", "that v2 is worse is strong (11)", EXIT_OK, id="strong"),
+            pytest.param({"v2": 6, "v3": 0}, "not_separated", "that v2 is worse is strong (21)", EXIT_OK, id="of-two"),
+        ],
+    )
+    async def test_a_yes_no_reading_fails_the_build_on_its_verdict_alone(
+        self, wrong: dict[str, int], outcome: str, said: str, exits: int
+    ) -> None:
+        """A yes/no question's bet leans no way, so six cases that all go against v2 are a verdict of worse where a score
+        only has strong evidence, and it is the verdict that fails the build (owner ruling, 2026-12-24). Strong evidence
+        short of it does not: that would fail builds of versions that behave alike more often than the verdict does.
+        Against two arms the verdict needs twice the evidence, 40."""
+        arms = {name: _answers(count) for name, count in {"v1": 0, **wrong}.items()}
+        result = await Eval(CASES[:20], arms, [correct], k=1, name="shipping", question="Is v2 better than v1?").run(
+            store=":memory:"
+        )
+        by_arm = {verdict.arm: verdict for verdict in result.report.verdicts}
+        assert by_arm["v2"].outcome == outcome and not by_arm["v2"].strong_evidence_worse
+        printed = result.render()
+        assert printed.splitlines()[0].startswith("shipping: Advice: keep v1.")
+        assert said in printed
+        assert result.exit_code() == exits
 
     def test_every_bar_outcome_short_of_a_decision_counts_as_an_undecided_bar(self) -> None:
         for outcome in ("undecided", "no_interval", "no_data"):

@@ -261,7 +261,7 @@ the render's):
 
 v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: switch to v2. At worst it is 1 point behind v1. Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2. At worst it is 2 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or 41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
 “Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
@@ -305,10 +305,10 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
-  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending.` on the question's own
+  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending` on the question's own
   reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the interval
-  allows it to be (`The interval allows v2 to be as much as 1 point worse or 38 better.`, its level the table's header),
-  how strong the evidence is (`The evidence that v2 is better is strong (14); proving it needs evidence of 22.`) and what
+  allows it to be (`The interval allows v2 to be as much as 2 points worse or 41 better.`, its level the table's header),
+  how strong the evidence is (`The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`) and what
   the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
   rate's trials "passed"); a
   comparison no bet read says what luck makes of it (`v2 likely worse than v1 (luck alone would do this 5% of the

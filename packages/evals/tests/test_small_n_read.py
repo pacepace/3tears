@@ -2,8 +2,9 @@
 
 A quick-path comparison whose question is asked is decided on the question's own reading, its first grader's, alone:
 
-- the mixture bet's stakes are weighted toward the larger ones, so a few cases can grow it;
-- the bet is staked nine tenths toward the better side the question asks about, the rest the other way;
+- a yes/no reading is read by the bet on which way each case falls, both ways evenly whatever the question asks (owner
+  ruling, 2026-12-24: better or worse is said only when it is more than luck), and a score by the mixture bet, staked
+  nine tenths toward the better side the question asks about;
 - the primary is tested at α, with no correction across readings, and every other reading is secondary: shown with its
   estimate, interval and evidence, and decided on nothing;
 - the overall pass rate of an eval whose one check is its pass rate is that check, so it is not tested twice.
@@ -13,18 +14,19 @@ strong. The printed lead says where the arm stands, its estimate, the interval a
 apart".
 
 Held here, through ``Eval.run``: the three first lines at eight cases (all wins, an effect near 0.3, none) and the
-family behind them; a gate's bet leaning toward worse; a question whose reading the bet cannot read, untested; a
-question set after the results, read evenly; a decision that says when it was made; and a smoke check that a few
+family behind them; the interval that is not drawn where every case moved alike, and comes back with the first that
+does not; a yes/no question with no lean, a gate's among them; a question whose reading the bet cannot read, untested; a
+question set after the results, which says so; a decision that says when it was made; and a smoke check that a few
 newcomers under the null read, through the product, as the restatement over the bet alone reads them
 (``null_newcomers.py``).
 
 The claims under the null are the statistics certification's (``stats_certificate.py``), each on its Clopper-Pearson 95%
-bound: under three nulls (pass/fail once a case; the on-ramp's shape, apps as cases with three trials and an arm-by-app
-spread; a skewed null whose mean difference is zero but whose differences are not symmetric), a single read at twelve
-cases and a comparison continued to five reads, each add sized from the reading, separate at most α; under those
-continuations the evidence on either side ever reaches 10 at most one time in ten (Ville); a gate, and a question set
-after each read and pointed at the leader, continued the same way, separate at most α; and each end of the primary's
-interval misses the true difference at most α, so it covers at least the 90% it states. ``test_stats_guards.py`` holds the fast guards that
+bound: under two nulls (pass/fail once a case; the on-ramp's shape, apps as cases with three trials and an arm-by-app
+spread), a single read at twelve cases and a comparison continued to five reads, each add sized from the reading,
+separate at most α; under those continuations the evidence on either side ever reaches 10 at most one time in ten
+(Ville); a gate, and a question set after each read and pointed at the leader, continued the same way, separate at most
+α. Versions that differ case by case and whose mean difference is zero (:data:`~packages.evals.tests.null_newcomers.Null`'s
+"skewed") are no null of the yes/no bet's: it bets on which way each case falls, and they do not behave alike. ``test_stats_guards.py`` holds the fast guards that
 fail for a wrong formula, and ``docs/testing.md`` says when to run the simulations.
 """
 
@@ -38,7 +40,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals import Eval, Result
+from threetears.evals import Eval, Result, grader
 from threetears.evals.analysis import AnalysisContextBundle, ComparisonFamily, assemble_context_bundle
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.stats import (
@@ -49,7 +51,7 @@ from threetears.evals.analysis.stats import (
     bounded_separation_p,
     exact_rate_interval,
 )
-from threetears.evals.analysis.bundle.comparisons import LATE_QUESTION_SENTENCE
+from threetears.evals.analysis.bundle.comparisons import LATE_QUESTION_SENTENCE, LATE_YES_NO_QUESTION_SENTENCE
 from threetears.evals.analysis.style import evidence_grade
 from threetears.evals.storage import InMemoryDocumentStore
 
@@ -82,7 +84,7 @@ _QUESTION = "Does v2 pass more often than v1?"
 
 
 def test_all_wins_decide_from_six_cases_and_the_tilt_costs_a_tenth_of_the_capital() -> None:
-    """Every case a win: the even hedge reads p 0.0271 at eight cases and the declared direction's 0.0150, which is
+    """The bet a score is read by. Every case a win: the even hedge reads p 0.0271 at eight cases and the declared direction's 0.0150, which is
     1/0.9 of the one-sided bet's 0.0135; the declared direction decides from six cases (0.0471), where the even, evenly
     weighted hedge needed ten. The upward evidence at eight is the one-sided capital, 74."""
     for n, even, tilted in ((6, 0.0847, 0.0471), (8, 0.0271, 0.0150), (10, 0.0084, 0.0047)):
@@ -211,28 +213,29 @@ def _primary(result: Result) -> Any:
             1,
             [0] * 8,
             [1] * 8,
-            "smalln: Advice: switch to v2. At worst it is 21 points ahead of v1.",
-            "smalln: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 24. Now, over 8 "
-            "paired cases, v2 is 100 points ahead of v1. The interval puts v2 between 21 and 100 points better. The "
-            "evidence that v2 is better is strong (74). Of 8 trials each, Passed score was met on 0 for v1 and 8 for v2.",
+            "smalln: Advice: switch to v2.",
+            "smalln: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Now, over 8 "
+            "paired cases, v2 is 100 points ahead of v1. Every case moved by the same amount, so no interval is drawn on "
+            "the change. The evidence that v2 is better is strong (79). Of 8 trials each, Passed score was met on 0 for "
+            "v1 and 8 for v2.",
         ),
         (
             3,
             [1, 0, 1, 2, 0, 1, 2, 1],
             [3, 1, 2, 2, 1, 3, 1, 2],
-            "smalln: Advice: switch to v2. At worst it is 24 points behind v1.",
+            "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.8).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 29 points ahead of v1. "
-            "The interval allows v2 to be as much as 24 points worse or 60 better. The evidence that v2 is better is "
-            "moderate (3.6); proving it needs evidence of 22. Of 24 trials each, Passed score was met on 8 for v1 and 15 for v2.",
+            "The interval allows v2 to be as much as 28 points worse or 68 better. The evidence that v2 is better is "
+            "weak (1.8); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 15 for v2.",
         ),
         (
             3,
             [1, 2, 1, 0, 2, 1, 1, 0],
             [2, 1, 1, 1, 2, 0, 2, 0],
-            "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.1).",
+            "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (0.29).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 4 points ahead of v1. The "
-            "interval allows v2 to be as much as 39 points worse or 44 better. The evidence that v2 is better is weak "
-            "(1.1); proving it needs evidence of 22. Of 24 trials each, Passed score was met on 8 for v1 and 9 for v2.",
+            "interval allows v2 to be as much as 35 points worse or 38 better. The evidence that v2 is better is weak "
+            "(0.29); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 9 for v2.",
         ),
     ],
     ids=["all-wins", "about-0.3", "none"],
@@ -241,9 +244,9 @@ async def test_eight_cases_lead_on_where_v2_stands_its_estimate_its_interval_and
     k: int, v1: list[int], v2: list[int], advice: str, line: str
 ) -> None:
     """At eight cases the first line is the advice, and the proof under it leads on where v2 stands, the estimate, the
-    interval and the graded evidence, and never says the evidence leaves the arms undecided; all wins decide. Behind
-    it, one family decided on the question's first grader alone, at α, its interval at 90%, and no second reading of
-    the same check."""
+    interval (or why there is none) and the graded evidence, and never says the evidence leaves the arms undecided; all
+    wins decide. Behind it, one family decided on the question's first grader alone, at α, its interval at 95%, and no
+    second reading of the same check."""
     result = await _tallied_result(k, v1, v2)
     said, printed = str(result).splitlines()[:2]
     assert said == advice
@@ -251,12 +254,30 @@ async def test_eight_cases_lead_on_where_v2_stands_its_estimate_its_interval_and
     assert "cannot tell" not in printed
     family = _family(result)
     assert family.primary == "_passed" and family.family_size == 1
-    assert family.interval_level == pytest.approx(0.90)
+    assert family.interval_level == pytest.approx(0.95)
     assert [(comparison.reading, comparison.name) for comparison in family.comparisons] == [("measure", "_passed")]
 
 
+async def test_one_case_that_moves_differently_brings_the_interval_back() -> None:
+    """Where every case moves alike they say nothing about how far cases vary, so no interval is drawn and the line says
+    why; the first case that moves otherwise gives one, the decision, the evidence and the advice unmoved, since a tie
+    is no evidence either way."""
+    alike = await _tallied_result(1, [0] * 8, [1] * 8)
+    differs = await _tallied_result(1, [0] * 9, [1] * 8 + [0])
+    one, other = _primary(alike), _primary(differs)
+    assert one.interval is None and other.interval is not None and other.interval[0] > 0
+    assert (one.verdict, one.decided_at_cases, one.advice) == (other.verdict, other.decided_at_cases, other.advice)
+    assert one.evidence_better == pytest.approx(other.evidence_better)
+    why = "Every case moved by the same amount, so no interval is drawn on the change."
+    assert why in str(alike) and why not in str(differs)
+    first, proof = str(differs).splitlines()[:2]
+    assert first == "smalln: Advice: switch to v2. At worst it is 20 points ahead of v1."
+    assert "The interval puts v2 between 20 and 100 points better." in proof
+
+
 async def test_with_no_question_the_read_stays_two_sided_and_still_leads_on_the_estimate() -> None:
-    """With no question asked nothing is declared: the even hedge at α, its interval at 95%, and the same lead."""
+    """With no question asked nothing is declared: each reading decided at α over the family, its interval at 95%, and
+    the same lead."""
     result = await _tallied_result(3, [1, 0, 1, 2, 0, 1, 2, 1], [3, 1, 2, 2, 1, 3, 1, 2], question=None)
     printed = str(result).splitlines()[1]
     assert printed.startswith("smalln: Exploratory: Passed score: v2 ahead of v1, undecided. Over 8 paired cases")
@@ -286,7 +307,10 @@ async def test_a_second_check_is_a_secondary_reading_shown_and_never_decided() -
     assert secondaries
     for comparison in secondaries:
         assert comparison.verdict == "not_separated" and comparison.p_adjusted is None
-        assert comparison.evidence_better is not None and comparison.interval is not None
+        assert comparison.evidence_better is not None
+    # v2 wins every case on the pass rate, so no interval is drawn on it; the second check it wins on a third of them.
+    assert by_name[("measure", "_guarded")].interval is not None
+    assert [one.interval for one in secondaries if one.reading != "measure"] == [None]
     assert by_name[("measure", "_guarded")].evidence_better is not None
     assert by_name[("measure", "_guarded")].evidence_better >= 1 / SIGNIFICANCE_ALPHA
 
@@ -298,8 +322,9 @@ async def test_a_second_check_is_a_secondary_reading_shown_and_never_decided() -
 async def test_a_few_newcomers_under_each_null_read_through_the_product_as_restated(null: Null) -> None:
     """A few newcomers under each null, read once at twelve cases and continued to five reads, through the product: each
     reads, read for read, as the restatement over the bet alone reads the same answers (``null_newcomers.same_reads``),
-    and at most one of them separates, which at a rate of α happens with probability above 0.9. The counts the claims
-    are held on are the certification's (``stats_certificate.py``), read on the restatement this holds to the product."""
+    and where the versions behave alike at most one of them separates, which at a rate of α happens with probability above
+    0.9. The skewed newcomers' versions differ case by case, so only their agreement is held. The counts the claims are
+    held on are the certification's (``stats_certificate.py``), read on the restatement this holds to the product."""
     separated = 0
     for index in range(4):
         tag = f"smoke-once-{null}-{index}"
@@ -311,13 +336,13 @@ async def test_a_few_newcomers_under_each_null_read_through_the_product_as_resta
         product = await small_continued_product(null, tag)
         assert same_reads(product, small_continued(null, tag)) is None, same_reads(product, small_continued(null, tag))
         separated += came_to(product).separated
-    assert separated <= 1
+    assert null == "skewed" or separated <= 1
 
 
 @pytest.mark.parametrize("asks", ["gate", "late"])
 async def test_a_few_gate_and_late_question_newcomers_read_through_the_product_as_restated(asks: Asks) -> None:
-    """A few pass/fail newcomers under the null asking a gate (its bet leaning toward worse, its equivalence test beside
-    it), or setting a question after each read pointed at the leader (the even hedge): each reads, read for read, as the
+    """A few pass/fail newcomers under the null asking a gate (its equivalence test beside the bet), or setting a
+    question after each read pointed at the leader: each reads, read for read, as the
     restatement reads the same answers. The claims that they separate at most α are the certification's."""
     for index in range(3):
         tag = f"smoke-{asks}-{index}"
@@ -328,7 +353,7 @@ async def test_a_few_gate_and_late_question_newcomers_read_through_the_product_a
 
 async def test_a_few_newcomers_read_the_primary_s_interval_as_restated() -> None:
     """At a true difference of 0.3 over sixteen cases, the primary's interval as the product reads it is the restated
-    one (the even hedge's confidence sequence at 90%), newcomer for newcomer."""
+    one (the direction bet turned round at 95%), newcomer for newcomer."""
     for index in range(4):
         tag = f"smoke-cover-{index}"
         product = await small_covers_product(tag)
@@ -346,25 +371,34 @@ def _planned(name: str, plan: Mapping[int, int]) -> Callable[[Mapping[str, Any]]
     return run
 
 
-async def test_a_gate_question_leans_toward_worse_so_a_regression_past_its_margin_fails_the_gate() -> None:
-    """A question with a margin is a gate (is v2 no worse?): its bet leans nine tenths toward worse. v2 failing three
-    cases in ten that v1 passes, over thirty, reads worse, decided, and the gate exits 4."""
+@pytest.mark.parametrize(
+    ("question", "margin"),
+    [
+        pytest.param("Is v2 no worse than v1?", 0.05, id="a-gate"),
+        pytest.param(_QUESTION, None, id="is-it-better"),
+    ],
+)
+async def test_a_regression_is_decided_as_soon_whichever_way_the_question_asks(
+    question: str, margin: float | None
+) -> None:
+    """A yes/no question's bet leans neither way, so asking whether v2 is better hides no regression that asking whether
+    it is worse would show (owner ruling, 2026-12-24). v2 failing three cases in ten that v1 passes, over thirty, reads
+    worse, decided at thirteen, and the gate exits 4."""
     n = 30
     arms = {
         "v1": _planned("v1", {i: 1 for i in range(n)}),
         "v2": _planned("v2", {i: int(i % 10 >= 3) for i in range(n)}),
     }
-    result = await Eval(
-        _cases(n), arms, [_passed], k=1, name="gate", question="Is v2 no worse than v1?", margin=0.05
-    ).run(store=":memory:")
-    family = _family(result)
-    assert family.lean == "worse" and _primary(result).verdict == "regressed"
+    result = await Eval(_cases(n), arms, [_passed], k=1, name="gate", question=question, margin=margin).run(
+        store=":memory:"
+    )
+    assert _primary(result).verdict == "regressed" and _primary(result).basis == "direction"
     assert str(result).splitlines()[0].startswith("gate: Advice: keep v1.")
     assert (
         str(result)
         .splitlines()[1]
         .startswith(
-            "gate: Passed score: v2 worse than v1, decided at 13 cases when the evidence reached 24. Now, over 30 paired "
+            "gate: Passed score: v2 worse than v1, decided at 13 cases when the evidence reached 21. Now, over 30 paired "
             "cases, v2 is 30 points behind v1."
         )
     )
@@ -392,14 +426,35 @@ async def test_a_question_whose_reading_the_bet_cannot_read_is_untested_and_noth
     assert printed.startswith("free: Wordy score: untested (") and "also" not in printed and "better" not in printed
 
 
-async def test_a_question_asked_after_the_results_reads_the_even_hedge_and_says_so() -> None:
-    """A question set after the results (``against`` with a question) leans no way: the even hedge, and the print and
-    the family's disclosure say the question came after the results. v1 passing twelve of twelve and v2 six reads v1
-    ahead, undecided, where a lean picked after the readings would have decided it."""
+async def test_a_yes_no_question_asked_after_the_results_is_read_as_before_and_says_so() -> None:
+    """A question set after the results (``against`` with a question) moves no yes/no reading, whose bet leans neither
+    way: v1 ahead by the decision v2 was behind by. The print and the family's disclosure say the question came after the
+    results, and that the promise does not cover a choice made then."""
     m = 12
     arms = {"v1": _planned("v1", {i: 1 for i in range(m)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(m)})}
     first = await Eval(_cases(m), arms, [_passed], k=1, name="late", question=_QUESTION).run(store=":memory:")
-    assert _family(first).lean == "better"
+    asked = await first.against("v2", question="Does v1 pass more often than v2?")
+    before, after, family = _primary(first), _primary(asked), _family(asked)
+    assert (before.verdict, after.verdict) == ("regressed", "improved")
+    assert after.p_raw == pytest.approx(before.p_raw) and after.decided_at_cases == before.decided_at_cases
+    assert family.lean is None
+    assert LATE_YES_NO_QUESTION_SENTENCE in str(asked).splitlines()
+    assert LATE_YES_NO_QUESTION_SENTENCE in family.disclosure
+    assert LATE_QUESTION_SENTENCE not in str(asked) and LATE_QUESTION_SENTENCE not in family.disclosure
+
+
+def _scored(case: Mapping[str, Any], answer: Any) -> float:
+    return float(answer)
+
+
+async def test_a_score_question_asked_after_the_results_reads_the_even_hedge_and_says_so() -> None:
+    """A score's bet leans the way the question asks, so one set after the results leans no way: v1 at the top on twelve
+    of twelve and v2 on six reads v1 ahead, undecided, where a lean picked after the readings would have decided it."""
+    m = 12
+    arms = {"v1": _planned("v1", {i: 1 for i in range(m)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(m)})}
+    graders = [grader(_scored, range=_RATE)]
+    first = await Eval(_cases(m), arms, graders, k=1, name="late", question=_QUESTION).run(store=":memory:")
+    assert _family(first).lean == "better" and _primary(first).basis == "bounded"
     asked = await first.against("v2", question="Does v1 pass more often than v2?")
     family = _family(asked)
     assert family.lean is None and _primary(asked).verdict == "not_separated"
@@ -423,7 +478,7 @@ def _under_a_pass_of(checks: Sequence[str], result: Result, *, set_at: str | Non
 
 async def test_what_a_pass_is_set_after_the_results_leans_the_question_no_way() -> None:
     """What a pass is made of, chosen with the readings in view, could be the choice that favours the arm asked about,
-    so the bet reads the even hedge, as it does for a margin or a control set then."""
+    so the question's lean is withheld, as it is for a margin or a control set then."""
     n = 12
     arms = {"v1": _planned("v1", {i: 1 for i in range(n)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(n)})}
     asked = await Eval(_cases(n), arms, [_passed], k=1, name="late pass", question=_QUESTION).run(store=":memory:")
@@ -467,6 +522,6 @@ async def test_a_decision_says_when_it_was_made_and_where_the_arm_stands_now() -
     assert primary.interval[0] <= primary.delta <= primary.interval[1]
     printed = str(result).splitlines()[1]
     assert printed.startswith(
-        "fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 24. Now"
+        "fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Now"
     )
     assert "enough to decide" not in printed and "is weak" in printed

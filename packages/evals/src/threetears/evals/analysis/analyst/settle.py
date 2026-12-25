@@ -32,10 +32,12 @@ arithmetic and its design note are :mod:`~threetears.evals.analysis.separation`.
 - *Two arms apart on an aspect's pass rate* (two ``arm_ids`` and ``measure_key`` ``passed``, the name the snapshot's
   contrasts give a trial's pass, where no measure of that key is held): a row per aspect whose scoreboard states both
   arms' trials passed over usable (``where`` ``aspects.<aspect>``), keyed ``settle.passed.<aspect>.``, two-sided.
-  Paired where the aspect's reading of a candidate against the control states its interval and one case's spread
-  (its own change, at its level, over the cases both arms ran); otherwise each arm's binomial spread from its own
+  Paired where the aspect's reading of a candidate against the control states one case's spread
+  (its own change, over the cases both arms ran); otherwise each arm's binomial spread from its own
   trials, read on its distinct cases where its scoreboard states them (the widest its repeats allow), the two counted
-  as if they ran different cases. Either way the size is for the strict test that reads a rerun. A row says about what
+  as if they ran different cases. Either way the size is for the test that calls one better or worse: the sign-flip
+  where the arms are paired, the strict test where they are not. The basis says which read it is for, the campaign's
+  next look with today's cases counted in, or a new campaign's one look where the planned looks are spent. A row says about what
   each size costs
   (``cost_needed``, ``cost_needed_80``): the cases, each run as often as today, at each arm's measured spend. The
   row cites each arm's usable trials and cases from the aspect's scoreboard, its repeats, and the basis: the count
@@ -574,14 +576,15 @@ def _margin_rows(report_input: ReportInput, arm: str, named: Sequence[str]) -> l
 #: How two arms apart on an aspect's pass rate are read.
 _PASSED_SIDED = (
     "two-sided at the level, on each aspect's pass rate (trials passed over usable, its scoreboard's): each arm running "
-    "cases_needed, an interval on the difference centred on today's excludes zero, half such designs at "
-    "cases_needed and four in five at cases_needed_80 if the truth equals today's difference; basis says the count "
+    "that many cases, one is called better or worse in about half such designs at "
+    "cases_needed and about four in five at cases_needed_80 if the truth equals today's difference; basis says the count "
     "the spread rests on: paired, the aspect's reading of a candidate against the control (its own change, over the "
     "cases both arms ran; the change need not equal the two pooled rates' difference, and the sizes rest on it); else "
     "each arm's binomial spread from its own trials, read on its distinct cases where its scoreboard states them, the "
     "two counted as if they ran different cases, which asks for far more than a paired comparison of the same two "
-    "usually needs. The sizes are for the strict test that reads a rerun, the bounded interval at the level, which "
-    "needs more cases than a plain test; trials_needed counts the trials that takes at today's repeats, and "
+    "usually needs. The sizes are for the test that calls better or worse at the level the rerun is read at; basis also "
+    "says which read that is: this campaign's next look, today's cases counted in, or, where its planned looks are spent, "
+    "a new campaign's one look; trials_needed counts the trials that takes at today's repeats, and "
     "cost_needed and cost_needed_80 say about what each size costs at each arm's measured spend a case"
 )
 

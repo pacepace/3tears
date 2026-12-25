@@ -379,6 +379,18 @@ def advice_worst_words(
     return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}{past}."
 
 
+def margin_test_words(arm: str, size: str) -> str:
+    """What the test a question's margin is read by allows, said beside the interval a yes/no reading is drawn by its own
+    bet, so the two figures on one screen are never taken for each other: ``The margin is read by its own test, which
+    allows v2 to be as much as 15 points worse.``
+
+    :param arm: The arm, as the page names it.
+    :param size: How far behind the control that test leaves the arm at worst, in the page's form, its unit with it.
+    :return: The sentence, with its closing stop.
+    """
+    return f"The margin is read by its own test, which allows {arm} to be as much as {size} worse."
+
+
 def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str, bar: str, hard: bool) -> str:
     """The advice line's one caveat where it keeps the control: where the arm stands, and, where it is ahead, the bar a
     switch needs beside the evidence it holds: ``v2 is ahead, but a switch needs evidence of 3 and this is weak
@@ -398,6 +410,16 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
         return f"{arm} is behind it."
     which = "a switch that is hard to undo" if hard else "a switch"
     return f"{arm} is ahead, but {which} needs evidence of {bar} and this is {grade} ({figure})."
+
+
+def advice_lost_words(arm: str) -> str:
+    """The advice line's one caveat where the arm leads by a gap the trials the test setup lost could close: whichever
+    way it advises, that is what could change it.
+
+    :param arm: The arm, as the page names it.
+    :return: The sentence, with its closing stop.
+    """
+    return f"{arm} is ahead, but the trials the setup lost could close that gap."
 
 
 def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | None) -> str:
@@ -422,27 +444,49 @@ def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | N
 DECIDE_BY_PROOF_SENTENCE = "Decide by what is proven: this comparison is tested at a set number of cases."
 
 
+#: Whose read a planning estimate is for: this campaign's next look, or a new campaign's one.
+SizedFor = Literal["next_look", "new_campaign"]
+
+#: That read, as the estimate opens with it.
+_SIZED_FOR: Final[Mapping[SizedFor, str]] = MappingProxyType(
+    {
+        "next_look": ", at this campaign's next look",
+        "new_campaign": ", in a new campaign with one look planned, as this one's are spent",
+    }
+)
+
+
 def cases_to_decide_sentence(
-    arm: str, control: str, needs: Sequence[tuple[str, bool, str]], *, paired: bool = True
+    arm: str,
+    control: str,
+    needs: Sequence[tuple[str, bool, str]],
+    *,
+    paired: bool = True,
+    sized_for: SizedFor | None = None,
 ) -> str:
     """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by and
     with how often a run of them does: ``Planning estimate for v2 against v1: if new cases come out like these, about
-    26 cases in all would decide A and B four times in five; more than 500 cases, C.``
+    26 cases in all would decide A and B four times in five; more than 500 cases, C.`` Where the read is one of a
+    campaign's looks it says which: ``Planning estimate for v2 against v1, at this campaign's next look: ...``
 
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param needs: Each count, fewest first: its figure in the page's form, whether more than it is needed (the count
         an estimate stops at), and the readings it would decide, as a list reads.
     :param paired: Whether both arms ran the same cases; else each count is each arm's.
+    :param sized_for: The look the count is for; None where the comparison is read after every case, so no look is.
     :return: The sentence, with its closing stop.
     """
     counted = "in all" if paired else "on each arm"
+    if sized_for == "new_campaign" and paired:
+        counted = "of its own"
     said = [
         f"{'more than' if beyond else 'about'} {figure} cases"
         + (f" {counted} would decide {readings} four times in five" if index == 0 else f", {readings}")
         for index, (figure, beyond, readings) in enumerate(needs)
     ]
-    return f"Planning estimate for {arm} against {control}: if new cases come out like these, {'; '.join(said)}."
+    which = "" if sized_for is None else _SIZED_FOR[sized_for]
+    return f"Planning estimate for {arm} against {control}{which}: if new cases come out like these, {'; '.join(said)}."
 
 
 def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str, now: bool = False) -> str:
@@ -1100,6 +1144,7 @@ __all__ = [
     "disclosure_at_each_look",
     "advice_decided_words",
     "advice_held_words",
+    "advice_lost_words",
     "advice_words",
     "advice_worst_words",
     "allowed_words",
@@ -1118,6 +1163,7 @@ __all__ = [
     "LOWER_IS_BETTER",
     "arm_tags",
     "campaign_arm_tags",
+    "SizedFor",
     "cases_to_decide_sentence",
     "TOLD_APART",
     "input_arm_tags",

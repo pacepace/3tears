@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.checks import Looks
@@ -300,7 +301,10 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
 
 
 def plan_unshown(
-    looks: Looks | None, tests: Iterable[SeparationTest] | None = None, *, untimed: bool = False
+    looks: Looks | None,
+    tests: Iterable[SeparationTest | Literal["direction"]] | None = None,
+    *,
+    untimed: bool = False,
 ) -> UnkeptPlan | None:
     """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
     (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
@@ -309,16 +313,26 @@ def plan_unshown(
     was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
     down, that they were not recorded.
 
+    A quick comparison's yes/no readings hold their level however often they are read (``direction``,
+    :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
+    one, and only the others' tests are asked after where some are.
+
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
     :param untimed: Whether when some comparison was added is not recorded, on a campaign with no plan of looks
         (``VersionsCounted.untimed``).
     :return: Why the level is not shown, or None.
     """
+    read_by = None if tests is None else set(tests)
+    owing: set[SeparationTest] | None = None if read_by is None else {test for test in read_by if test != "direction"}
+    if read_by and not owing:
+        return None
     counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
-    if looks is not None and counted and (unkept := unkept_plan(looks, tests)) is not None:
+    if looks is not None and counted and (unkept := unkept_plan(looks, owing)) is not None:
         return unkept
-    return UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(tests or ())) if untimed else None
+    return (
+        UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(sorted(owing or ()))) if untimed else None
+    )
 
 
 def margin_unshown(looks: Looks | None) -> bool:

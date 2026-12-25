@@ -1,6 +1,7 @@
 """What "shown" promises, and what it finds (owner ruling, 2026-12-24): a campaign whose versions behave alike calls
 anything in at most 1 of 20, however many rows it is decided on and however often it was read; and a real drop of 24
-points over twenty cases, each run six times, is shown more often than not.
+points over twenty cases, each run six times, is shown more often than not. A quick comparison keeps the first after
+every case, at whatever repeats it runs.
 
 Rates are counted on fixed seeds, a few hundred campaigns a cell, each case's own pass rate drawn about its version's, so
 cases differ as real ones do. How often a campaign read whole calls anything is counted through the arithmetic the product
@@ -19,7 +20,7 @@ import pytest
 
 from threetears.evals.analysis.shown import Call, Row, by_sign_flip, call_rows
 from threetears.evals.analysis.significance import read_share
-from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
 
 from packages.evals.tests.campaign_moment_support import BEFORE, CONTROL, Launch, campaign_at
 from packages.evals.tests.report_shapes_support import ArmTrials, AspectTrials, shape_of
@@ -40,14 +41,16 @@ _OTHERS = ("v3", "v4")
 _CAMPAIGNS = 300
 
 
-def _passes(rng: random.Random, rate: float, drop: float) -> tuple[list[int], list[int]]:
+def _passes(
+    rng: random.Random, rate: float, drop: float, *, repeats: int = _REPEATS, cases: int = _CASES
+) -> tuple[list[int], list[int]]:
     """How many of its repeats each case passes, on the control and on an arm ``drop`` below it."""
     control, arm = [], []
-    for _ in range(_CASES):
+    for _ in range(cases):
         own = min(1.0, max(0.0, rate + rng.gauss(0.0, _CASE_SPREAD)))
         lower = max(0.0, own - drop)
-        control.append(sum(rng.random() < own for _ in range(_REPEATS)))
-        arm.append(sum(rng.random() < lower for _ in range(_REPEATS)))
+        control.append(sum(rng.random() < own for _ in range(repeats)))
+        arm.append(sum(rng.random() < lower for _ in range(repeats)))
     return control, arm
 
 
@@ -203,3 +206,55 @@ def test_nine_aspects_nobody_declared_ahead_call_something_in_at_most_one_campai
             assert moment.readings.family_size == read
             assert bool(moment.called) == (read == called)
     assert stored == 5 and wrong / campaigns <= SIGNIFICANCE_ALPHA
+
+
+def _decided_quick(
+    rng: random.Random, rate: float, drop: float, arms: int, *, repeats: int = _REPEATS, cases: int = _CASES
+) -> list[bool | None]:
+    """A quick comparison of ``arms`` candidates read after every case, the first ``drop`` below the control: which way
+    each was ever decided, True for better, None where it never was."""
+    came_to: list[bool | None] = []
+    for arm in range(arms):
+        control, candidate = _passes(rng, rate, drop if arm == 0 else 0.0, repeats=repeats, cases=cases)
+        bet = direction_bet([value / repeats for value in control], [value / repeats for value in candidate])
+        decided = bet.decided_at(arms / SIGNIFICANCE_ALPHA)
+        came_to.append(None if decided is None else decided[1])
+    return came_to
+
+
+@pytest.mark.parametrize("arms", [1, 3])
+@pytest.mark.parametrize(
+    ("rate", "repeats"), [(0.05, 6), (0.5, 6), (0.95, 6), (0.05, 3), (0.5, 3), (0.05, 1), (0.5, 1)]
+)
+def test_a_quick_comparison_read_after_every_case_decides_on_versions_alike_in_at_most_one_in_twenty(
+    rate: float, repeats: int, arms: int
+) -> None:
+    """However many times each case is run, once and the default three included."""
+    rng = random.Random(f"quick, alike at {rate}, {arms} arms, {repeats} repeats")
+    campaigns = 1000
+    wrong = sum(
+        any(way is not None for way in _decided_quick(rng, rate, 0.0, arms, repeats=repeats)) for _ in range(campaigns)
+    )
+    assert wrong / campaigns <= SIGNIFICANCE_ALPHA
+
+
+@pytest.mark.parametrize(
+    ("repeats", "cases", "at_least"),
+    [
+        # 73.3% [72.6, 73.9] of 20,000 campaigns. Of three candidates each needs three times the evidence, and the same
+        # drop is found in 56.4% [55.7, 57.0], which is recorded and held to no floor.
+        (6, 20, 0.65),
+        # The rest are floors set under what the bet was counted at, by about three standard errors of a run of this size:
+        # 39.3% [38.6, 40.0] at the default repeats, and 17.8% [17.3, 18.3] where each case is run once.
+        (3, 20, 0.34),
+        (1, 20, 0.14),
+        # Run once, it is found by adding cases: 71.9% [70.5, 73.3] of 4,000 campaigns by a hundred. A bet whose stakes
+        # are all too big for a case run once stalls there, at 56%.
+        (1, 100, 0.65),
+    ],
+)
+def test_a_quick_comparison_finds_a_drop_of_24_points(repeats: int, cases: int, at_least: float) -> None:
+    rng = random.Random(f"quick, 60 to 36, {cases} cases of {repeats}")
+    campaigns = 600
+    found = sum(_decided_quick(rng, 0.6, 0.24, 1, repeats=repeats, cases=cases) == [False] for _ in range(campaigns))
+    assert found / campaigns >= at_least

@@ -64,6 +64,7 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
+from threetears.evals.analysis.separation import RerunRead, rerun_read
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
 
 __all__ = [
@@ -81,6 +82,7 @@ __all__ = [
     "criterion_place",
     "higher_is_better",
     "criterion_unknowns",
+    "deciding_rows",
     "flip_margin",
     "held_means",
     "held_stats",
@@ -89,6 +91,7 @@ __all__ = [
     "measures_named",
     "on_aspect",
     "rate_scale",
+    "rerun_of",
     "surviving_arms",
     "trial_share_scale",
     "undecided_arms",
@@ -312,6 +315,32 @@ def aspect_of(report_input: ReportInput, aspect_id: str) -> Aspect:
             return aspect
     held = ", ".join(repr(aspect.id) for aspect in report_input.aspects) or "none"
     raise KeyError(f"the report input holds no aspect {aspect_id!r}; its aspects are {held}")
+
+
+def deciding_rows(report_input: ReportInput) -> int:
+    """How many rows the campaign is decided on, which its calls of better or worse are corrected over together: as its
+    families of contrasts state it, or, where no arm is the control, every pair of arms on every aspect.
+
+    :param report_input: The report input.
+    :return: The rows; 0 where nothing decides it.
+    """
+    stated = [int(family.family_size) for family in report_input.contrast_families if family.family_size]
+    return max([*stated, sum(len(aspect.pairs) for aspect in report_input.aspects)])
+
+
+def rerun_of(report_input: ReportInput, aspect: Aspect, *, fresh: bool = False) -> RerunRead:
+    """The read that would judge a rerun of a pass rate on an aspect, against no change
+    (:func:`~threetears.evals.analysis.separation.rerun_read`): the campaign's next look at it, over the rows the campaign is
+    decided on, or a new campaign's one look where this one's plan is spent.
+
+    :param report_input: The report input.
+    :param aspect: The aspect.
+    :param fresh: Whether only a new campaign can answer: a question or a pick set on this one's results.
+    :return: It.
+    """
+    looks = aspect.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    return rerun_read(planned, taken, deciding_rows(report_input), fresh=fresh)
 
 
 def aspect_board(report_input: ReportInput, aspect_id: str | None) -> Mapping[str, ScoreboardRow]:

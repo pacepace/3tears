@@ -154,6 +154,7 @@ from threetears.evals.analysis.report_margins import (
     lead_aspect,
     measures_named,
     on_aspect,
+    rerun_of,
     trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
@@ -1836,19 +1837,21 @@ def _control_rate(report_input: ReportInput, aspect: Aspect) -> float | None:
 
 
 def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
-    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
-    two-sided at the level a rerun of it is judged at
-    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: inside a margin the nominal interval's, which
-    is what lifts an unsettled reading, tightened under a plan of looks; past a margin or against no change the
-    reading's own family level), the level its
-    ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
-    the cases at which the rule that decides a reading calls the change in four reruns of five
+    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change, at the
+    level a rerun of it is judged at, which its ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints
+    one size for one rerun. Against a margin
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`): inside it the nominal interval's, which is what
+    lifts an unsettled reading, tightened under a plan of looks; past it the reading's own. Against no change
+    (:func:`~threetears.evals.analysis.report_margins.rerun_of`): the campaign's next look at every row it is decided on,
+    or on fresh cases a new campaign's one look, which it is to declare. The size is
+    the cases at which the rule that decides the claim calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
     the reading states and never from its interval's width, or, where it says its two arms share too few cases to pair,
     from the control's rate, each arm on cases of its own. A reading that states neither (an input built before
-    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open. A step that adds cases plans the size less the cases the reading rests
-    on: those both arms ran, where it pairs them."""
-    if reading.within_interval is None and reading.interval is None:
+    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open. A step
+    that adds cases plans the size less the cases the reading rests on: those both arms ran, where it pairs them."""
+    margin = reading.margin if reading.margin is not None else aspect.margin
+    if margin is not None and reading.within_interval is None and reading.interval is None:
         return Plan(unsized="no_interval")
     case_spread = None if reading.precision is None else reading.precision.case_spread
     rate = _control_rate(report_input, aspect) if reading.paired_cases == 0 else None
@@ -1858,21 +1861,28 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     if rests_on is None:
         return Plan(unsized="no_count")
     change = float(reading.change)
-    margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
     if abs(change - line) <= _ON_THE_LINE * max(1.0, abs(change)):
         return Plan(unsized="on_the_line")
     if ("zero" if margin is None else "margin") in reading.open_on_unread:
         return Plan(unsized="not_read")
-    level = reading_rerun_level(
-        level_share(reading.confidence),
-        change=change,
-        line=None if margin is None else line,
-        planned_looks=None if aspect.looks is None else aspect.looks.planned,
-    )
+    test: Literal["bounded", "sign_flip"] = "bounded"
+    if margin is None:
+        level, anew = rerun_of(report_input, aspect, fresh=fresh)
+        if anew and not fresh:
+            # The campaign has no look left to call anything with, so no number of added cases settles it.
+            return Plan(unsized="past_any_plan")
+        test = "sign_flip"
+    else:
+        level = reading_rerun_level(
+            level_share(reading.confidence),
+            change=change,
+            line=line,
+            planned_looks=None if aspect.looks is None else aspect.looks.planned,
+        )
     per_case = None if case_spread is None else float(case_spread)
     try:
-        needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate)
+        needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate, test=test)
     except PastAnyPlan:
         return Plan(unsized="past_any_plan")
     except NoSpread:

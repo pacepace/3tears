@@ -184,8 +184,8 @@ class TestAPassFailInterval:
         """Half of six cases flip to right: a t interval on the delta runs to 1.075, past any pass-rate difference.
 
         No margin is declared, so only the scorer's ``bool`` annotation says the values are 0 or 1 (the
-        cassettes example printed ``[-0.0748, 1.075]`` before it did). A pass rate is drawn on the bounded interval
-        on that range, which never leaves the differences a share allows.
+        cassettes example printed ``[-0.0748, 1.075]`` before it did). A pass rate is drawn on the bet that decides it,
+        turned round over the gaps a share allows, so it never leaves them.
         """
         six = CASES[:6]
 
@@ -199,8 +199,8 @@ class TestAPassFailInterval:
         row = _row(comparison, "correct")
         # A pass rate is a share, so its change reads in points on the percent ruler.
         assert row["delta"] == pytest.approx(50.0)
-        assert row["interval"] == "-36 to +94 pts at 95%", (
-            "the bounded interval on the 0-1 range, its upper end where a pass-rate difference ends"
+        assert row["interval"] == "-61 to +100 pts at 95%", (
+            "the direction bet's interval, its upper end where a pass-rate difference ends"
         )
 
 

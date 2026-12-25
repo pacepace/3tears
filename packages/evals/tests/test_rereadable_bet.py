@@ -2,20 +2,22 @@
 error each reading states still holds (owner ruling, 2026-11-17; the order and the stops, owner ruling "fixed order +
 drain").
 
-A quick-path comparison (every result of a kind only the quick path launches) reads each paired contrast on a declared
-range by the mixture bet (:func:`~threetears.evals.analysis.stats.bounded_separation_p` and
+A quick-path comparison (every result of a kind only the quick path launches) reads each paired contrast by a bet: a
+yes/no reading by the bet on which way each case falls (:func:`~threetears.evals.analysis.stats.direction_bet`,
+``tests/test_direction_bet.py``; owner ruling, 2026-12-24), and a score on a declared range by the mixture bet
+(:func:`~threetears.evals.analysis.stats.bounded_separation_p` and
 :func:`~threetears.evals.analysis.stats.bounded_difference_interval` with ``mixture``): the mean of ten bets, each
 staking a fixed share ``j / 10`` of the cap on every pair and weighted in proportion to ``j``, hedged over the two
 directions (evenly with no question asked; nine tenths toward the better side a question asks about, its primary
-decided alone, ``tests/test_small_n_read.py``), over the longest complete
+decided alone). Each reads the longest complete
 prefix of an order committed before any answer (each launch's new cases shuffled once and appended,
 :func:`~threetears.evals.analysis.bundle.trials.committed_order`), which each launch plays case by case. No stake
 depends on a declared count, and the quick path continues one comparison by running only the cells no launch recorded
 (:mod:`threetears.evals.quick.continuation`), so every reading is one capital read again. Held here:
 
-- the decisions are the simulated construction's (``looks-bet-simulation-1116.md``, "Mixture stakes"), decision for
-  decision on fixed seeds, and the interval excludes zero exactly where the test separates;
-- the bet alone, over rows appended and kept: re-reading separates at most α under the null;
+- the mixture's decisions are the simulated construction's (``looks-bet-simulation-1116.md``, "Mixture stakes"),
+  decision for decision on fixed seeds, and its interval excludes zero exactly where the test separates;
+- the mixture alone, over rows appended and kept: re-reading separates at most α under the null;
 - the product: a comparison run again runs only the cases appended and reads the rest as they ran; anything else is a
   new comparison that runs every case and says what changed; the case order is append-only;
 - a run stopped by its cost cap, interrupted once (the cells in flight finish), interrupted twice (they are cut), or
@@ -291,9 +293,9 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Rung 3a, replayed offline into its store: the print says the one sentence under its first line; every paired
-    reading on a range is the bet's, and cost is read by its t test, once. Its question is asked, so the family is
-    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's
-    staked toward the better side, at α, and every other reading, the t reading of cost among them, is secondary, with
+    yes/no reading is the direction bet's, and cost is read by its t test, once. Its question is asked, so the family is
+    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's,
+    at α, and every other reading, the t reading of cost among them, is secondary, with
     no adjusted p and no verdict, so no t p bears on a decision. Kept in memory, the line under the first says instead
     that running it again is a new comparison (:func:`test_kept_in_memory_a_comparison_says_running_it_again_is_a_new_one`)."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
@@ -306,9 +308,9 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     (family,) = result.report.bundle.multiple_comparisons.families
     assert read_by_bet(family) and family.disclosure.endswith(REREAD_SENTENCE)
     on_t = [comparison for comparison in family.comparisons if comparison.basis == "t"]
-    on_bet = [comparison for comparison in family.comparisons if comparison.basis == "bounded"]
+    on_bet = [comparison for comparison in family.comparisons if comparison.basis == "direction"]
     assert [comparison.name for comparison in on_t] == ["production_replicating_cost"]
-    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 6
+    assert {comparison.interval_basis for comparison in on_bet} == {"direction"} and len(on_bet) == 6
     assert family.primary == "whole_invoice" and family.family_size == 1
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
     assert primary.p_adjusted is not None and primary.evidence_better is not None
@@ -358,7 +360,7 @@ async def test_a_comparison_run_again_runs_only_the_cases_appended_and_reads_eve
     assert set(earlier.run_ids) < set(aspect.run_ids) and len(aspect.run_ids) == 4
     (family,) = second.report.bundle.multiple_comparisons.families
     (paired,) = [comparison for comparison in family.comparisons if comparison.name == "_correct"]
-    assert read_by_bet(family) and paired.basis == "bounded" and paired.case_values is not None
+    assert read_by_bet(family) and paired.basis == "direction" and paired.case_values is not None
     assert len(paired.case_values[0]) == 30
     # Every case the first run ran is read as it ran: its answer on each arm is the first run's.
     for arm in "ab":
@@ -719,7 +721,7 @@ async def test_a_comparison_whose_run_stopped_keeps_what_it_recorded_and_runs_on
     and exits 1. Run again with the cap raised, it continues: every cell the stopped run recorded is kept, and only the
     cells no run recorded run, the missing repeats of the cases it reached as well as the cases it never reached, so it
     finishes as a run that completed does. Stopped again partway through a continuation and run again, the same holds.
-    No cell runs twice, and the bet is one capital read four times: each reading's p is the mixture bet's over the
+    No cell runs twice, and the bet is one capital read four times: each reading's p is the direction bet's over the
     longest complete prefix of the committed order."""
     store = InMemoryDocumentStore()
     calls: Counter[tuple[int, str]] = Counter()

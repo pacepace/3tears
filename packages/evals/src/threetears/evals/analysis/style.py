@@ -612,6 +612,25 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
+def quick_waits_on_said(
+    control: str, arm: str, *, unread: tuple[int, int], ran: tuple[int, int], whole_pass: bool = False
+) -> str:
+    """What the proof of a quick yes/no comparison waits on, where trials that hold no answer are all that keep it from
+    being decided. It stands in a page's first line, which says what is there and never what is not, so its words differ
+    from :func:`unknown_passes_said`'s.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unread: The control's trials nobody read the reading on, and the arm's; at least one.
+    :param ran: The trials each ran.
+    :param whole_pass: Whether the reading is the pass rate, whose trials are read on some checks and not on others.
+    :return: The sentence, with no closing stop.
+    """
+    sides = [(arm, unread[1], ran[1]), (control, unread[0], ran[0])]
+    counted = " and ".join(f"{count} of {name}'s {of} trials" for name, count, of in sides if count)
+    return f"{counted} went unread on {'some check' if whole_pass else 'it'}, enough to change this"
+
+
 def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
     """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
 
@@ -673,15 +692,17 @@ def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on
 _EVIDENCE_GRADES: tuple[str, str, str] = ("weak", "moderate", "strong")
 
 
-def evidence_grade(evidence: float) -> str:
+def evidence_grade(evidence: float, *, candidates: int = 1) -> str:
     """The word every surface says an e-value's strength in (:data:`_EVIDENCE_GRADES`): ``weak`` below 3,
     ``moderate`` from 3, ``strong`` from 10 (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`). Never a
     verdict: a decision is the comparison's ``verdict``, read off the bet's capital at ``1/α``.
 
     :param evidence: The e-value.
+    :param candidates: How many times over each step is, on a yes/no reading of several candidates: the advice and the
+        decision on it need that many times more, and a word at another scale would read against them.
     :return: The word.
     """
-    moderate, strong = EVIDENCE_STEPS
+    moderate, strong = (step * candidates for step in EVIDENCE_STEPS)
     return (
         _EVIDENCE_GRADES[2]
         if evidence >= strong
@@ -689,6 +710,17 @@ def evidence_grade(evidence: float) -> str:
         if evidence >= moderate
         else _EVIDENCE_GRADES[0]
     )
+
+
+def no_interval_said(moved: bool) -> str:
+    """What a surface says where an interval would stand on a change every case made alike: there is no spread to read one
+    off, and the change itself is the whole of what the cases say.
+
+    :param moved: Whether they moved at all.
+    :return: The sentence.
+    """
+    opening = "Every case moved by the same amount" if moved else "No case moved"
+    return f"{opening}, so no interval is drawn on the change."
 
 
 #: How the undecided reading opens in each of its forms (:func:`left_undecided`, :func:`all_left_undecided`): the
@@ -796,15 +828,18 @@ GLOSSARY: dict[str, str] = {
         "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."
     ),
     "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
-    EVIDENCE_TERM: "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10.",
+    EVIDENCE_TERM: (
+        "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10. On a yes/no reading "
+        "of several candidates each step is that many times higher."
+    ),
     # The promise the advice keeps (stats.advice_path), said with what it is.
     "advice": (
         "What to do beside the proof: switch while the candidate leads and its evidence has reached moderate (strong "
         "where the switch is hard to undo), and keep otherwise."
     ),
     "advice promise": (
-        "However often anyone looks, the advice says switch to a candidate no better (with a margin, worse by more "
-        "than it) at most one time in three (one in ten)."
+        "However often anyone looks, the advice says switch to a candidate that behaves as the control does (with a "
+        "margin, one worse by more than it) at most one time in three (one in ten)."
     ),
     "change": "The arm's value minus the control's: in points for a rate, in the reading's own unit otherwise.",
     "cases": "How many independent cases are behind a figure; paired means both arms ran the same ones.",
@@ -1073,6 +1108,7 @@ __all__ = [
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
     "unread_trials_said",
+    "quick_waits_on_said",
     "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",
@@ -1091,6 +1127,7 @@ __all__ = [
     "as_sentence",
     "as_clause",
     "evidence_grade",
+    "no_interval_said",
     "check_definition",
     "check_held",
     "check_names",

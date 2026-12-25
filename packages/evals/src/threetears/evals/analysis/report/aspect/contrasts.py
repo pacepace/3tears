@@ -50,6 +50,7 @@ from threetears.evals.analysis.report.aspect.guardrails import guardrail_verdict
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.model import (
     CellValue,
@@ -99,6 +100,7 @@ from threetears.evals.analysis.report.words import (
     DECIDE_BY_PROOF_SENTENCE,
     advice_decided_words,
     advice_held_words,
+    advice_lost_words,
     advice_words,
     advice_worst_words,
     allowed_words,
@@ -110,6 +112,7 @@ from threetears.evals.analysis.report.words import (
     estimate_sentence,
     evidence_sentence,
     judged_heading,
+    margin_test_words,
     proof_bar_words,
     reading_heading,
     reading_verb,
@@ -117,8 +120,9 @@ from threetears.evals.analysis.report.words import (
     standing_side,
     standing_words,
     written_reason,
+    SizedFor,
 )
-from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle
+from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle, rerun_read
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
     EQUIVALENCE_NEEDS_RANGE,
@@ -127,7 +131,7 @@ from threetears.evals.analysis.stats import (
     UNPAIRED_PROJECTION_CAP,
     bet_decided_at,
 )
-from threetears.evals.analysis.style import evidence_grade, unread_trials_said
+from threetears.evals.analysis.style import evidence_grade, no_interval_said, unread_trials_said
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
 from threetears.evals.kernel.declaration import PASS_RATE_READING
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS, goal_check_measure
@@ -217,7 +221,12 @@ def contrast_evidence(
         if found is None:
             return None
         comparison, family = found
-        if verdict.control is None or comparison.delta is None or comparison.interval is None:
+        # A yes/no reading its bet decides is drawn no interval where every case moved alike, and keeps its figures.
+        by_direction = comparison.basis == "direction"
+        # Nor is one a quick comparison's lost trials hold back, whose proof says what it waits for.
+        waits = comparison.held_back is not None and comparison.evidence_better is not None
+        drawless = by_direction or waits
+        if verdict.control is None or comparison.delta is None or (comparison.interval is None and not drawless):
             return None
         if comparison.control.mean is None or comparison.contrast.mean is None:
             return None
@@ -234,19 +243,26 @@ def contrast_evidence(
         )
         luck = comparison_change(bundle, comparison) if comparison.evidence_better is None else None
         likely = luck.range if luck is not None and _contrast_margin(bundle, comparison) is None else None
-        allows = page.ruled_allows(
-            verdict.arm,
-            ruler,
-            likely or comparison.interval,
-            places=places,
-            higher_is_better=comparison.higher_is_better,
-            measure=comparison.name,
-            kind=comparison.reading,
-            named=_RANGE_SAID if likely is not None else "The interval",
+        drawn = likely or comparison.interval
+        allows = (
+            no_interval_said(moved=comparison.delta != 0)
+            if drawn is None
+            else page.ruled_allows(
+                verdict.arm,
+                ruler,
+                drawn,
+                places=places,
+                higher_is_better=comparison.higher_is_better,
+                measure=comparison.name,
+                kind=comparison.reading,
+                named=_RANGE_SAID if likely is not None else "The interval",
+            )
         )
         if _unvaried_means(surface, comparison) is not None:
             # Neither arm varied, so the table draws no interval, and the sentence claims none either.
             allows = "Neither arm varied over these cases, so no interval is drawn on the change."
+        if waits:
+            allows = ""
         if comparison.evidence_better is not None and comparison.evidence_worse is not None and paired:
             # A reading the bet read leads on where the arm stands: its estimate, the interval, then the evidence for
             # each side it is graded on, and the counts it rests on last.
@@ -255,6 +271,12 @@ def contrast_evidence(
                 ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
             )
             unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
+            if (margin_worst := _margin_worst(bundle, comparison)) is not None and margin_worst < 0:
+                worst = page.ruled_change_size(
+                    ruler, margin_worst, places=places, measure=comparison.name, kind=comparison.reading
+                )
+                counted = "" if ruler.unit != PERCENT else " point" if worst == "1" else " points"
+                allows = f"{allows} {margin_test_words(verdict.arm, f'{worst}{counted}')}".strip()
             # A decision says when it was made, in its words; the estimate after it is where the arm stands now.
             lead = [
                 estimate_sentence(
@@ -270,11 +292,13 @@ def contrast_evidence(
                     comparison,
                     verdict,
                     page,
-                    lean=family.lean if family.primary else None,
+                    # That bet leans no way, so its evidence never points the other way from the question.
+                    lean=family.lean if family.primary and not by_direction else None,
                     bar=_proof_bar(family, comparison),
+                    candidates=_candidates_on(family, comparison),
                 ),
             ]
-            return " ".join([*lead, *said])
+            return " ".join(sentence for sentence in [*lead, *said] if sentence)
         if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
             # An undecided contrast's own words say its luck; a decided one's say what called it.
             several = luck.over is not None and luck.over > 1
@@ -357,13 +381,13 @@ def contrast_advice(
         switching = [entry for entry in read if entry[1].advice == "switch"]
         verdict, comparison, family = max(switching or read, key=gain)
         assert verdict.control is not None
-        # The interval's low end on the better side, and the margin a question with one allows below the control.
-        low = None
-        if comparison.interval is not None:
-            low = comparison.interval[0] if comparison.higher_is_better else -comparison.interval[1]
         # The margin the advice read, as it read it: the asked question's own, on the reading's range.
         declared = bundle.declared
         points = declared.margin if declared is not None and bundle.question_declared else None
+        # The interval's low end on the better side, and the margin a question with one allows below the control.
+        low = _margin_worst(bundle, comparison)
+        if low is None and comparison.interval is not None:
+            low = comparison.interval[0] if comparison.higher_is_better else -comparison.interval[1]
         scale = reading_range((comparison.reading, comparison.name), bundle.measure_catalog, bundle.judged_measures)
         margin = None if points is None or scale is None else question_margin(points, scale)
         past = margin is not None and low is not None and low < -margin
@@ -383,6 +407,9 @@ def contrast_advice(
         if not switching and comparison.verdict == "regressed" and lead > 0:
             caveat = advice_decided_words(verdict.arm, verdict.control, better=False, cases=comparison.decided_at_cases)
             return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {caveat}"
+        if comparison.held_back == "lost" and lead > 0:
+            action = advice_words("switch" if switching else "keep", verdict.arm, verdict.control, on=on)
+            return f"{action} {advice_lost_words(verdict.arm)}"
         if switching:
             action = advice_words("switch", verdict.arm, verdict.control, on=on)
             if low is None:
@@ -410,7 +437,7 @@ def contrast_advice(
         caveat = advice_held_words(
             standing_side(gain((verdict, comparison, family)), higher_is_better=True),
             verdict.arm,
-            grade=evidence_grade(evidence),
+            grade=evidence_grade(evidence, candidates=_candidates_on(family, comparison)),
             figure=page.multiple(min(evidence, _EVIDENCE_SHOWN_TO)).text,
             bar=page.declared(bar).text,
             hard=bar / max(1, advised) >= EVIDENCE_STEPS[1],
@@ -425,22 +452,56 @@ def contrast_advice(
 _EVIDENCE_SHOWN_TO = 1000.0
 
 
+def _margin_worst(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    """How far on the worse side of the control, below zero, a yes/no reading the advice is on could be, by the test that
+    reads the question's margin. "No worse than a margin" is a claim about the mean, so it is read off the interval of the
+    bet that decides it, never off the one drawn for better or worse. None on any other reading, whose one interval
+    serves both, and on a question with no margin."""
+    margined = bundle.question_declared and bundle.declared is not None and bundle.declared.margin is not None
+    if (
+        not margined
+        or comparison.basis != "direction"
+        or comparison.advice is None
+        or comparison.bounded_interval is None
+    ):
+        return None
+    low, high = comparison.bounded_interval
+    return low if comparison.higher_is_better else -high
+
+
+def _candidates_on(family: ComparisonFamily, comparison: FamilyComparison) -> int:
+    """How many times over each step of the evidence is on a contrast: once for each candidate read against the control on
+    a yes/no reading the direction bet decides, as its advice and its decision are; once on any other."""
+    if comparison.basis != "direction":
+        return 1
+    return sum(
+        1
+        for other in family.comparisons
+        if (other.reading, other.name) == (comparison.reading, comparison.name) and other.evidence_better is not None
+    )
+
+
 def _proof_bar(family: ComparisonFamily, comparison: FamilyComparison) -> float | None:
     """The evidence for the better side a question's undecided primary needs to be proven, on the scale its evidence is
     printed on: the figure at which the bet's tilted capital (staked :data:`DECLARED_DIRECTION_SHARE` toward the better
     side the question asks about, the even hedge where none leans) reaches one over the level the first arm under Holm
-    is read at, with the evidence the other side holds now. None for any other contrast: a decided one, a secondary
+    is read at, with the evidence the other side holds now. On a yes/no reading it is 20 for each candidate, the bar the
+    direction bet decides either side at. None for any other contrast: a decided one, one no evidence would prove as it
+    stands (``held_back``), a secondary
     reading, a question that leans toward worse (a gate, whose proof is of no worse), or one no bet read."""
     if (
         family.primary is None
         or comparison.name != family.primary
         or comparison.reading == "trial"
         or comparison.verdict != "not_separated"
+        or comparison.held_back is not None
         or family.lean == "worse"
         or comparison.evidence_better is None
         or comparison.evidence_worse is None
     ):
         return None
+    if comparison.basis == "direction":
+        return family.family_size / family.alpha
     share = DECLARED_DIRECTION_SHARE if family.lean == "better" else 0.5
     level = family.alpha / max(1, family.family_size)
     return (1.0 / level - (1.0 - share) * comparison.evidence_worse) / share
@@ -453,13 +514,16 @@ def _evidence_sentences(
     *,
     lean: Literal["better", "worse"] | None = None,
     bar: float | None = None,
+    candidates: int = 1,
 ) -> list[str]:
     """The graded evidence a bet-read contrast holds now: for the side its estimate leans to (better where it is
     level), then for the other side where it reaches the first grade's step, each in its grade's word
     (:func:`~threetears.evals.analysis.style.evidence_grade`) and with its e-value. Where the question leans one way
     (``lean``) and the evidence the estimate leans to points the other, it says so: an interval wholly on that side with
     strong evidence is never left to read as an answer to the question. A question's undecided primary says, after its
-    evidence for the better side, what proving it needs (``bar``, :func:`_proof_bar`; :func:`proof_bar_words`)."""
+    evidence for the better side, what proving it needs (``bar``, :func:`_proof_bar`; :func:`proof_bar_words`); on a
+    yes/no reading the direction bet decides, after the side its estimate leans to, since that bet decides either side at
+    one bar. ``candidates`` is how many times over each grade's step is (:func:`_candidates_on`)."""
     better, worse = comparison.evidence_better, comparison.evidence_worse
     if better is None or worse is None:
         return []
@@ -471,18 +535,19 @@ def _evidence_sentences(
     order = (("better", better), ("worse", worse)) if leaning == "better" else (("worse", worse), ("better", better))
     said = []
     for index, (side, evidence) in enumerate(order):
-        if index and evidence < EVIDENCE_STEPS[0]:
+        if index and evidence < EVIDENCE_STEPS[0] * candidates:
             continue
         shown = min(evidence, _EVIDENCE_SHOWN_TO)
         figure = forms.multiple(shown).text
         sentence = evidence_sentence(
             verdict.arm,
             "better" if side == "better" else "worse",
-            evidence_grade(evidence),
+            evidence_grade(evidence, candidates=candidates),
             f"over {figure}" if evidence > _EVIDENCE_SHOWN_TO else figure,
             against_question=lean is not None and side != lean and evidence >= EVIDENCE_STEPS[0],
         )
-        if bar is not None and side == "better" and not (lean is not None and side != lean):
+        either_side = comparison.basis == "direction" and not index
+        if bar is not None and (either_side or side == "better") and not (lean is not None and side != lean):
             sentence = sentence.removesuffix(".") + proof_bar_words(forms.multiple(bar).text) + "."
         said.append(sentence)
     return said
@@ -855,6 +920,7 @@ def _plan_lines(
             )
             for comparison in family.comparisons
             if comparison.interval_basis is not None
+            and comparison.interval_basis != "direction"
             # prose-canary: allow — UnkeptPlan.why is a Literal code decides (sized among them), not a model's
             and (unkept.why != "sized" or comparison.interval_basis in unkept.tests)
         ]
@@ -1062,6 +1128,9 @@ def _strong_evidence_worse(comparison: FamilyComparison, *, arms: int) -> bool:
     chance at most one time in it, so over every arm together a gate on this fails a build whose arms are all the control
     at most one time in ten. A reading no advice is on is never one: of a page of readings, some would read strong by
     chance."""
+    if comparison.basis == "direction":
+        # Its verdict already calls the drop this was added to catch, at evidence that luck alone seldom reaches.
+        return False
     return (
         comparison.verdict == "not_separated"
         and comparison.advice == "keep"
@@ -1586,15 +1655,17 @@ def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict
         and claim_reading_is_share(measure.name, measure.instrument)
     }
     typed = iter(verdicts)
-    planned: dict[tuple[str, str, bool], dict[tuple[int, bool], list[str]]] = {}
+    looks = bundle.reading_scope.looks
+    planned: dict[tuple[str, str, bool, SizedFor | None], dict[tuple[int, bool], list[str]]] = {}
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             verdict = next(typed)
             if comparison.reading != "judged" or comparison.name not in shares or verdict.control is None:
                 continue
-            if (needed := _cases_to_decide(family, comparison)) is not None:
-                arms = (verdict.arm, verdict.control, comparison.test == "paired")
-                planned.setdefault(arms, {}).setdefault(needed, []).append(verdict.heading)
+            if (needed := _cases_to_decide(family, comparison, looks)) is not None:
+                cases, beyond, sized_for = needed
+                arms = (verdict.arm, verdict.control, comparison.test == "paired", sized_for)
+                planned.setdefault(arms, {}).setdefault((cases, beyond), []).append(verdict.heading)
     return [
         cases_to_decide_sentence(
             arm,
@@ -1604,40 +1675,53 @@ def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict
                 for (cases, beyond), readings in sorted(by_cases.items())
             ],
             paired=paired,
+            sized_for=sized_for,
         )
-        for (arm, control, paired), by_cases in planned.items()
+        for (arm, control, paired, sized_for), by_cases in planned.items()
     ]
 
 
-def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> tuple[int, bool] | None:
-    """About how many cases would decide an undecided reading on 0 to 1 four times in five
-    (:data:`~threetears.evals.analysis.separation.POWER`), by the test that reads it and at the level its family reads
-    it at, if new cases come out like the ones run: a size to plan by. A reading the running bet decides is these
-    cases carried on until it does (:func:`_cases_to_carry_on`); any other is one fresh run of that many, sized as
-    every reading the engine tests is (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`). Always
-    more than ran, with whether even that many would not: the count then is the most a plan reads
-    (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run).
+def _cases_to_decide(
+    family: ComparisonFamily, comparison: FamilyComparison, looks: Looks | None
+) -> tuple[int, bool, SizedFor | None] | None:
+    """About how many cases would decide an undecided share on 0 to 1 four times in five
+    (:data:`~threetears.evals.analysis.separation.POWER`), by the test that reads it, if new cases come out like the ones
+    run: a size to plan by. A reading the running bet decides is these cases carried on until it does, at the level its
+    family reads it at (:func:`_cases_to_carry_on`). A campaign's is read again by the bounded test at its next look, or,
+    where its plan is spent, at a new campaign's one (:func:`~threetears.evals.analysis.separation.rerun_read`), and is
+    sized as every reading the engine tests is
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`). Always more than ran, but in a new campaign,
+    with whether even that many would not: the count then is the most a plan reads
+    (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run); and with which look
+    it is for, None for a bet read after every case.
 
     None where no number of cases would decide it as it stands: a reading already decided or not tested, arms that read
-    alike, or a secondary reading of a question decided on its primary, which decides nothing. None too where every
+    alike, a lead, or a secondary reading of a question decided on its primary, neither of which decides anything. None too where every
     case differs by the same amount, since nothing then says how far new ones will vary.
     """
-    values, level, delta = comparison.case_values, family.interval_level, comparison.delta
+    values, delta = comparison.case_values, comparison.delta
     if (
         comparison.verdict != "not_separated"
         or family.primary is not None
+        or not family.family_size
         or not delta
         or values is None
-        or level is None
         or PageForms.small_n(comparison) is not None
     ):
         return None
     control, contrast = values
     ran, paired = min(len(control), len(contrast)), comparison.test == "paired"
     most = max(UNPAIRED_PROJECTION_CAP, 4 * ran)
+    sized_for: SizedFor | None = None
     if comparison.evidence_better is not None:
+        level = comparison.interval_level if comparison.interval_level is not None else family.interval_level
+        if level is None:
+            return None
         needed = _cases_to_carry_on(tuple(control), tuple(contrast), 1.0 - level, most)
     else:
+        planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+        level, new = rerun_read(planned, taken, family.family_size)
+        sized_for = "new_campaign" if new else "next_look"
         try:
             needed = reading_cases_to_settle(
                 case_spread(values, None) if paired else None,
@@ -1653,7 +1737,9 @@ def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> 
         except NoSpread:
             # NOSILENT: every case differs alike, which is no fault: no share of runs can be promised, so none is said.
             return None
-    return (most, True) if needed > most else (max(needed, ran + 1), False)
+    if needed > most:
+        return most, True, sized_for
+    return needed if sized_for == "new_campaign" else max(needed, ran + 1), False, sized_for
 
 
 #: The seeded runs :func:`_cases_to_carry_on` carries on: enough to read four in five to about three points.

@@ -19,7 +19,7 @@ the control. Everything here is the engine's own path, composed:
 - **The control is named from the control arm's run**, by the arm's own name, as the campaign is created: its variant
   key is the one that run's observations carry.
 - **The report is the campaign's report**: with no analysis generated, the code-only report, whose contrasts table
-  tests every other arm against the control on every reading, Holm-corrected, and says which separated.
+  tests every other arm against the control on every reading, corrected together, and says which separated.
 
 **Printed, a result is quiet** (:meth:`Result.render`): the verdict, each arm's scoreboard and readings, the top
 misses, and where the runs are stored. What is never quieted is printed whatever is asked: errors, exclusions and
@@ -86,8 +86,8 @@ from threetears.evals.kernel.text_block import one_line
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmScoreboard
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.comparisons import (
-    LATE_QUESTION_SENTENCE,
     REREAD_SENTENCE,
+    late_question_said,
     read_by_bet,
     undo_lowering_ignored,
 )
@@ -913,14 +913,14 @@ class Result:
         continues it from; where they were kept in memory, that running it again is a new comparison
         (:data:`~threetears.evals.quick.continuation.UNKEPT_SENTENCE`), which is what the page's sentence, said of a
         store that keeps the runs, comes to there. Empty for one arm, or a family no bet read. A question set after the
-        results (:data:`~threetears.evals.analysis.bundle.comparisons.LATE_QUESTION_SENTENCE`), and a lowering of how hard the
+        results (:func:`~threetears.evals.analysis.bundle.comparisons.late_question_said`), and a lowering of how hard the
         switch is to undo declared after them and ignored
         (:data:`~threetears.evals.analysis.style.UNDO_LOWERING_IGNORED_SENTENCE`), say so first, as the
-        page's disclosure does: its bet leans no way."""
+        page's disclosure does."""
         families = self.report.bundle.multiple_comparisons.families
         if not any(read_by_bet(family) for family in families):
             return []
-        late = [LATE_QUESTION_SENTENCE] if any(f.primary is not None and f.lean is None for f in families) else []
+        late = list(dict.fromkeys(said for family in families if (said := late_question_said(family)) is not None))
         declared = self.report.bundle.declared
         late += (
             [UNDO_LOWERING_IGNORED_SENTENCE]
@@ -1072,8 +1072,9 @@ class Result:
             ``contrast`` (the arm, as the report names it), ``control`` (the control, as the report names it),
             ``control_mean`` and ``arm_mean`` (over the cases the test read), ``cases`` (how many, paired or not,
             and any one side ran that the test left out), ``delta`` (arm minus control), ``interval`` (on the
-            delta, simultaneous over the family), ``hedges_g`` (the standardized effect), ``p_adjusted`` (Holm,
-            over the campaign's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
+            delta, simultaneous over the family; None on a yes/no reading where every case moved by the same amount,
+            which is never "no difference": ``delta`` and ``outcome`` say what it came to), ``hedges_g`` (the
+            standardized effect), ``p_adjusted`` (corrected over the comparison's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
             typed verdict: ``improved``, ``regressed``, ``equivalent``, ``not_separated`` or ``untested``, which
             code branches on), and ``advice`` (what to do beside that proof, on the first grader's reading: ``switch``
             or ``keep``, which an agent branches on as it does on ``outcome``; None on any other reading, where no bet
@@ -1114,9 +1115,9 @@ class Result:
         """Gate a build on this comparison's verdicts, as ``python -m threetears.evals gate`` does on a campaign.
 
         :param fail_on: The outcomes that fail it (:data:`~threetears.evals.analysis.gate.GATE_TOKENS`). The default,
-            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, one with strong
-            evidence that the arm is worse where the advice is to keep the control, a breached guardrail and an
-            undecided guardrail.
+            :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, a score with strong
+            evidence that the arm is worse where the advice is to keep the control (on a yes/no reading such a drop is
+            called regressed), a breached guardrail and an undecided guardrail.
         :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
             decided and none failed, ``undecided`` otherwise — never a pass. Always ``failed`` where a runner's or a

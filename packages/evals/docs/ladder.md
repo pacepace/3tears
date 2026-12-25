@@ -247,8 +247,8 @@ compare = Eval(
 What it printed, first lines and errors:
 
 ```text
-compare: Advice: switch to v2. At worst it is 1 point behind v1.
-compare: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+compare: Advice: switch to v2. At worst it is 2 points behind v1.
+compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or 41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 ...
 v1 (control): 90 result(s): 90 scored
   Whole invoice score: 81%, 73 of 90 trials
@@ -280,7 +280,8 @@ and the row its page opens on, then two rows of its **By stratum** table (open *
 3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
    could switch back tomorrow. Wait for proof when you could not.
 
-One v2 reply was broken JSON. It counts against v2, as it would against you in production.
+One v2 reply was broken JSON. It counts against v2, as it would against you in production. No grader could read it, so
+the proof has to hold whatever they would have said of it, and here that is what it waits on.
 
 **The lesson: ask about what matters, then look at where the answer came from.** The last two rows split the result by
 kind of invoice: all of them, clean, multi-currency, noisy scan. The whole gain is on noisy scans, 43% to 97%: the line in V2
@@ -324,11 +325,11 @@ within_margin = Eval(
 What it printed, and three rows of its page (both arms, the cases that would settle it, the price):
 
 ```text
-margin: Advice: keep high. low could be up to 15 points behind high, past the 5 points you allow.
-margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 15 points worse or 12 better. The evidence that low is worse is weak (1.2). Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+margin: Advice: keep high. low could be up to 15.1 points behind high, past the 5.0 points you allow.
+margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1.1 points behind high. The interval allows low to be as much as 7.6 points worse or 1.1 better. The margin is read by its own test, which allows low to be as much as 15.1 points worse. The evidence that low is worse is weak (0.79). Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
-| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (no clear difference (luck 50%); unclear against the margin) |
-| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |
+| margin | 30 | 100.0% (90 of 90 trials, 30 cases; cannot show a gain) | 97.8% · -2.2 pts (no clear difference (luck 50%); unclear against the margin) |
+| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 15.5) |
 | Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
 ```
 
@@ -360,8 +361,8 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
 What it printed, first lines and last:
 
 ```text
-invoices: Advice: switch to v2. At worst it is 1 point behind v1.
-invoices: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
+invoices: Advice: switch to v2. At worst it is 2 points behind v1.
+invoices: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
 ...
   No invented total score: 99%, 88 of 89 trials; guardrail undecided against v1
 ...
@@ -453,7 +454,7 @@ async def main() -> None:
 What it printed, and the page's table of pass rate against price:
 
 ```text
-grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind Prompt v1, effort low.
+grid: Advice: switch to Prompt v2, effort high. At worst it is 0.02 points ahead of Prompt v1, effort low.
 ...
 | Prompt v1, effort low | $0.05 | $0.03 to $0.06 | 81 | 67 to 95 |
 | Prompt v2, effort low | $0.07 | $0.04 to $0.10 | 98 | 90 to 100 |
@@ -462,7 +463,7 @@ grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind P
 ```
 
 `python grid.py`, from its directory, also prints the second reading: `Advice: keep Prompt v2, effort low. Prompt v2,
-effort high is ahead, but a switch needs evidence of 9 and this is weak (1.2).`
+effort high is ahead, but a switch needs evidence of 9 and this is weak (0.79).`
 
 **The lesson: a grid says which lever did the work.** Against what runs today, the advice is the dearest arm. Read
 against its neighbour, the story changes: the prompt took it from 81% to 98%, and high effort added two that could be

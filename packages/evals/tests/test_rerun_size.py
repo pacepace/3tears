@@ -2,20 +2,21 @@
 
 A report told its owner to rerun an aspect with 219 cases an arm. Its reading held 20 paired cases, a 10-point drop and
 the strict test's interval at 98.3%, which the size read as a standard error and scaled by one over the root of the
-cases. The case differences themselves support about 100 for that test, and about 50 for a plain paired test that
-would not move the page's verdict.
+cases. The case differences themselves support about 100 for that test, which reads a margin or a floor, and about 70 for
+the one that calls better or worse.
 
 Contracts held here (``threetears.evals.analysis.separation``, ``threetears.evals.analysis.depth`` and the ``settle.``
 keys of ``analysis.report.figure_keys``):
 
 - **the fault**: the interval read as a standard error gives 219, more than twice what the reading's case spread gives;
-- **a size keeps its promise**: a rerun of ``cases_needed_80`` cases is called by the strict test, the one that reads
+- **a size against a line keeps its promise**: a rerun of ``cases_needed_80`` cases is called by the strict test, the one that reads
   it, in about four reruns of five, and one of ``cases_needed`` in about half, on simulated pass rates over repeats;
   a plain paired test's size would be called far less often, so it is never the size printed;
 - **the strict test has a floor**: however alike the cases read, a small gap takes it dozens of cases;
 - **one case's spread is never read below the repeats' noise**, which every trial pins, and is the differences' own
   spread where they are wider or where no case was repeated;
-- **the key reads it**: a paired pass-rate row and a margin are sized from the reading's case spread, state today's
+- **the key reads it**: a paired pass-rate row (for the test that calls better or worse, ``test_rerun_sizes_deliver.py``
+  holding what that size promises) and a margin are sized from the reading's case spread, state today's
   cases and what each size costs (the cases at each arm's measured spend a case), and a reading frozen before it
   carried a case spread is refused its sizes with the remedy, never sized off its interval;
 - **what today's run could have shown**: a paired row states the gap a run of today's size finds four times in five,
@@ -32,6 +33,7 @@ keys of ``analysis.report.figure_keys``):
 from __future__ import annotations
 
 import math
+import re
 import statistics
 from dataclasses import replace
 from statistics import NormalDist
@@ -49,6 +51,7 @@ from threetears.evals.analysis.analyst.settle import settle_cases
 from threetears.evals.analysis.analyst.snapshot import analyst_input, frozen_input
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.caveats import caveat_step, plan_of, raise_caveats
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.depth import precision
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
@@ -69,7 +72,11 @@ from threetears.evals.analysis.separation import (
     reading_cases_to_settle,
     reading_detectable_gap,
     reading_rerun_level,
+    rerun_read,
+    row_level,
+    shown_gap,
 )
+from threetears.evals.analysis.significance import read_share
 
 _NORMAL = NormalDist()
 
@@ -225,18 +232,24 @@ def _pair(held: ReportInput) -> tuple[str, str, str]:
     return aspect.id, aspect.readings[-1].arm, control
 
 
-def test_a_paired_pass_rate_row_is_sized_for_the_strict_test_and_says_so() -> None:
+def test_a_paired_pass_rate_row_is_sized_for_the_test_that_calls_it_and_says_so() -> None:
+    """Better or worse is called by the sign-flip, at the campaign's next look over every row it is decided on; the page
+    once printed the strict test's size, which reads a margin or a floor and asks for more."""
     held = with_case_spreads(_frozen(), _SPREAD)
     aspect, candidate, control = _pair(held)
     (reading,) = [r for a in held.aspects if a.id == aspect for r in a.readings if r.arm == candidate]
     prefix = f"settle.passed.{aspect}.{candidate}.{control}"
-    level = float(reading.confidence or 0)
+    level = rerun_read(None, 1, max(family.family_size or 0 for family in held.contrast_families)).level
+    assert resolve(f"{prefix}.level", held).value == pytest.approx(level)
     for field, power in (("cases_needed", 0.5), ("cases_needed_80", 0.8)):
-        assert resolve(f"{prefix}.{field}", held).value == reading_cases_to_settle(
-            _SPREAD, float(reading.change), 0.0, level, sided=2, power=power
+        size = resolve(f"{prefix}.{field}", held).value
+        assert size == reading_cases_to_settle(
+            _SPREAD, float(reading.change), 0.0, level, sided=2, power=power, test="sign_flip"
         )
+        assert isinstance(size, float)
+        assert size < reading_cases_to_settle(_SPREAD, float(reading.change), 0.0, level, sided=2, power=power)
     basis = str(resolve(f"{prefix}.basis", held).value)
-    assert basis.startswith("paired:") and "strict test" in basis and "plain paired test would need fewer" in basis
+    assert basis.startswith("paired:") and "the paired sign-flip" in basis and "strict test" not in basis
 
 
 def test_a_run_is_priced_from_todays_cases_the_cases_needed_and_each_arms_measured_spend() -> None:
@@ -313,15 +326,19 @@ def test_the_gap_a_run_could_show_is_the_size_arithmetic_read_the_other_way() ->
 
 
 def test_a_paired_row_states_the_gap_a_run_of_todays_size_finds_four_times_in_five() -> None:
-    """The keys a page's own line reads: the plain paired test's figure and the strict test's, on a paired row alone."""
+    """The keys a page's own line reads: the gap this look calls better or worse, over every row the campaign is decided
+    on, and the strict test's against a margin, on a paired row alone."""
     held = with_case_spreads(_frozen(), _SPREAD)
     aspect, candidate, control = _pair(held)
     prefix = f"settle.passed.{aspect}.{candidate}.{control}"
     cases = int(float(resolve(f"{prefix}.cases", held).value))  # type: ignore[arg-type]
-    plain = resolve(f"{prefix}.detectable_gap", held).value
-    assert plain == pytest.approx(stats.paired_detectable_difference(cases, _SPREAD, alpha=0.05))
+    rows = max(family.family_size or 0 for family in held.contrast_families)
+    called = resolve(f"{prefix}.detectable_gap", held).value
+    assert called == pytest.approx(shown_gap(_SPREAD, cases, row_level(read_share(None, 1), rows), power=0.8))
+    alone = stats.paired_detectable_difference(cases, _SPREAD, alpha=0.05)
+    assert isinstance(called, float) and called > alone, "a plain paired test at 95% reads no other row beside it"
     strict = resolve(f"{prefix}.detectable_gap_strict", held).value
-    assert isinstance(strict, float) and isinstance(plain, float) and strict > plain
+    assert strict == pytest.approx(reading_detectable_gap(_SPREAD, cases, 0.95, power=0.8))
     with pytest.raises(UnstatedFigure, match="build the report input again"):
         resolve(f"{prefix}.detectable_gap", _frozen())
     with pytest.raises(UnstatedFigure, match="paired reading"):
@@ -335,7 +352,14 @@ def test_a_paired_row_states_the_gap_a_run_of_todays_size_finds_four_times_in_fi
 _SCOPE, _TEMPLATE, _CHECK = "rerun-size", "tpl-rerun-size", "state.done == true"
 
 
-def _planned(repeats: int, *, graded: bool = True) -> DetectableEffects:
+def _gap_said(lead: str) -> int:
+    """The gap a lead line opens with, in points."""
+    said = re.search(r"a gap of about (\d+) points", lead)
+    assert said is not None
+    return int(said.group(1))
+
+
+def _planned(repeats: int, *, graded: bool = True, n_arms: int = 2) -> DetectableEffects:
     """What a launch of 20 cases could detect, planned from one earlier run of 30 cases, each run ``repeats`` times:
     a case's trials pass in a fixed pattern near one in four, so the earlier run's pass rate has repeat noise and
     little else."""
@@ -366,26 +390,34 @@ def _planned(repeats: int, *, graded: bool = True) -> DetectableEffects:
                     goal_state_outcomes=[GoalStateOutcome(expression=_CHECK, passed=passed)] if graded else [],
                 )
             )
-    return detectable_effects(host, _SCOPE, _TEMPLATE, n_cases=20, k_runs=repeats, n_arms=2)
+    return detectable_effects(host, _SCOPE, _TEMPLATE, n_cases=20, k_runs=repeats, n_arms=n_arms)
 
 
 def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own_family() -> None:
     """The pass rate was in no planning reading, and every reading was corrected over all of them, so an operator
-    buying 20 cases at 6 tries was never told the run finds only gaps of about 16 points. It is planned as the one
-    comparison a candidate's question is decided on, at 5% uncorrected, with the figure of the stricter test a margin is read by beside it."""
+    buying 20 cases at 6 tries was never told how small a gap the run finds. It is planned as what the campaign is
+    decided on, one row a candidate, by the test that calls it at a first look with none planned, with the figure of the
+    stricter test a margin is read by beside it."""
     block = _planned(6)
     assert TRIAL_PASS_NAME not in {effect.name for effect in block.effects}, "the other readings are as they were"
     planned = block.pass_rate
     assert planned is not None and planned.rate and planned.delta is not None and planned.difference_sd is not None
-    assert planned.delta == pytest.approx(stats.paired_detectable_difference(20, planned.difference_sd, alpha=0.05))
-    assert 0.12 <= planned.delta <= 0.20, planned.delta
-    assert planned.strict_delta is not None and planned.strict_delta > 1.5 * planned.delta
-    assert block.lead == (
-        "20 cases, 6 tries each: a plain paired test at the 5% level would find a gap in the pass rate, every check "
-        f"counted, of about {round(100 * planned.delta)} points about 4 times in 5, and could miss smaller ones; the "
-        f"stricter test a margin or a floor is read by would call a gap of about {round(100 * planned.strict_delta)} points "
-        "about 4 times in 5 where one comparison is read alone, and needs a larger one where several are read together"
+    assert planned.yes_no
+    assert 100 * planned.delta == pytest.approx(
+        shown_gap(100 * planned.difference_sd, 20, row_level(read_share(None, 1), 1), power=0.8)
     )
+    assert 0.16 <= planned.delta <= 0.25, planned.delta
+    assert planned.strict_delta is not None and planned.strict_delta > planned.delta
+    assert block.lead == (
+        f"20 cases, 6 tries each: a gap of about {round(100 * planned.delta)} points in the pass rate, every check "
+        "counted, would be called better or worse about 4 times in 5, and smaller ones could be missed. That is at the "
+        "first look where no number of looks is declared, in a campaign decided on the pass rate of one new version "
+        "alone; anything else it is decided on makes the gap it needs larger. The stricter test a margin or a floor is "
+        f"read by would call a gap of about {round(100 * planned.strict_delta)} points about 4 times in 5"
+    )
+    several = detectable_effect_lines(_planned(6, n_arms=4))[0]
+    assert "decided on the pass rate of each of 3 new versions alone" in several
+    assert _gap_said(several) > _gap_said(block.lead), "three rows share what one had"
     lines = detectable_effect_lines(block)
     assert lines[0] == block.lead and lines[1].startswith("detectable difference on every other reading (")
 
@@ -412,8 +444,9 @@ def test_a_step_that_adds_cases_and_the_settle_keys_size_one_rerun_alike() -> No
     """A page prints a rerun's size twice: in the step code plans for an unsettled aspect (the cases to add) and in
     the settle key a writer cites (the whole run). Both read one rule at one level, so the step's cases and today's
     make the key's total, for the reading that needs most; where the key refuses a size the step states none. Against
-    a margin the level is the nominal interval's, which is what lifts the caveat; with no margin it is the reading's
-    own family level, so a correction there moves both alike."""
+    a margin the level is the nominal interval's, which is what lifts the caveat; with no margin it is the one the
+    campaign's next look reads each of its rows at. Where its looks are spent no added case is read at anything, so the
+    step sizes none."""
     margined = budget_inputs()["s1"].model_copy(update={"caveat_list": None})
     bare = margined.model_copy(
         update={
@@ -456,8 +489,16 @@ def test_a_step_that_adds_cases_and_the_settle_keys_size_one_rerun_alike() -> No
             assert step.planned_cases == max(total for total in totals if total is not None)
             sized += 1
     assert sized >= 2, "the control: a margined and an unmargined aspect are both sized"
-    levels = {reading.confidence for aspect in bare.aspects for reading in aspect.readings}
-    assert any(level is not None and float(level) > 0.95 for level in levels), "the control: a corrected level is read"
+    levels = {
+        resolve(f"settle.passed.{aspect.id}.{reading.arm}.{control}.level", bare).value
+        for aspect in bare.aspects
+        for reading in aspect.readings
+    }
+    assert levels == {rerun_read(None, 1, 18).level}, "every row's, over the eighteen the campaign is decided on"
+    looked = [aspect.model_copy(update={"looks": Looks(planned=1, taken=1)}) for aspect in bare.aspects]
+    spent = bare.model_copy(update={"aspects": looked})
+    steps = [caveat_step(caveat, plan=plan_of(spent, caveat)) for caveat, _ in caveats]
+    assert all(step.planned_cases is None and step.unsized is not None for step in steps)
 
 
 #: The case (by its place) and try whose check fails and whose judge could not tell: decided, so not lost.
@@ -606,13 +647,26 @@ def test_two_arms_that_share_too_few_cases_to_pair_are_sized_as_independent_and_
 
 def test_a_rerun_is_levelled_by_the_claim_it_would_be_read_as() -> None:
     """Inside a margin the claim is no worse than the margin: the nominal level, tighter under a plan of looks. Past
-    it, and against no change, the claim is shown worse or better: the reading's family level."""
+    it the claim is a drop past the margin: the reading's family level. Against no change it is a call of better or worse:
+    the level the campaign's next look gives each of its rows, or a new campaign's one look where none is left."""
     family = 1 - 0.05 / 3
     assert reading_rerun_level(family, change=-2.0, line=-10.0) == 0.95
     assert reading_rerun_level(family, change=-2.0, line=-10.0, planned_looks=2) == pytest.approx(0.975)
     assert reading_rerun_level(family, change=-15.0, line=-10.0, planned_looks=2) == family
-    assert reading_rerun_level(family, change=-15.0, line=None, planned_looks=2) == family
     assert reading_rerun_level(None, change=-15.0, line=-10.0) == 0.95
+    for (planned, taken), share, fresh in (
+        ((None, 1), 1 / 6, False),  # no plan: the second look's part
+        ((None, None), 1 / 6, False),  # looks never recorded read as one
+        ((3, 1), 1 / 3, False),
+        ((3, 3), 1.0, True),  # spent: one look of a new campaign
+        ((1, 4), 1.0, True),
+    ):
+        read = rerun_read(planned, taken, 9)
+        assert read.level == pytest.approx(1 - 0.05 * share / 9) and read.fresh is fresh, (planned, taken)
+    assert rerun_read(3, 1, 9, fresh=True) == rerun_read(1, 1, 9), (
+        "a pick confirmed takes a new campaign whatever is left"
+    )
+    assert rerun_read(None, 1, 0) == rerun_read(None, 1, 1)
 
 
 @pytest.mark.parametrize(
