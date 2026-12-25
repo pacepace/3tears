@@ -482,3 +482,26 @@ class TestRenderMetrics:
             metrics.counter(_unique("test.render.absent")).inc()
 
             assert metrics.render_metrics() == ("text/plain; charset=utf-8", b"")
+
+    def test_says_once_that_the_body_is_empty_without_prometheus(
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """Flips if a host whose /metrics answers nothing, the prometheus extra not installed, is told nothing, or is
+        told at every scrape."""
+        with _metrics_without_prometheus(monkeypatch), caplog.at_level("WARNING"):
+            from threetears.observe import metrics
+
+            for _ in range(3):
+                assert metrics.render_metrics()[1] == b""
+
+        said = [r for r in caplog.records if r.levelname == "WARNING" and "prometheus_client" in r.getMessage()]
+        assert len(said) == 1, [r.getMessage() for r in caplog.records]
+        assert "3tears-observe[prometheus]" in said[0].getMessage()
+
+    def test_says_nothing_with_prometheus(self, caplog: pytest.LogCaptureFixture) -> None:
+        from threetears.observe import render_metrics
+
+        with caplog.at_level("WARNING"):
+            render_metrics()
+
+        assert not [r for r in caplog.records if "prometheus_client" in r.getMessage()]
