@@ -349,7 +349,7 @@ class TestSkillLifecycle:
             skills_collection=skills,
             registry=registry,
         )
-        with pytest.raises(ValidationError, match="at least one of body, tool, tool_additions, or tool_restrictions"):
+        with pytest.raises(ValidationError, match="Give at least one of body, tool_additions and tool_restrictions."):
             await create_tool.ainvoke({"name": "empty", "summary": "nothing"})
         assert await skills.find_by_name_for_user(agent_id=agent_id, user_id=user_id, name="empty") is None
 
@@ -775,7 +775,7 @@ class TestToolCallSkillPersistence:
             {"name": "errors", "summary": "s", "tool": "loki.query", "arguments": {"q": "error"}}
         )
         assert made.startswith("[skill:"), made
-        with pytest.raises(ValidationError, match="not both"):
+        with pytest.raises(ValidationError, match="never both"):
             await create_tool.ainvoke({"name": "both", "summary": "s", "body": "x", "tool": "loki.query"})
 
         body_skill = await create_tool.ainvoke({"name": "steps", "summary": "s", "body": "do it"})

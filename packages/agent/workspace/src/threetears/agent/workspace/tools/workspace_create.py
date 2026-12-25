@@ -45,7 +45,6 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
     never_together,
-    with_argument_rules,
 )
 from threetears.agent.tools.call_scope import current_scope
 from threetears.agent.workspace.pin import PinContext
@@ -637,7 +636,7 @@ class WorkspaceCreateTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="create a new workspace from a template, an existing workspace, or empty",
-            input_schema=with_argument_rules(_INPUT_SCHEMA, self.argument_rules),
+            input_schema=_INPUT_SCHEMA,
         )
 
     def mcp_name(self) -> str:

@@ -37,7 +37,7 @@ import re
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Protocol, get_args
+from typing import Any, ClassVar, Protocol, get_args
 from uuid import UUID
 
 from langchain_core.tools import BaseTool, tool
@@ -56,6 +56,13 @@ from threetears.agent.skills.types import PromptMode, SkillKindFilter, SkillOutc
 from threetears.core.utils.local_time import render_local_time, resolve_zone
 from threetears.observe.text_block import one_line, under
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import (
+    ArgumentRule,
+    HoldsArgumentRules,
+    at_least_one_of,
+    needs,
+    never_together,
+)
 
 __all__ = [
     "ActiveSkillProbe",
@@ -280,21 +287,26 @@ class SkillRegistryClient(Protocol):
 # ---------------------------------------------------------------------------
 
 
-#: what a skill that carries nothing is told, by skill_create's schema and by skill_update on the merged skill
+#: what skill_update tells a call whose merged skill carries nothing (skill_create's schema refuses one itself)
 _NO_PAYLOAD = "at least one of body, tool, tool_additions, or tool_restrictions must be non-empty"
 
-#: the rule each payload field's description states, since the description is what the model reads
-_A_PAYLOAD = "Give at least one of body, tool_additions and tool_restrictions, unless the skill calls a tool."
 
+class SkillCreateInput(HoldsArgumentRules, BaseModel):
+    """Input schema for the ``skill_create`` tool.
 
-class SkillCreateInput(BaseModel):
-    """Input schema for the ``skill_create`` tool."""
+    The agent_skills CHECK, refused before the tool runs (``argument_rules``): a skill with no steps and no tool
+    list does nothing when used.
+    """
+
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        at_least_one_of("body", "tool_additions", "tool_restrictions"),
+    )
 
     name: str = Field(description="A short name no other skill has, 1-128 characters.")
     summary: str = Field(description="One line saying what it is for, shown by skill_list.")
     body: str | None = Field(
         default=None,
-        description=f"Optional. The steps to follow, in plain words, up to 32KB. {_A_PAYLOAD}",
+        description="Optional. The steps to follow, in plain words, up to 32KB.",
     )
     prompt_mode: PromptMode = Field(
         default="additive",
@@ -302,11 +314,11 @@ class SkillCreateInput(BaseModel):
     )
     tool_additions: list[str] = Field(
         default_factory=list,
-        description=f"Names of tools to give you while the skill is in use. {_A_PAYLOAD}",
+        description="Names of tools to give you while the skill is in use.",
     )
     tool_restrictions: list[str] = Field(
         default_factory=list,
-        description=f"Names of tools to take away while the skill is in use. {_A_PAYLOAD}",
+        description="Names of tools to take away while the skill is in use.",
     )
     trigger_keywords: str = Field(
         default="",
@@ -318,44 +330,31 @@ class SkillCreateInput(BaseModel):
     )
     enabled: bool = Field(default=True)
 
-    @model_validator(mode="after")
-    def _carries_a_payload(self) -> "SkillCreateInput":
-        # the agent_skills CHECK, refused before the tool runs: a skill with no steps, no tool and no tool list
-        # does nothing when used. ``tool`` is ToolSkillCreateInput's; a skill without one has none
-        if not _at_least_one_payload(
-            body=self.body,
-            tool=getattr(self, "tool", None) or None,
-            tool_additions=self.tool_additions,
-            tool_restrictions=self.tool_restrictions,
-        ):
-            raise ValueError(_NO_PAYLOAD)
-        return self
-
 
 class ToolSkillCreateInput(SkillCreateInput):
     """``skill_create``'s input when the consumer offers tool-call skills.
 
     Offered only when the consumer can run one (``offer_tool_skills``):
     a skill the agent can save but that does nothing when used is worse
-    than no such skill.
+    than no such skill. A tool counts as the skill's payload; a skill is
+    steps or a tool call, never both; arguments are a tool's. What a
+    value must be (a tool's name, plain JSON) the tool judges.
     """
+
+    argument_rules = (
+        at_least_one_of("body", "tool", "tool_additions", "tool_restrictions"),
+        never_together("body", "tool"),
+        needs("arguments", "tool"),
+    )
 
     tool: str | None = Field(
         default=None,
-        description="Optional. Instead of steps, the name of one tool this skill calls. Not with body.",
+        description="Optional. Instead of steps, the name of one tool this skill calls.",
     )
     arguments: dict[str, Any] | None = Field(
         default=None,
-        description="Optional. The arguments that tool is called with, as named values. Only with tool.",
+        description="Optional. The arguments that tool is called with, as named values.",
     )
-
-    @model_validator(mode="after")
-    def _a_body_or_a_tool(self) -> "ToolSkillCreateInput":
-        # an empty body or tool is none at all, as it is when stored
-        error = skill_shape_error(body=self.body or None, tool=self.tool or None, arguments=self.arguments)
-        if error is not None:
-            raise ValueError(error)
-        return self
 
 
 class SkillListInput(BaseModel):
@@ -407,8 +406,14 @@ class SkillUpdateInput(BaseModel):
     enabled: bool | None = None
 
 
-class ToolSkillUpdateInput(SkillUpdateInput):
-    """``skill_update``'s input when the consumer offers tool-call skills."""
+class ToolSkillUpdateInput(HoldsArgumentRules, SkillUpdateInput):
+    """``skill_update``'s input when the consumer offers tool-call skills.
+
+    A new body and a new tool at once no stored skill can make right (``argument_rules``); a body kept beside a
+    new tool the tool judges on the merged skill.
+    """
+
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (never_together("body", "tool"),)
 
     tool: str | None = Field(
         default=None,
@@ -419,11 +424,9 @@ class ToolSkillUpdateInput(SkillUpdateInput):
     )
 
     @model_validator(mode="after")
-    def _a_body_or_a_tool(self) -> "ToolSkillUpdateInput":
-        # what no stored skill can make right: a new body and a new tool at once, or arguments for a tool removed.
-        # what the stored skill decides (a body kept beside a new tool) the tool judges on the merged skill
-        if self.body and self.tool:
-            raise ValueError(skill_shape_error(body=self.body, tool=self.tool, arguments=None))
+    def _no_arguments_for_a_removed_tool(self) -> "ToolSkillUpdateInput":
+        # a value, not a combination an argument rule says: tool given as "" removes the tool, so arguments with it
+        # are for no tool
         if self.tool == "" and self.arguments is not None:
             raise ValueError(skill_shape_error(body=None, tool=None, arguments=self.arguments))
         return self

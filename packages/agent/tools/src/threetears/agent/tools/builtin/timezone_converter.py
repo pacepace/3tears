@@ -19,7 +19,6 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
     at_least_one_of,
-    with_argument_rules,
 )
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.builtin.time_words import (
@@ -242,7 +241,7 @@ class TimezoneConverterTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="convert a time from one zone to another; says which zones and which day it used",
-            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
+            input_schema=self._INPUT_SCHEMA,
         )
         return result
 

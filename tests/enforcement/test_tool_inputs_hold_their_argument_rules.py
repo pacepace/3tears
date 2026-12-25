@@ -2,28 +2,30 @@
 
 A tool whose arguments are all optional but whose body then refuses the call that gives none of them ("nothing to
 change was given", "give todo_id or title") tells the model a call is valid that is not: the model reads the schema,
-sends the empty call, and spends a turn learning the rule from an error. The rule belongs in the schema, as a
-``model_validator`` naming the fields to give (and a line in each field's description, which is what the model reads),
-so validation refuses the call before the tool runs.
+sends the empty call, and spends a turn learning the rule from an error. The rule belongs in the schema, declared as
+``argument_rules`` (:mod:`threetears.tool_contract.argument_rules`) naming the fields to give, which both refuses the
+call before the tool runs and says the rule in each field's description, which is what the model reads.
 
 **What is held.** Every pydantic model a tool takes as ``args_schema=`` in a package's sources (``@tool(...,
 args_schema=Model)``, ``StructuredTool.from_function(..., args_schema=Model)``), found by walking the sources, not
 listed by hand. A model that validates ``{}`` must be in :data:`_EMPTY_CALL_IS_A_CALL`, with what the tool does
-with the empty call; any other must refuse it. An ``args_schema=`` that names no model of its module is in
-:data:`_NOT_A_MODEL_HERE` with why.
+with the empty call; any other must refuse it. A model that declares rules (``HoldsArgumentRules``) has each said in
+the description of every field it is on, in the JSON schema the model is shown. An ``args_schema=`` that names no
+model of its module is in :data:`_NOT_A_MODEL_HERE` with why.
 
 **TearsTools.** A ``TearsTool`` advertises a hand-written JSON schema that nothing validates, so its rules are
-declared as ``argument_rules`` (:mod:`threetears.tool_contract.argument_rules`), which ``TearsTool.run`` holds before
-the tool runs. Every TearsTool subclass in the sources is found by importing them and walking the subclasses, and
-held two ways: each declared rule names arguments its schema declares and is said in the description of each, and a
-schema that requires nothing with no at-least-one rule is in :data:`_TEARS_EMPTY_CALL_IS_A_CALL`, with what the tool
-does with the empty call. A tool whose schema cannot be read without its host's wiring is in
+declared as ``argument_rules``, which ``TearsTool.run`` holds before the tool runs and the base states in the schema
+``mcp_schema`` returns. Every TearsTool subclass in the sources is found by importing them and walking the
+subclasses, and held two ways: each declared rule names arguments its schema declares and is said in the description
+of each, and a schema that requires nothing with no at-least-one rule is in :data:`_TEARS_EMPTY_CALL_IS_A_CALL`, with
+what the tool does with the empty call. A tool whose schema cannot be read without its host's wiring is in
 :data:`_SCHEMA_NEEDS_ITS_HOST` with why.
 
 **What it cannot see.** A refused combination that is not the empty call (two fields that exclude each other, one
-field that needs another) is a line of the tool's body, and no walk can tell it from any other refusal: each such rule
-is held by its own model's tests, or for a TearsTool by its tests through ``run``. The one place a TearsTool's rule
-may live is ``argument_rules``, so a body that refuses a combination is the defect to look for in review.
+field that needs another) written as a hand ``model_validator`` or a line of the tool's body: no walk can tell it from
+any other refusal. Each declared rule is held by its own model's tests, or for a TearsTool by its tests through
+``run``. The one place such a rule may live is ``argument_rules``, so a hand refusal of a combination is the defect to
+look for in review.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from pathlib import Path
 
 import pytest
 from pydantic import BaseModel, ValidationError
-from threetears.tool_contract import TearsTool
+from threetears.tool_contract import HoldsArgumentRules, TearsTool
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -50,6 +52,18 @@ _EMPTY_CALL_IS_A_CALL: dict[str, str] = {
     "threetears.agent.wake.tools.schedule_tools:ScheduleListInput": "lists the wake schedules",
     "threetears.agent.wake.tools.schedule_tools:_WakeYieldInput": "takes no argument: it yields the wake turn",
     "threetears.agent.wake.tools.webhook_tools:_ListInput": "takes no argument: it lists the subscriptions",
+}
+
+#: every hand-written model validator on a tool input model, by ``module:Model.validator``, and the value it checks:
+#: a rule over which fields a call gives together is ``argument_rules``, so a validator here judges one value
+_VALUE_CHECKS: dict[str, str] = {
+    "threetears.agent.memory.tools:ChunkSearchInput._validate_mode": "mode is precise, balanced or fuzzy",
+    "threetears.agent.memory.tools:MemoryListInput._validate": "show is current, retired, replaced or all",
+    "threetears.agent.memory.tools:MemorySearchInput._validate": "mode is precise, balanced or fuzzy",
+    "threetears.agent.skills.tools:SkillIntrospectInput._non_empty": "name_or_id is not blank",
+    "threetears.agent.skills.tools:ToolSkillUpdateInput._no_arguments_for_a_removed_tool": (
+        'arguments beside tool given as "", the value that removes the tool'
+    ),
 }
 
 #: each ``args_schema=`` that names no model of its own module, keyed by module and expression, and why
@@ -167,6 +181,47 @@ def test_a_tool_input_admits_the_empty_call_only_when_its_tool_answers_it() -> N
     )
     stale = sorted(set(_EMPTY_CALL_IS_A_CALL) - admitted)
     assert not stale, f"listed as answering the empty call, but not found or refusing it: {stale}"
+
+
+def test_every_argument_rule_of_a_tool_input_is_said_in_its_fields() -> None:
+    """Flips if a tool input model's declared rule is not said in the description of a field it is on, in the JSON
+    schema the model is shown: the model would read a call as valid that validation refuses."""
+    ruled = {name: model for name, model in _tool_input_models().items() if issubclass(model, HoldsArgumentRules)}
+    for known in (
+        "threetears.agent.tools.todo:UpdateTodoInput",
+        "threetears.agent.wake.tools.schedule_tools:WakeFiresInput",
+        "threetears.agent.wake.tools.webhook_tools:WebhookSubscriptionUpdateInput",
+        "threetears.agent.skills.tools:ToolSkillUpdateInput",
+        "threetears.agent.memory.tools:MemoryUpdateInput",
+    ):
+        assert known in ruled, known
+    unsaid: list[str] = []
+    for name, model in sorted(ruled.items()):
+        assert issubclass(model, HoldsArgumentRules)
+        assert model.argument_rules, f"{name} holds argument rules but declares none"
+        properties = model.model_json_schema()["properties"]
+        for rule in model.argument_rules:
+            for field in rule.described_on():
+                if rule.sentence not in str(properties[field].get("description") or ""):
+                    unsaid.append(f"{name}.{field}: {rule.sentence!r}")
+    assert not unsaid, f"these descriptions do not say their rule: {unsaid}"
+
+
+def test_a_tool_input_refuses_a_combination_only_through_its_argument_rules() -> None:
+    """Flips if a tool input model gains a hand-written model validator not listed as judging one value (a refused
+    combination there means a second meaning of "given" and a rule its descriptions do not say), or a listed one
+    is gone."""
+    validators = {
+        f"{name}.{validator}"
+        for name, model in _tool_input_models().items()
+        for validator in model.__pydantic_decorators__.model_validators
+    }
+    unlisted = sorted(validators - set(_VALUE_CHECKS))
+    assert not unlisted, (
+        f"these tool input validators are not listed as judging one value: {unlisted}. Declare a rule over which "
+        "arguments a call gives together as argument_rules (HoldsArgumentRules); list a value check in _VALUE_CHECKS"
+    )
+    assert not set(_VALUE_CHECKS) - validators, sorted(set(_VALUE_CHECKS) - validators)
 
 
 def test_every_listed_exception_is_still_an_args_schema_site() -> None:
@@ -297,7 +352,8 @@ def test_every_argument_rule_is_said_in_the_schema_it_holds() -> None:
                 if rule.sentence not in str(properties[field].get("description") or ""):
                     unsaid.append(f"{name}.{field}: {rule.sentence!r}")
     assert not unsaid, (
-        f"these descriptions do not say their rule: {unsaid}. Pass the schema through with_argument_rules in mcp_schema"
+        f"these descriptions do not say their rule: {unsaid}. The base states a TearsTool's rules in what mcp_schema "
+        "returns; a schema that drops them (a definition built outside mcp_schema) is the defect"
     )
 
 

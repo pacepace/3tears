@@ -15,6 +15,7 @@ import pytest
         "threetears.interfaces",
         "threetears.interfaces.access",
         "threetears.interfaces.media",
+        "threetears.interfaces.message_text",
         "threetears.interfaces.keyed",
         "threetears.interfaces.negotiation",
     ],

@@ -36,7 +36,7 @@ from langchain.agents.middleware import AgentMiddleware, ToolCallRequest
 from langchain_core.messages import ToolMessage
 from langgraph.errors import GraphBubbleUp
 
-from threetears.langgraph.message_text import message_text
+from threetears.interfaces.message_text import message_text
 from threetears.langgraph.offload import (
     DEFAULT_OFFLOAD_THRESHOLD_CHARS,
     format_offload_handle,
@@ -73,7 +73,7 @@ def _offload_payload(result: ToolMessage) -> str:
 
     a tool result is a string or a list of content blocks (an MCP tool answers with text and image
     blocks). text alone, in a string or in text blocks, is its text, joined as
-    :func:`~threetears.langgraph.message_text.message_text` joins it. a list holding any other block
+    :func:`~threetears.interfaces.message_text.message_text` joins it. a list holding any other block
     is its JSON: the threshold weighs every block, an image's data included, and the stored copy
     gives every block back in a form a reader can parse, where ``str()`` gave a Python repr.
 

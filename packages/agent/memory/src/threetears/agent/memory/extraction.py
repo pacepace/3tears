@@ -30,7 +30,7 @@ from uuid import UUID
 from langchain_core.messages import HumanMessage, SystemMessage
 from threetears.langgraph.embeddings import EmbeddingUnavailableError, embed_query
 from threetears.langgraph.fence import mint_nonce, untrusted_fence, with_fence_rules
-from threetears.langgraph.message_text import message_text
+from threetears.interfaces.message_text import message_text
 from threetears.observe.text_block import one_line, under
 from uuid_utils import uuid7
 

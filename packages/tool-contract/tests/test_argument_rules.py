@@ -1,4 +1,8 @@
-"""a TearsTool's argument rules: run refuses a call that breaks one before the tool runs, and the schema says each."""
+"""a TearsTool's argument rules: run refuses a call that breaks one before the tool runs, and the schema says each.
+
+The tools here declare their rules and write their schema plainly: the base states the rules in whatever schema
+``mcp_schema`` returns, so a tool that never calls ``with_argument_rules`` still says them.
+"""
 
 from __future__ import annotations
 
@@ -11,6 +15,7 @@ from threetears.tool_contract import (
     TearsTool,
     ToolResult,
     at_least_one_of,
+    given_arguments,
     needs,
     never_together,
     with_argument_rules,
@@ -46,7 +51,7 @@ class _Ruled(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="a tool with argument rules",
-            input_schema=with_argument_rules(_SCHEMA, self.argument_rules),
+            input_schema=_SCHEMA,
         )
 
     async def execute(self, **kwargs: Any) -> ToolResult:
@@ -93,6 +98,112 @@ def test_every_rule_is_said_in_the_description_of_each_argument_it_is_on() -> No
     assert properties["a"]["description"] == ("The a. Give at least one of a, b and c. Give a or b, never both.")
     assert properties["b"]["description"] == "The b. Give at least one of a, b and c. Give a or b, never both."
     assert properties["c"]["description"] == "Give at least one of a, b and c. Give a with c."
+
+
+class _StatesItsOwn(_Ruled):
+    """a tool that applies its rules itself as well, as a tool written before the base stated them does."""
+
+    def mcp_schema(self) -> MCPToolDefinition:
+        written = super().mcp_schema()
+        return MCPToolDefinition(
+            name=written.name,
+            version=written.version,
+            description=written.description,
+            input_schema=with_argument_rules(_SCHEMA, self.argument_rules),
+        )
+
+
+class _Plain(TearsTool):
+    """a tool with no argument rules."""
+
+    definition = MCPToolDefinition(name="example.plain", version="1.0.0", description="plain", input_schema=_SCHEMA)
+
+    def mcp_name(self) -> str:
+        return "example.plain"
+
+    def mcp_version(self) -> str:
+        return "1.0.0"
+
+    def mcp_schema(self) -> MCPToolDefinition:
+        return self.definition
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        return ToolResult(success=True, content="ran")
+
+
+def test_a_tool_that_states_its_rules_itself_says_each_once() -> None:
+    """Flips if the base says a rule again in a schema that already says it, or a parent's call stacks on a child's."""
+    assert _StatesItsOwn().mcp_schema().input_schema == _Ruled().mcp_schema().input_schema
+
+
+def test_the_rules_are_said_in_a_copy_and_a_tool_without_rules_is_returned_as_written() -> None:
+    """Flips if the base edits the schema a tool keeps, or rewrites the definition of a tool that has no rules."""
+    _Ruled().mcp_schema()
+    assert _SCHEMA["properties"]["a"]["description"] == "The a."
+    assert _Plain().mcp_schema() is _Plain.definition
+
+
+def test_an_mcp_schema_the_base_cannot_wrap_is_refused_when_the_class_is_made() -> None:
+    """Flips if a tool whose mcp_schema is not called with the tool is accepted: its schema would not say its rules."""
+    with pytest.raises(TypeError, match="not a method called with the tool"):
+
+        class _Property(_Ruled):
+            @property
+            def mcp_schema(self) -> MCPToolDefinition:  # type: ignore[override]
+                return _Ruled.mcp_schema(self)
+
+
+_FLAGGED: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "value": {"type": "string", "description": "A value to set."},
+        "clear": {"type": "boolean", "default": False, "description": "True clears the value."},
+    },
+}
+
+
+class _SetOrClear(TearsTool):
+    """a value and the flag that clears it, never both."""
+
+    argument_rules = (never_together("value", "clear"),)
+
+    def mcp_name(self) -> str:
+        return "example.set_or_clear"
+
+    def mcp_version(self) -> str:
+        return "1.0.0"
+
+    def mcp_schema(self) -> MCPToolDefinition:
+        return MCPToolDefinition(name="example.set_or_clear", version="1.0.0", description="x", input_schema=_FLAGGED)
+
+    async def execute(self, **kwargs: Any) -> ToolResult:
+        return ToolResult(success=True, content="ran")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "runs"), [({"value": "x", "clear": False}, True), ({"value": "x", "clear": True}, False)]
+)
+async def test_an_argument_sent_at_its_default_is_not_given(arguments: dict[str, Any], runs: bool) -> None:
+    """Flips if run reads clear=false, the schema's default, as given beside value, or misses clear=true."""
+    result = await _SetOrClear().run(**arguments)
+    assert (result.content == "ran") is runs
+
+
+@pytest.mark.parametrize(
+    ("arguments", "defaults", "kept"),
+    [
+        ({"a": False, "b": "x"}, {"a": False}, {"b": "x"}),
+        ({"a": 0}, {"a": False}, {"a": 0}),
+        ({"a": False}, {"a": None}, {"a": False}),
+        ({"a": True}, {"a": False}, {"a": True}),
+    ],
+)
+def test_given_arguments_drops_only_a_value_at_its_default(
+    arguments: dict[str, Any], defaults: dict[str, Any], kept: dict[str, Any]
+) -> None:
+    """Flips if a value at its default is kept, or a value of another type that compares equal (0, False) is dropped."""
+    assert given_arguments(arguments, defaults) == kept
 
 
 def test_describing_the_rules_copies_the_schema_and_is_idempotent() -> None:

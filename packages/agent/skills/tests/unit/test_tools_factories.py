@@ -103,7 +103,12 @@ class TestSkillCreate:
             skills_collection=coll,
             registry=reg,
         )
-        with pytest.raises(ValidationError, match="at least one of body, tool, tool_additions, or tool_restrictions"):
+        # without tool skills offered, a tool is no payload the call could give, so the refusal does not name one
+        with pytest.raises(
+            ValidationError,
+            match="none of body, tool_additions or tool_restrictions was given. "
+            "Give at least one of body, tool_additions and tool_restrictions.",
+        ):
             await tool.ainvoke({"name": "empty", "summary": "no payload"})
         assert len(coll.rows) == 0
 
@@ -1167,7 +1172,7 @@ class TestToolCallSkill:
         create, _, _ = _tool_factories(
             coll, FakeRegistry(permitted_tools={"loki.query"}), agent_id=agent_id, user_id=user_id
         )
-        with pytest.raises(ValidationError, match="a skill has a body or a tool, not both"):
+        with pytest.raises(ValidationError, match="body and tool were given together. Give body or tool, never both."):
             await create.ainvoke({"name": "both", "summary": "s", "body": "steps", "tool": "loki.query"})
         assert coll.rows == {}
 
@@ -1175,7 +1180,7 @@ class TestToolCallSkill:
         agent_id, user_id = _new_uuid(), _new_uuid()
         coll = FakeSkillsCollection()
         create, _, _ = _tool_factories(coll, FakeRegistry(), agent_id=agent_id, user_id=user_id)
-        with pytest.raises(ValidationError, match="arguments need a tool"):
+        with pytest.raises(ValidationError, match="arguments was given without tool. Give tool with arguments."):
             await create.ainvoke({"name": "orphan", "summary": "s", "body": "steps", "arguments": {"q": 1}})
         assert coll.rows == {}
 
