@@ -13,3 +13,6 @@ connection publishes in between is dropped. Measured against nats-server 2.14.2:
 
 The five live test files that flushed a raw nats-py connection now use `NatsClient.flush` or `round_trip`, which write
 the `SUB` first. The product was never exposed: `NatsClient` has its own ordered round trip.
+
+Carried from #1689 and #1702, the same change to the same file: the NATS version check
+(`test_testament_image_services.py`) leaves out a virtual environment under `packages/` (#1697).
