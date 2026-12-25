@@ -93,7 +93,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     undo_lowering_ignored,
 )
 from threetears.evals.quick.continuation import MEMORY_WHERE, UNKEPT_SENTENCE
-from threetears.evals.analysis.bundle.trials import case_outcomes, trial_order
+from threetears.evals.analysis.bundle.trials import case_outcomes, declared_readings, listed_readings, trial_order
 from threetears.evals.analysis.cells import cell_ref
 from threetears.evals.analysis.confusion import confusion_matrix, label_statistics
 from threetears.evals.analysis.run_ending import stopped_short
@@ -248,8 +248,10 @@ class Result:
     :ivar store: Where the runs are stored, in words: the file, or that they are held in memory.
     :ivar fields: The eval's field graders, in the order listed; the classifier is the first not declared a guardrail.
     :ivar grader_readings: The measure each grader reads, in the order the eval lists its graders: the classifier's
-        ``accuracy``, any other field's or function's own name, a judge's every dimension. A comparison's first line
-        leads on the first of these the contrasts tested; empty when the result was built without them.
+        ``accuracy``, any other field's or function's own name, a judge's every dimension, and for a check of a world
+        the measure its rows and verdicts carry (``goal_state:<check>``), or its text where no trial was graded on it.
+        A comparison's first line leads on the first of these the contrasts tested; empty when the result was built
+        without them.
     :ivar question: The one sentence the comparison answers, as the eval declared it and its campaign asks it; ``None``
         when none was declared, and every reading is a lead.
     :ivar margin: The drop below the control the eval accepts in the pass rate, in the measure's units (a share of 0 to
@@ -1069,8 +1071,9 @@ class Result:
     def contrasts(self, reading: str | None = None) -> list[dict[str, Any]]:
         """Every contrast against the control the report tested, the ones its page leaves out under the case floor too.
 
-        :param reading: Only the rows on this reading, by its key (``"accuracy"``) or as the report heads it
-            (``"Accuracy"``); ``None`` keeps every row.
+        :param reading: Only the rows on this reading, by its key (``"accuracy"``), as the report heads it
+            (``"Accuracy"``), or, for a check of a world, as the eval lists it (``'state.lit == "yes"'``); ``None``
+            keeps every row.
         :return: One row per arm and reading, keyed ``arm`` (the arm tested, by its key in :attr:`arms`: the name
             you gave it), ``measure_id`` (the key of the measure read, to cite or filter
             on), ``question`` (in the words it was asked), ``reading`` (the measure as the report heads it),
@@ -1092,11 +1095,17 @@ class Result:
         arms = self.contrast_arms if len(self.contrast_arms) == len(rows) else (None,) * len(rows)
         keys = self.contrast_measures if len(self.contrast_measures) == len(rows) else (None,) * len(rows)
         outcomes = [verdict.outcome for verdict in typed] if len(typed) == len(rows) else [None] * len(rows)
+        wanted = None if reading is None else self._as_read(reading)
         return [
             {"arm": arm, "measure_id": key, **row, "advice": row["advice"] if advised else None, "outcome": outcome}
             for row, arm, key, outcome in zip(rows, arms, keys, outcomes, strict=True)
-            if reading is None or reading in (key, row["reading"])
+            if wanted is None or wanted in (key, row["reading"])
         ]
+
+    def _as_read(self, reading: str) -> str:
+        """A reading a caller names, by the name its rows and verdicts carry: an eval lists a world's check by its
+        text."""
+        return listed_readings([reading], self.report.bundle.measure_catalog)[0]
 
     def verdicts(self, reading: str | None = None, *, kind: VerdictKind | None = None) -> list[Verdict]:
         """The report's typed verdicts: every contrast against the control, guardrail and bar, as code reads them.
@@ -1104,16 +1113,16 @@ class Result:
         The source of truth for every verdict the report prints, which is rendered from these: branch on
         :attr:`~threetears.evals.analysis.Verdict.outcome`, never on the words.
 
-        :param reading: Only the verdicts on this reading, by its key (``"accuracy"``) or as the report heads it
-            (``"Accuracy"``); ``None`` keeps every one.
+        :param reading: Only the verdicts on this reading, named as :meth:`contrasts` reads it; ``None`` keeps every
+            one.
         :param kind: Only ``"contrast"``, ``"guardrail"`` or ``"bar"`` verdicts; ``None`` keeps every kind.
         :return: The verdicts, guardrails first, then bars, then contrasts, each in its table's row order.
         """
+        wanted = None if reading is None else self._as_read(reading)
         return [
             verdict
             for verdict in self.report.verdicts
-            if (reading is None or reading in (verdict.name, verdict.heading))
-            and (kind is None or verdict.kind == kind)
+            if (wanted is None or wanted in (verdict.name, verdict.heading)) and (kind is None or verdict.kind == kind)
         ]
 
     def gate(self, fail_on: Iterable[str] = DEFAULT_FAIL_ON, *, readings: Iterable[str] | None = None) -> GateResult:
@@ -1123,14 +1132,16 @@ class Result:
             :data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`, fails on a regressed contrast, a score with strong
             evidence that the arm is worse where the advice is to keep the control (on a yes/no reading such a drop is
             called regressed), a breached guardrail and an undecided guardrail.
-        :param readings: Only the verdicts on these readings, by key or heading; ``None`` gates every verdict.
+        :param readings: Only the verdicts on these readings, each named as :meth:`contrasts` reads it; ``None`` gates
+            every verdict.
         :return: The gate's result: ``failed`` when a named outcome occurred, ``passed`` only when every verdict was
             decided and none failed, ``undecided`` otherwise — never a pass. Always ``failed`` where a runner's or a
             grader's code is known to have changed since cases it reads ran (:attr:`code_since`): run the eval under a new
             name to test the code as it is.
         :raises ValueError: A ``fail_on`` name that is no outcome, or a reading no verdict is on.
         """
-        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=readings, code_since=self.code_since)
+        wanted = None if readings is None else [self._as_read(reading) for reading in readings]
+        return gate_verdicts(self.report.verdicts, fail_on=fail_on, readings=wanted, code_since=self.code_since)
 
     def strata(self, arm: str | None = None, *, reading: str | None = None) -> list[dict[str, Any]]:
         """The rows of the report's "By stratum" table: each arm's figures over all cases, then per kind of case.
@@ -1312,7 +1323,7 @@ class Result:
                 measure_latency=design.measure_latency if design is not None else False,
                 question=asked,
                 margin=held,
-                measure_order=self.grader_readings,
+                measure_order=design.measure_order if design is not None else (),
                 runs=self._arm_runs(),
                 # A bar is never lowered once the results are in: an earlier "hard" stands, and an "easy" asked over it
                 # is recorded as ignored.
@@ -2023,7 +2034,7 @@ def declare(
         arm_variants=arm_variants,
         labelled_arms=labelled_arms,
         arm_labels=arm_labels,
-        grader_readings=tuple(measure_order),
+        grader_readings=tuple(declared_readings(bundle)),
         question=question,
         margin=margin,
     )

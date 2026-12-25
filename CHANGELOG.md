@@ -76,6 +76,12 @@ packages (bumped in lock-step).
   pending" where a question is asked. Two versions that read alike have "no clear difference". A line that leads on no
   reading names the closest to shown. `Verdict.words` and the `verdict` of a row of `Result.contrasts()` say the same;
   outcomes, gate tokens and exit codes stand.
+- **A question asked of a check of the world's state is decided.** An eval whose first check was an expression such as
+  `state.lit == "yes"` never called its question: 17 of 20 against 8 of 20 read "undecided", with no advice and no word
+  on why, and a drop never failed the gate. The check is now read as any first check is: called, advised on, and led on
+  by the print and the page. `Result.contrasts()`, `Result.verdicts()` and `Result.gate(readings=...)` take the check as
+  the eval lists it, where they found nothing or refused it. Nothing stored moves: a comparison stored before is decided
+  when it is read again, and running it again plays only its new cases.
 - No bracket holds another: "85% · +45 pts (shown better, luck 1%)" in a scorecard's cell, and "v2 costs 33% more than v1:
   shown, and within the margin (luck alone would do this 2% of the time)" in a sentence.
 - "How sure" counts the tests that are shown and says how the rest lean: "Quality: shown worse on 1 of 3 tests, no clear

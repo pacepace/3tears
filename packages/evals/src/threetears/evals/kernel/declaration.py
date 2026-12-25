@@ -755,10 +755,11 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         # Written only when stated, so a design stating none is stored as it was before the field.
         exclude_if=lambda order: not order,
         description=(
-            "The measures this aspect's graders read, by key, in the order the host listed its graders: where a "
-            "guardrail warns, the campaign page's lead reads the first of them a contrast tested that is no cost. "
-            "Empty = no order stated, and the lead reads the classifier's accuracy where the aspect has one, else the "
-            "pass rate. It changes no reading."
+            "The measures this aspect's graders read, by key (a goal-state check by its verbatim text), in the order "
+            "the host listed its graders: where a guardrail warns, the campaign page's lead reads the first of them a "
+            "contrast tested that is no cost. Empty = no order stated, and the lead reads the classifier's accuracy "
+            "where the aspect has one, else the pass rate. A quick comparison's question is decided on the first; in "
+            "any other campaign the order changes no reading."
         ),
     )
     primary_readings: list[str] = Field(

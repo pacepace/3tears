@@ -183,7 +183,7 @@ from threetears.evals.analysis.bundle.mechanisms import (
 )
 from threetears.evals.analysis.bundle.counted import VersionRun, ordered
 from threetears.evals.analysis.bundle.deciding import Deciding
-from threetears.evals.analysis.bundle.trials import RedrawnCells, read_trial
+from threetears.evals.analysis.bundle.trials import RedrawnCells, listed_readings, read_trial
 from threetears.evals.analysis.bundle.cell_reads import (
     boundary_dimensions,
     CellKey,
@@ -3086,13 +3086,17 @@ def _read_said(aspect: Undecided, level: str) -> str:
     )
 
 
-def _question_primary(declared: AspectDeclaration | None) -> str | None:
-    """The reading a quick comparison's asked question is decided on: its first grader's (the design's
-    ``measure_order``, which an eval files in the order it lists its graders); None where no question is asked or no
+def _first_grader(declared: AspectDeclaration | None, catalog: Mapping[str, MetricDescriptor]) -> str | None:
+    """The reading of the first grader an eval lists (the design's ``measure_order``, which it files in that order), by
+    the name its comparisons carry (:func:`~threetears.evals.analysis.bundle.trials.listed_readings`); None where no
     order is filed."""
-    if declared is None or not asks_a_question(declared) or not declared.design.measure_order:
-        return None
-    return declared.design.measure_order[0]
+    return next(iter(listed_readings(declared.design.measure_order, catalog)), None) if declared is not None else None
+
+
+def _question_primary(declared: AspectDeclaration | None, catalog: Mapping[str, MetricDescriptor]) -> str | None:
+    """The reading a quick comparison's asked question is decided on: its first grader's (:func:`_first_grader`); None
+    where no question is asked or no order is filed."""
+    return _first_grader(declared, catalog) if declared is not None and asks_a_question(declared) else None
 
 
 def _question_lean(
@@ -3111,16 +3115,16 @@ def _question_lean(
     return "worse" if declared.margin is not None else "better"
 
 
-def _question_advice(declared: AspectDeclaration | None) -> _AdviceRule:
-    """How a quick-path comparison reads its advice (:class:`_AdviceRule`): on its first grader's reading (the
-    design's ``measure_order``, which the first line leads on), asked or not; at ``hard`` wherever the aspect declares
+def _question_advice(declared: AspectDeclaration | None, catalog: Mapping[str, MetricDescriptor]) -> _AdviceRule:
+    """How a quick-path comparison reads its advice (:class:`_AdviceRule`): on its first grader's reading
+    (:func:`_first_grader`, which the first line leads on), asked or not; at ``hard`` wherever the aspect declares
     it, whenever it did (a bar raised after the results can only make the advice say switch less often, so it is
     honoured); with the lowering its aspect records as ignored (``undo_ignored``: a declaration after the results that
     would have lowered an earlier ``hard``, which the aspect keeps); and an asked question's margin, in the points it
     is declared in."""
-    if declared is None or not declared.design.measure_order:
+    reading = _first_grader(declared, catalog)
+    if declared is None or reading is None:
         return _AdviceRule()
-    reading = declared.design.measure_order[0]
     asked = asks_a_question(declared)
     points = declared.margin if asked else None
     undo: Literal["easy", "hard"] = "hard" if declared.undo == "hard" else "easy"
@@ -3605,7 +3609,7 @@ def multiple_comparisons(
         )
         if repeats(check) or reread_order is None:
             return check if repeats(check) else None
-        primary = _question_primary(declared)
+        primary = _question_primary(declared, catalog)
         called = (one for one in sorted(readings) if one != passed and primary in (None, one[1]))
         cells = read[control_key], read[contrast_key]
         return next((one for one in called if repeats(one) and _same_trials(one, cells)), None)
@@ -3714,10 +3718,10 @@ def multiple_comparisons(
             looks=planned_looks,
             rereadable=True,
             redrawn=redrawn,
-            primary=_question_primary(declared),
+            primary=_question_primary(declared, catalog),
             lean=_question_lean(declared, first_result_at),
         )
-        rule = _question_advice(declared)
+        rule = _question_advice(declared, catalog)
         family = _held(_inside_its_margin(_advised(family, tested, rule), tested, rule), tested, rule)
         family = _with_luck(family, tested)
     else:

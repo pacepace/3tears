@@ -150,7 +150,12 @@ from threetears.evals.analysis.stats import (
 )
 from threetears.evals.analysis.style import evidence_grade, unread_trials_said
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, METRIC_DESCRIPTORS, goal_check_measure
+from threetears.evals.kernel.metrics import (
+    ACCURACY_MEASURE,
+    METRIC_DESCRIPTORS,
+    goal_check_measure,
+    goal_check_of,
+)
 from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.kernel.surface import DecisionSurface
 
@@ -675,9 +680,13 @@ def _side_reading(
             return text, None, None
         return text, str(board.passed), board.usable
     described = bundle.measure_catalog.get(comparison.name) or METRIC_DESCRIPTORS.get(comparison.name)
-    # A share of trials: a pass/fail check, a boolean measure, or a classifier's accuracy (its trials' label match).
+    # A share of trials: a pass/fail check, a boolean measure, a classifier's accuracy (its trials' label match), or a
+    # goal-state check's rate.
     counted = described is not None and (
-        described.pass_fail or described.data_type == "boolean" or comparison.name == ACCURACY_MEASURE
+        described.pass_fail
+        or described.data_type == "boolean"
+        or comparison.name == ACCURACY_MEASURE
+        or goal_check_of(comparison.name) is not None
     )
     if comparison.reading != "measure" or not counted:
         return text, None, None

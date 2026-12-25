@@ -89,6 +89,7 @@ from threetears.evals.analysis.bundle.trials import (
     declared_kind,
     declared_readings,
     holds_a_check,
+    listed_readings,
     pass_count,
     reads_answered,
 )
@@ -838,7 +839,8 @@ def _first_listed(bundle: AnalysisContextBundle, tested: Iterable[str], order: S
     held = set(tested)
     if not order:
         return None if bundle.question_declared or ACCURACY_MEASURE not in held else ACCURACY_MEASURE
-    return next((name for name in order if name in held and not _is_cost(name, bundle)), None)
+    listed = listed_readings(order, bundle.measure_catalog)
+    return next((name for name in listed if name in held and not _is_cost(name, bundle)), None)
 
 
 def _lead_measure(bundle: AnalysisContextBundle, tested: Iterable[str], order: Sequence[str]) -> str | None:

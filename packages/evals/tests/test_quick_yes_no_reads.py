@@ -38,6 +38,7 @@ from threetears.evals.analysis.caveats import UnkeptPlan, plan_of
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import resolve
+from threetears.evals.analysis.report.aspect.contrasts import aspect_verdict
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
@@ -1221,17 +1222,17 @@ def _set_light(state: _Light, to: Literal["yes", "no"]) -> str:
 
 
 @pytest.mark.parametrize(
-    ("v2", "clause", "led"),
+    ("v2", "clause"),
     [
-        (12, "v2 ahead of v1, but that could be chance", "20 points higher than v1, but that could be chance"),
-        (5, "v2 behind v1, but that could be chance", "15 points lower than v1, but that could be chance"),
-        (13, "v2 likely better than v1, not shown", "25 points higher than v1, likely better, not shown"),
+        (12, "v2 ahead of v1, but that could be chance"),
+        (5, "v2 behind v1, but that could be chance"),
+        (13, "v2 likely better than v1, not shown"),
     ],
 )
-async def test_a_check_of_the_world_still_open_is_said_one_way_too(v2: int, clause: str, led: str) -> None:
-    """The first line leads on no check of the world's state, so it names the closest to shown, where "the evidence
-    leaves v2 and v1 undecided" stood beside a row that says how it leans; the page leads on the pass rate that check
-    is."""
+async def test_a_check_of_the_world_still_open_is_said_one_way_too(v2: int, clause: str) -> None:
+    """A check of the world's state leads the print and the page as any first grader does. Evidence whose design lists no
+    graders leads on none, so its line names the closest to shown, never that it leaves the two undecided beside a row
+    that says how it leans."""
     world = World(_Light, tools=[_set_light])
 
     def arm(right: int) -> Any:
@@ -1245,12 +1246,14 @@ async def test_a_check_of_the_world_still_open_is_said_one_way_too(v2: int, clau
     cases = [{"n": index, "world": {"lit": "no"}} for index in range(20)]
     compared = Eval(cases, {"v1": arm(8), "v2": arm(v2)}, ["state.lit == 'yes'"], k=1, name="yes no")
     result = await compared.run(store=":memory:")
-    assert str(result).splitlines()[0] == (
-        f"yes no: Exploratory: no difference is shown on any reading. The closest to shown is Lit check: {clause}."
-    )
+    assert f"yes no: Exploratory: Lit check: {clause}. " in str(result)
     page = campaign_report_markdown(result.page)
-    assert f"**Pass rate: v2 is {led}: luck alone would do this " in page
+    assert f"Lit check: {clause}. " in page and f"| {clause} |" in page
     assert "undecided" not in page.split("Glossary")[0]
+    unlisted = aspect_verdict(result.report.bundle, arm_labels=result.arm_labels or None).text
+    assert unlisted == (
+        f"Exploratory: no difference is shown on any reading. The closest to shown is Lit check: {clause}."
+    )
 
 
 async def test_a_score_read_once_and_still_open_is_said_the_same_way() -> None:

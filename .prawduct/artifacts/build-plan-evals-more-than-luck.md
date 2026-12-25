@@ -1210,7 +1210,7 @@ Reading the eight pages of the section above found six faults of wording. Printe
 - `[DECISION, the builder's: past 10% a quick row keeps the way it runs, where a campaign's says "no clear difference" | the page's own advice, one line up, says "v2 is ahead" and may say to switch, and the next cases may yet call it; a campaign is read once and its gap has no more to come | user can veto]`
 - `[DECISION, the builder's: two versions that read alike have "no clear difference" on the first line too, and too few cases say so | "level with v1" and "ahead" stood there beside those words in the row | user can veto]`
 - `[DECISION, the builder's: with no question asked, the first line says the same with no "proof pending", where it said "undecided" | nothing was asked, so no proof is waited for, and "undecided" stood beside "likely better, not shown" | user can veto]`
-- Where the first line leads on no reading, which is where the only check is one of the world's state, it names the closest to shown, as a campaign's does. It said that the evidence leaves the versions undecided, beside a row that said how it leans.
+- Where the first line leads on no reading, which was where the only check is one of the world's state ("A question asked of a check of the world's state" mends that) and is where a design lists no grader, it names the closest to shown, as a campaign's does. It said that the evidence leaves the versions undecided, beside a row that said how it leans.
 - **What still says "undecided" or "proof pending" alone** is a row no luck speaks for: its lost trials could turn it round, or its cases disagree. So does a secondary reading beside a question, which its own row calls "a lead".
 - **Left.** On a written report over a quick comparison, a question about a score reads "no clear difference" past 10%: the stored row does not say that a bet reads it, and a field for it is more than words.
 - No bracket holds another. In a scorecard's cell the figure follows its word after a comma. A cost that is shown and accepted is "v2 costs 33% more than v1: shown, and within the margin", then its luck in the one bracket.
@@ -1231,7 +1231,26 @@ Reading the eight pages of the section above found six faults of wording. Printe
 
 Tests whose words moved and nothing else: `test_campaign_scorecard`, `test_invoices_rung`, `test_luck_words`, `test_one_figure_behind_the_words`, `test_onramp_reading`, `test_quick_factorial`, `test_quick_judged_compare`, `test_quick_margins`, `test_small_n_read`, `test_typed_verdicts`. Goldens: both of `looks_pages/`.
 
-**Found and not mended, since it is no wording.** A quick question over an eval whose first check is an expression on the world's state (`state.lit == "yes"`) is never decided. The question's reading is stored as the expression and the row as `goal_state:` before it, so the row counts as a secondary reading: 17 of 20 against 8 of 20 is called nothing and gets no advice. It is so at 2692dcd39 too.
+**Found, and no wording:** a quick question over an eval whose first check is an expression on the world's state is never decided. The next section mends it.
+
+### A question asked of a check of the world's state
+
+A quick question over an eval whose first check is an expression such as `state.lit == "yes"` was never decided: 17 of 20 against 8 of 20 was called nothing, with no advice and no word on why, and a drop never failed the gate. It was so at 2692dcd39 too.
+
+**Why.** A design lists such a check by its text, as its template does (`AspectDesign.measure_order`). The evidence reads the check's rate under the name the engine mints for it, `goal_state:` and the text (`goal_check_measure`). Four places compared the one with the other: the reading a question is decided on, the reading the advice is about, the reading a page or print leads on, and `Result.grader_readings`.
+
+**What was built.** One function turns what a design lists into the names its evidence has (`listed_readings`, `analysis/bundle/trials.py`), and all four read the list through it. It looks up whether the evidence holds that check; it does not try one name and then the other.
+
+- `[DECISION, the builder's: the design goes on holding the text, and the name is made where the list is read into the evidence | the declaration gate admits a check by its text alone, every stored design holds it, and a quick comparison is continued by its design's digest: filing the minted name would leave every stored comparison undecided, and would call an unchanged eval changed and run its cases again. No stored field moves | user can veto]`
+- A stored comparison is decided when it is read again, and continued with only its new cases run. A store written before the change was read and continued to check it.
+- `Result.contrasts`, `Result.verdicts` and `Result.gate(readings=)` take the check as the eval lists it as well as by its key. The first two returned an empty list, which reads as nothing tested.
+- Both arms' figures on such a check are said as counts ("Lit check was met on 8 for v1 and 17 for v2"), as every other check's are, where they were said as means.
+- The same split on an engine campaign whose design lists a check in `measure_order`: its page led on the pass rate, over a question decided on that check, and now leads on the check. `primary_readings`, `pass_checks`, floors and bars already read a check by its text rightly.
+
+| Test | What moved |
+|---|---|
+| `test_quick_state_check.py` | new: 17 of 20 against 8 of 20 called and advised on the print and the page; a check against a function reading the same trials, over eight questions, alone and beside a guardrail; a check listed second; a program's names for it; a comparison stored, read again, continued and read against another control; an engine campaign's lead |
+| `test_quick_yes_no_reads.py`, `test_a_check_of_the_world_still_open_is_said_one_way_too` | the print and the page lead on the check, where the print named it "the closest to shown" and the page led on the pass rate: those words stood in for a lead this fault had lost. The words themselves are still read, over evidence whose design lists no grader |
 
 ## Chunk 07, as built
 
@@ -1358,6 +1377,7 @@ The count itself waits until the code is final. What follows is what will be cou
 - 2026-12-25: the owner's wording ruling built ("One word for a gap that is called"), with what looking at its pages asked for: a pass rate that is the asked reading takes its call, no level in the head over any range of changes, and room for a margin's label. Eight pages were drawn again and read, the billing chart at full size.
   The 317 files the ruling reaches were run three times as it was built; the run of every evals test and every guard under `tests/enforcement/` on the commit itself is in the round's report.
 - 2026-12-25: six faults of wording that reading those pages found are mended ("One wording for one comparison"). The eight pages were drawn again and read. The 449 test files the words reach, the golden pages among them, and every guard under `tests/enforcement/`: 33,695 passed, 36 skipped. Lint and type check pass. The whole suite runs on the merged branch.
+- 2026-12-25: a quick question asked of a check of the world's state is decided ("A question asked of a check of the world's state"). No stored field moves; a store written before was read again and continued. The 450 test files the change reaches pass, but for one of the report writer's cases, which quotes a note the guides' round had reworded and is mended beside it.
 - 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
   16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 
