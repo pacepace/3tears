@@ -276,9 +276,9 @@ and the row its page opens on, then two rows of its **By stratum** table (open *
    than luck, the same sentence says so. If v2 were really no better, it would say switch at most one time in three; where
    a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it is one time in ten.
 2. **Luck** is how often two identical versions would differ this much: at most 12% here, however often you read it.
-   Under 1% is clear, 1 to 10% is likely, and over 10% the page says `no clear difference`. That never means the two are
-   the same. It means this run cannot tell yet. This row says `a lead` instead: it counts every grader, and you asked
-   about one.
+   At 5% or less a page says `shown better`: more than luck, so act on it. Over 5% and up to 10% it says `likely better,
+   not shown`: a reason to run more cases. Over 10% it says `no clear difference`, which never means the two are the same.
+   It means this run cannot tell yet. This row says `a lead` instead: it counts every grader, and you asked about one.
 3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
    could switch back tomorrow. Wait for proof when you could not.
 

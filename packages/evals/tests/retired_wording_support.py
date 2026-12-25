@@ -6,7 +6,9 @@ only text this package writes: a document a model wrote is never matched against
 language and how a sentence is worded is the editor's to judge.
 
 :data:`RETIRED_RULES` is what "better" and "worse" once meant (the owner replaced it on 2026-12-24): one correction per
-candidate, gains apart from drops, by the test a floor is read with, and a late criterion that costs nothing. A guide or an
+candidate, gains apart from drops, by the test a floor is read with, and a late criterion that costs nothing. With it go
+the words a gap's strength was said in, and the level a heading stated, which the owner replaced on 2026-12-25: a gap that
+is called is "shown", "likely" stands beside "not shown", and a range of changes is headed by its name. A guide or an
 instruction that still says so tells a reader what the code no longer does.
 """
 
@@ -44,4 +46,11 @@ RETIRED_RULES: Final[tuple[str, ...]] = (
     r"\bdisclosed, not demoted\b|\bnever demoted\b",
     # Which readings the trials the setup lost were bounded on.
     r"\baspect page's contrasts (?:do not|read the trials)\b",
+    # How strongly a gap was said: three bands of luck, a tag for each, and a verdict with no word for what it rests on.
+    r"\bunder 1% is clear\b|\b1(?:%? to |–)10% (?:is )?likely\b",
+    r"\((?:clear|likely)\)",
+    r"\b(?:is|as) clearly (?:better|worse)\b|\ba likely difference\b",
+    r"`(?:\w+: )?v2 (?:better|worse) than v1\b",
+    # What a heading stated of its intervals.
+    r"\bheading states the level (?:its intervals are|each interval is) read at\b",
 )

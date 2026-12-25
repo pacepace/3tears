@@ -227,14 +227,16 @@ figure against any other.
    join an interval the same way.
    - Money is the one exception: `$` is a prefix, so each end carries it (`$20.00 ($16.00 to $25.00)`).
      `$16.00 to 25.00` would read as a bare 25.00, and style guides write `$16–$25`.
-4. **A heading states the level its intervals are read at.** On a campaign that is each interval's own, with what it was
-   adjusted for: `99.69% interval (adjusted for 16 comparisons)`, a chart's `99.69% intervals (…)`, the lowest to the
-   highest where they differ, and plain `95%` where nothing is adjusted. Its calls are made one after another, so its
-   intervals hold no level together, and "95%" there would promise what nobody computed. A quick comparison's intervals do,
-   and its heading states that: `95% interval (adjusted for 3 comparisons)`. A level rounds as a value does by its
-   interval: its distance from 100% to two significant figures (`99.69%`, `97.5%`, 98.33% as `98.3%`;
-   owner ruling, 2026-11-14), in a head, a cell and the prose alike. The level a figure holds stays exact, so only
-   the text gives up "never rounded": two levels that differ past those figures print alike.
+4. **A heading says what its intervals are, in words a reader can use.** A range of changes is headed `Likely range
+   (adjusted for 16 comparisons)` on every table, chart and print, and the Methods say, once, what level that comes to. A
+   chart that draws a margin is headed `Range the margin is read on`, since the margin has a test of its own and a line there
+   can reach zero beside a gap that is shown. What a version did by itself keeps its level, `95% intervals`. (Owner ruling,
+   2026-12-25.)
+   - Two heads were rejected. `99.69% interval` is exact, and nobody reading it knows what to do with the figure. "95%" is
+     true of a campaign's calls together and of no one range under it.
+   - A level rounds as a value does by its interval: its distance from 100% to two significant figures (`99.69%`, `97.5%`,
+     98.33% as `98.3%`; owner ruling, 2026-11-14), wherever it is stated. The level a figure holds stays exact, so only the
+     text gives up "never rounded": two levels that differ past those figures print alike.
 5. **Figures that are not measurements keep fixed forms.**
    - A count is whole and grouped: `765 of 897`.
    - A declared value prints as declared: a margin, a floor or a setting reads `-15 pts`, never `-15.0 pts`.
@@ -278,7 +280,7 @@ What the policy changed, on Kairo's written page and the scaled campaign's code 
 | Failed-reply notices (Kairo) | `0.0022 notices`, `-0.0022 notices`, `-0.0069 to +0.0025 notices` | four decimals, set by one stratum's figure |
 | The margin (Kairo) | `-15 pts` in the chart, "the 15-point margin" in the prose | `-15.0 pts` in the chart |
 | Adjusted p (Kairo) | `< 0.001`, `0.005`, `0.11`, `0.50`, `1.00` | `< 0.000001`, `0.00008342`, `0.4996`, `1` |
-| A corrected interval's heading (Kairo) | `99.69% interval (adjusted for 16 comparisons)` | `99.7% (95% across 16 comparisons)` |
+| A corrected range's heading (Kairo) | `Likely range (adjusted for 16 comparisons)`, its `99.69%` in the Methods | `99.7% (95% across 16 comparisons)` |
 | A p95 time's change (scaled) | `+0.03 s`, `-0.13 to +0.19 s` | `+0.028 s`, `[-0.131, 0.187] s` |
 | Fields stripped, a change (scaled) | `+0.09`, `-0.09 to +0.28` | `+0.095`, `[-0.092, 0.282]` |
 | Hedges' g, pairing r (scaled) | `0.08`, `0.12` | `0.08475`, `0.1228` |
@@ -737,7 +739,7 @@ Most of what follows is established practice; what the engine adds is narrower
 | [van der Bles et al.](https://doi.org/10.1098/rsos.181870) (2019) | Keep direct uncertainty (the range) apart from indirect uncertainty (the quality of the evidence). | Adopted | Intervals and [evidence tiers](concepts.md#evidence-tier) render as separate axes. |
 | [Padilla et al.](https://doi.org/10.3389/fpsyg.2020.579267) (2021) | Show verbal confidence alongside quantified uncertainty, never instead of it. | Adapted | Tier words sit beside n and intervals. A report's confidence is one of three closed forms, conditional on its open caveats, so no field can carry a probability a model made up; nothing calibrates one. |
 | [Frans et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10623599/) (2023) | Quantile dot plots were read more accurately than error bars, with no clear effect on decision quality. | Not adopted | An interval is drawn as a small glyph in the table row that states its figure, so rows compare at a glance, with every value also written as text. Quantile dot plots are not built. |
-| [NeurIPS paper checklist](https://neurips.cc/Conferences/2022/PaperInformation/PaperChecklist), statistical significance item | Put error bars on main claims, say what variability they capture, and draw no impossible bounds. | Adopted | Intervals are computed over cases, never repeats; each heading states their level and what it was adjusted for, and intervals are clipped to the measure's scale. |
+| [NeurIPS paper checklist](https://neurips.cc/Conferences/2022/PaperInformation/PaperChecklist), statistical significance item | Put error bars on main claims, say what variability they capture, and draw no impossible bounds. | Adopted | Intervals are computed over cases, never repeats; each heading says what they are and what they were adjusted for, the Methods their level, and intervals are clipped to the measure's scale. |
 | [GRADE](https://book.gradepro.org/guideline/overview-of-the-grade-approach) | Rate certainty high, moderate, low or very low, downgrading for bias, imprecision and inconsistency. | Adapted | Evidence tiers are GRADE-like, but they grade the judge (`calibrated`, `separation`, `incidental`, `undetermined`), and code assigns them. |
 | [Uncertainty Toolkit for Analysts in Government](https://analystsuncertaintytoolkit.github.io/UncertaintyWeb/) (UK) | Give ranges over point estimates, anchor verbal probability to numbers, give each caveat its reason, and quantify nothing rather than imply false precision. | Adopted | Every reading carries its interval or says why it has none, tier words sit beside numbers, and a caveat attaches to the finding it qualifies. |
 | [Vega-Lite](https://vega.github.io/vega-lite/) | A declarative grammar in which a chart is data. | Rejected | A report draws two marks, the outcome bar and the interval glyph a table row draws beside its figure, as inline SVG of its own with every value written as text. A scriptless page cannot run vega-embed, and a pinned rasteriser wheel for two marks cost more than the marks; a host that wants its own pictures reads `campaign.json` and each aspect's bundle beside the page. |

@@ -78,8 +78,8 @@ Code removes the caveats it can prove immaterial and shows each as a checked lin
 Confidence is conditional on the caveats, never capped by them:
 
 - **`high`**: no open caveat bears on the call.
-- **`high_if_immaterial`**: the deciding evidence is clear and caveats remain open.
-- **`low`**: the evidence is weak even if every caveat is immaterial, such as a call that rests on nothing better than a likely difference.
+- **`high_if_immaterial`**: the deciding evidence is strong and caveats remain open.
+- **`low`**: the evidence is weak even if every caveat is immaterial, such as a call that rests on nothing better than a gap that is likely but not shown.
 
 The form reads the method and the variance of the evidence, never the result alone.
 

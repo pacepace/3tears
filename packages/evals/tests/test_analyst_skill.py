@@ -280,8 +280,9 @@ def test_the_analyst_and_the_editor_carry_that_a_cost_is_the_provider_routings()
 def test_both_roles_read_a_luck_in_the_pages_three_bands_and_call_every_other_difference_a_lead() -> None:
     """The analyst's statistics and the editor's own text state the bands with the tags the page prints; that on what the
     campaign is decided on the figure is the one its call is made by, shown at 5% or less; that every other difference is
-    a lead, by the tag code prints; and that a gate keeps its own stricter test (the owner's ruling of 2026-12-24). The
-    analyst's table gives each band the tag code gives a luck inside it."""
+    a lead, by the tag code prints; and that a gate keeps its own stricter test (the owner's ruling of 2026-12-24). A lead is
+    never called shown or likely, and the analyst's table gives each band the tag code gives a luck inside it (the owner's
+    ruling of 2026-12-25)."""
     skill = load_skill()
     for name in ("statistics.md", "editor.md"):
         text = skill.files[name]
@@ -290,7 +291,7 @@ def test_both_roles_read_a_luck_in_the_pages_three_bands_and_call_every_other_di
         assert f"at {SIGNIFICANCE_ALPHA:.0%} or less the gap is shown" in text, name
         assert "the campaign's own call is made by" in text and "every time it was read" in text, name
         assert f'"{LEAD}"' in text or f"({LEAD})" in text, f"{name} does not give the tag a lead prints"
-        assert "never shown or clear" in text, name
+        assert "never shown or likely" in text, name
         assert "own stricter test, whatever the luck" in text, name
         # One rule says which leads earn a place on the page, in the same words for both roles.
         assert "stays under 10%" in text and 'as a luck that prints "under 0.1%" does with up to a hundred' in text, (
@@ -368,7 +369,7 @@ def test_the_editor_raises_an_overclaim_and_an_underclaim_alike_and_never_asks_f
     editor = load_skill().editor().text
     must_fix = editor[editor.index("These are always must_fix:") : editor.index("- **`should_fix`**")]
     for rule in (
-        "an overclaim: a likely difference stated as a fact",
+        "an overclaim: a gap that is likely but not shown stated as a fact",
         "a lead stated as a finding",
         'an underclaim: a finding that bears on the call hidden, flattened into "no difference", or left in `omitted` as',
         "a page one that shows one side",
@@ -432,7 +433,7 @@ def test_the_round_b_note_reasons_to_the_shape_of_page_one_the_owner_approved() 
         assert entry in note, entry
     assert "Reading only the pass rates' intervals" in note
     assert 'left in `omitted` as "exploratory"' in note
-    assert "(a lead)" in note and "(clear)" not in note, "off the pass rate, no difference is called clear"
+    assert "(a lead)" in note and not re.search(r"\((?:clear|shown)\)", note), "off the pass rate, nothing is shown"
 
 
 # The digest

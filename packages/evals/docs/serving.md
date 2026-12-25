@@ -265,9 +265,9 @@ not ship, and a guardrail not shown held is not known to be safe. A pass or fail
 `strong-evidence-worse`, since the test that reads it finds a drop as readily as a gain. A score's leans toward the gain
 ([why](reading-reports.md#a-small-comparison-on-the-quick-path)), so strong evidence of a drop fails the build before the
 drop is shown. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
-also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 worse than v1, within the
-margin`. A smaller drop, shown inside the margin and not shown worse, passes too, whatever `--fail-on` names. Either way
-the gate says so where that margin was set after the results or the version breaks a floor.
+also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 shown worse than v1,
+within the margin`. A smaller drop, shown inside the margin and not shown worse, passes too, whatever `--fail-on` names.
+Either way the gate says so where that margin was set after the results or the version breaks a floor.
 
 **How often a build of two identical versions fails.** On a pass or fail question, at most 2.5% of the time over all the
 candidates, however often it is read. On a score, whose worst case is a value at one end of its range or the other (8 to 100

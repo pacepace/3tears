@@ -620,7 +620,7 @@ def _limit_claims() -> list[Claim]:
         ("lost.95.100x1", "any", "27%", (high_nineties,)),
         ("lost.95.100x1", "last", "22%", (high_nineties,)),
         ("lost.95.40x3", "campaign", "23%", (high_nineties,)),
-        ("lost.80.30x1", "campaign", "18%", ("in 18% at 30 cases where both pass 80%",)),
+        ("lost.80.30x1", "campaign", "19%", ("in 19% at 30 cases where both pass 80%",)),
         ("lost.90.60x1", "campaign", "22%", ("in 22% at 60 cases where both pass 90%",)),
     ):
         lost = shown.LOST[name]

@@ -10,7 +10,7 @@ Each claim carries one block. Choose the one that answers the claim's question m
 |---|---|---|---|
 | `forest` | How much did each option change against the control, and does the interval clear the margin? | A change and interval per option, one unit, one level; the margin if one was declared | Intervals at different levels share one chart; the margin band is read as the verdict and the size is left out |
 | `bars` | How big is each option on one magnitude (cost, error rate, tasks passed)? | One value per row in one unit; a declared budget for a reference line | The axis doesn't start at zero; a rate near its ceiling is drawn as a pass rate instead of a failure rate from zero |
-| `diverging_bars` | Where, across strata or levers, is a difference positive or negative, and how large? | A signed difference per row; intervals if any row is read as excluding zero | Uncorrected stratum deltas are read as confirmed; rows that could be chance are drawn as strongly as clear ones |
+| `diverging_bars` | Where, across strata or levers, is a difference positive or negative, and how large? | A signed difference per row; intervals if any row is read as excluding zero | Uncorrected stratum deltas are read as confirmed; rows that could be chance are drawn as strongly as those that are shown |
 | `dot_interval` | Where does each option's rate sit against a floor, with its uncertainty? | A rate and interval per row; the floor's criterion | The gap is a few points and bars from zero would hide it (use this, not bars), or it shows no interval and the reader assumes certainty |
 | `lines` | How does a measure move along an ordered axis: turn depth, version, date, input length? | Ordered categories; values per series; bands on at most two series | The x axis has no order; too many series each carry a band |
 | `scatter_frontier` | Which options trade one measure against another, and which are on the frontier? | Two measures per option; a floor or price line where declared | The reader reads slope as value across unlike scales; never swap it for a dual-axis chart |
@@ -43,7 +43,7 @@ An interval marked **computed** was computed here from a rate's count, not state
 
 ## Mechanics that keep a chart honest
 
-- **One unit and one interval system per chart, with the level printed.** A 95% reading and a corrected contrast belong in separate charts.
+- **One unit and one interval system per chart.** What each arm did by itself and what changed belong in separate charts. Code heads each by what its intervals are.
 - **Log axes when a measure spans more than about ten times,** and the caption says so.
 - **A reference line sits only at a declared threshold,** read where the chart reads. A line at a convenient value looks like a rule nobody set.
 - **Small multiples only where the kind draws panels,** sharing axes so the eye compares like with like.
@@ -54,7 +54,7 @@ An interval marked **computed** was computed here from a rate's count, not state
 - **A claim about a gap draws the gap.** "Costs more than", "beats", "falls behind": draw the difference between the arms (`compare`, a `forest` over `contrasts`, `diverging_bars`), paired where a contrast pairs them, not each arm's level. A percent or a multiple beside the gap comes from the same basis as the gap. Where no key states it on that basis, state the gap, and log a `capability_gap`.
 - **A claim about why a cost differs draws what it is made of:** each arm's cost by source (`bars` over `cost_sources`, one aspect or every one), or the rate of the thing it did more of.
 - **One change is never a chart.** A `forest`, `diverging_bars` or `dot_interval` that would draw a single row is refused. State that change in the prose, or in a table; to draw one gap between two arms, use `compare`.
-- **Effects with intervals are drawn with them.** A lattice or bars of point estimates hides which effects are clear.
+- **Effects with intervals are drawn with them.** A lattice or bars of point estimates hides which effects are shown.
 - **The claim's figure is in its block,** and so is the figure of every arm it compares. If it isn't, change the block or the claim.
 - **A caption describes only what its block draws.** Name a bold row, a band or an overall row only if `block_render` shows it there.
 

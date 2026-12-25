@@ -197,13 +197,14 @@ and why. A reading on an aspect the question does not ask about is marked `a lea
 choice reads each pair the same way: one arm **ahead**, else `no separation`; ahead is a reading, not a pick. A
 measurement reads each measure with its interval, the pass rate as a count (`45 of 60`).
 
-**What it comes to by luck.** Beside each change is how often two identical arms would differ this much on any of the
-campaign's comparisons, and a word for it: under 1% is clear, 1–10% likely, over 10% `no clear difference`, whichever way
-it runs. So 3% reads `likely worse` and is shown, and 7% reads `likely worse, not shown`. `No clear difference` means this
-run cannot show one, never that the two are the same. The **likely range** beside it is how big the change could be, and
-leaves out zero exactly where the change is shown. Where a margin is declared the matrix draws the interval the margin is
-read on instead; `By aspect, arm by arm` holds both. A written report reads the same figures. A lead whose arms were not
-paired case by case, or a change whose two sides ran too different numbers of repeats, reads `luck not measured` or `undecided, no luck figure`.
+**What it comes to by luck.** Beside each change is how often two identical versions would differ this much on any of the
+campaign's comparisons, and a word for it. Act on `shown worse (luck 3%)`. Take `likely worse, not shown (luck 7%)`, over
+5% and up to 10%, as a reason to run more cases, not as a result. Over 10%, `no clear difference` says this run cannot
+show one, never that the two are the same. A lead has its figure and no word, since nothing is decided on it. The
+**likely range** beside it is how big the change could be, and leaves out zero exactly where the change is shown. Where a
+margin is declared the matrix draws the interval the margin is read on instead; `By aspect, arm by arm` holds both. A
+written report reads the same figures. A lead whose arms were not paired case by case, or a change whose two sides ran too
+different numbers of repeats, reads `luck not measured` or `undecided, no luck figure`.
 
 **The margin has a test of its own.** It is the floor's test of the pass rate, at 95% where one look was planned, 97.5% at
 a first look where none was and 99.2% at a second, and it is not corrected over the aspects. So under a plan of looks a
@@ -270,7 +271,7 @@ the title. A declared triage campaign whose v2 broke its 5-point floor renders:
 
 v1 (control) vs v2 · 18 Oct 2026 · 20 cases × 2 repeats
 
-**Accuracy: v2 worse than v1. Of 40 trials each, Accuracy was right on … for v1 and … for v2. Over 20 paired cases, the interval puts v2 between … and … points worse.**
+**Accuracy: v2 shown worse than v1. Luck alone would do this …% of the time. Of 40 trials each, Accuracy was right on … for v1 and … for v2. Over 20 paired cases, the likely range puts v2 between … and … points worse.**
 
 **Adopting v2 overrides the 5-point floor it breaks on routing.**
 ```
@@ -293,13 +294,13 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
   first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending` on the question's own
-  reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the interval
-  allows it to be (`The interval allows v2 to be as much as 4 points worse or 38 better.`, its level the table's header),
-  how strong the evidence is (`The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`) and what
+  reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the likely range
+  allows it to be (`The likely range allows v2 to be as much as 4 points worse or 38 better.`), how strong the
+  evidence is (`The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`) and what
   the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
   rate's trials "passed"); a
-  comparison no bet read says what luck makes of it (`v2 likely worse than v1 (luck alone would do this 3% of the
-  time)`), its size and its likely range; then what else the
+  comparison no bet read says what luck makes of it (`v2 likely worse than v1, not shown (luck alone would do this 7%
+  of the time)`), its size and its likely range; then what else the
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `no difference is
   shown on any reading. The least likely to be luck is …`, never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
@@ -461,9 +462,8 @@ solid and then textured, so no loss reads as a failure. An **interval glyph** is
 the figure (Tufte's table-graphic): the interval as a whisker, the point as a dot, a zero line for a change, and a
 declared margin as a quiet band. Every cell of a column in one unit shares one scale, written once under the table,
 its two ends at one precision (`Each column drawn from -12.8 to +10.0 pts`; whole points, `-13 to +10 pts`, on a column that reads whole), so the rows compare at a glance. A
-change's matrix opens that line with what its marks draw and the levels they are read at (`Each mark is a
-candidate's change from production (the tick) with its likely range (95% to 99.4%); right is better.
-Drawn from -88 to +68 pts.`). A scale of levels
+change's matrix opens that line with what its marks draw (`Each mark is a candidate's change from production (the tick)
+with its likely range; right is better. Drawn from -88 to +68 pts.`). A scale of levels
 runs below zero only where an interval on a measure not declared non-negative does. There are no standalone interval
 charts: the tables carry the intervals.
 
@@ -532,15 +532,16 @@ reading, asked or not, fixed before anything runs:
 - **A page of several aspects advises on each**, at its own bar: `Advice on billing: switch to v2.` An engine campaign
   gives no advice, since it keeps no running score; its first line says to decide by what is proven.
 
-**The proof comes second.** It says where the candidate stands, how far the interval lets it be either way, and how strong
-the evidence is:
+**The proof comes second.** It says where the candidate stands, how far its likely range lets it be either way, and
+how strong the evidence is:
 
 - **Shown at 20**, times the number of candidates; until then the line says `proof pending` and what it needs (`The
   evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate from
   3 and strong from 10, each times the candidates too. Once shown it stays shown as cases are added, unless they come to
-  disagree, and the line says when it was: `v2 better than v1, decided at 7 cases when the evidence reached 32.`
-- **The interval holds every gap no read so far has ruled out**, at 95% over all the candidates: `The interval allows v2 to
-  be as much as 4 points worse or 38 better.` It leaves out zero exactly where the gap was shown.
+  disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence reached 32.`
+- **The interval holds every gap no read so far has ruled out**, at 95% over all the candidates. The page calls it the
+  likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero exactly where
+  the gap was shown.
 - **Luck is the same evidence said another way:** 1 over the strongest it reached for the side v2 is on now, times the
   candidates. It is a ceiling over every look, and 5% or less exactly where the gap is shown.
 - **One reading is decided.** The question's own, its first grader's. Every other is secondary: its change, interval and
@@ -580,11 +581,10 @@ under one rig. How its columns, and the `Calls and statistics` fold under it, ar
   `Eval`'s question is read by its own bet, [above](#a-small-comparison-on-the-quick-path).
 - **The change, the means, and `Cases`** (`30 paired`) are all over the cases the test read. A case only one arm
   ran is left out of a paired test, and the row counts it, so a mean here can differ from the cell's own mean.
-- **The interval on the change** is the same test turned round, at the level its row was called at, so it leaves out zero
-  exactly where the row is called. The header gives that level and how many comparisons it was adjusted for (`99.69%
-  interval (adjusted for 16 comparisons)`); where rows differ, each cell gives its own. A quick comparison's header gives
-  the level its intervals hold at together (`95% interval (adjusted for 3 comparisons)`). It sits in the `Calls and
-  statistics` fold, with the adjusted p and the call. A pass or fail draws none where every case moved alike.
+- **The likely range** of the change is the same test turned round, so it leaves out zero exactly where the row is called.
+  Its head says how many comparisons it was adjusted for, `Likely range (adjusted for 16 comparisons)`, and the Methods
+  say, once, what level that comes to. Where a row is called on some other interval, the `Calls and statistics` fold holds
+  that one, headed `Interval it is called on`. A pass or fail draws none where every case moved alike.
 - **Hedges' g** is the standardized difference, corrected for small samples. Cohen's d reads 0.88 for a
   true 0.5 at three paired cases; g reads 0.5. There is none at two pairs, where no unbiased estimate exists.
 - **Pairing r** is the correlation between the two arms' per-case means over the paired cases: what pairing
@@ -595,17 +595,19 @@ under one rig. How its columns, and the `Calls and statistics` fold under it, ar
   Holm's method over every comparison the campaign is decided on, its other aspects' among them. At 0.05 or less the row is called.
 
 Each verdict is printed naming both arms by label, never "the control", with a reading's better end in brackets
-where it is the lower one: `v2 better than v1`, `v2 worse than v1 (lower is better)`, `v2 against v1 no worse than the
-margin`, and, undecided, `v2 ahead of v1, undecided` (or `behind`, or `level with`; on a question's own
+where it is the lower one: `v2 shown better than v1`, `v2 shown worse than v1 (lower is better)`, `v2 against v1 no
+worse than the margin`, and, undecided, `v2 ahead of v1, undecided` (or `behind`, or `level with`; on a question's own
 reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it; else what luck makes of it, `v2 likely worse than v1, not shown (luck alone would do this 7% of the time)` (in a table cell, `likely worse, not shown`, the figure in its own column), or with no luck figure `the evidence leaves v2 and v1 undecided` (`undecided, no luck figure`). The
-verdict line names the reading first (`Accuracy: v2 better than v1`).
+verdict line names the reading first (`Accuracy: v2 shown better than v1`).
 
 | Verdict | Means | Do |
 |---|---|---|
-| better / worse (typed `improved` / `regressed`) | the gap is shown: luck of 5% or less, in that direction | act on it, unless the row says *immaterial* or `within the margin` |
+| shown better / shown worse (typed `improved` / `regressed`) | luck alone would give the gap 5% of the time or less | act on it, unless the row says *immaterial* or `within the margin` |
 | no worse than the margin (typed `equivalent`) | the change is shown to stay inside the margin | treat the arms as interchangeable on this reading |
 | ahead of, behind or level with, undecided (typed `not_separated`, the quick path's bet) | the change so far, with its interval and graded evidence; the evidence has not cleared the bar, or the reading is secondary and decides nothing (the row says so) | read the interval and the evidence; you may add cases and read it again; never read it as a tie |
-| likely better or worse, not shown; no clear difference; not judged, and why (typed `not_separated`) | nothing is shown; none of them means the arms are the same | weigh the luck against what the decision costs; to have it shown, plan a campaign of the size the page gives, on fewer comparisons |
+| likely better / likely worse, not shown (typed `not_separated`) | the gap leans that way, and luck would give it over 5% and up to 10% of the time | do not decide on it alone; to settle it, plan a campaign of the size the page gives, on fewer comparisons |
+| no clear difference (typed `not_separated`) | luck would give the gap over 10% of the time; never that the arms are the same | nothing on its strength; to learn whether v2 is no worse, ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin) |
+| not judged, and why (typed `not_separated`) | something in the run leaves the gap open, so nothing is claimed | what the reason asks: finish the run, run the lost trials again, or start a new comparison |
 | untested | no test could decide: fewer than two cases on a side; the row says why | fix what it names (usually too few cases) |
 
 Latency read while other cells or runs executed beside it is never in this table: the bundle withholds it
@@ -674,10 +676,10 @@ page and each aspect page alike, so one value reads the same in a table, a chart
   100%: it takes just enough digits to stay off it, so `99.7%` never reads `100%`, and an interval that excludes zero
   never reads as touching it (`-15 to -0.03 pts`). A judge's preference share keeps off even, 50%, the same way.
 - **An interval reads `low to high`**, its unit once (`-13 to -2 pts`), a change's ends signed.
-- **A heading states the level each interval is read at, and for how many comparisons that was adjusted**: `99.69%
-  interval (adjusted for 16 comparisons)`, plain `95%` where nothing is adjusted. The intervals of a quick comparison hold
-  together, so its heading states that level: `95% interval (adjusted for 3 comparisons)`. A level reads its distance from
-  100% to two significant figures (`99.69%`, `98.3%` for 98.33%).
+- **A heading says what its intervals are.** A range of changes is headed `Likely range (adjusted for 16 comparisons)`, and
+  the Methods say what level that comes to. A chart that draws a margin is headed `Range the margin is read on`: the margin
+  has its own test, so a line there can reach zero beside a gap that is shown. What each version did by itself keeps its
+  level, `95% intervals`. A level reads its distance from 100% to two significant figures (`99.69%`, `98.3%` for 98.33%).
 - **Figures that are not measurements keep fixed forms**: a count whole (`765 of 897`), a declared margin as declared
   (`-15 pts`), a criterion's gap or the weakest margin as a bare distance (signed only by `|signed`), a p-value as
   APA writes it (`< 0.001`, `0.005`, `0.50`), an effect size or correlation to two decimals (`0.08`), an exact zero

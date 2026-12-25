@@ -185,7 +185,7 @@ design. The share called apart, lowest and highest design:
 | 40% to 95% | 10%, or none | 1% to 4% | 0% to 3% | 0% to 5% |
 
 **Another size can be worse.** Where one version loses every trial it fails and each case ran once, a campaign read once
-calls the two apart in 18% at 30 cases where both pass 80%, and in 22% at 60 cases where both pass 90%.
+calls the two apart in 19% at 30 cases where both pass 80%, and in 22% at 60 cases where both pass 90%.
 
 The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
 column of the scoreboard before leaning on a gap of a few points.

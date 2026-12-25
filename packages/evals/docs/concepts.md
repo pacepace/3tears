@@ -51,9 +51,9 @@ too, so it is checked against people's labels before its scores are leaned on, a
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
 the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
-run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 better than v1`,
-`v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
-pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 shown better
+than v1`, `v2 shown worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead
+of v1, proof pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
 other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
 elsewhere cannot pay for it. Kept in a store, a comparison continues when you add cases, and reading it after every one is
 safe, because a case once read never changes. Judge its answers again, or change what a case asks, and it is a new
@@ -639,10 +639,10 @@ their number. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
-What a comparison's evidence supports, per arm and reading: **shown** better or worse (printed `v2 better than v1` or `v2
-worse than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval` runs, `v2 ahead
-of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse than v1, not
-shown`; none of them means "no difference"), **no worse than the margin** (typed `equivalent`: shown inside a declared
+What a comparison's evidence supports, per arm and reading: **shown** better or worse (printed `v2 shown better than
+v1` or `v2 shown worse than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval`
+runs, `v2 ahead of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse
+than v1, not shown`; none of them means "no difference"), **no worse than the margin** (typed `equivalent`: shown inside a declared
 margin, and the only verdict that says "good enough"), or **untested** (no test could decide). A report names, under Not tested, each measure that declares no
 margin and so can never read equivalent. A guardrail is decided apart, as `held`, `breached` or `undecided`, and a bar as `cleared`, `missed` or
 `undecided`. Each is also a typed value a program reads (`Result.verdicts()`), which the printed words are

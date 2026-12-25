@@ -8,11 +8,11 @@ The form does not write the headline; the takeaway does (`principles.md`). The h
 
 **When:** the evidence supports one call. Usually one option survives the gates and dominates the others, or a declared rule ranks the survivors.
 
-**A headline that served:** "Keep the current router: the candidate costs 40% more for no clear gain." The cost gap was clear and nothing else was, so cost led; "no clear gain" says the rest in three words without calling the two the same.
+**A headline that served:** "Keep the current router: the candidate costs 40% more for no clear gain." The cost gap was shown and nothing else was, so cost led; "no clear gain" says the rest in three words without calling the two the same.
 
 **Entries:** what explains the deciding gap, what favours the option turned down, what counts against it, and the one thing to watch or the step that could change the call. A recommendation entry only where the headline can't hold the whole call (a condition, a rollout order).
 
-**Usual failure:** the deciding axis missing from page one, or a clear point in the loser's favour left in the appendix.
+**Usual failure:** the deciding axis missing from page one, or a strong point in the loser's favour left in the appendix.
 
 ## Tradeoff
 
@@ -52,7 +52,7 @@ The form does not write the headline; the takeaway does (`principles.md`). The h
 
 **When:** no question was declared, or the campaign measured things without a decision in view.
 
-**A headline that served:** "Longer system prompts likely cut refusals; nothing was declared, so test it first." The most useful thing learned, at the strength it holds, with what to do about it.
+**A headline that served:** "Longer system prompts came with fewer refusals; nothing was declared, so test it first." The most useful thing learned, as the lead it is, with what to do about it.
 
 **Entries:** known_despite_it, what_settles_it, next. The next steps matter most, and are usually declarations: the question, the margin, the control.
 

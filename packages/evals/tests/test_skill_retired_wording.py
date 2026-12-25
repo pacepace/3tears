@@ -79,6 +79,11 @@ ONCE_SAID: Final = (
     "A heading states what a family's intervals hold at together",
     "a criterion set after its readings is disclosed, not demoted",
     "a bar and an aspect page's contrasts do not",
+    "a word for it: under 1% is clear, 1–10% likely, over 10% `no clear difference`",
+    "a finding carries a tag, 10 points lower (likely)",
+    "True, and it is clearly worse, by an amount the margin happens to allow",
+    "the line says when it was: `v2 better than v1, decided at 7 cases",
+    "A heading states the level each interval is read at",
 )
 
 

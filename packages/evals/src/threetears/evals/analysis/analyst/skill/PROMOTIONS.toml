@@ -169,3 +169,12 @@ date = 2026-12-25
 basis = "unmeasured"
 monthly_envelope_usd = 50
 reason = "the owner's ruling of 2026-12-25 that a gap the campaign calls has one word, 'shown', at 5% luck or less, and that one over 5% to 10% is 'likely, not shown': the table that turns luck into words, and the tagged finding the writer and the editor are each shown, say so in place of 'clear' under 1% and 'likely' to 10%; the rubric is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "35c97bac2d7d2319bdc73f5f9af9ace43bd50aee7077582c2e8325af32e38689"
+analyst = "9ab77a556e531751fced77305a09f6c0830e0e0317e4be4cf8bc143f9afbf839"
+editor = "b302a72fbd0ed10a7b43b204ff2179f2b997beca2abb735c89105c44489df482"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's rulings of 2026-12-25 on one word for a gap that is called and one head for a range, carried through the rest of what the writer and the editor read: a lead is never shown or likely; what a shown gap, a likely one and a chance one can each bear is in the table that turns luck into words; a sentence uses page one's own words, since 'clearly' reads as a second strength; a change's likely range, a margin's range and an arm's own 95% interval are told apart, and Method gives each level; the exploratory headline claims no likely effect, and three notes and two examples say 'shown' for 'clear'; the rubric is unchanged; no paid write was approved for it; not measured"

@@ -1220,13 +1220,25 @@ The ledger entry says it is not measured.
 
 `[DECISION: open-problems.md gains one entry, "What more cases cannot rule out" | it held two of the four limits. A kind of case too rare to be in the set, and something else changing between the runs, were only in this plan's Risks | user can veto]`
 
-**The check** is `test_skill_retired_wording.py`: fourteen retired rules, each by the words its sentence cannot do without (`retired_wording_support.RETIRED_RULES`), looked for in every guide written by hand, the report kit's and every skill file, over line ends. Each is held to find the sentence as it was once said.
+**The check** is `test_skill_retired_wording.py`: nineteen retired rules, five of them the words and heads the ruling of 2026-12-25 replaced, each by the words its sentence cannot do without (`retired_wording_support.RETIRED_RULES`), looked for in every guide, the report kit's and every skill file, over line ends. Each is held to find the sentence as it was once said.
 
 `[DECISION: the check leaves out reference.md and surface.md | they repeat the code's own descriptions. Five of those still say a margin is how far a candidate may fall "before it is shown worse", which is false since a drop is read against zero, and are the code's to mend: actions/engine.py, harness/writer_eval.py, ops/analysis.py, quick/contract.py and quick/result.py | user can veto]`
 
 **Tests changed, by the ruling of 2026-12-24:** two of `test_analyst_skill.py`, which held "per comparison and uncorrected", "not the engine's verdict" and a lead "kept off page one", and the round-b headline and tags.
 
-**Not built here:** the words for the bands and the interval heads were with the owner. Ruled since ("One word for a gap that is called"), and the guides' prose is still to follow it.
+**The owner's words of 2026-12-25, in the guides and the instructions.** The words for the bands and the heads were with the owner when this chunk was built. They are ruled, built ("One word for a gap that is called") and now said in the prose:
+
+- Each guide says what to do with a word, beside what it means: act on "shown"; take "likely, not shown" as a reason to run more cases; read "no clear difference" as "this run cannot show one". `reading-reports.md`'s table of verdicts had one row for the last two and "not judged", and has three.
+- `design.md` says why a range is headed by its name: `99.69%` is exact and nobody can use it, and "95%" is true of the calls together and of no one range.
+- The analyst's table of luck says what each band can carry: the call, a call of low confidence, nothing. An exploratory headline no longer says "likely", since with nothing declared every finding is a lead.
+- The editor is told what `clear_difference_unsaid` holds: leads that luck alone would give 1% of the time or less. The instructions called them "clear differences".
+- `open-problems.md` prints 19% for lost trials at 30 cases, where the count was 18.75%.
+
+`[DECISION: the analyst is asked to use page one's own words for how sure a gap is, and the editor may send back one like "clearly" as a should_fix | the ruling is on code's words, and a second word on the same page reads as a second strength. It never blocks a report | user can veto]`
+
+`[DECISION: "clearly better" stays where a person's rating is meant ("people would rate the newer model's replies clearly better") | it is no gap a test calls | user can veto]`
+
+Waiting on the page: the two excerpts in `reading-reports.md` that tests hold to the page, which move with it.
 
 ## Chunk 08, first half, as built: the claims
 
@@ -1259,7 +1271,7 @@ The count itself waits until the code is final. What follows is what will be cou
 |---|---|---|
 | A rare kind of case, `open-problems.md` | up to 18% alone, 7% among nine | 16% and 2% at six runs a case, 31% and 15% at ten |
 | Lost trials, `open-problems.md` | at 90%: up to 42% quick; at 95%: up to 26%, 20% and 25% | 43%; 27%, 22% and 23% |
-| The same table's reach | four sizes, 0% of campaigns where both pass 80% | other sizes are worse: 18% at 30 cases run once (both pass 80%), 22% at 60 (both 90%), and now said |
+| The same table's reach | four sizes, 0% of campaigns where both pass 80% | other sizes are worse: 19% (18.75%) at 30 cases run once (both pass 80%), 22% at 60 (both 90%), and now said |
 | A 24-point drop on 1, 5 and 9 comparisons, `measuring-soundly.md`, `design.md` | 93, 78 and 68% | 95, 80 and 73% |
 | Drift, `open-problems.md` | 8 to 12% and 29 to 44% | 8 to 13% and 26 to 44% |
 | A floor's exact points after five and eight reads | 8.0 and 11.2% | 7.3 and 10.5% |
@@ -1350,3 +1362,4 @@ which are assembled for every campaign a call was possible in:
 - 2026-12-25: **counted, and every claim holds.** 164 claims in 632 shards, 34,000 test-seconds, 16 minutes on a pool shared with other work. One shard failed on a fault in its simulation: a score's interval that has ruled every gap out is not drawn, and the simulation
   took that for impossible. It now counts as a miss at both ends, and that job was counted again (29 claims, 2 minutes). Groundedness at four arms was then dropped, which leaves 161 in 552. No certificate is committed.
 - **Nearest their limits,** as the count's 95% upper end against the limit: on a quick question read once between two identical versions, called worse 2.49% against 2.5%, and any gap 4.81% against 5%; a claim check's lower end over four arms, 5.85% against 6%.
+- 2026-12-25: the guides, the report kit's guides and the analyst's instructions moved to the owner's words ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,839 passed, 19 skipped. Lint and type check pass. The skill edit is not measured.

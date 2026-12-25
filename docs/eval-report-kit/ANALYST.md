@@ -9,7 +9,7 @@ Every campaign report is written this way. [GENERATOR.md](GENERATOR.md) holds th
 A campaign report is written by an **expert analyst**: an agent on the host's analyst model (Opus or Sonnet so far) with tools, a skill and a feedback loop. It reads the whole campaign, works out what it means, and writes the report as one story, led by the single most important takeaway for the reader's decision (`.prawduct/artifacts/information-architecture.md` §3.4; owner, 2026-12-10).
 
 - The analyst chooses that takeaway and its words by judgment: a call, a trade, a gain with its price, "no clear gain" when that is the news, or what is unresolved. Cost leads when it is the takeaway.
-- Page one is a decision a busy reader who is no statistician takes in under a minute: the answer, why, how sure, and what could overturn it. How sure is said once, by code, as how often luck alone would give each gap; after that a finding carries a tag ("10 points lower (likely)").
+- Page one is a decision a busy reader who is no statistician takes in under a minute: the answer, why, how sure, and what could overturn it. How sure is said once, by code, as how often luck alone would give each gap; after that a finding carries a tag ("10 points lower (shown)", or "(likely, not shown)").
 - Five truth lines bind every takeaway (`writing.md`, What must hold): every figure through a figure key; nothing stronger or weaker than its evidence; words agree with their figures; a caveat that could reverse the call on page one; arms named as the reader knows them. Every other writing rule is a consideration with its reason.
 - What doesn't matter is left out of the body; the appendix still has everything.
 
