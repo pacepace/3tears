@@ -29,6 +29,7 @@ from threetears.core.collections.schema_backed import (
     STRING_TYPE,
     VECTOR_TYPE,
     Column,
+    ForeignKeyDef,
     Index,
     TableSchema,
 )
@@ -100,8 +101,29 @@ NODES = TableSchema(
     l1_eviction=TEST_L1_TABLE,
 )
 
-#: every table the read and delete contracts write, registered by the ``store`` fixture over empty tables
-FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS, TALLIES, NODES)
+#: a table whose rows another table's rows reference, and that one, whose rows go when the row they reference does
+#: (on a store that keeps foreign keys: Postgres): a delete by a membership in a table the delete changes
+HOLDERS = TableSchema(
+    name="flt_holders",
+    primary_key="id",
+    columns=[Column("id", STRING_TYPE), Column("owner_id", STRING_TYPE, nullable=True)],
+    l1_eviction=TEST_L1_TABLE,
+)
+HELD = TableSchema(
+    name="flt_held",
+    primary_key="id",
+    columns=[
+        Column("id", STRING_TYPE),
+        Column("holder_id", STRING_TYPE),
+        Column("owner_id", STRING_TYPE, nullable=True),
+    ],
+    foreign_keys=(ForeignKeyDef(("holder_id",), HOLDERS.name, ("id",), on_delete="CASCADE"),),
+    l1_eviction=TEST_L1_TABLE,
+)
+
+#: every table the read and delete contracts write, registered by the ``store`` fixture over empty tables, each after
+#: the tables it references
+FILTERED_SCHEMAS: tuple[TableSchema, ...] = (NOTES, OWNERS, TALLIES, NODES, HOLDERS, HELD)
 #: every table the nearest-vector contract writes: a store that claims it registers these too
 NEAREST_SCHEMAS: tuple[TableSchema, ...] = (POINTS, OWNERS)
 
@@ -544,6 +566,27 @@ class FilteredDeleteContract(_HeldNotes):
         left = await store.fetch_where(NODES.name, RowFilter(), columns=["id"])
         assert [row["id"] for row in left] == ["n0000"]
 
+    async def test_a_membership_in_a_table_the_delete_cascades_into_judges_the_rows_before_the_delete(
+        self, store: Any
+    ) -> None:
+        """Flips, on a store that keeps foreign keys, if a filter whose membership is in a table the delete changes
+        through ``ON DELETE CASCADE`` is read after an earlier filter's rows went: h1's going takes k1 with it, and h2,
+        named by k1's owner when the delete began, would be left."""
+        await store.upsert_many(
+            HOLDERS.name,
+            [{"id": "h1", "owner_id": "o1"}, {"id": "h2", "owner_id": "o2"}, {"id": "h3", "owner_id": "o3"}],
+            max_rows=100,
+            max_bytes=1_000_000,
+        )
+        await store.upsert_many(
+            HELD.name, [{"id": "k1", "holder_id": "h1", "owner_id": "o2"}], max_rows=100, max_bytes=1_000_000
+        )
+        first = RowFilter(among={"id": ["h1"]})
+        held_owner = RowFilter(within=[Membership("owner_id", HELD.name, "owner_id")])
+        assert await store.delete_where(HOLDERS.name, [first, held_owner]) == 2
+        left = await store.fetch_where(HOLDERS.name, RowFilter(), columns=["id"])
+        assert [row["id"] for row in left] == ["h3"]
+
     async def test_the_rows_of_the_keys_named_are_deleted(self, notes: Any) -> None:
         assert await notes.delete_where(NOTES.name, RowFilter(among={"id": ["c", "a", "zz"]})) == 2
         assert await self._ids(notes, RowFilter()) == ["b", "d", "e"]
@@ -564,6 +607,64 @@ class FilteredDeleteContract(_HeldNotes):
         with pytest.raises(ValueError, match="flt_strangers"):
             where = RowFilter(within=[Membership("owner_id", "flt_strangers", "owner_id")])
             await store.delete_where(NOTES.name, where)
+
+
+def _spied_reads(store: Any, monkeypatch: pytest.MonkeyPatch) -> list[tuple[int | None, int]]:
+    """each ``fetch_where`` the store makes from here on, as (the limit it asked, the rows it answered)."""
+    reads: list[tuple[int | None, int]] = []
+    read = store.fetch_where
+
+    async def recorded(table: str, where: RowFilter, **options: Any) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = await read(table, where, **options)
+        reads.append((options.get("limit"), len(rows)))
+        return rows
+
+    monkeypatch.setattr(store, "fetch_where", recorded)
+    return reads
+
+
+class FilteredDeletePages:
+    """how much of what it deletes a store holds, for a store whose ``delete_where`` reads the named keys with its own
+    ``fetch_where`` (Postgres, SQLite); a subclass supplies the ``store`` fixture and the store's ``page`` of keys.
+
+    A filter the delete cannot change is read a page of keys at a time, each deleted before the next is read; only a
+    filter whose membership is in a table the delete changes is read whole first, as it must be.
+    """
+
+    page: int
+
+    async def test_a_filter_the_delete_cannot_change_holds_one_page_of_keys_at_a_time(
+        self, store: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if every filter's keys are read whole before the delete: a cull of many pages would hold them all."""
+        rows = [_note(f"k{n:04d}", owner_id="o1" if n % 2 else "o2") for n in range(_PAGES_OF_ROWS)]
+        await store.upsert_many(NOTES.name, rows, max_rows=500, max_bytes=5_000_000)
+        await store.upsert_many(OWNERS.name, list(_OWNERS), max_rows=100, max_bytes=1_000_000)
+        reads = _spied_reads(store, monkeypatch)
+        high = RowFilter(within=[Membership("owner_id", OWNERS.name, "owner_id", {"rank": "high"})])
+        assert await store.delete_where(NOTES.name, [RowFilter(equals={"region": "north"}), high]) == _PAGES_OF_ROWS
+        assert len(reads) > _PAGES_OF_ROWS // self.page
+        assert all(limit == self.page and answered <= self.page for limit, answered in reads), reads
+        assert await self._left(store) == []
+
+    async def test_a_filter_the_delete_can_change_is_read_whole_before_any_row_goes(
+        self, store: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Flips if a filter whose membership is in the table deleted from is read a page at a time, or after another
+        filter's rows went, though it comes second."""
+        chain = [
+            {"id": f"n{n:04d}", "kind": "y", "parent_id": None if n == 0 else f"n{n - 1:04d}"}
+            for n in range(_PAGES_OF_ROWS)
+        ]
+        await store.upsert_many(NODES.name, chain, max_rows=500, max_bytes=5_000_000)
+        reads = _spied_reads(store, monkeypatch)
+        has_parent = RowFilter(within=[Membership("parent_id", NODES.name, "id")])
+        assert await store.delete_where(NODES.name, [RowFilter(equals={"kind": "y"}), has_parent]) == _PAGES_OF_ROWS
+        assert reads[0] == (None, _PAGES_OF_ROWS - 1)
+        assert all(limit == self.page for limit, _ in reads[1:]), reads
+
+    async def _left(self, store: Any) -> list[str]:
+        return [row["id"] for row in await store.fetch_where(NOTES.name, RowFilter(), columns=["id"])]
 
 
 def _point(key: str, place: list[float] | None, **held: Any) -> dict[str, Any]:

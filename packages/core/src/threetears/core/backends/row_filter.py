@@ -24,7 +24,7 @@ engines differ in how a set of values is bound and how a pattern is matched, and
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -44,8 +44,8 @@ __all__ = [
     "RowFilter",
     "checked",
     "conditions",
+    "delete_named",
     "filters_to_delete",
-    "keys_named",
     "nearest_checked",
     "newest_checked",
     "projected",
@@ -680,15 +680,85 @@ def filters_to_delete(
     return filters
 
 
-async def keys_named(
-    store: Any, table: str, key: Sequence[str], filters: Sequence[RowFilter], conn: Any
-) -> list[tuple[Any, ...]]:
-    """the key of every row ``filters`` name, each once, every filter read before any row is deleted.
+#: the referential actions by which deleting a referenced row changes the rows that reference it
+_CHANGING_ACTIONS: Final = frozenset({"CASCADE", "SET NULL"})
 
-    WHY first: a filter read after an earlier page or filter was deleted judges what the delete left, so a
-    membership in the table deleted from (a row whose parent is named) loses the rows whose parent went first.
-    Read whole beforehand, each filter judges the rows as they were when the delete began; the keys are held
-    meanwhile, and only the keys.
+
+def _deletes_reach(start: str, table: str, schema_of: Callable[[str], TableSchema | None]) -> bool:
+    """whether deleting rows of ``table`` can delete rows of ``start``: it is ``table``, or a foreign key it declares
+    ``ON DELETE CASCADE`` references a table such a delete reaches.
+
+    :param start: the table asked about
+    :ptype start: str
+    :param table: the table deleted from
+    :ptype table: str
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :return: whether its rows can go with the delete
+    :rtype: bool
+    """
+    seen: set[str] = set()
+    waiting = [start]
+    while waiting:
+        name = waiting.pop()
+        if name == table:
+            return True
+        if name in seen:
+            continue
+        seen.add(name)
+        schema = schema_of(name)
+        if schema is not None:
+            waiting.extend(fk.ref_table for fk in schema.foreign_keys if fk.on_delete == "CASCADE")
+    return False
+
+
+def _judged_by_the_delete(where: RowFilter, table: str, schema_of: Callable[[str], TableSchema | None]) -> bool:
+    """whether a delete from ``table`` can change which rows ``where`` names while it runs: a membership in
+    ``table`` itself, or in a table whose declared foreign keys delete or null its rows when a row the delete reaches
+    goes (``ON DELETE CASCADE`` / ``SET NULL``). Every other condition reads the row's own columns, or a table the
+    delete leaves as it was.
+
+    :param where: the filter
+    :ptype where: RowFilter
+    :param table: the table deleted from
+    :ptype table: str
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :return: whether the filter must be read before any row is deleted
+    :rtype: bool
+    """
+    for membership in where.within:
+        if membership.table == table:
+            return True
+        other = schema_of(membership.table)
+        if other is not None and any(
+            fk.on_delete in _CHANGING_ACTIONS and _deletes_reach(fk.ref_table, table, schema_of)
+            for fk in other.foreign_keys
+        ):
+            return True
+    return False
+
+
+async def delete_named(
+    store: Any,
+    table: str,
+    key: Sequence[str],
+    filters: Sequence[RowFilter],
+    conn: Any,
+    *,
+    page: int,
+    schema_of: Callable[[str], TableSchema | None],
+    delete_keys: Callable[[list[tuple[Any, ...]]], Awaitable[int]],
+) -> int:
+    """delete the rows ``filters`` name from ``table`` on ``conn``, a page of keys a ``delete_keys`` call; the rows
+    deleted.
+
+    WHY two ways: a filter the delete can change (:func:`_judged_by_the_delete`: a row whose parent in the same table
+    is named) read after an earlier page or filter went judges what the delete left, and loses the rows whose parent
+    went first. So the key of every row such a filter names is read before any row is deleted, each filter judging
+    the rows as they were when the delete began, and held, only the keys, until they are deleted. Every other filter
+    names the same rows however much was deleted before it, so it is read and deleted a page at a time, holding one
+    page of keys, however many rows it names.
 
     :param store: the store, whose ``fetch_where`` reads each filter a page a statement
     :ptype store: Any
@@ -700,15 +770,34 @@ async def keys_named(
     :ptype filters: Sequence[RowFilter]
     :param conn: the connection whose transaction holds the delete
     :ptype conn: Any
-    :return: each named row's key values in ``key``'s order, in the order first read
-    :rtype: list[tuple[Any, ...]]
+    :param page: the most keys one ``delete_keys`` call is given, and one read of a filter answers
+    :ptype page: int
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param delete_keys: deletes the rows of the keys given (each key's values in ``key``'s order) on ``conn``; the
+        rows deleted
+    :ptype delete_keys: Callable[[list[tuple[Any, ...]]], Awaitable[int]]
+    :return: the rows deleted
+    :rtype: int
     """
     columns = list(key)
-    named: dict[tuple[Any, ...], None] = {}
-    for one in filters:
+    judged = [_judged_by_the_delete(one, table, schema_of) for one in filters]
+    held: dict[tuple[Any, ...], None] = {}
+    for one in (one for one, first in zip(filters, judged, strict=True) if first):
         for row in await store.fetch_where(table, one, columns=columns, conn=conn):
-            named.setdefault(tuple(row[column] for column in columns), None)
-    return list(named)
+            held.setdefault(tuple(row[column] for column in columns), None)
+    named = list(held)
+    deleted = 0
+    for start in range(0, len(named), page):
+        deleted += await delete_keys(named[start : start + page])
+    for one in (one for one, first in zip(filters, judged, strict=True) if not first):
+        while True:
+            rows = await store.fetch_where(table, one, columns=columns, limit=page, conn=conn)
+            if rows:
+                deleted += await delete_keys([tuple(row[column] for column in columns) for row in rows])
+            if len(rows) < page:
+                break
+    return deleted
 
 
 #: the distances a nearest-vector read orders by

@@ -77,6 +77,17 @@ async def test_a_batch_refused_part_way_is_sent_once(sqlstate: str) -> None:
     assert isinstance(raised.value.__cause__, asyncpg.PostgresError)
 
 
+async def test_a_batch_of_one_statement_run_without_a_transaction_is_run_again() -> None:
+    """Flips if a one-statement batch, refused, is reported as possibly part-committed: the refused statement was the
+    whole batch, so nothing landed and it may be sent again."""
+    proxy = scripted_proxy(_refused(sqlstate="40001"), {"success": True, "results": ["UPDATE 1"]})
+
+    async def unit() -> list[Any]:
+        return await proxy.execute_batch(_BATCH[:1], transaction=False)
+
+    assert await retry_serialization_conflicts(unit, attempts=2, first_wait=0) == ["UPDATE 1"]
+
+
 async def test_a_batch_in_one_transaction_is_run_again() -> None:
     """Flips if a refused batch in one transaction, none of which landed, is reported as one that may have."""
     proxy = scripted_proxy(_refused(sqlstate="40001"), {"success": True, "results": ["UPDATE 1", "UPDATE 1"]})

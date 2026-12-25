@@ -42,7 +42,9 @@ as is a calendar date (its ISO text, which sorts as the date); a boolean as ``0`
 and bytes as themselves. Reads answer the Python types the Postgres store answers. A ``NUMERIC`` column is declared
 with the store's decimal collation (:func:`_decimal_order`), so every comparison and order of it -- a filter, a
 newest-first read, ``min``/``max``, its key and unique indexes -- is by its exact value, as on Postgres; a stored
-table whose ``NUMERIC`` column lacks it (one created before it) is refused as a change to migrate.
+table whose ``NUMERIC`` column lacks it (one created before it) is refused as a change to migrate. The file needs
+the collation to compare those columns: other code that opens it registers it first
+(:func:`register_decimal_collation`).
 
 **Errors.** A statement the file's constraints refuse raises the ``asyncpg`` exception Postgres raises for it
 (``asyncpg.UniqueViolationError`` for a key already held, ``NotNullViolationError`` ...), so a caller's
@@ -87,7 +89,13 @@ from typing import TYPE_CHECKING, Any, Final, TypeVar
 import asyncpg
 
 from threetears.core.backends import schema_sql
-from threetears.core.backends.row_filter import PostgresSpelling, RowFilter, filters_to_delete, keys_named, read_where
+from threetears.core.backends.row_filter import (
+    PostgresSpelling,
+    RowFilter,
+    delete_named,
+    filters_to_delete,
+    read_where,
+)
 from threetears.core.backends.schema_sql import json_default
 from threetears.core.cache.base import stored_instant
 from threetears.core.declared import whole_read
@@ -214,6 +222,16 @@ def _decimal_order(left: str, right: str) -> int:
     would make two distinct values of more than 15 digits equal. A ``NaN`` is above every number and equals itself,
     as in Postgres.
 
+    THE COST: the file needs this function to compare those columns. A connection that has not registered it
+    (:func:`register_decimal_collation`) -- another program, the ``sqlite3`` shell, a migration script -- reads the
+    rows, but SQLite refuses (``no such collation sequence``) any statement that compares, orders or indexes such a
+    column: a ``WHERE`` or ``ORDER BY`` over it, an ``INSERT`` into a table whose key or unique index holds it,
+    ``PRAGMA integrity_check``. Taken over an order-preserving text encoding, which would need none: one that keeps
+    the written text keeps ``'1.5'`` and ``'1.50'`` apart, so a key or unique index would hold one number twice; one
+    that writes every value at the column's scale has no form for a ``NUMERIC`` declared without one, and its
+    sortable form (a sign, a length, complemented digits for a negative) is not the number a person reads in the
+    file. Either would also change the file's format.
+
     :param left: one value's text
     :ptype left: str
     :param right: the other's
@@ -229,6 +247,29 @@ def _decimal_order(left: str, right: str) -> int:
     if first.is_nan() or second.is_nan():
         return int(first.is_nan()) - int(second.is_nan())
     return (first > second) - (first < second)
+
+
+def register_decimal_collation(conn: sqlite3.Connection) -> None:
+    """register the store's decimal collation (``tt3_decimal``, :func:`_decimal_order`) on ``conn``.
+
+    The store calls it on each connection it opens. Call it on a connection your own code opens to a store's file --
+    a script that inspects or migrates the file, with the application stopped -- before any statement that
+    compares, orders or indexes a ``NUMERIC`` column, which SQLite refuses without it.
+
+    :param conn: a connection to the file
+    :ptype conn: sqlite3.Connection
+    :return: nothing
+    :rtype: None
+    """
+    conn.create_collation(_DECIMAL_COLLATION, _decimal_order)
+
+
+#: what a refusal asks of the operator who migrates the file, and the one step a migration cannot skip
+_MIGRATE: Final = (
+    "Migrate the file with the application stopped, on a sqlite3 connection that first calls "
+    "threetears.core.backends.sqlite_file.register_decimal_collation(conn) (SQLite refuses a statement that compares "
+    f"or indexes a NUMERIC column without the {_DECIMAL_COLLATION} collation), or move the file aside to start empty"
+)
 
 
 sqlite3.register_converter("tt3_uuid", lambda raw: uuid.UUID(raw.decode()))
@@ -773,7 +814,7 @@ class SqliteL3Backend:
         conn.execute("PRAGMA busy_timeout=5000")
         conn.execute("PRAGMA synchronous=FULL")
         # every connection: a statement over a NUMERIC column fails on one that does not know its collation
-        conn.create_collation(_DECIMAL_COLLATION, _decimal_order)
+        register_decimal_collation(conn)
         return conn
 
     def _check_format(self, conn: sqlite3.Connection) -> None:
@@ -786,7 +827,7 @@ class SqliteL3Backend:
             return
         raise SqliteStoreFormatError(
             f"the SQLite store {self._path} was written under format {found}; this code reads format "
-            f"{_SQLITE_STORE_FORMAT}. Migrate the file, or move it aside to start empty",
+            f"{_SQLITE_STORE_FORMAT}. {_MIGRATE}",
         )
 
     # ── running statements ─────────────────────────────────────────────────────────────────────────────────────────
@@ -1043,7 +1084,7 @@ class SqliteL3Backend:
                 f"columns it holds and the schema does not: {dropped}; columns whose type changed (or NUMERIC columns "
                 f"stored without the {_DECIMAL_COLLATION} collation, compared as text): {changed}; "
                 f"new columns that are neither nullable nor defaulted to a constant (SQLite adds no column defaulted to "
-                f"now()): {unaddable}. Migrate the file",
+                f"now()): {unaddable}. {_MIGRATE}",
             )
         for column in added:
             log.info(
@@ -1199,9 +1240,10 @@ class SqliteL3Backend:
         """delete every row of ``table`` that ``where`` names; the rows deleted
         (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
 
-        The keys of every row the filters name are read first, so each filter judges the rows as they were before
-        the delete began; then those rows are deleted by key, a page at a time. All of it runs in one transaction:
-        the caller's, or one of the store's own.
+        Each filter judges the rows as they were before the delete began: the keys of every row a filter the delete
+        can change names (a membership in the table itself) are read first, and the other filters are read a page of
+        keys at a time; the rows are deleted by key, a page at a time. All of it runs in one transaction: the
+        caller's, or one of the store's own.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -1223,8 +1265,8 @@ class SqliteL3Backend:
             return await self._delete_named(table, schema, filters, own)
 
     async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
-        """delete the rows ``filters`` name on ``conn``: every named row's key read first
-        (:func:`~threetears.core.backends.row_filter.keys_named`), then those rows deleted by key, a page at a time.
+        """delete the rows ``filters`` name on ``conn`` by key, a page at a time
+        (:func:`~threetears.core.backends.row_filter.delete_named`).
 
         :param table: the table
         :ptype table: str
@@ -1239,15 +1281,24 @@ class SqliteL3Backend:
         """
         key = [schema.column(name) for name in schema.pk_columns]
         sql = schema_sql.build_delete_sql(schema)
-        named = await keys_named(self, table, schema.pk_columns, filters, conn)
-        deleted = 0
-        for start in range(0, len(named), _SCAN_PAGE_ROWS):
+
+        async def delete_keys(named: list[tuple[Any, ...]]) -> int:
             keys = [
                 [schema_sql.normalize_write_value(column, value) for column, value in zip(key, held, strict=True)]
-                for held in named[start : start + _SCAN_PAGE_ROWS]
+                for held in named
             ]
-            deleted += await self._write(_delete_each(sql, keys), conn)
-        return deleted
+            return await self._write(_delete_each(sql, keys), conn)
+
+        return await delete_named(
+            self,
+            table,
+            schema.pk_columns,
+            filters,
+            conn,
+            page=_SCAN_PAGE_ROWS,
+            schema_of=self._schemas.get,
+            delete_keys=delete_keys,
+        )
 
     async def truncate(self, table: str, *, reason: str | None = None) -> None:
         """remove every row of ``table``; an empty table is not an error.

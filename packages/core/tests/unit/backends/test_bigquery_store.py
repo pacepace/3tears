@@ -763,6 +763,14 @@ class TestRawStatements:
             )
         assert len(client.sent) == 2
 
+    async def test_a_batch_without_a_transaction_of_one_refused_statement_keeps_bigquery_s_error(self) -> None:
+        """Flips if a one-statement batch, refused, is reported as possibly part-committed: nothing of it landed, so
+        the error that asks for it to be run again is the true one."""
+        client = _Client(lambda sent: _Job(refusal=_abort()) if sent.sql.startswith("SELECT") else None)
+        with pytest.raises(asyncpg.SerializationError):
+            await _store(client).execute_batch([{"query": "SELECT id FROM things"}], transaction=False)
+        assert len(client.sent) == 1
+
     async def test_truncate_empties_the_table(self, ensured: list[str]) -> None:
         client = _Client()
         await _store(client).truncate("things")

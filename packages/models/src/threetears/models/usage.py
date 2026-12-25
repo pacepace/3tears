@@ -64,16 +64,8 @@ def _rates_of(model_id: str | None) -> TokenRates | None:
     :return: its rates, ``None`` without both an input and an output price
     :rtype: TokenRates | None
     """
-    capabilities = get_capabilities(model_id) if model_id is not None else None
-    if capabilities is None or capabilities.cost_per_input_token is None or capabilities.cost_per_output_token is None:
-        return None
-    return TokenRates(
-        cost_per_input_token=capabilities.cost_per_input_token,
-        cost_per_output_token=capabilities.cost_per_output_token,
-        cost_per_cache_read_token=capabilities.cost_per_cache_read_token,
-        cost_per_cache_write_token=capabilities.cost_per_cache_write_token,
-        cost_per_request=capabilities.cost_per_request,
-    )
+    rates = TokenRates.of(get_capabilities(model_id) if model_id is not None else None)
+    return rates if rates.prices_a_call else None
 
 
 def _combine(current: TokenSource | None, new: TokenSource) -> TokenSource:
@@ -110,7 +102,8 @@ class UsageAccumulator(BaseCallbackHandler):
     of its own. The model is the catalogue id ``create_chat_model`` stamps on the call, else the chat
     model's own model name. ``cost_usd`` is then ``None`` once any call's model has no input and output
     price, since a total missing a call would read as the whole cost. Built with any price, every call is
-    priced at the prices given, as before.
+    priced at the prices given, as before; given prices that lack an input or an output price (only
+    ``cost_per_request``, say), it prices no call, and logs a WARNING saying so when it is built.
 
     :param cost_per_input_token: USD per input token, to total ``cost_usd``
     :ptype cost_per_input_token: Decimal | None
@@ -144,16 +137,6 @@ class UsageAccumulator(BaseCallbackHandler):
         cost_per_request: Decimal | None = None,
     ) -> None:
         super().__init__()
-        given = (
-            cost_per_input_token,
-            cost_per_output_token,
-            cost_per_cache_read_token,
-            cost_per_cache_write_token,
-            cost_per_request,
-        )
-        # no price given at all: each call is priced at its own model's prices
-        self._by_model = all(rate is None for rate in given)
-        self._unpriced_calls = 0
         self._rates = TokenRates(
             cost_per_input_token=cost_per_input_token,
             cost_per_output_token=cost_per_output_token,
@@ -161,6 +144,18 @@ class UsageAccumulator(BaseCallbackHandler):
             cost_per_cache_write_token=cost_per_cache_write_token,
             cost_per_request=cost_per_request,
         )
+        given = {name: price for name, price in self._rates.as_arguments().items() if price is not None}
+        # no price given at all: each call is priced at its own model's prices
+        self._by_model = not given
+        self._unpriced_calls = 0
+        if given and not self._rates.prices_a_call:
+            # a price given switches off pricing by model, and without both an input and an output price it prices
+            # nothing: said once, here, since every call after would report no cost with no word of why
+            _logger.warning(
+                "UsageAccumulator was given prices without both an input and an output price, so it prices no "
+                "call and cost_usd stays None; give both, or no price at all to price each call at its model's",
+                extra={"extra_data": {"prices_given": sorted(given)}},
+            )
         self._cost = Decimal(0)
         self.input_tokens = 0
         self.output_tokens = 0
@@ -194,20 +189,9 @@ class UsageAccumulator(BaseCallbackHandler):
         """
         if self._by_model:
             return None if self._unpriced_calls else self._cost
-        if not self._priced(self._rates):
+        if not self._rates.prices_a_call:
             return None
         return self._cost
-
-    @staticmethod
-    def _priced(rates: TokenRates) -> bool:
-        """whether rates can price a call: both an input and an output price are set.
-
-        :param rates: the rates
-        :ptype rates: TokenRates
-        :return: whether they price a call
-        :rtype: bool
-        """
-        return rates.cost_per_input_token is not None and rates.cost_per_output_token is not None
 
     def on_chat_model_start(
         self, serialized: dict[str, Any], messages: list[list[Any]], *, run_id: UUID, **kwargs: Any
@@ -273,7 +257,7 @@ class UsageAccumulator(BaseCallbackHandler):
                     "A call's model has no price, so the run's cost is unknown",
                     extra={"extra_data": {"model_id": model_id}},
                 )
-        if rates is not None and self._priced(rates):
+        if rates is not None and rates.prices_a_call:
             self._cost += cost_of_usage(
                 rates,
                 input_tokens=extracted.input_tokens,

@@ -226,9 +226,10 @@ class L3Backend(Protocol):
     ) -> list[Any]:
         """Run a batch of ``{operation, query, params}`` dicts, atomically when ``transaction``.
 
-        Without a transaction each statement commits as it runs, so a batch refused part way raises
-        :class:`~threetears.core.exceptions.DataLayerUnavailableError` for a conflict or a deadlock, never
-        ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``: those say nothing landed, run it again.
+        Without a transaction each statement commits as it runs, so a batch of more than one statement refused part
+        way raises :class:`~threetears.core.exceptions.DataLayerUnavailableError` for a conflict or a deadlock, never
+        ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``: those say nothing landed, run it again. A
+        batch of one statement raises the database's own error, since nothing of it landed.
         """
         ...
 
@@ -1301,9 +1302,10 @@ class FilterDeletingStore(Protocol):
 
     For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
     The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose
-    tables hold a key index reads the keys of every row the filters name first, a page a statement, then deletes
-    those rows by key, a page a statement, so no statement of it reads or writes a whole table and every filter
-    judges the rows as they were before the delete began.
+    tables hold a key index reads a page of the named rows' keys a statement and deletes those rows by key, a page a
+    statement, so no statement of it reads or writes a whole table; the keys of every row a filter the delete can
+    change names (a membership in the table itself, or in one its declared foreign keys cascade into) are read
+    before any row goes, so every filter judges the rows as they were before the delete began.
     """
 
     async def delete_where(
@@ -1316,8 +1318,9 @@ class FilterDeletingStore(Protocol):
         """Delete every row of ``table`` that ``where`` names; return how many went.
 
         Given several filters, a row any of them names goes, and is counted once. Every filter judges the rows as
-        they were before the delete began: a membership in the table deleted from (a row whose parent is named)
-        reads its rows before any of them goes. The delete is whole: on the
+        they were before the delete began: a membership in the table deleted from (a row whose parent is named), or
+        in a table the delete changes through a declared ``ON DELETE CASCADE`` or ``SET NULL``, reads its rows before
+        any of them goes. The delete is whole: on the
         caller's transaction when ``conn`` is given, else in one of the store's own, so every filter's rows go or
         none does. A filter holding no condition is refused, never read as the whole table: that is
         :meth:`TruncatingStore.truncate`.

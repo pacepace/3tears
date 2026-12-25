@@ -1066,9 +1066,21 @@ async def test_a_push_that_fails_trims_nothing_and_the_next_one_does(
     assert held(log) == [2]
 
 
-async def test_a_stale_trailer_trims_nothing(make_repo: Any, git_cli: Any, origin: Path) -> None:
+def _trims_skipped(caplog: pytest.LogCaptureFixture) -> list[str]:
+    """why each push origin took trimmed nothing, as the tail said it at DEBUG."""
+    return [
+        record.__dict__["extra_data"]["why"]
+        for record in caplog.records
+        if record.levelno == logging.DEBUG and "git_store.tail.trim_skipped" in record.getMessage()
+    ]
+
+
+async def test_a_stale_trailer_trims_nothing(
+    make_repo: Any, git_cli: Any, origin: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Flips if a push trims to the number a stale trailer names: that trailer was written with a log since made
-    again, so op 1 of this log is a saved edit no commit has, and trimming to 2 would lose it."""
+    again, so op 1 of this log is a saved edit no commit has, and trimming to 2 would lose it; or if the skip says
+    nothing, so a folder whose trailer stays stale grows its log unseen."""
     repo = await seeded(make_repo, git_cli, remote_url=str(origin), push="never")
     old = tail(MemoryLog())
     await repo.add_tail(old)
@@ -1084,13 +1096,17 @@ async def test_a_stale_trailer_trims_nothing(make_repo: Any, git_cli: Any, origi
         await again.save(repo, payload=op("stories/one/scene.md", add=f"new{n}"), op_id=f"new{n}")
     assert await again.committed_through(repo) == 0
 
-    assert await repo.push()
+    with caplog.at_level(logging.DEBUG, logger="threetears.core.backends.git.tail"):
+        assert await repo.push()
     assert held(fresh) == [1, 2, 3] and fresh.trims == []
+    assert _trims_skipped(caplog) == ["the newest trailer, at 2, is stale: another op holds that number"]
 
 
-async def test_a_folder_with_no_trailer_trims_nothing(make_repo: Any, git_cli: Any, origin: Path) -> None:
+async def test_a_folder_with_no_trailer_trims_nothing(
+    make_repo: Any, git_cli: Any, origin: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """Flips if a push of a commit under the folder that carries no trailer (a hand commit) trims the log: nothing
-    of it is in git."""
+    of it is in git; or if the skip says nothing."""
     repo = await seeded(make_repo, git_cli, remote_url=str(origin), push="never")  # the hand commit: no trailer
     log = TrimmingLog()
     one = tail(log)
@@ -1098,8 +1114,26 @@ async def test_a_folder_with_no_trailer_trims_nothing(make_repo: Any, git_cli: A
     for n in range(2):
         await one.save(repo, payload=op("stories/one/scene.md", add=f"a{n}"), op_id=f"a{n}")
 
-    assert await repo.push()
+    with caplog.at_level(logging.DEBUG, logger="threetears.core.backends.git.tail"):
+        assert await repo.push()
     assert held(log) == [1, 2] and log.trims == []
+    assert _trims_skipped(caplog) == ["no commit under the folder carries a trailer"]
+
+
+async def test_a_log_that_cannot_trim_keeps_every_op_and_says_so(
+    make_repo: Any, git_cli: Any, origin: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a push over a log with no trim(keep_from=) passes in silence: its folder's log grows for ever."""
+    repo = await seeded(make_repo, git_cli, remote_url=str(origin), push="never")
+    log = MemoryLog()
+    one = tail(log)
+    await repo.add_tail(one)
+    await one.save(repo, payload=op("stories/one/scene.md", add="a"), op_id="a")
+    await repo.commit_intent("stories/one", "edit")
+
+    with caplog.at_level(logging.DEBUG, logger="threetears.core.backends.git.tail"):
+        assert await repo.push()
+    assert _trims_skipped(caplog) == ["the op-log has no trim(keep_from=), so it keeps every op"]
 
 
 async def test_a_trim_that_fails_is_logged_and_the_commit_and_push_stand(

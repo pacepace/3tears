@@ -60,6 +60,7 @@ from threetears.interfaces.keyed.point import (
 )
 from threetears.interfaces.keyed.rows import DeclaredScope
 from threetears.observe import get_logger
+from threetears.observe.metrics import counter
 
 __all__ = [
     "read_by",
@@ -76,6 +77,12 @@ _logger = get_logger(__name__)
 #: this high: YugabyteDB repeats the last rows of a vector index scan's page when a filter its storage cannot apply
 #: makes it read a second page (pacepace/3tears#1685), a few rows a read, so a read rarely asks more than once.
 _WIDENINGS = 6
+
+_WIDENED = counter(
+    "threetears_nearest_widenings_total",
+    description="ranked reads asked again for twice the rows, the store having answered a row twice, by table",
+    label_names=("table",),
+)
 
 #: the hidden column a joined ranked read counts its ranked rows under, before a repeated row is dropped
 _RANKED_COUNT = "_nearest_ranked"
@@ -480,7 +487,11 @@ async def _widened(read: Callable[[int], Awaitable[tuple[list[Any], int, int]]],
     ask = limit
     held = -1
     rows: list[Any] = []
-    for _ in range(_WIDENINGS + 1):
+    for widening in range(_WIDENINGS + 1):
+        if widening:
+            # each ask again is a costlier statement than the last: counted, so how often a store's repeats make a
+            # read widen is a rate to watch, not only the ERROR past the last
+            _WIDENED.labels(table=table).inc()
         rows, distinct, answered = await read(ask)
         if distinct >= limit or answered < ask or distinct <= held:
             return rows

@@ -72,7 +72,7 @@ from threetears.core.backends.bigquery.writes import (
 )
 from threetears.core.backends.row_filter import RowFilter, checked, nearest_checked, newest_checked, projected
 from threetears.core.declared import whole_read
-from threetears.core.utils._run_again import committing_in_parts
+from threetears.core.utils._run_again import committing_in_parts_if_several
 from threetears.observe import contained, get_logger
 
 if TYPE_CHECKING:
@@ -1145,10 +1145,10 @@ class BigQueryL3Backend:
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
         """run ``{query, params}`` dicts, in one transaction when ``transaction``; their command tags. Without one each
-        commits as it runs, and the batch never raises an error that asks for it to be run again
-        (:func:`committing_in_parts`)"""
+        commits as it runs, and a batch of more than one statement never raises an error that asks for it to be run
+        again (:func:`committing_in_parts`); a batch of one keeps BigQuery's own error, since nothing of it landed"""
         if not transaction:
-            with committing_in_parts("a batch run statement by statement"):
+            with committing_in_parts_if_several("a batch run statement by statement", len(queries)):
                 return [await self.execute(q["query"], *q.get("params", [])) for q in queries]
         async with self.transaction() as conn:
             return [await conn.execute(q["query"], *q.get("params", [])) for q in queries]

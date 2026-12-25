@@ -144,11 +144,14 @@ it touches before the fix:
 - `delete_where` (`SqlL3Backend`, `SqliteL3Backend`, `FilterDeletingStore`) ran its filters one after another a page
   at a time, so a `within` membership in the table deleted from judged what earlier pages had left: deleting
   parents and their children (`[equals kind x, within parent_id in kind x]`) deleted the parents and left every
-  child. The keys of every named row are now read first (new `threetears.core.backends.row_filter.keys_named`),
-  then those rows deleted by key a page a statement, so every filter judges the rows as they were before the delete
-  began. On BigQuery one statement already did; a delete whose filters spill past one job's parameters and name rows
-  by a membership in the table itself in a later job is now refused with a `ValueError` saying to give such filters
-  first (`BigQueryL3Backend.delete_where`).
+  child. A filter the delete can change, one with a `within` membership in the table deleted from or in a table
+  whose declared foreign keys delete or null its rows when a row the delete reaches goes (`ON DELETE CASCADE` /
+  `SET NULL`), now has the key of every row it names read before any row goes; every other filter names the same rows
+  however much went before it, so it is still read and deleted a page of keys at a time, holding one page (new
+  `threetears.core.backends.row_filter.delete_named`, which both stores call). Every filter judges the rows as they
+  were before the delete began. On BigQuery one statement already did; a delete whose filters spill past one job's
+  parameters and name rows by a membership in the table itself in a later job is now refused with a `ValueError`
+  saying to give such filters first (`BigQueryL3Backend.delete_where`).
 - `fetch_where` and `scan` lost every row past one holding a null in a column of the index they paged by:
   `TableSchema.keyset_order` now never pages on an index whose columns after the filters' lead hold a nullable
   column (a key column, or one declared not nullable, only).
@@ -158,7 +161,16 @@ it touches before the fix:
 - On SQLite a `NUMERIC` compared and ordered as its text: `newest_by` put `9.00` above `100.00`, `equals 9` missed
   `9.00`, and `min`/`max`, a decimal key and a unique index went by text. Every `NUMERIC` column the
   `SqliteL3Backend` creates is now declared with an exact decimal collation (`Decimal`, never a float), so every
-  comparison, order, aggregate and index of it is by value, as on Postgres; `1.5` and `1.50` are one key.
+  comparison, order, aggregate and index of it is by value, as on Postgres; `1.5` and `1.50` are one key. The file
+  then needs the collation to compare those columns: a connection the store did not open (a script that inspects or
+  migrates the file, another program, the `sqlite3` shell) reads the rows but is refused any statement that compares,
+  orders or indexes such a column (`no such collation sequence`). New:
+  `threetears.core.backends.sqlite_file.register_decimal_collation(conn)` registers it on a `sqlite3` connection, the
+  store's own included, and `SqliteStoreFormatError`'s "Migrate the file" now names it.
+  `docs/adoption/core-sqlite.md` says what needs the collation and how a script migrates a table made before it. Kept
+  over an order-preserving text encoding, which needs no collation: one that keeps the written text holds `1.5` and
+  `1.50` as two keys, one written at the column's scale has no form for a `NUMERIC` declared without one, and either
+  would change the file's format again.
 - `fetch_where` with a `limit` and no `newest_by` answered the first rows of whichever index the equality filters led
   on Postgres and SQLite, and of the key on BigQuery. A limited read is now paged by the primary key on every store,
   so a limit names the same rows on each (`FilteredReadingStore.fetch_where`).
@@ -177,7 +189,8 @@ it touches before the fix:
 **Consumers:** a SQLite store file holding a table with a `NUMERIC` column, created before this release, is refused
 when the collection is built (`SqliteStoreFormatError`, naming the column): that column compares as text and SQLite
 cannot change a column's collation in place, so the table is rebuilt (create it anew under the declared schema and
-copy its rows) or the file moved aside. A date or string-list column declaring another default now raises
+copy its rows, on a connection that has called `register_decimal_collation`: `docs/adoption/core-sqlite.md`,
+"Migrating a file") or the file moved aside. A date or string-list column declaring another default now raises
 `ValueError` at import. A caller that relied on `fetch_where(limit=...)` following an index's order gets key order.
 
 ### langgraph: a written tool call's corrective round is marked, and `without_corrections` leaves it out
@@ -197,7 +210,12 @@ render `without_corrections(messages)` and keep the corrective rounds.
 `get_capabilities` holds for the call's model, a registered capability override included, where it reported no cost.
 `create_chat_model` stamps the catalogue id it was given on every call's run metadata (`threetears_model_id`) so the
 accumulator finds it; a model built elsewhere is found by langchain's `ls_model_name`. One call whose model has no
-input and output price makes `cost_usd` `None`. Built with any price, it prices every call at those prices, as before.
+input and output price makes `cost_usd` `None`. Built with any price, it prices every call at those prices, as before;
+built with prices that lack an input or an output price (only `cost_per_request`, say), it prices no call and now logs
+a WARNING saying so when it is built, where it switched off pricing by model in silence. A model's prices are read
+out of its capabilities in one place, new `TokenRates.of(capabilities)` (with `TokenRates.prices_a_call` and
+`TokenRates.as_arguments()`), by the accumulator and by `create_chat_model`'s tracker callback alike, so a price added
+to `TokenRates` reaches both.
 
 **Consumers:** a host that builds the accumulator before it resolves the model gets `cost_usd` with no rates of its
 own, once the model's prices are registered (as capabilities or an override).
@@ -206,7 +224,8 @@ own, once the model's prices are registered (as capabilities or an override).
 
 **New:** `threetears.observe.render_metrics()` returns `(content_type, body)`, prometheus' text exposition of the
 default registry, where `counter`, `histogram`, `gauge` and `metered` register. It is the shape `HealthServer`'s
-`metrics_provider` takes. Without prometheus_client it returns an empty plain-text body. An `InflightRequestsGauge`
+`metrics_provider` takes. Without prometheus_client it returns an empty plain-text body and logs one WARNING, at its
+first render, naming the extra to install (`3tears-observe[prometheus]`). An `InflightRequestsGauge`
 keeps a registry of its own, which its `render` serves, as before.
 
 **Consumers:** a host that imported prometheus_client only to serve `/metrics` can serve `render_metrics()` instead.
@@ -245,7 +264,9 @@ such filter, none before the rows were updated (the repeated rows were not the u
 keeps the nearest copy of a row, told by the table's declared primary key (its columns pinned to one value left out,
 any other key column read and dropped after), and asks again for twice the rows while it is short of `limit` and the
 store may hold more: until it has `limit` distinct rows, a page comes back shorter than asked, or twice the rows bring
-no new one. Six doublings at most; past them it answers the distinct rows it holds and logs an ERROR. A read joined in
+no new one. Six doublings at most; past them it answers the distinct rows it holds and logs an ERROR. Each ask again
+is counted in `threetears_nearest_widenings_total{table}`, so how often a store's repeats make a read send a costlier
+statement is a rate to watch, not only the ERROR past the last. A read joined in
 one statement keeps each ranked row once inside the statement (`DISTINCT ON` the key, the ranked rows counted before
 it) and limits the joined rows apart from the ranked read. A relation with no declared key is read once, as before.
 PostgreSQL answered no repeat and answers the same rows. With `records=True`, a read that had to add a key column
@@ -346,8 +367,10 @@ origin takes, `GitRepo` tells every pending tail whose folder the push carried a
 folder names, keeping that op, through the new `OpLog.trim(keep_from=N)` (a JetStream purge up to, not including,
 `N`: `first_seq` becomes `N`, `last_seq` and the numbering stay). Nothing is trimmed for a push that failed, for a
 folder whose newest trailer is stale, at 0 or absent, or before origin has the commit, so a process taking the
-repository over from origin still reads back the op its trailer names. A trim that fails is logged at WARNING
-(`git_store.tail.trim_failed`, naming the folder) and the commit and the push stand; the next push trims again.
+repository over from origin still reads back the op its trailer names. A push that trims nothing of a folder's log
+says why at DEBUG (`git_store.tail.trim_skipped`: no trailer, one at 0, a stale one and why it is stale, or a log
+with no `trim`), so a folder whose trailer stays stale, its log growing, can be found. A trim that fails is logged at
+WARNING (`git_store.tail.trim_failed`, naming the folder) and the commit and the push stand; the next push trims again.
 `OpLogTail` trims only a log with a `trim(keep_from=)` method, so an `OpLogLike` without one keeps every op, as
 before.
 
@@ -419,8 +442,9 @@ committed before the refusal stays, and running the call again could write it tw
 
 - a load from files (`load_files`, a collection's or a store's), whichever step was refused, the delete of the prefixes
   it replaces included: on a direct pool it raised the asyncpg error;
-- a batch run statement by statement (`execute_batch(..., transaction=False)`): on a direct pool and on BigQuery it
-  raised the asyncpg error;
+- a batch of more than one statement run statement by statement (`execute_batch(..., transaction=False)`, on
+  `SqlL3Backend`, `BigQueryL3Backend` and `NatsProxyL3Backend`): on a direct pool and on BigQuery it raised the
+  asyncpg error. A batch of one statement still does, on each, since nothing of it landed;
 - `SqlL3Backend`'s `upsert_many`, `delete_many`, `delete_many_returning` and a stamped table's `mark_gone`, given no
   connection and sent as more than one statement: on a direct pool they raised the asyncpg error. Sent as one statement,
   or on a transaction, they still do, since nothing landed.
