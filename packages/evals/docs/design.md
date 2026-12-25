@@ -545,9 +545,9 @@ and guardrails do. The first takes up two choices this page once rejected:
 - **The paired sign-flip** was rejected because it tests whether two versions behave alike, not whether the mean moved: one
   rare case that loses everything can hide among many small wins. That is still so, and no claim about the mean reads it.
   But "the versions differ by more than luck" is now the claim, and it finds a fall from 60% to 36% at 20 cases of 6 runs
-  in 93% of campaigns that decide on one comparison.
+  in 95% of campaigns that decide on one comparison.
 - **One family over every candidate** was rejected because each candidate's evidence weakens as others join. It does, from
-  93% to 78% at five comparisons. But a reader acts on the whole page, and candidates corrected apart leave it with no
+  95% to 80% at five comparisons. But a reader acts on the whole page, and candidates corrected apart leave it with no
   error rate of its own.
 
 **Rejected.** Counting only the comparisons finished so far: identical versions read after every arrival were then called

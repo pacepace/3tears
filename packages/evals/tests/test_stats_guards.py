@@ -11,8 +11,9 @@ bet (:func:`~threetears.evals.analysis.stats.bounded_separation_p`). Each has it
   exact chance that a single read of twelve pass/fail cases under the null separates.
 - **Pinned outputs.** Golden p values (the mixture staked toward the asked side, evenly, and the other way), e-values and
   intervals for fixed samples, read through the statistics functions and through ``Eval.run``'s primary.
-- **Small seeded runs.** The first shard of each restated claim, pinned at the counts the product gave for it when it
-  ran through ``Eval.run`` shard by shard; and the first comparisons of each luck claim, as the luck figure counts them.
+- **Small seeded runs.** The first draws of every design the certification counts a gap shown on, a campaign's or a quick
+  comparison's, and of each luck claim; and the first newcomers of a quick comparison, restated, pinned at the counts the
+  product gave for them when they ran through ``Eval.run``.
 """
 
 from __future__ import annotations
@@ -27,6 +28,7 @@ import pytest
 
 from threetears.evals import Eval, grader
 from threetears.evals.analysis.report.luck_words import luck_band
+from threetears.evals.analysis.shown import called_at_most
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
     SIGNIFICANCE_ALPHA,
@@ -36,7 +38,7 @@ from threetears.evals.analysis.stats import (
     direction_bet,
 )
 
-from packages.evals.tests import luck_nulls
+from packages.evals.tests import luck_nulls, shown_nulls
 from packages.evals.tests.null_newcomers import (
     PLANNED_ADD,
     PLANNED_READS,
@@ -50,6 +52,7 @@ from packages.evals.tests.null_newcomers import (
     small_covers,
     small_once,
 )
+from packages.evals.tests.stats_certificate import COUNTED
 
 #: The range a pass rate, or a score of 0 to 1, is read on.
 RATE = (0.0, 1.0)
@@ -372,6 +375,78 @@ def test_the_first_shards_of_the_planned_onramp_claim_count_as_restated() -> Non
         assert all(len(each) == 2 and each[1].cases == 32 for each in reads if not each[0].decided), shard
         counts.append(sum(came_to(each).separated for each in reads))
     assert counts == [1, 1, 3, 0]
+
+
+# --- whether a gap is shown ------------------------------------------------------------------------------------------
+
+#: What the first draws of each design come to (``shown_nulls.count``), by how it is counted and its name.
+_FIRST_DRAWS: dict[tuple[str, str], dict[str, int]] = {
+    ("campaign", "alike.10x1"): {"n": 400, "called": 0, "found": 0},
+    ("campaign", "alike.20x6"): {"n": 100, "called": 0, "found": 0},
+    ("campaign", "alike.40x3"): {"n": 400, "called": 4, "found": 0},
+    ("campaign", "alike.mixed"): {"n": 200, "called": 3, "found": 0},
+    ("campaign", "alike.100x10"): {"n": 70, "called": 5, "found": 0},
+    ("campaign", "read.pass"): {"n": 10, "called": 0, "found": 0},
+    ("campaign", "read.score"): {"n": 40, "called": 0, "found": 0},
+    ("campaign", "read.cost"): {"n": 100, "called": 0, "found": 0},
+    ("campaign", "drop.1"): {"n": 400, "called": 385, "found": 385},
+    ("campaign", "drop.5"): {"n": 200, "called": 157, "found": 156},
+    ("campaign", "drop.9"): {"n": 100, "called": 69, "found": 69},
+    ("campaign", "added.20"): {"n": 100, "called": 2, "found": 0},
+    ("campaign", "added.60"): {"n": 30, "called": 3, "found": 0},
+    ("interval", "drop.5"): {"n": 20, "held": 20},
+    ("rare", "rare.six"): {"n": 400, "alone": 60, "among": 9},
+    ("rare", "rare.ten"): {"n": 400, "alone": 107, "among": 54},
+    ("drift", "drift.20.low"): {"n": 400, "called": 28},
+    ("drift", "drift.20.high"): {"n": 400, "called": 63},
+    ("drift", "drift.100.low"): {"n": 100, "called": 27},
+    ("drift", "drift.100.high"): {"n": 200, "called": 97},
+    ("picked", "picked"): {"n": 400, "called": 28},
+    ("foreseen", "foreseen"): {"n": 300, "brought3": 21, "brought4": 23, "brought6": 25, "brought10": 27},
+    ("lost", "lost.80.30x1"): {"n": 200, "any": 48, "last": 28, "campaign": 28},
+    ("lost", "lost.90.60x1"): {"n": 40, "any": 14, "last": 10, "campaign": 10},
+    ("lost", "lost.90.100x1"): {"n": 60, "any": 29, "last": 3, "campaign": 3},
+    ("lost", "lost.95.100x1"): {"n": 60, "any": 18, "last": 15, "campaign": 15},
+    ("lost", "lost.95.40x3"): {"n": 80, "any": 22, "last": 14, "campaign": 21},
+    ("margin", "margin"): {"n": 20, "inside": 0, "floor1": 0, "floor5": 3, "floor8": 4},
+    ("quick", "alike.once"): {"n": 60, "called": 1, "worse": 0, "strong": 3, "found": 0},
+    ("quick", "alike.three"): {"n": 100, "called": 4, "worse": 1, "strong": 7, "found": 1},
+    ("quick", "alike.six"): {"n": 200, "called": 6, "worse": 2, "strong": 14, "found": 2},
+    ("quick", "alike.of-three"): {"n": 200, "called": 6, "worse": 2, "strong": 7, "found": 0},
+    ("quick", "drop.6"): {"n": 400, "called": 296, "worse": 296, "strong": 325, "found": 296},
+    ("quick", "drop.3"): {"n": 400, "called": 148, "worse": 148, "strong": 196, "found": 148},
+    ("quick", "drop.1"): {"n": 400, "called": 60, "worse": 60, "strong": 94, "found": 60},
+    ("quick", "small.90"): {"n": 60, "called": 36, "worse": 35, "strong": 43, "found": 35},
+    ("quick", "small.60"): {"n": 60, "called": 14, "worse": 14, "strong": 19, "found": 14},
+    ("quick-interval", "interval.36"): {"n": 10, "missed": 2},
+    ("quick-interval", "interval.85"): {"n": 10, "missed": 1},
+    ("quick-interval", "interval.90"): {"n": 10, "missed": 0},
+    ("quick-interval", "interval.of-three"): {"n": 5, "missed": 0},
+    ("gate", "gate.2"): {"n": 1000, "once": 16, "every4": 51, "every1": 67},
+    ("gate", "gate.3"): {"n": 1000, "once": 6, "every4": 42, "every1": 54},
+    ("score-interval", "score-interval"): {"n": 5, "low": 0, "high": 0},
+}
+
+
+@pytest.mark.parametrize(("kind", "name"), _FIRST_DRAWS)
+def test_the_first_draws_of_each_design_count_as_pinned(kind: str, name: str) -> None:
+    """A change to what calls a gap, holds one back, bounds it or states its evidence moves one of these on the build that
+    makes it. Too few to hold a rate; the certification counts thousands of the same draws."""
+    pinned = _FIRST_DRAWS[kind, name]
+    assert shown_nulls.count(kind, name, range(pinned["n"])) == pinned
+
+
+def test_every_design_the_certification_counts_has_its_first_draws_pinned() -> None:
+    assert set(_FIRST_DRAWS) == {(one.kind, one.name) for one in COUNTED}
+
+
+def test_what_a_page_states_after_aspects_added_one_at_a_time_is_what_the_guide_says() -> None:
+    """ "7.1% after nine added one at a time and read once each, 9.0% after twenty" (``docs/open-problems.md``)."""
+    stated = {
+        added: called_at_most(math.fsum(1 / held for held in range(1, added + 1)), [(None, 1)] * added)
+        for added in (5, 9, 20)
+    }
+    assert {added: f"{most:.1%}" for added, most in stated.items()} == {5: "5.8%", 9: "7.1%", 20: "9.0%"}
 
 
 # --- the luck figure --------------------------------------------------------------------------------------------------

@@ -9,7 +9,8 @@ from the repository's root, when a statistical method changes or a claim is adde
 It runs every shard of every claim (``packages/evals/tests/stats_certificate.py``), restated or through the product, on
 the testament pool as one request of the ``simulation`` suite (``test_certified_simulations.py``), and reads each
 shard's counts back from the metrics it records under this run's key. Nothing runs here but the request. Then it prints
-every claim, its count, its Clopper-Pearson bounds and whether it holds, and exits 1 if any does not clear its target.
+every claim, its count, its Clopper-Pearson bounds and whether it holds, with the sentence of a guide that each failing one
+was there to hold, and exits 1 if any does not hold.
 
 It judges the claims only where every shard passed and gave its counts, and otherwise judges none and exits 2. A shard
 that errors or times out may pass on a second try; one that fails has broken a claim, and passing on a second try does
@@ -30,10 +31,13 @@ thread's stack at any time from the first line on, and ``py-spy dump --pid <pid>
     uv run python packages/evals/scripts/certify_stats.py --local
 
     # Count only some claims: name the jobs whose shards run (``Shard.job``), and the claims they count are judged.
-    # These are the claims counted through the product, after a change to the runner, the engine or the store that
-    # could drop, repeat or reorder cells:
+    # When a gap is shown, on a campaign and a quick comparison, and what that does not cover, in a few minutes:
+    uv run python packages/evals/scripts/certify_stats.py --jobs campaign,quick-bet,limit
+
+    # The runs that are interrupted and continued, after a change to the runner, the engine or the store that could
+    # drop, repeat or reorder cells:
     uv run python packages/evals/scripts/certify_stats.py \
-        --jobs engine-drained,engine-counted,equivalence,quick-watched,claim-loss,claim-read
+        --jobs engine-drained,engine-counted,equivalence,quick-watched
 """
 
 from __future__ import annotations
@@ -888,6 +892,8 @@ def main(
         )
         if not claim["holds"]:
             out.say(f"       {claim['says']} Seeds: {claim['seeds']}")
+            for said in claim["said"]:
+                out.say(f"       It holds {said}")
     out.say(f"{len(judged) - len(failing)} of {len(judged)} claims hold, counted in {time.monotonic() - started:.0f}s")
     return 1 if failing else 0
 

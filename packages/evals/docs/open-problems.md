@@ -160,21 +160,21 @@ differing by a ratio) it covers 88% to 93%.
 
 No issue filed yet. **A grader that raises on an answer it cannot read loses every trial that answer failed.** A trial the
 setup lost counts for neither version, so the version that answered badly looks better than it is. Read after every case,
-two versions that both pass 90% are then called apart in up to 42% of quick comparisons, where the page promises 5%.
+two versions that both pass 90% are then called apart in up to 43% of quick comparisons, where the page promises 5%.
 
 A gap waits where the lost trials could close it, and where one version lost clearly more of them than the other. A few
 trials do neither, and a quick comparison is read while they are still few: once more of them are lost the call is
-withdrawn, and by then it may have been acted on. Two versions that behave alike were simulated at 20 to 100 cases of 1 to
-6 runs, one of them losing part of the trials it fails, 4,000 quick comparisons and 1,500 campaigns a design. The share
-called apart, lowest and highest design:
+withdrawn, and by then it may have been acted on. Two versions that behave alike were simulated at 20 cases of 6 runs, 40
+of 3, 50 of 6 and 100 of 1, one of them losing part of the trials it fails, 4,000 quick comparisons and 1,500 campaigns a
+design. The share called apart, lowest and highest design:
 
 | Both pass | One loses, of the trials it fails | Quick, called at any read | Quick, at its last read | Campaign, read once |
 |---|---|---|---|---|
 | 40% | all | 0% to 6% | 0% | 0% |
 | 70% | all | 0% to 27% | 0% | 0% |
 | 80% | all | 3% to 35% | 0% | 0% |
-| 90% | all | 12% to 42% | 0% to 5% | 0% to 6% |
-| 95% | all | 8% to 26% | 0% to 20% | 0% to 25% |
+| 90% | all | 12% to 43% | 0% to 5% | 0% to 6% |
+| 95% | all | 8% to 27% | 0% to 22% | 0% to 23% |
 | 98% | all | 0% to 12% | 0% to 9% | 1% to 24% |
 | 80% | three quarters | 4% to 21% | 0% | 0% |
 | 90% | three quarters | 9% to 21% | 0% to 7% | 0% to 10% |
@@ -184,6 +184,9 @@ called apart, lowest and highest design:
 | 40% to 90% | 30% | 0% to 6% | 0% to 4% | 0% to 7% |
 | 40% to 95% | 10%, or none | 1% to 4% | 0% to 3% | 0% to 5% |
 
+**Another size can be worse.** Where one version loses every trial it fails and each case ran once, a campaign read once
+calls the two apart in 18% at 30 cases where both pass 80%, and in 22% at 60 cases where both pass 90%.
+
 The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
 column of the scoreboard before leaning on a gap of a few points.
 
@@ -192,11 +195,14 @@ column of the scoreboard before leaning on a gap of a few points.
 "Shown better" says the gap is more than luck on the cases tested. Two things can still make it wrong, and more cases cure
 neither:
 
-- **A kind of case too rare to be in the set.** Where one version collapses on such a kind, "better" is false in up to 18%
-  of simulated comparisons read alone, and 7% in a campaign decided on nine. Twenty cases may hold none of a kind rarer
-  than about 1 in 7. Add the rare kinds you fear by hand, as a stratum.
+- **A kind of case too rare to be in the set.** Where one version collapses on such a kind, "better" can be false, and
+  more runs of each case make that likelier, not less. Take 20 cases, two versions that pass 95% over all, and a kind that
+  one case in 20 is of, which one version always fails. It is shown better in 16% of comparisons read alone and 2% in a
+  campaign decided on nine where each case ran six times, and in 31% of comparisons read alone and 15% in a campaign
+  decided on nine where each ran ten. Twenty cases may hold none of a kind rarer than about 1 in 7. Add the rare kinds you
+  fear by hand, as a stratum.
 - **Something else that changed between the runs.** If a version scores 3 points apart from one run to the next, two copies
-  of it are called apart in 8% to 12% of comparisons at 20 cases, and 29% to 44% at 100. Run the control twice: the
+  of it are called apart in 8% to 13% of comparisons at 20 cases, and 26% to 44% at 100. Run the control twice: the
   [A/A check](concepts.md#aa-check) shows what the setup alone moves.
 
 ### Two choices a count of looks does not pay for
@@ -222,8 +228,8 @@ Name every version and aspect and decide the number of cases before the first ru
 
 With no plan of looks, a declared floor is read at 95% at every look. A call of better or worse, and a drop shown inside
 the margin its aspect accepts, are read more strictly the more often they are read. So a floor can come to be held by luck:
-a version that truly loses exactly the floor's points was held at some look in 1.5% of campaigns read once, 8.0% of
-campaigns read five times and 11.2% of campaigns read eight times (20 cases a look, each run once, a 20-point floor). On
+a version that truly loses exactly the floor's points was held at some look in 1.5% of campaigns read once, 7.3% of
+campaigns read five times and 10.5% of campaigns read eight times (20 cases a look, each run once, a 20-point floor). On
 the same points the margin's row can still read unclear beside a floor that reads held.
 
 A guardrail is read the same way. A floor warns and never decides, and a broken one warns at every look. A written report names a held floor in its caveat on
@@ -240,12 +246,13 @@ two deciding readings foreseen for the second aspect:
 
 | Readings the second aspect brings | Campaigns that call anything |
 |---|---|
-| 3 | 4.9% [4.7, 5.1] |
-| 4 | 5.1% [4.9, 5.3] |
-| 6 | 5.5% [5.3, 5.8] |
-| 10 | 6.3% [6.0, 6.5] |
+| 3 | 5.4% [5.1, 5.6] |
+| 4 | 5.7% [5.5, 5.9] |
+| 6 | 6.1% [5.8, 6.3] |
+| 10 | 6.6% [6.3, 6.8] |
 
-So it passes 5% from about six. Launch every aspect together and nothing is foreseen, so nothing is missed.
+So it passes 5% as soon as it brings more than were foreseen. Launch every aspect together and nothing is foreseen, so
+nothing is missed.
 
 A version nobody named is also missed once every run of it is deleted: its look still counts and its comparison does not. A
 sweep names none of its versions, and neither does a run put in by hand under no arm. Archive a run rather than delete it,

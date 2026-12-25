@@ -550,8 +550,9 @@ the evidence is:
   them again), and where the earlier cases and the later ones disagree (run it again as a new comparison, since more cases
   cannot settle it).
 - **What a few cases can do.** With one candidate, six cases that all go its way outright show the gap. A fall from 60% to 36% is shown at 20
-  cases 73% of the time when each ran six times, 38% at three and 18% at one. A small gap may never show: on cases run
-  once, 5 points take about 1,000 cases and 3 points about 3,000.
+  cases 73% of the time when each ran six times, 38% at three and 18% at one. A small gap may never show: on cases
+  run once, a fall of 5 points is shown by 1,000 cases in 64% of comparisons where v1 passes 90%, and in 20% where it
+  passes 60%.
 
 **A question about a score is read by another bet,** which leans nine tenths toward the side the question asks about: better,
 or worse where it declares a margin. That side is shown at evidence of about 22 and the other only at about 200. Its interval

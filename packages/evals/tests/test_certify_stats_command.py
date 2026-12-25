@@ -312,9 +312,13 @@ def test_a_shard_that_failed_before_the_connection_dropped_is_not_sent_again(
     assert (tmp_path / "runs.txt").read_text().splitlines() == ["run"], log
 
 
+#: A small job counted here: one claim of a few shards.
+_SMALL = "small-planned"
+
+
 def _counted(command: ModuleType, counts: dict[str, int]) -> dict[str, Any]:
-    """A stub's plan for the ``small-cover`` job, each of whose shards counts ``counts``."""
-    shards, _ = cert.chosen(["small-cover"])
+    """A stub's plan for the ``luck-shift`` job, each of whose shards counts ``counts``."""
+    shards, _ = cert.chosen(["luck-shift"])
     bucket = cert.metric_bucket(shards[0])
     items = [command.item_id(shard.id) for shard in shards]
     return {"metrics": {f"{bucket}_{field}": items for field in counts}, "counts": counts, "items": len(shards)}
@@ -323,29 +327,30 @@ def _counted(command: ModuleType, counts: dict[str, int]) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("missed", "code", "marks"),
     [
-        pytest.param(20, 0, ["holds", "holds", "holds"], id="every-claim-holds"),
-        pytest.param(200, 1, ["FAILS", "holds", "holds"], id="one-does-not"),
+        pytest.param(20, 0, ["holds", "holds"], id="every-claim-holds"),
+        pytest.param(90, 1, ["FAILS", "holds"], id="one-does-not"),
     ],
 )
 def test_it_prints_each_claim_s_count_and_bounds_and_exits_1_if_one_does_not_hold(
     command: ModuleType, tmp_path: Path, missed: int, code: int, marks: list[str]
 ) -> None:
-    """Four shards of a thousand newcomers, ``missed`` of each outside the interval and none beyond either end."""
-    plan = _counted(command, {"n": 1000, "hits": missed, "low": 0, "high": 0})
+    """Two claims of two shards each, a thousand comparisons a shard, ``missed`` of each outside the range: 180 of 2,000 may
+    be over the first's 10% and is under the second's 11%. One that fails is printed in words, with the sentences it holds."""
+    plan = _counted(command, {"n": 1000, "missed": missed})
     testament, key_file = _stub(tmp_path, **plan)
     ended, log, _ = _run(
-        command, tmp_path, ["--jobs", "small-cover"], testament=testament, worker=_NEVER_HERE, key_file=key_file
+        command, tmp_path, ["--jobs", "luck-shift"], testament=testament, worker=_NEVER_HERE, key_file=key_file
     )
-    _, claims = cert.chosen(["small-cover"])
+    _, claims = cert.chosen(["luck-shift"])
     line = r"^(holds|FAILS)  (\S+): (\d+)/(\d+) \(95% (\S+) to (\S+); (\S+) (\S+)\)$"
     said = re.findall(line, log, re.MULTILINE)
     assert [(mark, claim) for mark, claim, *_ in said] == [
         (mark, claim.id) for mark, claim in zip(marks, claims, strict=True)
     ], log
-    bounds = cert.judge(claims[0], 4 * missed, 4000).bounds
-    assert said[0][2:] == (str(4 * missed), "4000", f"{bounds[0]:.4f}", f"{bounds[1]:.4f}", "at_most", "0.1")
-    assert (claims[0].says in log) == (code == 1), "a claim that fails is printed in words, one that holds is not"
-    assert f"{marks.count('holds')} of 3 claims hold, counted in " in log.splitlines()[-1]
+    bounds = cert.judge(claims[0], 2 * missed, 2000).bounds
+    assert said[0][2:] == (str(2 * missed), "2000", f"{bounds[0]:.4f}", f"{bounds[1]:.4f}", "at_most", "0.1")
+    assert (claims[0].says in log) == (claims[0].said[0].words in log) == (code == 1), log
+    assert f"{marks.count('holds')} of 2 claims hold, counted in " in log.splitlines()[-1]
     assert ended == code
 
 
@@ -356,7 +361,7 @@ def test_a_shard_that_fails_on_this_machine_judges_nothing(command: ModuleType, 
     code, log, _ = _run(
         command,
         tmp_path,
-        ["--local", "--workers", "1", "--jobs", "small-cover"],
+        ["--local", "--workers", "1", "--jobs", _SMALL],
         testament=testament,
         worker=fails,
         key_file=key_file,
@@ -371,7 +376,7 @@ def test_a_shard_that_leaves_a_count_out_on_this_machine_judges_nothing(command:
     code, log, _ = _run(
         command,
         tmp_path,
-        ["--local", "--workers", "1", "--jobs", "small-cover"],
+        ["--local", "--workers", "1", "--jobs", _SMALL],
         testament=testament,
         worker=worker,
         key_file=key_file,
@@ -709,7 +714,8 @@ def test_a_shard_still_missing_a_count_is_refused_by_name(command: ModuleType, t
     field, never reading it as 0."""
     answers = _every_metric(command)
     withheld = cert.SHARDS[0]
-    suffix = f"{cert.metric_bucket(withheld)}_hits"
+    field = next(claim.field for claim in cert.CLAIMS if claim.group == withheld.group)
+    suffix = f"{cert.metric_bucket(withheld)}_{field}"
     answers[suffix] = [item for item in answers[suffix] if item != command.item_id(withheld.id)]
     testament, _ = _stub(tmp_path, metrics=answers)
     with (tmp_path / "log.txt").open("w+") as log:
@@ -717,7 +723,7 @@ def test_a_shard_still_missing_a_count_is_refused_by_name(command: ModuleType, t
         watchdog = command.Watchdog(60.0, out, stop=lambda code: None)
         with pytest.raises(command.CertificationFailed, match=rf"1 of {len(cert.SHARDS)} shards") as refused:
             command.counts_of("k", watchdog, out, testament=testament, wait_s=0.3, every_s=0.1)
-    assert f"  {withheld.id}: hits" in str(refused.value)
+    assert f"  {withheld.id}: {field}" in str(refused.value)
 
 
 def test_the_tally_refuses_a_missing_count_and_reads_a_present_one_as_it_is() -> None:
@@ -741,7 +747,7 @@ def test_the_tally_refuses_a_missing_count_and_reads_a_present_one_as_it_is() ->
 
 
 #: Two jobs a subset check names: one restated, one through the product.
-_JOBS = ("small-cover", "engine-counted")
+_JOBS = (_SMALL, "engine-counted")
 
 
 def test_the_jobs_named_choose_their_shards_and_exactly_the_claims_those_count() -> None:
@@ -764,7 +770,7 @@ def test_the_jobs_named_choose_their_shards_and_exactly_the_claims_those_count()
     assert sorted(shard.id for shards, _ in every for shard in shards) == sorted(shard.id for shard in cert.SHARDS)
     assert sorted(claim.id for _, claims in every for claim in claims) == sorted(claim.id for claim in cert.CLAIMS)
     with pytest.raises(ValueError, match="no shard runs engine; the jobs are advice, "):
-        cert.chosen(["engine", "small-cover"])
+        cert.chosen(["engine", _SMALL])
 
 
 def test_a_check_of_some_jobs_sends_only_their_shards(command: ModuleType, tmp_path: Path) -> None:
@@ -796,7 +802,7 @@ def test_a_check_of_some_jobs_sends_only_their_shards(command: ModuleType, tmp_p
 
 
 def test_a_check_of_some_jobs_run_here_runs_only_their_shards(command: ModuleType, tmp_path: Path) -> None:
-    shards, claims = cert.chosen(["small-cover"])
+    shards, claims = cert.chosen([_SMALL])
     ran = tmp_path / "ran.txt"
     counts = json.dumps(dict.fromkeys(cert.FIELDS, 1))
     worker = (
@@ -809,7 +815,7 @@ def test_a_check_of_some_jobs_run_here_runs_only_their_shards(command: ModuleTyp
     code, log, _ = _run(
         command,
         tmp_path,
-        ["--local", "--workers", "2", "--jobs", "small-cover"],
+        ["--local", "--workers", "2", "--jobs", _SMALL],
         testament=testament,
         worker=worker,
         key_file=key_file,

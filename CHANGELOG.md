@@ -125,7 +125,7 @@ packages (bumped in lock-step).
   1 score (both mean 0.9) is shown inside a 0.25 margin in 8 campaigns of 10 at 48 cases with one look planned. With none
   planned that takes 54 cases on the first look, 66 on the second and 86 on the fifth.
 - "No worse than the margin" on the pass rate pays for its looks too. With no plan, a version that truly loses exactly the
-  margin was shown inside it in 1.5% of campaigns read once and 11.2% of campaigns read eight times; now in 0.6%. A version
+  margin was shown inside it in 1.5% of campaigns read once and 10.5% of campaigns read eight times; now in 0.6%. A version
   exactly as good (both pass 9 cases in 10, a margin of 25 points) is shown inside in 8 campaigns of 10 at 44 cases with one
   look planned, and with none at 50 on the first look, 62 on the second and 80 on the fifth. A declared floor is read as it
   was, at 95% at every look with no plan, so one on the same points may hold where the row is still unclear. What a launch
@@ -149,6 +149,39 @@ refused by name and must be generated and frozen again (evidence bundle shape 67
 schema `report-input/2`). A build before this one refuses the new shapes in turn, so after a rollback what this one stored
 cannot be read. A person's recorded call made against a campaign's `v3:` fingerprint reads as made on other evidence,
 though none moved: that fingerprint covers what the readings called.
+
+### evals: the statistics certification holds only what a page or a guide tells a reader
+
+**Changed, for maintainers only.** The certification counts 164 claims in 632 shards, where it counted 260 in about 2,300,
+and takes some ten minutes of the pool, where it took 25.
+
+- **Every claim names the sentence it holds,** and `test_stats_certificate.py` fails when those words are gone or give
+  another figure. A claim that held nothing a reader sees is dropped.
+- **A new kind of claim, `states`:** the count must agree with a printed figure to its digits. What the method cannot do is
+  held this way. `above` and `share_below` are gone.
+- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike; how often a 24-point drop is found
+  on one, five and nine comparisons; the interval; aspects added late. `quick.*`: the same for the running score read after
+  every case, with its interval, what it finds and how often it fails a build. `limit.*`: a rare kind of case, a setup that
+  drifts, lost trials, a floor read again and again, a control picked for its result.
+- **Merged into `quick.alike.*`,** which reads the bet after every case: `small-n.once.binary`, `small-n.once.onramp`,
+  `small-n.continued.binary.*`, `small-n.continued.onramp.*`, `small-n.gate.once`, `small-n.gate.separates`,
+  `small-n.late.once`, `small-n.late.separates`, `rereadable.continued`, `watched.drained.horizon-k1` and
+  `watched.drained.horizon-k3`. Merged into `quick.interval.*` and `quick.score-interval.*`: `small-n.interval.misses`,
+  `.misses-low` and `.misses-high`. Merged into `advice.arms.*`, which counts arms already called too:
+  `advice.decided-arms.*`.
+- **Retired:** `small-n.once.skewed` and `small-n.continued.skewed.*`, whose versions are alike only on average, which
+  "better" never promised to cover (`limit.rare.*` counts that, and `open-problems.md` states it); `rereadable.rerun` and
+  `engine.null.3.60.0.25.baseline`, which no sentence states any more.
+- **Dropped, since a claim that is kept answers for them:** `advice.no-better.*.once-8`, `.once-24` and `.once-100` (every look
+  is counted); `luck.*.40.*` but for costs, `luck.range.passfail.40`, `.shares.40`, `.scores.40` and `.costs.12.agrees`;
+  `restated-as-product.small-once`, `.small-gate-once`, `.small-late-once`, `.small-cover`, `.rereadable-continued` and
+  `.rereadable-rerun`; `watched.drained.alike-apart`, `watched.drained.b-slower-4x` and `watched.cut.*`; `engine.null.*` at 20 and
+  60 cases, `engine.null.unpaired.*` at 90% and at 12, 48 and three looks of 30; `engine.drain.*` where the slower version is
+  4 times slower, four of the other eight and every `.separates`; `engine.cut.*`; `engine.second.*` on a grade;
+  `claim-loss.equal-10.*`, `.lopsided-0-30`, `.equal-3` at three and four arms, `.one-repeat` and `.clustered` at two and three,
+  `.sparse-clustered` at three; `claim-read.equal` at three and four arms, `claim-read.mixed` and `.mixed-grounded` at two and
+  three, `claim-read.lopsided-80-45.lean`. The last is still tested on every build.
+- **Reworded:** `luck.range.*.agrees` holds the 90% range too.
 
 ### evals: a report says what is true, and a reader can act on it
 

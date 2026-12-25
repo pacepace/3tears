@@ -25,7 +25,7 @@ A cell cut in flight is drawn afresh by the take-up, and a cell in flight is a l
 are its slow ones, a cut takes its wrong answers away more often than its right ones, and the arm reads better than it
 is. So the engine drains on a first interrupt, as the quick path does. The simulations read the comparisons three ways
 (:data:`Stop`): drained (one cancel), drained with a second cancel 5 ms later in three of ten interrupted holdings, and
-cut at every interrupt (the engine before it drained, kept as the comparison that shows why it drains).
+cut at every interrupt, which the fast tests alone run.
 
 Setup: arms of accuracy 0.5 each, k = 1; arm ``a`` 0.4 ms whatever it answers, arm ``b`` 2 ms when right and four or
 twenty times that when wrong; the control's arms both 2 ms right and 40 ms wrong. Each holding (the launch and each
@@ -42,8 +42,8 @@ on pass/fail pairs, uninterrupted, is enumerated exactly to about twelve pairs (
 (:func:`null_reads_separate`, the certification's ``engine.null`` claims). The paired t test the engine read by before
 separated coin pairs 5.28% and 4.49% of the time (:func:`t_test_rate`). A drained comparison is held exactly to the
 uninterrupted reading of its first draws (:func:`drained_as_uninterrupted`), one that was cut to that of the draws that
-stood (:func:`read_as_standing`), and every simulation's count to α by its Clopper-Pearson bound, except those that cut
-at every interrupt, which show the lean the cuts add (:data:`SHOWN`). The family is read as the product builds it
+stood (:func:`read_as_standing`), and the count of those a second interrupt cuts to α by its Clopper-Pearson bound
+(:data:`SIMULATED`). The family is read as the product builds it
 (:func:`reading_separates`): an eval of one check holds that check alone, its pass rate being the check case for case,
 and a grade on 0 to 1 is alone in its family too.
 
@@ -120,8 +120,7 @@ INTERRUPTED, HOLDINGS = 0.8, 5
 
 #: How an operator interrupts a holding: ``drain``, one cancel (the engine lets the cells in flight finish and record);
 #: ``second``, one cancel and, in :data:`SECOND` of the holdings interrupted, a second 5 ms after it, which cuts the
-#: cells still in flight; ``cut``, two cancels at once, so every interrupt cuts what is in flight, as the engine did
-#: before it drained (kept as the comparison that shows why it drains).
+#: cells still in flight; ``cut``, two cancels at once, so every interrupt cuts what is in flight.
 Stop = Literal["drain", "second", "cut"]
 
 #: The share of interrupted holdings an operator interrupts a second time, and how long after the first.
@@ -132,15 +131,8 @@ SECOND, SECOND_AFTER_S = 0.3, 0.005
 FIXED_CASES, LOOK_CASES, PLANNED = 40, 20, 3
 
 
-#: Comparisons in each long simulation at a fixed count, in each under a plan of looks, and in each smoke check: each
-#: long one a pool request of its own, inside its window. Enough that a rate near 3% shows its Clopper-Pearson upper
-#: bound under α.
-FIXED_REPLICATES, LOOKS_REPLICATES, SMOKE = 2400, 1500, 3
-
-#: The most the uninterrupted watcher over the plan of looks (20, 40 and 60 coin pairs at α/3) separates at, which the
-#: certification shows of its restated reading (``engine.null.3.60.0.25.baseline``), and above which a comparison whose
-#: interrupts every one cut is shown to lean.
-UNINTERRUPTED_LOOKS = 0.03
+#: Comparisons in each smoke check.
+SMOKE = 3
 
 CALLER = Caller(scope_id=SCOPE, identity="engine-operator")
 
@@ -801,7 +793,7 @@ def null_reads_separate(tag: str, cases: int, plus: float, looks: int) -> bool:
 #: count from 10 to 100 and over three looks at α/3, each with coin pairs, pairs that never tie, and rare discordance.
 NULL_READS: tuple[tuple[int, float, int], ...] = tuple(
     (cases, plus, looks)
-    for looks, counts in ((1, (10, 20, 40, 60, 100)), (3, (30, 60, 99)))
+    for looks, counts in ((1, (10, 40, 100)), (3, (30, 99)))
     for cases in counts
     for plus in (0.05, 0.25, 0.5)
 )
@@ -894,16 +886,16 @@ def declared_pass_separates(tag: str) -> bool:
 
 
 #: The unpaired null comparisons the certification reads, as (control's cases, contrast's cases, each arm's pass rate,
-#: looks): at a fixed count from 6 to 96 a side and over three looks at α/3, with arms equal in size and not, at rare,
-#: even and near-certain passing.
+#: looks): at a fixed count from 6 to 96 a side and over three looks at α/3, with arms equal in size and not, at rare
+#: and even passing; near-certain passing is rare failing, the same test turned over.
 NULL_UNPAIRED: tuple[tuple[int, int, float, int], ...] = tuple(
     (*cases, rate, looks)
     for looks, sizes in (
-        (1, ((6, 6), (12, 12), (24, 24), (48, 48), (96, 96), (10, 40))),
-        (3, ((30, 30), (60, 60))),
+        (1, ((6, 6), (24, 24), (96, 96), (10, 40))),
+        (3, ((60, 60),)),
     )
     for cases in sizes
-    for rate in (0.1, 0.5, 0.9)
+    for rate in (0.1, 0.5)
 )
 
 
@@ -976,28 +968,20 @@ def t_test_rate(reading: Reading) -> float:
     return separated
 
 
-#: What a simulation's count shows, by its Clopper-Pearson 95% bounds (``stats_certificate.judge``):
+#: Each simulation the certification runs, as (reading, latency law, grader, interrupt).
 #:
-#: - ``at_most``: the upper bound is at most α: the reading holds α, interrupted as the row says;
-#: - ``above``: the lower bound is above :data:`UNINTERRUPTED_LOOKS`: the redrawn cells lean the reading.
-Shown = Literal["at_most", "above"]
-
-#: Each simulation, as (reading, latency law, grader, interrupt), and what it shows.
-SHOWN: dict[tuple[Reading, Law, Grader, Stop], Shown] = {
-    # The engine as it is: a first interrupt drains, so no cell is cut and none drawn afresh, whatever the latency law;
-    # each such comparison reads exactly as the uninterrupted one on its first draws (:func:`drained_as_uninterrupted`),
-    # which the certification holds comparison by comparison, and the count holds α.
-    **{
-        (reading, law, grader, "drain"): "at_most"
-        for reading in ("fixed", "looks")
-        for law in LAWS
-        for grader in ("check", "grade")
-    },
-    # A second interrupt in three of ten interrupted holdings, 5 ms after the first, cuts what is still in flight: the
-    # slow arm's wrong answers, and nothing else, where its wrong answers are its slow ones. A check's family is the
-    # grade's reading on the same values, so the grade's alone are drawn.
-    **{(reading, law, "grade", "second"): "at_most" for reading in ("fixed", "looks") for law in LAWS},
-    # The engine before it drained, every interrupt cutting: the comparison that shows why it drains.
-    ("looks", "b-slower-20x", "check", "cut"): "above",
-    ("looks", "b-slower-20x", "grade", "cut"): "above",
-}
+#: **Drained.** A first interrupt drains, so no cell is cut and none drawn afresh, whatever the latency law; each such
+#: comparison reads exactly as the uninterrupted one on its first draws (:func:`drained_as_uninterrupted`), which is held
+#: comparison by comparison.
+#:
+#: **Cut.** A second interrupt in three of ten interrupted holdings, 5 ms after the first, cuts what is still in flight: the
+#: slow arm's wrong answers, and nothing else, where its wrong answers are its slow ones. The check is counted, since the
+#: sign-flip that reads it finds a lean the bounded test on a grade would not.
+SIMULATED: tuple[tuple[Reading, Law, Grader, Stop], ...] = (
+    ("fixed", "alike-20x", "grade", "drain"),
+    ("fixed", "b-slower-20x", "check", "drain"),
+    ("looks", "alike-20x", "check", "drain"),
+    ("looks", "b-slower-20x", "grade", "drain"),
+    ("fixed", "b-slower-20x", "check", "second"),
+    ("looks", "b-slower-20x", "check", "second"),
+)

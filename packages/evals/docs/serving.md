@@ -275,7 +275,7 @@ cases, each run once):
 
 | Read | 1 candidate | 2 candidates | 3 candidates |
 |---|---|---|---|
-| once | up to 1.3% | up to 1.3% | up to 1.0% |
+| once | up to 1.3% | up to 1.2% | up to 1.0% |
 | again after every 4 cases | up to 5.5% | up to 5.1% | up to 4.4% |
 | again after every case | up to 6.7% | up to 6.5% | up to 5.6% |
 

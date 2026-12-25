@@ -3,9 +3,9 @@
 :func:`~threetears.evals.analysis.stats.direction_bet`, which reads every yes/no reading here, over the committed order
 :func:`~threetears.evals.analysis.bundle.trials.committed_order`, with no ``Eval.run``).
 
-The restatement is what the statistics certification counts its newcomers on (``stats_certificate.py``): it is fast enough
-to read tens of thousands of them. It is held to the product read for read (:func:`same_reads`): the certification runs
-a few hundred newcomers through both and every reading's p and decision must agree, so a count on the restatement is the
+The restatement is the bet the statistics certification counts on (``stats_certificate.py``), fast enough to read tens of
+thousands of comparisons. It is held to the product read for read (:func:`same_reads`): the certification runs a few
+hundred newcomers through both and every reading's p and decision must agree, so a count on the restatement is the
 product's count.
 
 Each newcomer is one of:
@@ -646,11 +646,6 @@ Stop = Literal["lead", "blind"]
 
 
 #: The most cases a watcher's comparison launches over ``launches`` runs: 20, and each add at most a hundred.
-def watched_horizon(launches: int) -> int:
-    """The most cases a watcher launches over ``launches`` runs: 20, then at most a hundred an add."""
-    return 20 + (launches - 1) * _first_add(0.0)
-
-
 def _seconds(latency: Latency, tag: str, arm: str, n: int, call: int, right: bool) -> float:
     """How long ``arm``'s answer to case ``n`` (its ``call``-th) takes under ``latency``."""
     if latency == "alike-apart":

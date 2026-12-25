@@ -31,8 +31,8 @@ depends on a declared count, and the quick path continues one comparison by runn
 - at one stated alternative, a single read's power against the reading it replaces;
 - the rung 3 comparison prints the one sentence that says so, and reads cost by its t test, once.
 
-The claims those simulations hold over many newcomers (continued, at most α; re-run whole, above it; watched and
-drained, at most α; watched and cut, reported) are the statistics certification's (``stats_certificate.py``),
+How often such a comparison shows a gap by luck, over many newcomers and read after every case, is the statistics
+certification's to count (``stats_certificate.py``), with the watched ones it holds to the bet over their committed path,
 and ``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says when to run
 the simulations.
 """
@@ -1329,8 +1329,8 @@ async def test_a_few_newcomers_under_the_null_read_through_the_product_as_restat
     """A few newcomers under the null (two arms right half the time, k = 1, 20 cases and up to five runs, each add sized
     from the reading), through ``Eval.run``: run again into one store, so the quick path continues its comparison, or
     each run into a store of its own, so every case runs again. Each reads, read for read, as the restatement over the
-    bet alone reads the same answers (``null_newcomers.same_reads``). The counts the claims are held on (continued: at
-    most α; re-run whole: above it) are the certification's (``stats_certificate.py``), read on that restatement."""
+    bet alone reads the same answers (``null_newcomers.same_reads``). How often a comparison read again shows a gap by luck is
+    the certification's to count (``stats_certificate.py``), on that bet."""
     for index in range(3):
         tag = f"smoke-{'continued' if continued else 'rerun'}-{index}"
         product = await rereadable_product(tag, continued=continued)
@@ -1346,7 +1346,7 @@ async def test_a_few_watched_comparisons_of_arms_alike_and_apart_in_speed_read_t
     bet over the longest complete prefix of the committed order (inside ``null_newcomers.watched``), the product
     separating at most one of each few, which at a rate of α happens with probability above 0.99; and, where every
     interrupt drained, no cell drew twice and the product separated only where the bet over its whole committed path
-    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's horizon claim."""
+    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's count of that bet."""
     for how in (
         {"latency": "alike-slow-wrong", "stop": "lead", "k": 3},
         {"latency": "b-slower-4x", "stop": "blind", "k": 1, "launches": 2},

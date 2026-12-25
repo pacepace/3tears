@@ -381,8 +381,8 @@ Done when: every claim holds or the page states the measured figure instead, the
 
 ## Risks
 
-- **A kind of case the bank lacks.** If one version collapses on a rare kind of case, "better" is false up to 18% of the time for one question and 7% in a family of nine. More cases do not cure it. The one sentence is the guard, and the owner accepted this.
-- **Runs that drift.** The same version 3 points off between runs is falsely called 8 to 12% of the time at 20 cases and 29 to 44% at 100, read alone. The guard is the control run twice, and the page says when it was not.
+- **A kind of case the bank lacks.** If one version collapses on a rare kind of case, "better" is false up to 18% of the time for one question and 7% in a family of nine, at six runs a case. **Counted for Chunk 08, it is worse where each case runs more:** 31% and 15% at ten runs (20 cases, both pass 95%, a kind 1 in 20). More cases do not cure it. The one sentence is the guard, and the owner accepted this.
+- **Runs that drift.** The same version 3 points off between runs is falsely called 8 to 13% of the time at 20 cases and 26 to 44% at 100, read alone. The guard is the control run twice, and the page says when it was not.
 - **A plan with a data-sized top-up** holds by a thin margin: 4.6% [4.3, 5.0]. If the count goes over 5%, only plans in fixed batches are said to hold.
 - **A candidate added after the first read, with no plan,** joins a larger family, but the earlier rows were read in a smaller one. The excess is small and it does pass 5% in larger campaigns (figures below). Under a plan it is called nothing, so there is no excess.
 - **What a pass is, set after the results,** is a choice this rule does not correct for. The owner ruled it a disclosure, so the disclosure also says the 1 in 20 does not cover it.
@@ -1128,6 +1128,50 @@ The ledger entry says it is not measured.
 
 **Not built here:** the words for the bands and the interval heads are with the owner, so the guides describe what is printed today.
 
+## Chunk 08, first half, as built: the claims
+
+The count itself waits until the code is final. What follows is what will be counted, and what counting it here first turned up.
+
+**A claim is there because a sentence is.** `Claim.said` names the words it holds, in a guide or on a type a host reads, and `test_stats_certificate.py` fails when they are gone or give another figure. 260 claims in about 2,300 shards become 164 in 632: 93 kept,
+71 new, 167 merged, retired or dropped, each named in the change record.
+
+`[DECISION: a third kind of claim, "states" | a figure the text prints is held to its digits. The limits are held this way: they are not promises, and when one moves the text is what to change | user can veto]`
+
+`[DECISION: a claim that no sentence states is dropped, however true | the owner asked whether the certificate is worth its time. Dropped so: the horizon's two, a comparison re-run whole, the cut stops' rates but for the second interrupt's two, most cells between two kept ones | user can veto]`
+
+`[DECISION: the claim-read rows stay at three | they hold the levels a claim check prints and promises. The largest is over a third of the whole count and sits at its level, 5.4% against a stated 6%. It is the one to drop if the count must be shorter | user can veto]`
+
+| The nine groups | What holds each |
+|---|---|
+| 1 nothing differs | `shown.alike.*`, five designs from 10 cases run once to 100 run ten times, one to nine deciding rows |
+| 2 it can call | `shown.finds.*` for the figures the guides state; the floors in `test_shown_rule_delivers.py` |
+| 3 reads | `shown.no-plan.*`, 24 reads by each test; `shown.added.*`; a rerun sized from the data in `test_simulated_looks.py` |
+| 4 the interval | `shown.interval` |
+| 5 hold-backs | `limit.lost.*` for what the rule for lost trials leaves; uneven repeats and a late primary in the unit tests |
+| 6 the limits | `limit.rare.*`, `limit.drift.*`, `limit.lost.*`, `limit.later-aspect.*`, `limit.floor.*`, `limit.size-from-control` |
+| 7 the rerun size | `test_rerun_sizes_deliver.py`, on every build; no claim |
+| 8 the quick bet | `quick.alike.*`, `quick.interval.*`, `quick.finds.*`, `quick.small.*`, `quick.gate.*` |
+| 9 the control against itself | `test_simulated_aa_check.py`, on every build; no claim |
+
+**Figures the guides stated that did not land.** Each was counted here through the product's functions, and the text now says what was counted:
+
+| Where | It said | Counted |
+|---|---|---|
+| A rare kind of case, `open-problems.md` | up to 18% alone, 7% among nine | 16% and 2% at six runs a case, 31% and 15% at ten |
+| Lost trials, `open-problems.md` | at 90%: up to 42% quick; at 95%: up to 26%, 20% and 25% | 43%; 27%, 22% and 23% |
+| The same table's reach | four sizes, 0% of campaigns where both pass 80% | other sizes are worse: 18% at 30 cases run once (both pass 80%), 22% at 60 (both 90%), and now said |
+| A 24-point drop on 1, 5 and 9 comparisons, `measuring-soundly.md`, `design.md` | 93, 78 and 68% | 95, 80 and 73% |
+| Drift, `open-problems.md` | 8 to 12% and 29 to 44% | 8 to 13% and 26 to 44% |
+| A floor's exact points after five and eight reads | 8.0 and 11.2% | 7.3 and 10.5% |
+| Aspects added past the foreseen, 3, 4, 6 and 10 | 4.9, 5.1, 5.5 and 6.3% | 5.4, 5.7, 6.1 and 6.6%, so past 5% from the first one too many |
+| 5 points on cases run once, `reading-reports.md` | about 1,000 cases | 64% of comparisons at 1,000 cases where v1 passes 90%, 20% where it passes 60% |
+| Strong evidence, two candidates read once, `serving.md` | up to 1.3% | up to 1.2% |
+
+**When the owner's ruling of 2026-12-25 on the word "shown" is built,** the seven `luck.*.clear` claims move with it: they count luck of 1% or less, and hold the sentence "Under 1% is clear, 1 to 10% is likely." That sentence going turns
+`test_stats_certificate.py` red. The edge to count is then 5%. The seven at 10% stay, with the new words.
+
+**Not held by a claim or a test:** `design.md`'s "up to 13%" for the rule it rejected, and the lost-trials rows other than the two whose every failing trial is lost at 90% and 95%. They are records of what was measured.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -1185,5 +1229,5 @@ which are assembled for every campaign a call was possible in:
 - **The first build's runs.** Every file the change reaches, 384 of them: 12,286 passed, 10 failed, 30 skipped. The ten were two stale generated files, a type a public field names and no root exported, a fixture one shape too new, and six tests of the
   sentence on the stricter test's reach. Fixed; then the 74 files those fixes reach: 4,092 passed, 5 failed (the wording of two tests), 29 skipped, two that hit an `OSError` on one runner passed on another. Those two files and the rule's own:
   140 passed. Lint and type check pass.
-- **The statistics certificate is stale** and is not rebuilt here (Chunk 08).
-- **Not measured yet:** a candidate added after the first read, and more than four looks on a row read by the t test or the bounded test. Both are Chunk 08's counts.
+- 2026-12-25: the claims for Chunk 08 written ("Chunk 08, first half, as built"). The count waits until the code is final.
+- **Measured since,** by the claims' own counts: nine aspects added one at a time with no plan, 4.3% of 40,000 campaigns at 20 cases and 5.5% of 40,000 at 60, inside the 7.1% the page states; 24 reads with no plan, 0.5% of 20,000 on a skewed cost and none of 10,000 on a score.

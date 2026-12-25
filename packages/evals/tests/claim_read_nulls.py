@@ -79,20 +79,23 @@ def _mixed(arms: int) -> tuple[Arm, ...]:
     return tuple(researched if at % 2 == 0 else bare for at in range(arms))
 
 
-#: The rows the certification counts, by name: equal arms at two, three and four arms on the truth question; arms whose
-#: verdict mixes, base rates and cell sizes differ sharply, the instrument fair, on truth and on groundedness; each
-#: at the planned 200 labels, four thousand draws (a false lean's rate sits at the test's 5% level, so the 95% upper
-#: bound a claim reads needs that many to show a one-point tolerance), and eight thousand for groundedness at four arms,
-#: whose exact permutation sits at its level, where four thousand drew 5.4% and left the bound at 6.15%. Then one arm whose instrument catches 45% of its
-#: false claims against one at 80%, at 400 labels, for the test's power.
+#: The rows, by name: arms alike; arms whose verdict mixes, base rates and cell sizes differ sharply, the instrument fair,
+#: on truth and on groundedness; and one arm whose instrument catches 45% of its false claims against one at 80%, at 400
+#: labels, for the test's power. A null row reads four thousand draws at the planned 200 labels: a false lean's rate sits at
+#: the test's 5% level, so the 95% upper bound a claim reads needs that many to show a one-point tolerance. Groundedness at
+#: four arms reads eight thousand: its exact permutation sits at its level, and four thousand drew 5.4% and left the bound
+#: at 6.15%.
 ROWS: Final[Mapping[str, Row]] = MappingProxyType(
     {
-        **{f"equal.{n}-arms": Row((Arm(),) * n, "true", 200, 4000) for n in (2, 3, 4)},
-        **{f"mixed.{n}-arms": Row(_mixed(n), "true", 200, 4000) for n in (2, 3, 4)},
-        **{f"mixed-grounded.{n}-arms": Row(_mixed(n), "grounded", 200, 8000 if n == 4 else 4000) for n in (2, 3, 4)},
+        "equal.2-arms": Row((Arm(),) * 2, "true", 200, 4000),
+        **{f"mixed.{n}-arms": Row(_mixed(n), "true", 200, 4000) for n in (2, 4)},
+        **{f"mixed-grounded.{n}-arms": Row(_mixed(n), "grounded", 200, 8000 if n == 4 else 4000) for n in (2, 4)},
         "lopsided-80-45": Row((Arm(recall=0.8), Arm(recall=0.45)), "true", 400, 1000),
     }
 )
+
+#: The rows the certification counts. The rest are the fast test's (``test_simulated_claim_read.py``).
+COUNTED: Final = ("equal.2-arms", "mixed.4-arms", "mixed-grounded.4-arms")
 
 #: Groundedness, fair: the instrument fails 80% of the claims people find ungrounded and 10% of those they find grounded.
 _GROUND_RECALL: Final = 0.8

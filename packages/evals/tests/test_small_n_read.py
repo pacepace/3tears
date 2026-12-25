@@ -21,11 +21,9 @@ newcomers under the null read, through the product, as the restatement over the 
 (``null_newcomers.py``).
 
 The claims under the null are the statistics certification's (``stats_certificate.py``), each on its Clopper-Pearson 95%
-bound: under two nulls (pass/fail once a case; the on-ramp's shape, apps as cases with three trials and an arm-by-app
-spread), a single read at twelve cases and a comparison continued to five reads, each add sized from the reading,
-separate at most α; under those continuations the evidence on either side ever reaches 10 at most one time in ten
-(Ville); a gate, and a question set after each read and pointed at the leader, continued the same way, separate at most
-α. Versions that differ case by case and whose mean difference is zero (:data:`~packages.evals.tests.null_newcomers.Null`'s
+bound: read after every case, versions that behave alike are shown apart at most α and are given evidence of 10 at most one
+time in ten (Ville), whatever the question asks and whenever it was set; and the on-ramp's planned comparison (apps as
+cases with three trials and an arm-by-app spread) separates at most α. Versions that differ case by case and whose mean difference is zero (:data:`~packages.evals.tests.null_newcomers.Null`'s
 "skewed") are no null of the yes/no bet's: it bets on which way each case falls, and they do not behave alike. ``test_stats_guards.py`` holds the fast guards that
 fail for a wrong formula, and ``docs/testing.md`` says when to run the simulations.
 """

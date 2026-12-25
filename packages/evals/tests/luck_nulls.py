@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Final, Literal
 
 from threetears.evals.analysis.luck import LUCK_EDGE, luck_misled, luck_p, luck_range
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 
 #: The families of identical arms (the module docstring).
 Family = Literal["passfail", "shares", "scores", "costs", "shares-lost", "costs-lost"]
@@ -126,14 +127,14 @@ def count(family: Family, cases: int, indices: Sequence[int]) -> dict[str, int]:
 
 
 def range_agrees(control: Sequence[float], arm: Sequence[float]) -> bool:
-    """Whether the range holds zero exactly where the luck beside it is past :data:`LIKELY_EDGE`; one withheld agrees only
-    where every case moved alike."""
-    luck, held = luck_p(control, arm, paired=True), luck_range(control, arm, paired=True)
+    """Whether each range a page draws, at 95% and at 90%, holds zero exactly where the luck beside it is past its level;
+    one withheld agrees only where every case moved alike."""
+    luck = luck_p(control, arm, paired=True)
     assert luck is not None
-    if held is None:
-        moves = [after - before for before, after in zip(control, arm, strict=True)]
-        return max(moves) - min(moves) <= 1e-9 * max(abs(move) for move in moves)
-    return (held[0] <= 0.0 <= held[1]) is (luck > LIKELY_EDGE)
+    moves = [after - before for before, after in zip(control, arm, strict=True)]
+    alike = max(moves) - min(moves) <= 1e-9 * max(abs(move) for move in moves)
+    ranges = [(edge, luck_range(control, arm, paired=True, edge=edge)) for edge in (SIGNIFICANCE_ALPHA, LIKELY_EDGE)]
+    return all(alike if held is None else (held[0] <= 0.0 <= held[1]) is (luck > edge) for edge, held in ranges)
 
 
 def count_ranges(family: Family, cases: int, indices: Sequence[int]) -> dict[str, int]:

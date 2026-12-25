@@ -519,7 +519,7 @@ correction). So the promise covers the whole campaign: **if the versions behave 
 gap.**
 
 **Every comparison you add makes the others harder to show, so ask few.** Twenty cases run six times each find a fall
-from 60% to 36% in 93% of campaigns that decide on one comparison, 78% on five and 68% on nine. What counts is each
+from 60% to 36% in 95% of campaigns that decide on one comparison, 80% on five and 73% on nine. What counts is each
 candidate on each aspect, by its pass rate, and by cost, speed or reliability where the question names them. Everything
 else is a lead: a number with no verdict, which costs the others nothing. Before the first run:
 
@@ -548,7 +548,7 @@ earlier cases disagree with the later ones, and once the planned reads are used 
 **"No worse than the margin" is a claim of its own,** read by the floor's test and not corrected over the rows: a
 candidate is no worse only where that holds on every asked aspect, and needing every part to hold makes a false claim no
 likelier. It does pay for its reads: read at 95% every time, a version that loses exactly the margin was shown inside it
-in 11.2% of simulated campaigns after eight reads. A floor is not corrected, since a warning that fires less often for
+in 10.5% of simulated campaigns after eight reads. A floor is not corrected, since a warning that fires less often for
 every floor added is no warning.
 
 ## Order and time

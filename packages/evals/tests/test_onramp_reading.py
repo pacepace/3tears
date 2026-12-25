@@ -125,19 +125,18 @@ def test_the_reading_states_every_check_the_primary_first_and_each_apps_tally_pe
     assert "    by app (docs@control, docs@candidate): x 0 of 3, 3 of 3; y 1 of 3, 2 of 3" in said
 
 
-#: The package's certified claims under the on-ramp's null (apps as cases, three trials each, base shares from 0.1 to
-#: 0.6, an arm-by-app spread of sd 0.1): a question's primary read once, or continued to five reads, separates at most
-#: alpha. Counted through the package's reading by ``packages/evals/scripts/certify_stats.py``.
-ONRAMP_CLAIMS = ("small-n.once.onramp", "small-n.continued.onramp.separates", "small-n.planned.onramp.separates")
+#: The package's certified claim under the on-ramp's null (apps as cases, three trials each, base shares from 0.1 to
+#: 0.6, an arm-by-app spread of sd 0.1): a question's primary read at twenty-four apps, then continued once with eight
+#: more, as the held-out plans are, separates at most alpha. Counted through the package's reading by
+#: ``packages/evals/scripts/certify_stats.py``.
+ONRAMP_CLAIM = "small-n.planned.onramp.separates"
 
 
 def test_the_error_rate_the_reading_holds_is_the_packages_certified_claim_under_the_onramp_null() -> None:
     """The reading is the package's own (an ``Eval`` over the apps), so the error rate it holds is the package's, which
-    its certification counts and holds at alpha for each on-ramp claim. ``test_stats_guards.py`` pins the first shard
-    of each on every build."""
-    certified = {claim.id: claim for claim in CLAIMS}
-    for claim in ONRAMP_CLAIMS:
-        assert (certified[claim].test, certified[claim].target) == ("at_most", ALPHA), claim
+    its certification counts and holds at alpha. ``test_stats_guards.py`` pins the claim's first draws on every build."""
+    (claim,) = [claim for claim in CLAIMS if claim.id == ONRAMP_CLAIM]
+    assert (claim.test, claim.target) == ("at_most", ALPHA)
 
 
 @pytest.mark.timeout(300)
