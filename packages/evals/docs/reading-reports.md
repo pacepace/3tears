@@ -135,7 +135,7 @@ production vs v2 · billing, tone
 
 **Pass rate on billing: v2 is 60 points lower than production, shown worse: luck alone would do this 0.2% of the time, on at least one of 2 comparisons. production passed 90% and v2 30%. Pass rate on tone: v2 is 40 points higher than production, shown better: luck alone would do this 2% of the time, on at least one of 2 comparisons. production passed 50% and v2 90%.**
 
-“Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that.
+“Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse, but not shown. Over 10% it could be chance.
 
 If the versions behaved alike, at most 1 campaign in 20 would show any gap. With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it.
 
@@ -165,9 +165,9 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse, luck 2%; floor broken) | 85% · -5 pts (differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin) | 95% · +5 pts (differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (no worse than the margin, luck 25%; floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (differed on only 2 cases, too few to tell, luck 50% or more; unclear against the margin; floor broken) |
-| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin, luck 50% or more) | 0% · 0 pts (no clear difference, luck 50% or more; unclear against the margin) | 10% · +10 pts (differed on only 2 cases, too few to tell, luck 50% or more; unclear against the margin) |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse, luck 2%; floor broken) | 85% · -5 pts (only 1 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin) | 95% · +5 pts (only 1 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (no worse than the margin, luck 25%; floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (only 2 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin; floor broken) |
+| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin, luck 50% or more) | 0% · 0 pts (no clear difference, luck 50% or more; unclear against the margin) | 10% · +10 pts (only 2 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin) |
 | All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts (a lead) | 45% · -2 pts (a lead) | 48% · +2 pts (a lead) |
 ```
 
@@ -252,7 +252,7 @@ v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
 **Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
-“Luck” is how often two identical versions would differ at least this much. A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that. On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read.
+“Luck” is how often two identical versions would differ at least this much. At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse, but not shown. Over 10% it could be chance. The true figure may be lower: this one already allows for every version and every time you looked. A reading that declares no range, such as a cost, counts one read.
 
 **Scoreboard**
 

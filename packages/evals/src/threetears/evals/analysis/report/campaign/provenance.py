@@ -54,8 +54,9 @@ from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.comparison_luck import decided_family
-from threetears.evals.analysis.report.keys.luck import comparison_change, luck_explained
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, luck_explained
 from threetears.evals.analysis.report.luck_words import shown_means
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -85,7 +86,7 @@ __all__ = [
 ]
 
 #: The line in the question's place where a campaign that compares arms asks none: what the page is, said once, so
-#: no reading under it says it again. The glossary's ``exploratory`` says what that makes its readings.
+#: no reading under it says it again. The glossary's ``exploratory`` says what then decides it.
 _EXPLORATORY = "Exploratory comparison."
 
 #: A report-wide disclosure's kind, each with a line on the first screen.
@@ -157,15 +158,24 @@ _SHOWN_ANCHOR = "what-shown-means"
 
 
 def luck_blocks(
-    bundles: Sequence[AnalysisContextBundle], *, names: AspectNames, section: Literal["header", "answer"]
+    bundles: Sequence[AnalysisContextBundle],
+    *,
+    names: AspectNames,
+    section: Literal["header", "answer"],
+    pairs: Mapping[str, Sequence[ChangeLuck]] | None = None,
+    rowed: bool = True,
 ) -> list[ReportBlock]:
     """The line that explains the luck figure and its bands, near the top of the page, then what "shown" promises where a
-    campaign is decided on what it lays out; nothing where no comparison there holds a figure (one under the case floor
-    states no change). A lead says what it is in its own row, so neither line speaks of one.
+    campaign is decided on what it lays out; nothing where the page prints no figure above its folds: no comparison there holds
+    one (one under the case floor states no change), or only a fold lays out those that do, as it does for an arm read per
+    model. A lead says what it is in its own row, so neither line speaks of one.
 
     :param bundles: The evidence the page reads.
     :param names: What the page calls each aspect.
     :param section: Where the page's lead is, which the lines follow.
+    :param pairs: The luck of each pair of versions compared, by aspect, where the campaign names no control
+        (:func:`~threetears.evals.analysis.report.campaign.scorecard.pair_lucks`).
+    :param rowed: Whether a row of the page's own table prints a figure, a lead's among them.
     :return: The lines, or nothing.
     """
     on = {
@@ -177,23 +187,32 @@ def luck_blocks(
         ]
         for bundle in bundles
     }
+    paired = bool(pairs) and not any(on.values())
+    if paired:
+        on = {aspect: list(changes) for aspect, changes in (pairs or {}).items()}
     held = [change for changes in on.values() for change in changes]
-    if not held:
+    if not held or not (rowed or paired):
         return []
     over = next((change.over for change in held if change.over is not None), None)
     decided = [family for bundle in bundles if (family := decided_family(bundle)) is not None]
     said = luck_explained(
         {names(aspect): changes for aspect, changes in on.items()},
-        rereads=any(family.look_alpha is not None for family in decided),
+        rereads=_read_again(bundles) if paired else any(family.look_alpha is not None for family in decided),
     )
-    means = _shown_said(bundles) if over is not None else ""
+    means = _shown_said(bundles, pairs=paired) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),
         *([DisclosureBlock(section=section, source="comparisons", text=means, anchor=_SHOWN_ANCHOR)] if means else []),
     ]
 
 
-def _shown_said(bundles: Sequence[AnalysisContextBundle]) -> str:
+def _read_again(bundles: Sequence[AnalysisContextBundle]) -> bool:
+    """Whether a campaign may be read more than once, so that a read spends only a part of its 1 in 20."""
+    looks = [one.reading_scope.looks for one in bundles]
+    return any(one is None or read_share(one.planned, one.taken) < 1 for one in looks)
+
+
+def _shown_said(bundles: Sequence[AnalysisContextBundle], *, pairs: bool) -> str:
     """What "shown" promises over a campaign's aspects (:func:`~threetears.evals.analysis.report.luck_words.shown_means`);
     empty where an aspect does not count its cases."""
     cases = [
@@ -204,7 +223,7 @@ def _shown_said(bundles: Sequence[AnalysisContextBundle]) -> str:
     ]
     if not cases:
         return ""
-    promised = promise(bundles)
+    promised = promise(bundles, pairs=pairs)
     return shown_means(promised.at_most, fewest=min(cases), unknown=promised.unknown, apart=promised.apart)
 
 

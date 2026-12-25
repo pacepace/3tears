@@ -2,7 +2,7 @@
 
 The figure is how often two versions that behave alike would differ by at least what was observed: on a comparison the
 campaign is decided on, somewhere among all of them (:mod:`~threetears.evals.analysis.shown`), which is what calls it; on
-a quick comparison's, at most, over every read it may have (:data:`QUICK_LUCK`), which calls it too; on any other, its own
+a quick comparison's, at most, over every read it may have (:func:`quick_luck`), which calls it too; on any other, its own
 (:func:`~threetears.evals.analysis.luck.luck_p`). It is said as that and nothing more: "luck alone would
 do this 6% of the time", never "a 6% chance this is a coincidence", which is a different claim the figure does not measure.
 Every page, table, chart note and figure-key filter reads its words here, so one luck never reads as two bands.
@@ -33,7 +33,6 @@ from threetears.evals.analysis.style import ADDITIONS_UNTIMED, COUNTED_SINCE, NO
 
 __all__ = [
     "HALF_THE_TIME",
-    "HOW_TO_READ_LUCK",
     "LIKELY_RANGE",
     "LUCK_HEADER",
     "LUCK_NOT_READ",
@@ -46,12 +45,10 @@ __all__ = [
     "ADJUSTED_FOR",
     "CALLED_INTERVAL",
     "SO_HEADER",
-    "HOW_TO_READ_LEADS",
     "LEAD",
     "LUCK_ALONE",
     "LUCK_AMONG",
     "NOT_SHOWN",
-    "QUICK_LUCK",
     "NO_WORSE",
     "SHOWN_WORSE_WITHIN",
     "MARGIN_AND_LUCK",
@@ -63,12 +60,15 @@ __all__ = [
     "could_be_chance",
     "how_to_read_luck",
     "quick_luck",
+    "accepted_words",
+    "few_said",
     "inside_clause",
     "inside_verdict",
     "Withheld",
     "not_judged",
     "rules_nothing_out",
     "lead_clause",
+    "moved_alike_clause",
     "lead_verdict",
     "likely_range_head",
     "likely_range_level",
@@ -126,15 +126,16 @@ NOT_SHOWN: Final = "not shown"
 LEAD: Final = "a lead"
 
 #: What such a figure is, once where a page prints one.
-HOW_TO_READ_LEADS: Final = "A lead is outside what the campaign decides, so it has its own luck and no verdict."
+_HOW_TO_READ_LEADS: Final = "A lead is outside what the campaign decides, so it has its own luck and no verdict."
 
 #: What a gap comes to that so few cases could hardly ever show: that nothing was seen says nothing.
 TOO_FEW_END: Final = "too few to tell"
 TOO_FEW: Final = f"only {{cases}} cases, {TOO_FEW_END}"
 TOO_FEW_ONE: Final = f"only 1 case, {TOO_FEW_END}"
-#: The same where enough cases ran, and too few of them came out differently on the two for any gap to be shown.
-TOO_FEW_APART: Final = f"differed on only {{cases}} cases, {TOO_FEW_END}"
-TOO_FEW_APART_ONE: Final = f"differed on only 1 case, {TOO_FEW_END}"
+#: The same where enough cases ran, and too few of them came out differently on the two for any gap to be shown: a cell's, and
+#: a sentence's that has said how large the gap is.
+_TOO_FEW_APART: Final = f"only {{apart}} of {{cases}} cases differed, {TOO_FEW_END}"
+_TOO_FEW_APART_SAID: Final = f"but only {{apart}} of {{cases}} cases came out differently, {TOO_FEW_END}"
 
 #: From here up a cost is said as a multiple of the control's; under it, as a percentage more or less.
 _TIMES_FROM: Final = 1.5
@@ -276,44 +277,41 @@ LUCK_AMONG: Final = "Luck alone would do this {luck}, on at least one of {over} 
 #: What the figure is, before what it counts.
 _LUCK_IS: Final = "“Luck” is how often two identical versions would differ at least this much"
 
-#: When a gap is shown, likely or neither, in one sentence, off the edges :func:`luck_band` reads and the words every
-#: verdict carries, so an edge moved is moved here too. It is said once on a page, on what the figure decides.
+_SHOWN_AT, _LIKELY_AT = (FixedForms().share(edge).text for edge in (SIGNIFICANCE_ALPHA, _LIKELY))
+
+#: When a gap is shown, likely or neither, a sentence each, off the edges :func:`luck_band` reads and the words every
+#: verdict carries, so an edge moved is moved here too. It is said once on a page, on what the figure decides. "Likely" is
+#: never said of the gap being real: a luck of 6% does not make a gap 94% likely to be.
 _EXPLAINED: Final = (
-    f"A gap is shown when its luck is {FixedForms().share(SIGNIFICANCE_ALPHA).text} or less, likely up to "
-    f"{FixedForms().share(_LIKELY).text}, and {LUCK_TAGS['chance']} above that."
+    f"At {_SHOWN_AT} or less, a gap is shown. Over {_SHOWN_AT} and up to {_LIKELY_AT} it is likely better or worse, but not "
+    f"shown. Over {_LIKELY_AT} it {LUCK_TAGS['chance']}."
 )
 #: The same on a page whose gaps another test calls: an input stored before a campaign's comparisons were read together, and a
 #: question about a score, whose figure is of one read while its evidence is read after every case.
 _EXPLAINED_BY_TEST: Final = (
-    f"A gap is shown where its test calls it; any other is likely up to a luck of {FixedForms().share(_LIKELY).text}, and "
-    f"{LUCK_TAGS['chance']} above that."
+    f"A gap is shown where its test calls it. Any other, up to a luck of {_LIKELY_AT}, is likely better or worse, but not "
+    f"shown. Over {_LIKELY_AT} it {LUCK_TAGS['chance']}."
 )
 
-#: The line that explains the figure near the top of a page, once. It opens on the fact, with no lead-in saying that it
-#: explains something (owner, 2026-12-24). This is a quick comparison's, whose luck is its own; :func:`how_to_read_luck` is
-#: a campaign's.
-HOW_TO_READ_LUCK: Final = f"{_LUCK_IS}. {_EXPLAINED}"
+#: What a quick comparison's figure is besides, right after the line that explains luck (:func:`quick_luck`): its bet may be
+#: read whenever the reader likes, so it is a ceiling over every read, and over every arm.
+_QUICK_LUCK: Final = "The true figure may be lower: this one already allows for every version and every time you looked"
 
 
-#: What a quick comparison's figure is besides, right after that line (:func:`quick_luck`): its bet may be read whenever the
-#: reader likes, so it holds over every read together. A reading no bet can take (one that declares no range) keeps a figure
-#: of one read.
-QUICK_LUCK: Final = (
-    "On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read."
-)
-
-
-def quick_luck(once_on: str = "") -> str:
-    """The sentence that calls a quick comparison's figures a ceiling (:data:`QUICK_LUCK`), true of every one on the page.
+def quick_luck(once_on: str = "", *, unranged: bool = False) -> str:
+    """The sentence that calls a quick comparison's figures a ceiling, true of every one on the page.
 
     :param once_on: The aspects whose figures are each one read's, as a sentence lists them: a question about a score, whose
         bet leans toward the side it asks about, so that its evidence calls a gap and not the figure. Empty where there is
         none.
-    :return: The sentence.
+    :param unranged: Whether some other figure on the page is of a reading that declares no range, which no bet can take, so
+        that it keeps the figure of one read.
+    :return: The sentence, and the one that says what such a figure counts.
     """
-    if not once_on:
-        return QUICK_LUCK
-    return f"{QUICK_LUCK.removesuffix('.')}, except on {once_on}, where it counts one read and the evidence is what shows a gap."
+    said = f"{_QUICK_LUCK}."
+    if once_on:
+        said = f"{_QUICK_LUCK}, except on {once_on}, where it counts one read and the evidence is what shows a gap."
+    return f"{said} A reading that declares no range, such as a cost, counts one read." if unranged else said
 
 
 def how_to_read_luck(
@@ -323,10 +321,11 @@ def how_to_read_luck(
     leads: bool = False,
     called: Literal["figure", "test"] | None = "figure",
 ) -> str:
-    """The line that explains the figure and the words it goes with (:data:`HOW_TO_READ_LUCK`), on a page whose campaign is
-    decided on ``over`` comparisons read together.
+    """The line that explains the figure and the words it goes with, near the top of a page, once. It opens on the fact, with
+    no lead-in saying that it explains something (owner, 2026-12-24).
 
-    :param over: How many; None on a page whose figures are each their own.
+    :param over: How many comparisons the page's campaign is decided on, read together; None on a page whose figures are
+        each their own, as a quick comparison's are.
     :param rereads: Whether the figure is raised for the other times the campaign may be read, as on any but a plan of one
         look (:func:`~threetears.evals.analysis.significance.read_share`).
     :param leads: Whether the page prints a lead's figure too, which the line then says is none of them.
@@ -337,7 +336,7 @@ def how_to_read_luck(
     counts = f" on any of the campaign's {over} deciding comparisons" if over is not None and over > 1 else ""
     counts += ", counting every time it may be read" if over is not None and rereads else ""
     explained = {"figure": _EXPLAINED, "test": _EXPLAINED_BY_TEST, None: ""}[called]
-    return " ".join(filter(None, (f"{_LUCK_IS}{counts}.", explained, HOW_TO_READ_LEADS if leads else "")))
+    return " ".join(filter(None, (f"{_LUCK_IS}{counts}.", explained, _HOW_TO_READ_LEADS if leads else "")))
 
 
 #: Why how often a campaign could call anything by luck is not known, in place of what "shown" would promise.
@@ -345,7 +344,17 @@ _RATE_UNKNOWN: Final = {
     "uncounted": "the reads before this one are not all recorded",
     "untimed": ADDITIONS_UNTIMED,
     "sized": "its test was never measured over this many reads",
+    "chosen": "what is compared was chosen after the results",
 }
+
+
+def rate_unknown(why: str) -> str:
+    """That no page can say how often luck alone would have the campaign call anything, and why.
+
+    :param why: Why, as :func:`~threetears.evals.analysis.promise.promise` names it.
+    :return: The sentence.
+    """
+    return f"How often luck alone would show a gap here is not known: {_RATE_UNKNOWN[why]}."
 
 
 def shown_means(at_most: float | None, *, fewest: int, unknown: str | None = None, apart: bool = False) -> str:
@@ -361,7 +370,7 @@ def shown_means(at_most: float | None, *, fewest: int, unknown: str | None = Non
     """
     alike = "If the versions behaved alike, at most"
     if at_most is None:
-        said = f"How often luck alone would show a gap here is not known: {_RATE_UNKNOWN[unknown or 'uncounted']}."
+        said = rate_unknown(unknown or "uncounted")
     elif at_most <= SIGNIFICANCE_ALPHA:
         said = f"{alike} 1 campaign in {FixedForms().one_in(SIGNIFICANCE_ALPHA).text} would show any gap."
     else:
@@ -618,9 +627,14 @@ def _no_way(cases: int | None, needs: int | None, apart: int | None, *, pending:
     it runs all the same."""
     if cases is not None and (cases < needs if needs is not None else too_few_cases(cases)):
         return TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
-    if needs is not None and apart and apart < needs:
-        return TOO_FEW_APART_ONE if apart == 1 else TOO_FEW_APART.format(cases=apart)
+    if _few_apart(cases, needs, apart):
+        return _TOO_FEW_APART.format(apart=apart, cases=cases)
     return None if pending else NO_CLEAR_DIFFERENCE
+
+
+def _few_apart(cases: int | None, needs: int | None, apart: int | None) -> bool:
+    """Whether too few of a gap's cases came out differently for any gap to be shown, of cases enough to show one."""
+    return cases is not None and needs is not None and cases >= needs and 0 < (apart or 0) < needs
 
 
 def luck_way(band: Literal["shown", "likely"], way: str) -> str:
@@ -639,6 +653,18 @@ def _way(better: bool | None, up: bool) -> str:
 
 def _costs(up: bool) -> str:
     return "costs more" if up else "costs less"
+
+
+def few_said(cases: int | None, needs: int | None, apart: int | None) -> str | None:
+    """How a sentence that has said how large a gap is goes on where too few of its cases came out differently for any gap to
+    be shown, as :func:`luck_verdict` reads its cases.
+
+    :param cases: The paired cases.
+    :param needs: The fewest that must come out differently before any gap can be shown.
+    :param apart: How many did.
+    :return: ``but only 4 of 20 cases came out differently, too few to tell``; None where that is not why.
+    """
+    return _TOO_FEW_APART_SAID.format(apart=apart, cases=cases) if _few_apart(cases, needs, apart) else None
 
 
 def luck_clause(
@@ -699,6 +725,23 @@ def luck_clause(
         said, comma, unshown = luck_way(band, way).partition(",")
         said = f"{arm} {said} than {control}{better_end}{comma}{unshown}"
     return f"{said} ({does})" if does else said
+
+
+def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str = "") -> str:
+    """What a gap comes to in a page's first lines where the margin's own test shows it inside the margin: with the margin's
+    size, which a cell leaves to the column beside it (:func:`inside_verdict`).
+
+    :param margin: The margin's size in the page's form, with no unit where it is ``points``.
+    :param worse: Whether the gap is shown worse all the same.
+    :param points: Whether the margin is in points.
+    :param than: What the arm is worse than, opening on its space (`` than v1``); empty where the sentence has said it.
+    :return: ``shown worse than v1, within the 25-point margin you accept``, ``no more than 5 points worse, the most you
+        accept``.
+    """
+    if worse:
+        return f"shown worse{than}, within the {margin}{'-point' if points else ''} margin you accept"
+    unit = "" if not points else " point" if margin == "1" else " points"
+    return f"no more than {margin}{unit} worse{than}, the most you accept"
 
 
 def inside_verdict(arm: str, *, worse: bool, multiple: float | None = None) -> str:
@@ -770,14 +813,29 @@ def lead_clause(
     :param figure: As :func:`luck_clause` reads it.
     :return: ``v2 reads higher than v1, a lead (luck alone would do this 3% of the time)``; with no closing stop.
     """
-    if multiple is not None:
-        size = _spend_size(multiple)
-        said = f"{arm} {size} {'as' if size.endswith((' as much', ' the same')) else 'than'} {control}"
-    elif up is None:
+    if multiple is None and up is None:
         return f"{arm} {_THE_SAME} as {control}"
-    else:
-        said = f"{arm} reads {'higher' if up else 'lower'} than {control}"
+    said = _moved(arm, control, up=bool(up), multiple=multiple)
     return f"{said}, {LEAD} (luck alone would do this {luck_said(luck)})" if figure else f"{said}, {LEAD}"
+
+
+def _moved(arm: str, control: str, *, up: bool, multiple: float | None) -> str:
+    if multiple is None:
+        return f"{arm} reads {'higher' if up else 'lower'} than {control}"
+    size = _spend_size(multiple)
+    return f"{arm} {size} {'as' if size.endswith((' as much', ' the same')) else 'than'} {control}"
+
+
+def moved_alike_clause(arm: str, control: str, *, up: bool, multiple: float | None = None) -> str:
+    """Two arms on a measure every case of which changed by the same amount, which no test can set against luck.
+
+    :param arm: The arm, as the reader knows it.
+    :param control: The arm it is read against.
+    :param up: Whether the arm reads higher.
+    :param multiple: As :func:`luck_verdict` reads it.
+    :return: ``v2 costs 2.0× as much as v1, not judged (every case changed by the same amount)``, with no closing stop.
+    """
+    return f"{_moved(arm, control, up=up, multiple=multiple)}, {LUCK_WITHHELD['constant'].aside}"
 
 
 def _spend_size(multiple: float) -> str:

@@ -12,7 +12,7 @@ Mutations that turn this file red (each run against a saved copy and restored fr
 
 - ``what_decides``: every asked reading deciding with none declared; the pass rate alone whatever axes are named; a
   late primary deciding alone; the pass rate deciding an aspect that has none.
-- ``Deciding.primary``: matching the pass rate whether or not ``passed`` is named; dropping the ``goal_check_of``
+- ``DecidedOn.primary``: matching the pass rate whether or not ``passed`` is named; dropping the ``goal_check_of``
   branch, so a check declared by its text falls to the leads.
 - ``multiple_comparisons``: folding the leads into ``families``; ``_lead_family``: giving a lead a verdict or a
   corrected p, or reading its interval at the family's level.
@@ -285,13 +285,15 @@ class TestNoneDeclared:
         assert bundle.multiple_comparisons.exploratory is None
         assert family.disclosure.startswith("Nothing this aspect grades can fail a trial, so it has no pass rate")
 
-    def test_an_aspect_asked_nothing_is_decided_on_its_pass_rate_as_a_lead(self) -> None:
+    def test_an_aspect_asked_nothing_is_decided_on_its_pass_rate(self) -> None:
         bundle = _bundle(_TEN, asked=False)
 
         family = _decision(bundle)
         assert _readings(family) == ["passed"]
         assert family.aspect is None, "no question's family"
-        assert family.disclosure.startswith("This campaign asks no question of this aspect, so what it finds is a lead")
+        assert family.disclosure.startswith(
+            "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead. "
+        )
         assert len(_readings(_leads(bundle))) == 10
 
     def test_asked_nothing_and_with_no_pass_rate_nothing_decides(self) -> None:

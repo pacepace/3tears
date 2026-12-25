@@ -22,8 +22,6 @@ import pytest
 from threetears.evals.actions import Caller, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis import assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import (
-    NO_DESIGN_EXPLORATORY,
-    NO_QUESTION_EXPLORATORY,
     AnalysisContextBundle,
 )
 from threetears.evals.analysis.campaigns import set_campaign_control
@@ -251,6 +249,9 @@ async def _exploratory(tool: MountedTool) -> tuple[OpsFixture, str, AnalysisCont
 #: How line 2 of a report opens when no question was declared before the run.
 _EXPLORATORY_BASIS = "Exploratory: "
 
+#: What decides an aspect no question is asked of.
+_UNASKED = "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+
 
 def _exploratory_said(report: Report) -> list[DisclosureBlock]:
     return [block for block in report.blocks if isinstance(block, DisclosureBlock) and _EXPLORATORY_BASIS in block.text]
@@ -260,11 +261,12 @@ async def test_the_bundle_calls_an_undeclared_campaign_exploratory_once(evals: M
     _fixture, _campaign_id, bundle = await _exploratory(evals)
 
     assert bundle.declared is None
-    assert bundle.reading_scope.disclosure == NO_DESIGN_EXPLORATORY
+    assert bundle.reading_scope.disclosure == (
+        f"{_UNASKED} It declares no design, so the one its comparisons read was inferred from the runs."
+    )
     assert bundle.reading_scope.exploratory_measures == [] and bundle.reading_scope.exploratory_dimensions == [], (
         "said once for the campaign, never on every reading"
     )
-    assert "inferred from the runs" in NO_DESIGN_EXPLORATORY and "confirm nothing" in NO_DESIGN_EXPLORATORY
 
 
 async def test_the_code_only_report_says_so_once_on_its_first_screen(evals: MountedTool) -> None:
@@ -296,4 +298,4 @@ async def test_a_declared_campaign_with_no_question_keeps_the_no_question_line(e
 
     bundle = off_loop(assemble_context_bundle, stored, storage=eval_host.storage, profile=eval_host.profile)
 
-    assert bundle.reading_scope.disclosure == NO_QUESTION_EXPLORATORY, "a declared design is not called undeclared"
+    assert bundle.reading_scope.disclosure == _UNASKED, "a declared design is not called undeclared"

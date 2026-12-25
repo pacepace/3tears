@@ -26,11 +26,11 @@ from threetears.evals.analysis.bundle.schema import (
     ComparisonFamily,
     FamilyComparison,
 )
-from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.caveats import UnkeptPlan, plan_unshown
 from threetears.evals.analysis.comparison_luck import comparison_luck, decided_family, luck_read
 from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.luck import LUCK_EDGE
-from threetears.evals.analysis.report.keys.vocabulary import _control, joint_guarantee, on_lead_aspect, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import _control, joint_guarantee, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LEAD,
@@ -45,6 +45,7 @@ from threetears.evals.analysis.report.luck_words import (
     LuckBand,
     RangeKind,
     could_be_chance,
+    few_said,
     how_to_read_luck,
     inside_clause,
     inside_verdict,
@@ -53,6 +54,7 @@ from threetears.evals.analysis.report.luck_words import (
     luck_aside,
     luck_band,
     luck_beside,
+    moved_alike_clause,
     luck_clause,
     luck_said,
     luck_verdict,
@@ -79,6 +81,7 @@ __all__ = [
     "family_unkept",
     "luck_explained",
     "luck_withheld",
+    "moved_alike",
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
@@ -297,6 +300,14 @@ class ChangeLuck:
         )
 
     @property
+    def few_apart(self) -> str | None:
+        """How a sentence that has said how large the change is goes on where too few of its cases came out differently for
+        any gap to be shown (:func:`~threetears.evals.analysis.report.luck_words.few_said`); None where that is not what it
+        comes to."""
+        otherwise = self.shown or self.undecided or self._inside or (self.lead and not self.too_few)
+        return None if otherwise or not could_be_chance(self.luck) else few_said(self.cases, self.needs, self.apart)
+
+    @property
     def said(self) -> str:
         """What the change comes to, the arm left to the row or the sentence: ``shown worse``."""
         return self.verdict()
@@ -394,7 +405,9 @@ def luck_explained(on: Mapping[str, Sequence[ChangeLuck]], *, rereads: bool, lea
     if not any(change.at_most for change in held):
         return said
     once = [name for name, changes in decided.items() if changes and not any(change.at_most for change in changes)]
-    return f"{said} {quick_luck(listed(once) if once else '')}"
+    # Off those aspects, a figure that is no ceiling is one no bet could take.
+    unranged = any(not change.at_most for name, changes in on.items() if name not in once for change in changes)
+    return f"{said} {quick_luck(listed(once) if once else '', unranged=unranged)}"
 
 
 #: The units a measure of money states its figures in.
@@ -515,7 +528,7 @@ def adjusted_over(family: ComparisonFamily) -> int | None:
 
 def family_unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPlan | None:
     """Whether a family is not shown to hold the level it is for over the aspect's looks, planned or not, on the tests its
-    own comparisons are read by (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`).
+    own comparisons are read by (:func:`~threetears.evals.analysis.caveats.plan_unshown`).
 
     :param bundle: The aspect's evidence.
     :param family: The family.
@@ -592,14 +605,13 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         return None
     described = bundle.measure_catalog.get(comparison.name) if comparison.reading == "measure" else None
     spend = described is not None and described.unit in _DOLLARS and not comparison.higher_is_better
-    base, own = _cost_levels(bundle, comparison) if spend else (None, None)
     return ChangeLuck(
         luck=luck,
         better=(comparison.delta > 0) == comparison.higher_is_better,
         up=comparison.delta > 0,
         within=comparison.verdict == "equivalent" or comparison.within_margin,
         spend=spend,
-        multiple=own / base if spend and base is not None and own is not None and base > 0 and own > 0 else None,
+        multiple=_cost_multiple(bundle, comparison) if spend else None,
         range=held.get("luck_range"),
         cases=held.get("baseline_n_cases"),
         unknown=unknown,
@@ -632,6 +644,30 @@ def _unknown(held: Mapping[str, Any]) -> UnknownTrials | None:
     """The unread trials that a luck read off a bundle allows for."""
     found = held.get("unknown_passes")
     return None if found is None else UnknownTrials.model_validate(found)
+
+
+def moved_alike(bundle: AnalysisContextBundle, comparison: FamilyComparison, arm: str, control: str) -> str | None:
+    """What a comparison comes to where every case of it changed by the same amount, so no test can set it against luck.
+
+    :param bundle: The aspect's evidence.
+    :param comparison: One of its comparisons against the control.
+    :param arm: The arm, as the reader knows it.
+    :param control: The control.
+    :return: The clause (:func:`~threetears.evals.analysis.report.luck_words.moved_alike_clause`); None for any other.
+    """
+    if comparison.delta is None or luck_withheld(bundle, comparison) != "constant":
+        return None
+    described = bundle.measure_catalog.get(comparison.name)
+    spend = described is not None and described.unit in _DOLLARS and not comparison.higher_is_better
+    return moved_alike_clause(
+        arm, control, up=comparison.delta > 0, multiple=_cost_multiple(bundle, comparison) if spend else None
+    )
+
+
+def _cost_multiple(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    """How many times the control's cost the arm's is (:func:`_cost_levels`); None where either is not over nothing."""
+    base, own = _cost_levels(bundle, comparison)
+    return own / base if base is not None and own is not None and base > 0 and own > 0 else None
 
 
 def _cost_levels(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> tuple[float | None, float | None]:

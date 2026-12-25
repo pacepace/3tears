@@ -25,7 +25,7 @@ from pathlib import Path
 
 import pytest
 
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, quick_luck
 from threetears.evals.analysis import campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
@@ -180,7 +180,10 @@ def test_every_first_screen_rate_carries_its_count(rungs: dict[str, _Rung], name
     for block in _said(page.blocks):
         # The line that explains luck names the edges of its bands, and a quick comparison's ends with what its own luck
         # is: no rate this page read.
-        explains = block.text in (HOW_TO_READ_LUCK, f"{HOW_TO_READ_LUCK} {QUICK_LUCK}")
+        explains = block.text in (
+            how_to_read_luck(None),
+            *(f"{how_to_read_luck(None)} {quick_luck(unranged=unranged)}" for unranged in (False, True)),
+        )
         if _RATE.search(block.text) and block.section != "warnings" and not explains:
             assert _COUNT.search(block.text), block.text
     # The scorecard's matrix, which a desktop's first screen shows under the caveats: each rate cell its count.

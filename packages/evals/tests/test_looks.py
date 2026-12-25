@@ -49,7 +49,7 @@ from threetears.evals.analysis.report.serialize_md import campaign_report_markdo
 from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
-from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
+from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, plan_unshown, unkept_plan
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.floors import (
     floor_projection,
@@ -64,7 +64,7 @@ from threetears.evals.analysis.report.charts import drawn_head
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of
 from threetears.evals.analysis.report.model import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.number_forms.intervals import interval_level, level_text
 from threetears.evals.analysis.report.parts.full_results import every_table
@@ -123,7 +123,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema.job_lease import JobLoss
 from packages.evals.tests.campaign_moment_support import CONTROL as NAMED_CONTROL
-from packages.evals.tests.campaign_moment_support import Launch, campaign_at
+from packages.evals.tests.campaign_moment_support import Launch, campaign_at, raised
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -1250,10 +1250,20 @@ def test_a_floor_pays_for_no_look_so_a_second_one_nobody_planned_names_it_with_i
 
 
 def _restated(built: ReportInput, **looks: object) -> ReportInput:
-    """``built`` with its aspect's looks set as ``looks`` says, and its caveat list raised again on read."""
+    """``built`` with its aspect's looks set as ``looks`` says, what its calls then promise restated as a build would (a
+    plan read past is no reason, since it calls nothing), and its caveat list raised again on read."""
+    restated = Looks(**looks)  # type: ignore[arg-type]
+    unshown = plan_unshown(restated)
+    kept = unshown is None or unshown.why == "past"
+    decided = built.meta.called_at_most is not None or built.meta.called_unknown is not None
+    promised = {
+        "called_at_most": SIGNIFICANCE_ALPHA if kept else None,
+        "called_unknown": None if kept or unshown is None else unshown.why,
+    }
     return built.model_copy(
         update={
-            "aspects": [aspect.model_copy(update={"looks": Looks(**looks)}) for aspect in built.aspects],  # type: ignore[arg-type]
+            "meta": built.meta.model_copy(update=promised if decided else {}),
+            "aspects": [aspect.model_copy(update={"looks": restated}) for aspect in built.aspects],
             "caveat_list": None,
         }
     )
@@ -1963,44 +1973,38 @@ def _glyph_key(page: CampaignReport) -> str:
     return key
 
 
-def test_a_change_of_several_candidates_states_the_chance_of_any_wrong_call_until_its_plan_is_past() -> None:
+def test_the_line_under_a_matrix_names_what_its_marks_draw_and_what_a_declared_margin_s_band_is() -> None:
+    """Each mark draws the change's likely range, as the next table heads it; where a margin is declared the band beside it
+    is that margin, and only there does the line say so."""
+    launched = [Launch(NAMED_CONTROL, raised(0)), Launch("v2", raised(9))]
+    plain, declared = (_glyph_key(campaign_at(launched, planned=1, margin=margin).report) for margin in (None, 80.0))
+    drawn = f"Each mark is v2's change from {NAMED_CONTROL} (the tick) with its likely range;"
+    assert plain.endswith(f"{drawn} right is better.")
+    assert declared.endswith(f"{drawn} the band is the margin; right is better.")
+
+
+def test_a_change_of_several_candidates_states_the_chance_of_any_wrong_call_however_often_it_is_read() -> None:
     """Owner ruling, 2026-12-24: every row a campaign is decided on is corrected together, across its candidates, its
-    aspects and its looks. So the Methods paragraph states one chance, that anything is wrongly called, once read or
-    read again with no plan, since each look pays for its calls. Past a plan nothing is left to spend: the level is
-    said with what it needed. The glyph key prints none on any (owner ruling, 2026-12-25)."""
+    aspects and its looks. So the Methods paragraph states one chance, that anything is wrongly called: read once, read again
+    with no plan, since each look pays for its calls, and past a plan, since nothing is left to call with. The glyph key
+    prints none on any (owner ruling, 2026-12-25)."""
     shape = s1_change()
-    size = shape.readings.family_size
-    joint, chance = (
-        f"95% (adjusted for {size} comparisons)",
-        "the chance that anything is wrongly shown better or worse is at most 5%",
-    )
-    for page in (shape.page(), _read_past(shape, None)):
-        assert _glyph_key(page).endswith("with its interval; right is better.")
-        assert chance in campaign_report_markdown(page)
-    past = _read_past(shape, 2)
-    methods = campaign_report_markdown(past)
-    assert (
-        f"{joint} is the level the calls of better and worse are held to together over the 2 looks the design plans; the most "
-        "looks any contrast behind the pass rate on billing, Reply cites policy check on tone, Reply total check on tone, "
-        "the pass rate on tone and the pass rate on refunds had is 3, past the plan, so it is not shown."
-    ) in methods
-    assert chance not in methods
-    assert _glyph_key(past).endswith("with its interval; right is better.")
+    for page in (shape.page(), _read_past(shape, None), _read_past(shape, 2)):
+        assert _glyph_key(page).endswith("with its interval; the band is the margin; right is better.")
+        said = campaign_report_markdown(page)
+        assert "the chance that anything is wrongly shown better or worse is at most 5%" in said
+        assert "past the plan, so it is not shown" not in said
 
 
-def test_a_choice_past_its_plan_states_its_pairs_level_with_its_condition() -> None:
-    """s2's pairs are one step-down over every pair, so the level is the intervals' together; past the plan, the note
-    under the pairs states it with its condition, in place of saying which arm is ahead is read at it."""
+def test_a_choice_past_its_plan_states_no_level_its_pairs_are_called_at() -> None:
+    """s2's pairs are one step-down over every pair, so the level is the intervals' together; past the plan none is judged,
+    so no line says what a call is read at, and the first says which read this is."""
     shape = s2_choice()
-    held = "Which arm is shown ahead is read at 95% (adjusted for 3 comparisons)."
+    held = "Which arm is shown better is read at 95% (adjusted for 3 comparisons)."
     assert held in campaign_report_markdown(shape.page()).splitlines()
     said = campaign_report_markdown(_read_past(shape, 2))
-    assert held not in said.splitlines()
-    assert (
-        "95% (adjusted for 3 comparisons) is the level the calls of better and worse are held to together over the 2 looks the "
-        "design plans; the most looks any contrast behind the pass rate on answers had is 3, past the plan, so it is "
-        "not shown."
-    ) in said.splitlines()
+    assert held not in said.splitlines() and "past the plan, so it is" not in said
+    assert "**No pair is judged, since this is read 3 of a plan of 2. " in said
 
 
 def test_a_second_look_at_an_aspect_that_claims_nothing_qualifies_the_method_only() -> None:

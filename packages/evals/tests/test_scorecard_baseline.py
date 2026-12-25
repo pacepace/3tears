@@ -193,7 +193,7 @@ def test_the_line_under_the_matrix_names_the_tick_as_the_control_and_says_which_
     # The level each mark's interval is read at, the lowest to the highest where they differ: the 95% the calls are held to
     # together is no interval's own (owner ruling, 2026-12-24), and Method says it.
     assert re.search(
-        r"with its (?:interval|likely range(?: \(adjusted for \d+ comparisons\))?); right is better\.",
+        r"with its (?:interval|likely range(?: \(adjusted for \d+ comparisons\))?);(?: the band is the margin;)? right is better\.",
         line,
     ), line
     assert "read at" not in line, line

@@ -931,7 +931,7 @@ async def test_a_choice_s_call_on_an_arm_shown_behind_is_recorded_and_the_page_w
 
     assert recorded.call.arm == "production"
     first = _first_screen(off_loop(campaign_report, held.host, choice.id, SCOPE))
-    assert "candidate is shown ahead of production on tone." in first
+    assert "candidate is shown better than production on tone." in first
 
 
 async def test_a_campaign_changed_while_its_readings_were_read_refuses_the_call(

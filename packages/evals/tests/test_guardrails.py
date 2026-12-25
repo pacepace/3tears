@@ -297,7 +297,9 @@ class TestReadingsNoQuestionAskedAboutAreExploratory:
         scope = bundle.reading_scope
         assert not scope.questions_declared
         assert scope.exploratory_measures == [] and scope.exploratory_dimensions == []
-        assert scope.disclosure is not None and "every finding it supports is exploratory" in scope.disclosure
+        assert scope.disclosure == (
+            "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+        )
         report = build_code_only_report(bundle, assembled_at="2026-10-09T00:00:00+00:00")
         # Said once, as the verdict line's lead; no reading's line repeats it.
         said = [

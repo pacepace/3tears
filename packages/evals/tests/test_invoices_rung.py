@@ -22,7 +22,7 @@ from types import ModuleType
 
 import pytest
 
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, quick_luck
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CAVEAT
 from threetears.evals.analysis import AnalysisContextBundle, campaign_report_html
@@ -175,22 +175,22 @@ async def test_3a_the_gain_is_all_on_the_noisy_scans(monkeypatch: pytest.MonkeyP
 async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_the_page_says_how_many_would(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    """A question of "no worse" is asked with its margin: the advice keeps the control, naming how far behind low effort
-    could be, and the page's To settle table counts and prices the cases that would show it."""
+    """A question of "no worse" is asked with its margin: the advice keeps the control, since low effort could be worse by more
+    than was accepted, and the page's To settle table says by how much and counts and prices the cases that would show it."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
     module = load(Path("margin.py"), "margin", monkeypatch)
 
     result = await module.within_margin.run(store=":memory:")
     assert result.control == "high" and result.margin == 0.05
     printed = str(result).splitlines()
-    assert printed[0] == (
-        "margin: Advice: keep high. low could be up to 14 points behind high, past the 5 points you allow."
-    )
+    assert printed[0] == ("margin: Advice: keep high. low could be worse by more than the 5 points you accept.")
     (whole,) = result.contrasts("whole_invoice")
     assert (whole["outcome"], whole["interval"]) == ("not_separated", "-16 to +15 pts at 95%")
-    # The margin is a claim about the average gap, read by its own test, so the line says which figure is whose.
-    assert "The margin is read by its own test, which allows low to be as much as 14 points worse." in printed[1]
+    # One worst case beside the gap, its likely range's: the margin's own test and its figure are the methods'.
+    assert "allows low to be as much as 16 points worse or 15 better." in printed[1] and "14 points" not in printed[1]
     page = campaign_report_markdown(result.page).splitlines()
+    methods = report_markdown(result.report).splitlines()
+    assert "The margin is read by its own test, which allows low to be as much as 14 points worse." in methods
     assert (
         "| low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its "
         "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |"
@@ -226,7 +226,7 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # prompts cost under ten cents per 1,000, so the cost column reads per 1,000,000 replies. The page prints a cost,
     # and its provider routing is said in the methods, not between the result and the scoreboard (owner reading,
     # 2026-11-06): the scoreboard follows the result.
-    assert lines[7] == f"{HOW_TO_READ_LUCK} {QUICK_LUCK}"
+    assert lines[7] == f"{how_to_read_luck(None)} {quick_luck(unranged=True)}"
     assert lines[9] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
     assert lines[11] == (
         "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |"

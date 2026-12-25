@@ -30,7 +30,7 @@ import pytest
 
 from threetears.evals.kernel.scoring import PassStandard
 from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
-from threetears.evals.analysis.bundle.deciding import Deciding
+from threetears.evals.analysis.bundle.deciding import DecidedOn
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from packages.evals.tests.factories import make_eval_result
 from packages.evals.tests.simulation_support import FamilyVerdict, at_most, campaign_verdicts
@@ -202,7 +202,7 @@ class TestTheRuleIsTheEngines:
                     measures_judged=[],
                     profile=toyhost_profile(),
                     standard=PassStandard(threshold=4, catalog=bundle.measure_catalog),
-                    deciding=Deciding("asked", asked=True),
+                    deciding=DecidedOn("asked", asked=True),
                 )
             )
 

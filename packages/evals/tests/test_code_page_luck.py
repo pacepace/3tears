@@ -108,7 +108,8 @@ def test_no_part_of_an_aspect_page_prints_a_retired_wording(held: bool) -> None:
 def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
     page = kairo_page()
     for said in (campaign_report_markdown(page), html.unescape(re.sub(r"<[^>]+>", "", campaign_report_html(page)))):
-        for line in (how_to_read_luck(16), shown_means(0.05, fewest=299)):
+        # Kairo's aspect and control were set after its first results, so how often luck would show a gap is not known.
+        for line in (how_to_read_luck(16), shown_means(None, fewest=299, unknown="chosen")):
             assert said.count(line) == 1
             assert said.index(line) < said.index("Scorecard")
         assert RETIRED_UNDECIDED.search(said) is None

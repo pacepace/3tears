@@ -203,8 +203,9 @@ from threetears.evals.analysis.bundle.comparisons import (
 from threetears.evals.analysis.bundle.judges import judge_change
 from threetears.evals.analysis.bundle.counted import (
     AspectVersions,
-    Decided,
+    CountedReadings,
     VersionRun,
+    Counting,
     count_versions,
     ordered,
     ran_apart,
@@ -514,6 +515,15 @@ class _Assembled(NamedTuple):
     looks: AspectLooks
 
 
+def _over_versions(undecided: Undecided, label: str, counting: Counting, most: int) -> Undecided:
+    """What decides one aspect, over the versions the campaign counts there; an aspect nothing has tested yet is counted at
+    the most any other is decided on (``most``), since its own first results may bring as many."""
+    counted = undecided._replace(versions=counting.on(label), late=counting.late[label])
+    if counted.open_ended and not counted.tested:
+        return counted._replace(each=max(counted.each, most))
+    return counted
+
+
 def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> None:
     """Settle which versions the campaign counts on each aspect, call every row it is decided on together, over all its
     aspects, and write each aspect's back
@@ -553,19 +563,17 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
         default=0,
     )
     choice = campaign.control is None and all(arm.role != "control" for arm in campaign.planned_arms)
-    decided: dict[str, Decided] = {}
+    decided: dict[str, CountedReadings] = {}
     for one in aspects:
         if one.undecided is None:
             continue
         bundle, label = one.bundle, one.bundle.aspect
         late = counting.late[label]
-        undecided = one.undecided._replace(versions=counting.on(label), late=late)
-        if undecided.open_ended and not undecided.tested:
-            undecided = undecided._replace(each=max(undecided.each, most))
+        undecided = _over_versions(one.undecided, label, counting, most)
         decided[label] = (
-            Decided(_pairs, int(decides_a_choice(bundle)), 1)
+            CountedReadings(_pairs, int(decides_a_choice(bundle)), 1)
             if choice
-            else Decided(
+            else CountedReadings(
                 int,
                 undecided.each,
                 one.undecided.foreseen,

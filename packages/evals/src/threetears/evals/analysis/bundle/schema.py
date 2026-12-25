@@ -3073,7 +3073,7 @@ class ReadingScope(EvalDocumentModel):
 
     A reading that decides nothing can still be reported, as a lead: it was not looked for, so a
     pattern in it is the kind a reader finds in any data. Labelled where a question was asked, on the
-    readings outside it only; where none was, the whole aspect is exploratory and that is said once
+    readings outside it only; where none was, what decides the aspect and what is a lead is said once
     (``disclosure``), never on every row — a label that fires on every row is one readers learn to skip.
     """
 
@@ -3088,8 +3088,8 @@ class ReadingScope(EvalDocumentModel):
         default_factory=list,
         description=(
             "Each criterion this aspect's readings are judged by that was set after its first result was stored "
-            "(`first_result_at`), or carries no time: the aspect itself and its control where a question asks it, "
-            "then its margin and bars, its primary readings where a question asks it, its guardrails' margins where no question does (under one they carry the "
+            "(`first_result_at`), or carries no time: the aspect itself and its control (where no question asks it, only "
+            "as recorded late, and never on a quick comparison), then its margin and bars, its primary readings where a question asks it, its guardrails' margins where no question does (under one they carry the "
             "aspect's time, which its entry names), and its floors. Every page, listing and page JSON reading this "
             "aspect names each once. It changes no reading. Empty when every criterion came first, or no result with "
             "an orderable time is stored yet."
@@ -3122,9 +3122,9 @@ class ReadingScope(EvalDocumentModel):
     disclosure: str | None = Field(
         default=None,
         description=(
-            "Set when the campaign asks this aspect no question: the one sentence saying every finding is "
-            "exploratory, and, when the aspect declared no design at all (`declared` null), that its design was "
-            "inferred from the runs. None when a question is asked, where the two lists above carry the label."
+            "Set when the campaign asks this aspect no question: what then decides it, and that every other reading is a "
+            "lead; and, when the aspect declared no design at all (`declared` null), that its design was inferred from "
+            "the runs. None when a question is asked, where the two lists above carry the label."
         ),
     )
     # Left out of the document when unset, so a bundle assembled before the field existed serializes, and is
@@ -3134,28 +3134,6 @@ class ReadingScope(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description="How often the aspect's test was looked at, against how often it planned to be.",
     )
-
-
-#: The one sentence an aspect whose campaign asks no question gets, in place of a label on every reading.
-NO_QUESTION_EXPLORATORY = (
-    "This campaign declares no question, so every finding it supports is exploratory: nothing was asked "
-    "before the evidence was read, and a pattern found in it is a lead for a campaign that asks, not an answer."
-)
-
-#: The same sentence for an aspect that declared no design at all — an exploratory one, which is a valid one: it has
-#: no question either, and the arms its comparisons read were inferred from the runs.
-NO_DESIGN_EXPLORATORY = (
-    "This campaign declares no design, so it is exploratory and its readings confirm nothing: nothing was asked "
-    "before the evidence was read, a pattern found in it is a lead for a campaign that declares one, not an "
-    "answer, and the design its comparisons read was inferred from the runs, not declared."
-)
-
-#: The sentence an aspect gets when its campaign asks a question that names none of this aspect's merit axes: the
-#: question is the campaign's, and this aspect is not asked about.
-NO_AXIS_EXPLORATORY = (
-    "This campaign's question names no axis this aspect measures, so every finding this aspect supports is "
-    "exploratory: nothing here was asked about, and a pattern found in it is a lead, not an answer."
-)
 
 
 #: The first bundle shape that reads one aspect of its campaign: a bundle of an earlier shape holds a declaration this
@@ -3239,9 +3217,10 @@ def asks_a_question(declared: AspectDeclaration | None) -> bool:
 
 def late_criteria(declared: AspectDeclaration | None, first_result_at: str | None) -> list[LateCriterion]:
     """Each criterion ``declared`` judges the aspect's readings by that was set after the first of them was stored,
-    or carries no time, in the order a page names them: the aspect and its control (where a question asks it), its
-    margin, its bars, its primary readings (where a question asks it), what its pass is made of, its guardrails' margins (where no question asks it: under one they carry the aspect's time, which
-    its line names), its floors.
+    or carries no time, in the order a page names them: the aspect and its control (where no question asks it, only as
+    recorded late), its margin, its bars, its primary readings (where a question asks it), what its pass is made of, its
+    guardrails' margins (where no question asks it: under one they carry the aspect's time, which its line names), its
+    floors.
 
     **Disclosed, never enforced** (owner, 2026-10-21 and 2026-10-23): a criterion set once its readings were visible
     reads as one set before them, and this is what lets a reader judge. Each is read on its own time: the aspect's
@@ -3267,18 +3246,16 @@ def late_criteria(declared: AspectDeclaration | None, first_result_at: str | Non
         floor.key: (floor.aspect, floor.clause.reading if isinstance(floor.clause, RateDrop) else None)
         for floor in declared.floors
     }
-    # The aspect and its control bear only on what a question confirms and on recommending a candidate, which needs an
-    # asked aspect: where none is asked every reading is a lead and the control is kept whenever they were chosen, so
-    # they are timed only under a question. An eval's campaign asks none, so one filed once its arms had run (as every
-    # eval before #919 was) never reads late for its control. A margin, a bar, a guardrail's margin and a floor each
-    # read or warn on the page whatever is asked (a guardrail breached or not yet shown safe opens the first screen),
-    # so each is timed always. Under a question a guardrail's margin carries the aspect's own time, which the aspect's
-    # line already names, so it is not listed again.
+    # The aspect and its control settle what is compared, and the pass rate is called better or worse whether or not a
+    # question is asked, so each is timed always. With no question a missing time says nothing: only a question's own is
+    # owed one. A margin, a bar, a guardrail's margin and a floor each read or warn on the page whatever is asked (a
+    # guardrail breached or not yet shown safe opens the first screen), so each is timed always too. Under a question a
+    # guardrail's margin carries the aspect's own time, which the aspect's line already names, so it is not listed again.
     asked_aspect = asks_a_question(declared)
-    if asked_aspect:
-        timed.append(("aspect", None, asked))
-        if declared.control is not None:
-            timed.append(("control", None, declared.control.named_at))
+    chosen: list[tuple[CriterionKind, str | None]] = [("aspect", asked)]
+    if declared.control is not None:
+        chosen.append(("control", declared.control.named_at))
+    timed += [(kind, None, at) for kind, at in chosen if asked_aspect or _ordered(at) is not None]
     if declared.margin is not None:
         timed.append(("margin", None, declared.margin_declared_at))
     timed += [("bar", bar.measure_id, asked) for bar in declared.design.bars]
@@ -3341,25 +3318,6 @@ def _instant(stamp: str, what: str) -> datetime:
     if instant.tzinfo is None:
         raise ValueError(f"{what} is stamped {stamp!r}, with no offset, so it cannot be ordered against another time")
     return instant
-
-
-def exploratory_disclosure(declared: AspectDeclaration | None) -> str | None:
-    """The one sentence saying a whole aspect is exploratory, or None when an asked question confirms it.
-
-    One derivation for the bundle's ``reading_scope`` and the report built from a stored analysis, so the two
-    cannot word it differently. An aspect with no design (``declared is None``) is exploratory by definition — that
-    is derived here, never stored as a flag of its own — and says so as such; one whose campaign asks no question
-    gets the no-question line; and one whose campaign asks a question naming no axis of this aspect (its
-    ``merit_axes`` None) the no-axis line. When anything was set is no part of it (:func:`late_criteria`).
-
-    :param declared: What the campaign declared, as the aspect reads it, or None when it declared no design.
-    :return: The disclosure, or None when a question is asked.
-    """
-    if declared is None:
-        return NO_DESIGN_EXPLORATORY
-    if asks_a_question(declared):
-        return None
-    return NO_AXIS_EXPLORATORY if declared.question.strip() else NO_QUESTION_EXPLORATORY
 
 
 class ArmExclusions(EvalDocumentModel):
@@ -4689,8 +4647,8 @@ class AnalysisContextBundle(EvalDocumentModel):
         default_factory=ReadingScope,
         description=(
             "Which readings no declared question asked about: exploratory, reportable as leads and never as "
-            "confirmed answers. Where no question is declared, or no design, one sentence says every finding is "
-            "exploratory. Each criterion set after the aspect's readings were visible (`late_criteria`)."
+            "confirmed answers. Where no question is declared, or no design, `disclosure` says what decides the "
+            "aspect. Each criterion set after the aspect's readings were visible (`late_criteria`)."
         ),
     )
     exclusions: list[ArmExclusions] = Field(
@@ -5887,9 +5845,6 @@ __all__ = [
     "MovementDirection",
     "MultipleComparisons",
     "NEGATIVE_VALUE_IDS_SHOWN",
-    "NO_AXIS_EXPLORATORY",
-    "NO_DESIGN_EXPLORATORY",
-    "NO_QUESTION_EXPLORATORY",
     "NegativeValues",
     "OBSERVED_MECHANISMS",
     "OBSERVED_MECHANISM_PREFIX",
@@ -5916,7 +5871,6 @@ __all__ = [
     "WholeSwing",
     "asks_a_question",
     "evidence_digest",
-    "exploratory_disclosure",
     "fingerprint_digest",
     "host_declarations_digest",
     "late_criteria",

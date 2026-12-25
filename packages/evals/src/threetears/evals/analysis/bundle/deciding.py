@@ -12,7 +12,7 @@ family and the labels from it:
   latency, reliability). An unscoped question names none, so its pass rate alone decides it.
 - **None declared, and nothing the aspect grades can fail a trial,** so there is no pass rate: every reading its
   question asks about.
-- **No question asked:** the pass rate, which reads as a lead; with no pass rate, nothing.
+- **No question asked:** the pass rate; with no pass rate, nothing.
 
 Every other reading is a lead: its gap, its own luck and its own range are shown, and it is called nothing.
 """
@@ -29,6 +29,7 @@ from threetears.evals.analysis.bundle.schema import (
     ComparisonReading,
     CriterionKind,
     LateCriterion,
+    asks_a_question,
     late_criteria,
     question_axes,
 )
@@ -36,7 +37,7 @@ from threetears.evals.analysis.bundle.trials import holds_a_check, reads_a_rate
 from threetears.evals.kernel.declaration import JUDGED_MERIT_AXIS, PASS_RATE_READING, family_measure
 from threetears.evals.kernel.metrics import MeritAxis, MetricDescriptor, goal_check_of
 
-__all__ = ["Deciding", "chosen_after_results", "decides_a_choice", "what_decides"]
+__all__ = ["DecidedOn", "chosen_after_results", "decides_a_choice", "unasked_disclosure", "what_decides"]
 
 #: How a sentence names each axis a question may add to its pass rate.
 _AXIS_WORDS: dict[MeritAxis, str] = {"cost": "cost", "latency": "speed", "reliability": "reliability"}
@@ -46,7 +47,7 @@ _AXIS_WORDS: dict[MeritAxis, str] = {"cost": "cost", "latency": "speed", "reliab
 _CHOOSES_WHAT_IS_READ: frozenset[CriterionKind] = frozenset({"aspect", "control", "pass_rule"})
 
 
-class Deciding(NamedTuple):
+class DecidedOn(NamedTuple):
     """What one aspect is decided on (:func:`what_decides`).
 
     :ivar by: Which rule settled it: ``declared`` primary readings, ones declared ``late``, the ``pass_rate``, every
@@ -55,6 +56,7 @@ class Deciding(NamedTuple):
     :ivar primaries: The primary readings its design declares, in declared order.
     :ivar axes: The axes but quality its question names, whose readings decide beside the pass rate where the pass rate does.
     :ivar after_results: Whether what it reads was chosen after its results (:func:`chosen_after_results`).
+    :ivar rated: Whether it has a pass rate, which is what versions with no control among them are compared on.
     """
 
     by: Literal["declared", "late", "pass_rate", "asked", "nothing"]
@@ -62,6 +64,7 @@ class Deciding(NamedTuple):
     primaries: tuple[str, ...] = ()
     axes: tuple[MeritAxis, ...] = ()
     after_results: bool = False
+    rated: bool = True
 
     def primary(self, reading: tuple[ComparisonReading, str], *, whole_pass: bool) -> set[str]:
         """The declared primary readings ``reading`` is, as the design names them, empty where it is none: the overall pass
@@ -146,12 +149,39 @@ class Deciding(NamedTuple):
             )
         if not self.asked:
             return (
-                "This campaign asks no question of this aspect, so what it finds is a lead: its pass rate is read as "
-                "one, and every other reading keeps its own figures and is called nothing."
+                "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a "
+                "lead."
             )
         named = [_AXIS_WORDS[axis] for axis in self.axes]
         also = f", with its readings on {_listed(named)}, which the question asks about" if named else ""
         return f"No reading was declared to decide this question, so its pass rate decides it{also}; {beside}."
+
+
+#: What decides a quick comparison that asks no question.
+_UNASKED_QUICK = "This comparison asks no question, so every reading decides it, all corrected together."
+
+#: What an aspect that is asked nothing is told of its declaration: it declared no design, or its campaign's question is
+#: about axes it does not measure.
+_NO_DESIGN = "It declares no design, so the one its comparisons read was inferred from the runs."
+_NO_AXIS = "The campaign's question names no axis this aspect measures."
+
+
+def unasked_disclosure(declared: AspectDeclaration | None, deciding: DecidedOn | None) -> str | None:
+    """What decides an aspect its campaign asks no question of, and why nothing is asked of it where that is no plain
+    choice.
+
+    :param declared: What the campaign declared, as the aspect reads it; None when it declared no design.
+    :param deciding: What the aspect is decided on (:func:`what_decides`); None on a quick comparison.
+    :return: The disclosure; None where a question is asked.
+    """
+    if asks_a_question(declared):
+        return None
+    said = [_UNASKED_QUICK if deciding is None else deciding.sentence]
+    if declared is None:
+        said.append(_NO_DESIGN)
+    elif declared.question.strip():
+        said.append(_NO_AXIS)
+    return " ".join(said)
 
 
 def _listed(words: Sequence[str]) -> str:
@@ -169,7 +199,7 @@ def chosen_after_results(late: Iterable[LateCriterion]) -> bool:
     return any(one.criterion in _CHOOSES_WHAT_IS_READ for one in late)
 
 
-def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_result_at: str | None) -> Deciding:
+def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_result_at: str | None) -> DecidedOn:
     """What an aspect of a campaign is decided on (the module's rules). A quick comparison is decided on its first
     grader and is not read here.
 
@@ -185,13 +215,13 @@ def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_resul
     after = chosen_after_results(late)
     beside = tuple(axis for axis in axes or () if axis != JUDGED_MERIT_AXIS)
     if axes is None or declared is None:
-        return Deciding("pass_rate" if rated else "nothing", asked=False, after_results=after)
+        return DecidedOn("pass_rate" if rated else "nothing", asked=False, after_results=after, rated=rated)
     if primaries := tuple(declared.design.primary_readings):
         picked_late = any(one.criterion == "primary_reading" for one in late)
         by: Literal["declared", "late"] = "late" if picked_late else "declared"
-        return Deciding(by, asked=True, primaries=primaries, axes=beside, after_results=after)
+        return DecidedOn(by, asked=True, primaries=primaries, axes=beside, after_results=after, rated=rated)
     # Before its first result an aspect may grade nothing yet known to fail a trial, and still count what it asks about.
-    return Deciding("pass_rate" if rated else "asked", asked=True, axes=beside, after_results=after)
+    return DecidedOn("pass_rate" if rated else "asked", asked=True, axes=beside, after_results=after, rated=rated)
 
 
 def decides_a_choice(bundle: AnalysisContextBundle) -> bool:

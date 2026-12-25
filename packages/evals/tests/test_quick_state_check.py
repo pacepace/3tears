@@ -150,7 +150,10 @@ async def test_a_check_listed_after_a_grader_every_version_meets_leads_as_a_func
         for second in ((_LIT, lit), (lit, _LIT))
     ]
     assert _told(checked) == _told(function)
-    assert "Lit check: v2 ahead of v1, undecided (a secondary reading, which the question leaves open)" in str(checked)
+    assert (
+        "Lit check: v2 reads higher than v1, a lead (luck alone would do this 0.6% of the time); the question is decided "
+        "on Answered score."
+    ) in str(checked)
 
 
 @pytest.mark.parametrize("check", [_LIT, 'state.lit == "yes" or state.lit == "{|%}"'], ids=["plain", "escaped"])

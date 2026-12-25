@@ -49,7 +49,7 @@ from threetears.evals.analysis.stats import (
     bounded_separation_p,
     exact_rate_interval,
 )
-from threetears.evals.analysis.bundle.comparisons import LATE_QUESTION_SENTENCE, LATE_YES_NO_QUESTION_SENTENCE
+from threetears.evals.analysis.bundle.comparisons import LATE_QUESTION_SENTENCE
 from threetears.evals.analysis.style import evidence_grade
 from threetears.evals.storage import InMemoryDocumentStore
 
@@ -436,8 +436,11 @@ async def test_a_yes_no_question_asked_after_the_results_is_read_as_before_and_s
     assert (before.verdict, after.verdict) == ("regressed", "improved")
     assert after.p_raw == pytest.approx(before.p_raw) and after.decided_at_cases == before.decided_at_cases
     assert family.lean is None
-    assert LATE_YES_NO_QUESTION_SENTENCE in str(asked).splitlines()
-    assert LATE_YES_NO_QUESTION_SENTENCE in family.disclosure
+    late = (
+        "The question was set after these results were in. What its decision promises, that at most 1 comparison in 20 of "
+        "versions that behave alike decides anything, does not cover a choice made after them."
+    )
+    assert late in str(asked).splitlines() and late in family.disclosure
     assert LATE_QUESTION_SENTENCE not in str(asked) and LATE_QUESTION_SENTENCE not in family.disclosure
 
 

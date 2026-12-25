@@ -28,7 +28,7 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, grader
-from threetears.evals.analysis.bundle.counted import Counting, Decided
+from threetears.evals.analysis.bundle.counted import CountedReadings, Counting
 from threetears.evals.analysis.report.luck_words import luck_band
 from threetears.evals.analysis.shown import called_at_most
 from threetears.evals.analysis.stats import (
@@ -468,8 +468,8 @@ def test_what_a_page_states_after_an_aspect_brings_more_than_was_counted_for_it_
 def test_a_rate_that_turns_on_when_an_aspect_was_first_read_is_not_stated_where_that_is_not_recorded() -> None:
     at = datetime(2026, 1, 1, tzinfo=UTC)
     counting = Counting(("v2",), {"tone": frozenset()}, {"tone": {"v2": at}}, {"tone": None})
-    assert counting.over_additions({"tone": Decided(int, 3, 2, open_ended=True)}) is None
-    assert counting.over_additions({"tone": Decided(int, 2, 2, open_ended=True)}) == 1.0
+    assert counting.over_additions({"tone": CountedReadings(int, 3, 2, open_ended=True)}) is None
+    assert counting.over_additions({"tone": CountedReadings(int, 2, 2, open_ended=True)}) == 1.0
 
 
 # --- the luck figure --------------------------------------------------------------------------------------------------

@@ -37,7 +37,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.resolve import format_figure, resolve
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, quick_luck
 from threetears.evals.analysis.report.parts.words import SHARED_CASES, cases_counted
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, paired_detectable_difference
@@ -196,13 +196,13 @@ def test_a_quick_page_says_where_its_luck_is_a_ceiling_and_where_it_counts_one_r
         assert page.compare is not None
         return " ".join(page.compare.notes)
 
-    ceiling = QUICK_LUCK.removesuffix(".")
+    ceiling = quick_luck().removesuffix(".")
     assert ceiling not in said(lambda aspect: False)
     assert (
-        f"{HOW_TO_READ_LUCK} {ceiling}, except on Tone, where it counts one read and the evidence is what shows a gap."
+        f"{how_to_read_luck(None)} {ceiling}, except on Tone, where it counts one read and the evidence is what shows a gap."
         in said(lambda aspect: aspect != "place 1")
     )
-    assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in said(lambda aspect: True)
+    assert f"{how_to_read_luck(None)} {quick_luck()}" in said(lambda aspect: True)
 
 
 def test_a_written_page_prints_no_figure_for_a_ceiling_that_rules_nothing_out() -> None:

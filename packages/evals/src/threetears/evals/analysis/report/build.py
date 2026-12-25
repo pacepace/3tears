@@ -49,6 +49,7 @@ from threetears.evals.analysis.report.aspect.contrasts import (
     aspect_verdict,
     contrast_advice,
     contrast_evidence,
+    contrast_lead,
     contrast_rows,
     contrast_verdicts,
     report_cell_labels,
@@ -427,6 +428,7 @@ def _page(
         order=measure_order,
         evidence=contrast_evidence(bundle, forms=forms),
         advice=contrast_advice(bundle, forms=forms),
+        words=contrast_lead(bundle, forms=forms),
     )
     blocks: list[ReportBlock] = [
         # Under the title: the question and the arms, the verdict, then what warns and each report-wide caveat once.

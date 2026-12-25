@@ -1137,6 +1137,17 @@ def _aspect_held(report_input: ReportInput, aspect: Aspect) -> list[str]:
     return found
 
 
+def looks_kept(report_input: ReportInput) -> bool:
+    """Whether the looks a campaign had leave its calls their level: how often it would call anything by luck is known, or is
+    not for another reason than its looks, that what it compares was chosen after the results.
+
+    :param report_input: The report input.
+    :return: Whether they do; False where nothing decides the campaign.
+    """
+    meta = report_input.meta
+    return meta.called_at_most is not None or meta.called_unknown == "chosen"
+
+
 class UnkeptPlan(NamedTuple):
     """Why the level an aspect's looks are read for is not shown to hold over them (:func:`unkept_plan`).
 
@@ -1186,6 +1197,40 @@ def unkept_plan(looks: Looks, tests: Iterable[SeparationTest] | None = None) -> 
     return UnkeptPlan(plan, taken, "sized", unshown) if unshown else None
 
 
+def plan_unshown(
+    looks: Looks | None,
+    tests: Iterable[SeparationTest | Literal["direction"]] | None = None,
+    *,
+    untimed: bool = False,
+) -> UnkeptPlan | None:
+    """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
+    (:func:`unkept_plan`); None where it is, as for every comparison read once.
+
+    An aspect with no plan whose looks were never recorded (``Looks.taken`` None) keeps its level: how its evidence
+    was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
+    down, that they were not recorded.
+
+    A quick comparison's yes/no readings hold their level however often they are read (``direction``,
+    :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
+    one, or where no reading was tested at all, and only the others' tests are asked after where some are.
+
+    :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
+    :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
+    :param untimed: Whether when some comparison was added is not recorded (``VersionsCounted.untimed``).
+    :return: Why the level is not shown, or None.
+    """
+    read_by = None if tests is None else set(tests)
+    owing: set[SeparationTest] | None = None if read_by is None else {test for test in read_by if test != "direction"}
+    if owing is not None and not owing:
+        return None
+    counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
+    if looks is not None and counted and (unkept := unkept_plan(looks, owing)) is not None:
+        return unkept
+    return (
+        UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(sorted(owing or ()))) if untimed else None
+    )
+
+
 def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
     """A caveat per aspect looked at more often than its plan allows, or more than once with none, or whose calls are not
     shown to hold their level over its looks (:func:`unkept_plan`).
@@ -1221,7 +1266,9 @@ def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
         if looks is None:
             continue
         planned, taken = looks.planned, looks.taken
-        unkept = unkept_plan(looks) is not None
+        # Where the campaign's calls are shown to hold their level, a test that is not is a lead's, which calls nothing.
+        owing = () if looks_kept(report_input) else None
+        unkept = unkept_plan(looks, owing) is not None
         if not unkept and (taken or 0) <= (planned or 1):
             continue
         calls = _aspect_calls(report_input, aspect) if unkept else []

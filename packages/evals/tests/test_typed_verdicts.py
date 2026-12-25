@@ -207,14 +207,14 @@ class TestTheGate:
     async def test_each_arm_compared_raises_the_evidence_a_build_fails_on(self) -> None:
         """On a score, evidence reaches ten by luck one time in ten, for each arm: over two arms a build that failed at ten
         would fail on luck one time in five."""
-        for others, exits in (({}, EXIT_GATE_FAILED), ({"v3": 0}, EXIT_OK)):
+        for others, word, exits in (({}, "strong", EXIT_GATE_FAILED), ({"v3": 0}, "moderate", EXIT_OK)):
             arms = {name: _answers(count) for name, count in {"v1": 0, "v2": 5, **others}.items()}
             scored = [grader(_score, range=(0.0, 1.0))]
             result = await Eval(CASES[:20], arms, scored, k=1, name="arms", question="Is v2 better than v1?").run(
                 store=":memory:"
             )
 
-            assert "that v2 is worse is strong (13)" in result.render(), "between ten and twenty, whatever the arms"
+            assert f"that v2 is worse is {word} (13)" in result.render(), "graded by the count its luck uses"
             assert result.exit_code() == exits, others
 
     @pytest.mark.parametrize(

@@ -203,7 +203,7 @@ class DocCompare(EvalDocumentModel):
     several: bool = Field(description="Whether it compares more than one arm, so each row names its own.")
     controlled: bool = Field(
         description="Whether the arm it reads the others against is the control, so a change is what switching brings; "
-        "False for a reference arm, against which every reading is a lead."
+        "False for a reference arm."
     )
     token: str = Field(description="The colour of the arm it reads the others against, a kit token.")
     groups: list[DocCompareGroup] = Field(description="The rows by measure, in the document's order of measures.")

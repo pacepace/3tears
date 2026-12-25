@@ -117,7 +117,7 @@ def call_blocks(
 
     Every override the call stored is said, as stored, whatever the readings on this page now say of it: one that no
     longer warns is marked so, never dropped. Beside them, a floor broken or a bar missed here that the call does not
-    override, and in a choice each pair where another arm is shown ahead of the decided one. The decided arm is read
+    override, and in a choice each pair where another arm is shown better than the decided one. The decided arm is read
     by every key it resolves to (:func:`~threetears.evals.kernel.declaration.resolve_control_arm`), as recording read
     it, so a control stored under an older identity predicate is still found.
 
@@ -187,7 +187,7 @@ def call_blocks(
             lines.append(f"The call does not name the missed bar on {names(aspect)} as overridden: {said}.")
     for pair in readings.pairs:
         if pair.ahead is not None and pair.ahead not in keys and keys & {pair.first, pair.second}:
-            lines.append(f"{pair.ahead_label or pair.ahead} is shown ahead of {decided} on {names(pair.aspect)}.")
+            lines.append(f"{pair.ahead_label or pair.ahead} is shown better than {decided} on {names(pair.aspect)}.")
     return [DisclosureBlock(section="header", source="call", text=line) for line in lines]
 
 
