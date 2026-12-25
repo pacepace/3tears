@@ -4297,6 +4297,43 @@ def test_a_keyed_helper_s_own_helper_calls_are_judged_at_its_callers(tmp_path: P
     assert {"gather", "read_each_joined"} <= functions, found
 
 
+#: a nearest read asked again from a function nested in it, as threetears.core.keyed.point writes it; the same nested
+#: read in a function that is no keyed helper, under a step's name; and a whole read nested in the helper
+_NESTED_HELPER_BODY = """
+    from threetears.interfaces.keyed.point import read_nearest_statement
+
+    async def read_nearest(conn, table, *, by, nearest, limit):
+        async def ranked(ask):
+            sql, params = read_nearest_statement(table, by=by, nearest=nearest, limit=ask)
+            return await conn.fetch(sql, *params)
+
+        async def everything():
+            return await conn.fetch("SELECT id, embedding FROM memories")
+
+        return [*(await ranked(limit)), *(await everything())]
+
+    async def nearest_twice(conn, table, *, by, nearest, limit):
+        async def joined(ask):
+            sql, params = read_nearest_statement(table, by=by, nearest=nearest, limit=ask)
+            return await conn.fetch(sql, *params)
+
+        return await joined(limit)
+"""
+
+
+def test_a_function_nested_in_a_keyed_helper_is_judged_as_its_body(tmp_path: Path) -> None:
+    """Flips if a keyed helper's call of a builder over what its caller hands it is flagged unknown when it is written
+    in a function nested in the helper (``read_nearest``'s ``ranked``, the read it asks again for more rows): the
+    nested function is the helper's body, judged at the helper's callers. Flips the other way if a nested function
+    passes for its own name (``joined`` is a step's name) inside a function that is no keyed helper, or if a whole
+    read written in a function nested in a helper passes for sitting there."""
+    found = _symbols(_config(tmp_path, {"threetears/core/keyed/point.py": _NESTED_HELPER_BODY}))
+    functions = {function for function, _ in found}
+    assert "read_nearest.ranked" not in functions, found
+    assert ("nearest_twice.joined", "unknown-predicate read_nearest_statement(by)") in found, found
+    assert "read_nearest.everything" in functions, found
+
+
 #: acl's visible_customers module as the real one writes it: the set read once, its fragment the listing's visibility
 _VISIBLE_ROWS_BODY = """
     from threetears.core.keyed import Fragment, keyset_rows
