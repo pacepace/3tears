@@ -10,18 +10,6 @@ re-exports the testcontainer + nats fixtures from
 :mod:`threetears.core.testing.fixtures` (test-harness-task-01) so
 every package's integration suite picks them up without redeclaring
 ``pytest_plugins`` in a nested conftest.
-
-also installs a warnings filter for the upstream
-``LangChainPendingDeprecationWarning`` raised by
-``langgraph.checkpoint.serde.jsonplus``'s module-level
-``LC_REVIVER = Reviver()``: that ``Reviver`` is constructed without
-``allowed_objects`` because the module is library code we do not own,
-and the warning is fired at import time -- before the
-``[tool.pytest.ini_options].filterwarnings`` setting is applied. our
-own ``threetears.langgraph.serde.UUIDSafeSerializer`` constructs a
-``JsonPlusSerializer()`` (no ``Reviver`` kwargs are exposed on that
-surface), so there is nothing for us to fix at the call site; revisit
-when langchain-core flips the default in a future release.
 """
 
 from __future__ import annotations
@@ -29,7 +17,6 @@ from __future__ import annotations
 import importlib
 import os
 import sys
-import warnings
 from collections.abc import Iterator
 from datetime import UTC, datetime
 
@@ -53,27 +40,6 @@ os.environ["HF_HUB_OFFLINE"] = "1"
 from threetears.core.testing.open_files import raise_open_files  # noqa: E402
 
 raise_open_files()
-
-# Importing langchain_core re-enables LangChain's own deprecation warnings: its
-# ``__init__`` calls ``surface_langchain_deprecation_warnings()``, which prepends a
-# ``default``-action filter for its ``LangChainPendingDeprecationWarning`` and
-# ``LangChainDeprecationWarning``. A filter installed BEFORE that import sits behind those
-# and loses. So langchain_core is imported first, through its public package, and the
-# ignores below are prepended after it, in front of its own. They match the stdlib bases
-# the LangChain classes derive from (a filter's category matches subclasses), narrowed by
-# the one message, so nothing here binds to ``langchain_core._api``, which is private.
-import langchain_core  # noqa: E402, F401
-
-warnings.filterwarnings(
-    "ignore",
-    message=r"The default value of .allowed_objects. will change in a future version",
-    category=PendingDeprecationWarning,
-)
-warnings.filterwarnings(
-    "ignore",
-    message=r"The default value of .allowed_objects. will change in a future version",
-    category=DeprecationWarning,
-)
 
 # Hypothesis bounds two things by wall clock: each example's run (``deadline``, 200 ms) and the time it takes to
 # draw inputs (the ``too_slow`` health check). On the testament pool a test shares its runner with other batches, so
