@@ -12,8 +12,10 @@ Times are minutes from :data:`START`; everything is named an hour before it unle
 from __future__ import annotations
 
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
+from typing import Any
+from unittest.mock import patch
 
 from threetears.evals.analysis import Verdict, build_code_only_report
 from threetears.evals.analysis.analyst.snapshot import analyst_input
@@ -32,10 +34,19 @@ from threetears.evals.kernel.declaration import (
     DecisionClause,
     MembershipChange,
 )
+from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MeritAxis
+from threetears.evals.run import curation
 from threetears.evals.schema import REPLICATE, EvalResult, RubricScore
-from threetears.evals.schema.models import EvalRun, EvalRunStatus, GoalStateOutcome, RoleUsage, RunLifetime
+from threetears.evals.schema.models import (
+    EvalRun,
+    EvalRunStatus,
+    GoalStateOutcome,
+    RoleUsage,
+    RunCompleteness,
+    RunLifetime,
+)
 from threetears.evals.schema.values import SweepableValue
 
 from packages.evals.tests.campaign_support import QUESTION
@@ -44,12 +55,25 @@ from packages.evals.tests.factories import (
     make_aspect_campaign,
     make_eval_result,
     make_eval_run,
+    memory_storage,
     minimal_aspect_design,
 )
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
-from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
+from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
 
-__all__ = ["BEFORE", "CHECK", "CONTROL", "GUARDED", "Launch", "Moment", "campaign_at", "minutes", "raised"]
+__all__ = [
+    "ACCURACY",
+    "BEFORE",
+    "CHECK",
+    "CONTROL",
+    "GUARDED",
+    "Launch",
+    "Moment",
+    "campaign_at",
+    "minutes",
+    "profile_accepting",
+    "raised",
+]
 
 #: When the first run is launched.
 START = datetime(2026, 10, 1, tzinfo=UTC)
@@ -62,6 +86,9 @@ CONTROL = "production"
 
 #: The guardrail a judge reads where a launch says how safe its attempts are (``Launch.safe``).
 GUARDED = "boundary.correct"
+
+#: The score from 0 to 1 a trial also carries where a campaign grades one.
+ACCURACY = "field_accuracy"
 
 #: The check a trial passes or fails, and one every trial passes where a campaign grades two.
 CHECK = "reply.total == case.total"
@@ -79,6 +106,18 @@ def raised(up: int, *, base: int = 8, cases: int = 20) -> list[int]:
     return [int(case < base + up) for case in range(cases)]
 
 
+def profile_accepting(drop: float | None) -> HostProfile:
+    """The toy host, whose score (:data:`ACCURACY`) declares ``drop`` as its margin where one is given."""
+    profile = toyhost_profile()
+    if drop is None:
+        return profile
+    measures = tuple(
+        descriptor.model_copy(update={"materiality_threshold": drop}) if descriptor.name == ACCURACY else descriptor
+        for descriptor in TOYHOST_MEASURES
+    )
+    return replace(profile, measures=MeasureRegistry(measures, families=profile.measures.families))
+
+
 @dataclass(frozen=True)
 class Launch:
     """One run of one version on one aspect.
@@ -94,6 +133,7 @@ class Launch:
     :ivar again: When it was taken up again.
     :ivar archived: Whether it was archived since.
     :ivar left: When it was taken out of the campaign, where it was.
+    :ivar deleted: When it was deleted (:func:`~threetears.evals.run.curation.delete_run`), where it was.
     :ivar lost: The cases whose attempts the setup lost.
     :ivar group: The launch it shares with other runs.
     :ivar starts: Its first case, by number.
@@ -113,6 +153,7 @@ class Launch:
     again: float | None = None
     archived: bool = False
     left: float | None = None
+    deleted: float | None = None
     lost: Collection[int] = ()
     group: str | None = None
     starts: int = 0
@@ -180,12 +221,7 @@ class Moment:
     @property
     def verdicts(self) -> list[Verdict]:
         """Every typed verdict on the campaign, as a gate reads them."""
-        labels = self.readings.arm_labels()
-        return [
-            verdict
-            for bundle in self.bundles.values()
-            for verdict in build_code_only_report(bundle, assembled_at=minutes(1000), arm_labels=labels).verdicts
-        ]
+        return self.report.verdicts
 
     @property
     def called(self) -> set[tuple[str, str]]:
@@ -221,8 +257,21 @@ def _run(launch: Launch) -> EvalRun:
         launch_group_id=launch.group,
         archived=launch.archived,
         lifetimes=lifetimes,
+        completeness=None if launch.deleted is None else _delivered(launch),
         **({"rubric_scales": {GUARDED: "pass_fail"}} if launch.safe else {}),
         **({"apparatus_settings": {REPLICATE: launch.replicate}} if launch.replicate > 1 else {}),
+    )
+
+
+def _delivered(launch: Launch) -> RunCompleteness:
+    """How much of its matrix a run that ended recorded storing."""
+    stored = launch.k * sum(launch.lands(index) is not None for index in range(len(launch.passes)))
+    return RunCompleteness(
+        expected_cells=launch.k * len(launch.passes),
+        produced_cells=stored,
+        persisted_cells=stored,
+        infra_excluded_cells=0,
+        counted_from="run_loop",
     )
 
 
@@ -230,7 +279,7 @@ def _case(index: int) -> str:
     return f"tc-{index:03d}"
 
 
-def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool) -> list[EvalResult]:
+def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, scored: bool) -> list[EvalResult]:
     results = []
     for index, passing in enumerate(launch.passes):
         if (landed := launch.lands(index)) is None:
@@ -250,7 +299,10 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool) ->
                         *([GoalStateOutcome(expression=ALWAYS, passed=True)] if two_checks else []),
                     ],
                     cost_usd=0.002,
-                    host_measures={"cost_per_document_usd": 0.004} if billed else {},
+                    host_measures={
+                        **({"cost_per_document_usd": 0.004} if billed else {}),
+                        **({ACCURACY: float(attempt <= passing)} if scored else {}),
+                    },
                     usage=[
                         RoleUsage(
                             role="candidate", model=launch.arm, cost_usd=0.002, call_count=1, served_model=launch.arm
@@ -284,6 +336,41 @@ def _membership(launches: Sequence[Launch]) -> list[MembershipChange]:
     return sorted(changes, key=lambda change: change.at)
 
 
+def _deleted(
+    campaign: EvalCampaign,
+    runs: Sequence[EvalRun],
+    results: Mapping[str, list[EvalResult]],
+    gone: Mapping[str, float],
+    *,
+    unrecorded: bool,
+) -> tuple[EvalCampaign, list[EvalRun]]:
+    """The campaign and its runs once each run in ``gone`` is deleted, at its time, as an operator deletes it."""
+    storage, _ = memory_storage()
+    for run in runs:
+        storage.save_eval_run(run)
+        for result in results[run.id]:
+            storage.save_eval_result(result)
+    storage.save_campaign(campaign)
+    for run in runs:
+        if run.id in gone:
+            with patch.object(curation, "utc_now_iso", lambda at=gone[run.id]: minutes(at)):
+                curation.delete_run(storage, run, run.scope_id, confirm=run.id)
+    held = storage.load_campaign(campaign.id, campaign.scope_id)
+    assert held is not None
+    nothing: dict[str, Any] = {"first_result_at": None, "empty": False} if unrecorded else {}
+    aspects = [
+        aspect.model_copy(
+            update={
+                "membership": sorted(
+                    (change.model_copy(update=nothing) for change in aspect.membership), key=lambda change: change.at
+                )
+            }
+        )
+        for aspect in held.aspects
+    ]
+    return held.model_copy(update={"aspects": aspects}), [run for run in runs if run.id not in gone]
+
+
 def campaign_at(
     launches: Sequence[Launch],
     *,
@@ -298,6 +385,8 @@ def campaign_at(
     two_checks: bool = False,
     asks: Sequence[MeritAxis] = (),
     billed: bool = False,
+    scored: float | None = None,
+    unrecorded: bool = False,
     apart: bool = False,
 ) -> Moment:
     """The campaign as it stands with these runs launched.
@@ -316,9 +405,12 @@ def campaign_at(
         check's, so the two are readings apart.
     :param asks: The axes each aspect's question names; none by default, so its pass rate alone decides it.
     :param billed: Whether each trial carries what its document cost too, a second reading on cost.
+    :param scored: The margin of a score each trial also carries (:data:`ACCURACY`), 1 where it passes and 0 where it does
+        not; None carries none.
+    :param unrecorded: Whether a run deleted left only that it went, as one deleted before a delete recorded what it held.
     :param apart: Whether each aspect is assembled on its own, as a host that asks for one aspect at a time reads it.
     """
-    profile = toyhost_profile()
+    profile = profile_accepting(scored)
     named = [
         CampaignArm(
             label=label,
@@ -380,9 +472,11 @@ def campaign_at(
     campaign = base.model_copy(update={"aspects": held})
     runs = [_run(launch) for launch in launches]
     results = {
-        run.id: _results(run, launch, two_checks=two_checks, billed=billed)
+        run.id: _results(run, launch, two_checks=two_checks, billed=billed, scored=scored is not None)
         for run, launch in zip(runs, launches, strict=True)
     }
+    if gone := {one.run_id: one.deleted for one in launches if one.deleted is not None}:
+        campaign, runs = _deleted(campaign, runs, results, gone, unrecorded=unrecorded)
     storage = ToyhostStorage(runs, results)
     assembled = (
         [assemble_context_bundle(campaign, aspect=label, storage=storage, profile=profile) for label in aspects]

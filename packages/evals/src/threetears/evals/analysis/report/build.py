@@ -28,13 +28,14 @@ module holds the entry points, lays the screens out in order, and names what hos
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from typing import Any, Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, refuse_a_bundle_of_another_shape
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.report.aspect.common import (
+    _floor_verdicts,
     NO_STRATUM,
     _arm_names,
     case_namer,
@@ -92,6 +93,7 @@ from threetears.evals.analysis.report.verdict import arms_tie_on_pass_rate, unfi
 from threetears.evals.analysis.report.words import input_arm_tags, reader_arm_labels
 from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM
 from threetears.evals.kernel.campaign import EvalAnalysis
+from threetears.evals.kernel.declaration import RateDrop
 from threetears.evals.analysis.completeness import bundle_stopped_short
 
 
@@ -497,16 +499,37 @@ def _page(
         title=name,
         source=source,
         blocks=blocks,
-        verdicts=_against_the_plan(bundle, [*guardrails_read, *bars_read, *contrasts_read]),
+        verdicts=_disclosed(bundle, [*guardrails_read, *bars_read, *contrasts_read], arm),
         bundle=bundle,
     )
 
 
-def _against_the_plan(bundle: AnalysisContextBundle, verdicts: list[Verdict]) -> list[Verdict]:
-    """The verdicts, each saying how often its aspect was looked at where that is more than its design planned."""
+def _disclosed(bundle: AnalysisContextBundle, verdicts: list[Verdict], arm: Callable[[str], str]) -> list[Verdict]:
+    """The verdicts, each with what a gate has to say beside it: how often its aspect was looked at, where that is more than
+    its design planned or could not be counted; and of a drop inside the margin accepted, a floor it breaks all the same."""
     looks = bundle.reading_scope.looks
     spent = None if looks is None else looks.past_plan
-    return verdicts if spent is None else [one.model_copy(update={"past_plan": spent}) for one in verdicts]
+    least = looks.taken if looks is not None and looks.lower_bound else None
+    broken: dict[str, float] = {}
+    if any(one.shown_worse for one in verdicts):
+        for key, read in _floor_verdicts(bundle, arm).items():
+            points = [
+                held.floor.clause.max_points
+                for held in read
+                if held.outcome == "broken" and isinstance(held.floor.clause, RateDrop)
+            ]
+            if points:
+                broken[key] = min(points)
+    return [
+        one.model_copy(
+            update={
+                "past_plan": spent,
+                "looks_at_least": least,
+                "breaks_floor": broken.get(one.variant_key) if one.shown_worse else None,
+            }
+        )
+        for one in verdicts
+    ]
 
 
 def _anchored(blocks: Sequence[ReportBlock]) -> list[ReportBlock]:

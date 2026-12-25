@@ -18,13 +18,13 @@ it is not (:data:`NOT_SHOWN`). Any other is a lead (:data:`LEAD`): a number, and
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import Final, Literal
+from typing import Final, Literal, NamedTuple
 
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
-from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN
+from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, ADDITIONS_UNTIMED
 
 __all__ = [
     "HALF_THE_TIME",
@@ -35,7 +35,6 @@ __all__ = [
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
-    "LUCK_WITHHELD_BY",
     "NO_CLEAR_DIFFERENCE",
     "NO_LUCK",
     "SO_HEADER",
@@ -44,17 +43,23 @@ __all__ = [
     "LUCK_ALONE",
     "LUCK_AMONG",
     "NOT_SHOWN",
+    "NO_WORSE",
     "SHOWN_WORSE_WITHIN",
-    "STRICT_AND_LUCK",
+    "MARGIN_AND_LUCK",
     "UNDECIDED",
     "UNDECIDED_NO_LUCK",
     "WITHIN_MARGIN",
     "LuckBand",
     "how_to_read_luck",
+    "inside_clause",
+    "inside_verdict",
+    "Withheld",
+    "not_judged",
     "lead_clause",
     "lead_verdict",
     "likely_luck",
     "likely_range_level",
+    "luck_aside",
     "luck_band",
     "luck_beside",
     "luck_clause",
@@ -127,20 +132,75 @@ LUCK_HEADER: Final = "Luck alone would do this"
 #: What a cell prints where the arms were not paired case by case, so there is no figure.
 LUCK_UNKNOWN: Final = "not measured"
 
-#: The same where they were paired and the figure is withheld, since identical arms run unequal numbers of times look
-#: different too often: said in full, because it is the run's design and the reader can mend it.
-LUCK_WITHHELD: Final = "not measured: the two ran different numbers of repeats"
 
-#: The same by why it is withheld (``Contrast.luck_withheld``): a comparison with a run still to finish, and one that came
-#: too late to be read, are called nothing, so no word is chosen by their luck.
-LUCK_WITHHELD_BY: Final[dict[str, str]] = {
-    "repeats": LUCK_WITHHELD,
-    "unfinished": "not given: a run has not finished",
-    "late": "not given: named after the first result",
-    "lost": "not given: the trials lost could close it",
-    "spent": "not given: read past the last look planned",
-    "alone": "not given: read without the campaign's other aspects",
+class Withheld(NamedTuple):
+    """Why a comparison whose arms were paired case by case is given no luck figure, in every form a page says it in.
+
+    :ivar head: What the comparison comes to in its place: ``not judged``.
+    :ivar why: Why, in a few words.
+    :ivar long: The sentence a line under a table or a chart says of the comparisons in ``{which}``.
+    """
+
+    head: str
+    why: str
+    long: str
+
+    @property
+    def short(self) -> str:
+        """What a cell says: ``not judged: added after the first results``."""
+        return f"{self.head}: {self.why}"
+
+    @property
+    def aside(self) -> str:
+        """What a sentence says after the arm it is of: ``not judged (added after the first results)``."""
+        return f"{self.head} ({self.why})"
+
+
+#: Each reason a luck figure is withheld for, by ``Contrast.luck_withheld``. Uneven repeats make identical arms look
+#: different too often, which is the run's design and the reader's to mend. On any other nothing is claimed of the
+#: comparison, so it is not judged, and every page says that and why from here.
+LUCK_WITHHELD: Final[dict[str, Withheld]] = {
+    "repeats": Withheld(
+        "not measured",
+        "uneven repeats",
+        "No luck figure for {which}: the two ran different numbers of repeats.",
+    ),
+    "unfinished": Withheld(
+        "not judged yet",
+        "a run has not finished",
+        "Nothing is claimed of {which} yet: a run it reads has not finished.",
+    ),
+    "late": Withheld(
+        "not judged",
+        "added after the first results",
+        "Nothing is claimed of {which}, added after the campaign's first results.",
+    ),
+    "lost": Withheld(
+        "not judged",
+        "the trials lost could close it",
+        "Nothing is claimed of {which}: the trials the setup lost could close the gap.",
+    ),
+    "spent": Withheld(
+        "not judged",
+        "read past the last look planned",
+        "Nothing is claimed of {which}, read past the last look planned.",
+    ),
+    "alone": Withheld(
+        "not judged",
+        "read without the campaign's other aspects",
+        "Nothing is claimed of {which}, read without the campaign's other aspects.",
+    ),
 }
+
+
+def not_judged(why: str | None) -> Withheld | None:
+    """How a page says that nothing is claimed of a comparison.
+
+    :param why: Why it is given no luck figure (``Contrast.luck_withheld``); None where it is given one.
+    :return: The words; None where it is judged, or where only its figure is missing (uneven repeats).
+    """
+    return None if why is None or why == "repeats" else LUCK_WITHHELD[why]
+
 
 #: The same where the trials nothing read on the measure could turn the change round: with no way shown, how often luck
 #: alone would give it is no question to answer.
@@ -162,8 +222,12 @@ WITHIN_MARGIN: Final = "within the margin"
 #: (owner, 2026-12-24).
 SHOWN_WORSE_WITHIN: Final = f"shown worse, {WITHIN_MARGIN}"
 
-#: What a change shown to lie within its margin says of that and of its luck, where a sentence states both.
-STRICT_AND_LUCK: Final = "The stricter test calls it; luck alone would do this {luck}."
+#: What any other change the campaign is decided on comes to where that test shows it inside. It is the same wherever a page
+#: says it, and no luck figure words it: the margin's test is what decided it.
+NO_WORSE: Final = "no worse than the margin"
+
+#: What is said of the luck of a change its margin's test shows inside the margin, after that: its gap is no finding.
+MARGIN_AND_LUCK: Final = "The gap itself could be luck ({luck})."
 
 #: How a sentence says a change's luck beside its call: on its own, and where it is read among several comparisons.
 LUCK_ALONE: Final = "Luck alone would do this {luck}."
@@ -182,20 +246,22 @@ _BANDS: Final = (
 HOW_TO_READ_LUCK: Final = f"“Luck” is how often two identical versions would differ at least this much: {_BANDS}"
 
 
-def how_to_read_luck(over: int | None, *, leads: bool = False) -> str:
+def how_to_read_luck(over: int | None, *, rereads: bool = False, leads: bool = False) -> str:
     """The line that explains the figure and its bands (:data:`HOW_TO_READ_LUCK`), on a page whose campaign is decided on
     ``over`` comparisons read together.
 
     :param over: How many; None on a page whose figures are each their own.
+    :param rereads: Whether the figure is raised for the other times the campaign may be read, as on any but a plan of one
+        look (:func:`~threetears.evals.analysis.significance.read_share`).
     :param leads: Whether the page prints a lead's figure too, which the line then says is none of them.
     :return: The line.
     """
     if over is None:
         return HOW_TO_READ_LUCK
-    # Two sentences where the comparisons are named, so neither runs long.
-    bands = (
-        f", on at least one of these {over} comparisons. {_BANDS[0].upper()}{_BANDS[1:]}" if over > 1 else f": {_BANDS}"
-    )
+    raised = f" on any of the campaign's {over} deciding comparisons" if over > 1 else ""
+    raised += ", counting every time it may be read" if rereads else ""
+    # Two sentences where it says more than the gap, so neither runs long.
+    bands = f"{raised}. {_BANDS[0].upper()}{_BANDS[1:]}" if raised else f": {_BANDS}"
     said = f"“Luck” is how often two identical versions would differ at least this much{bands}"
     return f"{said} {HOW_TO_READ_LEADS}" if leads else said
 
@@ -203,7 +269,7 @@ def how_to_read_luck(over: int | None, *, leads: bool = False) -> str:
 #: Why how often a campaign could call anything by luck is not known, in place of what "shown" would promise.
 _RATE_UNKNOWN: Final = {
     "uncounted": "the reads before this one are not all recorded",
-    "untimed": "when each comparison was added is not recorded",
+    "untimed": ADDITIONS_UNTIMED,
     "sized": "its test was never measured over this many reads",
 }
 
@@ -303,6 +369,18 @@ def luck_said(luck: float, *, over: int | None = None) -> str:
     if over is not None and over > 1 and luck >= HALF_THE_TIME:
         return _OFTEN
     return "almost always" if luck >= _ALWAYS else f"{luck_share(luck)} of the time"
+
+
+def luck_aside(luck: float, *, over: int | None = None) -> str:
+    """The figure as a bracket states it, beside words that say what it is.
+
+    :param luck: The share, 0 to 1.
+    :param over: How many comparisons it is read among; None where it is one's own.
+    :return: ``6%``; ``50% or more`` from half the time up among a campaign's, where it is the most that luck alone would do.
+    """
+    if over is not None and luck >= HALF_THE_TIME:
+        return f"{FixedForms().share(HALF_THE_TIME).text} or more"
+    return luck_share(luck)
 
 
 def luck_verdict(
@@ -425,6 +503,38 @@ def luck_clause(
     return f"{said} (luck alone would do this {luck_said(luck, over=over)})" if figure else said
 
 
+def inside_verdict(arm: str, *, worse: bool, multiple: float | None = None) -> str:
+    """What a gap the campaign is decided on comes to in a cell where the margin's own test shows it inside the margin.
+
+    :param arm: As :func:`luck_verdict` reads it.
+    :param worse: Whether it is shown worse all the same.
+    :param multiple: As :func:`luck_verdict` reads it, whose size is then said in place of "worse".
+    :return: ``no worse than the margin``; ``1214 shown worse, within the margin``, ``costs 27% more, within the margin``.
+    """
+    if not worse:
+        return f"{arm} {NO_WORSE}".lstrip()
+    said = SHOWN_WORSE_WITHIN if multiple is None else f"{_spend_size(multiple)}, {WITHIN_MARGIN}"
+    return f"{arm} {said}".lstrip()
+
+
+def inside_clause(arm: str, control: str, *, worse: bool, multiple: float | None = None) -> str:
+    """The same where a sentence says it of its two arms.
+
+    :param arm: The arm, as the reader knows it.
+    :param control: The arm it is compared with.
+    :param worse: As :func:`inside_verdict` reads it.
+    :param multiple: As :func:`inside_verdict` reads it.
+    :return: ``v2 against v1 no worse than the margin``, ``v2 shown worse than v1, within the margin``, ``v2 costs 27% more
+        than v1, within the margin``; with no closing stop.
+    """
+    if not worse:
+        return f"{arm} against {control} {NO_WORSE}"
+    if multiple is None:
+        return f"{arm} shown worse than {control}, {WITHIN_MARGIN}"
+    size = _spend_size(multiple)
+    return f"{arm} {size} {'as' if size.endswith(' as much') else 'than'} {control}, {WITHIN_MARGIN}"
+
+
 #: What a lead that reads the same on the two comes to.
 _THE_SAME: Final = "reads the same"
 
@@ -485,9 +595,8 @@ def luck_beside(said: str, luck: float, *, over: int | None = None) -> str:
 
     :param said: The verdict (:func:`luck_verdict`).
     :param luck: The share, 0 to 1.
-    :param over: As :func:`luck_said` reads it.
+    :param over: As :func:`luck_aside` reads it.
     :return: ``likely worse (luck 6%)``; ``costs 27% more (luck 6%)`` for ``costs 27% more (likely)``.
     """
-    share = luck_said(luck, over=over) if over is not None and luck >= HALF_THE_TIME else luck_share(luck)
-    tag, figure = f" ({LUCK_TAGS[luck_band(luck)]})", f" (luck {share})"
+    tag, figure = f" ({LUCK_TAGS[luck_band(luck)]})", f" (luck {luck_aside(luck, over=over)})"
     return said.replace(tag, figure) if tag in said else said + figure

@@ -133,9 +133,9 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. v2 is 60 points lower. Luck alone would do this 0.2% of the time, on at least one of 2 comparisons. Pass rate on tone: v2 against production shown better. v2 is 40 points higher. Luck alone would do this 2% of the time, on at least one of 2 comparisons.**
+**Pass rate on billing: v2 against production shown worse. production passed 90% and v2 30%, 60 points lower. Luck alone would do this 0.2% of the time, on at least one of 2 comparisons. Pass rate on tone: v2 against production shown better. production passed 50% and v2 90%, 40 points higher. Luck alone would do this 2% of the time, on at least one of 2 comparisons.**
 
-“Luck” is how often two identical versions would differ at least this much, on at least one of these 2 comparisons. Under 1% is clear, 1–10% is likely, and over 10% could be chance.
+“Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. Under 1% is clear, 1–10% is likely, and over 10% could be chance.
 
 A gap is shown when its luck is 5% or less: if the versions behaved alike, at most 1 campaign in 20 would show any. With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it.
 
@@ -165,10 +165,10 @@ three candidates on three aspects, one aspect where the control passes nothing:
 
 | Aspect | Cases | ▸ production · pass rate | v2 · pass rate vs production | v3 · pass rate vs production | v4 · pass rate vs production |
 |---|---|---|---|---|---|
-| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck 2%); floor broken) | 85% · -5 pts (differed on only 1 case, too few to tell (luck often); unclear against the margin) | 95% · +5 pts (differed on only 1 case, too few to tell (luck often); unclear against the margin) |
-| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (no worse than the margin (luck 25%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (differed on only 2 cases, too few to tell (luck often); unclear against the margin; floor broken) |
-| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck often)) | 0% · 0 pts (no clear difference (luck often); unclear against the margin) | 10% · +10 pts (differed on only 2 cases, too few to tell (luck often); unclear against the margin) |
-| All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | 45% · -2 pts | 48% · +2 pts |
+| billing | 20 | 90% (18 of 20 cases) | 30% · -60 pts (shown worse (luck 2%); floor broken) | 85% · -5 pts (differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin) | 95% · +5 pts (differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin) |
+| tone | 20 | 50% (10 of 20 cases) | 90% · +40 pts (no worse than the margin (luck 25%); floor unclear) | 50% · 0 pts (unclear, no luck figure) | 40% · -10 pts (differed on only 2 cases, too few to tell (luck 50% or more); unclear against the margin; floor broken) |
+| refunds | 20 | 0% (0 of 20 cases; cannot show a drop) | 25% · +25 pts (no worse than the margin (luck 50% or more)) | 0% · 0 pts (no clear difference (luck 50% or more); unclear against the margin) | 10% · +10 pts (differed on only 2 cases, too few to tell (luck 50% or more); unclear against the margin) |
+| All aspects (equal weight) | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts (a lead) | 45% · -2 pts (a lead) | 48% · +2 pts (a lead) |
 ```
 
 The **Depth** tables say how much each reading stands on, before the bars read it. **Depth** gives each arm's usable
@@ -203,8 +203,8 @@ eval's case counts it often calls nothing. So the page says a change first by it
 would differ this much: `1214 is 10 points lower than 1017, likely worse: luck alone would do this 5% of the time`.
 Under 1% is clear, 1–10% is likely, over 10% could be chance, and one line near the top says so. A change whose luck is
 over 10% reads `no clear difference`, whichever way it runs, with its luck beside it: this run cannot show a difference,
-which never means the two are the same. The matrix draws each change's **likely range**, which holds zero exactly where
-its luck is over 10%; where a margin is declared it draws the stricter interval, the one the margin is read on. `By
+which never means the two are the same. The matrix draws each change's **likely range**, which leaves out zero exactly
+where the change is shown, at a luck of 5% or less; where a margin is declared it draws the stricter interval, the one the margin is read on. `By
 aspect, arm by arm` holds both, the stricter test's interval and call beside the margin. A written report reads the same
 figures, so the two pages say one gap one way. A change whose arms were not paired case by case, or ran too different
 numbers of repeats, has no luck figure: it reads `luck not measured`, or `undecided, no luck figure`, with the engine's

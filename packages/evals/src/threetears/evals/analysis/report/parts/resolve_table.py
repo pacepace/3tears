@@ -69,7 +69,7 @@ from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD_BY, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level, not_judged
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -223,14 +223,17 @@ def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withhe
     and direction. Where the input holds no luck the first says it was not measured (and why, where it
     was ``withheld``: ``Contrast.luck_withheld``), and the second says ``otherwise``,
     the strict test's own answer (an undecided one as :data:`~threetears.evals.analysis.report.luck_words.UNDECIDED`,
-    the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
+    the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty. One nothing
+    is claimed of says that it is not judged."""
     if luck is not None:
         status = luck_status(luck.luck, luck.better, coloured=luck.coloured)
         return {"luck": _words(luck.figure), "so": TableCell(value=luck.said, status=status)}
     if otherwise is None:
         return {"luck": TableCell(value=None), "so": TableCell(value=None)}
+    if (held := not_judged(withheld)) is not None:
+        return {"luck": _words(held.short), "so": _words(held.head)}
     said = UNDECIDED if otherwise == UNDECIDED_NO_LUCK else humanize("dimension", otherwise)
-    return {"luck": _words(LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD_BY[withheld]), "so": _words(said)}
+    return {"luck": _words(LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD[withheld].short), "so": _words(said)}
 
 
 def _kept_arms(context: ChartContext, held: Iterator[str]) -> list[str]:

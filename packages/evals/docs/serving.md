@@ -262,7 +262,8 @@ The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-gua
 not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
 known to be safe. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
 also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 worse than v1, within the
-margin`.
+margin`, and says so where that margin was set after the results or the drop breaks a floor. A smaller drop, shown inside
+the margin and not shown worse, passes too, whatever `--fail-on` names.
 
 **How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
 once):
@@ -283,9 +284,11 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 verdicts, and a run that did not finish has none to fail, so a build of your own exits by `Result.exit_code()`, which
 fails that too ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)).
 
-**A spent plan of looks never passes.** Read more often than its design plans, an aspect calls nothing better or worse, so a
-gate that failed at the planned look may read undecided after more cases are added. It exits `0` as undecided, says that the
-plan is spent, and says to ask the question again of a new campaign.
+**A spent plan of looks calls nothing.** Read more often than its design plans, an aspect calls nothing better or worse, so a
+gate that failed at the planned look may read undecided after more cases are added. It exits `0`, as any undecided verdict
+`--fail-on` does not name, says that the plan is spent, and says to ask the question again of a new campaign. Where not
+every look could be counted, as when a run was deleted before its look was recorded, the gate says how many there were at
+least.
 
 **Results about code known to have changed never pass**, whatever the verdicts are and whatever `--fail-on` names: the
 gate exits `4` and leads with what changed. Every door agrees: `Result.gate()`, `Result.exit_code()`, an eval file's exit,

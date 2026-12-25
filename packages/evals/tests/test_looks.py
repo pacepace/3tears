@@ -63,7 +63,7 @@ from threetears.evals.analysis.report.number_forms.intervals import interval_lev
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.appendix_words import CALLED_LEAD
+from threetears.evals.analysis.report.parts.appendix_words import CALLED_LEAD_DECIDED
 from threetears.evals.analysis.report.parts.words import UNSHOWN_LOOKS_LEVEL, UNSHOWN_PLAN_LEVEL
 from threetears.evals.analysis.report_input import (
     Aspect,
@@ -1804,7 +1804,7 @@ def _pinned_page(planned: int | None) -> str:
     for title, lines in sections:
         if title == "### Aspect methods":
             # The table of the evidence and the test setup say nothing of a level; the notes on what is called do.
-            lines = lines[lines.index(CALLED_LEAD) :]
+            lines = lines[lines.index(CALLED_LEAD_DECIDED) :]
         elif title not in ("## Scorecard", f"## {kept}", f"## {unkept}", "### Contrasts", "## Methods"):
             continue
         said += [title, *lines]

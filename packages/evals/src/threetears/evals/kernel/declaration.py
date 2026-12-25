@@ -1136,6 +1136,36 @@ class MembershipChange(EvalDocumentModel, CoreShapeModel):
     )
 
 
+def run_departure(
+    run_id: str, scored_at: Iterable[str], *, at: str, launch: str | None, held_none: bool
+) -> MembershipChange:
+    """A run leaving an aspect, holding what its look is counted by once the run is gone: when its first result was scored,
+    or that it held none. Taken out of a campaign or deleted, a run that was read was read.
+
+    :param run_id: The run leaving.
+    :param scored_at: When each of its stored results was scored.
+    :param at: When it leaves.
+    :param launch: The launch group it was launched in; None for a run launched alone, or where that is not known.
+    :param held_none: Whether a run with no stored result is known never to have held one.
+    :return: The departure. Where neither fact is known, or a result's time cannot be ordered, it records neither, and the
+        aspect's looks read as a lower bound.
+    """
+    stamps = list(scored_at)
+    try:
+        ordered = sorted((aware_instant(stamp, "a result's scored_at"), stamp) for stamp in stamps)
+    except ValueError:
+        # NOSILENT: a time that cannot be ordered leaves the first unknown, which is what the departure then records.
+        ordered = []
+    return MembershipChange(
+        run_id=run_id,
+        change="left",
+        at=at,
+        first_result_at=ordered[0][1] if ordered else None,
+        launch=launch,
+        empty=held_none and not stamps,
+    )
+
+
 def membership_changed(
     prior: Iterable[MembershipChange],
     *,
@@ -2419,6 +2449,7 @@ __all__ = [
     "Aspect",
     "MembershipChange",
     "membership_changed",
+    "run_departure",
     "AspectDesign",
     "BarName",
     "BarNameKind",

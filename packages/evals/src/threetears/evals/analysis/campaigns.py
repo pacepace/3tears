@@ -73,6 +73,7 @@ from threetears.evals.kernel.declaration import (
     MembershipChange,
     aware_instant,
     membership_changed,
+    run_departure,
     resolve_control_arm,
 )
 from threetears.evals.kernel.identity import compute_variant_key
@@ -2015,22 +2016,17 @@ def _departure(storage: CampaignStore, run_id: str, scope_id: str, *, at: str) -
         known, so it records no first result.
     """
     run = storage.load_eval_run(run_id, scope_id)
-    scored: list[tuple[datetime, str]] = []
-    unordered: list[str] = []
-    for key in storage.query_eval_result_keys_by_run(run_id, scope_id) if run is not None else ():
-        try:
-            scored.append((aware_instant(key.scored_at, "a result's scored_at"), key.scored_at))
-        except ValueError:
-            unordered.append(key.scored_at)
-    change = MembershipChange(
-        run_id=run_id,
-        change="left",
-        at=at,
-        first_result_at=min(scored)[1] if scored and not unordered else None,
-        launch=run.launch_group_id if run is not None else None,
-        empty=run is not None and not scored and not unordered,
+    scored = (
+        [key.scored_at for key in storage.query_eval_result_keys_by_run(run_id, scope_id)] if run is not None else []
     )
-    return _Departure(change, unordered)
+    unordered: list[str] = []
+    for stamp in scored:
+        try:
+            aware_instant(stamp, "a result's scored_at")
+        except ValueError:
+            unordered.append(stamp)
+    launch = run.launch_group_id if run is not None else None
+    return _Departure(run_departure(run_id, scored, at=at, launch=launch, held_none=run is not None), unordered)
 
 
 def remove_runs_from_campaign(

@@ -39,7 +39,7 @@ from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES
 from threetears.evals.analysis.report.luck_words import LUCK_HEADER, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED_NO_LUCK
-from threetears.evals.analysis.report.parts.words import LUCK_WITHHELD_NOTE, NO_LUCK_FOR_ANY
+from threetears.evals.analysis.report.parts.words import NO_LUCK_FOR_ANY
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.report_input import Contrast, CostSource, ReportInput
 from threetears.evals.kernel.chart_query import ChartQuery
@@ -130,9 +130,9 @@ def test_a_comparison_over_uneven_repeats_states_no_luck_and_says_why(measure: s
 
     assert (contrast.luck, contrast.luck_range, contrast.luck_withheld) == (None, None, "repeats")
     assert (contrast.n_cases, contrast.baseline_n_cases) == (CASES, CASES), "every case was compared"
-    assert _cells(held, "contrasts", FAST, (measure,)) == [LUCK_WITHHELD]
+    assert _cells(held, "contrasts", FAST, (measure,)) == [LUCK_WITHHELD["repeats"].short]
     printed, said = _page_one(held, FAST, measure)
-    assert printed == [LUCK_UNKNOWN] and len(said) == 1 and "Luck is not measured on " in said[0]
+    assert printed == [LUCK_UNKNOWN] and len(said) == 1 and "No luck figure for " in said[0]
 
 
 @pytest.mark.parametrize("measure", [CHECKED, FLOOR_COST_MEASURE])
@@ -157,7 +157,7 @@ def test_no_part_of_a_cost_states_a_luck_its_whole_withholds(repeats: tuple[int,
     parts = _parts(held, FAST)
     assert [(part.luck, part.gap_share) for part in parts] == [(None, None)] * 4
     assert [part.change for part in parts] == pytest.approx([0.0, 0.001, 0.005, 0.006])
-    assert _cells(held, "cost_sources", FAST) == [LUCK_WITHHELD] * 3
+    assert _cells(held, "cost_sources", FAST) == [LUCK_WITHHELD["repeats"].short] * 3
     assert campaign_overview(held, "snapshot").aspects[0].cost_gap == []
     for field in ("luck", "gap_share"):
         with pytest.raises(UnstatedFigure):
@@ -236,7 +236,7 @@ def test_a_bundle_stored_before_a_comparison_carried_its_counts_is_held_to_the_s
 @pytest.mark.parametrize(("repeats", "said"), [(UNEVEN, True), (EVEN, False)])
 def test_code_s_own_page_says_why_a_change_holds_no_luck_figure(repeats: tuple[int, int], said: bool) -> None:
     page = report_markdown(build_code_only_report(_aspect(repeats), assembled_at="2026-12-23T00:00:00+00:00"))
-    why = LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY)
+    why = LUCK_WITHHELD["repeats"].long.format(which=NO_LUCK_FOR_ANY)
 
     assert (why in page) is said
     assert (LUCK_HEADER in page) is not said, "the column that holds the figure is drawn only where a row has one"

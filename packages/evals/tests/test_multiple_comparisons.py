@@ -595,7 +595,7 @@ def test_an_equivalent_row_does_not_carry_the_caveat_that_contradicts_it() -> No
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
 
-    assert _text(row["verdict"]).endswith("within the margin (margin ±25 pts)")
+    assert _text(row["verdict"]).endswith("no worse than the margin (margin ±25 pts)")
     assert "does not show" not in _text(row["verdict"])
 
 

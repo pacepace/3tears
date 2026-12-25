@@ -253,7 +253,6 @@ def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_w
         ("A · qwen3.8-flash", "Could be chance", True),
         ("B · 1017", "In its favour", False),
         ("B · 1017", "Against it", False),
-        ("", "Each one's own interval", True),
     ]
     assert laid_out(table, first="1017").parts[0].group == "B · 1017", "the arm the page compares comes first"
     favour, against, neither, chance = laid.parts[:4]

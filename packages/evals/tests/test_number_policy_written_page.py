@@ -91,7 +91,7 @@ def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_p
             "-7.6 pts",
             "-12.9 to -1.8 pts",
             "under 0.1% of the time",
-            "clearly worse",
+            "shown worse, within the margin",
         )
         in _lines()
     )
@@ -108,7 +108,7 @@ def test_1017_s_change_reads_as_its_prose_does() -> None:
             "-3.0 pts",
             "-7.4 to +2.6 pts",
             "28% of the time",
-            "no clear difference",
+            "no worse than the margin",
         )
         in lines
     )

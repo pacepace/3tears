@@ -297,7 +297,7 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "The aspect whose question's family tested a contrast; None for the family of an aspect asked no question, "
-            "and for a bar or guardrail."
+            "and for a bar or guardrail. A campaign's verdicts each name the aspect they were read on."
         ),
     )
     delta: float | None = Field(default=None, description="Arm mean minus control mean; None for a bar.")
@@ -366,6 +366,27 @@ class Verdict(EvalDocumentModel):
         description=(
             "The looks its aspect has had and the looks its design planned, where it has had more. The plan is then "
             "spent: nothing is called better or worse, whatever the figures, and no gate passes on it. None otherwise."
+        ),
+    )
+    looks_at_least: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The fewest looks its aspect can have had, where not every one could be counted (a run deleted before a delete "
+            "recorded when it was read). More may then have been taken than its level allows for. None otherwise."
+        ),
+    )
+    margin_after_results: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the margin it read was set after the aspect's first result, or carries no time.",
+    )
+    breaks_floor: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a drop inside the margin accepted, the floor in points its aspect declares that the arm breaks all the same, "
+            "the tightest where it breaks several. None for none."
         ),
     )
     words: str = Field(min_length=1, description="The verdict as the report prints it, rendered from these fields.")

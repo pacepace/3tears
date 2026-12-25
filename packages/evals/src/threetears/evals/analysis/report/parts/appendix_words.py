@@ -13,6 +13,10 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
+from threetears.evals.analysis.report.luck_words import NO_WORSE
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+
 __all__ = [
     "LEADS_BY_LUCK",
     "LEADS_LOW",
@@ -71,13 +75,12 @@ __all__ = [
     "CALLED_HEADER",
     "CALLED_INTERVAL",
     "CALLED_LEAD",
+    "CALLED_LEAD_DECIDED",
     "CALLED_LEVEL",
     "CALLED_LEVEL_HEADER",
     "CALLED_SAID",
     "CALLED_TITLE",
     "CALLED_WORDS",
-    "LEADS_SAID",
-    "LEADS_TITLE",
     "TOOLS_HEADER",
     "UNTESTED_NOTE",
     "ZERO_NOTE",
@@ -172,6 +175,11 @@ CALLED_LEAD: Final = (
     "ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above "
     "says how likely."
 )
+#: The same where a campaign's own figure calls them: that figure allows for the rest already.
+CALLED_LEAD_DECIDED: Final = (
+    f"Automatic gates read these calls. A gap is called at a luck of {FixedForms().share(SIGNIFICANCE_ALPHA).text} or less, "
+    "which already allows for every comparison the campaign is decided on and every look."
+)
 CALLED_SAID: Final = "{called} of {tested} called"
 CALLED_LEVEL: Final = "The intervals' confidence is {level}."
 CALLED_INTERVAL: Final = "Interval it is called on"
@@ -180,13 +188,10 @@ CALLED_HEADER: Final = "Called"
 CALLED_WORDS: Final[dict[str, str]] = {
     "improved": "Better",
     "regressed": "Worse",
-    "equivalent": "Within the margin",
+    "equivalent": NO_WORSE.capitalize(),
     "not_separated": "No call",
     "untested": "Not tested",
 }
-#: The fold of the comparisons nothing is decided on: each one's interval, read on its own.
-LEADS_TITLE: Final = "Each one's own interval"
-LEADS_SAID: Final = "nothing here is called better or worse"
 
 #: What else differed from the control, and the arms or aspects a line holds on.
 CONFOUNDS_NOTE: Final = "Also differed from the control{on}: {confounds}."

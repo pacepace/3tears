@@ -52,6 +52,7 @@ from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.comparison_luck import decided_family
 from threetears.evals.analysis.report.keys.luck import comparison_change
 from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis.report.model import (
@@ -173,7 +174,8 @@ def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["h
     if not held:
         return []
     over = next((change.over for change in held if change.over is not None), None)
-    said = how_to_read_luck(over)
+    decided = [family for bundle in bundles if (family := decided_family(bundle)) is not None]
+    said = how_to_read_luck(over, rereads=any(family.look_alpha is not None for family in decided))
     means = _shown_said(bundles) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),

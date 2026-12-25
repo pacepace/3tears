@@ -3,7 +3,7 @@
 These shapes call every row a campaign is decided on together (owner ruling, 2026-12-24), and a change's row is its
 aspect's contrast on the pass rate: one interval, one level, one figure and one word, with whether the drop is shown
 within the margin beside it. A frozen file is evidence of the build that froze it, so nothing is tested again: every
-contrast keeps the verdict, the interval and the figure it was frozen with, and only what a row holds is read again, off
+contrast keeps the call, the interval and the figure it was frozen with, and only what a row holds is read again, off
 the contrast the file holds beside it. So a row whose own test and its contrast had disagreed changes its word:
 
 - each aspect bundle's ``schema_version`` becomes 67, and each family that holds a comparison says what it was decided on,
@@ -17,6 +17,9 @@ the contrast the file holds beside it. So a row whose own test and its contrast 
   ``p_holm`` in place of ``gain_*`` and ``drop_*``, and ``better`` or ``worse`` where its contrast is ``improved`` or
   ``regressed``. A row that was neither reads ``within_margin`` or ``unclear``; ``within_margin`` says on every row
   whether its nominal interval lies wholly above minus its margin;
+- that contrast says so too, wherever its campaign is decided on it: one called worse keeps its verdict and says
+  ``within_margin``, and one called nothing becomes ``equivalent``, as this build types it, so a row and its contrast have
+  one word;
 - each of those rows says why it reads as it does in this build's words, off the evidence beside it
   (:func:`~threetears.evals.analysis.campaign_readings.reading_reason`), and an input's row what its campaign's says; an
   input with no such campaign beside it says no reason;
@@ -106,6 +109,21 @@ def _row(row: Document, contrast: Mapping[str, Any], confidence: float | None, *
     return moved
 
 
+def _within(contrast: Document) -> Document:
+    """A contrast as this build types it where its row's drop is shown within the margin."""
+    if contrast["verdict"] == "regressed":
+        return {**contrast, "within_margin": True}
+    if contrast["verdict"] != "not_separated":
+        return contrast
+    typed = {key: value for key, value in contrast.items() if key != "not_separated_reason"}
+    return {**typed, "verdict": "equivalent"}
+
+
+def _marked(contrasts: Sequence[Document], inside: Sequence[Mapping[str, Any]]) -> list[Document]:
+    """The contrasts, each that a row within its margin copies typed so (:func:`_within`)."""
+    return [_within(one) if any(one is held for held in inside) else one for one in contrasts]
+
+
 def _worded(aspect: Document, contrast: Mapping[str, Any]) -> AnalysisContextBundle:
     """The aspect's evidence as the row's reason is read from it. The old shape called a check that is the whole pass
     without marking it so, and its corrected p came from another test than its interval, so one at 5% or less could sit
@@ -122,12 +140,16 @@ def _worded(aspect: Document, contrast: Mapping[str, Any]) -> AnalysisContextBun
     )
 
 
-def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Sequence[Document]) -> Document:
-    """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass, with why it reads so."""
+def _campaign_readings(
+    readings: Document, aspects: Sequence[Document], arms: Sequence[Document]
+) -> tuple[Document, list[Document]]:
+    """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass, with why it reads so; and
+    its aspects, each such contrast saying with its row that the drop is within the margin."""
     evidence = {aspect["aspect"]: aspect for aspect in aspects}
     control = next((arm["label"] for arm in arms if arm["role"] == "control"), "")
     families = {aspect["aspect"]: aspect["multiple_comparisons"]["families"] for aspect in aspects}
     rows = []
+    inside = []
     for row in readings.get("readings") or []:
         compared = [
             (family, one["reading"], one)
@@ -140,6 +162,7 @@ def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Se
             raise SystemExit(f"row {row['arm']!r} on {row['aspect']!r} has {len(found)} contrasts; freeze it again")
         ((family, one),) = found
         called = _row(row, one, family.get("interval_level"), with_p=True)
+        inside += [one] if called["within_margin"] else []
         said = reading_reason(
             AspectReading.model_validate(called), _worded(evidence[row["aspect"]], one), control_label=control
         )
@@ -149,7 +172,17 @@ def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Se
     moved["family_size"] = len(readings.get("pairs") or []) or sum(
         family["family_size"] for held in families.values() for family in held
     )
-    return moved
+    return moved, [_typed(aspect, inside) for aspect in aspects]
+
+
+def _typed(aspect: Document, inside: Sequence[Mapping[str, Any]]) -> Document:
+    """An aspect bundle with each contrast its campaign is decided on, and shows within the margin, typed so."""
+    compared = aspect["multiple_comparisons"]
+    families = [
+        {**family, "comparisons": _marked(family["comparisons"], inside)} if family.get("decided_by") else family
+        for family in compared["families"]
+    ]
+    return {**aspect, "multiple_comparisons": {**compared, "families": families}}
 
 
 def _aspect(bundle: Document) -> Document:
@@ -166,8 +199,9 @@ def _aspect(bundle: Document) -> Document:
     }
 
 
-def _as_called(data: Document) -> Document:
-    """An input's contrasts, each holding the luck its campaign calls it by; as it is where it holds none."""
+def _as_called(data: Document, inside: Sequence[Mapping[str, Any]]) -> Document:
+    """An input's contrasts, each holding the luck its campaign calls it by, and each its campaign shows ``inside`` the
+    margin typed so; as it is where it holds no luck."""
     if not any(one.get("luck") is not None for one in data["contrasts"]):
         return data
     families = {family.get("aspect"): family for family in data.get("contrast_families") or []}
@@ -184,7 +218,7 @@ def _as_called(data: Document) -> Document:
 
     return {
         **data,
-        "contrasts": [called(one) for one in data["contrasts"]],
+        "contrasts": [called(one) for one in _marked(data["contrasts"], inside)],
         **{key: [lead(one) for one in data[key]] for key in ("exploratory", "descriptive") if key in data},
         "contrast_families": [
             {**family, "decides": True} if family.get("family_size") else family for family in families.values()
@@ -196,13 +230,10 @@ def _campaign(data: Document) -> Document:
     """A whole campaign bundle at shape 5."""
     if data.get("schema_version") != _FROM_CAMPAIGN:
         raise SystemExit(f"a campaign bundle is at shape {data.get('schema_version')}, not {_FROM_CAMPAIGN}")
-    aspects = [_aspect(aspect) for aspect in data["aspects"]]
-    moved = {
-        **data,
-        "schema_version": _TO_CAMPAIGN,
-        "readings": _campaign_readings(data["readings"], aspects, data["arms"]),
-        "aspects": aspects,
-    }
+    readings, aspects = _campaign_readings(
+        data["readings"], [_aspect(aspect) for aspect in data["aspects"]], data["arms"]
+    )
+    moved = {**data, "schema_version": _TO_CAMPAIGN, "readings": readings, "aspects": aspects}
     CampaignBundle.from_dict(moved)
     return moved
 
@@ -230,6 +261,7 @@ def _input(data: Document, before: Sequence[Document] = (), after: Sequence[Docu
     if data.get("schema") != _FROM_INPUT:
         raise SystemExit(f"a report input is of schema {data.get('schema')!r}, not {_FROM_INPUT!r}")
     aspects = []
+    inside = []
     for aspect in data["aspects"]:
         rows = []
         held = aspect.get("readings") or []
@@ -244,9 +276,11 @@ def _input(data: Document, before: Sequence[Document] = (), after: Sequence[Docu
                 raise SystemExit(f"row {row['arm']!r} on {aspect['id']!r} has {len(found)} contrasts; freeze it again")
             contrast = found[0][1] if found else {"verdict": "untested"}
             level = _level(contrast, data.get("contrast_families") or [])
-            rows.append({**_row(row, contrast, level, with_p=False), **({"why": why} if "why" in row else {})})
+            called = _row(row, contrast, level, with_p=False)
+            inside += [contrast] if called.get("within_margin") else []
+            rows.append({**called, **({"why": why} if "why" in row else {})})
         aspects.append({**aspect, "readings": rows} if "readings" in aspect else aspect)
-    moved = _as_called({**data, "schema": _TO_INPUT, "aspects": aspects})
+    moved = _as_called({**data, "schema": _TO_INPUT, "aspects": aspects}, inside)
     ReportInput.model_validate(moved)
     return moved
 
@@ -268,18 +302,21 @@ def _snapshot(snapshot: Document) -> tuple[Document, dict[str, str]]:
 
 def _analysis(stored: Document) -> Document:
     """A stored analysis with its frozen bundles, its frame and the fingerprints over them moved."""
-    aspects = []
-    for aspect in stored["aspects"]:
-        bundle = _aspect(aspect["bundle"])
-        aspects.append({**aspect, "bundle": bundle, "bundle_fingerprint": evidence_digest(bundle)})
-    fingerprints = {aspect["label"]: aspect["bundle_fingerprint"] for aspect in aspects}
     held = stored["campaign_bundle"]
     if held.get("schema_version") != _FROM_CAMPAIGN:
         raise SystemExit(f"an analysis's frame is at shape {held.get('schema_version')}, not {_FROM_CAMPAIGN}")
+    readings, bundles = _campaign_readings(
+        held["readings"], [_aspect(aspect["bundle"]) for aspect in stored["aspects"]], held["arms"]
+    )
+    aspects = [
+        {**aspect, "bundle": bundle, "bundle_fingerprint": evidence_digest(bundle)}
+        for aspect, bundle in zip(stored["aspects"], bundles, strict=True)
+    ]
+    fingerprints = {aspect["label"]: aspect["bundle_fingerprint"] for aspect in aspects}
     frame = {
         **held,
         "schema_version": _TO_CAMPAIGN,
-        "readings": _campaign_readings(held["readings"], [aspect["bundle"] for aspect in aspects], held["arms"]),
+        "readings": readings,
         "aspects": [{**entry, "fingerprint": fingerprints[entry["aspect"]]} for entry in held["aspects"]],
     }
     whole = CampaignBundle.from_frame(frame, [AnalysisContextBundle.from_dict(aspect["bundle"]) for aspect in aspects])

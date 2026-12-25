@@ -20,7 +20,7 @@ from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.charts import BarRow, BarsChart, BarsPanel, LuckRead
 from threetears.evals.analysis.report.keys.cost_sources import COST_SOURCE_NAMES, cost_source_set, set_rate_tools
 from threetears.evals.analysis.report.keys.names import reader_name
-from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, LUCK_WITHHELD_BY, luck_said
+from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, LUCK_WITHHELD, luck_said
 from threetears.evals.analysis.report.parts.charting import ChartContext, Drawn, figure_kind, money_drawn
 from threetears.evals.analysis.report.parts.look import Quantity, magnitude_domain
 from threetears.evals.analysis.report.parts.words import GAP_SHARE_TEMPLATE, SET_RATE_NOTE, UNPRICED_SOURCES_NOTE
@@ -107,7 +107,7 @@ def _luck_words(report_input: ReportInput, split: CostSplit, part: CostSource) -
         ),
         None,
     )
-    return LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD_BY[withheld]
+    return LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD[withheld].short
 
 
 def cost_parts(context: ChartContext) -> list[CostPart]:

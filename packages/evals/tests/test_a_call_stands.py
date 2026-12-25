@@ -13,6 +13,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.analysis.gate import gate_verdicts
 from threetears.evals.kernel.declaration import RateDrop
 from threetears.evals.kernel.metrics import MeritAxis
 
@@ -115,6 +116,38 @@ def test_a_run_stopped_and_archived_before_the_control_ran_is_a_look() -> None:
         looks = moment.bundles["billing"].reading_scope.looks
         assert looks is not None and (looks.planned, looks.taken) == (1, 2)
         assert moment.called == set()
+
+
+def test_a_run_that_was_read_and_then_deleted_is_a_look() -> None:
+    """Deleting what was read does not give the look back: the version's next run is the second under a plan of one."""
+    control, again = Launch(CONTROL, raised(0)), Launch("v2", _CLEAR, at=100.0)
+    moment = campaign_at([control, Launch("v2", raised(1), deleted=90.0), again], planned=1)
+    looks = moment.bundles["billing"].reading_scope.looks
+    assert looks is not None and (looks.planned, looks.taken, looks.lower_bound) == (1, 2, False)
+    assert moment.called == set()
+    assert gate_verdicts(moment.verdicts).outcome == "undecided"
+
+
+def test_a_run_deleted_with_no_result_of_its_own_is_no_look() -> None:
+    launched = [Launch(CONTROL, raised(0)), Launch("v2", _CLEAR, at=100.0)]
+    failed = Launch("v2", raised(1), status="failed", landed=0, deleted=90.0)
+    moment = campaign_at([*launched, failed], planned=1)
+    looks = moment.bundles["billing"].reading_scope.looks
+    assert looks is not None and (looks.taken, looks.lower_bound) == (1, False)
+    assert moment.called == {("billing", "v2")}
+
+
+def test_a_gate_over_looks_that_could_not_all_be_counted_says_so() -> None:
+    """A run deleted before a delete recorded what it held left only that it went, so the count is the fewest there can
+    have been."""
+    launched = [Launch(CONTROL, raised(0)), Launch("v2", _CLEAR, at=100.0)]
+    counted = campaign_at(launched, planned=1)
+    moment = campaign_at([*launched, Launch("v2", raised(1), deleted=90.0)], planned=1, unrecorded=True)
+    looks = moment.bundles["billing"].reading_scope.looks
+    assert looks is not None and (looks.taken, looks.lower_bound) == (1, True)
+    said = "not every look was counted (at least 1 taken), so more may have been taken than the level allows for"
+    assert said in gate_verdicts(moment.verdicts).render()
+    assert said not in gate_verdicts(counted.verdicts).render()
 
 
 @pytest.mark.parametrize("archived", [True, False], ids=["archived", "taken out"])

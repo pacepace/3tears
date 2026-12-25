@@ -816,7 +816,7 @@
        "type": "null"
       }
      ],
-     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units. On a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases."
+     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units. It leaves out zero exactly where luck is 5% or less, and on a quick comparison exactly where luck makes the change likely or clear. On a contrast the question is decided on it is `interval`. None where luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases."
     },
     "luck_withheld": {
      "anyOf": [
@@ -835,7 +835,7 @@
        "type": "null"
       }
      ],
-     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first."
+     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any of them on a comparison the campaign is decided on."
     },
     "state": {
      "anyOf": [

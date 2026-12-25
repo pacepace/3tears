@@ -14,8 +14,9 @@ pair on every aspect is corrected together (:func:`aa_checks`). Each reading's r
 
 **They separate by the rule that calls arms** (:mod:`~threetears.evals.analysis.shown`), over the readings each aspect is
 decided on and at the part of the 5% this read of it may spend: a check read more strictly than the calls it speaks for
-would stay quiet on a gap that is called. The price is an alarm by luck, in at most 1 campaign in 20 for each arm set up
-again. A reading that decides nothing is called nothing, so it never separates: it keeps its figures, and may be ``met``.
+would stay quiet on a gap that is called. On one aspect, a gap that would be called between two arms is never one the
+check stays quiet on; over several it can be. Each time it is read, it raises an alarm by luck at most 1 time in 20 for
+each arm set up again. A reading that decides nothing is called nothing, so it never separates: it keeps its figures, and may be ``met``.
 Past the looks the design plans, and while a run of the arm has trials to come, nothing separates.
 The other results:
 
@@ -171,7 +172,6 @@ def aa_pairs(
     run_margins: Mapping[str, float] | None,
     standard: PassStandard,
     deciding: Deciding,
-    looks: tuple[int | None, int | None],
     unfinished: Collection[str],
 ) -> list[AaPair]:
     """Every arm an aspect's runs set up again, each tested against its first set-up on every reading, uncorrected.
@@ -191,7 +191,6 @@ def aa_pairs(
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param standard: What the aspect holds a trial to.
     :param deciding: What the aspect is decided on (:func:`~threetears.evals.analysis.bundle.deciding.what_decides`).
-    :param looks: The looks the plan in force allows, None where none is, and those the aspect has had.
     :param unfinished: The arms a first run of which has trials to come.
     :return: One pair per arm and set-up, in that order.
     """
@@ -232,7 +231,6 @@ def aa_pairs(
             run_margins=run_margins,
             standard=standard,
             deciding=deciding,
-            looks=looks,
             waits=variant in unfinished or _to_come(runs, results_by_run),
         )
         pairs.append(
@@ -255,7 +253,7 @@ def _to_come(runs: Sequence[EvalRun], results_by_run: Mapping[str, Sequence[Resu
     return any(run.status != "completed" and not run_elsewhere(run, ran) for run in runs)
 
 
-def aa_checks(aspects: Sequence[Sequence[AaPair]]) -> list[list[Check]]:
+def aa_checks(aspects: Sequence[Sequence[AaPair]], looks: Sequence[tuple[int | None, int | None]]) -> list[list[Check]]:
     """Every A/A check of a campaign, each aspect's in its order: the one place the A/A readings are corrected.
 
     **One family per pair over every aspect** (design-judges C-8; owner ruling 2026-12-15). An arm set up again is one
@@ -264,18 +262,22 @@ def aa_checks(aspects: Sequence[Sequence[AaPair]]) -> list[list[Check]]:
     is decided on.
 
     :param aspects: Each aspect's pairs (:func:`aa_pairs`), in the campaign's order; empty for an aspect with none.
+    :param looks: The looks each aspect's calls are read at: those the plan in force allows, None where none is, and those
+        taken, a late version's left out. The calls' own, never the aspect's: a check that had spent more than them would
+        stay quiet on a gap they call.
     :return: Each aspect's checks, in the order given: per pair, in the order of the arm, its set-up and the reading;
         for the control set up again, one per reading for the candidates it covers and one for those it does not.
     """
-    families: dict[tuple[str, int], list[AaPair]] = {}
-    for pairs in aspects:
+    families: dict[tuple[str, int], list[tuple[AaPair, IdenticalArmsReadings]]] = {}
+    for pairs, (planned, taken) in zip(aspects, looks, strict=True):
         for pair in pairs:
             if pair.readings is not None:
-                families.setdefault((pair.variant, pair.replicate), []).append(pair)
+                read = pair.readings._replace(planned=planned, taken=taken)
+                families.setdefault((pair.variant, pair.replicate), []).append((pair, read))
     corrected: dict[int, list[FamilyComparison]] = {}
     for members in families.values():
-        readings = [pair.readings for pair in members if pair.readings is not None]
-        for pair, comparisons in zip(members, identical_arms_family(readings), strict=True):
+        called = identical_arms_family([read for _, read in members])
+        for (pair, _), comparisons in zip(members, called, strict=True):
             corrected[id(pair)] = comparisons
     return [[check for pair in pairs for check in _pair_checks(pair, corrected.get(id(pair), []))] for pairs in aspects]
 

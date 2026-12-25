@@ -21,7 +21,6 @@ from __future__ import annotations
 
 import random
 from collections.abc import Mapping
-from dataclasses import replace
 from typing import Any
 
 import pytest
@@ -44,7 +43,6 @@ from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.luck import luck_p
 from threetears.evals.kernel import CampaignArm, RefusedInput
 from threetears.evals.kernel.campaign import EvalCampaign
-from threetears.evals.kernel.host import HostProfile, MeasureRegistry
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema import REPLICATE, EvalResult, EvalRun
 from packages.evals.tests.factories import (
@@ -55,10 +53,10 @@ from packages.evals.tests.factories import (
     minimal_aspect_design,
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
-from packages.evals.tests.campaign_moment_support import CHECK, Launch, Moment, campaign_at, raised
+from packages.evals.tests.campaign_moment_support import CHECK, Launch, Moment, campaign_at, profile_accepting, raised
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
-from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
+from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 from packages.evals.tests.simulation_support import campaign_verdicts
 from packages.evals.tests.writer_host_support import doc_analysis_over
 
@@ -67,20 +65,6 @@ CONTROL, CANDIDATE = "control-model", "candidate-model"
 #: The readings the seeded campaigns carry, each with its better direction: a rate on 0 to 1, and a count.
 READINGS = {"field_accuracy": True, "fields_stripped": False}
 RANGES: dict[str, tuple[float, float]] = {"field_accuracy": (0.0, 1.0)}
-
-
-def _profile(margin: float | None = None) -> HostProfile:
-    """The toy host, field_accuracy declaring ``margin`` as its materiality threshold where one is given."""
-    profile = toyhost_profile()
-    if margin is None:
-        return profile
-    measures = tuple(
-        descriptor.model_copy(update={"materiality_threshold": margin})
-        if descriptor.name == "field_accuracy"
-        else descriptor
-        for descriptor in TOYHOST_MEASURES
-    )
-    return replace(profile, measures=MeasureRegistry(measures, families=profile.measures.families))
 
 
 def seeded_aa_campaign(
@@ -111,7 +95,7 @@ def seeded_aa_campaign(
         candidate_drift=candidate_drift,
         again_model=again_model,
     )
-    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=_profile(margin))
+    bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile_accepting(margin))
     return bundle, written
 
 
@@ -378,6 +362,22 @@ class TestACheckSeparatesWhereACallWouldBeMade:
         assert self._separated(read(2))
         assert not self._separated(read(1)), "the plan of one look is spent"
 
+    @pytest.mark.parametrize("launched", [(), (60.0,), (60.0, 120.0)], ids=len)
+    def test_a_late_version_s_looks_take_nothing_from_the_check(self, launched: tuple[float, ...]) -> None:
+        """The calls leave a late version's looks out, so the check that speaks for them does too."""
+        moment = campaign_at(
+            [
+                Launch("production", raised(0), group="g"),
+                Launch("production", raised(9), replicate=2, group="g"),
+                Launch("v2", raised(9), group="g"),
+                *(Launch("v9", raised(9), at=at) for at in launched),
+            ],
+            planned=1,
+        )
+
+        assert moment.row().reading == "better"
+        assert self._separated(moment), "a call this gap makes is one the check warns about"
+
     def test_nothing_separates_while_a_set_up_has_trials_to_come(self) -> None:
         assert self._separated(self._of_the_same_gap(12))
         assert not self._separated(self._of_the_same_gap(12, status="running", landed=16))
@@ -431,7 +431,7 @@ class TestOneFamilyOverEveryAspect:
     def test_each_aspect_s_checks_are_called_together_over_both(self) -> None:
         campaign, storage, written = self._two_aspects((0.0, 0.25))
 
-        bundles = assemble_aspects(campaign, storage=storage, profile=_profile())
+        bundles = assemble_aspects(campaign, storage=storage, profile=toyhost_profile())
 
         names = sorted(READINGS)
         expected = iter(
@@ -453,9 +453,10 @@ class TestOneFamilyOverEveryAspect:
     ) -> None:
         campaign, storage, _ = self._two_aspects((0.0, 0.25))
 
-        together = assemble_aspects(campaign, storage=storage, profile=_profile())
+        together = assemble_aspects(campaign, storage=storage, profile=toyhost_profile())
         alone = [
-            assemble_context_bundle(campaign, aspect=label, storage=storage, profile=_profile()) for label in ("a", "b")
+            assemble_context_bundle(campaign, aspect=label, storage=storage, profile=toyhost_profile())
+            for label in ("a", "b")
         ]
 
         for joined, single in zip(together, alone, strict=True):
@@ -475,7 +476,7 @@ class TestOneFamilyOverEveryAspect:
         """An operator inspecting an aspect whose improvement the report set aside sees the check that set it aside
         (#1524), for the campaign as it stands and for a stored analysis' input alike."""
         campaign, corpus, _ = self._two_aspects((0.0, 0.25))
-        host = toyhost_host(profile=_profile())
+        host = toyhost_host(profile=toyhost_profile())
         for run in corpus.load_eval_runs(campaign.run_ids, campaign.scope_id):
             host.storage.save_eval_run(run)
             for result in corpus.query_eval_results_by_run(run.id, campaign.scope_id):

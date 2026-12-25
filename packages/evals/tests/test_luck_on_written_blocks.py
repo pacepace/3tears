@@ -352,7 +352,7 @@ def test_a_luck_withheld_for_unequal_repeats_says_so() -> None:
 
     assert f"No luck figure for {_QWEN}: the two ran different numbers of repeats." in chart.notes
     assert isinstance(table.chart, TableBlock)
-    assert table.chart.rows[0]["luck"].value == LUCK_WITHHELD
+    assert table.chart.rows[0]["luck"].value == LUCK_WITHHELD["repeats"].short
 
 
 def test_a_judged_reading_better_down_is_said_so_everywhere() -> None:

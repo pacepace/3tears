@@ -63,6 +63,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from threetears.evals.analysis.checks import Check, Corrected, Looks
 from threetears.evals.analysis.significance import SeparationTest, Unquoted
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.kernel.numbers import spell_share
 from threetears.evals.schema.reading_states import (
     ArmIdentity,
     CaveatClass,
@@ -1096,10 +1098,10 @@ class Contrast(_Part):
     luck_range: tuple[Number, Number] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="How big the change could be by the same reading luck takes, low then high, in the measure's units. On "
-        "a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on "
-        "any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a "
-        "contrast's own luck, under five paired cases.",
+        description="How big the change could be by the same reading luck takes, low then high, in the measure's units. It "
+        f"leaves out zero exactly where luck is {spell_share(SIGNIFICANCE_ALPHA)} or less, and on a quick comparison exactly "
+        "where luck makes the change likely or clear. On a contrast the question is decided on it is `interval`. None where "
+        "luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases.",
     )
     luck_withheld: Literal["repeats", "unfinished", "late", "lost", "spent", "alone"] | None = Field(
         default=None,
@@ -1108,7 +1110,8 @@ class Contrast(_Part):
         "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
         "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
         "under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look "
-        "planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first.",
+        "planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any of "
+        "them on a comparison the campaign is decided on.",
     )
     unknown_passes: UnknownTrials | None = Field(
         default=None,

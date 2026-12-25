@@ -29,9 +29,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 from threetears.evals.analysis.arms import arm_names
-from threetears.evals.analysis.stats import EVIDENCE_STEPS
+from threetears.evals.analysis.luck import LUCK_EDGE
+from threetears.evals.analysis.stats import EVIDENCE_STEPS, SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.declaration import CampaignArm, resolve_control_arm
 from threetears.evals.kernel.metrics import MATCH_MEASURE, MetricDescriptor, goal_check_of
+from threetears.evals.kernel.numbers import spell_share
 from threetears.evals.schema.models import OUTCOME_DIM_ID, TRANSCRIPT_DIM_ID
 from threetears.evals.schema.lever_words import lever_id_words
 from threetears.evals.schema.goal_grammar import (
@@ -660,7 +662,7 @@ ADDED_WITH_NO_PLAN = (
     "That is more than 5% because comparisons were added after the first results, with no plan of looks."
 )
 #: What a stated error rate closes with where when some comparison was added is not recorded, so nothing bounds it.
-ADDITIONS_UNTIMED = "which is not shown to hold: when each comparison was added is not recorded"
+ADDITIONS_UNTIMED = "when each comparison was added is not recorded"
 
 
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
@@ -825,7 +827,8 @@ GLOSSARY: dict[str, str] = {
         "How often two identical versions would differ this much: the smaller it is, the less a change could be chance."
     ),
     "likely range": (
-        "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."
+        "How big the change could be; it leaves out zero exactly where the gap is shown, at a luck of "
+        f"{spell_share(SIGNIFICANCE_ALPHA)} or less ({spell_share(LUCK_EDGE)} in a quick comparison)."
     ),
     "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (

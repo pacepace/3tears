@@ -44,6 +44,10 @@ _READ_LUCK = {
     "threetears/evals/analysis/report/keys/luck.py": (
         'reads the edge of "likely" alone, to say the level a quick comparison\'s range is read at'
     ),
+    "threetears/evals/analysis/report/keys/families.py": (
+        'reads the edge of "likely" alone, to say where a quick comparison\'s range leaves out zero'
+    ),
+    "threetears/evals/analysis/style.py": "reads the same edge, to say it in the glossary",
 }
 
 #: The modules that read the rule, each with what it asks it.

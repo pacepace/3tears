@@ -2537,7 +2537,8 @@ def called_together(
             families.append(None)
             continue
         step = step_edge(aspect.share, rows) if aspect.share else None
-        margin_alpha = looks_alpha(aspect.planned)
+        # What a margin shows inside it pays for this look as a call does, or every look would have the whole 5% again.
+        margin_alpha = SIGNIFICANCE_ALPHA * aspect.share
         family = _margins_over_the_rows(margins, aspect)
         comparisons = [
             held
@@ -2743,7 +2744,7 @@ def _campaign_disclosure(
             f"The campaign is decided on {size} comparison{'s' if size != 1 else ''}, corrected together by Holm's "
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
-            f"whose versions behave alike{f', {ADDITIONS_UNTIMED}' if at_most is None else ''}."
+            f"whose versions behave alike{f', which is not shown to hold: {ADDITIONS_UNTIMED}' if at_most is None else ''}."
             f"{f' {ADDED_WITH_NO_PLAN}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
             f"{_read_said(aspect, f'{"the" if more else "that"} {format_number(100 * SIGNIFICANCE_ALPHA)}%')}"
         )
@@ -3475,16 +3476,16 @@ class IdenticalArmsReadings(NamedTuple):
 
     :ivar tested: The readings' tests, in reading order, each uncorrected.
     :ivar decides: Whether the aspect is decided on each, in the same order.
-    :ivar planned: The looks the plan in force allows; None where none is.
-    :ivar taken: The looks its aspect has had, None where they were never recorded.
     :ivar waits: Whether a run of the arm has trials to come, so nothing is called yet.
+    :ivar planned: The looks the plan in force allows; None where none is.
+    :ivar taken: The looks its aspect's calls are read at; None where they were never recorded, which reads as the first.
     """
 
     tested: tuple[_Tested, ...]
     decides: tuple[bool, ...]
+    waits: bool = False
     planned: int | None = None
     taken: int | None = None
-    waits: bool = False
 
     @property
     def samples(self) -> list[tuple[list[float], list[float]]]:
@@ -3519,7 +3520,6 @@ def identical_arms_readings(
     run_margins: Mapping[str, float] | None = None,
     standard: PassStandard,
     deciding: Deciding,
-    looks: tuple[int | None, int | None] = (None, None),
     waits: bool = False,
 ) -> IdenticalArmsReadings:
     """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
@@ -3541,7 +3541,6 @@ def identical_arms_readings(
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param standard: What the aspect holds a trial to.
     :param deciding: What the aspect is decided on: the readings whose calls the check speaks for.
-    :param looks: The looks the plan in force allows, and those its aspect has had.
     :param waits: Whether a run of the arm has trials to come.
     :return: The pair's tests, the first set-up as control and the second as contrast.
     """
@@ -3599,7 +3598,7 @@ def identical_arms_readings(
         )
         tested.append(one)
         decides.append(deciding.holds(reading, catalog, whole_pass=one.comparison.whole_pass))
-    return IdenticalArmsReadings(tuple(tested), tuple(decides), *looks, waits=waits)
+    return IdenticalArmsReadings(tuple(tested), tuple(decides), waits)
 
 
 def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[FamilyComparison]]:

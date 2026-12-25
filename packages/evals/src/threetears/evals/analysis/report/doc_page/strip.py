@@ -53,7 +53,14 @@ from threetears.evals.analysis.report.doc_page.words import (
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
 from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, NOT_SHOWN, LuckBand, luck_band, luck_spent
+from threetears.evals.analysis.report.luck_words import (
+    LUCK_TAGS,
+    LUCK_WITHHELD,
+    NOT_SHOWN,
+    LuckBand,
+    luck_band,
+    luck_spent,
+)
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -80,9 +87,13 @@ type _Fell = tuple[LuckBand | Literal["unshown", "within", "few", "lead", "none"
 _ORDER: Final = ("clear", "likely", "unshown", "within", "chance", "few", "lead", "none")
 
 
+#: What a row nothing is claimed of comes to, which is then how sure its measure is.
+_UNJUDGED: Final = frozenset(held.head for held in LUCK_WITHHELD.values())
+
+
 def _fell(row: DocCompareRow, *, spend: bool) -> _Fell:
     if row.strength == "none":
-        return "none", SURE_FELL["none"]
+        return "none", row.so if row.so in _UNJUDGED else SURE_FELL["none"]
     said = row.so.removeprefix(f"{row.arm} ")
     if row.within:
         return "within", said if row.shown else SURE_FELL["within"]
@@ -122,7 +133,7 @@ def _on(count: int, tests: int, *, first: bool, forms: PageForms, short: bool = 
 def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, short: bool, forms: PageForms) -> str:
     """How sure one arm's change on one measure is, in the words its rows carry: ``**Quality: undecided.** Likely worse
     on 1 of 3 tests, no clear difference on 2.`` ``short``, for a line of several arms', it is a clause that keeps what
-    is clear or likely: ``quality undecided (likely worse on 1 of 3)``."""
+    is clear, likely or shown: ``quality undecided (likely worse on 1 of 3)``."""
     counted = Counter(_fell(row, spend=spend) for row in rows)
     order = sorted(counted, key=lambda fell: _ORDER.index(fell[0]))
     called = sum(row.shown for row in rows)
@@ -132,8 +143,10 @@ def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, shor
         for place, (kind, said) in enumerate(order)
     ]
     kind, only = order[0]
+    if len(order) == 1 and kind == "none":
+        head = only
     # Which way a cost ran is the next part's; what a head says already is not said again.
-    told = len(order) == 1 and (only == SURE_FELL.get(kind) or (spend and only == luck_spent("clear", "worse")))
+    told = len(order) == 1 and (only in (head, SURE_FELL.get(kind)) or (spend and only == luck_spent("clear", "worse")))
     every = _on(tests, tests, first=True, forms=forms)
     if not short:
         head = f"{name}: {head}"
@@ -147,8 +160,12 @@ def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, shor
         return f"**{only}** {every}".strip()
     if len(order) == 1:
         return f"**{name} {only}** {every}".strip()
-    kept = [part for part, (kind, _) in zip(parts, order, strict=True) if kind in ("clear", "likely", "unshown")]
-    return f"**{name} {head}** ({', '.join(kept)})"
+    told_apart = [
+        part
+        for part, (kind, fell) in zip(parts, order, strict=True)
+        if kind in ("clear", "likely", "unshown") or (kind == "within" and fell != SURE_FELL["within"])
+    ]
+    return f"**{name} {head}** ({', '.join(told_apart)})"
 
 
 def how_sure(
