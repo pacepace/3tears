@@ -17,7 +17,9 @@ modifiers.
 One input and what a good answer looks like: one email and the triage a person gave it. A case is a dict, or a line
 of a `.jsonl` file, frozen once stored, which is what lets two runs over the same cases be compared. Three keys are
 reserved and never handed to the runner: `id` names the case (the report calls it by that name), `stratum` names its
-kind (a `lookalike`, say) so every reading is also split by kind, and `world` is an agent's starting state.
+kind (a `lookalike`, say) so every reading is also split by kind, and `world` is an agent's starting state. A copy of a
+case is one more repeat of it and no new case: listed under two names, which nothing notices, it counts twice and makes a
+difference look surer than it is. Two cases under one `id` are refused.
 
 ### Runner
 
@@ -35,7 +37,8 @@ Its kind is what its author declared: `-> bool`, or no annotation, grades pass o
 a numpy type) or naming `None` (`-> bool | None`), and an `async def` grader, are refused when the eval is built, and a value its kind cannot hold fails the run, naming the case:
 `None` from a pass or fail grader, or from a grader of a number anything but a finite number on its declared range. A string that is not a name is a [goal-state check](#goal-state-check) over a world. A grader that
 raises excludes its trial: it is part of the measuring setup, not the runner, and every count beside it says how many
-trials were not graded, and which.
+trials were not graded, and which. So return a fail for an answer the grader cannot parse, and never raise on it: a version
+that answers badly would lose the trials it got wrong, and look better for it.
 
 ### Judge
 
@@ -52,7 +55,9 @@ run. Under it each reading gets a difference, an interval and a **verdict** that
 `v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
 pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
 other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
-elsewhere cannot pay for it.
+elsewhere cannot pay for it. Kept in a store, a comparison continues when you add cases, and reading it after every one is
+safe, because a case once read never changes. Judge its answers again, or change what a case asks, and it is a new
+comparison: give it a new name.
 
 ### Report
 
@@ -682,8 +687,10 @@ stated beside the lead, and does not lower the form by itself.
 
 #### Trial
 One case run once on one arm — one stored result. It is passed, failed (the candidate's failure: its model, its
-budget, a check or a judged dimension) or lost (the test setup's: the harness faulted, the judge could not tell, or
-the judge's reply was cut off at its cap). A lost trial says nothing about the candidate.
+budget, a check or a judged dimension) or lost (the test setup's: the harness faulted, the grader raised, the judge could
+not tell, or the judge's reply was cut off at its cap). A lost trial counts for neither arm, which is fair only where what
+lost it has nothing to do with the answer. So where the lost trials could close a gap, or one arm lost clearly more of them
+than the other, the report calls that gap nothing, says how many each arm lost, and is settled by a run that loses fewer.
 
 #### Decision surface
 The campaign's measured analysis cells (one `CellFacts` each) and the bars they were held to, frozen when

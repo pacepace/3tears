@@ -247,8 +247,8 @@ compare = Eval(
 What it printed, first lines and errors:
 
 ```text
-compare: Advice: switch to v2. At worst it is 2 points behind v1.
-compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or 41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+compare: Advice: switch to v2. At worst it is 4 points behind v1.
+compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 ...
 v1 (control): 90 result(s): 90 scored
   Whole invoice score: 81%, 73 of 90 trials
@@ -264,7 +264,7 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
 and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
-| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
+| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (no clear difference (luck 13%)) |
 | ▸ v1 | Whole invoice score | 81% ± 7 (n=90 over 30 cases) | 100% ± 0 (n=30 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 43% ± 13 (n=30 over 10 cases) |
 | v2 | Whole invoice score | 99% ± 1 (n=89 over 30 cases) | 100% ± 0 (n=29 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 97% ± 3 (n=30 over 10 cases) |
 ```
@@ -274,9 +274,9 @@ and the row its page opens on, then two rows of its **By stratum** table (open *
 1. **The advice** is what to do. It says switch once the evidence is moderate. If v2 were really no better, it would say
    so at most one time in three; where a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it
    is one time in ten.
-2. **Luck** is how often two identical versions would differ this much: 2% here. Under 1% is clear, 1 to 10% is likely,
-   and over 10% the page says `no clear difference`. That never means the two are the same. It means this run cannot
-   tell.
+2. **Luck** is how often two identical versions would differ this much: at most 13% here, however often you read it.
+   Under 1% is clear, 1 to 10% is likely, and over 10% the page says `no clear difference`. That never means the two are
+   the same. It means this run cannot tell yet.
 3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
    could switch back tomorrow. Wait for proof when you could not.
 
@@ -325,16 +325,16 @@ within_margin = Eval(
 What it printed, and three rows of its page (both arms, the cases that would settle it, the price):
 
 ```text
-margin: Advice: keep high. low could be up to 15.1 points behind high, past the 5.0 points you allow.
-margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1.1 points behind high. The interval allows low to be as much as 7.6 points worse or 1.1 better. The margin is read by its own test, which allows low to be as much as 15.1 points worse. The evidence that low is worse is weak (0.79). Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+margin: Advice: keep high. low could be up to 14 points behind high, past the 5 points you allow.
+margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 16 points worse or 15 better. The margin is read by its own test, which allows low to be as much as 14 points worse. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
-| margin | 30 | 100.0% (90 of 90 trials, 30 cases; cannot show a gain) | 97.8% · -2.2 pts (no clear difference (luck 50%); unclear against the margin) |
-| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 15.5) |
+| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (no clear difference (luck 77%); unclear against the margin) |
+| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |
 | Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
 ```
 
 **The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
-leave room for low effort to be 15 points worse. The second row is the page's **To settle** table: about 125 invoices if
+leave room for low effort to be 14 points worse. The second row is the page's **To settle** table: about 125 invoices if
 the two really are alike, 206 if they differ as much as this run saw, and either costs cents to run.
 
 Before you write 100 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
@@ -361,7 +361,7 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
 What it printed, first lines and last:
 
 ```text
-invoices: Advice: switch to v2. At worst it is 2 points behind v1.
+invoices: Advice: switch to v2. At worst it is 4 points behind v1.
 invoices: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
 ...
   No invented total score: 99%, 88 of 89 trials; guardrail undecided against v1
@@ -454,7 +454,7 @@ async def main() -> None:
 What it printed, and the page's table of pass rate against price:
 
 ```text
-grid: Advice: switch to Prompt v2, effort high. At worst it is 0.02 points ahead of Prompt v1, effort low.
+grid: Advice: switch to Prompt v2, effort high. At worst it is level with Prompt v1, effort low.
 ...
 | Prompt v1, effort low | $0.05 | $0.03 to $0.06 | 81 | 67 to 95 |
 | Prompt v2, effort low | $0.07 | $0.04 to $0.10 | 98 | 90 to 100 |

@@ -64,7 +64,7 @@ The question is decided on the primary readings its design declared (Pass rate) 
 
 These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own luck; none is corrected with another or called better or worse, so a difference among them is one for a later question to ask. Each interval is at 95%, read on its own.
 
-No interval drawn, none computed: Fields stripped.
+No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 </details>
 
@@ -95,7 +95,7 @@ Automatic gates read these calls. They have to be right about all the comparison
 
 The question is decided on the primary readings its design declared (Field accuracy, Fields stripped, Ok check, Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 4 comparisons, corrected together by Holm's method, 3 of them here: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike. Its design plans no number of looks, so this one, look 2, may spend one part in 6 of that 5% and leaves the rest to later ones. Each interval leaves out zero exactly where its row is called better or worse.
 
-No interval drawn, none computed: Fields stripped.
+No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 </details>
 

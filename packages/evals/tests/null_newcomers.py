@@ -39,6 +39,7 @@ from threetears.evals.analysis.campaigns import get_campaign, list_campaigns
 from threetears.evals.analysis.stats import (
     EVIDENCE_STEPS,
     SIGNIFICANCE_ALPHA,
+    DirectionBet,
     direction_bet,
 )
 from threetears.evals.kernel.result_condition import runs_again
@@ -81,12 +82,12 @@ class Read:
     """One reading of a newcomer's comparison.
 
     :param cases: The cases launched when it was read.
-    :param p: The p the decision reads: one over the most either side's evidence ever reached. ``None`` where the product
-        reads none.
+    :param p: The p the decision reads: one over the larger side's evidence where it was decided, and now where it was
+        not; 1 where the cases disagree. ``None`` where the product reads none.
     :param decided: Whether it decided either way.
     :param better: The evidence the bet holds now that the contrast is better (small n only).
     :param worse: The evidence it holds that it is worse (small n only).
-    :param interval: The primary's interval (small n only); None where every case moved alike.
+    :param interval: The primary's interval (small n only); None where the cases disagree.
     :param decided_at: The cases at which the primary's bet first reached its level, where it decided (small n only).
     """
 
@@ -245,16 +246,25 @@ def _small_read(result: Result, cases: int) -> Read:
     )
 
 
+def _read_of(bet: DirectionBet, cases: int, *, small: bool = False) -> Read:
+    """The bet's reading over its cases in their committed order, whatever the question asks: decided at the count where
+    either side's evidence first reached 20, its p one over that evidence, or, undecided, over the larger side's now. Where
+    the change over all the cases is one an earlier read ruled out, the cases disagree and it claims nothing. ``small`` adds
+    the evidence each side holds now, the interval no read has narrowed further, and the count it was decided at."""
+    point, drawn = bet.decided_at(BAR), bet.interval(BAR)
+    change = math.fsum(bet.lows) / len(bet.lows)
+    if drawn is None or not drawn[0] - 1e-9 <= change <= drawn[1] + 1e-9:
+        return Read(cases, 1.0, False, *(bet.evidence if small else ()))
+    p = min(1.0, 1.0 / (max(bet.evidence) if point is None else point[2]))
+    if not small:
+        return Read(cases, p, point is not None)
+    return Read(cases, p, point is not None, *bet.evidence, drawn, None if point is None else point[0])
+
+
 def _small_restated(a: Sequence[float], b: Sequence[float], cases: int) -> Read:
-    """The primary's reading of ``a`` against ``b`` in their committed order, whatever the question asks: decided at the
-    count where either side's evidence first reached 20, the evidence each side holds now, and the interval that evidence
-    turned around gives, None where every case moved alike. A margin's equivalence test is corrected on its own and moves
-    none of it."""
-    bet = direction_bet(a, b)
-    point = bet.decided_at(BAR)
-    return Read(
-        cases, bet.p, point is not None, *bet.evidence, bet.interval(BAR), point[0] if point is not None else None
-    )
+    """The primary's reading of ``a`` against ``b`` in their committed order (:func:`_read_of`). A margin's equivalence test
+    is corrected on its own and moves none of it."""
+    return _read_of(direction_bet(a, b), cases, small=True)
 
 
 async def small_once_product(null: Null, tag: str, n: int = ONCE_AT) -> list[Read]:
@@ -479,12 +489,10 @@ async def rereadable_product(tag: str, *, continued: bool) -> list[Read]:
 
 
 def _even_read(a: Sequence[float], b: Sequence[float], cases: int) -> Read:
-    """The bet's reading of ``a`` against ``b`` in their committed order, with no question asked: decided where either
-    side's evidence ever reached 20."""
+    """The bet's reading of ``a`` against ``b`` in their committed order, with no question asked (:func:`_read_of`)."""
     if len(a) < 2:
         return Read(cases, None, False)
-    bet = direction_bet(a, b)
-    return Read(cases, bet.p, bet.decided_at(BAR) is not None)
+    return _read_of(direction_bet(a, b), cases)
 
 
 def rereadable(tag: str, *, continued: bool) -> list[Read]:
@@ -615,7 +623,7 @@ def reading_p(runs: Sequence[Any], results: Sequence[EvalResult], rule: Rule = "
     if len(order) < 2 or len(variants) != 2:
         return None
     a, b = ([sum(values[case][variant]) / len(values[case][variant]) for case in order] for variant in variants)
-    return direction_bet(a, b).p
+    return _read_of(direction_bet(a, b), len(order)).p
 
 
 def same_p(read: float | None, recomputed: float | None) -> bool:

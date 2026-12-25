@@ -4,13 +4,14 @@ better or worse is said only when it is more than luck).
 A yes/no reading is read by the bet on which way each case falls (``test_direction_bet.py`` holds the bet itself), and the
 page's word, its advice and its decision read that one figure. Held here: a question's margin is still read by its own
 test, and both lines that state it name that figure; an arm that lost too many trials for the bet is read as a score is;
-a row whose gap the trials the setup lost could close waits for them, and says how to have them;
-a row whose every case moved alike has no interval on any surface, and is never read as one that reaches zero; the
-question's lean is no part of a yes/no row; and reading often costs such a reading nothing.
+a row the trials the setup lost leave open is held wherever it would be called or advised, and says how to have them;
+a row has one luck and one range, those it is called by; the question's lean is no part of a yes/no row; and reading often
+costs such a reading nothing.
 """
 
 from __future__ import annotations
 
+import asyncio
 import threading
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -21,19 +22,34 @@ import pytest
 
 from threetears.evals import Eval, Result, grader
 from threetears.evals.analysis import AnalysisContextBundle, FamilyComparison, TableBlock
+from threetears.evals.analysis.bundle.trials import committed_order
+from threetears.evals.analysis.campaign_readings import held_open
 from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
-from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
+from threetears.evals.kernel.seeded_draw import SeededDraw
+from threetears.evals.providers import ProviderError
 from threetears.evals.quick import measure
+
+from packages.evals.tests.null_newcomers import stored
+from packages.evals.tests.off_loop import off_loop
 
 _QUESTION = "Does v2 pass more often than v1?"
 
 #: An answer no grader can read, so its trial is left out.
 _LOST = "lost"
 
-#: Why a row waits whose lost trials could close its gap.
-_WAITS = "the trials the setup lost could close this gap; run it again under a new name to settle it"
+#: What a row held for its lost trials says of the ones no grader could read, and how it is settled: these runs are kept in
+#: memory, so there is nothing to give a new name to on their print.
+_READ_AS = "an answer its grader could not read counts as not graded; fix why, and run it again"
+_AGAIN, _AGAIN_UNKEPT = f"{_READ_AS} under a new name to settle it", f"{_READ_AS} to settle it"
+
+#: Why a row is held whose control lost six of forty trials and whose arm lost none.
+_SIX = "6 of the control's 40 trials were not graded and none of the arm's, too uneven a loss to compare the two"
 
 
 def _passed(case: Mapping[str, Any], answer: Any) -> bool:
@@ -79,39 +95,162 @@ def _rows(result: Result) -> list[FamilyComparison]:
     return [row for row in family.comparisons if row.name == family.primary]
 
 
+#: Why a row is called nothing whose cases show one change early and another late.
+_DISAGREE = "the cases disagree: the earlier ones and the later ones show different changes"
+
+
+async def _continued(
+    first: tuple[int, int], then: tuple[int, int], tmp_path: Path, graded: Any = _passed, **said: Any
+) -> tuple[Result, Result]:
+    """A comparison of ``v1`` and ``v2`` read at its first cases and again with more added, on cases run once: how many of
+    each batch v2 wins, then how many it loses, v1 the other way round."""
+    won = [True] * first[0] + [False] * first[1] + [True] * then[0] + [False] * then[1]
+    arms = {"v1": _arm("v1", [int(not one) for one in won]), "v2": _arm("v2", [int(one) for one in won])}
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(len(won))]
+    early, late = [
+        await Eval(
+            bank[:count],
+            dict(arms),
+            [graded],
+            k=1,
+            **{"name": "yes no", "question": _QUESTION, **said},
+        ).run(store=str(tmp_path / f"{len(won)}.sqlite"), scope="continued")
+        for count in (sum(first), len(won))
+    ]
+    return early, late
+
+
+@pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
+@pytest.mark.parametrize("wins", [True, False], ids=["wins first", "loses first"])
+async def test_cases_that_disagree_are_called_neither_way(tmp_path: Path, wins: bool, graded: Any) -> None:
+    """v2 wins its first ten cases, enough to call it better, and then loses forty; and the same the other way round. The
+    earlier cases cannot be left to speak for all fifty, nor the later ones, so nothing is called, the control is kept, and
+    the page says why in place of an interval no gap is left in."""
+    early, late = await _continued((10, 0) if wins else (0, 10), (0, 40) if wins else (40, 0), tmp_path, graded)
+    (called,), (row,) = _rows(early), _rows(late)
+    assert called.verdict == ("improved" if wins else "regressed") and called.decided_at_cases is not None
+    assert (row.verdict, row.held_back, row.advice) == ("not_separated", "disagree", "keep")
+    assert row.interval is None and row.decided_at_cases is None and row.decided_evidence is None
+    assert row.not_separated_reason == _DISAGREE
+    advice, proof = str(late).splitlines()[:2]
+    assert advice == "yes no: Advice: keep v1. The cases disagree, so no one change holds over them all."
+    assert f"undecided ({_DISAGREE})" in proof
+    assert "proving it needs" not in proof and "decided at" not in proof and "interval" not in proof
+    assert late.exit_code() == 0
+    # No number of later cases undoes it either, so what plans a rerun of its pass rate is told so and sizes none.
+    for reading in late.page.readings.readings:
+        assert held_open(reading, late.report.bundle) == "disagree"
+    assert late.page.readings.readings or graded is not _passed
+
+
+async def test_a_comparison_with_a_case_still_to_run_reads_every_figure_over_the_same_cases(tmp_path: Path) -> None:
+    """v2 wins its first ten cases and loses the twelve added after them, but the call for the fourth of the twelve is
+    refused, so the bet reads the cases in their order up to that one and no further. The change, its evidence, its
+    interval and its counts are read over those cases alone, and the row says how many wait. Read over every case both ran,
+    the change would be a drop beside an interval of gains. Run again, the refused case is filled in and every case is
+    read."""
+    turned_away, landed = [True], asyncio.Event()
+    beaten, answered = _arm("v2", [1] * 10 + [0] * 12), set[int]()
+
+    async def refused_once(case: Mapping[str, Any]) -> Any:
+        if case["n"] == 21 and turned_away[0]:
+            # A refusal starts no further case, so it lands once every other case of its launch has.
+            await landed.wait()
+            raise ProviderError("openai", 401, "turned away")
+        answered.add(case["n"])
+        if answered >= set(range(10, 21)):
+            landed.set()
+        return beaten(case)
+
+    refused_once.__name__ = "v2"
+    arms = {"v1": _arm("v1", [0] * 10 + [1] * 12), "v2": refused_once}
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(22)]
+
+    async def read(count: int) -> Result:
+        return await Eval(bank[:count], dict(arms), [_passed], k=1, name="yes no", question=_QUESTION).run(
+            store=str(tmp_path / "evals.sqlite"), scope="refused"
+        )
+
+    await read(10)
+    (row,) = _rows(await read(22))
+    lost = row.control.n_cases - 10
+    assert lost == 3, "the refused case is the fourth of those added, in the order the comparison plays them"
+    bet = direction_bet([0] * 10 + [1] * lost, [1] * 10 + [0] * lost)
+    assert (row.evidence_better, row.evidence_worse) == pytest.approx(bet.evidence)
+    assert row.delta == pytest.approx((10 - lost) / (10 + lost)) and row.interval == pytest.approx(bet.interval(20.0))
+    assert row.case_observations is not None and [len(side) for side in row.case_observations] == [10 + lost] * 2
+    assert [side.n_left_waiting for side in (row.control, row.contrast)] == [11 - lost] * 2
+    turned_away[0] = False
+    finished = await read(22)
+    (row,) = _rows(finished)
+    assert row.control.n_cases == 22 and row.control.n_left_waiting == 0
+
+
+async def test_a_call_stands_while_the_change_over_all_the_cases_is_one_every_read_allows(tmp_path: Path) -> None:
+    """v2 wins its first eight cases, which calls it better at six. Six losses after them leave it 14 points ahead, inside
+    what every read so far allows: the call stands, beside an interval that leaves zero out, and the page says where the
+    change is over all the cases and not how the evidence for it has fallen since. A seventh loss puts the change outside
+    it, and the cases disagree."""
+    for losses, verdict in ((6, "improved"), (7, "not_separated")):
+        _, late = await _continued((8, 0), (0, losses), tmp_path)
+        (row,) = _rows(late)
+        assert row.verdict == verdict
+        if verdict == "not_separated":
+            assert row.held_back == "disagree"
+            continue
+        assert row.evidence_better is not None and row.evidence_better < 1
+        assert row.decided_at_cases == 6 and row.interval is not None and row.interval[0] > 0
+        assert row.delta is not None and row.interval[0] <= row.delta <= row.interval[1]
+        advice, proof = str(late).splitlines()[:2]
+        assert advice == "yes no: Advice: switch to v2. At worst it is 13 points ahead of v1."
+        assert "v2 better than v1, decided at 6 cases when the evidence reached 21. " in proof
+        assert "Over 14 paired cases, v2 is 14 points ahead of v1. The interval puts v2 between " in proof
+        assert "Now," not in proof and "The evidence that" not in proof
+
+
+async def test_a_decision_the_later_cases_bear_out_reads_as_one_read_once_does(tmp_path: Path) -> None:
+    """The same twenty cases, read at eight and again, or once: one call, made at the same case, and one interval."""
+    _, late = await _continued((8, 0), (10, 2), tmp_path)
+    (row,) = _rows(late)
+    assert (row.verdict, row.held_back, row.advice, row.decided_at_cases) == ("improved", None, "switch", 6)
+    assert row.interval is not None and row.interval[0] > 0
+    assert "Now," not in str(late) and "The evidence that" not in str(late).splitlines()[1]
+
+
 async def test_a_margin_is_read_by_its_own_test_and_both_lines_name_that_figure() -> None:
     """Six runs a case, v2 passing one more on seven of nine: which way each case falls is strong evidence that v2 is
     better, while the test of the margin, a claim about the average gap, still allows it to be well behind. The advice
-    reads the margin's test, and says so; the evidence line names the same figure beside the interval it is drawn at,
-    so a reader never meets two figures with nothing to tell them apart."""
+    reads the margin's test, and says so; the evidence line names the same figure beside the row's own interval, which is
+    never the narrower of the two, so a reader never meets two figures with nothing to tell them apart."""
     arms = {"v1": _arm("v1", [1] * 9), "v2": _arm("v2", [2] * 7 + [1] * 2)}
     result = await _compared(arms, 9, k=6, question="Is v2 no worse than v1?", margin=0.05)
     (row,) = _rows(result)
     assert row.basis == "direction" and row.evidence_better is not None and row.evidence_better > 10
     assert row.interval is not None and row.bounded_interval is not None and row.advice == "keep"
-    assert row.interval[0] > -0.05 > row.bounded_interval[0]
+    assert row.interval[0] < row.bounded_interval[0] < -0.05
     advice, proof = str(result).splitlines()[:2]
     assert advice == "yes no: Advice: keep v1. v2 could be up to 28 points behind v1, past the 5 points you allow."
     assert (
-        "The interval allows v2 to be as much as 1 point worse or 23 better. The margin is read by its own test, which "
-        "allows v2 to be as much as 28 points worse. The evidence that v2 is better is strong (17)."
+        "The interval allows v2 to be as much as 34 points worse or 49 better. The margin is read by its own test, which "
+        "allows v2 to be as much as 28 points worse. The evidence that v2 is better is strong (17); proving it needs evidence "
+        "of 20."
     ) in proof
 
 
 async def test_an_arm_that_lost_too_many_trials_is_read_as_a_score_is_and_its_row_says_so() -> None:
     """The bet rests on a case being as likely to fall either way where the versions behave alike, which an arm averaging
     one trial a case beside a control averaging three is not. That arm alone is read by the bet a score is, chosen by how
-    many trials ran and never by how they came out. Its gap is too wide for the trials it lost to close, so it does not
-    wait for them."""
+    many trials ran and never by how they came out. It fails every trial it has, so its evidence calls it worse; and
+    losing two trials in three where the control lost none, it is held for them."""
     arms = {"v1": _arm("v1", [3] * 18), "v2": _arm("v2", [2, 1, 0] * 6), "v3": _arm("v3", [0] * 18, read=1)}
     result = await _compared(arms, 18, k=3)
     even, uneven = _rows(result)
     assert (even.basis, even.interval_basis) == ("direction", "direction")
-    assert (uneven.basis, uneven.interval_basis) == ("bounded", "bounded")
+    assert (uneven.basis, uneven.held_back, uneven.interval) == ("bounded", "lost", None)
     (family,) = result.report.bundle.multiple_comparisons.families
     assert even.interval_level is None
     assert family.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA / 2)
-    assert uneven.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA)
+    assert uneven.evidence_worse is not None and uneven.evidence_worse > 40
     assert "1 of the arms has too different numbers of trials on some cases for that bet" in family.disclosure
 
 
@@ -124,10 +263,10 @@ async def test_a_lead_only_the_control_s_lost_trials_give_waits_for_them() -> No
     (row,) = _rows(result)
     assert row.basis == "direction" and row.sample is not None and len(row.sample[0]) == 34
     assert (row.verdict, row.held_back, row.advice) == ("not_separated", "lost", "keep")
-    assert row.interval is None and row.decided_at_cases is None and row.not_separated_reason == _WAITS
+    assert row.interval is None and row.decided_at_cases is None and row.not_separated_reason == f"{_SIX}; {_AGAIN}"
     advice, proof = str(result).splitlines()[:2]
-    assert advice == "yes no: Advice: keep v1. v2 is ahead, but the trials the setup lost could close that gap."
-    assert f"v2 ahead of v1, proof pending ({_WAITS}). " in proof
+    assert advice == "yes no: Advice: keep v1. v2 is ahead, but the trials that were not graded leave that open."
+    assert f"v2 ahead of v1, proof pending ({_SIX}; {_AGAIN_UNKEPT}). " in proof
     assert "v1's figures are over its graded trials: 6 of 40 were not graded." in proof
     assert "proving it needs" not in proof and "no interval is drawn" not in proof
     (board,) = [block for block in result.report.blocks if isinstance(block, TableBlock) and block.name == "scoreboard"]
@@ -157,29 +296,42 @@ async def test_a_drop_the_arm_s_lost_trials_could_close_waits_where_lower_is_bet
     arms = {"v1": _arm("v1", [0] * 6 + [1] * 34), "v2": _arm("v2", [1] * 40, lost=range(34, 40))}
     (row,) = _rows(await _compared(arms, 40, [flagged], k=1, question="Is v2 flagged less often than v1?"))
     assert row.higher_is_better is False and row.evidence_worse is not None and row.evidence_worse > 20
-    assert (row.verdict, row.held_back, row.not_separated_reason) == ("not_separated", "lost", _WAITS)
+    assert (row.verdict, row.held_back) == ("not_separated", "lost")
+    assert row.not_separated_reason == (
+        "6 of the arm's 40 trials were not graded and none of the control's, too uneven a loss to compare the two; "
+        f"{_AGAIN}"
+    )
 
 
 async def test_a_margin_stands_on_a_row_that_waits_and_its_advice_says_what_could_change() -> None:
     """No worse than a margin is a claim of its own, which a campaign's lost trials do not hold back either. The advice it
-    gives names the gap they could close, never how far ahead v2 is at worst."""
+    gives names what they leave open, never how far ahead v2 is at worst."""
     arms = {"v1": _arm("v1", [0] * 6 + [1] * 34, lost=range(34, 40)), "v2": _arm("v2", [1] * 34 + [0] * 6)}
     result = await _compared(arms, 40, k=1, question="Is v2 no worse than v1?", margin=0.10)
     (row,) = _rows(result)
     assert (row.held_back, row.advice) == ("lost", "switch")
     assert str(result).splitlines()[0] == (
-        "yes no: Advice: switch to v2. v2 is ahead, but the trials the setup lost could close that gap."
+        "yes no: Advice: switch to v2. v2 is ahead, but the trials that were not graded leave that open."
     )
 
 
 async def test_an_arm_read_as_a_score_is_waits_for_its_lost_trials_too() -> None:
     """v3 lost two trials of every case's three, so the bet a score is read by reads it. All it kept passed where the
-    control's failed, and what it lost could have failed too: that is no more a call for being read by another bet."""
+    control's failed, and what it lost could have failed too: that is no more a call for being read by another bet. Its row
+    counts them, and the page says the bar and the level that row is read at."""
     arms = {"v1": _arm("v1", [1] * 30), "v2": _arm("v2", [1] * 30), "v3": _arm("v3", [1] * 30, read=1)}
-    _, short = _rows(await _compared(arms, 30, k=3))
+    result = await _compared(arms, 30, k=3)
+    _, short = _rows(result)
     assert short.basis == "bounded" and short.evidence_better is not None and short.evidence_better > 40
     assert (short.verdict, short.held_back, short.advice) == ("not_separated", "lost", "keep")
-    assert short.interval is None and short.not_separated_reason == _WAITS
+    assert short.interval is None and short.not_separated_reason == (
+        "60 of the arm's 90 trials were not graded and none of the control's, too uneven a loss to compare the two; "
+        f"{_AGAIN}"
+    )
+    (family,) = result.report.bundle.multiple_comparisons.families
+    assert (
+        "a stricter one that holds there reads it, and the row says its own bar and its own level" in family.disclosure
+    )
 
 
 async def test_trials_that_went_unread_are_never_said_to_be_lost() -> None:
@@ -320,27 +472,16 @@ async def test_a_check_and_a_score_in_one_comparison_are_each_read_by_their_own_
     }
 
 
-async def test_a_row_with_no_interval_is_drawn_none_and_never_read_as_reaching_zero() -> None:
-    """Eight cases that all go v2's way: decided, with nothing to draw an interval from. The program's row, the page's
-    table and the bundle read back from its document each hold no interval beside the decision."""
+async def test_cases_that_all_move_alike_have_an_interval_beside_their_call() -> None:
+    """Eight cases that all go v2's way: decided, and the interval every surface holds leaves zero out."""
     result = await _compared({"v1": _arm("v1", [0] * 8), "v2": _arm("v2", [1] * 8)}, 8, k=1)
     (row,) = result.contrasts()
-    assert (row["outcome"], row["interval"], row["change"]) == ("improved", None, "+100 pts")
-    table = next(b for b in result.report.blocks if isinstance(b, TableBlock) and b.name == "comparisons")
-    assert "interval" not in {column.key for column in table.columns} or all(
-        value["interval"] is None for value in table.values()
-    )
+    assert (row["outcome"], row["change"]) == ("improved", "+100 pts (+13 to +100 pts at 95%)")
     stored = AnalysisContextBundle.model_validate_json(result.report.bundle.model_dump_json())
     (family,) = stored.multiple_comparisons.families
     (kept,) = [one for one in family.comparisons if one.name == family.primary]
-    assert (kept.verdict, kept.interval, kept.interval_basis, kept.not_separated_reason) == (
-        "improved",
-        None,
-        None,
-        None,
-    )
-    for said in (str(result), result.report.bundle.model_dump_json()):
-        assert "reaches zero" not in said and "reaches either side of zero" not in said
+    assert kept.verdict == "improved" and kept.interval is not None and kept.interval[0] > 0 and kept.interval[1] == 1
+    assert "none computed" not in report_markdown(result.report)
 
 
 async def test_a_yes_no_question_says_what_worse_needs_too_and_never_points_the_other_way() -> None:
@@ -359,3 +500,220 @@ def test_a_yes_no_reading_owes_nothing_for_the_looks_it_had() -> None:
     looks = Looks(planned=None, taken=5, tests=["t"])
     assert plan_unshown(looks, ["direction"]) is None
     assert plan_unshown(looks, ["direction", "t"]) == UnkeptPlan(None, 5, "sized", ("t",))
+
+
+async def test_a_switch_the_evidence_has_fallen_back_from_says_when_it_was_reached(tmp_path: Path) -> None:
+    """The advice stands once its evidence has reached the 3 a switch needs, as at three of these cases. The two after them
+    leave it weak, and beside that figure the line says when it was reached, not how far behind v2 could be."""
+    _, late = await _continued((4, 0), (0, 2), tmp_path)
+    (row,) = _rows(late)
+    assert (row.verdict, row.advice, row.advised_at_cases) == ("not_separated", "switch", 3)
+    assert row.evidence_better is not None and row.evidence_better < 1
+    assert str(late).splitlines()[0] == (
+        "yes no: Advice: switch to v2. Its evidence reached the 3 a switch needs at 3 cases, and has fallen since."
+    )
+
+
+def _second(case: Mapping[str, Any], answer: Any) -> bool:
+    return _passed(case, answer)
+
+
+@pytest.mark.parametrize("graders", [(_passed,), (_passed, _second)], ids=["one check", "two checks"])
+async def test_a_switch_waits_for_the_lost_trials_its_evidence_leaves_out(graders: Sequence[Any]) -> None:
+    """v2 passes four cases v1 fails, and fails the four whose trial on v1 was lost: had v1 passed those the two would be
+    level. Nothing is called on one check, and on two each needs twice the evidence, so on both only the advice could act
+    on it. It waits either way."""
+    arms = {"v1": _arm("v1", [0] * 4 + [1] * 20, lost=range(20, 24)), "v2": _arm("v2", [1] * 20 + [0] * 4)}
+    result = await _compared(arms, 24, graders, k=1, question=None)
+    (family,) = result.report.bundle.multiple_comparisons.families
+    advised = [row for row in family.comparisons if row.advice is not None]
+    assert [(row.name, row.advice, row.held_back) for row in advised] == [("_passed", "keep", "lost")]
+    assert str(result).startswith("yes no: Advice: keep v1. v2 is ahead, but the trials that were not graded")
+
+
+async def test_a_switch_reached_early_waits_for_the_trials_lost_since(tmp_path: Path) -> None:
+    """v2 wins four cases, loses six and wins eight more, so its evidence reached the 3 a switch needs and has fallen under
+    1; and v1 lost its trial on the last six. The advice stands on what was reached, so it waits on those trials all the
+    same, and never says switch beside how far behind v2 could be."""
+    won = [1] * 4 + [0] * 6 + [1] * 8 + [1] * 6
+    arms = {"v1": _arm("v1", [1 - one for one in won], lost=range(18, 24)), "v2": _arm("v2", won)}
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(24)]
+    early, result = [
+        await Eval(bank[:count], arms, [_passed], k=1, name="yes no", question=_QUESTION).run(
+            store=str(tmp_path / "evals.sqlite"), scope="lost"
+        )
+        for count in (4, 24)
+    ]
+    assert _rows(early)[0].advice == "switch"
+    (row,) = _rows(result)
+    assert row.evidence_better is not None and row.evidence_better < 1
+    assert (row.verdict, row.advice, row.held_back, row.advised_at_cases) == ("not_separated", "keep", "lost", None)
+    advice, proof = str(result).splitlines()[:2]
+    assert advice == "yes no: Advice: keep v1. v2 is ahead, but the trials that were not graded leave that open."
+    assert "fix why, and run it again under a new name to settle it" in proof
+
+
+async def test_malformed_answers_do_not_make_an_arm_the_better_one() -> None:
+    """Forty cases run once: v1 gets 26 right, and v2 28 with twelve answers so malformed its grader raises. Left out, they
+    make v2 perfect on what is left. v2 lost twelve trials to none, so nothing is called and the control is kept."""
+    arms = {
+        "v1": _arm("v1", [1] * 20 + [0] * 8 + [1] * 6 + [0] * 6),
+        "v2": _arm("v2", [1] * 40, lost=range(28, 40)),
+    }
+    result = await _compared(arms, 40, k=1)
+    (row,) = _rows(result)
+    assert row.evidence_better is not None and row.evidence_better > 20
+    assert (row.verdict, row.held_back, row.advice) == ("not_separated", "lost", "keep")
+    assert (
+        "12 of the arm's 40 trials were not graded and none of the control's, too uneven a loss to compare the two; an "
+        "answer its grader could not read counts as not graded"
+    ) in str(row.not_separated_reason)
+
+
+@pytest.mark.parametrize(("margin", "within"), [(0.25, True), (0.05, False)], ids=["inside", "past"])
+async def test_a_margin_question_s_drop_is_judged_by_the_margin_everywhere(margin: float, within: bool) -> None:
+    """Sixty cases six times each, 360 of 360 against 346: v2 is shown worse, and by 4 points. Allowed 25, it is within the
+    margin, and the advice, the page and the build all go by that while the page still says it is worse. Allowed 5, its own
+    test leaves it up to 10, so the control is kept and the build fails."""
+    arms = {"v1": _arm("v1", [6] * 60), "v2": _arm("v2", [5] * 14 + [6] * 46)}
+    result = await _compared(arms, 60, k=6, question="Is v2 no worse than v1?", margin=margin)
+    (row,) = _rows(result)
+    assert (row.verdict, row.within_margin) == ("regressed", within)
+    advice, proof = str(result).splitlines()[:2]
+    if within:
+        assert advice == "yes no: Advice: switch to v2. At worst it is 10 points behind v1."
+        assert "v2 worse than v1, within the margin, decided at " in proof
+    else:
+        assert advice == "yes no: Advice: keep v1. v2 could be up to 10 points behind v1, past the 5 points you allow."
+        assert "v2 worse than v1, decided at " in proof and "within the margin" not in proof
+    assert row.advice == ("switch" if within else "keep") and result.exit_code() == (0 if within else 4)
+
+
+async def test_a_margin_a_tie_could_still_be_past_says_how_far() -> None:
+    """Thirty cases both versions pass: nothing to call, and the margin's own test still allows v2 to be further behind than
+    the question does, which is why the control is kept."""
+    arms = {"v1": _arm("v1", [1] * 30), "v2": _arm("v2", [1] * 30)}
+    result = await _compared(arms, 30, k=1, question="Is v2 no worse than v1?", margin=0.05)
+    assert str(result).splitlines()[0] == (
+        "yes no: Advice: keep v1. v2 could be up to 13 points behind v1, past the 5 points you allow."
+    )
+
+
+async def test_a_drop_the_later_cases_undid_is_no_drop_for_a_margin_either(tmp_path: Path) -> None:
+    """Ten cases call v2 worse, and twenty more it wins or ties leave it behind on fewer than half of them: the cases
+    disagree, so nothing says its drop is shown, on the print or on the page."""
+    won = [0] * 10 + [1] * 7 + [1] * 13
+    other = [1] * 10 + [0] * 7 + [1] * 13
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(30)]
+    arms = {"v1": _arm("v1", other), "v2": _arm("v2", won)}
+    early, late = [
+        await Eval(
+            bank[:count], arms, [_passed], k=1, name="yes no", question="Is v2 no worse than v1?", margin=0.05
+        ).run(store=str(tmp_path / "evals.sqlite"), scope="margin")
+        for count in (10, 30)
+    ]
+    (called,), (row,) = _rows(early), _rows(late)
+    assert called.verdict == "regressed" and early.exit_code() == 4
+    assert (row.verdict, row.held_back, row.within_margin) == ("not_separated", "disagree", False)
+    assert late.exit_code() == 0
+    page = campaign_report_markdown(late.page)
+    assert "whole interval" not in page and "is shown:" not in page
+
+
+def _luck_of(result: Result) -> list[tuple[FamilyComparison, ChangeLuck | None]]:
+    bundle = result.report.bundle
+    return [(row, comparison_change(bundle, row)) for row in _rows(result)]
+
+
+async def test_a_called_row_s_luck_is_the_evidence_it_was_called_on_and_its_range_the_interval(tmp_path: Path) -> None:
+    """v2 wins eight cases and then loses six. The call stands, and so does its luck: one in the 21 its evidence had reached,
+    beside the range that leaves zero out, on every surface. No second figure reads the fourteen cases as if nobody had
+    looked before."""
+    _, late = await _continued((8, 0), (0, 6), tmp_path)
+    ((row, luck),) = _luck_of(late)
+    assert row.verdict == "improved" and row.decided_evidence is not None and luck is not None
+    assert luck.luck == pytest.approx(1 / row.decided_evidence) and luck.luck <= SIGNIFICANCE_ALPHA
+    assert luck.range == row.interval and luck.range_level == pytest.approx(0.95)
+    for page in (campaign_report_markdown(late.page), report_markdown(late.report)):
+        assert "shown better" in page or "likely better" in page
+        assert "no clear difference" not in page and "79%" not in page and "Interval it is called on" not in page
+
+
+@pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
+@pytest.mark.parametrize("arms", [1, 3])
+async def test_a_row_has_one_luck_and_it_is_five_in_a_hundred_or_less_exactly_where_it_is_called(
+    arms: int, graded: Any
+) -> None:
+    """However the cases fall, a row's luck, its range and its call say one thing: called, its luck is 5% or less and its
+    range leaves zero out; not called, its luck is over 5% and its range holds zero. A row not called reads the evidence
+    printed beside it, over every arm it is read with."""
+    draws = SeededDraw(f"one luck, {arms}")
+    called = 0
+    for wins in (0.1, 0.3, 0.6, 1.0):
+        falls = [[int(draws.below(100) < 100 * wins) for _ in range(30)] for _ in range(arms)]
+        compared = {"v1": _arm("v1", [0] * 30), **{f"v{n + 2}": _arm(f"v{n + 2}", one) for n, one in enumerate(falls)}}
+        result = await _compared(compared, 30, [graded], k=1, question=None)
+        for row, luck in _luck_of_all(result):
+            assert luck is not None and luck.range == row.interval and row.interval is not None
+            decided = row.verdict in ("improved", "regressed")
+            called += decided
+            assert (luck.luck <= SIGNIFICANCE_ALPHA) == decided == (not row.interval[0] <= 0 <= row.interval[1])
+            assert row.evidence_better is not None and row.evidence_worse is not None
+            if not decided and row.basis == "direction":
+                assert luck.luck == pytest.approx(min(1.0, arms / max(row.evidence_better, row.evidence_worse)))
+    assert called
+
+
+def _luck_of_all(result: Result) -> list[tuple[FamilyComparison, ChangeLuck | None]]:
+    bundle = result.report.bundle
+    (family,) = bundle.multiple_comparisons.families
+    return [(row, comparison_change(bundle, row)) for row in family.comparisons if row.reading == "measure"]
+
+
+async def test_a_row_held_back_prints_no_luck_and_no_range(tmp_path: Path) -> None:
+    """Whether its cases disagree or its lost trials leave it open, nothing is claimed of its change: every page says there
+    is no figure, and why."""
+    _, disagree = await _continued((10, 0), (0, 40), tmp_path)
+    arms = {"v1": _arm("v1", [0] * 6 + [1] * 34, lost=range(34, 40)), "v2": _arm("v2", [1] * 34 + [0] * 6)}
+    for result, why in (
+        (disagree, "the earlier cases and the later ones show different changes"),
+        (await _compared(arms, 40, k=1), "the trials that were not graded leave the gap open"),
+    ):
+        ((_, luck),) = _luck_of(result)
+        assert luck is None
+        for page in (campaign_report_markdown(result.page), report_markdown(result.report)):
+            assert "of the time" not in page and "clearly" not in page and "likely better" not in page
+        assert f"No luck figure for these changes: {why}" in campaign_report_markdown(result.page)
+
+
+async def test_a_quick_page_says_its_luck_is_a_ceiling_over_every_read() -> None:
+    """The line that says what luck is says too what this one is: the most it can be, however often the comparison is
+    read."""
+    result = await _compared({"v1": _arm("v1", [1] * 20), "v2": _arm("v2", [0] * 5 + [1] * 15)}, 20, k=1)
+    assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in campaign_report_markdown(result.page)
+
+
+@pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])
+async def test_every_arm_s_interval_is_drawn_at_the_bar_all_of_them_are_called_at(asked: str | None) -> None:
+    """Three candidates each need evidence of 60, so each interval rules out what a bar of 60 does, and leaves zero out
+    exactly where its arm's evidence ever got that far. v4's reached the 20 that would call it alone: drawn at that bar its
+    interval would leave zero out beside no call, under a level its row does not hold."""
+    wins = {"v2": 21, "v3": 30, "v4": 7}
+    arms = {"v1": _arm("v1", [0] * 30), **{name: _arm(name, [1] * n + [0] * (30 - n)) for name, n in wins.items()}}
+    result = await _compared(arms, 30, k=1, question=asked)
+    (family,) = result.report.bundle.multiple_comparisons.families
+    rows = [row for row in family.comparisons if row.name == "_passed"]
+    assert family.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA / 3)
+    # Each row's values are in the order of its cases' names, and the reads one after another are in the order bet on.
+    (run, *_), _ = off_loop(stored, result.host.storage, result.campaign_id, result.scope_id)
+    assert run.template_id is not None
+    named = sorted(run.test_case_ids)
+    order = [named.index(case) for case in committed_order(run.template_id, [run.test_case_ids])]
+    called = {}
+    for row in rows:
+        assert row.sample is not None and row.interval is not None
+        called[sum(row.sample[1])] = row.verdict
+        bet = direction_bet(*([side[place] for place in order] for side in row.sample))
+        assert row.interval == pytest.approx(bet.interval(3 * 20)) and max(bet.up) > 20
+        assert (row.interval[0] > 0) == (max(bet.up) >= 60) == (row.verdict == "improved")
+    assert called == {21: "improved", 30: "improved", 7: "not_separated"}

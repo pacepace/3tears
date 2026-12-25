@@ -528,8 +528,7 @@ Tests: `test_a_call_stands.py`, `test_primary_readings.py`, `test_report_writer_
 - `Looks.past_plan` is the one place that says a plan is spent. The gate and the promotion both read it.
 - `docs/serving.md` prints how often strong evidence fails identical versions for two and three candidates again, at the raised bar: 200,000 builds at each of four pass rates, the same script giving the old figures at the old bar.
 
-- `[DECISION: a quick comparison's drop inside its margin still fails a build, as today | user can veto]` The ruling of 2026-12-24 speaks of a version a campaign accepted a margin for. A quick comparison's one bet and its advice (keep, on a decision of
-  worse) are Chunk 06's; passing its gate while its advice says keep would be two answers. If the owner wants the ruling there too, the advice changes with it.
+- A quick comparison follows the same ruling, its advice with it ("The review round on Chunks 05 and 06"). As first built it did not.
 - The two set-ups' own runs hold the check back too: while either has trials to come, nothing separates.
 
 Tests changed: `test_aa_check.py` and `test_simulated_aa_check.py` are held to `campaign_verdicts`, the rule restated, in place of `family_verdicts` (the first decision above; owner ruling, 2026-12-24). `test_unknown_passes.py` names what decides, which the check now
@@ -637,19 +636,14 @@ It is the coordinating session's decision, not an owner ruling. Every figure bel
   24-point drop, 60 cases). At 6 runs, a 10-point drop from 60% at 100 cases: 8.3.
 - **A small difference on cases run once takes many cases:** about a thousand at 5 points, about three thousand at 3. No surface may say that adding cases will show any difference.
 
-**The interval**
-
-- **None is drawn where every case moved by the same amount.** There is no spread to turn around, and one read off none leaves the true gap out too often. On cases run once, at 95% and one read of 6,000 campaigns: a true gap of 80 points is left out in
-  16% at 8 cases, and one of 90 points in 20% at 8 cases or 30% at 12. Where the cases differ the most is 2.3%. The line says why there is none (`no_interval_said` in `analysis/style.py`), and keeps the estimate, the evidence and the decision.
-- **It assumes one shift, alike on every case.** A change that sits whole in one case of ten is left out of the 95% interval at some read in 6.8% [6.5, 7.2] by 20 cases and 9.6% [9.2, 10.0] by 100.
-- **A decision stands** when later cases carry the interval back over zero. The line then gives both: where it was decided, and where it stands now.
-- A quick question's interval is at 95% for one candidate, and at 1 - 5%/candidates for several.
+**The interval** is the running one of the review round below, at 95% for one candidate and 1 - 5%/candidates for several. As first built it was this bet's alone, at the latest read, and left the true gap out too often: 16% to 22% where one version
+passes nearly everything.
 
 **What reads it, and what does not**
 
 - Every yes/no reading of a quick question over the same cases. `FamilyComparison.basis` reads `direction`. With several candidates each needs the bar times the candidates, so the family's `correction` reads `bonferroni`.
 - A score, and an arm with too different numbers of trials on some cases, are read by today's bet at their own level, and the page says so.
-- "No worse than the margin" is read by today's bet, at the level it had. The line names that test and the most it allows, since its figure is not the interval's.
+- "No worse than the margin" is read by today's bet, at the level it had. The line names that test and the most it allows, since its figure is not the interval's. The advice on such a question follows that test ("The review round on Chunks 05 and 06").
 - **A trial nobody read counts against both sides** after every case, so a lead that turns on it waits.
 - **A question asked after the results** is read as any other, since the bet leans no way, and the page says it was asked late.
 - `[DECISION: the evidence word on a direction row is scaled by the candidates (3 and 10 times as many) | unscaled, a switch among five could read "needs evidence of 15 and this is strong (13)" | user can veto]`
@@ -660,7 +654,7 @@ It is the coordinating session's decision, not an owner ruling. Every figure bel
 
 It is the coordinating session's decision, not an owner ruling.
 
-- **The rule is the campaign's own code** (`_lost_could_close`): a yes/no row waits where its lost trials could close the gap between the two rates. It is called nothing, draws no interval and is not advised as a switch (`held_back` reads `lost`), whichever bet reads it.
+- **The rule is the campaign's own code** (now `shown.lost_trials`): a yes/no row waits where its lost trials could close the gap between the two rates. It is called nothing, draws no interval and is not advised as a switch (`held_back` reads `lost`), whichever bet reads it.
   What a margin reads on it stands, as a campaign's does. The advice then names the gap that could close, and not how far ahead the version is at worst.
 - **A row waits only where it has something to hold:** a call, or evidence at the first step a switch is advised at.
 - **The line says how to settle it:** run it again under a new name. A comparison continued never plays a recorded trial again, a lost one included. A trial cut by a cancel, an account that refused or a model that was not served does run again, so it is not counted as lost.
@@ -676,16 +670,7 @@ Counted with the shipped bet, 4,000 comparisons a cell. A true drop from 60% to 
 | 5% | 74% | 41% | 69% | 39% |
 | 10% | 70% | 13% | 61% | 13% |
 
-**The limit, on both paths.** Where the setup loses trials because of the answer, such as a deadline that cuts off slow wrong ones, two versions that behave alike are called apart more often than 1 time in 20.
-Two versions alike at 70%, one of which loses a share of its failing trials, 3,000 comparisons a cell. The campaign is one row read once. This is the arithmetic of the calls, not stored comparisons.
-
-| Failing trials lost on one version | Quick bet, read after every case | Campaign's sign-flip, one read |
-|---|---|---|
-| 10% | 1.5% to 3.7% | 3.5% to 5.0% |
-| 30% | 4.4% to 5.3% | 10.5% to 16.1% |
-| 50% | 12.9% to 15.0% | 27.8% to 34.1% |
-
-Each range is over 20 cases of 6 runs, 40 of 3 and 100 of 1. A campaign's limit is the larger one, since its test spends the whole 5% at one read. At 30% of the failing trials, 9% of that version's trials are lost, which is under the 10% the page's note starts at.
+**Both paths hold a second kind of loss since:** one version losing clearly more trials than the other ("The review round on Chunks 05 and 06", with the table counted again).
 
 **Readings where lower is better.** The first build took the wrong end for an unread trial there. Each such reading now reads as its mirror does: the same answers graded on whether they broke and on whether they held give one verdict, one advice and one evidence, with both intervals turned round, for a drop,
 unread trials on either side, a margin and lost trials (`test_a_reading_where_lower_is_better_reads_as_its_mirror_does`). No measure the package ships is a yes/no one where lower is better, so these are a host's own. A rerun's size depends on how big the gap is, never on its sign.
@@ -695,7 +680,7 @@ unread trials on either side, a margin and lost trials (`test_a_reading_where_lo
 The table is drawn on the bet a yes/no question is read by. For two versions that fail on unrelated cases, run once, it asks for more cases than before (a true 90% against 80%: 375 to prove for 320), which is B's lead above.
 The first commit missed the files that quote a quick line. They moved after it, for the same ruling: `test_campaign_warnings.py`, `test_one_form_per_measure.py`, `test_quick_bool_grader_is_a_check.py`, `test_quick_comparison.py`,
 `test_quick_eval_files.py`, `test_quick_factorial.py` and `test_quick_guardrails.py` (when a row is decided, at what evidence, and its interval), and the lines `ladder.md`, `reading-reports.md` and `README.md` quote from the examples.
-`test_report_svg.py` keeps its assertion and gains one case both versions get right, since a row whose cases all moved alike has no interval to draw.
+`test_report_svg.py` keeps its assertion and its number of cases, one of them now a case both versions get right.
 A first screen says what is there, never what is not, so an unread trial that holds a quick row back is said as "went unread on it", in words of its own (`style.quick_waits_on_said`). `test_unread_readings.py` and `test_invoices_rung.py` pin those words where the reading is a yes/no one.
 The test of an arm with too different numbers of trials keeps every assertion on a gap its lost trials cannot close, since one they can now waits.
 `test_direction_bet.py` and `test_quick_yes_no_reads.py` are new.
@@ -754,6 +739,152 @@ The whole evals suite had not been run on the quick branch, so the merge found t
 | `test_onramp_continuation.py` (a continuation's power) | right, by "The quick bet". The first run there already held 18.3 of the 20 a call needs, so 8 more apps with no effect call it in 52% of runs, and with the effect in 80%. On its seed that is 3 of 6 for both, which no longer tells the two apart | a first run holding 5.7. The count is 6 of 6 with the effect and 0 of 6 without. Reading the new apps alone gives 3, swapped shares 0, and a scale ignored 6 for both |
 | `test_held_out_cases.py` (frozen cases) | right, by "The rerun size". One step of one case, `hot-path-scaled`, asked for 4,151 cases by the strict test, and asks for 3,262 by the one that will judge it (a 2.5-point gap, three rows, a new campaign's one look) | exported again with the script. No other file moved, and every row's reason still agrees with its figures |
 
+### The review round on Chunks 05 and 06
+
+Two reviews, one of the statistics and one of the tests and wording, came back on 2026-12-25: five points blocking. Everything below is built. Each decision is the coordinating session's unless it says the builder's; none is an owner ruling. Every
+share is of simulated comparisons read after every case, and a square bracket is a 95% range.
+
+**The interval**
+
+- `[DECISION: a quick row's interval holds every gap that no read so far has ruled out | the latest read's could hold zero beside a standing call | user can veto]` It leaves zero out exactly where the version was ever called, so no row says "better" beside a range that holds none.
+- `[DECISION: a gap is ruled out at a read only where this bet and the one before it both rule it out | this bet's own interval takes one shift, alike on every case, and missed the true gap in 14% to 22% of comparisons near 100% | user can veto]` The one
+  exception is the builder's: where this bet leaves zero out and the earlier one does not yet, this bet's end stands. Taking the wider of the two latest intervals, as first asked, missed 19% to 67% where the true gap is 80 points or more.
+- `[DECISION, the builder's: an interval is drawn where every case moved by the same amount | with the earlier bet beside it, it no longer misses there | user can veto]`
+
+Misses of the true gap at some read, 8,000 comparisons a cell in the first seven rows and 5,000 in the rest:
+
+| True rates, runs a case, cases | Called | True gap missed at some read | The cases disagree |
+|---|---|---|---|
+| 60% and 36%, 1, 100 | 67.8% | 2.0% [1.7, 2.3] | 0.7% |
+| 60% and 36%, 3, 100 | 99.7% | 2.5% [2.2, 2.8] | 1.5% [1.2, 1.7] |
+| 60% and 36%, 6, 100 | 100% | 1.0% | 0.6% |
+| 60% and 36%, 6, 20 | 68.7% | 0.7% [0.6, 0.9] | 0.2% |
+| 50% both, 1, 100 | 3.6% | 3.6% | 1.0% |
+| 50% both, 6, 100 | 3.0% | 3.0% | 1.1% |
+| 60% and 36%, cases spread by 25 points, 6, 20 | 77.2% | 0.5% | 0.1% |
+| 90% and 80%, 1, 100 | 22.0% | 1.6% | 0.2% |
+| 95% and 85%, 1, 100 | 35.3% | 1.7% [1.4, 2.1] | 0.3% |
+| 95% and 90%, 1, 100 | 11.8% | 1.5% | 0.1% |
+| 98% and 93%, 1, 100 | 20.4% | 0.8% | 0.0% |
+| 100% and 97%, 1, 100 | 8.5% | 0% | 0% |
+| 100% and 90%, 1, 100 | 94.2% | 1.2% | 0.1% |
+| 100% and 76%, 1, 100 | 100% | 1.7% | 0.5% |
+| 100% and 50%, 1, 60 | 100% | 1.3% | 0.2% |
+| 99% and 2%, 1, 100 | 100% | 0% | 0% |
+| One case in ten falls from 95% to 0, 6, 100 | 53.9% | 1.3% | 0.1% |
+
+The interval as first built missed 5.1% on the first row, 14.3% at 90% and 80%, 16.2% at 95% and 85%, and 21.8% at 95% and 90%.
+
+**When the cases disagree**
+
+- `[DECISION: where the change over all the cases lies outside the interval, or no gap is left in it, the row is called neither way, advises keeping the control and draws nothing | withholding a call adds no false one | user can veto]` Both sides reaching the bar
+  never happened in any cell above. The price is the last column.
+- It is the third kind of row a rerun cannot be sized for. `[DECISION, the builder's: such a row says "run it again as a new comparison", since adding cases cannot undo a gap already ruled out | user can veto]`
+
+**One luck and one range**
+
+- `[DECISION: a quick row's luck is 1 over its evidence, times the candidates, at most 100%: the evidence it was called at where it was called, and the evidence now where it was not | one luck read once could say 3% beside "not shown" | user can veto]` Its likely
+  range is its interval. A row held for lost trials, or whose cases disagree, has neither, and says why.
+- `[DECISION, the builder's: the p a program reads on a deciding row is the same figure | two figures for one row is the clash this removes | user can veto]`
+- "Clearly better" is now rare on a quick page. A version is called as soon as its evidence reaches 20, and its luck stays what it was then, 2% to 5% as a rule. The band and its words are the owner's and are unchanged.
+- **Left out: a score whose question leans,** every row of its comparison with it, and an arm of a yes/no question whose trials are too uneven for the bet. That bet calls at a different bar from the one its 90% range leaves zero out at, so the two figures are not one, and it
+  keeps the luck read once.
+- `[DECISION, the builder's: a score with no lean, a late question among them, has its interval at 95% and not 90% | that is the bar it is called at | user can veto]`
+- `[DECISION, the builder's: over several arms a score is called only where its own interval leaves zero out too | Holm alone could call a row whose range holds zero | user can veto]` In effect each arm needs the bar times the arms, as a yes/no row does.
+
+What it costs a reader, 1,500 comparisons a cell. Luck is the middle one, with the middle half of them in brackets. "Before" is the luck of one read, which the page printed however often it had been read:
+
+| Versions, runs a case | Cases | Luck before | Luck now | Its word moves |
+|---|---|---|---|---|
+| 60% and 36%, 6 | 10 | 3.1% [1.0, 9.4] | 19% [4.5, 68] | 61% |
+| | 20 | 0.1% [0.0, 0.6] | 4.4% [3.8, 5.8] | 95% |
+| | 40 | under 0.01% | 4.0% [3.6, 4.5] | 100% |
+| 60% and 36%, 1 | 10 | 50% [22, 100] | 100% [50, 100] | 2% |
+| | 20 | 22% [6.5, 51] | 100% [39, 100] | 25% |
+| | 40 | 4.9% [0.8, 19] | 54% [4.8, 100] | 59% |
+| Alike at 60%, 6 | 10, 20, 40 | 64%, 60%, 55% | 100% | 5%, 7%, 8% |
+| Alike at 60%, 1 | 10, 20, 40 | 100%, 73%, 65% | 100% | 0%, 4%, 8% |
+
+On the drop at 20 cases of 6 runs the word goes from clearly to likely in 77% of comparisons, and to "no clear difference" in 18%. Versions alike at 6 runs read "likely" or stronger in about 2%, where they did in about 7%.
+
+**The score left out, counted.** "Does v2 score higher?" needs evidence of 200 to call v2 worse, and its 90% range leaves zero out at 20. With v2 a fifth of the scale worse, a range that leaves zero out stood beside "proof pending" in 17% of comparisons at 20 cases and
+65% at 40; a tenth worse, 0% and 23% (400 each, five-step scores). The other way, a tenth better, 3% at 40. One case: 12 cases, v2 at 0 on seven of them where v1 is at 1, reads "v2 behind v1, proof pending. The interval puts v2 between 8 and 81 points worse".
+
+**Trials the setup lost**
+
+- `[DECISION: a gap is also left open where one version lost clearly more trials than the other, a two-sided binomial on the two counts at 5% or less | counting only what could close the gap let a version that loses its own failing trials look better | user can veto]`
+  This replaces "no new threshold". One function, `shown.lost_trials`, holds quick rows, campaign rows and pairs.
+- `[DECISION: a row waits wherever it would be called or advised as a switch, on the evidence that call or advice stands on | the wait and the advice each had a bar of their own | user can veto]`
+- **It counts trials, not cases.** One case whose six runs are all lost on one version alone holds its row (6 against 0, 3%), as do two cases run three times.
+
+Two versions alike, one of which loses a share of its failing trials, 3,000 to 5,000 comparisons a cell at 40%, 70% and 90%, and 1,500 at 80% and 95%, on 20 cases of 6 runs, 40 of 3 and 100 of 1, and 50 of 6 where marked. Each cell is the share called apart: with no rule for lost trials, then with it. The
+campaign is one row read once.
+
+| Both pass | Failing trials lost | Quick bet: no rule, then with it | Campaign's sign-flip: no rule, then with it |
+|---|---|---|---|
+| 70%, cases alike | 10% | 1.9 to 3.2%, 1.6 to 2.8% | 4.4 to 5.5%, 3.9 to 4.7% |
+| | 30% | 6.0 to 6.9%, 0.2 to 0.7% | 14 to 19%, 0.5 to 1.6% |
+| | 50% | 19 to 23%, 0% | 40 to 53%, 0% |
+| 70%, cases spread by 15 points | 10% | 1.8 to 3.7%, 1.5 to 3.1% | 4.3 to 5.1%, 3.8 to 4.2% |
+| | 30% | 5.5 to 6.2%, 0.2 to 0.7% | 12 to 19%, 0.7 to 1.2% |
+| | 50% | 18 to 21%, 0% | 35 to 50%, 0% to 0.1% |
+| 80% | 50% | 15 to 46%, 0 to 0.7% (50 of 6 too) | 29 to 81%, 0 to 1.5% |
+| 90% | 50% | 6.2 to 23%, **0 to 6.7%** (50 of 6 too) | 16 to 55%, **0 to 10%** |
+| 90% | all | 82 to 94%, 1.3 to 1.4% (20 of 6 and 40 of 3) | 96 to 98%, 1.3 to 1.7% |
+| 95% | 75% | 6.4 to 38%, **1.5 to 11%** (50 of 6 too) | 15 to 69%, **2.4 to 16%** |
+
+**The limit left** is in bold, and in `open-problems.md`: a version that passes nearly everything loses too few trials for the counts to look uneven, and its rate is near enough to 100% that they could not close the gap.
+
+**A question with a margin**
+
+- `[DECISION: its advice follows the margin alone, and a drop shown worse and shown inside the margin fails no build on a quick comparison either | the owner's ruling of 2026-12-24 on campaigns, applied here | user can veto]` The print, the gate and the exit
+  code follow it, and the page says both.
+- `[DECISION, the builder's: an arm called better is advised as a switch whatever the margin's bet has reached | better is no worse | user can veto]`
+- **What is left:** a drop called worse whose margin evidence stands between 3 and 20 advises the switch while the build fails, since it is not yet shown inside the margin.
+
+**The rerun size, again**
+
+- `[DECISION: two cases more under 20, on the four-in-five size | sizes under 20 were called in 68% of reruns on average, one more gives 81%, two 88% | user can veto]` Over 221 designs it is now 52% to 100%, 89% on average, and under 70% in 13, each a big gap on
+  cases run once. The even-chance size is unchanged: two more would call it in 73%.
+- `[DECISION: a row held for lost trials gets no size | adding cases that lose as many settles nothing | user can veto]`
+- The launch estimate names the stricter test's reach only where it prints as the larger.
+
+**A comparison read while a case is still to run.** The bet reads the cases in one order, up to the first some version has yet to run. The change and its counts were read over every case, so a row could say "39 points behind, better, between 13 and 100 ahead".
+Every figure of the row is now over the cases the bet read, and it says how many wait.
+
+**The 24-point drop from 60%, what this round costs it**
+
+6,000 comparisons a cell (1,500 at 100 cases), each read by the bet alone and then with everything this round adds. The interval changes no call. With no trial lost, the rule for lost trials changes none either:
+
+| Runs a case, cases, candidates | The bet alone | With this round | Withheld: the cases disagree |
+|---|---|---|---|
+| 6, 20, 1 | 73.7% [72.6, 74.8] | 73.6% [72.5, 74.7] | 7 of 6,000 |
+| 6, 20, 3 | 56.3% [55.1, 57.6] | 56.3% [55.1, 57.6] | 0 |
+| 3, 20, 1 | 37.8% [36.6, 39.0] | 37.5% [36.3, 38.7] | 18 of 6,000 |
+| 1, 20, 1 | 17.7% [16.7, 18.7] | 17.7% [16.7, 18.7] | 0 |
+| 1, 100, 1 | 73.0% [70.7, 75.2] | 72.5% [70.2, 74.7] | 8 of 1,500 |
+| 6, 20, 1, and 5% of trials lost on both at random | 69.5% [68.3, 70.6] | 68.0% [66.8, 69.2] | 5, and 83 held for lost trials |
+
+The 65% floor holds, and so does every other floor of `test_shown_rule_delivers.py`.
+
+**Tests whose expectations moved,** each by the decision named:
+
+- By the interval and the disagreeing cases: `test_stats_guards.py`, `null_newcomers.py` (which restates the product's rule), `test_small_n_read.py`, `test_advice.py`, `test_rereadable_bet.py`, `test_campaign_warnings.py`, `test_typed_verdicts.py`, `test_onramp_reading.py`,
+  `test_one_form_per_measure.py`, `test_presentation_one_reading.py`, `test_invoices_rung.py`, `test_quick_eval_files.py`, and what `ladder.md` and `reading-reports.md` quote.
+- By one luck and one range: `test_presentation_first_screen.py` and `style_support.py` (the line that explains luck ends with the quick comparison's own sentence, which is held to the style rules), and `test_analyst_report_check.py`'s digest of the served text.
+- By lost trials: `test_campaign_readings.py` (two cases lost whole on one side now hold the row, so the called half loses one) and `test_what_each_test_decides.py`.
+- By the launch estimate and the glossary: the `scaled` and `scaled_two_aspects` goldens of `test_hot_path_oracle.py`, one line of each page and one sentence of the estimate. By the reason printed for a missing interval: `fixtures/looks_pages`.
+- The first shard of the skewed newcomers fell from 25 to 6 of 200 read once: the cases disagree in most of the rest.
+
+**For Chunk 07,** guides that still describe the bet before: `serving.md` (the gate's line on strong evidence, and its table of false failures, which holds for a score alone), `concepts.md` (Advice), `reading-reports.md` ("A small comparison on the quick path") and `ladder.md` (rung 3d's CI note).
+
+**For Chunk 08,** the certificate's claims:
+
+- **Retire or reword:** `small-n.once.skewed`, `small-n.continued.skewed.separates` and `small-n.continued.skewed.strong-better`. The versions there differ case by case and are alike only on average, which "better" does not cover. Restated now: 3.3% of 1,000
+  read once, 13.7% of 600 continued, and strong evidence in 11.5%. Count them as a stated limit.
+- **Recount:** `small-n.gate`, `small-n.interval`, `advice.decided-arms` (a score's arms are now called only where the interval agrees), and the binary and on-ramp newcomers, which hold restated (0.8% and 1.6% once, 3.5% and 2.3% continued).
+- **Add:** the quick bet at most 5% ever, one to three candidates; its interval's misses, and how often the cases disagree, over the table above; what the rule for lost trials leaves; the rerun size with its two cases; the 24-point floors.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -763,6 +894,9 @@ The whole evals suite had not been run on the quick branch, so the merge found t
 - 2026-12-25: Chunk 03 built. The 416 files it reaches: 13,893 passed, 30 skipped, 1 failed on one loaded runner and passed on the next (below). Lint and type check pass.
 - 2026-12-25: Chunk 04 built. Every evals test and every guard under `tests/enforcement/`: 40,705 passed, 40 skipped, 12 failed, all twelve the page goldens that a glossary sentence moved, taken again from that run. Two more, on which server images the tests
   name, failed on one runner and passed on the next: that runner held a stray package under `packages/` they could not read. Lint and type check pass.
+- 2026-12-25: Chunks 05 and 06 built on their own branch (23a5bba82 to 9b9e05f80), merged (9ddbd3aa5), and the four tests that branch had missed fixed (d166eebe7).
+- 2026-12-25: both reviewed, and the one fix round built ("The review round on Chunks 05 and 06"). Every evals test and every guard under `tests/enforcement/`, once on the round's tree before its last wording: 6 of 40,876 failed, a list of closed words, a generated file and four pinned
+  texts, all mended. The run on the commit itself is in the round's report.
 - **The runs reported above for Chunks 01 to 03 were not every file those chunks reach.** They were about 390 of evals' 786 test files, and only some of the guards. The rest had never been run on this branch. Run now, eighteen of them failed.
   Ten were page tests pinning the old figures. Eight were faults, in the chunks before and in this one: no row for bundle shape 67, none for the new modules, a host's word ("arrival") in engine names, a glossary entry of two sentences, a range joined by hand, a figure rounded
   by hand, a closed word compared with no waiver, and a note a guard reads as late. All are fixed here, in the code wherever the code was wrong.

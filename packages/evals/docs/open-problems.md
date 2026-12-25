@@ -156,6 +156,27 @@ differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
 
+### A version that loses its own failing trials can look better
+
+No issue filed yet. A trial the setup lost counts for neither version. Where the answer is what lost it (a deadline that
+cuts slow wrong ones, a grader that raises on malformed ones), the version that answered badly looks better than it is.
+Nothing is called of a gap where the lost trials could close it, or where one version lost clearly more of them than the
+other. What gets past both is a version that passes nearly everything and loses most of the few trials it fails.
+
+Two versions that behave alike were simulated at 20 to 100 cases, one of them losing part of its failing trials. The page
+promises to call them apart at most 5% of the time:
+
+| Both pass | One loses, of its failing trials | Quick comparison, read after every case | Campaign's row, read once |
+|---|---|---|---|
+| 40% to 80% | 5% to 75% | 0% to 3.2% | 0% to 5.1% |
+| 90% | 30% | 0.7% to 4.3% | 2.2% to 6.9% |
+| 90% | 50% to 75% | 0% to 6.7% | 0% to 10.3% |
+| 95% | 50% | 1.5% to 5.6% | 5.2% to 7.1% |
+| 95% | 75% | 1.5% to 11.4% | 2.4% to 15.6% |
+
+The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
+column of the scoreboard before leaning on a gap of a few points.
+
 ### Two choices a count of looks does not pay for
 
 A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and

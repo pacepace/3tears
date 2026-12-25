@@ -286,12 +286,16 @@ async def test_a_corrected_figure_is_at_most_alpha_exactly_where_the_row_is_call
 
 async def test_a_gap_the_trials_the_setup_lost_could_close_is_called_nothing() -> None:
     """The control was lost on eight cases and passed none of the twelve it was read on; the candidate passed eight of
-    those. Were every lost trial a pass the two would tie, so nothing is called, and the row states no interval."""
+    those. Were every lost trial a pass the two would tie, so nothing is called, and the row states no interval and says
+    how many trials each lost."""
     (row,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(8, 0)).readings.readings
     assert row.reading == "unclear" and row.p == 1.0 and row.p_holm == 1.0 and row.interval is None
-    assert "lost" in row.reason
-    # Two cases lost of the same twenty could not close it, so it is called.
-    (called,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(2, 0)).readings.readings
+    assert "24 of production's 60 trials were not graded and none of v2's" in row.reason
+    # Two cases lost of the same twenty could not close it, but six trials to none is more than chance leaves one side.
+    (uneven,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(2, 0)).readings.readings
+    assert uneven.reading == "unclear" and "too uneven a loss to compare the two" in uneven.reason
+    # One case lost is neither, so it is called.
+    (called,) = _campaign({"billing": _gained(8)}, margins={"billing": None}, lost=(1, 0)).readings.readings
     assert called.reading == "better"
 
 

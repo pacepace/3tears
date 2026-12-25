@@ -81,10 +81,10 @@ The first line printed is the answer. Rung 1 prints:
     refund-after-cancel, gdpr-delete, book-demo, phish-suspend, and 7 more.
 A comparison prints what to do (contrasts()'s "advice"), then what is proven. A v2 that is no better
   is called a switch at most 1 time in 3 (1 in 10 with undo="hard"):
-  compare: Advice: switch to v2. At worst it is 2 points behind v1.
+  compare: Advice: switch to v2. At worst it is 4 points behind v1.
   compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread
     on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval
-    allows v2 to be as much as 2 points worse or 41 better. The evidence that v2 is better is
+    allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is
     moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials
     for v1. Whole invoice score was met on 88 of 89 for v2.
 Run again with cases appended, it continues, its error kept. After an edit, give the arm or the eval

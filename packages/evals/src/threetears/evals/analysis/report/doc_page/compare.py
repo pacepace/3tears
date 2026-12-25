@@ -112,6 +112,7 @@ from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LEAD,
     LUCK_UNKNOWN,
+    QUICK_LUCK,
     how_to_read_luck,
     luck_said,
     luck_share,
@@ -714,7 +715,8 @@ def _missed_said(
     """How big a real gap in pass rate the page's own words can miss on this many cases, so that "no clear
     difference" is not read as "the same". It is the size of a plain paired test at the luck a gap is shown at among the
     comparisons the campaign is decided on, or, on a page of none, at the edge of "likely"; so it says nothing of the
-    test a margin or a floor is read by (:func:`_strict_reach_said`)."""
+    test a margin or a floor is read by (:func:`_strict_reach_said`). A quick comparison's words read the bet that calls it,
+    so its size is that bet's."""
     compared = read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base)
     decides = [
         read
@@ -727,6 +729,8 @@ def _missed_said(
     def size(aspect: str | None, arm: str) -> float | None:
         held = _contrast(compared, aspect, arm, TRIAL_PASS_NAME)
         read = contrast_luck(report_input, held) if held is not None else None
+        if read is not None and read.at_most:
+            return _strict_size(report_input, aspect, arm, base)
         edge = 1.0 - read.range_level if read is not None else unread
         paired = _paired_cases(report_input, aspect, arm, base)
         precision = _precision(report_input, aspect, arm, base)
@@ -737,18 +741,26 @@ def _missed_said(
         few = paired < read.needs if read is not None and read.needs is not None else too_few_cases(paired)
         return None if few else paired_detectable_difference(paired, spread, alpha=edge)
 
-    return _reach_said(MISSED_UNSHOWN if decides else MISSED_GAP, places, arms, size, forms)
+    called = decides or any(one.luck_at_most for one in compared)
+    return _reach_said(MISSED_UNSHOWN if called else MISSED_GAP, places, arms, size, forms)
+
+
+def _strict_size(report_input: ReportInput, aspect: str | None, arm: str, base: str) -> float | None:
+    """The gap in pass rate the test a decision is read by would usually call on an arm's cases, in points."""
+    figure = held_figure(f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap_strict", report_input)
+    return float(figure.value) if figure is not None and isinstance(figure.value, int | float) else None
 
 
 def _strict_reach_said(
     report_input: ReportInput, places: Sequence[_Place], arms: Sequence[str], base: str, forms: PageForms
 ) -> str:
-    """How big a gap in pass rate the test a margin is read by would usually call on this many cases."""
+    """How big a gap in pass rate the test a margin is read by would usually call on this many cases, where the page's own
+    words read another (:func:`_missed_said`)."""
+    compared = read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base)
 
     def size(aspect: str | None, arm: str) -> float | None:
-        key = f"settle.{TRIAL_PASS_NAME}.{aspect}.{arm}.{base}.detectable_gap_strict"
-        figure = held_figure(key, report_input)
-        return float(figure.value) if figure is not None and isinstance(figure.value, int | float) else None
+        held = _contrast(compared, aspect, arm, TRIAL_PASS_NAME)
+        return None if held is not None and held.luck_at_most else _strict_size(report_input, aspect, arm, base)
 
     return _reach_said(STRICT_REACH, places, arms, size, forms)
 
@@ -1017,6 +1029,8 @@ def compare_table(
     # The line speaks of what the rows show: with none of what decides here, of a figure's own luck alone.
     decided = over if any(row.strength not in ("lead", "none") for row in drawn_rows) else None
     explained = how_to_read_luck(decided, leads=any(row.strength == "lead" for row in drawn_rows)) if figured else ""
+    if explained and any(one.luck_at_most for one in compared):
+        explained = f"{explained} {QUICK_LUCK}"
     first = drawn[0]
     shown = [place for place in places if place not in silent and (first, place) not in ended]
     aspects = [place for place, _ in shown]

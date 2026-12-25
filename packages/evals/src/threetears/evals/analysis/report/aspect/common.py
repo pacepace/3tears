@@ -146,10 +146,20 @@ class _ChartLedger:
         self._usable = {board.variant_key: board.usable_cases for board in bundle.scoreboard}
         # One entry per arm (a handful), so a frozen map rebuilt whole when an arm's count moves.
         self._small: Mapping[str, int] = MappingProxyType({})
-        self._no_interval: list[str] = []
+        # What had no interval computed, by why, in the order the tables met it.
+        self._no_interval: Mapping[str, tuple[str, ...]] = MappingProxyType({})
 
-    def drawable(self, variant_key: str, n_cases: int | None, interval: tuple[float, float] | None, what: str) -> bool:
-        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence."""
+    def drawable(
+        self,
+        variant_key: str,
+        n_cases: int | None,
+        interval: tuple[float, float] | None,
+        what: str,
+        *,
+        why: str | None = None,
+    ) -> bool:
+        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence, with ``why`` it
+        has no interval where its row says."""
         usable = min(self._usable.get(variant_key, 0), n_cases if n_cases is not None else 0)
         if usable < MIN_CASES:
             self._small = MappingProxyType(
@@ -157,14 +167,13 @@ class _ChartLedger:
             )
             return False
         if interval is None:
-            self.left_out(what)
+            reason = why or "none was computed"
+            named = f"{what} on {self._arm(variant_key)}"
+            held = self._no_interval.get(reason, ())
+            if named not in held:
+                self._no_interval = MappingProxyType({**self._no_interval, reason: (*held, named)})
             return False
         return True
-
-    def left_out(self, what: str) -> None:
-        """Count a reading no row of which could be drawn, for want of an interval."""
-        if what not in self._no_interval:
-            self._no_interval.append(what)
 
     def sentence(self) -> str | None:
         """Every interval not drawn, in one sentence; None when nothing was left out, or no arm could have one drawn
@@ -180,8 +189,7 @@ class _ChartLedger:
             parts.append(
                 f"No interval drawn for {named}: an interval is estimated only from {MIN_CASES} independent cases."
             )
-        if self._no_interval:
-            parts.append(f"No interval drawn, none computed: {', '.join(self._no_interval)}.")
+        parts += [f"No interval drawn for {'; '.join(rows)}: {why}." for why, rows in self._no_interval.items()]
         return " ".join(parts) or None
 
 

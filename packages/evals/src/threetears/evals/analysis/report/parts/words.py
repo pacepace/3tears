@@ -680,7 +680,13 @@ LUCK_WITHHELD_NOTES = {
         "No luck figure for {which}: it was not named before the campaign's first comparison could be read, so nothing is "
         "claimed of it."
     ),
-    "lost": "No luck figure for {which}: the trials the setup lost could close the gap, so nothing is claimed of it.",
+    "lost": (
+        "No luck figure for {which}: the trials that were not graded leave the gap open, so nothing is claimed of it."
+    ),
+    "disagree": (
+        "No luck figure for {which}: the earlier cases and the later ones show different changes, so nothing is claimed of "
+        "it."
+    ),
     "spent": "No luck figure for {which}: it was read past the last look planned, so nothing is claimed of it.",
     "alone": "No luck figure for {which}: it was read without the campaign's other aspects, so nothing is claimed of it.",
 }

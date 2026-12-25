@@ -2220,7 +2220,6 @@ def bounded_difference_interval(
     confidence: float = INTERVAL_LEVEL,
     planned_n: int | None = None,
     mixture: bool = False,
-    current: bool = False,
 ) -> tuple[float, float] | None:
     """The interval on ``mean(b) − mean(a)`` from the bounded test by betting, valid at every n on a declared range.
 
@@ -2253,8 +2252,6 @@ def bounded_difference_interval(
     :param planned_n: The cases the bet was fixed for before the first pair, the pairs given in the order bet on;
         None for a bet over these pairs alone, in :func:`bet_order` of their count.
     :param mixture: Read the mixture bet's interval, over the pairs in the order given.
-    :param current: With ``mixture``, read every difference on the hedged capital now rather than on the most it
-        ever reached: still a confidence sequence, always holding the observed difference.
     :return: ``(low, high)``, or None with fewer than two values a side, or a value outside the declared range.
     :raises ValueError: ``planned_n`` on an unpaired reading, or below the pairs given; ``mixture`` unpaired or with
         ``planned_n``.
@@ -2273,9 +2270,7 @@ def bounded_difference_interval(
         width = float(high - low)
         diffs = [y - x for x, y in zip(a, b)]
         if mixture:
-            kept = _hedged_interval(
-                _scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence, current=current
-            )
+            kept = _hedged_interval(_scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence)
             return None if kept is None else (-width + 2.0 * width * kept[0], -width + 2.0 * width * kept[1])
         return _bounded_mean_interval(diffs, (-width, width), alpha=tail, planned_n=planned_n)
     bounds = (float(low), float(high))
@@ -2868,8 +2863,9 @@ _SAME_GAP = 1e-9
 #: The most evidence stored, as a log: a thousand agreeing cases would otherwise run past what a float holds.
 _MOST_LOG_EVIDENCE = 700.0
 
-#: How many times the direction bet's interval halves the bracket each of its ends is searched for in.
-_DIRECTION_HALVINGS = 40
+#: How many times the direction bet's interval halves the bracket each of its ends is searched for in: to a millionth of a
+#: point, past any digit printed.
+_DIRECTION_HALVINGS = 28
 
 
 class DirectionBet(NamedTuple):
@@ -2923,19 +2919,27 @@ class DirectionBet(NamedTuple):
         return ahead and max(self.up if upward else self.down) >= bar
 
     def interval(self, bar: float) -> tuple[float, float] | None:
-        """How big the gap could be: every gap which, taken off each case, leaves both sides' evidence now under ``bar``.
+        """How big the gap could be: every gap that no read so far has ruled out, one read after each case.
 
-        It is the bet turned around, so it leaves zero out exactly where a side's evidence is at the bar, and it always
-        holds the gap observed. Its model is one shift, alike on every case up to noise as likely either way: read after
-        every case to 20 at a bar of 20, it ever leaves out a true shift of 15 points 1.9% of the time and a rate drop of
-        24 points 1.8%, and a change that sits in one case of ten 6.8% (20,000 campaigns each).
+        **What one read rules out.** This bet turned around rules out a gap which, taken off each case, leaves a side's
+        evidence at ``bar``. That alone takes every case to shift alike, up to noise as likely either way, and a version that
+        passes nearly everything can only fall: read after every case, the turned bet leaves a true drop from 95% to 85%
+        out of its 95% in 16% of comparisons, nearly always by understating it. So a gap is ruled out only where the
+        mixture bet (:func:`bounded_difference_interval`), which holds for any cases, rules it out at the same level too.
+        The one exception is a read at which this bet leaves zero out and the mixture bet does not yet: this bet's end
+        stands there, or the call it makes would stand beside an interval that reaches zero.
 
-        None where every case moved by the same amount. There is no spread to turn around then, and on cases run once an
-        interval read off none leaves the true gap out up to 30% of the time (12 cases, a true gap of 90 points).
+        **What reading them together gives.** The interval leaves zero out exactly where a side's evidence ever reached
+        ``bar`` (:meth:`decided_at`), so a call and its interval cannot part, and it only narrows as cases are added. Read
+        after every case to 100, at gaps from 3 to 97 points, it leaves the true gap out at some read in at most 2.5% of
+        comparisons (``test_shown_rule_delivers.py``).
+
+        :param bar: The evidence a decision takes, one over the share of comparisons the interval may miss in.
+        :return: ``(low, high)``; None where the reads have ruled out every gap between them, as they do once both sides'
+            evidence has reached ``bar``.
         """
-        if _all_one(self.lows) and _all_one(self.highs):
-            return None
-        return _least_kept(self.lows, bar), -_least_kept([-gap for gap in self.highs], bar)
+        low, high = _least_open(self.lows, self.up, bar), -_least_open([-gap for gap in self.highs], self.down, bar)
+        return (low, high) if low <= high else None
 
 
 def direction_bet(
@@ -2980,28 +2984,39 @@ def _direction_evidence(gaps: Sequence[float]) -> list[float]:
     ]
 
 
-def _all_one(gaps: Sequence[float]) -> bool:
-    """Whether every case moved by the same amount, to a float's last digits."""
-    return max(gaps) - min(gaps) <= _SAME_GAP
+def _least_open(gaps: Sequence[float], evidence: Sequence[float], bar: float) -> float:
+    """The least gap that no read of the cases in order has ruled out as too small (:meth:`DirectionBet.interval`).
 
+    :param gaps: Each case's gap, in the order the cases were added.
+    :param evidence: The direction bet's evidence that they lie above zero, after each.
+    :param bar: The evidence a gap is ruled out at.
+    :return: The gap; zero or less exactly where ``evidence`` never reached ``bar``.
+    """
+    scaled = [(gap + 1.0) / 2.0 for gap in gaps]
+    means = [total / count for count, total in enumerate(accumulate(gaps), start=1)]
+    threshold = math.log(bar)
 
-def _least_kept(gaps: Sequence[float], bar: float) -> float:
-    """The least gap which, taken off every case, leaves the evidence that they lie above it under ``bar``: that evidence
-    only falls as the gap taken off grows, and at their mean it is at most the half it started with."""
+    def by_the_mixture(centre: float) -> list[bool]:
+        held = _hedged_log_path(scaled, (centre + 1.0) / 2.0)
+        return [capital >= threshold and mean > centre for capital, mean in zip(held, means, strict=True)]
 
-    def kept(centre: float) -> bool:
-        return _direction_evidence([gap - centre for gap in gaps])[-1] < bar
+    at_zero = by_the_mixture(0.0)
+    # Where this bet leaves zero out and the mixture bet does not, its own end stands.
+    alone = [held >= bar and not other for held, other in zip(evidence, at_zero, strict=True)]
 
-    refused, held = -1.0, math.fsum(gaps) / len(gaps)
-    if kept(refused):
-        return refused
-    if held > 0.0:
-        # Zero is asked first, so that the end lies off it exactly where the evidence now is at the bar.
-        refused, held = (refused, 0.0) if kept(0.0) else (0.0, held)
+    def ruled_out(centre: float) -> bool:
+        reached = [held >= bar for held in _direction_evidence([gap - centre for gap in gaps])]
+        if any(own and hit for own, hit in zip(alone, reached, strict=True)):
+            return True
+        return any(reached) and any(a and b for a, b in zip(reached, by_the_mixture(centre), strict=True))
+
+    # Zero is asked first, so that the end lies off it exactly where the evidence ever reached the bar.
+    decided = any(held >= bar for held in evidence)
+    refused, held = (0.0, 1.0) if decided else (-1.0, 0.0)
     for _ in range(_DIRECTION_HALVINGS):
         centre = (refused + held) / 2.0
-        refused, held = (refused, centre) if kept(centre) else (centre, held)
-    return held
+        refused, held = (centre, held) if ruled_out(centre) else (refused, centre)
+    return held if decided or refused > -1.0 else -1.0
 
 
 def _check_planned(planned_n: int | None, *, paired: bool, given: int) -> None:
@@ -3296,15 +3311,9 @@ def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:
     return _capital_p(_hedged_log_path(scaled, m, toward))
 
 
-def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = False) -> tuple[float, float] | None:
+def _hedged_interval(scaled: Sequence[float], alpha: float) -> tuple[float, float] | None:
     """Every rescaled mean the even hedge has never rejected at ``alpha`` over the values read so far, as an interval
     on ``[0, 1]``: the confidence sequence's reading at this many values, covering at every count at once.
-
-    ``current`` reads each mean on the capital now, not on the most it ever reached: every mean whose hedged capital
-    at this count is below ``1/alpha``. That too is a confidence sequence (the true mean is outside it at some count only
-    where its capital reached ``1/alpha`` at that count, which Ville's inequality bounds at ``alpha`` over every count
-    together), wider than the running intersection, and it always holds the values' mean, whose capital never exceeds
-    1 (each bet's log capital there is at most the sum of its stakes times ``z − mean``, which is zero).
 
     Found from a mean it keeps (the values' mean, else the first of 63 evenly spaced points it keeps) by bisection
     toward each end, as :func:`bounded_mean_lower_bound` finds its bound; each end is the farthest mean found
@@ -3314,10 +3323,7 @@ def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = F
     threshold = math.log(1.0 / alpha)
 
     def kept(m: float) -> bool:
-        path = _hedged_log_path(scaled, m)
-        if current:
-            return (path[-1] if path else 0.0) < threshold
-        return max(path, default=0.0) < threshold
+        return max(_hedged_log_path(scaled, m), default=0.0) < threshold
 
     centre = sum(scaled) / len(scaled)
     start = next((m for m in (centre, *(j / 64 for j in range(1, 64))) if kept(m)), None)

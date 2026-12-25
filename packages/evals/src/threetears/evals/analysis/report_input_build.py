@@ -95,6 +95,7 @@ from threetears.evals.analysis.campaign_readings import (
     AspectReading,
     PairReading,
     bar_unread,
+    held_open,
     open_on_unread,
     reading_name,
 )
@@ -644,6 +645,7 @@ class _Builder:
             why=row.reason or None,
             precision=self.precision(row.precision),
             open_on_unread=open_on_unread(row, self.of_aspect(row.aspect)),
+            held_open=held_open(row, self.of_aspect(row.aspect)),
         )
 
     def pair(self, pair: PairReading) -> PairRead:
@@ -662,6 +664,7 @@ class _Builder:
             why=pair.reason or None,
             precision=self.precision(pair.precision),
             open_on_unread=bool(open_on_unread(pair, self.of_aspect(pair.aspect))),
+            held_open=held_open(pair, self.of_aspect(pair.aspect)),
         )
 
     def precision(self, precision: BundlePrecision | None) -> Precision | None:

@@ -240,6 +240,21 @@ def test_a_rerun_of_the_printed_size_calls_todays_gap_four_times_in_five_by_the_
     assert _EVEN[0] <= _shown(20261231, even, rates, tries, rows=rows, share=share) <= _EVEN[1]
 
 
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"), [((0.95, 0.55), 6, 18), ((0.90, 0.30), 3, 6), ((0.90, 0.20), 1, 6)]
+)
+def test_a_size_under_twenty_cases_is_not_an_even_chance_in_disguise(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    """A big gap takes few cases, over which the test's luck moves in wide steps: the size a t test gives was called in
+    about half of these reruns, under a line that says four in five. Two cases more call it in at least two of three."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    size = int(_number_at(held, f"{prefix}.cases_needed_80"))
+    assert size < 20
+    assert _shown(20270215, size, rates, tries, rows=rows, share=1.0) >= 0.66
+    assert _shown(20270216, size - 2, rates, tries, rows=rows, share=1.0) < 0.62
+
+
 def test_a_size_says_which_read_it_is_for() -> None:
     """A campaign that can be read again is told the total for its next look, and one whose plan is spent the size of a
     new campaign with one look declared: more of its own cases would be read at nothing."""

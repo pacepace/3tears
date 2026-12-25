@@ -83,11 +83,14 @@ from threetears.evals.analysis.shown import (
     Alone,
     Call,
     HeldBack,
+    LostTrials,
     Row,
+    SideTrials,
     by_its_own_test,
     by_sign_flip,
     call_rows,
     flip_interval,
+    lost_trials,
     tuned_edge,
 )
 from threetears.evals.analysis.significance import looks_alpha, looks_confidence, read_share
@@ -105,6 +108,7 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.analysis.style import (
     LATE_COMPARISON,
     code,
+    lost_trials_said,
     measure_name,
     unfinished_said,
     unknown_passes_said,
@@ -143,6 +147,7 @@ __all__ = [
     "reading_name",
     "projection_by_repeats",
     "bar_unread",
+    "held_open",
     "open_on_unread",
     "reading_projection",
     "reading_reason",
@@ -1284,6 +1289,26 @@ def open_on_unread(
     return found
 
 
+def held_open(
+    reading: AspectReading | PairReading, bundle: AnalysisContextBundle
+) -> Literal["lost", "disagree"] | None:
+    """Why a row or a pair claims nothing that more of the same cases would not settle: the trials that were not graded leave
+    its gap open (``lost``), and as many of any new ones would be lost again; or its earlier cases and its later ones show
+    different changes (``disagree``), which later cases do not undo.
+
+    :param reading: The row or the pair, as read.
+    :param bundle: The evidence of its aspect, the bundle it was read from.
+    :return: Why; None where neither holds it back.
+    """
+    if isinstance(reading, PairReading):
+        rate = floor_readings(bundle, *sorted((reading.first, reading.second))).pass_rate()
+        return "lost" if reading.ahead is None and rate is not None and _lost_of(rate) is not None else None
+    control = _bundle_control(bundle)
+    called = None if control is None else _decided_on_the_pass(bundle, control, reading.arm, None)
+    held = None if called is None else called[1].held_back
+    return held if held == "lost" or held == "disagree" else None
+
+
 def _open_on_unread(rate: RateReading, level: float) -> bool:
     """Whether the trials that were read alone would call a rate's change more than luck at ``level``, read by the test the
     campaign's rows are."""
@@ -1398,6 +1423,15 @@ def _reason(row: _Row, *, alone: bool = False) -> Said:
     return f"{opening}, and " + margin_reason
 
 
+def _lost_of(rate: RateReading) -> LostTrials | None:
+    """What the trials the setup lost leave open of a rate's gap (:func:`~threetears.evals.analysis.shown.lost_trials`)."""
+    unread = (0, 0) if rate.unknown is None else (rate.unknown.control, rate.unknown.contrast)
+    return lost_trials(
+        SideTrials(rate.control_passed, rate.control_n, unread[0], max(0, rate.control_remaining - unread[0])),
+        SideTrials(rate.candidate_passed, rate.candidate_n, unread[1], max(0, rate.candidate_remaining - unread[1])),
+    )
+
+
 def _held_back(held: HeldBack | None, rate: RateReading, edge: float, first: str, second: str) -> str | None:
     """Why a row or a pair can claim nothing whatever its gap, naming both arms, ``first`` the one its rate reads as the
     control; None where nothing holds it back. Trials not read hold one back too where those that were read would have it
@@ -1406,8 +1440,9 @@ def _held_back(held: HeldBack | None, rate: RateReading, edge: float, first: str
         return f"the gap between {first} and {second} is called nothing: {LATE_COMPARISON}"
     if held == "repeats":
         return f"{first} and {second} average too different numbers of trials on some cases, so luck cannot be counted"
-    if held == "lost":
-        return f"the gap between {first} and {second} clears zero, but the lost trials could still close it"
+    if held == "lost" and (lost := _lost_of(rate)) is not None:
+        said = lost_trials_said(first, second, lost=(lost.control, lost.arm), uneven=lost.uneven)
+        return f"the gap between {first} and {second} is called nothing: {said}"
     unread = rate.unknown
     if unread is not None and (held == "unread" or (edge > 0 and _open_on_unread(rate, 1.0 - edge))):
         return unknown_passes_said(
@@ -1646,8 +1681,7 @@ class _Pair:
         if any(rate.waits_on):
             return Alone(1.0, "unfinished", None)
         samples = rate.samples or ((), ())
-        least, most = rate.drop_bounds()
-        lost_open = bool(rate.control_remaining or rate.candidate_remaining) and least <= 0 <= most
+        lost_open = _lost_of(rate) is not None
         called_at = SIGNIFICANCE_ALPHA * self.share
         ends = None if rate.unknown is None else (rate.unknown.at_worst, rate.unknown.at_best)
         if rate.paired:

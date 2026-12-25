@@ -14,7 +14,12 @@ from collections.abc import Sequence
 
 import pytest
 
-from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, DirectionBet, direction_bet
+from threetears.evals.analysis.stats import (
+    SIGNIFICANCE_ALPHA,
+    DirectionBet,
+    bounded_difference_interval,
+    direction_bet,
+)
 
 #: The evidence a comparison of one candidate is decided at.
 _BAR = 1 / SIGNIFICANCE_ALPHA
@@ -85,43 +90,64 @@ def test_a_decision_stands_and_its_side_is_the_one_that_carried_it() -> None:
     assert max(fell_then_rose.evidence) < 1 and fell_then_rose.p == pytest.approx(1 / decided[2])
 
 
-def test_the_interval_leaves_out_zero_exactly_where_the_evidence_now_reaches_the_bar() -> None:
-    """Read after every case, for one candidate and for three: a decision is never made beside an interval that reaches
-    zero, an interval that leaves zero out is never beside no decision, and it always holds the gap observed."""
+def test_the_interval_leaves_out_zero_exactly_where_the_evidence_ever_reached_the_bar() -> None:
+    """Read after every case, for one candidate and for three: a decision never stands beside an interval that reaches
+    zero, an interval that leaves zero out is never beside no decision, and no case added ever widens it."""
     rng = random.Random("no contradiction")
-    decisions = 0
+    decisions = returned = 0
     for _ in range(60):
         repeats = rng.choice([1, 3, 6])
         rates = rng.choice([(0.6, 0.36), (0.5, 0.5), (0.1, 0.9), (0.9, 0.66)])
         whole = [[sum(rng.random() < rate for _ in range(repeats)) / repeats for _ in range(20)] for rate in rates]
         for bar in (_BAR, 3 * _BAR):
+            before = (-1.0, 1.0)
             for count in range(2, 21):
-                control, arm = whole[0][:count], whole[1][:count]
-                bet = direction_bet(control, arm)
-                interval = bet.interval(bar)
-                if interval is None:
-                    continue
+                bet = direction_bet(whole[0][:count], whole[1][:count])
+                interval, decided = bet.interval(bar), bet.decided_at(bar)
+                assert interval is not None
                 low, high = interval
-                assert low <= sum(bet.lows) / count <= high
-                assert (low > 0) == (bet.evidence[0] >= bar) and (high < 0) == (bet.evidence[1] >= bar)
-                decided = bet.decided_at(bar)
-                if decided is not None and decided[0] == count:
-                    decisions += 1
-                    assert low > 0 if decided[1] else high < 0
+                assert low >= before[0] - 1e-6 and high <= before[1] + 1e-6
+                before = interval
                 if decided is None:
                     assert low <= 0 <= high
-    assert decisions >= 30
+                    continue
+                decisions += decided[0] == count
+                returned += max(bet.evidence) < bar
+                assert low > 0 if decided[1] else high < 0
+    assert decisions >= 30 and returned >= 5
 
 
-def test_no_interval_is_drawn_where_every_case_moved_by_the_same_amount() -> None:
-    """There is no spread to read one off, and one read off none leaves the true gap out far more often than it states.
-    One case that moves differently brings it back."""
-    assert _bet([1.0] * 8).interval(_BAR) is None
-    assert _bet([0.0] * 8).interval(_BAR) is None
-    # A third off by a float's last digit is still a third.
-    assert direction_bet([1 / 3, 0.0, 2 / 3], [2 / 3, 1 / 3, 1.0]).interval(_BAR) is None
-    interval = _bet([1.0] * 8 + [0.0]).interval(_BAR)
-    assert interval is not None and 0 < interval[0] < 8 / 9 < interval[1]
+def test_a_gap_is_ruled_out_only_where_both_bets_rule_it_out() -> None:
+    """The bet on which way each case falls reads one shift, alike on every case, so turned around it understates a drop
+    from a rate near the top, where a case can only fall. Each end is the wider of its own and the mixture bet's."""
+    fell = [0.0] * 17 + [-1.0] * 3
+    drawn = _bet(fell).interval(_BAR)
+    alone = bounded_difference_interval(
+        [max(0.0, -gap) for gap in fell], [0.0] * 20, paired=True, value_range=(0.0, 1.0), mixture=True
+    )
+    assert drawn is not None and alone is not None
+    assert drawn[0] <= alone[0] + 1e-6 and drawn[1] >= alone[1] - 1e-6
+    # Where that bet has called a drop and the mixture bet has not yet, its own end stands, and the other end is the wider.
+    called = [-1.0] * 6
+    drawn = _bet(called).interval(_BAR)
+    alone = bounded_difference_interval([1.0] * 6, [0.0] * 6, paired=True, value_range=(0.0, 1.0), mixture=True)
+    assert drawn is not None and alone is not None and alone[1] >= 0 > drawn[1] and drawn[0] == -1.0
+
+
+def test_no_gap_is_left_where_the_earlier_cases_and_the_later_ones_show_opposite_changes() -> None:
+    for way in (1.0, -1.0):
+        bet = _bet([way] * 8 + [-way] * 40)
+        assert max(bet.up) >= _BAR and max(bet.down) >= _BAR
+        assert bet.interval(_BAR) is None
+
+
+def test_an_interval_is_drawn_where_every_case_moved_by_the_same_amount() -> None:
+    """There is no spread to turn this bet around on, and the mixture bet needs none: eight cases that all rose leave a
+    true gap of a sixth of the range open, and eight that all tied one of near half of it either way."""
+    rose, tied = _bet([1.0] * 8).interval(_BAR), _bet([0.0] * 8).interval(_BAR)
+    assert rose is not None and tied is not None
+    assert 0.1 < rose[0] < 0.17 and rose[1] == 1.0
+    assert tied[0] == pytest.approx(-tied[1]) and 0.4 < tied[1] < 0.5
 
 
 def test_a_trial_nobody_read_counts_against_either_side() -> None:

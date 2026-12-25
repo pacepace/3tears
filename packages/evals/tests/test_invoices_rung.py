@@ -22,7 +22,7 @@ from types import ModuleType
 
 import pytest
 
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
 from threetears.evals import Eval, Result
 from threetears.evals.analysis.report.campaign.provenance import COST_ROUTING_CAVEAT
 from threetears.evals.analysis import AnalysisContextBundle, campaign_report_html
@@ -66,14 +66,14 @@ CASES = [json.loads(line) for line in (RUNG / "invoices.jsonl").read_text(encodi
 
 
 #: What to do, said above the result on the print, the aspect's page and the campaign's.
-_ADVICE = "Advice: switch to v2. At worst it is 2 points behind v1."
+_ADVICE = "Advice: switch to v2. At worst it is 4 points behind v1."
 
 #: The result's sentences on every surface: the decision, then the figures it rests on, as the contrasts table
 #: prints them.
 _LEAD = (
     "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or "
-    "41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or "
+    "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
     "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
 
@@ -183,16 +183,16 @@ async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_
     assert result.control == "high" and result.margin == 0.05
     printed = str(result).splitlines()
     assert printed[0] == (
-        "margin: Advice: keep high. low could be up to 15.1 points behind high, past the 5.0 points you allow."
+        "margin: Advice: keep high. low could be up to 14 points behind high, past the 5 points you allow."
     )
     (whole,) = result.contrasts("whole_invoice")
-    assert (whole["outcome"], whole["interval"]) == ("not_separated", "-7.6 to +1.1 pts at 95%")
+    assert (whole["outcome"], whole["interval"]) == ("not_separated", "-16 to +15 pts at 95%")
     # The margin is a claim about the average gap, read by its own test, so the line says which figure is whose.
-    assert "The margin is read by its own test, which allows low to be as much as 15.1 points worse." in printed[1]
+    assert "The margin is read by its own test, which allows low to be as much as 14 points worse." in printed[1]
     page = campaign_report_markdown(result.page).splitlines()
     assert (
         "| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its "
-        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 15.5) |"
+        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |"
     ) in page
     # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
     assert any(
@@ -225,7 +225,7 @@ async def test_3c_offline_it_replays_both_prompts_and_decides_the_guardrail_apar
     # prompts cost under ten cents per 1,000, so the cost column reads per 1,000,000 replies. The page prints a cost,
     # and its provider routing is said in the methods, not between the result and the scoreboard (owner reading,
     # 2026-11-06): the scoreboard follows the result.
-    assert lines[7] == HOW_TO_READ_LUCK
+    assert lines[7] == f"{HOW_TO_READ_LUCK} {QUICK_LUCK}"
     assert lines[9] == "**Scoreboard**" and COST_ROUTING_CAVEAT in report_markdown(result.report)
     assert lines[11] == (
         "| Arm | Ran | Usable | Passed | Failed by check | Failed by judge | Model failed | Cost per 1,000,000 replies |"
@@ -303,8 +303,8 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert not [line for line in lines if line.startswith("On classify, the evidence cannot tell a drop")]
     assert module.invoices.margin is None and result.margin is None
     assert (
-        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 2% of the time | likely better | +6 to +27 "
-        "| -1 to +26 | — | No call |"
+        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 13% of the time | no clear difference | -4 to "
+        "+37 | -1 to +26 | — | No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)
 
@@ -387,7 +387,7 @@ async def test_3e_the_grid_crosses_two_factors_and_reads_one_lever_against_anoth
     # Against what runs today the advice is the dearest cell; asked what high effort adds once v2 is in, it is to keep
     # v2 at low effort. The question's own reading is the only one decided, so a dearer cell fails no gate.
     assert str(result).splitlines()[0] == (
-        "grid: Advice: switch to Prompt v2, effort high. At worst it is 0.02 points ahead of Prompt v1, effort low."
+        "grid: Advice: switch to Prompt v2, effort high. At worst it is level with Prompt v1, effort low."
     )
     assert not result.gate().failed and result.exit_code() == 0
     # The same runs read against another control, no run repeated: what high effort adds once v2 is in.

@@ -743,7 +743,7 @@
        "type": "null"
       }
      ],
-     "description": "How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over every look they may have. On any other it is the contrast's own, as if it were the only one, and None where the test did not pair the arms."
+     "description": "How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over every look they may have. On a quick comparison's it is a ceiling (`luck_at_most`). On any other it is the contrast's own, as if it were the only one, and None where the test did not pair the arms."
     },
     "luck_over": {
      "anyOf": [
@@ -816,8 +816,9 @@
        "type": "null"
       }
      ],
-     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units. On a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases."
+     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units. On a contrast the question is decided on, or whose luck is a ceiling (`luck_at_most`), it is `interval`, which on the former leaves out zero exactly where the verdict calls it; on any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases."
     },
+    "luck_at_most": {"type": "boolean", "description": "Whether `luck` is a ceiling over every read the contrast may have, however often it is read, and every arm it is read with: a quick comparison's, read by a bet on its cases in the order they came. It is then 5% or less exactly where `luck_range`, which is `interval`, leaves out zero: where the verdict calls it, on what the question is decided on."},
     "luck_withheld": {
      "anyOf": [
       {
@@ -826,6 +827,7 @@
         "unfinished",
         "late",
         "lost",
+        "disagree",
         "spent",
         "alone"
        ],
@@ -835,7 +837,7 @@
        "type": "null"
       }
      ],
-     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first."
+     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks; lost, the trials that were not graded leave the change open: they could close it, or one arm lost clearly more of them; disagree, its earlier cases and its later ones show different changes; spent, it was read past the last look planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first."
     },
     "state": {
      "anyOf": [
@@ -1568,7 +1570,8 @@
      ],
      "description": "The pair's state where it is not counted, with its reason; none reads counted."
     },
-    "open_on_unread": {"type": "boolean", "description": "Whether one of the two would be shown ahead with the trials not read on every check left out, and is not with them: more cases do not settle it until the checks are recorded."}
+    "open_on_unread": {"type": "boolean", "description": "Whether one of the two would be shown ahead with the trials not read on every check left out, and is not with them: more cases do not settle it until the checks are recorded."},
+    "held_open": {"type": ["string", "null"], "enum": ["lost", "disagree", null], "description": "Why it claims nothing that more cases alike would not settle: lost, the trials that were not graded leave its gap open, and new cases would lose as many until the setup is mended; disagree, its earlier cases and its later ones show different changes, so only a new comparison settles it. None where neither holds it back."}
    },
    "additionalProperties": false,
    "description": "Two arms of a choice on one aspect: the difference between them, and which one is shown ahead."
@@ -1849,7 +1852,8 @@
      "type": "array",
      "items": {"enum": ["zero", "margin"], "type": "string"},
      "description": "What the trials the arms answered would show if those not read on every check were left out, and do not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases settle neither until the checks are recorded."
-    }
+    },
+    "held_open": {"type": ["string", "null"], "enum": ["lost", "disagree", null], "description": "Why it claims nothing that more cases alike would not settle: lost, the trials that were not graded leave its gap open, and new cases would lose as many until the setup is mended; disagree, its earlier cases and its later ones show different changes, so only a new comparison settles it. None where neither holds it back."}
    },
    "additionalProperties": false,
    "description": "One arm's reading on an aspect: its change from the control, with the interval it was read on."
@@ -4015,6 +4019,8 @@
         "past_any_plan",
         "no_count",
         "not_read",
+        "not_graded",
+        "cases_disagree",
         "nothing_to_settle"
        ],
        "type": "string"

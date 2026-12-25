@@ -53,7 +53,7 @@ from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import comparison_change
-from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
+from threetears.evals.analysis.report.luck_words import QUICK_LUCK, how_to_read_luck, shown_means
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -174,6 +174,8 @@ def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["h
         return []
     over = next((change.over for change in held if change.over is not None), None)
     said = how_to_read_luck(over)
+    if any(change.at_most for change in held):
+        said = f"{said} {QUICK_LUCK}"
     means = _shown_said(bundles) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),

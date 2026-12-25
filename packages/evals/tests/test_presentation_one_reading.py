@@ -135,13 +135,13 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 #: met on for each arm.
 _RUNG_3_LEAD = (
     "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or "
-    "41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or "
+    "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
     "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
 
 #: What to do on rung 3's result, said above it on the print, the aspect's page and the campaign's.
-_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 2 points behind v1."
+_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 4 points behind v1."
 
 #: What rung 3's undecided guardrail means for the decision, as its verdict line says it.
 _RUNG_3_GUARDRAIL = "v2 may do worse than v1 on the No invented total score guardrail."
@@ -213,7 +213,7 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
     # that was no JSON was not read on it, so each arm's count names its own trials.
     met = f"Whole invoice score {reading_verb('Whole invoice score')} on"
     assert f"{met} 73 of 90 trials for v1. {met} 88 of 89 for v2." in lead
-    assert "as much as 2 points worse or 41 better" in lead
+    assert "as much as 4 points worse or 38 better" in lead
     # No level the first screen leaves unexplained, no subject but an arm, no count of cases to settle without a margin.
     assert "%" not in lead and " It " not in lead and "settle" not in lead
     (contrasts,) = [
@@ -227,7 +227,7 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
         for row in block.rows
         if row["reading"].text == "Whole invoice score"
     ]
-    assert stats["interval"].text == "-2 to +41 pts"
+    assert stats["interval"].text == "-4 to +38 pts"
     assert row["cases"].text == "30 paired; 1 of the arm's 90 trials not read"
     assert lint_prose(lead) == []
     # The lead links the graded evidence's one definition at its first use, in the header, before any table says it.

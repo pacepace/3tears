@@ -2083,6 +2083,13 @@ class ComparedCell(EvalDocumentModel):
         description="Of those left out, the cases the other side ran and failed on without answering, on every try it was not "
         "lost on.",
     )
+    n_left_waiting: int = Field(
+        default=0,
+        ge=0,
+        exclude_if=lambda count: not count,
+        description="Of those left out, the cases both sides hold that wait on an earlier one: a quick comparison reads its "
+        "cases in one order, fixed before any answer, up to the first some arm has still to run.",
+    )
     n_failed_left_out: int = Field(
         default=0,
         ge=0,
@@ -2180,10 +2187,9 @@ class FamilyComparison(EvalDocumentModel):
             "The interval on `delta` at `interval_level`: every difference the row's own test (`basis`) does not reject "
             "there, so it excludes zero exactly where `verdict` calls the row better or worse. On a yes/no reading over "
             "the same cases that is the paired sign-flip turned around, whose model is one shift alike on every case; "
-            "every other row's is its test's. On a quick comparison it is where the difference stands now, so a row "
-            "decided at an earlier count keeps its verdict beside an interval that has since reached zero. None when no "
-            "test ran, when a row can claim nothing (`held_back`), past the last read planned, and where every case moved "
-            "by the same amount, `delta`."
+            "every other row's is its test's. On a quick comparison it is every difference that no read so far has ruled out, "
+            "one read after each case. None when no test ran, when a row can claim nothing (`held_back`), past the last "
+            "read planned, and, by the sign-flip, where every case moved by the same amount, `delta`."
         ),
     )
     # Left out of the document when unset, so a comparison no test ran on serializes as it did before the field.
@@ -2192,7 +2198,7 @@ class FamilyComparison(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "Which method `interval` was drawn by: `sign_flip` = the paired sign-flip turned around; `direction` = a quick "
-            "comparison's bet on which way each case falls, turned around; `bounded` = the "
+            "comparison's bet on which way each case falls, turned around and held to the bounded test's; `bounded` = the "
             "bounded test's on the declared range; `t` = the t interval of the test `p_raw` came from. None where "
             "`interval` is."
         ),
@@ -2212,8 +2218,9 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Why a row that decides can claim nothing whatever its gap, so its `p_raw` is 1: `repeats` = its two sides "
             "average too different numbers of trials; `unread` = the trials nobody could read turn its gap round, "
-            "counted at one end and at the other; `lost` = the trials the setup lost could close it, which a quick "
-            "comparison's yes/no row says too; `failed` = the "
+            "counted at one end and at the other; `lost` = the trials the setup lost leave it open: they could close it, or one "
+            "side lost clearly more than the other; `disagree` = on a quick comparison read as cases are added, the change "
+            "over all of them is one an earlier read ruled out; `failed` = the "
             "side it favours failed trials on a measure that declares no range; `unfinished` = a run it reads has "
             "trials to come. It stays in the family all the same. `late` = its version or its aspect came once the "
             "campaign's first comparison could be read, under a plan of looks: its `p_raw` is its own, and it is not in "
@@ -2309,8 +2316,8 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Which test produced `p_raw`: `sign_flip` = how often luck alone would give the gap if the two versions "
             "behaved alike on each case (`luck.luck_p`), on a yes/no reading of a deciding row over the same cases; "
-            "`direction` = the same question asked of a quick comparison, read after every few cases: one over the most "
-            "the evidence on either side ever reached (`stats.direction_bet`); `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
+            "`direction` = the same question asked of a quick comparison, read after every case: one over the evidence on "
+            "the side it favours (`stats.direction_bet`), where the row was called or, where it was not, now; `t` = a paired t-test, or Welch's t statistic on Hsu's conservative "
             "min(n) − 1 degrees of freedom when unpaired; `bounded` = the bounded test by betting on the reading's "
             "declared range, valid for the mean at every n: on a reading on 0 to 1 whatever its spread, and on any "
             "other range where the values have no spread (every shared case moved by one amount, or each side "
@@ -2331,7 +2338,7 @@ class FamilyComparison(EvalDocumentModel):
             "The one figure a call rests on. On a campaign's deciding row: `p_raw` over the part of the 5% this read of "
             "the aspect may spend, Holm-adjusted over every deciding row of the campaign, so it says how often luck "
             "alone would give a gap this big somewhere among them, however often it was read. On a quick comparison, "
-            "Holm-adjusted within its family, or `p_raw` times the family's size on a yes/no reading. None on a lead, "
+            "`bet_luck`, or Holm-adjusted within its family on a score whose question leans toward one side. None on a lead, "
             "which is corrected with nothing."
         ),
     )
@@ -2401,8 +2408,9 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "On a `regressed` comparison, whether the drop is also shown inside the margin accepted on it, by that "
             "margin's own test: the drop the aspect accepts on its pass rate where it declares one, else the measure's "
-            "own margin (`equivalence_p_adjusted`). Both hold: it is worse, and by less than was accepted, so it fails "
-            "no build. False on every other verdict, and on a quick comparison, whose advice stands on the same drop."
+            "own margin (`equivalence_p_adjusted`); on a quick comparison's question, the margin it allows on its own "
+            "reading (`bounded_interval`). Both hold: it is worse, and by less than was accepted, so it fails no build. "
+            "False on every other verdict."
         ),
     )
     materiality: Materiality | None = Field(
@@ -2504,12 +2512,47 @@ class FamilyComparison(EvalDocumentModel):
             "the contrast arm is better (no worse than the margin, on a question with one) has reached the family's "
             "`advice_bar` at some count, in the order bet on, while the arm is still ahead (within the margin) and the "
             "evidence against it has not reached the bar now (`stats.advice_path`; on a yes/no reading asked with no "
-            "margin, off the evidence it is decided on: `stats.DirectionBet.advises`); `keep` otherwise; a standing "
-            "`verdict` leads it (improved reads `switch` once the evidence reached the bar, regressed reads `keep`). If "
+            "margin, off the evidence it is decided on: `stats.DirectionBet.advises`); `keep` otherwise. A `verdict` of "
+            "`improved` reads `switch`; one of `regressed` reads `keep`, but on a question with a margin, which the "
+            "margin's own evidence answers; and a row that can claim nothing (`held_back`) reads `keep` there too. If "
             "the arm is not really better (on a question with a margin: worse by more than the margin; on a yes/no "
             "reading with none: behaves as the control does on each case), it reads "
             "`switch` at most one time in the bar per arm, for all its arms together, however often it is read. None "
             "where no advice is read: a secondary reading, or a contrast no bet read (an engine campaign's)."
+        ),
+    )
+
+    advised_at_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Where `advice` is `switch` on a question with no margin, the paired cases, in the order bet on, at which the "
+            "evidence that the arm is better first reached the family's `advice_bar`. It may have fallen since: "
+            "`evidence_better` is what it is now."
+        ),
+    )
+    bet_luck: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Where a bet read the contrast: at most how often luck alone would bring its evidence as far, over every arm "
+            "it is read with and every read it may have. One over the evidence, times the comparisons the family decides: "
+            "the evidence it was called at (`decided_evidence`) where it was, and the evidence now where it was not. It is "
+            "5% or less exactly where `interval` leaves zero out, which on what the family decides is where `verdict` calls "
+            "it. None on a row that can claim nothing (`held_back`), and on a score whose question leans toward one side, "
+            "which a page reads by its cases as they stand."
+        ),
+    )
+    bet_luck_read: float | None = Field(
+        default=None,
+        ge=0.0,
+        le=1.0,
+        exclude_if=lambda value: value is None,
+        description=(
+            "Beside `bet_luck`, the same over the trials that were read alone, where some trial went unread on it "
+            "(`unknown_passes`): the difference is what those could change."
         ),
     )
 
@@ -2551,7 +2594,8 @@ class ComparisonFamily(EvalDocumentModel):
         default=MULTIPLE_COMPARISON_CORRECTION,
         description=(
             "The family-wise correction applied: `holm`, or `bonferroni` on a quick comparison decided on a yes/no "
-            "reading, where every comparison is held to the one bar its page prints."
+            "reading, where every comparison is held to the one bar its page prints, one arm's included. It is `holm` "
+            "there too where some arm's repeats are too uneven for the bet that reads the others."
         ),
     )
     alpha: float = Field(
@@ -2596,7 +2640,7 @@ class ComparisonFamily(EvalDocumentModel):
             "family it is one minus what this read may spend over the campaign's rows not called (over none, where "
             "every row is), the level at which each row's test calls it exactly where its interval excludes zero: each "
             "interval holds at it alone, never all of them together. On a quick comparison, 1 − alpha / family_size, or "
-            "1 − 2 alpha / family_size where its question is decided on a score. "
+            "1 − 2 alpha / family_size where its question is decided by a bet that leans toward one side. "
             "A lead's interval is read on its own, at 1 − alpha, or 1 − look_alpha under a plan. None when no "
             "comparison carried a p, and past the last read planned."
         ),
@@ -2607,8 +2651,8 @@ class ComparisonFamily(EvalDocumentModel):
         description=(
             "On a campaign's family, the level of each comparison's `bounded_interval`, which a claim of no worse than a "
             "margin reads: 1 − alpha over the aspect's own deciding rows, and over the looks planned where any are. On a "
-            "quick comparison decided on a yes/no reading, 1 − 2 alpha / family_size. None on leads and every other quick "
-            "comparison, whose `bounded_interval` is at `interval_level`."
+            "quick question decided by a bet that leans to neither side, 1 − 2 alpha / family_size. None on leads and "
+            "every other quick comparison, whose `bounded_interval` is at `interval_level`."
         ),
     )
     n_untested: int = Field(ge=0, description="Comparisons in the family that could run no test, so carry no p.")
@@ -4056,6 +4100,8 @@ class AnalysisContextBundle(EvalDocumentModel):
     # read on something that applies to it, and are no part of a version 2 pre-image (`_ADDED_SINCE_V2`). So are what
     # they say of the trials a candidate failed (`n_failed_left_out`, `failed_left_out`, `n_ran`). Where one is,
     # the figures moved with it, and the fingerprint does too.
+    # Unmoved by cases that wait: a compared cell's `n_left_waiting` is written only on a quick comparison with a case still
+    # to run, whose figures moved with it, and is no part of a version 2 pre-image (`_ADDED_SINCE_V2`).
     schema_version: int = Field(
         default=67, ge=1, description="Bundle-shape version, for future evolution + fingerprint clarity."
     )
@@ -5320,6 +5366,8 @@ _ADDED_SINCE_V2: Final[frozenset[str]] = frozenset(
     # The trials a contrast, a floor, an arm's cases, a bar or a guardrail was not read on (`FamilyComparison`,
     # `FloorContrast`, `ArmCases`; `ComparedCell`; `BarVerdict`, `GuardrailCell`).
     | {"unknown_passes", "unread_left_out", "n_left_unread", "n_left_failed", "n_unread", "n_unread_left_out"}
+    # The cases a quick comparison's row holds that wait on an earlier one (`ComparedCell`).
+    | {"n_left_waiting"}
     # Those a candidate failed on a measure with no range, which keep a claim in its favour from being made
     # (`ComparedCell`, `ArmCases`, `BarVerdict`, `GuardrailCell`).
     | {"n_failed_left_out", "failed_left_out", "n_ran"}

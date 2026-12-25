@@ -1848,7 +1848,8 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
     the reading states and never from its interval's width, or, where it says its two arms share too few cases to pair,
     from the control's rate, each arm on cases of its own. A reading that states neither (an input built before
-    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open. A step
+    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open, nor one held
+    back for its trials that were not graded or because its cases disagree. A step
     that adds cases plans the size less the cases the reading rests on: those both arms ran, where it pairs them."""
     margin = reading.margin if reading.margin is not None else aspect.margin
     if margin is not None and reading.within_interval is None and reading.interval is None:
@@ -1866,6 +1867,8 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
         return Plan(unsized="on_the_line")
     if ("zero" if margin is None else "margin") in reading.open_on_unread:
         return Plan(unsized="not_read")
+    if margin is None and reading.held_open is not None:
+        return Plan(unsized="not_graded" if reading.held_open == "lost" else "cases_disagree")
     test: Literal["bounded", "sign_flip"] = "bounded"
     if margin is None:
         level, anew = rerun_of(report_input, aspect, fresh=fresh)

@@ -141,7 +141,7 @@ def test_all_wins_opens_on_switch_and_its_proof_below_it() -> None:
     result = asyncio.run(_eval([0] * 8, [1] * 8, "all-wins", question=_QUESTION).run(store=":memory:"))
     first, second = result.render().splitlines()[:2]
     # Every case moved alike, so no interval says how far behind it could be, and the line claims none.
-    assert first == "all-wins: Advice: switch to v2."
+    assert first == "all-wins: Advice: switch to v2. At worst it is 13 points ahead of v1."
     assert second.startswith("all-wins: Passed score: v2 better than v1, decided at 6 cases when the evidence reached")
     assert [row["advice"] for row in result.contrasts()] == ["switch"]
 
@@ -150,7 +150,7 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
     ahead = [1, 1, 1, 1, 1, 1, 0, 1, 1, 1]
     easy = asyncio.run(_eval(_HALF, ahead, "moderate", question=_QUESTION).run(store=":memory:"))
     hard = asyncio.run(_eval(_HALF, ahead, "moderate-hard", question=_QUESTION, undo="hard").run(store=":memory:"))
-    assert easy.render().splitlines()[0] == "moderate: Advice: switch to v2. At worst it is 3 points behind v1."
+    assert easy.render().splitlines()[0] == "moderate: Advice: switch to v2. At worst it is 18 points behind v1."
     assert hard.render().splitlines()[0] == (
         "moderate-hard: Advice: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this "
         "is moderate (5.7)."
@@ -283,7 +283,7 @@ def test_a_bar_raised_after_the_results_is_honoured_and_says_nothing() -> None:
         return first.render(), again.render(), bars
 
     before, after, bars = asyncio.run(read())
-    assert before.splitlines()[0] == "raised: Advice: switch to v2. At worst it is 3 points behind v1."
+    assert before.splitlines()[0] == "raised: Advice: switch to v2. At worst it is 18 points behind v1."
     assert after.splitlines()[0].startswith(
         "raised, against v1: Advice: keep v1. v2 is ahead, but a switch that is hard"
     )
@@ -321,7 +321,7 @@ def test_an_easy_declared_after_results_that_declared_nothing_lowers_nothing_and
         return (await first.against("v1", undo="easy")).render()
 
     after = asyncio.run(read())
-    assert after.splitlines()[0] == "plain, against v1: Advice: switch to v2. At worst it is 3 points behind v1."
+    assert after.splitlines()[0] == "plain, against v1: Advice: switch to v2. At worst it is 18 points behind v1."
     assert UNDO_LOWERING_IGNORED_SENTENCE not in after
 
 
@@ -385,43 +385,55 @@ def _faded(control: list[int], arm: list[int], name: str, **declared: Any) -> Re
     return asyncio.run(read())
 
 
-def test_a_decision_of_better_leads_the_advice_after_the_lead_fades() -> None:
-    """Eight wins decide v2 better at six cases; ten losses after them leave v2 behind. The decision stands, so the
-    advice switches with it, saying why, and the gate, which reads the decision, passes beside it."""
-    result = _faded([0] * 8 + [1] * 10, [1] * 8 + [0] * 10, "fade", question=_QUESTION)
+def test_a_decision_of_better_leads_the_advice_after_its_evidence_fades() -> None:
+    """Eight wins decide v2 better at six cases; of eight more it loses two, which leaves its evidence near nothing with
+    v2 still ahead by a change every read allowed. The decision stands, so the advice switches with it, and the gate,
+    which reads the decision, passes beside it."""
+    result = _faded([0] * 14 + [1] * 2, [1] * 8 + [0] * 8, "fade", question=_QUESTION)
+    (family,) = result.report.bundle.multiple_comparisons.families
+    assert (family.comparisons[0].evidence_better or 0.0) < (family.advice_bar or 0.0)
     first, proof = result.render().splitlines()[:2]
-    assert first == "fade: Advice: switch to v2. It was proven better than v1, decided at 6 cases."
+    assert first == "fade: Advice: switch to v2. At worst it is 13 points ahead of v1."
     assert proof.startswith("fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21.")
     assert [(row["advice"], row["outcome"]) for row in result.contrasts()] == [("switch", "improved")]
     assert result.gate().outcome == "passed"
 
 
-def test_a_decision_of_worse_leads_the_advice_after_the_arm_recovers() -> None:
-    """On a question with a margin, eight losses decide v2 worse at six cases; thirty wins after them carry v2's
-    evidence past the bar, which alone would say switch. The decision stands, so the advice keeps v1, saying why, and
-    the gate fails on the regression beside it."""
-    result = _faded([1] * 8 + [0] * 30, [0] * 8 + [1] * 30, "rise", question="Is v2 no worse than v1?", margin=0.05)
-    (family,) = result.report.bundle.multiple_comparisons.families
-    (comparison,) = family.comparisons
-    assert family.advice_bar is not None
-    assert (comparison.evidence_better or 0.0) >= family.advice_bar
-    first, proof = result.render().splitlines()[:2]
-    assert first == "rise: Advice: keep v1. v2 was proven worse than v1, decided at 6 cases."
-    assert proof.startswith("rise: Passed score: v2 worse than v1, decided at 6 cases when the evidence reached 21.")
-    assert [(row["advice"], row["outcome"]) for row in result.contrasts()] == [("keep", "regressed")]
-    assert result.gate().failed
+@pytest.mark.parametrize(
+    ("name", "early", "late", "asked", "proof"),
+    [
+        ("fade", (0, 1), 10, {"question": _QUESTION}, "v2 behind v1"),
+        ("rise", (1, 0), 30, {"question": "Is v2 no worse than v1?", "margin": 0.05}, "v2 ahead of v1"),
+    ],
+)
+def test_a_decision_the_later_cases_undo_is_withdrawn_and_the_control_kept(
+    name: str, early: tuple[int, int], late: int, asked: dict[str, Any], proof: str
+) -> None:
+    """Eight cases one way decide v2 better, or worse, at six; the ones after them all go the other way, until the change
+    over them all is one an earlier read ruled out. No one change holds then, so nothing is called: the advice keeps v1
+    though v2's evidence is past the bar in one of the two, and the gate neither passes nor fails."""
+    v1, v2 = early
+    result = _faded([v1] * 8 + [v2] * late, [v2] * 8 + [v1] * late, name, **asked)
+    first, said = result.render().splitlines()[:2]
+    assert first == f"{name}: Advice: keep v1. The cases disagree, so no one change holds over them all."
+    assert said.startswith(
+        f"{name}: Passed score: {proof}, undecided (the cases disagree: the earlier ones and the later ones show different "
+        "changes)."
+    )
+    assert [(row["advice"], row["outcome"]) for row in result.contrasts()] == [("keep", "not_separated")]
+    assert result.gate().outcome == "undecided"
 
 
 def test_with_several_arms_an_arm_the_proof_decided_better_is_advised_switch_whatever_its_evidence() -> None:
     """Three arms, hard to undo, so a switch needs evidence of 30 and the proof 60. v3 wins its first eight cases, which
-    decides it (79), and loses two of the next four, which leaves its evidence under 30 with v3 still ahead. The
+    decides it (79), and loses one of the next four, which leaves its evidence under 30 with v3 still ahead. The
     decision leads the advice for every arm, so no row says keep beside an arm the proof decided better, and the gate,
     which passes, never contradicts it."""
     first, then = 8, 4
     arms = {
         "v1": [0] * first + [1, 1, 0, 0],
         "v2": [1] * (first + then),
-        "v3": [1] * first + [0, 0, 0, 0],
+        "v3": [1] * first + [0, 1, 0, 0],
         "v4": [1] * (first + then),
     }
 
@@ -548,7 +560,7 @@ def test_a_page_of_several_aspects_opens_each_aspect_s_sentence_on_its_advice() 
         read.append(lead)
     advised, engine = read
     billing = advised.index(
-        "Advice on billing: switch to v2. At worst it is 3 points behind v1. Passed score on billing: "
+        "Advice on billing: switch to v2. At worst it is 18 points behind v1. Passed score on billing: "
     )
     refunds = advised.index(
         "Advice on refunds: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this is "

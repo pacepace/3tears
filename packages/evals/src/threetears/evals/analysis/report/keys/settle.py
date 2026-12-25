@@ -355,6 +355,17 @@ _RECORD_THE_CHECKS = (
     "names what a rerun needs, and more cases would not settle it: only the trials not read on every check hold it "
     "open. Record the checks, or fix what made those trials fail, then run again"
 )
+#: The same where nothing is claimed of a change for a reason more cases alike would leave standing.
+_HELD_OPEN = {
+    "lost": (
+        "names what a rerun needs, and more cases would not settle it: the trials that were not graded leave its gap open, "
+        "and new cases would lose as many. Fix why they were lost, then run it again"
+    ),
+    "disagree": (
+        "names what a rerun needs, and more cases would not settle it: its earlier cases and its later ones show different "
+        "changes. Run it again as a new comparison"
+    ),
+}
 
 
 def _settle_change(
@@ -368,12 +379,14 @@ def _settle_change(
     *,
     two_sided: bool = False,
     unread: bool = False,
+    held_open: Literal["lost", "disagree"] | None = None,
 ) -> Figure:
     """What settling a change in pass rate against ``line`` reads at ``field``, in points: the change, its distance
     from the line, the level a rerun of it is judged at, how often a fresh run of today's size lands on the line's
     other side, and each size for the test that reads the rerun, with the trials it takes at today's repeats and what
     it costs. ``two_sided``: two arms apart, whose every size is for the two-sided interval. ``unread``: only trials that
-    were not read on every check hold it open, so no size settles it and each is refused saying so."""
+    were not read on every check hold it open, so no size settles it and each is refused saying so. ``held_open``: why it
+    claims nothing that more cases alike leave standing, refused likewise."""
     if field in ("change", "difference"):
         return _number(path, read.change, "the change in pass rate", "points", change=True)
     if field == "distance":
@@ -382,6 +395,8 @@ def _settle_change(
         return _sided_level(path, read.level, 2 if two_sided else 1)
     if unread:
         raise _unstated(path, _RECORD_THE_CHECKS)
+    if held_open is not None:
+        raise _unstated(path, _HELD_OPEN[held_open])
     if read.unsized:
         raise _unstated(path, f"reads a change with no spread: {read.unsized}")
     if field == "wrong_side":
@@ -786,7 +801,16 @@ def _settle_passed_figure(report_input: ReportInput, values: tuple[str, ...], pa
         between.held.open_on_unread if isinstance(between.held, PairRead) else "zero" in between.held.open_on_unread
     )
     return _settle_change(
-        report_input, path, aspect_id, (arm_id, other), apart, 0.0, field, two_sided=True, unread=unread
+        report_input,
+        path,
+        aspect_id,
+        (arm_id, other),
+        apart,
+        0.0,
+        field,
+        two_sided=True,
+        unread=unread,
+        held_open=None if between is None else between.held.held_open,
     )
 
 

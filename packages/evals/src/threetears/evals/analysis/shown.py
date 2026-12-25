@@ -50,22 +50,100 @@ __all__ = [
     "Alone",
     "Call",
     "HeldBack",
+    "LostTrials",
     "Row",
+    "SideTrials",
     "by_its_own_test",
     "by_sign_flip",
     "call_rows",
     "called_at_most",
     "fewest_apart",
     "flip_interval",
+    "lost_trials",
     "step_edge",
     "tuned_edge",
 ]
 
 #: Why a row can claim nothing, whatever its gap: its two sides average too different numbers of trials on some cases
-#: (``repeats``), the trials nobody could read could turn the gap round (``unread``), the trials the setup lost could
-#: close it (``lost``), the side it favours failed trials nothing bounds (``failed``), a run it reads has not finished
-#: (``unfinished``), or its arm or its aspect came after the campaign's first comparison could be read (``late``).
-HeldBack = Literal["repeats", "unread", "lost", "failed", "unfinished", "late"]
+#: (``repeats``), the trials nobody could read could turn the gap round (``unread``), the trials the setup lost leave it
+#: open (``lost``, :func:`lost_trials`), the side it favours failed trials nothing bounds (``failed``), a run it reads has
+#: not finished (``unfinished``), its arm or its aspect came after the campaign's first comparison could be read
+#: (``late``), or, on a quick comparison read as cases are added, the earlier cases and the later ones show different
+#: changes (``disagree``).
+HeldBack = Literal["repeats", "unread", "lost", "failed", "unfinished", "late", "disagree"]
+
+
+class SideTrials(NamedTuple):
+    """One side's trials on a yes/no reading.
+
+    :ivar passed: How many held it.
+    :ivar read: How many were read on it.
+    :ivar unread: How many ran and were not read on it, which the setup did not lose.
+    :ivar lost: How many the setup lost, an answer its grader could not read among them.
+    """
+
+    passed: float
+    read: int
+    unread: int
+    lost: int
+
+    @property
+    def ran(self) -> int:
+        """Every trial it ran."""
+        return self.read + self.unread + self.lost
+
+    @property
+    def ends(self) -> tuple[float, float]:
+        """The share of the trials it ran that held it, with every one not read or lost counted as not holding it, and as
+        holding it."""
+        return self.passed / self.ran, (self.passed + self.unread + self.lost) / self.ran
+
+
+class LostTrials(NamedTuple):
+    """What the setup lost of a gap's two sides, where it leaves the gap open.
+
+    :ivar control: How many of the control's trials, and how many it ran.
+    :ivar arm: How many of the arm's, and how many it ran.
+    :ivar uneven: Whether one side lost clearly more than the other; else the trials lost could close the gap.
+    """
+
+    control: tuple[int, int]
+    arm: tuple[int, int]
+    uneven: bool
+
+
+def lost_trials(control: SideTrials, arm: SideTrials) -> LostTrials | None:
+    """What the trials the setup lost leave open of the gap between two sides on a yes/no reading: the one rule every row
+    that would be called, or switched to, is held by. A lost trial is in no case's share, so no test sees it.
+
+    A gap is left open two ways. **One side lost clearly more**: split over the trials each ran, the two counts would come
+    out so uneven at most 1 time in 20 (:func:`_split_p`). A version whose failing answers are the ones its grader cannot
+    read loses them where the other keeps its own, and then looks better for it. **Or the lost trials could close it**,
+    each counted as whatever would, over every trial, as a floor's bound over lost trials is
+    (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`).
+
+    :param control: The control's trials on the reading.
+    :param arm: The arm's.
+    :return: What was lost; None where neither lost a trial, or the gap stands whatever the lost ones had been.
+    """
+    if not (control.lost or arm.lost) or not control.ran or not arm.ran:
+        return None
+    lost = LostTrials((control.lost, control.ran), (arm.lost, arm.ran), uneven=True)
+    if _split_p(control.lost, arm.lost, control.ran / (control.ran + arm.ran)) <= SIGNIFICANCE_ALPHA:
+        return lost
+    (low, high), (least, most) = control.ends, arm.ends
+    return lost._replace(uneven=False) if least <= high and low <= most else None
+
+
+def _split_p(first: int, second: int, share: float) -> float:
+    """How often ``first + second`` trials, each falling to the first side ``share`` of the time, split at least this
+    unevenly: the exact two-sided binomial, twice the smaller tail."""
+    count = first + second
+
+    def among(held: range) -> float:
+        return math.fsum(math.comb(count, k) * share**k * (1.0 - share) ** (count - k) for k in held)
+
+    return min(1.0, 2.0 * min(among(range(first + 1)), among(range(first, count + 1))))
 
 
 class Alone(NamedTuple):
@@ -94,7 +172,7 @@ def by_sign_flip(
     :param samples: The control's per-case shares and the arm's, aligned.
     :param trials: How many trials each share is over, by side.
     :param both_ways: The two sides with the trials nobody could read at either end; None where every one was read.
-    :param lost_open: Whether the trials the setup lost could close the gap.
+    :param lost_open: Whether the trials the setup lost leave the gap open (:func:`lost_trials`).
     :param most: The most luck any row of its read is called at, past which nothing needs holding back.
     :return: It.
     """

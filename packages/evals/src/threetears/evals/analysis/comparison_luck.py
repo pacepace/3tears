@@ -106,12 +106,14 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
     together (``luck_over``). So a word, a range, a verdict and a gate read one figure and cannot part. **A lead**, and one
     whose test can read no gap like it,
     (``lead``) holds its own luck (:func:`luck_read`), as if it were the only one, with its range at 95%, and is called
-    nothing by it. **A quick
-    comparison's** holds its own luck too: its evidence, and never this, decides it.
+    nothing by it. **A quick comparison's** holds the luck its evidence is called at and the interval it is called on
+    (``FamilyComparison.bet_luck``, ``luck_at_most``): a ceiling over every read it may have, so it too is under 5% exactly
+    where the row is called. Where no bet reads it, or one that leans toward the side its question asks about, it holds its
+    own.
 
     No luck is held on a comparison nothing is claimed of, and ``luck_withheld`` says why: one a campaign waits on, one that
-    came late, one past the last look planned, one read without its campaign's other aspects, and one the trials the setup
-    lost could close; nor where the measure declares
+    came late, one past the last look planned, one read without its campaign's other aspects, one the trials the setup
+    lost leave open, and a quick comparison's whose cases disagree; nor where the measure declares
     no range and the side the gap favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
 
     A comparison carries its per-case values, and how many observations each averages. A bundle stored before every paired
@@ -121,8 +123,12 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
     """
     decided = decided_family(aspect)
     held = _values_luck(aspect, comparison, LUCK_EDGE if decided is None else SIGNIFICANCE_ALPHA)
-    if comparison.held_back in ("unfinished", "late"):
+    if comparison.held_back in ("unfinished", "late") or (
+        decided is None and comparison.held_back in ("lost", "disagree")
+    ):
         return luck_unread(held, comparison.held_back)
+    if decided is None and (comparison.bet_luck is not None or comparison.held_back == "unread"):
+        return _as_bet(held, comparison)
     if decided is not None and _place(comparison) in map(_place, decided.comparisons):
         held = _as_called(held, comparison, decided)
     elif decided is not None:
@@ -137,6 +143,20 @@ def decided_family(aspect: AnalysisContextBundle) -> ComparisonFamily | None:
     """The comparisons of an aspect its campaign is decided on (:mod:`~threetears.evals.analysis.shown`); None on a quick
     comparison, whose evidence decides it, and where the aspect compares nothing."""
     return next((one for one in aspect.multiple_comparisons.families if one.decided_by is not None), None)
+
+
+def _as_bet(held: Mapping[str, Any], comparison: FamilyComparison) -> dict[str, Any]:
+    """The luck a quick comparison's row is called by (``FamilyComparison.bet_luck``) and its interval, in place of its own
+    (``held``), which would read its cases once as if nobody had looked before."""
+    found = {**_level(held), "luck": comparison.bet_luck, "luck_range": comparison.interval, "luck_at_most": True}
+    unknown = held.get("unknown_passes")
+    if unknown is None:
+        return found
+    opposed = unknown["opposed"] or comparison.held_back == "unread"
+    if opposed:
+        # With no way shown, how often luck alone would give it is no question to answer.
+        found |= {"luck": None, "luck_range": None}
+    return {**found, "unknown_passes": {**unknown, "luck_without": comparison.bet_luck_read, "opposed": opposed}}
 
 
 def _place(comparison: FamilyComparison) -> tuple[str, str, str, str | None]:

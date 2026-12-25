@@ -359,8 +359,8 @@ def _gap_said(lead: str) -> int:
     return int(said.group(1))
 
 
-def _planned(repeats: int, *, graded: bool = True, n_arms: int = 2) -> DetectableEffects:
-    """What a launch of 20 cases could detect, planned from one earlier run of 30 cases, each run ``repeats`` times:
+def _planned(repeats: int, *, graded: bool = True, n_arms: int = 2, n_cases: int = 20) -> DetectableEffects:
+    """What a launch of ``n_cases`` cases could detect, planned from one earlier run of 30 cases, each run ``repeats`` times:
     a case's trials pass in a fixed pattern near one in four, so the earlier run's pass rate has repeat noise and
     little else."""
     host = replace(ops_fixture().host.eval_host, storage=EvalStorage(InMemoryDocumentStore()))
@@ -390,7 +390,7 @@ def _planned(repeats: int, *, graded: bool = True, n_arms: int = 2) -> Detectabl
                     goal_state_outcomes=[GoalStateOutcome(expression=_CHECK, passed=passed)] if graded else [],
                 )
             )
-    return detectable_effects(host, _SCOPE, _TEMPLATE, n_cases=20, k_runs=repeats, n_arms=n_arms)
+    return detectable_effects(host, _SCOPE, _TEMPLATE, n_cases=n_cases, k_runs=repeats, n_arms=n_arms)
 
 
 def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own_family() -> None:
@@ -420,6 +420,19 @@ def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own
     assert _gap_said(several) > _gap_said(block.lead), "three rows share what one had"
     lines = detectable_effect_lines(block)
     assert lines[0] == block.lead and lines[1].startswith("detectable difference on every other reading (")
+
+
+def test_the_stricter_test_s_reach_is_printed_only_where_it_is_the_larger() -> None:
+    """The stricter test reads each version at a level it does not share with the others, so over three new versions and
+    enough cases it finds a smaller gap than the campaign's calls do. Printed there it would read as the easier test under
+    a name that says otherwise, so the first figure stands alone. So it does where both print as the same whole point."""
+    for n_arms, n_cases, larger in ((2, 20, True), (4, 20, True), (4, 48, None), (4, 100, False)):
+        planned = _planned(6, n_arms=n_arms, n_cases=n_cases)
+        effect = planned.pass_rate
+        assert effect is not None and effect.delta is not None and effect.strict_delta is not None and planned.lead
+        gap, strict = 100 * effect.delta, 100 * effect.strict_delta
+        assert (f"{strict:.0f}" == f"{gap:.0f}") if larger is None else (strict - gap >= 1) == larger, (gap, strict)
+        assert ("The stricter test" in planned.lead) == bool(larger)
 
 
 def test_a_pass_rate_every_earlier_trial_passed_states_no_figure_and_says_why() -> None:

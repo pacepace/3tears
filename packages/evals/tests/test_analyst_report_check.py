@@ -659,7 +659,10 @@ _EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199
 #: The editor's moved again when two arms' pass rates came to be sized for the test that calls one better or worse, at the
 #: level of the look that would read the rerun, and once more when that line was cut to fit its help page. Diffed
 #: against the text served before: the grammar's ``settle.passed.`` line alone.
-_EDITOR_BYTES = "df64594cb7594abf5a1a97741c95a0d81cfe6672be450da973edf1a971f53bce"
+#: The editor's moved again when a quick comparison's range came to be the interval its call is read on, which holds zero up
+#: to a luck of 5%, never 10%. Diffed against the text served before: the ``contrast.`` line, which no longer says that
+#: a range holds zero exactly where luck is over 10%.
+_EDITOR_BYTES = "3a387bfa0d6344bc04ba7b7407f74a98d9babeb96860a96b4fa5856efbefc4fb"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

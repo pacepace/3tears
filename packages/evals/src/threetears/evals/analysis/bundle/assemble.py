@@ -610,8 +610,7 @@ def _mark_inside_the_margin(bundle: AnalysisContextBundle) -> None:
     """Mark each comparison a campaign is decided on that is called worse and is also shown inside the margin accepted on
     it (``FamilyComparison.within_margin``), each by its own test: the pass rate against the drop the aspect accepts,
     where it accepts one, as a change's row reads it (:func:`~threetears.evals.analysis.floors.margin_held`); any other
-    against its measure's margin, by its equivalence. A quick comparison's are left alone: its advice to keep the control
-    stands on the same drop, and a gate that let it through would part from the advice."""
+    against its measure's margin, by its equivalence. A quick comparison marks its own, by the test its advice is read by."""
     accepts = bundle.declared is not None and bundle.declared.margin is not None
     looks = bundle.reading_scope.looks
     level = looks_alpha(None if looks is None else looks.planned)

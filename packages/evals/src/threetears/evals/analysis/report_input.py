@@ -224,6 +224,14 @@ class Precision(_Part):
     )
 
 
+#: What ``held_open`` holds, on a reading and on a pair.
+_HELD_OPEN = (
+    "Why it claims nothing that more cases alike would not settle: lost, the trials that were not graded leave its gap open, "
+    "and new cases would lose as many until the setup is mended; disagree, its earlier cases and its later ones show "
+    "different changes, so only a new comparison settles it. None where neither holds it back."
+)
+
+
 class Reading(_Part):
     """One arm's reading on an aspect: its change from the control, with the interval it was read on."""
 
@@ -284,6 +292,9 @@ class Reading(_Part):
         description="What the trials the arms answered would show if those not read on every check were left out, and do "
         "not show with them: which way the change goes (zero), or which side of the margin it is on (margin). More cases "
         "settle neither until the checks are recorded.",
+    )
+    held_open: Literal["lost", "disagree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None, description=_HELD_OPEN
     )
 
     def rests_on(self) -> int | None:
@@ -497,6 +508,9 @@ class PairRead(_Part):
         exclude_if=lambda value: not value,
         description="Whether one of the two would be shown ahead with the trials not read on every check left out, and "
         "is not with them: more cases do not settle it until the checks are recorded.",
+    )
+    held_open: Literal["lost", "disagree"] | None = Field(
+        default=None, exclude_if=lambda value: value is None, description=_HELD_OPEN
     )
 
     def rests_on(self) -> int | None:
@@ -1067,7 +1081,8 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the "
         "question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over "
-        "every look they may have. On any other it is the contrast's own, as if it were the only one, and None where the "
+        "every look they may have. On a quick comparison's it is a ceiling (`luck_at_most`). On any other it is the "
+        "contrast's own, as if it were the only one, and None where the "
         "test did not pair the arms.",
     )
     luck_over: int | None = Field(
@@ -1097,17 +1112,26 @@ class Contrast(_Part):
         default=None,
         exclude_if=lambda value: value is None,
         description="How big the change could be by the same reading luck takes, low then high, in the measure's units. On "
-        "a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on "
-        "any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a "
+        "a contrast the question is decided on, or whose luck is a ceiling (`luck_at_most`), it is `interval`, which on the "
+        "former leaves out zero exactly where the verdict calls it; on any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a "
         "contrast's own luck, under five paired cases.",
     )
-    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "spent", "alone"] | None = Field(
+    luck_at_most: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether `luck` is a ceiling over every read the contrast may have, however often it is read, and every "
+        "arm it is read with: a quick comparison's, read by a bet on its cases in the order they came. It is then 5% or less "
+        "exactly where `luck_range`, which is `interval`, leaves out zero: where the verdict calls it, on what the question is "
+        "decided on.",
+    )
+    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "disagree", "spent", "alone"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
         "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
-        "under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look "
+        "under a plan of looks; lost, the trials that were not graded leave the change open: they could close it, or one "
+        "arm lost clearly more of them; disagree, its earlier cases and its later ones show different changes; spent, it was read past the last look "
         "planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first.",
     )
     unknown_passes: UnknownTrials | None = Field(
@@ -1825,10 +1849,20 @@ Remedy = Literal[
 #: case is expected to differ and no size can be promised; ``on_the_line``, today's estimate sits exactly on its line,
 #: so no finite size settles it there; ``past_any_plan``, a size there is, and it is more cases than any plan holds;
 #: ``no_count``, no count says how many cases the figure rests on; ``not_read``, only trials that were not read on every
-#: check hold it open, so more cases alike settle nothing until the checks are recorded;
+#: check hold it open, so more cases alike settle nothing until the checks are recorded; ``not_graded``, the trials that
+#: were not graded leave it open, so more cases alike would lose as many until the setup is mended; ``cases_disagree``, its
+#: earlier cases and its later ones show different changes, which later cases do not undo;
 #: ``nothing_to_settle``, the caveat names no figure with a line, a margin or a floor a size could be read against.
 UnsizedReason = Literal[
-    "no_interval", "no_spread", "on_the_line", "past_any_plan", "no_count", "not_read", "nothing_to_settle"
+    "no_interval",
+    "no_spread",
+    "on_the_line",
+    "past_any_plan",
+    "no_count",
+    "not_read",
+    "not_graded",
+    "cases_disagree",
+    "nothing_to_settle",
 ]
 
 #: Why no catalogue action takes a step: ``unclassed_kind``, an analyst's own kind, outside the package's classes;

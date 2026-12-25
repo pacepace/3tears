@@ -188,7 +188,7 @@ _THIRTY = [{"n": index} for index in range(30)]
 
 #: The advice line a quick comparison's lead opens on, above its proof, where same leads current on 30 cases: its
 #: evidence (21) is past the bar for proof, so the interval's low end is above zero.
-_ADVICE = "Advice: switch to same. At worst it is 0.03 points ahead of current. "
+_ADVICE = "Advice: switch to same. At worst it is level with current. "
 
 
 def _right(case: dict[str, int], answer: str) -> bool:
@@ -280,12 +280,11 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
         if verdict.kind == "contrast" and verdict.name == "_right"
     ]
     lead, warning = _bold(page)
-    # The decision and when it was made, then where same stands, the interval's two ends, the graded evidence and the
-    # counts it rests on: six cases one way and none the other is what the bet on each case's direction decides on.
+    # The decision and when it was made, then where same stands, the interval's two ends and the counts it rests
+    # on: six cases one way and none the other is what the bet on each case's direction decides on.
     assert lead == (
-        f"**{_ADVICE}{right.heading}: {right.words}. Now, over 30 paired cases, same is 20 points ahead of current. The "
-        "interval puts same between 0.03 and 48 points better. The evidence that same is better is strong (21). "
-        "Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
+        f"**{_ADVICE}{right.heading}: {right.words}. Over 30 paired cases, same is 20 points ahead of current. The "
+        "interval puts same between 0.1 and 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
     )
     assert "Exploratory comparison." in campaign_report_markdown(page).splitlines()
     assert "same" in right.words and "current" in right.words
@@ -357,9 +356,8 @@ async def test_with_no_question_the_lead_is_the_classifier_s_accuracy_in_the_asp
     lead, warning = _bold(result.page)
     assert accuracy.heading == "Accuracy"
     assert lead == (
-        f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Now, over 30 paired cases, same is 20 points ahead of current. "
-        "The interval puts same between 0.03 and 48 points better. The evidence that same is better is strong "
-        "(21). Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
+        f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Over 30 paired cases, same is 20 points ahead of current. "
+        "The interval puts same between 0.03 and 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
     )
     assert "same" in accuracy.words and "current" in accuracy.words
     assert warning.startswith("**same may do worse than current on the No secret score guardrail")

@@ -87,6 +87,8 @@ from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmSc
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.comparisons import (
     REREAD_SENTENCE,
+    RUN_AGAIN,
+    RUN_AGAIN_UNKEPT,
     late_question_said,
     read_by_bet,
     undo_lowering_ignored,
@@ -878,7 +880,9 @@ class Result:
         comparison came to on the measure the eval's first grader reads, what else the evidence tells apart, and each
         guardrail an arm is not shown safe on. The page, its lead, this line and the exit line say one sentence.
         """
-        return f"{self.name}: {self._verdict().text}"
+        said = self._verdict().text
+        # Nothing is there to continue where the runs were kept in memory, so a rerun needs no new name.
+        return f"{self.name}: {said.replace(RUN_AGAIN, RUN_AGAIN_UNKEPT) if self.store == MEMORY_WHERE else said}"
 
     def _advice_line(self) -> list[str]:
         """The print's opening line, above the verdict line: the eval's name, then what to do (:attr:`VerdictLine.advice`,
@@ -1072,8 +1076,8 @@ class Result:
             ``contrast`` (the arm, as the report names it), ``control`` (the control, as the report names it),
             ``control_mean`` and ``arm_mean`` (over the cases the test read), ``cases`` (how many, paired or not,
             and any one side ran that the test left out), ``delta`` (arm minus control), ``interval`` (on the
-            delta, simultaneous over the family; None on a yes/no reading where every case moved by the same amount,
-            which is never "no difference": ``delta`` and ``outcome`` say what it came to), ``hedges_g`` (the
+            delta, simultaneous over the family; None on a row that can claim nothing, whose cases disagree or whose gap
+            the trials not graded leave open, and where no test ran: never "no difference"), ``hedges_g`` (the
             standardized effect), ``p_adjusted`` (corrected over the comparison's family), ``verdict`` (in words, printed from ``outcome``) and ``outcome`` (the
             typed verdict: ``improved``, ``regressed``, ``equivalent``, ``not_separated`` or ``untested``, which
             code branches on), and ``advice`` (what to do beside that proof, on the first grader's reading: ``switch``

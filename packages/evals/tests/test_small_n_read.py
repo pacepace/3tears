@@ -213,11 +213,10 @@ def _primary(result: Result) -> Any:
             1,
             [0] * 8,
             [1] * 8,
-            "smalln: Advice: switch to v2.",
-            "smalln: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Now, over 8 "
-            "paired cases, v2 is 100 points ahead of v1. Every case moved by the same amount, so no interval is drawn on "
-            "the change. The evidence that v2 is better is strong (79). Of 8 trials each, Passed score was met on 0 for "
-            "v1 and 8 for v2.",
+            "smalln: Advice: switch to v2. At worst it is 13 points ahead of v1.",
+            "smalln: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Over 8 paired "
+            "cases, v2 is 100 points ahead of v1. The interval puts v2 between 13 and 100 points better. Of 8 trials each, "
+            "Passed score was met on 0 for v1 and 8 for v2.",
         ),
         (
             3,
@@ -225,7 +224,7 @@ def _primary(result: Result) -> Any:
             [3, 1, 2, 2, 1, 3, 1, 2],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.8).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 29 points ahead of v1. "
-            "The interval allows v2 to be as much as 28 points worse or 68 better. The evidence that v2 is better is "
+            "The interval allows v2 to be as much as 31 points worse or 68 better. The evidence that v2 is better is "
             "weak (1.8); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 15 for v2.",
         ),
         (
@@ -234,7 +233,7 @@ def _primary(result: Result) -> Any:
             [2, 1, 1, 1, 2, 0, 2, 0],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (0.29).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 4 points ahead of v1. The "
-            "interval allows v2 to be as much as 35 points worse or 38 better. The evidence that v2 is better is weak "
+            "interval allows v2 to be as much as 45 points worse or 49 better. The evidence that v2 is better is weak "
             "(0.29); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 9 for v2.",
         ),
     ],
@@ -244,7 +243,7 @@ async def test_eight_cases_lead_on_where_v2_stands_its_estimate_its_interval_and
     k: int, v1: list[int], v2: list[int], advice: str, line: str
 ) -> None:
     """At eight cases the first line is the advice, and the proof under it leads on where v2 stands, the estimate, the
-    interval (or why there is none) and the graded evidence, and never says the evidence leaves the arms undecided; all
+    interval and, until it is decided, the graded evidence, and never says the evidence leaves the arms undecided; all
     wins decide. Behind it, one family decided on the question's first grader alone, at α, its interval at 95%, and no
     second reading of the same check."""
     result = await _tallied_result(k, v1, v2)
@@ -258,21 +257,19 @@ async def test_eight_cases_lead_on_where_v2_stands_its_estimate_its_interval_and
     assert [(comparison.reading, comparison.name) for comparison in family.comparisons] == [("measure", "_passed")]
 
 
-async def test_one_case_that_moves_differently_brings_the_interval_back() -> None:
-    """Where every case moves alike they say nothing about how far cases vary, so no interval is drawn and the line says
-    why; the first case that moves otherwise gives one, the decision, the evidence and the advice unmoved, since a tie
-    is no evidence either way."""
+async def test_an_interval_is_drawn_whether_or_not_every_case_moved_alike() -> None:
+    """Eight cases that all move one way still leave a range of changes that would give them, so the interval is drawn; one
+    more that ties moves neither the decision, the evidence, the advice nor the least change the reads allow."""
     alike = await _tallied_result(1, [0] * 8, [1] * 8)
     differs = await _tallied_result(1, [0] * 9, [1] * 8 + [0])
     one, other = _primary(alike), _primary(differs)
-    assert one.interval is None and other.interval is not None and other.interval[0] > 0
+    assert one.interval is not None and one.interval == pytest.approx(other.interval) and one.interval[0] > 0
     assert (one.verdict, one.decided_at_cases, one.advice) == (other.verdict, other.decided_at_cases, other.advice)
     assert one.evidence_better == pytest.approx(other.evidence_better)
-    why = "Every case moved by the same amount, so no interval is drawn on the change."
-    assert why in str(alike) and why not in str(differs)
-    first, proof = str(differs).splitlines()[:2]
-    assert first == "smalln: Advice: switch to v2. At worst it is 20 points ahead of v1."
-    assert "The interval puts v2 between 20 and 100 points better." in proof
+    for result in (alike, differs):
+        first, proof = str(result).splitlines()[:2]
+        assert first == "smalln: Advice: switch to v2. At worst it is 13 points ahead of v1."
+        assert "The interval puts v2 between 13 and 100 points better." in proof
 
 
 async def test_with_no_question_the_read_stays_two_sided_and_still_leads_on_the_estimate() -> None:
@@ -308,9 +305,8 @@ async def test_a_second_check_is_a_secondary_reading_shown_and_never_decided() -
     for comparison in secondaries:
         assert comparison.verdict == "not_separated" and comparison.p_adjusted is None
         assert comparison.evidence_better is not None
-    # v2 wins every case on the pass rate, so no interval is drawn on it; the second check it wins on a third of them.
-    assert by_name[("measure", "_guarded")].interval is not None
-    assert [one.interval for one in secondaries if one.reading != "measure"] == [None]
+    # v2 wins every case on the pass rate, and the second check on a third of them: each draws its interval, zero left out.
+    assert all(one.interval is not None and one.interval[0] > 0 for one in secondaries)
     assert by_name[("measure", "_guarded")].evidence_better is not None
     assert by_name[("measure", "_guarded")].evidence_better >= 1 / SIGNIFICANCE_ALPHA
 
@@ -398,7 +394,7 @@ async def test_a_regression_is_decided_as_soon_whichever_way_the_question_asks(
         str(result)
         .splitlines()[1]
         .startswith(
-            "gate: Passed score: v2 worse than v1, decided at 13 cases when the evidence reached 21. Now, over 30 paired "
+            "gate: Passed score: v2 worse than v1, decided at 13 cases when the evidence reached 21. Over 30 paired "
             "cases, v2 is 30 points behind v1."
         )
     )
@@ -449,7 +445,8 @@ def _scored(case: Mapping[str, Any], answer: Any) -> float:
 
 async def test_a_score_question_asked_after_the_results_reads_the_even_hedge_and_says_so() -> None:
     """A score's bet leans the way the question asks, so one set after the results leans no way: v1 at the top on twelve
-    of twelve and v2 on six reads v1 ahead, undecided, where a lean picked after the readings would have decided it."""
+    of twelve and v2 on six reads v1 ahead, undecided, where a lean picked after the readings would have decided it. Its
+    interval is at the level that bet's call is made at, and the family's own sentence names that level."""
     m = 12
     arms = {"v1": _planned("v1", {i: 1 for i in range(m)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(m)})}
     graders = [grader(_scored, range=_RATE)]
@@ -459,6 +456,27 @@ async def test_a_score_question_asked_after_the_results_reads_the_even_hedge_and
     family = _family(asked)
     assert family.lean is None and _primary(asked).verdict == "not_separated"
     assert LATE_QUESTION_SENTENCE in str(asked).splitlines() and LATE_QUESTION_SENTENCE in family.disclosure
+    for result, level, end in ((first, 90, "95"), (asked, 95, "97.5")):
+        (row,) = result.contrasts("_scored")
+        assert row["interval"].endswith(f"at {level}%")
+        said = _family(result).disclosure
+        assert f"the even hedge's at {level}%" in said and f"each end a {end}% bound" in said
+
+
+async def test_a_margin_on_a_score_leans_its_bet_toward_worse_and_decides_a_drop_the_even_hedge_would_not() -> None:
+    """A question with a margin asks whether v2 is worse, so a score's bet leans that way: v2 at the bottom on six of twelve
+    cases v1 has at the top reads worse, where the same scores with no question, read by the even hedge, are undecided."""
+    m = 12
+    arms = {"v1": _planned("v1", {i: 1 for i in range(m)}), "v2": _planned("v2", {i: int(i >= 6) for i in range(m)})}
+    graders = [grader(_scored, range=_RATE)]
+    asked = await Eval(
+        _cases(m), arms, graders, k=1, name="margin", question="Is v2 no worse than v1?", margin=0.05
+    ).run(store=":memory:")
+    assert _family(asked).lean == "worse" and _primary(asked).basis == "bounded"
+    assert _primary(asked).verdict == "regressed" and asked.exit_code() == 4
+    plain = await Eval(_cases(m), arms, graders, k=1, name="plain").run(store=":memory:")
+    assert _family(plain).lean is None
+    assert all(comparison.verdict == "not_separated" for comparison in _family(plain).comparisons)
 
 
 def _under_a_pass_of(checks: Sequence[str], result: Result, *, set_at: str | None = None) -> AnalysisContextBundle:
@@ -502,10 +520,10 @@ async def test_the_advice_under_a_declared_pass_reads_the_trials_the_pass_count_
     assert [passed[side.variant_key] for side in (advised.control, advised.contrast)] == [0, 25]
 
 
-async def test_a_decision_says_when_it_was_made_and_where_the_arm_stands_now() -> None:
-    """Eight straight wins decide; sixty cases near level after them leave it decided. The first line names the decision
-    and when it was made, then where v2 stands now, the interval on the capital now (which holds the estimate), and the
-    evidence now, weak: never "enough to decide" beside weak evidence."""
+async def test_a_decision_says_when_it_was_made_beside_one_interval() -> None:
+    """Eight straight wins decide; sixty cases near level after them leave it decided, by a change every read allowed. The
+    first line names the decision and when it was made, then the change over all the cases and the one interval, which
+    holds that change and leaves zero out: never the evidence as it has faded since, which would contradict both."""
     first = 8
     tail = [(1, 0)] * 13 + [(0, 1)] * 15 + [(1, 1)] * 16 + [(0, 0)] * 16
     v1 = {**{i: 0 for i in range(first)}, **{first + i: c for i, (c, _) in enumerate(tail)}}
@@ -519,9 +537,11 @@ async def test_a_decision_says_when_it_was_made_and_where_the_arm_stands_now() -
     primary = _primary(result)
     assert primary.verdict == "improved" and primary.decided_at_cases == 6
     assert primary.interval is not None and primary.delta is not None
-    assert primary.interval[0] <= primary.delta <= primary.interval[1]
+    assert 0 < primary.interval[0] <= primary.delta <= primary.interval[1]
+    assert (primary.evidence_better or 0.0) < 3
     printed = str(result).splitlines()[1]
     assert printed.startswith(
-        "fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Now"
+        "fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Over 68 paired cases"
     )
-    assert "enough to decide" not in printed and "is weak" in printed
+    assert "The interval puts v2 between 13 and 43 points better." in printed
+    assert "enough to decide" not in printed and "is weak" not in printed

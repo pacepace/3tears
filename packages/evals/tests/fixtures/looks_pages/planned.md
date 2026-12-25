@@ -81,7 +81,7 @@ The question is decided on the primary readings its design declared (Pass rate) 
 
 These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own luck; none is corrected with another or called better or worse, so a difference among them is one for a later question to ask. Each interval is at 97.5%, read on its own.
 
-No interval drawn, none computed: Fields stripped.
+No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 </details>
 
@@ -114,7 +114,7 @@ The question is decided on the primary readings its design declared (Field accur
 
 95% (adjusted for 4 comparisons) is the level the calls of better and worse are held to together over the 2 looks the design plans; it holds where each look's cases were fixed before its results, and is not shown where a look's cases were sized from an earlier reading, which is not shown to keep it for Field accuracy.
 
-No interval drawn, none computed: Fields stripped.
+No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 </details>
 

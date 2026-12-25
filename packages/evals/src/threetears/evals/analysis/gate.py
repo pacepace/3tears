@@ -5,8 +5,9 @@ verdict is rendered from — never the words. The caller names the outcomes that
 tokens:
 
 - ``regressed``: a contrast shown worse than the control.
-- ``strong-evidence-worse``: a contrast on the reading the advice is read on, not decided, whose advice is to keep the
+- ``strong-evidence-worse``: a contrast on a score the advice is read on, not decided, whose advice is to keep the
   control and whose evidence that the arm is worse is strong over every arm compared (``Verdict.strong_evidence_worse``).
+  A yes/no reading never gives it: its bet leans neither way, so a drop its evidence shows is a verdict of worse.
 - ``not-separated`` and ``untested``: a contrast the evidence could not decide.
 - ``breached``: a guardrail shown worse than the control by more than its margin.
 - ``undecided-guardrail``: a guardrail neither shown held nor breached.
@@ -14,8 +15,8 @@ tokens:
 - ``undecided-bar``: a bar a cell is not shown to clear or miss (``undecided``, ``no_interval``, ``no_data``).
 
 **The default fails on ``regressed``, ``strong-evidence-worse``, ``breached`` and ``undecided-guardrail``**
-(:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. Strong evidence that the arm
-is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
+(:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. On a score, strong evidence that
+the arm is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
 and a build that passed under it would say the opposite. Chance alone gives any of the arms evidence that strong at most
 one time in ten where all are identical to the control, however often it is read: the more arms, the more evidence each
 needs. Advice to keep the control on anything weaker fails nothing: a tie keeps
@@ -32,7 +33,7 @@ verdict gated was decided and none failed. A gate over no verdict at all is ``un
 
 **A drop shown, and shown to be inside the margin the campaign accepts, fails nothing** (owner ruling, 2026-12-24). Such a
 contrast's outcome is the margin's, ``equivalent``, and its words say both: ``v2 worse than v1, within the margin``. A drop
-not shown to be inside it fails.
+not shown to be inside it fails. A quick comparison's question with a margin is read the same way, and its advice too.
 
 **A spent plan is never a pass.** Where an aspect was looked at more often than its design plans (``Verdict.past_plan``)
 nothing on it can be called better or worse, so no regression could show. Each of its verdicts that fails nothing counts as

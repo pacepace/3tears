@@ -1058,7 +1058,9 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, rows
     """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure.
 
     It names what it is the reach of, since every further row a campaign is decided on takes a larger gap, and the
-    stricter test's reach beside it, since a claim against a margin or a floor is that test's."""
+    stricter test's reach beside it, since a claim against a margin or a floor is that test's. That test's
+    level is not shared among the versions, so with several of them its reach can be the smaller, and it is then left out, as
+    it is where the two print alike: a launch sized for the gap named is sized for it too."""
     if effect.delta is None:
         return None
     forms = PageForms.off_page()
@@ -1074,6 +1076,8 @@ def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, rows
     if effect.strict_delta is None:
         return f"{line}. The stricter test a margin or a floor is read by cannot call a gap of any size on so few cases"
     strict = forms.whole_points(100 * effect.strict_delta).digits
+    if effect.strict_delta <= effect.delta or strict == gap:
+        return line
     return (
         f"{line}. The stricter test a margin or a floor is read by would call a gap of about {strict} points about 4 times "
         "in 5"

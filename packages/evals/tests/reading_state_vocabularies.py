@@ -152,6 +152,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "FamilyComparison.advice",
         "analysis/shown.py:HeldBack",
         "Contrast.luck_withheld",
+        "Reading.held_open",
         "analysis/campaign_readings.py:BarState",
         "analysis/campaign_readings.py:ShownReading",
         "analysis/floors.py:FloorOutcome",

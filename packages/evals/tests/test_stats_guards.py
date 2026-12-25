@@ -135,10 +135,11 @@ def test_a_single_read_of_twelve_pass_fail_cases_under_the_null_separates_at_mos
 
 
 def test_each_end_of_the_interval_is_a_one_sided_bound_on_every_sign_sequence() -> None:
-    """A score's interval (the even hedge's confidence sequence at 90%, read on the capital now) over every sequence
-    of up to eight signs, a true difference of zero: its lower end passes zero only on all signs up, from six signs on,
-    and its upper end only on all down; each side's chance at eight signs, 1/256, is at most α, the bound each end
-    states. An interval read at 1 − α, or narrowed, passes zero on more of them."""
+    """The bounded test's interval as cases are added (the even hedge's confidence sequence at 90%) over every sequence
+    of up to eight signs, a true difference of zero: its lower end passes zero only on the sequences whose first six
+    signs are all up, and its upper end only on their mirror, and it stays past whatever follows; each side's chance at
+    eight signs, 4/256, is at most α, the bound each end states. An interval read at 1 − α, or narrowed, passes zero on
+    more of them."""
     lows, highs = [], []
     for j in range(2, 9):
         low = high = 0
@@ -149,15 +150,14 @@ def test_each_end_of_the_interval_is_a_one_sided_bound_on_every_sign_sequence() 
                 value_range=RATE,
                 confidence=1 - 2 * SIGNIFICANCE_ALPHA,
                 mixture=True,
-                current=True,
             )
             assert interval is not None
             low += interval[0] > 0
             high += interval[1] < 0
         lows.append(low)
         highs.append(high)
-    assert lows == highs == [0, 0, 0, 0, 1, 1, 1]
-    assert 1 / 2**8 <= SIGNIFICANCE_ALPHA
+    assert lows == highs == [0, 0, 0, 0, 1, 2, 4]
+    assert 4 / 2**8 <= SIGNIFICANCE_ALPHA
 
 
 # --- pinned outputs --------------------------------------------------------------------------------------------------
@@ -182,33 +182,25 @@ _SAMPLES: dict[str, tuple[list[float], list[float]]] = {
 }
 
 #: Each sample's p staked nine tenths up, evenly and nine tenths down; its e-values up and down; and its intervals at
-#: 90% and 95% on the most the capital reached; and at 90% on the capital now, as a score decided on is drawn.
-_GOLDEN: dict[
-    str,
-    tuple[
-        tuple[float, float, float], tuple[float, float], tuple[float, float], tuple[float, float], tuple[float, float]
-    ],
-] = {
+#: 90% and 95%.
+_GOLDEN: dict[str, tuple[tuple[float, float, float], tuple[float, float], tuple[float, float], tuple[float, float]]] = {
     "k3-12": (
         (0.19644264061949343, 0.3452627954157681, 1.0),
         (5.639094474959404, 0.1535945333989539),
         (-0.12548302178038284, 0.48687962407711893),
         (-0.18503202556166798, 0.5223110526567325),
-        (-0.12548302178038284, 0.48687962407711893),
     ),
     "k1-20-up": (
         (0.015048295765425847, 0.027079284587393396, 0.1350532415903887),
         (73.83373527002061, 0.02345964756920471),
         (0.08922183061949873, 0.7064218416344374),
         (0.04037408474832738, 0.7283258262090384),
-        (0.0847714288160204, 0.7064218416344374),
     ),
     "k1-16-down": (
         (0.23903985871514394, 0.048080926623245666, 0.026728581923085762),
         (0.029686412941786006, 41.56684968694822),
         (-0.7469679876812734, -0.0625234038598137),
         (-0.772888931169291, -0.003200092032784596),
-        (-0.7667127677268581, -0.05869566732144449),
     ),
 }
 
@@ -218,7 +210,7 @@ def test_the_bet_reads_fixed_samples_as_pinned(sample: str) -> None:
     """Each fixed sample's p (staked toward the asked side, evenly, the other way), its e-values and its intervals at 90%
     and 95%, to the digits: any change to the bet's stakes, weights, hedge, cap or interval moves them."""
     a, b = (list(map(float, side)) for side in _SAMPLES[sample])
-    ps, evidence, ninety, ninety_five, now = _GOLDEN[sample]
+    ps, evidence, ninety, ninety_five = _GOLDEN[sample]
     for toward, pinned in zip((DECLARED_DIRECTION_SHARE, 0.5, 1 - DECLARED_DIRECTION_SHARE), ps, strict=True):
         read = bounded_separation_p(a, b, paired=True, value_range=RATE, mixture=True, toward=toward)
         assert read == pytest.approx(pinned, rel=1e-9), toward
@@ -226,35 +218,32 @@ def test_the_bet_reads_fixed_samples_as_pinned(sample: str) -> None:
     for confidence, pinned_interval in ((0.90, ninety), (0.95, ninety_five)):
         interval = bounded_difference_interval(a, b, paired=True, value_range=RATE, confidence=confidence, mixture=True)
         assert interval == pytest.approx(pinned_interval, rel=1e-9, abs=1e-12), confidence
-    current = bounded_difference_interval(
-        a, b, paired=True, value_range=RATE, confidence=0.90, mixture=True, current=True
-    )
-    assert current == pytest.approx(now, rel=1e-9, abs=1e-12)
 
 
-#: Each sample's p under the direction bet, its evidence up and down now, and its intervals for one candidate and three.
+#: Each sample's p under the direction bet, its evidence up and down now, and its intervals for one candidate and three:
+#: wherever this bet does not rule zero out, no narrower than the bounded test's own at that level.
 _DIRECTION_GOLDEN: dict[
     str, tuple[float, tuple[float, float], tuple[float, float], tuple[float, float], int | None]
 ] = {
     "k3-12": (
         0.06947186619105059,
         (6.4238032539174865, 0.04736266003619687),
-        (-0.07289793486870622, 0.4889653047239335),
-        (-0.1543429506227767, 0.5443967726489518),
+        (-0.18503202497959137, 0.5223110504448414),
+        (-0.26852137967944145, 0.5716309770941734),
         None,
     ),
     "k1-20-up": (
         0.012634164931415445,
         (79.15046268815543, 0.008049035773280932),
-        (0.026704901846096616, 0.8334721538016312),
-        (0.003554917527435464, 0.8943961552928158),
+        (0.02894653007388115, 0.8334721513092518),
+        (0.0038701072335243225, 0.8943961523473263),
         15,
     ),
     "k1-16-down": (
         0.024648309590230493,
         (0.010929604326378543, 40.570733515792746),
-        (-0.9238510349773605, -0.014297531604825053),
-        (-0.9752688975671049, 0.005896497728826944),
+        (-0.9238510318100452, -0.003200095146894455),
+        (-0.9752688966691494, 0.076742734760046),
         14,
     ),
 }
@@ -310,13 +299,13 @@ async def test_a_score_the_question_is_decided_on_is_read_staked_toward_the_aske
 @pytest.mark.parametrize("better", [True, False])
 async def test_a_yes_no_reading_the_question_is_decided_on_leans_no_way(better: bool) -> None:
     """The same eight cases as passes and failures: the move the question asks about and the move against it read one p,
-    the direction bet's, and either decides."""
+    one over the direction bet's evidence where it was decided, and either decides."""
     cases = [{"id": f"c{n:03d}", "n": n} for n in range(8)]
     arms = {"v1": _scripted("v1", [not better] * 8), "v2": _scripted("v2", [better] * 8)}
     result = await Eval(cases, arms, [_passed], k=1, name="level", question=QUESTION).run(store=":memory:")
     (family,) = result.report.bundle.multiple_comparisons.families
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
-    assert primary.basis == "direction" and primary.p_adjusted == pytest.approx(0.012634164931415445, rel=1e-9)
+    assert primary.basis == "direction" and primary.p_adjusted == pytest.approx(1 / 20.90315124199366, rel=1e-9)
     assert primary.verdict == ("improved" if better else "regressed") and primary.decided_at_cases == 6
 
 
@@ -331,14 +320,15 @@ def test_the_first_shard_of_each_small_n_claim_counts_as_the_product_did() -> No
     separate continued, and 9 and 3 read once at sixteen cases.
 
     The skewed newcomers' versions differ case by case and are alike only on average, which "better" does not cover (owner
-    ruling, 2026-12-24: more than luck on the cases tested): 25 of 200 separate read once, all of them upward, where the
-    third the arm gains three times in four outweighs the whole it loses the fourth."""
+    ruling, 2026-12-24: more than luck on the cases tested): 28 of 150 separate continued, where the third the arm gains
+    three times in four outweighs the whole it loses the fourth. Of those read once at twelve cases 6 of 200 do: in most of
+    the rest the change over all the cases is one the bet's reads had ruled out, so the cases disagree."""
     once = [
         sum(small_once(null, f"once-{null}-0-{i}")[0].decided for i in range(200))
         for null in ("binary", "onramp", "skewed")
     ]
-    assert once == [4, 1, 25]
-    for null, pinned in (("binary", (3, 3, 2)), ("onramp", (3, 3, 2)), ("skewed", (29, 21, 0))):
+    assert once == [4, 1, 6]
+    for null, pinned in (("binary", (3, 3, 2)), ("onramp", (2, 3, 2)), ("skewed", (28, 22, 0))):
         came = [came_to(small_continued(null, f"continued-{null}-0-{i}")) for i in range(150)]  # type: ignore[arg-type]
         counted = (
             sum(c.separated for c in came),
@@ -360,12 +350,12 @@ def test_the_first_shard_of_each_small_n_claim_counts_as_the_product_did() -> No
 
 
 def test_the_first_shards_of_the_no_question_claims_count_as_the_product_did() -> None:
-    """Continued with no question, the first two shards of fifty separate twice each; re-run whole, the first separates
-    six times; and the drained watcher's horizon, 300 paths of 120 pass/fail pairs and 100 of 420 pairs of three trials,
+    """Continued with no question, the first two shards of fifty separate twice and once; re-run whole, the first separates
+    eight times; and the drained watcher's horizon, 300 paths of 120 pass/fail pairs and 100 of 420 pairs of three trials,
     crosses 12 and 2 times."""
     continued = [sum(rereadable(f"continued-{s}-{i}", continued=True)[-1].decided for i in range(50)) for s in (0, 1)]
-    assert continued == [2, 2]
-    assert sum(rereadable(f"rerun-0-{i}", continued=False)[-1].decided for i in range(50)) == 6
+    assert continued == [2, 1]
+    assert sum(rereadable(f"rerun-0-{i}", continued=False)[-1].decided for i in range(50)) == 8
     assert sum(horizon_crossed(f"horizon-k1-{i}", 1, 120) for i in range(300)) == 12
     assert sum(horizon_crossed(f"horizon-k3-{i}", 3, 420) for i in range(100)) == 2
 

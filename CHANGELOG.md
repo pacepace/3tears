@@ -70,7 +70,44 @@ packages (bumped in lock-step).
   said "no clear difference". A row on which no case came out differently was read, and says "No call".
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
   `stop_when="separated"`.
-- Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.
+- **A quick comparison's yes/no question is decided by a new bet,** on which way each case falls. It leans no way, whatever
+  the question asks, and calls a version at evidence of 20 for each candidate compared, where a question that leaned to
+  "better" needed 22 to say better and 200 to say worse. Read after every case, it calls versions that behave alike apart
+  in 1.7% to 3.7% of comparisons, against the 5% promised. On 20 cases run six times it finds a 24-point drop from 60% in
+  73% of comparisons, where the bet before it found almost none on a question leaning to "better". So a build can now exit
+  4 on a drop that used to read undecided. A score, "no worse than the margin", and an arm whose cases ran too different
+  numbers of trials keep the bet they had. Reading often is safe, but a small difference on cases run once may never be
+  called, however many are added: a 5-point drop from 60% is called in 22% of comparisons by 1,000 cases and in 35% by
+  6,000, a 3-point one in 7% by 6,000.
+- **Its interval is wider, and holds what it says.** It is at 95%, where a question's was at 90%, and holds every gap that no
+  read so far has ruled out, by this bet and by the one before it both. It leaves zero out exactly where the version is
+  called. Read after every case, it misses the true gap in at most 3.6% of comparisons in every setting counted. An
+  interval is drawn where every case moved by the same amount too.
+- **Cases that disagree are called nothing.** Where the change over all the cases is one an earlier read ruled out, the page
+  says that the cases disagree, calls the version neither better nor worse, draws no interval and advises keeping the
+  control. Run it again as a new comparison. While one true gap holds throughout this came up in at most 1.5% of
+  comparisons.
+- **A quick row has one luck and one range.** Its luck is a ceiling over every arm and every read, 1 over its evidence times
+  the candidates, so it is 5% or less exactly where the version is called, and its likely range is its interval. A row not
+  called reads weaker than it did, and "clearly better" is rare on a quick page: a version is called as soon as its luck
+  reaches 5%, and its luck stays what it was then. A comparison whose question is about a score keeps the luck of one
+  read, since its bet leans toward the side asked about.
+- **A gap that lost trials leave open is called nothing and advised no switch,** on campaign and quick rows alike: where they
+  could close it, as before, and now where one version lost clearly more of them than the other. The page says how many
+  each lost. An answer the grader could not read counts as lost, so have a grader return a fail for one and never raise. A
+  version that passes nearly everything and loses most of its few failures can still get past both
+  (`packages/evals/docs/open-problems.md`).
+- **A quick question with a margin is advised by its margin,** unless the version is called better. A drop shown worse and
+  shown inside the margin fails no build there either, and the page says both.
+- **A rerun's size is for the test that will read the rerun,** at the level of the look that will: 1.1 times the paired t
+  test's, two cases more under 20. The line says "N cases in all". A row held for lost trials, or whose cases disagree,
+  gets no size and says what to do. The launch estimate says about how big a gap in the pass rate would be called better or
+  worse 4 times in 5.
+- A quick comparison read while a case is still to run reads every figure of a row over the same cases, up to that one in
+  its order, and says how many wait on it. It could show a change over cases its evidence and interval had not read.
+- `strong-evidence-worse` is raised on a quick question only where the bet before still reads it, a score or an arm with too
+  different numbers of trials: the verdict itself now catches such a drop on a yes/no one.
+- Fixed: on a yes/no reading where lower is better, trials nobody read were counted at the wrong end.
 
 **Regenerate.** Analyses stored before this build, and reports frozen before it, were called by another rule. They are
 refused by name and must be generated and frozen again (evidence bundle shape 67, campaign bundle shape 5, report input

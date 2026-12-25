@@ -261,9 +261,9 @@ the render's):
 
 v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: switch to v2. At worst it is 2 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or 41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
-“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance.
+“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance. On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read.
 
 **Scoreboard**
 
@@ -307,7 +307,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
   first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending` on the question's own
   reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the interval
-  allows it to be (`The interval allows v2 to be as much as 2 points worse or 41 better.`, its level the table's header),
+  allows it to be (`The interval allows v2 to be as much as 4 points worse or 38 better.`, its level the table's header),
   how strong the evidence is (`The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`) and what
   the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
   rate's trials "passed"); a
@@ -857,9 +857,11 @@ other arm's share of the same cause under the same rig. Read it before any compa
 threshold the arms are not compared over the same trials, and the lost ones were lost for a reason that may differ
 by arm (a challenger whose long answers run its judge out of room, say). It is a flag, not a test.
 
-**Lost trials are bounded in a floor and a campaign reading only.** There each lost trial is given its best and its
-worst outcome, and a reading that depends on which is `undecided`. A bar on a measure and an aspect page's contrasts
-read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
+**Lost trials are bounded in a floor, and hold back any call they leave open.** In a floor each lost trial is given its
+best and its worst outcome, and a reading that depends on which is `undecided`. A campaign's rows, a choice's pairs and a
+quick comparison's yes/no reading are called nothing, and advise no switch, where the lost trials could close the gap or
+where one arm lost clearly more of them than the other (a two-sided binomial on the two counts at 5% or less): the row
+says how many each arm lost. A bar on a measure and any other contrast read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
 paragraph. A cell a budget stop never started has no result, so it is not a lost trial anywhere: not in `exclusions`,
 not in this flag, not in a bound.
 

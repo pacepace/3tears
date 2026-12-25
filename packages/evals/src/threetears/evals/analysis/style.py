@@ -631,6 +631,26 @@ def quick_waits_on_said(
     return f"{counted} went unread on {'some check' if whole_pass else 'it'}, enough to change this"
 
 
+def lost_trials_said(control: str, arm: str, *, lost: tuple[tuple[int, int], tuple[int, int]], uneven: bool) -> str:
+    """Why nothing is called of a gap the trials the setup lost leave open
+    (:func:`~threetears.evals.analysis.shown.lost_trials`): which side lost how many, what that leaves open, and that an
+    answer nobody could read is one of them, since a version whose own answers its grader cannot read is the one to look at.
+
+    :param control: What the sentence calls the control, or the first arm.
+    :param arm: What it calls the arm.
+    :param lost: The control's trials that were not graded and those it ran, and the arm's; at least one was not.
+    :param uneven: Whether one side lost clearly more than the other; else those could close the gap.
+    :return: The clause, with no closing stop.
+    """
+    sides = sorted(((arm, *lost[1]), (control, *lost[0])), key=lambda side: -side[1])
+    (most, count, ran), (other, fewer, of) = sides
+    counted = f"{count} of {most}'s {ran} trials {'was' if count + fewer == 1 else 'were'} not graded"
+    if fewer or uneven:
+        counted += f" and {fewer or 'none'} of {other}'s{'' if of == ran else f' {of}'}"
+    leaves = "too uneven a loss to compare the two" if uneven else "enough to close this gap"
+    return f"{counted}, {leaves}; an answer its grader could not read counts as not graded"
+
+
 def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
     """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
 
@@ -710,17 +730,6 @@ def evidence_grade(evidence: float, *, candidates: int = 1) -> str:
         if evidence >= moderate
         else _EVIDENCE_GRADES[0]
     )
-
-
-def no_interval_said(moved: bool) -> str:
-    """What a surface says where an interval would stand on a change every case made alike: there is no spread to read one
-    off, and the change itself is the whole of what the cases say.
-
-    :param moved: Whether they moved at all.
-    :return: The sentence.
-    """
-    opening = "Every case moved by the same amount" if moved else "No case moved"
-    return f"{opening}, so no interval is drawn on the change."
 
 
 #: How the undecided reading opens in each of its forms (:func:`left_undecided`, :func:`all_left_undecided`): the
@@ -825,7 +834,7 @@ GLOSSARY: dict[str, str] = {
         "How often two identical versions would differ this much: the smaller it is, the less a change could be chance."
     ),
     "likely range": (
-        "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."
+        "How big the change could be by the same reading luck takes; one that holds zero could be no change at all."
     ),
     "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (
@@ -1127,7 +1136,7 @@ __all__ = [
     "as_sentence",
     "as_clause",
     "evidence_grade",
-    "no_interval_said",
+    "lost_trials_said",
     "check_definition",
     "check_held",
     "check_names",

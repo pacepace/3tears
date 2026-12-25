@@ -74,7 +74,7 @@ from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report_input import BarRead, Contrast, ReportInput
+from threetears.evals.analysis.report_input import BarRead, CaveatEntry, Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.kernel.campaign import EvalCampaign
@@ -974,6 +974,26 @@ def test_a_reading_only_unread_trials_hold_open_is_sized_by_no_count_of_cases(
             assert plan_of(held, caveat) == Plan(unsized="not_read", arms=(BRISK, STEADY))
     whole = _read_at(0, rates, margin)
     assert whole.aspects[0].readings[0].open_on_unread == [] and resolve(path, whole).value
+
+
+def test_a_reading_held_for_the_trials_not_graded_is_sized_by_no_count_of_cases() -> None:
+    """``brisk`` files on far more of the trials that were graded, and the setup lost a third of its own and none of
+    ``steady``'s. New cases would lose as many, so no number of them settles it: the size is refused, saying what to mend."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        ran = read_alike(60, short=BRISK, share=0, seed=7, rates=(0.4, 0.95))(run, candidate=candidate)
+        gone = {"infra_error": "the service was unreachable"}
+        return [one.model_copy(update=gone) if candidate and at % 3 == 0 else one for at, one in enumerate(ran)]
+
+    asked = asked_campaign((FILED, CITED), asked=True, trials=trials)
+    held = report_input(campaign_of(asked)[1], counted=True)
+    (reading,) = held.aspects[0].readings
+    assert reading.reading == "unclear" and reading.held_open == "lost" and reading.open_on_unread == []
+    assert "too uneven a loss to compare the two" in (reading.why or "")
+    with pytest.raises(UnstatedFigure, match="Fix why they were lost, then run it again"):
+        resolve(f"settle.passed.b.{BRISK}.{STEADY}.cases_needed_80", held)
+    unsettled = CaveatEntry(id="unsettled:b", kind="unsettled", reach="report", arms=[BRISK], readings=["b/passed"])
+    assert plan_of(held, unsettled) == Plan(unsized="not_graded", arms=(BRISK, STEADY))
 
 
 def test_a_row_and_a_check_that_part_on_the_trials_not_read_each_say_why() -> None:

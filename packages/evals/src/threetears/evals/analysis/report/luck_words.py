@@ -2,7 +2,8 @@
 
 The figure is how often two versions that behave alike would differ by at least what was observed: on a comparison the
 campaign is decided on, somewhere among all of them (:mod:`~threetears.evals.analysis.shown`), which is what calls it; on
-any other, its own (:func:`~threetears.evals.analysis.luck.luck_p`). It is said as that and nothing more: "luck alone would
+a quick comparison's, at most, over every read it may have (:data:`QUICK_LUCK`), which calls it too; on any other, its own
+(:func:`~threetears.evals.analysis.luck.luck_p`). It is said as that and nothing more: "luck alone would
 do this 6% of the time", never "a 6% chance this is a coincidence", which is a different claim the figure does not measure.
 Every page, table, chart note and figure-key filter reads its words here, so one luck never reads as two bands.
 
@@ -44,6 +45,7 @@ __all__ = [
     "LUCK_ALONE",
     "LUCK_AMONG",
     "NOT_SHOWN",
+    "QUICK_LUCK",
     "SHOWN_WORSE_WITHIN",
     "STRICT_AND_LUCK",
     "UNDECIDED",
@@ -137,7 +139,8 @@ LUCK_WITHHELD_BY: Final[dict[str, str]] = {
     "repeats": LUCK_WITHHELD,
     "unfinished": "not given: a run has not finished",
     "late": "not given: named after the first result",
-    "lost": "not given: the trials lost could close it",
+    "lost": "not given: the trials not graded leave it open",
+    "disagree": "not given: the cases disagree",
     "spent": "not given: read past the last look planned",
     "alone": "not given: read without the campaign's other aspects",
 }
@@ -180,6 +183,13 @@ _BANDS: Final = (
 #: lead-in saying that it explains something (owner, 2026-12-24). This is a quick comparison's, whose luck is its own;
 #: :func:`how_to_read_luck` is a campaign's.
 HOW_TO_READ_LUCK: Final = f"“Luck” is how often two identical versions would differ at least this much: {_BANDS}"
+
+
+#: What a quick comparison's figure is besides, right after that line: its bet may be read whenever the reader likes, so it
+#: holds over every read together. A reading no bet can take (one that declares no range) keeps a figure of one read.
+QUICK_LUCK: Final = (
+    "On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read."
+)
 
 
 def how_to_read_luck(over: int | None, *, leads: bool = False) -> str:

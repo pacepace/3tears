@@ -258,3 +258,37 @@ def test_a_quick_comparison_finds_a_drop_of_24_points(repeats: int, cases: int, 
     campaigns = 600
     found = sum(_decided_quick(rng, 0.6, 0.24, 1, repeats=repeats, cases=cases) == [False] for _ in range(campaigns))
     assert found / campaigns >= at_least
+
+
+@pytest.mark.parametrize(
+    ("rate", "arm", "repeats"),
+    [
+        (0.60, 0.36, 1),
+        (0.60, 0.36, 6),
+        # A version that passes nearly everything can only fall, so its cases do not shift alike: an interval that took
+        # them to understated a drop from here in up to one comparison in five.
+        (0.95, 0.85, 1),
+        (0.95, 0.90, 1),
+        (1.00, 0.90, 1),
+        (1.00, 0.50, 1),
+        (0.99, 0.02, 3),
+    ],
+)
+def test_a_quick_interval_read_after_every_case_holds_the_true_gap_in_nineteen_comparisons_of_twenty(
+    rate: float, arm: float, repeats: int
+) -> None:
+    """The interval is what every read so far allows, so one of sixty cases misses where any read up to it did. Where one
+    difference holds throughout, the change over all the cases is hardly ever outside it: only there would the page say
+    that the cases disagree."""
+    rng = random.Random(f"quick interval, {rate} to {arm}, {repeats} repeats")
+    comparisons, cases = 300, 60
+    missed = parted = 0
+    for _ in range(comparisons):
+        bet = direction_bet(
+            *([sum(rng.random() < at for _ in range(repeats)) / repeats for _ in range(cases)] for at in (rate, arm))
+        )
+        interval, change = bet.interval(1 / SIGNIFICANCE_ALPHA), sum(bet.lows) / cases
+        missed += interval is None or not interval[0] <= arm - rate <= interval[1]
+        parted += interval is None or not interval[0] <= change <= interval[1]
+    assert missed / comparisons <= SIGNIFICANCE_ALPHA
+    assert parted / comparisons <= 0.03

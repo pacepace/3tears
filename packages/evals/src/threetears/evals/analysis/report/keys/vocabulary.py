@@ -315,7 +315,7 @@ def plan_unshown(
 
     A quick comparison's yes/no readings hold their level however often they are read (``direction``,
     :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
-    one, and only the others' tests are asked after where some are.
+    one, or where no reading was tested at all, and only the others' tests are asked after where some are.
 
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
@@ -325,7 +325,7 @@ def plan_unshown(
     """
     read_by = None if tests is None else set(tests)
     owing: set[SeparationTest] | None = None if read_by is None else {test for test in read_by if test != "direction"}
-    if read_by and not owing:
+    if owing is not None and not owing:
         return None
     counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
     if looks is not None and counted and (unkept := unkept_plan(looks, owing)) is not None:

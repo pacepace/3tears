@@ -101,8 +101,11 @@ the spread of one case's change and today's gap, times :data:`_SIGN_FLIP_LOSS`, 
 tries. **Not a normal test's size**: the sign-flip reads the gap against how far the cases stray from zero, the gap
 itself among it, as a t test does, so where a large gap takes few cases a normal size falls far short. Over 90
 simulated designs (gaps of 10 to 50 points, one to six tries, levels from 5% to 5% over sixty) today's gap was called
-in 74% to 93% of runs of the size where it is twenty cases or more, and in 62% to 86% where it is fewer; 1.1 times the
-normal size gave 15% to 86%. No size is under the fewest cases at which every one falling the same way would be called.
+in 74% to 93% of runs of the size where it is twenty cases or more; 1.1 times the normal size gave 15% to 86%. Under
+twenty cases that size falls short as often as not (68% on average, and as low as 12%, over 60 designs with gaps of 20 to
+85 points), so a four-in-five size there is two cases more, up to twenty: over 221 such designs it was called in 52% to
+100% of runs, 89% on average, and in under 70% on 13 of them, each a gap of 60 points or more read once a case.
+No size is under the fewest cases at which every one falling the same way would be called.
 :func:`shown_gap` reads it the other way: the smallest gap a run of a given size is called on that often.
 
 **The cases the strict test needs** (:func:`_bounded_cases_to_separate`). A claim against a margin or a floor is judged by
@@ -218,6 +221,10 @@ _OVERSHOOT = 0.5826
 #: How many times a paired t test's cases the sign-flip needs to call the same gap as often, on shares of one to six
 #: tries: they move in steps, so its luck lands on or under a level less often than a t test's.
 _SIGN_FLIP_LOSS = 1.1
+
+#: Under how many cases a four-in-five size of better or worse is given more, and how many more: over so few the sign-flip's
+#: luck moves in steps too wide to land near a level, and a t test's size takes a case's spread for better known than it is.
+_FEW_CASES, _FEW_MORE = 20, 2
 
 #: The runs of cases an unpaired arm's stakes are followed in, each at its middle case's stake: stakes settle as the
 #: variance is learned, so a size in the thousands is read as fast as one in the dozens.
@@ -863,7 +870,8 @@ def _sign_flip_cases_to_call(per_case: float, change: float, alpha: float, power
     cases = max(math.ceil(normal), 2)
     while paired_t_power(cases, gap, per_case, alpha=alpha) < power:
         cases += 1
-    return max(math.ceil(_SIGN_FLIP_LOSS * cases - 1e-9), fewest)
+    size = max(math.ceil(_SIGN_FLIP_LOSS * cases - 1e-9), fewest)
+    return size if size >= _FEW_CASES or power <= 0.5 else min(size + _FEW_MORE, _FEW_CASES)
 
 
 def shown_gap(per_case: float, cases: int, level: float, *, power: float) -> float | None:
@@ -880,8 +888,9 @@ def shown_gap(per_case: float, cases: int, level: float, *, power: float) -> flo
     if per_case <= 0 or not math.isfinite(per_case):
         raise NoSpread("one case's spread is not a number to plan from")
     alpha = 1.0 - level
-    pairs = int(cases / _SIGN_FLIP_LOSS + 1e-9)
-    if pairs < 2 or cases < _fewest_flips(alpha):
+    sized = cases if cases >= _FEW_CASES or power <= 0.5 else cases - _FEW_MORE
+    pairs = int(sized / _SIGN_FLIP_LOSS + 1e-9)
+    if pairs < 2 or sized < _fewest_flips(alpha):
         return None
     gap = paired_detectable_difference(pairs, per_case, alpha=alpha, power=power)
     return gap if gap <= _CHANGE_RANGE[1] else None

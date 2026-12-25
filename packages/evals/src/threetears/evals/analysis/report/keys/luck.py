@@ -94,6 +94,8 @@ class ChangeLuck:
     :ivar apart: How many did.
     :ivar level: Whether the two read the same.
     :ivar range_level: The level ``range`` is read at, as a share.
+    :ivar at_most: Whether its luck is a ceiling over every read it may have, and its range the interval it is called on: a
+        quick comparison's, read by a bet.
     """
 
     luck: float
@@ -112,6 +114,7 @@ class ChangeLuck:
     apart: int | None = None
     level: bool = False
     range_level: float = 1.0 - LUCK_EDGE
+    at_most: bool = False
 
     @property
     def opposed(self) -> bool:
@@ -315,17 +318,20 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         apart=contrast.apart_on,
         level=change == 0,
         range_level=_range_level(
-            contrast.luck_over, contrast.lead, level_share(contrast.own_level) or level_share(contrast.level)
+            contrast.luck_over is not None or contrast.luck_at_most,
+            contrast.lead,
+            level_share(contrast.own_level) or level_share(contrast.level),
         ),
+        at_most=contrast.luck_at_most,
     )
 
 
-def _range_level(over: int | None, lead: bool, own: float | None) -> float:
-    """The level a change's range is read at: its call's where the campaign is decided on it (``over``), 95% on a lead, and
-    the one a quick comparison's words turn at elsewhere."""
+def _range_level(called: bool, lead: bool, own: float | None) -> float:
+    """The level a change's range is read at: its interval's where it is the one it is ``called`` on, 95% on a lead, and
+    elsewhere the one the words turn at."""
     if lead:
         return 1.0 - SIGNIFICANCE_ALPHA
-    return own if over is not None and own is not None else 1.0 - LUCK_EDGE
+    return own if called and own is not None else 1.0 - LUCK_EDGE
 
 
 def _family_level(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
@@ -388,10 +394,11 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         apart=held.get("apart_on"),
         level=comparison.delta == 0,
         range_level=_range_level(
-            held.get("luck_over"),
+            held.get("luck_over") is not None or held.get("luck_at_most", False),
             held.get("lead", False),
             comparison.interval_level or _family_level(bundle, comparison),
         ),
+        at_most=held.get("luck_at_most", False),
     )
 
 
@@ -424,13 +431,13 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     It is the figure the campaign calls the rate by, where the aspect is decided on it, off the comparison that carries it:
     the pass rate's own, or, where an eval is graded on one check, that check's, which is the rate case for case. Where the
     aspect is decided on something else the rate is a lead, and holds its own, read off the values the row's reading is
-    computed from (``floor_contrasts``).
+    computed from (``floor_contrasts``). A quick comparison's is its row's, where a bet reads it.
 
     :param bundle: The aspect's evidence.
     :param control: The control's variant key.
     :param arm: The arm's.
     :return: The luck; None where the arms were not paired, the figure is withheld, or two rigs each hold their own; and
-        where a run of either has trials to come or the arm came late, when nothing is claimed of the change.
+        where a run of either has trials to come, the arm came late, or a quick comparison's row can claim nothing.
     """
     versions = bundle.versions_counted
     if versions is not None and (any(versions.waits_on(control, arm)) or arm in versions.late):
@@ -445,6 +452,19 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     if called:
         found = comparison_change(bundle, called[0]) if len(called) == 1 else None
         return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
+    if decided is None:
+        carried = [
+            one
+            for family in bundle.multiple_comparisons.families
+            for one in family.comparisons
+            if (one.reading == "trial" or one.whole_pass)
+            and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
+            and (one.bet_luck is not None or one.held_back is not None)
+        ]
+        if carried:
+            # A quick comparison's own row, where its bet reads it: its figure, or none where it can claim nothing.
+            found = comparison_change(bundle, carried[0])
+            return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
     held = [
         one
         for one in bundle.floor_contrasts

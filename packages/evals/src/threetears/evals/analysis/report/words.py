@@ -260,9 +260,9 @@ _STANDING_WORDS = worded(
 #: points ahead of v1.`` Filled by :func:`standing_words`'s caller through :func:`estimate_sentence`.
 _ESTIMATE_WORDS = worded(
     {
-        "ahead": "{now}ver {cases} paired cases, {arm} is {size} ahead of {control}.",
-        "behind": "{now}ver {cases} paired cases, {arm} is {size} behind {control}.",
-        "level": "{now}ver {cases} paired cases, {arm} and {control} are level.",
+        "ahead": "Over {cases} paired cases, {arm} is {size} ahead of {control}.",
+        "behind": "Over {cases} paired cases, {arm} is {size} behind {control}.",
+        "level": "Over {cases} paired cases, {arm} and {control} are level.",
     },
     _StandingSide,
     "an estimate",
@@ -413,29 +413,28 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
 
 
 def advice_lost_words(arm: str) -> str:
-    """The advice line's one caveat where the arm leads by a gap the trials the test setup lost could close: whichever
-    way it advises, that is what could change it.
+    """The advice line's one caveat where the arm leads and the trials the test setup lost leave its lead open
+    (:func:`~threetears.evals.analysis.shown.lost_trials`): whichever way it advises, that is what could change it.
 
     :param arm: The arm, as the page names it.
     :return: The sentence, with its closing stop.
     """
-    return f"{arm} is ahead, but the trials the setup lost could close that gap."
+    return f"{arm} is ahead, but the trials that were not graded leave that open."
 
 
-def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | None) -> str:
-    """The advice line's one caveat where a standing decision holds it against where the arm stands now: the decision,
-    and when it was made. ``It was proven better than v1, decided at 6 cases.`` (advising switch while behind) or ``v2
-    was proven worse than v1, decided at 6 cases.`` (advising keep while ahead).
+def advice_fallen_words(bar: str, cases: int) -> str:
+    """The advice line's one caveat where a switch stands on evidence that has fallen since: ``Its evidence reached the 3 a
+    switch needs at 4 cases, and has fallen since.``
 
-    :param arm: The arm, as the page names it.
-    :param control: The control, as the page names it.
-    :param better: Whether the decision is better (advising switch), else worse (advising keep).
-    :param cases: The paired cases it was decided at, where recorded.
+    :param bar: The bar the advice switches at, in the page's form.
+    :param cases: The paired cases at which it was reached.
     :return: The sentence, with its closing stop.
     """
-    subject = "It" if better else arm
-    when = f", decided at {cases} cases" if cases is not None else ""
-    return f"{subject} was proven {'better' if better else 'worse'} than {control}{when}."
+    return f"Its evidence reached the {bar} a switch needs at {cases} cases, and has fallen since."
+
+
+#: The advice line's one caveat where the earlier cases and the later ones show different changes, so the control is kept.
+ADVICE_CASES_DISAGREE = "The cases disagree, so no one change holds over them all."
 
 
 #: What an engine comparison's first line says where a quick one's advises: what to read, which is the proof under it.
@@ -489,19 +488,17 @@ def cases_to_decide_sentence(
     return f"Planning estimate for {arm} against {control}{which}: if new cases come out like these, {'; '.join(said)}."
 
 
-def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str, now: bool = False) -> str:
-    """The estimate's sentence: ``Over 8 paired cases, v2 is 29 points ahead of v1.``; after a decision made earlier,
-    where it stands now: ``Now, over 40 paired cases, v2 is 15 points ahead of v1.``
+def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str) -> str:
+    """The estimate's sentence: ``Over 8 paired cases, v2 is 29 points ahead of v1.``
 
     :param side: Where the arm stands (:func:`standing_side`).
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param cases: The paired cases the bet read.
     :param size: The change's size in the page's form, its unit with it (``29 points``).
-    :param now: Whether a decision made at an earlier count heads it, so this is where the arm stands now.
     :return: The sentence, with its closing stop.
     """
-    return _ESTIMATE_WORDS[side].format(arm=arm, control=control, cases=cases, size=size, now="Now, o" if now else "O")
+    return _ESTIMATE_WORDS[side].format(arm=arm, control=control, cases=cases, size=size)
 
 
 def evidence_sentence(
@@ -525,8 +522,7 @@ def evidence_sentence(
 
 
 def decided_words(cases: int, figure: str) -> str:
-    """When a decision was made, said after it: ``, decided at 24 cases when the evidence reached 22``. A decision
-    stands once made; the figures after it say where the arm stands now.
+    """When a decision was made, said after it: ``, decided at 24 cases when the evidence reached 22``.
 
     :param cases: The paired cases it was decided at.
     :param figure: The evidence it had reached then, in the page's form.
@@ -1142,7 +1138,8 @@ __all__ = [
     "BAR_UNCALLED_WORDS",
     "DECIDE_BY_PROOF_SENTENCE",
     "disclosure_at_each_look",
-    "advice_decided_words",
+    "ADVICE_CASES_DISAGREE",
+    "advice_fallen_words",
     "advice_held_words",
     "advice_lost_words",
     "advice_words",
