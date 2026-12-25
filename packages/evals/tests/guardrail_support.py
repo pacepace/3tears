@@ -58,7 +58,7 @@ def two_arm_bundle(
     scale: RubricScale = "pass_fail",
     question: str = QUALITY_QUESTION,
     merit_axes: Sequence[MeritAxis] = QUALITY_AXES,
-    control: bool = True,
+    control: bool | str = True,
     failed: Collection[int] = (),
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
@@ -76,8 +76,9 @@ def two_arm_bundle(
     :ptype question: str
     :param merit_axes: The axes the question names; empty for an unscoped one. Read only with a question.
     :ptype merit_axes: Sequence[MeritAxis]
-    :param control: Whether the control arm is declared the control.
-    :ptype control: bool
+    :param control: Whether the control arm is declared the control; a model's name declares that one's arm, whether or not
+        it has results here.
+    :ptype control: bool | str
     :param failed: The cases the contrast's model failed on, which hold no score whatever ``dimensions`` say.
     :ptype failed: Collection[int]
     :param host_measures: Each arm's per-case host measures, control first, when the test reads a measure.
@@ -134,7 +135,10 @@ def two_arm_bundle(
         question=question,
         asked_at=min(run.created_at for run in runs) if question else None,
         control=CampaignArm(
-            identity_version=IDENTITY_VERSION, label="control", role="control", variant_key=fixture_variant_key(CONTROL)
+            identity_version=IDENTITY_VERSION,
+            label="control",
+            role="control",
+            variant_key=fixture_variant_key(control if isinstance(control, str) else CONTROL),
         )
         if control
         else None,

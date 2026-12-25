@@ -212,8 +212,12 @@ _LEADS = (
     "luck; none is corrected with another or called better or worse, so a difference among them is one for a later "
     "question to ask."
 )
-_NO_CONTROL = "No version is named the control, so nothing is compared with one here."
-_NO_CONTROL_READ = "The version named the control has no results here, so nothing is compared with it."
+#: Why there is no control to compare with, and what then goes undone (:func:`_no_control`): none is named, or the one named
+#: has nothing to read here.
+_NO_CONTROL = "No version is named the control, so {undone}."
+_NO_CONTROL_READ = "The version named the control has no results here, so {undone}."
+#: What goes unchecked of a guardrail then.
+_NO_GUARDRAIL = "no guardrail was checked, which is not the same as held"
 #: Where a campaign that names no control compares its versions.
 _READ_IN_PAIRS = "The versions are compared with each other in the scorecard, under By aspect, pair by pair."
 
@@ -227,8 +231,18 @@ def _no_control(realized: RealizedDesign, *, paired: bool) -> str:
     :return: The sentences, which say where several versions are compared all the same.
     """
     if realized.control_excluded is not None:
-        return _NO_CONTROL_READ
-    return f"{_NO_CONTROL} {_READ_IN_PAIRS}" if paired else _NO_CONTROL
+        return _NO_CONTROL_READ.format(undone="nothing is compared with it")
+    said = _NO_CONTROL.format(undone="nothing is compared with one here")
+    return f"{said} {_READ_IN_PAIRS}" if paired else said
+
+
+def _no_guardrail(realized: RealizedDesign) -> str:
+    """Why no guardrail was checked on an aspect that has one and found no control.
+
+    :param realized: The derived design, which found none.
+    :return: The sentence.
+    """
+    return (_NO_CONTROL if realized.control_excluded is None else _NO_CONTROL_READ).format(undone=_NO_GUARDRAIL)
 
 
 #: Each reading's figure per case: its value, or how many observations that value is the mean of.
@@ -3538,7 +3552,7 @@ def multiple_comparisons(
             _guardrails_of(
                 guardrail_readings,
                 [],
-                withheld=_NO_CONTROL_TO_HOLD_AGAINST if guardrail_readings else None,
+                withheld=_no_guardrail(realized) if guardrail_readings else None,
             ),
             _choice_contrasts(results_by_cell, standard=standard, rigs=rigs or {}),
             None
@@ -4813,13 +4827,6 @@ def _first_result(change: MembershipChange) -> datetime | None:
     if change.change != "left" or change.first_result_at is None:
         return None
     return ordered(change.first_result_at)
-
-
-#: Why no guardrail was checked, where some reading is one.
-_NO_CONTROL_TO_HOLD_AGAINST = (
-    "No control resolved, so there is no arm to hold another against and no guardrail was checked: every guardrail "
-    "here is unchecked, which is not the same as held."
-)
 
 
 class _Guardrail(NamedTuple):

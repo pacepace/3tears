@@ -50,7 +50,7 @@ from packages.evals.tests.ops_support import CALLER, OpsFixture, ops_fixture
 #: A time after any this process stamps, for results scored once a campaign is declared.
 _LATER = "2999-01-01T00:00:00+00:00"
 #: What a page says of criteria set after their results.
-_SAID_LATE = "set after the results there existed"
+_SAID_LATE = "not fixed in advance"
 _BEHAVIOR = "extract_invoice_fields"
 _NARROW, _WIDE = str(TOYHOST_NARROW), str(TOYHOST_WIDE)
 _ARMS = [

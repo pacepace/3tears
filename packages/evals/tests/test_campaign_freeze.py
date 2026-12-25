@@ -364,8 +364,8 @@ def test_a_guardrail_s_margin_is_timed_whatever_is_asked_and_said_once() -> None
     )
     # The page says it once, in the one caveat line on when its criteria were set, and Design & provenance dates it.
     assert timing_caveats([page]) == [
-        f"The aspect, bar and guardrail margin on {bundle.aspect} were set after the results there existed, so they were not "
-        "fixed in advance."
+        f"The aspect {bundle.aspect}, its bar and its guardrail margin were chosen after its results existed, so they were "
+        "not fixed in advance."
     ]
     # Its criteria table dates the margin; the test setup table beside it (cost as routed, always) never says it.
     tables = {

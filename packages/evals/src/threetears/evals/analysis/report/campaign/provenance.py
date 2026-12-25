@@ -250,21 +250,7 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
     named = names if names is not None else AspectNames.of(bundles)
     lines: list[tuple[_Kind, str]] = []
     if late := [bundle for bundle in bundles if bundle.reading_scope.late_criteria]:
-        on = where([named(bundle.aspect) for bundle in late], total)
-        unrecorded = any(
-            criterion.set_at is None for bundle in late for criterion in bundle.reading_scope.late_criteria
-        )
-        held = {criterion.criterion for bundle in late for criterion in bundle.reading_scope.late_criteria}
-        # In the order a design declares them: the aspect, the control, the margin, then its bars, guardrails, floors.
-        kinds = [kind for kind in _LATE_NOUNS if kind in held]
-        # Past three kinds the line says criteria, and the table one step down names each.
-        what = f"The {listed([_LATE_NOUNS[kind] for kind in kinds])}" if len(kinds) <= 3 else "Criteria"
-        several = len(kinds) > 1 or any(
-            sum(criterion.criterion == kinds[0] for criterion in bundle.reading_scope.late_criteria) > 1
-            for bundle in late
-        )
-        line = _LATE_LINE[unrecorded]["other" if several else "one"]
-        lines.append(("late", line.format(what=what, where=on)))
+        lines.append(("late", _late_line(late, [named(bundle.aspect) for bundle in late], total)))
     if untimed := [bundle for bundle in bundles if bundle.reading_scope.untimed_results]:
         count = sum(bundle.reading_scope.untimed_results for bundle in untimed)
         on = where([named(bundle.aspect) for bundle in untimed], total)
@@ -285,6 +271,34 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
     if short:
         lines.append(("pass", _PASS_LINE.format(where=where(short, total))))
     return lines
+
+
+def _late_line(late: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
+    """The first screen's one line on the criteria set after the results, naming what was: an aspect as what was chosen, by
+    its name, with its own criteria beside it, and with no aspect among them each criterion by the aspects it is on."""
+    criteria = [criterion for bundle in late for criterion in bundle.reading_scope.late_criteria]
+    held = {criterion.criterion for criterion in criteria}
+    # In the order a design declares them: the aspect, the control, the margin, then its bars, guardrails, floors.
+    kinds = [kind for kind in _LATE_NOUNS if kind in held]
+    nouns = [_LATE_NOUNS[kind] for kind in kinds]
+    unrecorded = any(criterion.set_at is None for criterion in criteria)
+    # Past three kinds the line says criteria, and the table one step down names each. So it does where some of the aspects
+    # were themselves chosen late and others hold another criterion that was: no one sentence is true of both.
+    chosen_late = [any(one.criterion == "aspect" for one in bundle.reading_scope.late_criteria) for bundle in late]
+    named = len(kinds) <= 3 and (all(chosen_late) or not any(chosen_late))
+    if named and any(chosen_late):
+        some = 1 < len(names) < total
+        whose = "their" if some else "its"
+        which = f"The aspect {names[0]}" if len(names) == 1 else where(names, total) if some else "Each aspect"
+        what = listed([which, *(f"{whose} {noun}" for noun in nouns[1:])])
+        return _LATE_ASPECT_LINE[unrecorded]["other" if some or len(kinds) > 1 else "one"].format(
+            what=what, whose=whose
+        )
+    several = len(kinds) > 1 or any(
+        sum(criterion.criterion == kinds[0] for criterion in bundle.reading_scope.late_criteria) > 1 for bundle in late
+    )
+    what = f"The {listed(nouns)}" if named else "Criteria"
+    return _LATE_LINE[unrecorded]["other" if several else "one"].format(what=what, where=where(names, total))
 
 
 def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
@@ -340,6 +354,20 @@ _LATE_LINE = {
         "fixed in advance.",
         "other": "{what} on {where} were set after its results existed or have no recorded time, so they are not "
         "shown fixed in advance.",
+    },
+}
+#: The same line where an aspect is among them. What is recorded of an aspect is when it was put to the campaign's question,
+#: so it is said to be chosen, never set on itself.
+_LATE_ASPECT_LINE = {
+    False: {
+        "one": "{what} was chosen after {whose} results existed, so it was not fixed in advance.",
+        "other": "{what} were chosen after {whose} results existed, so they were not fixed in advance.",
+    },
+    True: {
+        "one": "{what} was chosen after {whose} results existed or has no recorded time, so it is not shown fixed in "
+        "advance.",
+        "other": "{what} were chosen after {whose} results existed or have no recorded time, so they are not shown "
+        "fixed in advance.",
     },
 }
 #: The line for results with no time that can be ordered, by count form.

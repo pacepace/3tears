@@ -156,10 +156,22 @@ class TestEachGuardrailIsDecidedAgainstTheControl:
         standing = bundle.guardrails.of_arm(check.contrast.variant_key)
         assert standing.undecided == [BOUNDARY] and standing.held == []
 
-    def test_with_no_control_no_guardrail_is_checked_and_that_is_not_held(self) -> None:
-        bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST), control=False)
+    @pytest.mark.parametrize(
+        ("control", "said"),
+        [
+            (False, "No version is named the control, so no guardrail was checked, which is not the same as held."),
+            (
+                "gone",
+                "The version named the control has no results here, so no guardrail was checked, which is not the same as "
+                "held.",
+            ),
+        ],
+        ids=["none named", "no results"],
+    )
+    def test_with_no_control_no_guardrail_is_checked_and_that_is_not_held(self, control: bool | str, said: str) -> None:
+        bundle = two_arm_bundle(_scored(CAPABILITY_GAIN, GUARDRAIL_LOST), control=control)
         assert bundle.guardrails.checks == []
-        assert bundle.guardrails.withheld is not None and "not the same as held" in bundle.guardrails.withheld
+        assert bundle.guardrails.withheld == said
 
 
 # --- a measure may be a guardrail too ------------------------------------------------------------------------

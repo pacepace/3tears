@@ -1298,7 +1298,15 @@ A review drew the pages again and found 21 faults, and the guides' writer four m
 
 Goldens: those of `hot_path_oracle/`, and the held-out writer cases that hold a reworded sentence. The five pages and their evidence were drawn before and after and compared line by line: words moved, and no figure.
 
-**Left.** A campaign that asks no question does not use the number of looks its design plans, so it pays for looks it may never take, which is on the safe side. A page of several versions on several aspects still opens on one paragraph of every reading (issue #1696). The line on criteria set late says "The aspect on billing was set after …", which now stands on a campaign with no question too and could say it better.
+**Left.** A campaign that asks no question does not use the number of looks its design plans, so it pays for looks it may never take, which is on the safe side. A page of several versions on several aspects still opens on one paragraph of every reading (issue #1696).
+
+**Three sentences after that.** `[DECISION, the coordinator's: three lines left in the engine's words are said plainly, and the tests that quoted them move with them | the words were wrong, not the facts | user can veto]`
+
+- An aspect put to the question late is said to be chosen, by name: "The aspect billing and its margin were chosen after its results existed, so they were not fixed in advance.", or "Each aspect …". Where one aspect was chosen late and another holds only a late margin, the line says "Criteria on every aspect …", since the plainer sentence would be false of one of them. A line with no aspect in it is as it was.
+- The fact a report's editor is given on a pair: "1017 is shown better than it on billing". A pair names an arm ahead only where its luck shows it, so a likely gap never comes here.
+- Why no guardrail was checked: "No version is named the control, so no guardrail was checked, which is not the same as held.", or "The version named the control has no results here, so …".
+
+Moved with them: `test_campaign_provenance.py`, `test_campaign_freeze.py`, `test_eval_contract.py`, `test_one_memo_per_decision.py`, `test_campaign_planned_arms.py` (its check that nothing late is said looks for words both forms share), `test_guardrails.py`, `test_report_doc_facts.py`. No golden, stored case or guide moved.
 
 ## Chunk 07, as built
 

@@ -150,7 +150,7 @@ def test_another_arm_ahead_on_a_pair_reading_is_a_behind_on_warning_and_the_arm_
     behind = _of(_facts(_KAIRO, recommends=["September"], input_change=_pair_ahead), "warning_unanswered")
 
     assert _warnings(behind) == ["behind_on"]
-    assert f"a pair reading on {_KAIRO_ASPECT} shows " in behind[0].fact and " ahead of it" in behind[0].fact
+    assert f" is shown better than it on {_KAIRO_ASPECT}. " in behind[0].fact
     assert "1017" in behind[0].fact
     assert _warnings(_facts(_KAIRO, recommends=["1017"], input_change=_pair_ahead)) == []
 

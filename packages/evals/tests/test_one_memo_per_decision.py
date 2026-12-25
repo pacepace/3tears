@@ -661,8 +661,7 @@ def _timing(page: CampaignReport) -> list[str]:
 #: What :func:`_build_two` says once when its aspects are asked after their readings, its margins and control set
 #: before.
 _SET_LATE = (
-    "The aspect, bar and floor on every aspect were set after the results there existed, so they were not fixed in "
-    "advance."
+    "Each aspect, its bar and its floor were chosen after its results existed, so they were not fixed in advance."
 )
 
 
