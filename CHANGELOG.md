@@ -19,7 +19,8 @@ packages (bumped in lock-step).
   turn, so after a rollback it cannot read what this one stored.
 - **Change the text you match or pin.** Pages, prints, `Verdict.words` and the `verdict` of a row of
   `Result.contrasts()` say "shown better" and "likely better, not shown", and the range of a change is headed "Likely
-  range". Match the typed outcome, never the words: gate tokens, verdict names and exit codes are as they were.
+  range". A host serving its own `kit.js` and `kit.css` takes the new ones. Match the typed outcome, never the words:
+  gate tokens and verdict names are as they were.
 
 `packages/evals/MIGRATIONS.toml` names each field that moved and what to do about it.
 
@@ -29,12 +30,15 @@ packages (bumped in lock-step).
   aspect, candidate and look. A comparison's luck is how often luck alone would give a gap that big somewhere among the
   comparisons the campaign is decided on, and the gap is called at 5% or less. The word, the range drawn (which leaves
   out zero exactly where the gap is called) and what a gate reads all follow that one figure. Each page states the
-  promise once, with how rare a kind of case so few cases may have missed.
+  promise once, with how rare a kind of case so few cases may have missed. Where the aspect, its control or what a pass
+  is made of was chosen after the results, it says that the rate is not known (`called_unknown` is `chosen`), question
+  or none.
 - What decides is what the campaign named. Primary readings declared before the first result decide alone; declared
   after, every reading they could have been picked from is counted. With none declared, or no question asked, each
   aspect's pass rate decides, and cost, speed or reliability where a question asks about it. Every other reading is a
   lead: it keeps its own figure and range, is called neither better nor worse, and trips no gate. With no control, the
-  pairs of pass rates decide, and `contrasts_list` lists them as `corrected`.
+  pairs of pass rates decide, `contrasts_list` lists them as `corrected`, and a page says them as any change: "alpha
+  shown better than gamma (luck 1%)".
 - Every look is paid for. Under a plan each look may spend an equal part of the 5%, and a look past the plan calls
   nothing. With no plan the first may spend half, the second a sixth, the third a twelfth. A new launch, a re-judge, a
   re-measure and taking a run out are looks, and so is archiving or deleting one that held results. A launch that
@@ -62,8 +66,9 @@ The row shows its numbers, says why nothing is claimed ("not judged: added after
 run has not finished"), and still counts against the others:
 
 - a run that feeds it has not finished. Until then nothing is within a margin and no floor or guardrail is held
-  (`FloorDecision.case` reads `unfinished`), though a broken one still warns. A run that stopped is taken up again, replaced by another run of its version, archived or
-  taken out. Another version whose runs are done is judged all the same;
+  (`FloorDecision.case` reads `unfinished`), though a broken one still warns. A run that stopped is taken up again,
+  replaced by another run of its version, archived or taken out. Another version whose runs are done is judged all the
+  same;
 - lost trials could close the gap, or one version lost clearly more of them, on campaign and quick rows alike. An answer
   the grader could not read counts as lost, so have a grader return a fail for one and never raise. A few lost trials
   can still get past both checks (`packages/evals/docs/open-problems.md`), so a call that favours the version that lost
@@ -76,9 +81,9 @@ run has not finished"), and still counts against the others:
 
 - Worse is read against zero, whatever margin was declared, and the margin beside it by its own test. So a version can
   be shown worse and shown within the margin, on a campaign or a quick comparison, and the words say both: `v2 shown
-  worse than v1, within the margin`. Its typed verdict is then `equivalent` and it fails no build, so a smaller drop
-  never gates harder than a larger one. A drop not shown to be inside the margin still fails, and has a row in To
-  settle.
+  worse than v1, within the margin`. A page's first line gives the margin its size: "within the 15-point margin you
+  accept". Its typed verdict is then `equivalent` and it fails no build, so a smaller drop never gates harder than a
+  larger one. A drop not shown to be inside the margin still fails, and has a row in To settle.
 - A gate that passes a drop inside its margin says where the margin was set after the results, and names a floor the
   drop breaks. Past the last look planned, nothing is stored as `equivalent`.
 - Being within a margin pays for its looks too. With no plan, a version that truly loses exactly the margin was shown
@@ -95,9 +100,11 @@ run has not finished"), and still counts against the others:
 - A plan of looks that is spent never passes a gate: it reads undecided and says to ask the question again in a new
   campaign. The report writer's promotion read then neither promotes nor keeps. Where not every look could be counted,
   the gate says how many there were at least.
-- `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates it fails at
-  most one build in ten together, where it was one in ten for each. On a quick question it is raised only for a score,
-  or an arm with too different numbers of trials: the verdict itself catches such a drop on a yes/no one.
+- `strong-evidence-worse` asks for evidence of 10 for each comparison tested together, twice that on a score with no
+  question asked, which is exactly where the page says "strong". So a build may now pass where the evidence prints
+  "moderate", and over several candidates it fails at most one build in ten together, where it was one in ten for each.
+  On a quick question it is raised only for a score, or an arm with too different numbers of trials: the verdict itself
+  catches such a drop on a yes/no one.
 
 **A quick comparison**
 

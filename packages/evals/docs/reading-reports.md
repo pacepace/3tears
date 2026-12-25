@@ -116,9 +116,9 @@ providers can cost several times more. The first screen does not say it: there, 
 **The call** closes the first screen, once a person has made one: who decided, which arm, when and why (where runs
 joined after it, the line counts them: `…, over 4 runs; 2 added since.`), then each broken floor and missed bar it
 overrides, and each it leaves unnamed. An override the readings no longer support is kept and marked `(no longer
-broken)`. In a choice, each pair where another arm is shown ahead of the decided one is a warning beside the call,
-never a refusal. Until a call is recorded the page has no call line
-([recording one](adopting-a-host.md#recording-the-call)).
+broken)`. In a choice, each pair where another arm is shown better than the decided one is a warning beside the call,
+never a refusal. Until a call is recorded the page has no call line ([recording
+one](adopting-a-host.md#recording-the-call)).
 
 `analyses_list` lists each stored analysis by the same warnings, word for word, then
 the line on when its criteria were set where one holds, then its verdict: the aspect page's verdict line for one
@@ -145,18 +145,18 @@ If the versions behaved alike, at most 1 campaign in 20 would show any gap. With
 ### The campaign's scorecard
 
 **One matrix, by the campaign's kind.** Its rows are the aspects. A change's columns are its candidates, each head
-naming the measure and the control (`v2 · pass rate vs production`), each cell the candidate's own pass rate, then
-its change from the control's, signed and in points at its measure's precision, its interval drawn against the aspect's margin
-in HTML, and what it shows. The control's column holds the level every change on the aspect is read from: its trials
-passed where that is its mean over the cases the changes read, else that mean, said as `mean of N cases`, so a
-candidate's level less the control's is its change. The line under the HTML matrix says the glyph's tick is the
-control and that right is better. A choice's columns are its arms, each cell the arm's pass rate and the arms it is
-shown ahead of. A measurement of one arm is turned, a row per measure on each aspect with its value, interval and
-cases, and no glyph. The same readings, one row per aspect × candidate (or per pair, or per measure) with their
-counts, are folded under it. Then, in the same section: the lines that change how a cell reads, **To settle** (a
-change's), the frontier's reading (a choice's), how deep each arm ran (**Depth**, **Pass^k depth**), and the
-**Bars** table, for every kind. What limits each interval (**Precision**) is folded under the Methods. A change of
-three candidates on three aspects, one aspect where the control passes nothing:
+naming the measure and the control (`v2 · pass rate vs production`), each cell the candidate's own pass rate, then its
+change from the control's, signed and in points at its measure's precision, its interval drawn against the aspect's
+margin in HTML, and what it shows. The control's column holds the level every change on the aspect is read from: its
+trials passed where that is its mean over the cases the changes read, else that mean, said as `mean of N cases`, so a
+candidate's level less the control's is its change. The line under the HTML matrix says the glyph's tick is the control
+and that right is better. A choice's columns are its arms, each cell the arm's pass rate and the arms it is shown better
+than. A measurement of one arm is turned, a row per measure on each aspect with its value, interval and cases, and no
+glyph. The same readings, one row per aspect × candidate (or per pair, or per measure) with their counts, are folded
+under it. Then, in the same section: the lines that change how a cell reads, **To settle** (a change's), the frontier's
+reading (a choice's), how deep each arm ran (**Depth**, **Pass^k depth**), and the **Bars** table, for every kind. What
+limits each interval (**Precision**) is folded under the Methods. A change of three candidates on three aspects, one
+aspect where the control passes nothing:
 
 ```markdown
 ## Scorecard
@@ -192,10 +192,12 @@ it may be read, so if the versions behave alike, at most 1 campaign in 20 shows 
 ([why](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises)). Both are read against zero. A row that is
 neither reads **no worse than the margin** where the drop is shown to stay inside the aspect's margin (`within_margin`
 in the JSON), else **unclear**, or **no call** where the aspect declares none. A row can be shown worse and inside its
-margin: it reads `shown worse, within the margin`, a real drop of a size you said you accept. A row that has to wait
-says `not judged` and why. An aspect no question asks about is [decided on its pass
-rate](#readings-no-question-asked-about-exploratory); every other reading there is `a lead`: worth chasing, not yet
-shown. A choice reads each pair the same way: one arm **ahead**, else `no separation`; ahead is a reading, not a pick. A
+margin: it reads `shown worse, within the margin`, a real drop of a size you said you accept. The page's first line
+gives the margin its size: `shown worse, within the 15-point margin you accept`, or `no more than 15 points worse, the
+most you accept`. A row that has to wait says `not judged` and why. An aspect no question asks about is [decided on its
+pass rate](#readings-no-question-asked-about-exploratory); every other reading there is `a lead`: worth chasing, not yet
+shown. A choice reads each pair the same way: `alpha shown better than gamma (luck 1%)`, `beta likely better than gamma,
+not shown (luck 6%)`, else `no clear difference between alpha and beta`. Shown better is a reading, not a pick. A
 measurement reads each measure with its interval, the pass rate as a count (`45 of 60`).
 
 **What it comes to by luck.** Beside each change is a word, then how often two identical versions would differ this much on
@@ -518,10 +520,12 @@ reading, asked or not, fixed before anything runs:
 - **Keep** otherwise. A tie keeps the control: it costs nothing, and it is right whenever the candidate is not better.
 - **A switch can come before the gap is shown**, since it takes less evidence, and the same sentence says so: `though the
   gap could still be luck`. Once the gap is shown the advice follows it: better reads switch, worse reads keep.
-- **On a question with a margin** (`Eval(..., margin=0.05)`, is v2 no worse?) the evidence is that v2 is no worse than the
-  margin below v1, so a v2 exactly as good as v1 is meant to be advised switch. The advice, the verdict, the gate and the
-  page all follow that one test, and the caveat says how far past the margin v2 could be. The margin is read on the
-  reading's own scale: 5 points are 0.05 of a pass rate and 0.2 of a 1 to 5 score.
+- **On a question with a margin** (`Eval(..., margin=0.05)`, is v2 no worse?) the evidence is that v2 is no worse than
+  the margin below v1, so a v2 exactly as good as v1 is meant to be advised switch. The advice, the verdict, the gate
+  and the page all follow that one test, and the advice says what it shows: `It is no more than 25 points worse, the
+  most you accept.`, `It is worse, but by less than the 25 points you accept.`, or, keeping v1, `v2 could be worse by
+  more than the 5 points you accept.` The margin is read on the reading's own scale: 5 points are 0.05 of a pass rate
+  and 0.2 of a 1 to 5 score.
 - **With several candidates** each bar is multiplied by their number, and the advice names the best of those it advises.
 - **The promise.** However often anyone looks, if no candidate is really better (with a margin: if each is worse by more
   than it), the advice says switch at most one time in three, or one in ten for a switch declared hard to undo. Nothing
@@ -542,19 +546,20 @@ how strong the evidence is:
   one for each candidate on every reading where you did not. Until then the line says what luck makes of the gap so far,
   that the proof is pending, and what it needs (`v2 ahead of v1, but that could be chance; proof pending.` … `The
   evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate
-  from 3 and strong from 10, each times the same number. Once shown it stays shown as cases are added, unless they come
-  to disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence reached
-  32.`
+  from 3 and strong from 10, each times the same number, and doubled for a score where you asked no question. Once shown
+  it stays shown as cases are added, unless they come to disagree, and the line says when it was: `v2 shown better than
+  v1, decided at 7 cases when the evidence reached 32.`
 - **The interval holds every gap no read so far has ruled out**, at 95% over all of those comparisons. The page calls it
   the likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero
   exactly where the gap was shown.
 - **Luck is the same evidence said another way:** 1 over the strongest it reached for the side v2 is on now, times the
   comparisons. It is a ceiling over every look. With one comparison, evidence of 10 is a luck of 10%, where `could be
   chance` becomes `likely better than v1, not shown`; 20 is 5%, where the gap is shown.
-- **One reading is decided.** The question's own, its first grader's. Every other is secondary: its change, interval and
-  evidence are shown, it decides nothing and cannot fail a gate. With no question asked, every reading is decided, each
-  grader's and a cost where the runner reports one, all corrected together: any of them can be shown better or worse and
-  fail a gate, and each takes more evidence. A pass rate that needs several graders at once is then a lead.
+- **One reading is decided.** The question's own, its first grader's. Every other is secondary (`a lead; the question is
+  decided on Passed score`): its change, interval and evidence are shown, it decides nothing and cannot fail a gate.
+  With no question asked, every reading is decided, each grader's and a cost where the runner reports one, all corrected
+  together: any of them can be shown better or worse and fail a gate, and each takes more evidence. A pass rate that
+  needs several graders at once is then a lead.
 - **A call can wait,** with the control kept and the line saying why: where trials that were not graded could change it (run
   them again), and where the earlier cases and the later ones disagree (run it again as a new comparison, since more cases
   cannot settle it).
@@ -620,7 +625,7 @@ evidence leaves v2 and v1 undecided`. The verdict line names the reading first (
 | likely better / likely worse, not shown (typed `not_separated`) | the gap leans that way, and luck would give it over 5% and up to 10% of the time | do not decide on it alone; to settle it, plan a campaign of the size the page gives, on fewer comparisons |
 | ahead or behind, could be chance (typed `not_separated`, a quick comparison) | luck would give the gap over 10% of the time, and more cases may still settle it | take the advice if you could switch back; else add cases and read it again |
 | no clear difference (typed `not_separated`) | luck would give the gap over 10% of the time; never that the arms are the same | nothing on its strength; to learn whether v2 is no worse, ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin) |
-| not judged; on a quick comparison `v2 ahead of v1, undecided` or `, proof pending`, with nothing said of luck (typed `not_separated`) | something in the run leaves the gap open, or the question is decided on another reading, so nothing is claimed; the row says why | what the reason asks: finish the run, run the lost trials again, or start a new comparison |
+| not judged; on a quick comparison `v2 ahead of v1, undecided` or `, proof pending`, with nothing said of luck (typed `not_separated`) | something in the run leaves the gap open, so nothing is claimed; the row says why | what the reason asks: finish the run, run the lost trials again, or start a new comparison |
 | untested | no test could decide: fewer than two cases on a side; the row says why | fix what it names (usually too few cases) |
 
 Latency read while other cells or runs executed beside it is never in this table: the bundle withholds it
@@ -767,37 +772,36 @@ decides [every reading it has](#a-small-comparison-on-the-quick-path), a cost to
 rate is what code picks for you. Only a question can rest the call on cost, speed or one check, or show that a cheaper
 version is no worse within a margin. It also tells a reader that you chose what to look at before you saw the results.
 
-**A criterion set after its readings is named; data age is never said.** What pre-registration
-guards against is a criterion chosen once the readings it judges could be seen: the aspect itself and its control
-(where a question asks it), its margin, a bar, a judged guardrail's margin or a floor. Where no question is asked,
-the page does not say when the aspect and its control were chosen, so name both before the first run; a margin, a bar, a
-guardrail's margin and a floor are timed always. Under a
-question a guardrail's margin carries the aspect's own time, which the aspect's line names. Each is read on its own time, where it is stored: the aspect's
-`asked_at` (which also dates its bars, its guardrails' margins, and a margin or floor declared with it), `margin_declared_at`,
-`Floor.declared_at` and the control's `named_at`, against the first stored result of the aspect's runs
-(`first_result_at`). One set later reads exactly as it would had it been set first, because the operator is trusted
-to have set it in good faith, and the line lets a reader judge. Primary readings are the exception: named late, they are
-[corrected for every reading they could have been picked from](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises). The bundle lists each (`reading_scope.late_criteria`:
-`criterion`, `name`, `set_at`, null where no time is recorded), the page JSON carries them beside each aspect, and the
-campaign's page, each aspect's page and the analysis listing say each once under the question, grouped across
-aspects: "The margin on billing was set on 20 Oct 2026, after its readings were visible.", "Every aspect was declared
-on …", "The control was named on 20 Oct 2026, after the readings on tone were visible.", or, for one stored by an
-older build, "When the control was named is not recorded.". Each date is in its stamp's own offset, as every other
-date on the page is. The writer names each once in its summary, with the page's dates. No line names the question or
-when the runs began: a run whose measurement context is unchanged reads exactly like a fresh one, however old, and
-arms measured minutes, hours or days apart are one experiment while nothing that decides their result changed.
-`question_declared` is true wherever a question is asked, whenever. An aspect adopted from another campaign
-(`aspects_from`) keeps its source's times, so a campaign adopting runs that are still valid reads as the one declared
-before them; a margin, floor or arm added at adoption carries its own time, and is named where that is later than the
-aspect's first result. Runs added to an aspect (`campaign_runs_add`) change no criterion's time, so runs whose
-results were stored before the aspect's criteria were set name those criteria as set after their readings. A result
-whose stored time cannot be ordered is left out of the comparison, and the page says whether a criterion came after it
-is not known. One gap is known and not closed: an aspect adopted from a campaign that asked no question keeps its
-source's time when the adopting campaign asks one, so its being put to the question after its readings were visible is
-not named. A campaign's declaration is frozen once any aspect holds a run: `campaign_update` refuses
-`question`, `aspects` and `floors` in any form, and refuses re-pointing or clearing the control (which may be named
-once, from a run, while none is); the name, the description and the monthly volume stay editable, and an amended question is a new campaign
-that adopts the aspects it keeps.
+**A criterion set after its readings is named; data age is never said.** What pre-registration guards against is a
+criterion chosen once the readings it judges could be seen: the aspect itself, its control, what its pass is made of,
+its margin, a bar, a judged guardrail's margin or a floor. Each is timed, question or none. **Name the aspect, its
+control and its pass before the first run:** nothing corrects for choosing them after the results, so a page where one
+came late promises no 1 in 20, and says `How often luck alone would show a gap here is not known: what is compared was
+chosen after the results.` Under a question a guardrail's margin carries the aspect's own time, which the aspect's line
+names. Each is read on its own time, where it is stored: the aspect's `asked_at` (which also dates its bars, its
+guardrails' margins, and a margin or floor declared with it), `margin_declared_at`, `Floor.declared_at` and the
+control's `named_at`, against the first stored result of the aspect's runs (`first_result_at`). One set later reads
+exactly as it would had it been set first, because the operator is trusted to have set it in good faith, and the line
+lets a reader judge. Primary readings are the exception: named late, they are [corrected for every reading they could
+have been picked from](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises). The bundle lists each
+(`reading_scope.late_criteria`: `criterion`, `name`, `set_at`, null where no time is recorded), the page JSON carries
+them beside each aspect, and the campaign's page, each aspect's page and the analysis listing name them in one line,
+grouped across aspects. The **Criteria set late** table gives each its date, or `not recorded` where a question is asked
+and an older build kept none. Each date is in its stamp's own offset, as every other date on the page is. The writer
+names each once in its summary, with the page's dates. No line names the question or when the runs began: a run whose
+measurement context is unchanged reads exactly like a fresh one, however old, and arms measured minutes, hours or days
+apart are one experiment while nothing that decides their result changed. `question_declared` is true wherever a
+question is asked, whenever. An aspect adopted from another campaign (`aspects_from`) keeps its source's times, so a
+campaign adopting runs that are still valid reads as the one declared before them; a margin, floor or arm added at
+adoption carries its own time, and is named where that is later than the aspect's first result. Runs added to an aspect
+(`campaign_runs_add`) change no criterion's time, so runs whose results were stored before the aspect's criteria were
+set name those criteria as set after their readings. A result whose stored time cannot be ordered is left out of the
+comparison, and the page says whether a criterion came after it is not known. One gap is known and not closed: an aspect
+adopted from a campaign that asked no question keeps its source's time when the adopting campaign asks one, so its being
+put to the question after its readings were visible is not named. A campaign's declaration is frozen once any aspect
+holds a run: `campaign_update` refuses `question`, `aspects` and `floors` in any form, and refuses re-pointing or
+clearing the control (which may be named once, from a run, while none is); the name, the description and the monthly
+volume stay editable, and an amended question is a new campaign that adopts the aspects it keeps.
 
 ## Excluded trials by cause
 
