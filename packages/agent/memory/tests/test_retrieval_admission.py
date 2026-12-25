@@ -28,6 +28,7 @@ from threetears.agent.memory.collections import (
 )
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.testing.keyed_statements import decode_nearest
 
 # Production defaults, restated so a change to them shows up here as a failing
 # test rather than as a silent shift in what these tests actually prove.
@@ -57,19 +58,19 @@ def _fresh() -> datetime:
 
 
 def _pool(*, vec_rows: list[dict[str, Any]], fts_rows: list[dict[str, Any]]) -> AsyncMock:
-    """Stub L3 pool that answers the vector and FTS legs from fixed rows.
+    """Stub L3 pool that answers the vector and FTS legs from fixed rows, each leg's ranked read answered as the
+    database answers it over them (:func:`~threetears.core.testing.keyed_statements.decode_nearest`).
 
-    :param vec_rows: rows the vector-distance leg returns
+    :param vec_rows: rows the vector-distance leg ranks, nearest first
     :ptype vec_rows: list[dict[str, Any]]
-    :param fts_rows: rows the FTS-rank leg returns
+    :param fts_rows: rows the FTS-rank leg ranks, best first
     :ptype fts_rows: list[dict[str, Any]]
     :return: mock exposing ``fetch`` / ``execute``
     :rtype: AsyncMock
     """
 
     async def _fetch(sql: str, *args: object) -> list[dict[str, Any]]:
-        _ = args
-        return fts_rows if "ts_rank_cd" in sql.lower() else vec_rows
+        return decode_nearest(sql, args).answer(fts_rows if "ts_rank_cd" in sql.lower() else vec_rows)
 
     pool = AsyncMock()
     pool.fetch = AsyncMock(side_effect=_fetch)

@@ -370,8 +370,26 @@ async def read_nearest(
         # within_memory 5.81 / 5.73 / 5.69; semantic 39.9 ms against the old 1567; YugabyteDB at most 1.14x the bare
         # read. Guarded by packages/core/tests/integration/test_nearest_join_leg_speed_live.py (2x the bare read, one
         # statement a read).
-        rows = await _joined_distinct(sender, read_from, by, nearest, limit, read, where, joins, guarded, key, table)
-        return [_without(row, hidden) for row in rows]
+
+        async def joined_ranked(ask: int) -> tuple[list[Any], int, int]:
+            # the one-statement read (_joined_nearest_statement), asked again for more ranked rows while a repeated
+            # ranked row, dropped inside the statement, leaves it short of ``limit`` joined rows (_widened)
+            sql, params = read_nearest_statement(
+                read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where
+            )
+            joined_sql, joined_params = _joined_nearest_statement(
+                sql, list(params), nearest, joins, guarded, distinct=key, limit=limit
+            )
+            rows = [dict(row) for row in await sender.fetch(joined_sql, *joined_params)]
+            # with no key the statement counts nothing and is read once (below)
+            answered = rows[0][_RANKED_COUNT] if rows and key is not None else len(rows)
+            for row in rows:
+                row.pop(_RANKED_COUNT, None)
+            # a joined read is complete at ``limit`` rows whatever repeated: each ranked row answers once for each parent
+            return rows, len(rows), answered
+
+        joined = (await joined_ranked(limit))[0] if key is None else await _widened(joined_ranked, limit, table)
+        return [_without(row, hidden) for row in joined]
 
     async def ranked_rows(ask: int) -> list[Any]:
         sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where)
@@ -501,44 +519,6 @@ async def _distinct_ranked(
         return kept[:limit], len(kept), len(answered)
 
     return await _widened(read, limit, table)
-
-
-async def _joined_distinct(
-    sender: Any,
-    read_from: str | Derived,
-    by: Mapping[str, Any],
-    nearest: Nearest | TextRank,
-    limit: int,
-    read: Sequence[str | Selected] | None,
-    where: Sequence[Fragment],
-    joins: Sequence[Joined],
-    guarded: frozenset[str],
-    key: tuple[str, ...] | None,
-    table: str,
-) -> list[dict[str, Any]]:
-    """the one-statement joined ranked read (:func:`_joined_nearest_statement`), asked again for more ranked rows while
-    a repeated ranked row, dropped inside the statement, leaves it short of ``limit`` joined rows.
-
-    :return: the joined rows, as dicts, the ranked count dropped
-    :rtype: list[dict[str, Any]]
-    """
-
-    async def joined(ask: int) -> tuple[list[Any], int, int]:
-        sql, params = read_nearest_statement(read_from, by=by, nearest=nearest, limit=ask, columns=read, where=where)
-        joined_sql, joined_params = _joined_nearest_statement(
-            sql, list(params), nearest, joins, guarded, distinct=key, limit=limit
-        )
-        rows = [dict(row) for row in await sender.fetch(joined_sql, *joined_params)]
-        # with no key the statement counts nothing and is read once (below)
-        answered = rows[0][_RANKED_COUNT] if rows and key is not None else len(rows)
-        for row in rows:
-            row.pop(_RANKED_COUNT, None)
-        # a joined read is complete at ``limit`` rows whatever repeated: each ranked row answers once for each parent
-        return rows, len(rows), answered
-
-    if key is None:
-        return (await joined(limit))[0]
-    return await _widened(joined, limit, table)
 
 
 def _pattern_count_statement(
@@ -678,20 +658,23 @@ def _joined_nearest_statement(
     assert ranked is not None
     binds = list(params)
     joined, laterals = lateral_joins(joins, binds, guarded=guarded)
-    selected = ["r.*", *joined]
+    selected = ", ".join(["r.*", *joined])
+    order = quote_identifier(ranked)
+    # each statement is written whole, the ranked statement spliced in as a derived table's body: the no-whole-reads
+    # walk reads a body handed in as its caller's (judged where read_nearest_statement writes it), and a body chosen
+    # in a branch as text it cannot read
     if distinct is None:
-        source, kept = ranked_sql, len(params)
+        sql = f"SELECT {selected} FROM ({ranked_sql}) AS r{laterals} ORDER BY r.{order} DESC LIMIT ${len(params)}"
     else:
         # the copies of a repeated row are the same row: DISTINCT ON keeps one, whichever; the count is the window's,
         # taken over the ranked rows before DISTINCT drops a copy
         on = ", ".join(f"d.{quote_identifier(column)}" for column in distinct)
-        source = f"SELECT DISTINCT ON ({on}) d.*, count(*) OVER () AS {quote_identifier(_RANKED_COUNT)} FROM ({ranked_sql}) AS d"
         binds.append(limit)
-        kept = len(binds)
-    sql = (
-        f"SELECT {', '.join(selected)} FROM ({source}) AS r{laterals}"
-        f" ORDER BY r.{quote_identifier(ranked)} DESC LIMIT ${kept}"
-    )
+        sql = (
+            f"SELECT {selected} FROM (SELECT DISTINCT ON ({on}) d.*, count(*) OVER () AS"
+            f" {quote_identifier(_RANKED_COUNT)} FROM ({ranked_sql}) AS d) AS r{laterals}"
+            f" ORDER BY r.{order} DESC LIMIT ${len(binds)}"
+        )
     return sql, binds
 
 

@@ -19,6 +19,7 @@ from typing import Any
 
 import pytest
 
+from threetears.core.testing.keyed_statements import decode_nearest
 from threetears.core.testing.statement_pool import StatementPool
 from threetears.agent.memory.collections import MemoryChunkCollection
 from threetears.agent.memory.entities import MemoryChunkEntity
@@ -174,15 +175,15 @@ class TestMemoryChunkCollectionSchema:
 
 
 class _ChunkSearchPool(StatementPool):
-    """L3 pool stand-in answering a chunk hybrid search's vector and keyword legs."""
+    """L3 pool stand-in answering a chunk hybrid search's vector and keyword legs, each leg's ranked read answered
+    as the database answers it over its rows (:func:`~threetears.core.testing.keyed_statements.decode_nearest`)."""
 
     def __init__(self, vector_rows: list[dict[str, Any]], fts_rows: list[dict[str, Any]]) -> None:
         self.vector_rows = vector_rows
         self.fts_rows = fts_rows
 
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
-        _ = params
-        return list(self.fts_rows if "ts_rank_cd" in sql else self.vector_rows)
+        return decode_nearest(sql, params).answer(self.fts_rows if "ts_rank_cd" in sql else self.vector_rows)
 
 
 async def _search(
