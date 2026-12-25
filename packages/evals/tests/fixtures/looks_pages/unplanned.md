@@ -84,7 +84,7 @@ No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 | Question | Reading | Arm | Control mean | Arm mean | Likely range (adjusted for 4 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
 |---|---|---|---|---|---|---|---|---|---|
-| Q1 | Field accuracy | candidate | 0.582 | 0.667 | +0.051 to +0.118 | Better | 1.25 | 0.64 | < 0.001 |
+| Q1 | Field accuracy | candidate | 0.582 | 0.667 | +0.051 to +0.118 | Shown better | 1.25 | 0.64 | < 0.001 |
 | Q1 | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call | — | — | 1.00 |
 | Q1 | Ok check | candidate | 78% | 75% | -31 to +27 pts | No call | -0.04 | 0.10 | 1.00 |
 

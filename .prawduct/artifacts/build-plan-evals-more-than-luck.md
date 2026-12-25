@@ -1252,6 +1252,16 @@ A quick question over an eval whose first check is an expression such as `state.
 | `test_quick_state_check.py` | new: 17 of 20 against 8 of 20 called and advised on the print and the page; a check against a function reading the same trials, over eight questions, alone and beside a guardrail; a check listed second; a program's names for it; a comparison stored, read again, continued and read against another control; an engine campaign's lead |
 | `test_quick_yes_no_reads.py`, `test_a_check_of_the_world_still_open_is_said_one_way_too` | the print and the page lead on the check, where the print named it "the closest to shown" and the page led on the pass rate: those words stood in for a lead this fault had lost. The words themselves are still read, over evidence whose design lists no grader |
 
+### Two columns headed "Called"
+
+"By aspect, arm by arm" said "shown better" and the fold "Calls and statistics" said "Better" of the same gap, both under "Called". The fold on an aspect's page and the one in a written report's full results ("What is called better or worse") now take the words every verdict has. Printed words only: no stored field or gate token held "Better". "No call" and "Not tested" stand.
+
+| Test | What moved |
+|---|---|
+| `test_one_word_for_a_call.py` | new: both columns read for one gap, better and worse, and for one that is not called |
+| `test_appendix_layout.py`, `test_one_figure_behind_the_words.py`, `test_report.py`, `test_report_presentation.py`, `test_unread_readings.py`, both of `looks_pages/`, and `scaled.json` of `hot_path_oracle/` (one cell, six bytes, in each of its six bodies) | "Better" and "Worse" under "Called" are "Shown better" and "Shown worse" |
+| `test_writer_case_minting.py` | the note it quotes was reworded with the guides (a33d41b86), so it quotes a sentence the note still holds |
+
 ## Chunk 07, as built
 
 **The rule is explained once.** `measuring-soundly.md`, "When a gap is shown, and what that promises", says what "shown" means, why to ask few comparisons, what to name before the first run, when a call waits and what the promise does not cover.
@@ -1380,6 +1390,7 @@ The count itself waits until the code is final. What follows is what will be cou
   The 317 files the ruling reaches were run three times as it was built; the run of every evals test and every guard under `tests/enforcement/` on the commit itself is in the round's report.
 - 2026-12-25: six faults of wording that reading those pages found are mended ("One wording for one comparison"). The eight pages were drawn again and read. The 449 test files the words reach, the golden pages among them, and every guard under `tests/enforcement/`: 33,695 passed, 36 skipped. Lint and type check pass. The whole suite runs on the merged branch.
 - 2026-12-25: a quick question asked of a check of the world's state is decided ("A question asked of a check of the world's state"). No stored field moves; a store written before was read again and continued. The 450 test files the change reaches pass, but for one of the report writer's cases, which quotes a note the guides' round had reworded and is mended beside it.
+- 2026-12-25: both columns headed "Called" use one word (the section of that name), over the merge with the guides. The 482 test files the three changes reach and every guard under `tests/enforcement/`: 34,261 passed, 39 skipped, 7 failed, each a page or a golden body that held the old word; they are moved and pass. Lint and type check pass.
 - 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
   16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 

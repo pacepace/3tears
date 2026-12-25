@@ -817,7 +817,7 @@ def test_the_fold_of_what_is_called_counts_every_comparison_tested_and_goes_wher
     assert not any(part.fold for part in _laid(ranged("not_separated"), "contrasts").parts), "no call is left to print"
     *_, fold = _laid(ranged("improved"), "contrasts").parts
     assert (fold.heading, fold.fold) == ("What is called better or worse", "1 of 2 called")
-    assert fold.table is not None and [row["called"].text for row in fold.table.rows] == ["Better"]
+    assert fold.table is not None and [row["called"].text for row in fold.table.rows] == ["Shown better"]
     assert "at a luck of 5% or less, which already allows for every comparison" in fold.lead[0]
 
 

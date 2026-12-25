@@ -231,6 +231,28 @@ def test_a_campaigns_pages_say_one_word_for_a_call_and_explain_it_once(name: str
     assert "at most 1 campaign in 20 would show any" in first, "the promise stays"
 
 
+@pytest.mark.parametrize(("name", "called"), [("better", "shown better"), ("worse", "shown worse")])
+def test_both_columns_of_what_is_called_say_one_word_for_one_gap(name: str, called: str) -> None:
+    """A gap in the pass rate stands under "Called" on the campaign's page, arm by arm, and again in the fold of calls
+    on its aspect's page: the first said "shown better" where the second said "Better"."""
+    moment = _CAMPAIGNS[name]()
+    (arm_by_arm,) = [one for one in _tables(moment) if one.title == "By aspect, arm by arm"]
+    (head,) = [column.key for column in arm_by_arm.columns if column.header == "Called"]
+    by_aspect = {row["aspect"].text: row[head].text for row in arm_by_arm.rows}
+    in_folds = {}
+    for one in [aspect for aspect in moment.report.aspects if aspect.aspect in by_aspect]:
+        (fold,) = [
+            block
+            for block in one.report.blocks
+            if isinstance(block, TableBlock) and block.title == "Calls and statistics"
+        ]
+        assert [column.header for column in fold.columns].count("Called") == 1
+        (said,) = [row["called"].text for row in fold.rows]
+        in_folds[one.aspect] = said
+    assert by_aspect["billing"] == called and by_aspect["tone"] == "No call"
+    assert {on: said.lower() for on, said in in_folds.items()} == {on: said.lower() for on, said in by_aspect.items()}
+
+
 @pytest.mark.parametrize("name", _CAMPAIGNS)
 def test_a_range_of_changes_has_one_head_and_no_level(name: str) -> None:
     """Every table's column of ranges is headed by what it is and how many it was adjusted for; the method says the level."""

@@ -1022,7 +1022,7 @@ def test_a_row_and_a_check_that_part_on_the_trials_not_read_each_say_why() -> No
     page = code_page(campaign, bundle)
     assert "160 of brisk's 320 trials were not read on every check, enough to change this" in page
     rows = {row.split("|")[2].strip(): row for row in page.splitlines() if row.startswith("| Q1 |")}
-    assert "| Better |" in rows["Source cited"]
+    assert "| Shown better |" in rows["Source cited"]
     assert (
         "No call: 160 of the arm's 320 trials were not read on every check, enough to change this" in rows["Pass rate"]
     )

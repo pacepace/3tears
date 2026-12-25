@@ -354,12 +354,12 @@ async def test_a_money_contrasts_interval_reads_in_its_changes_form() -> None:
     pages = await _money_pages()
     # The likely range beside the change, and the stricter test's interval in the fold under the table.
     assert "| +$0.48 | 0.8% of the time | costs 14% more (shown) | +$0.39 to +$0.56 |" in pages["contrast"]
-    assert "| +$0.35 to +$0.60 | Worse |" in pages["contrast"]
+    assert "| +$0.35 to +$0.60 | Shown worse |" in pages["contrast"]
     assert (
         "| +under $0.01 | 0.8% of the time | costs 14% more (shown) | +under $0.01 to +under $0.01 |"
         in (pages["contrast under a cent per 1,000"])
     )
-    assert "| +under $0.01 to +under $0.01 | Worse |" in pages["contrast under a cent per 1,000"]
+    assert "| +under $0.01 to +under $0.01 | Shown worse |" in pages["contrast under a cent per 1,000"]
 
 
 async def test_a_partly_priced_total_says_so_in_its_own_row() -> None:

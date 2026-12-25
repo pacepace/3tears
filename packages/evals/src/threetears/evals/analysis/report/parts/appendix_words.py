@@ -13,8 +13,9 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
-from threetears.evals.analysis.report.luck_words import NO_WORSE, NOT_SHOWN
+from threetears.evals.analysis.report.luck_words import NOT_SHOWN
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
+from threetears.evals.analysis.report.parts.words import CONTRAST_VERDICT_WORDS
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 
 __all__ = [
@@ -179,10 +180,9 @@ CALLED_SAID: Final = "{called} of {tested} called"
 CALLED_LEVEL: Final = "The intervals' confidence is {level}."
 CALLED_LEVEL_HEADER: Final = "Its confidence"
 CALLED_HEADER: Final = "Called"
+#: What a comparison was called, in the words of its verdict; what no test called is no verdict on it.
 CALLED_WORDS: Final[dict[str, str]] = {
-    "improved": "Better",
-    "regressed": "Worse",
-    "equivalent": NO_WORSE.capitalize(),
+    **CONTRAST_VERDICT_WORDS,
     "not_separated": "No call",
     "untested": "Not tested",
 }

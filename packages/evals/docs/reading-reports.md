@@ -396,7 +396,7 @@ document's appendix lists its Checks after Method, each name defined by its expr
 - **Contrasts**: one table headed by its control (`Against v1`), a row per reading: each arm's value with its interval, the
   change, how often luck alone would do this, what that comes to (`So`), its likely range drawn in the row
   ([the marks](#the-marks)) and its cases; one line instead when no contrast can resolve under the case floor. Then the
-  call (`Better`, `Worse` or `No call`), its interval, the effect size, pairing and adjusted p in a closed `Calls and
+  call (`Shown better`, `Shown worse` or `No call`), its interval, the effect size, pairing and adjusted p in a closed `Calls and
   statistics` fold, the leads in a table of their own (`Exploratory readings`), the `Guardrails` table, and the `By stratum` and
   `Per label` tables, folded. A one-arm page contrasts nothing, so the section is headed **Readings** and lists
   each reading over all cases (its id stays `contrasts`).

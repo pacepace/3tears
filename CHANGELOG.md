@@ -68,8 +68,9 @@ packages (bumped in lock-step).
   follows the call and never the printed figure, so a row that rounds to 5% and was not called is not shown. The luck
   stays beside the word, and only a gap that is shown is coloured. A finding's tag reads "(shown)", "(likely, not shown)",
   "(could be chance)" or "(a lead)". A lead keeps its number and "a lead", whatever its luck. A page says when a gap is
-  shown in one sentence, where it had two. Gate tokens, verdict names and stored fields are unchanged, and a report stored
-  before is read by the same words.
+  shown in one sentence, where it had two. The two columns headed "Called" say it alike: the fold "Calls and statistics",
+  and a written report's "What is called better or worse", say "Shown better", where they said "Better". Gate tokens,
+  verdict names and stored fields are unchanged, and a report stored before is read by the same words.
 - **A quick comparison still open is said one way.** The first line said "v3 ahead of v1, proof pending" over a table that
   said "no clear difference" of the same gap. The print, the page's first line, both tables and the head of the fold now say
   "v3 ahead of v1, but that could be chance", or over 5% to 10% "v3 likely better than v1, not shown", with "; proof

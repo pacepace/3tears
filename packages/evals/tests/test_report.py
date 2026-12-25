@@ -389,7 +389,7 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     # test's, as its call is (owner ruling, 2026-12-24).
     assert by_reading["Field accuracy"] == "no clear difference"
     called = {row["reading"]: row["called"] for row in statistics.values()}
-    assert (called["Field accuracy"], called["Turn time"]) == ("No call", "Worse")
+    assert (called["Field accuracy"], called["Turn time"]) == ("No call", "Shown worse")
     assert by_reading["Turn time"] == "shown worse"
     assert any(
         isinstance(block, DisclosureBlock) and block.source == "comparisons" and "Holm" in block.text
