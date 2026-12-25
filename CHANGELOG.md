@@ -244,7 +244,13 @@ it) and limits the joined rows apart from the ranked read. A relation with no de
 PostgreSQL answered no repeat and answers the same rows. With `records=True`, a read that had to add a key column
 answers dicts.
 
-**Consumers:** nothing to change.
+**Added:** `threetears.core.testing.keyed_statements.decode_nearest` reads back a ranked read `read_nearest` sent,
+and its `NearestStatement.answer(rows)` answers it over the rows a test's store ranks (nearest or best first) as the
+database does: the ranked read's `LIMIT`, and the joined statement's `DISTINCT ON` and ranked count.
+
+**Consumers:** a unit test whose fake pool answers a joined ranked read (`joins=` over a table with a declared key)
+with canned rows now fails with a `KeyError` on the ranked count the statement selects. Answer it with
+`decode_nearest(sql, args).answer(rows)`, never by naming the count's column. Nothing else to change.
 
 ### tool-contract, agent-tools, agent-workspace: a TearsTool's argument rules hold at the call boundary
 
