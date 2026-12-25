@@ -231,7 +231,7 @@ def test_an_arm_barely_read_on_a_check_is_never_better_for_it() -> None:
     assert raised["pass_check_unread"] == raised["trials_lost"] == [BRISK]
 
     page = code_page(campaign, bundle)
-    assert "**Pass rate: brisk against steady unclear." in page
+    assert "**Pass rate: brisk is 50 points higher than steady, unclear." in page
     assert "brisk's figures are over its graded trials: 39 of 40 were not graded" in page
     assert "Source cited, 1 of 40 on brisk" in page and "no pass rate counts: brisk, 39 of 40" in page
 

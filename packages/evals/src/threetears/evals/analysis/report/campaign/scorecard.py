@@ -124,10 +124,9 @@ from threetears.evals.analysis.report.verdict import (
 )
 from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change, pass_rate_withheld
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change, pass_rate_withheld, ranges_read
 from threetears.evals.analysis.report.luck_words import (
-    LUCK_ALONE,
-    LUCK_AMONG,
+    CALLED_INTERVAL,
     LEAD,
     LIKELY_RANGE,
     LUCK_HEADER,
@@ -137,17 +136,18 @@ from threetears.evals.analysis.report.luck_words import (
     NO_LUCK,
     WITHIN_MARGIN,
     Withheld,
-    likely_range_level,
+    RangeKind,
+    likely_range_head,
+    range_levels,
     not_judged,
 )
 from threetears.evals.analysis.report.parts.appendix_words import (
-    RANGE_HEADER,
     CALLED_HEADER,
     CALLED_WORDS,
-    CALLED_INTERVAL,
+    listed,
 )
 from threetears.evals.analysis.report.parts.words import FAMILY_LEVEL_TEMPLATE
-from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason_words
+from threetears.evals.analysis.report.words import PASS_RATE, decided_readings, label_case, reason_words
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import (
@@ -180,6 +180,7 @@ __all__ = [
     "row_sentence",
     "campaign_verdict",
     "frontier_blocks",
+    "marked_lead",
     "measure_blocks",
     "measured_figure",
     "pair_blocks",
@@ -203,6 +204,9 @@ _SCORECARD_TABLE = "scorecard"
 
 #: The matrix's title, for every kind.
 _MATRIX_TITLE = "By aspect"
+
+#: The most readings a lead's row names as those its question is decided on; with more it says how many.
+_NAMED_DECIDING = 2
 
 #: The floor status a change's reading implies on the pass rate. A cell is flagged with its floors' status where they
 #: read otherwise: a floor reads every rate its clause names at its own level and points, the row the pass rate alone. A
@@ -340,7 +344,7 @@ MARGIN_UNCLEAR = "unclear against the margin"
 
 def _cell_words(row: AspectReading, luck: ChangeLuck | None, held: Withheld | None) -> str:
     """What a row comes to beside its change, with the figure, as no column of the matrix holds it: by its luck where it
-    holds one (``likely worse (luck 5%)``), then what it is against its margin; one nothing is claimed of, that it is not
+    holds one (``likely worse, not shown (luck 8%)``), then what it is against its margin; one nothing is claimed of, that it is not
     judged and why (``held``); else what it shows, an undecided row saying it holds no luck figure."""
     if held is not None:
         return held.short
@@ -375,8 +379,8 @@ def row_figures(
     :param control: The control, as the page names it.
     :param forms: The page's forms.
     :param words: How the row's rate is worded: what each arm did with the trials it counts.
-    :param luck: The row's luck, whose likely range is what the change could be where no margin is declared; None where
-        it holds none.
+    :param luck: The row's luck, whose likely range is what the change could be, and the interval stated where no margin is
+        declared; None where it holds none.
     :param brief: Whether the counts and the interval are left to the matrix under the lead, as on a page of several
         aspects, whose lead already says a sentence a row: it then says the two rates, so no change stands without the
         control's.
@@ -400,8 +404,8 @@ def row_figures(
             f"Of {row.control_trials} {'graded ' if control_lost else ''}{unit}, {control} {verb} {row.control_passed}.",
             f"Of {row.arm_trials}{' graded' if arm_lost else ''}, {row.arm_label} {verb} {row.arm_passed}.",
         ]
-    likely = luck.range if luck is not None and row.margin is None else None
-    interval = likely or _shown_interval(row)[0]
+    likely = luck.range if luck is not None else None
+    interval = (likely if row.margin is None else None) or _shown_interval(row)[0]
     if interval is not None:
         # Both ends at one precision, as the interval's cell prints them: a point's one decimal, more where an end that
         # is not zero would read as one: a set reads at one precision. Each end is sized by its distance from zero.
@@ -414,26 +418,17 @@ def row_figures(
                 interval[1],
                 amount=lambda value: size[abs(value)],
                 unit=" points",
-                named="The likely range" if likely is not None else "The interval",
+                # Under a margin a row may be read on the margin's own interval, which is not how big its change could be.
+                named="The likely range" if row.margin is None or interval == likely else "The interval",
             )
         )
     if brief and control_key is not None and bundle is not None:
-        # A row said by its luck, or not judged, states its size in its decision; a decided one's states none.
-        way = f", {change_size(row, forms)} {'higher' if row.change > 0 else 'lower'}"
+        # The decision states the change's size.
         base, _ = _baseline(row, aspect_pass_rate(bundle, control_key, row.arm))
         rates = [_rate_level(forms, level).text for level in (base, base + row.change)]
-        said = [
-            f"{control} {verb} {rates[0]} and {row.arm_label} {rates[1]}"
-            f"{way if row.reading != 'unclear' and row.change else ''}."
-        ]
-    if luck is not None and row.reading != "unclear" and not luck.opposed and row.change:
-        several = luck.over is not None and luck.over > 1
-        found = (
-            luck.inside_margin
-            if row.reading == "within_margin"
-            else (LUCK_AMONG if several else LUCK_ALONE).format(luck=luck.figure, over=luck.over)
-        )
-        said.insert(len(said) if brief else 0, found)
+        said = [f"{control} {verb} {rates[0]} and {row.arm_label} {rates[1]}."]
+    if luck is not None and row.reading == "within_margin" and not luck.opposed and row.change:
+        said.insert(len(said) if brief else 0, luck.inside_margin)
     projection = row.projection if bundle is None else reading_projection(row, bundle)
     need = projection.if_observed if projection is not None else None
     if margin_open(row) and need is not None and need.kind == "more":
@@ -473,50 +468,66 @@ def row_sentence(
     row: AspectReading,
     control: str,
     *,
-    against: bool = True,
     luck: ChangeLuck | None = None,
     size: str | None = None,
     held: Withheld | None = None,
 ) -> str:
-    """What a row shows as a sentence says it, unmarked as a lead: ``v2 against v1 shown better``, or for a row the
-    evidence leaves undecided ``the evidence leaves v2 and v1 undecided``
-    (:func:`~threetears.evals.analysis.style.left_undecided`). ``against`` False leaves the control unnamed where
-    the row is read beside others on one aspect (``v2 shown better``).
+    """What a row shows as a sentence says it, unmarked as a lead: ``v2 shown better``, or, where the page's lead gives its
+    size, ``v2 is 10 points higher than v1, shown better``, one shape whatever the row comes to; for a row the evidence
+    leaves undecided and no luck speaks for, ``the evidence leaves v2 and v1 undecided``
+    (:func:`~threetears.evals.analysis.style.left_undecided`).
 
     :param row: The row.
     :param control: The control, as the page names it.
-    :param against: Whether the control is named.
     :param luck: The row's luck, which says a row left unclear; None where it holds none.
-    :param size: The change's size in the page's form (``10 points``), said before what it comes to by luck where the
+    :param size: The change's size in the page's form (``10 points``), said before what the row comes to where the
         page's lead states it, the figure and the margin left to the lead's next words; None where the reader has the figure beside the words.
     :param held: That nothing is claimed of the row, and why (:func:`row_held`); None where it is judged.
     :return: The clause, with no closing stop.
     """
     way = f"{size} {'higher' if row.change > 0 else 'lower'} than" if row.change else "level with"
+    stands = f"{row.arm_label} is {way} {control}," if size is not None else row.arm_label
     if held is not None:
-        stands = f"{row.arm_label} is {way} {control}," if size is not None else row.arm_label
         return f"{stands} {held.aside}"
     if luck is not None and row.reading == "unclear":
-        if size is None:
-            said = luck.clause(row.arm_label, control)
-        else:
-            said = f"{row.arm_label} is {way} {control}, {luck.said}"
-        return said if row.margin is None or size is not None else f"{said}; {MARGIN_UNCLEAR}"
+        if size is not None:
+            return f"{stands} {luck.said}"
+        said = luck.clause(row.arm_label, control)
+        return said if row.margin is None else f"{said}; {MARGIN_UNCLEAR}"
     if _undecided(row):
         return left_undecided([row.arm_label], control)
+    said = f"{stands} {_shown_words(row)}"
     interval, _ = _shown_interval(row)
-    said = (
-        f"{row.arm_label} against {control} {_shown_words(row)}" if against else f"{row.arm_label} {_shown_words(row)}"
-    )
-    if row.reading == "within_margin" and interval is not None and interval[1] < 0:
+    if size is None and row.reading == "within_margin" and interval is not None and interval[1] < 0:
         # The reading in its own term first; that its whole interval lies below the control is the detail after it.
         return f"{said}, though below {control}"
     return said
 
 
-def _reading_words(row: AspectReading, words: str) -> str:
-    """What a row shows (``words``), a lead marked as one."""
-    return words if row.confirmatory else f"{words}, a lead"
+def _reading_words(row: AspectReading, words: str, luck: ChangeLuck | None = None) -> str:
+    """What a row shows (``words``), a lead marked as one (:func:`marked_lead`)."""
+    return f"{words}{marked_lead(row, luck)}"
+
+
+def marked_lead(row: AspectReading, luck: ChangeLuck | None) -> str:
+    """The words that mark a row as a lead after what it shows: ``, a lead``, or none where a question asks its aspect, or
+    its luck says it is one, or that its comparison is decided on it.
+
+    :param row: The row.
+    :param luck: Its luck; None where it holds none.
+    :return: The words, or empty.
+    """
+    settled = luck is not None and (not luck.lead or (luck.band == "lead" and not luck.undecided))
+    return "" if row.confirmatory or settled else f", {LEAD}"
+
+
+def _decides_instead(bundle: AnalysisContextBundle | None, luck: ChangeLuck | None) -> str | None:
+    """What an aspect's question is decided on where a row's pass rate is a lead beside it, in a few words; None where the
+    row is no lead, or no reading is named."""
+    if bundle is None or luck is None or luck.band != "lead" or not (named := decided_readings(bundle)):
+        return None
+    by = listed(named) if len(named) <= _NAMED_DECIDING else f"{len(named)} other readings"
+    return f"the question is decided on {by}"
 
 
 def _ungraded(bundle: AnalysisContextBundle | None, arm: str, *, measured: int | None = None) -> str:
@@ -607,8 +618,8 @@ def _with_equal_weight_row(
     then closes within rounding. The control's interval is the aggregate's, on its pooled rate, so the cell draws
     none beside a figure on another basis.
 
-    Where the matrix draws likely ranges (``likely``), a change here says its interval in words and draws none: it holds
-    no luck, and its interval drawn under theirs would read as one.
+    Where the matrix draws likely ranges (``likely``), a change here says its own in words and draws none: it holds no
+    luck, and drawn under theirs it would read as a change the campaign is decided on.
 
     :raises ValueError: A cell names an arm the matrix has no column for, holds words, or states a unit other than its
         column's: the matrix would drop it or print it under the wrong unit.
@@ -638,8 +649,7 @@ def _with_equal_weight_row(
         )
         cell = row[column]
         if likely and unit == POINTS and cell.low_text is not None and cell.high_text is not None:
-            level = _level_text(forms, INTERVAL_LEVEL)
-            ends = f"{level} interval {interval_beside(cell.low_text, cell.high_text)}"
+            ends = f"{LIKELY_RANGE} {interval_beside(cell.low_text, cell.high_text)}"
             said = cell.model_copy(
                 update={
                     "flag": _marks(cell.flag, ends),
@@ -778,18 +788,20 @@ def table_blocks(
         ]
     else:
         _no_equal_weight_row(campaign, readings, reports, "no candidate was compared on any aspect")
-    levels = [
-        level
-        for row in readings.readings
-        if row.reading != "within_margin" and (level := _shown_interval(row)[1]) is not None
-    ]
     # How the intervals were read is one paragraph, a sentence each: the level, the error rate, the rows no worse. It is
     # a method, so it is the page's methods, not its scorecard.
     read = [
         *(
-            _level_lines(levels, readings, forms, _unkept(readings, reports), names, reports)
+            _level_lines(
+                [*_rows_read(readings, lucks), *_ranged_lead(blocks), *_aspects_read(reports, forms)],
+                readings,
+                forms,
+                _unkept(readings, reports),
+                names,
+                reports,
+            )
             if readings.readings
-            else []
+            else filter(None, [range_levels(_aspects_read(reports, forms))])
         ),
         *_within_lines(readings, names, forms),
     ]
@@ -938,8 +950,9 @@ def _change_matrix(
                     forms,
                     lucks[row.aspect, arm],
                     held[row.aspect, arm],
+                    reports[row.aspect].bundle,
                     stated=uneven,
-                    likely=bool(likely),
+                    likely=likely,
                 )
             )
         rows.append(cells)
@@ -952,7 +965,7 @@ def _change_matrix(
         arms,
         _across_levels(control, named, rows, stated, split=split, forms=forms),
         forms=forms,
-        likely=bool(likely),
+        likely=likely,
     )
     return TableBlock(
         section="scorecard",
@@ -966,9 +979,6 @@ def _change_matrix(
         glyph_key=_glyph_key(
             readings,
             [labels[arm] for arm in candidates],
-            forms,
-            unkept=bool(_unkept(readings, reports)),
-            likely=likely,
         ),
     )
 
@@ -1023,51 +1033,70 @@ _ACROSS_BASIS = "mean of the aspects above, each weighted equally"
 _MEASURE = PASS_RATE.lower()
 
 
-def _draws_likely(readings: CampaignReadings, lucks: Mapping[tuple[str, str], ChangeLuck | None]) -> list[float]:
-    """The levels of the likely ranges a change's matrix draws, as a written page's change chart does: wherever a row
-    holds one and no row reads a margin, which its own interval alone is read against; empty where it draws none. A row
-    with none then draws no line, since two kinds of line in one table would read as one."""
-    if any(row.margin is not None for row in readings.readings):
-        return []
-    return [luck.range_level for luck in lucks.values() if luck is not None and luck.range is not None]
+def _on_margin(readings: CampaignReadings) -> bool:
+    """Whether a row reads a margin, which its own interval alone is read against, so what is drawn is no likely range."""
+    return any(row.margin is not None for row in readings.readings)
+
+
+def _draws_likely(readings: CampaignReadings, lucks: Mapping[tuple[str, str], ChangeLuck | None]) -> bool:
+    """Whether a change's matrix draws the likely ranges its rows' luck is read by, as a written page's change chart does:
+    wherever a row holds one and no row reads a margin. A row with none then draws no line, since two kinds of line in one
+    table would read as one."""
+    return not _on_margin(readings) and any(luck is not None and luck.range is not None for luck in lucks.values())
+
+
+def _rows_read(
+    readings: CampaignReadings, lucks: Mapping[tuple[str, str], ChangeLuck | None]
+) -> list[tuple[RangeKind, int | None, float]]:
+    """How each row's ranges are read (:func:`~threetears.evals.analysis.report.luck_words.range_levels`): its likely range,
+    and the interval it is called on where that is another. One no worse than the margin is :func:`_within_lines`'s."""
+    read: list[tuple[RangeKind, int | None, float]] = []
+    for row in readings.readings:
+        luck, (interval, level) = lucks[row.aspect, row.arm], _shown_interval(row)
+        if luck is not None and luck.range is not None:
+            read.append((luck.kind, luck.adjusted, luck.range_level))
+        if row.reading == "within_margin" or level is None or (luck is not None and luck.range == interval):
+            continue
+        if luck is not None:
+            read.append(("called", None, level) if luck.range is not None else (luck.kind, luck.adjusted, level))
+        elif row.p_holm is None:
+            read.append(("lead", None, level))
+        else:
+            read.append(("decided" if readings.family_size > 1 else "alone", readings.family_size, level))
+    return read
+
+
+def _aspects_read(reports: Mapping[str, Report], forms: PageForms) -> list[tuple[RangeKind, int | None, float]]:
+    """How the ranges in every aspect's fold are read, which this page's methods say once for them all."""
+    return [one for report in reports.values() for one in ranges_read(report.bundle, forms=forms)]
+
+
+def _ranged_lead(blocks: Sequence[ReportBlock]) -> list[tuple[RangeKind, int | None, float]]:
+    """How the likely range a matrix says on the row across every aspect is read, on which nothing is decided; nothing where
+    it says none."""
+    ranged = any(
+        # prose-canary: allow — a matrix cell's flag is the line this module wrote there, not anything a model wrote
+        cell.flag is not None and LIKELY_RANGE in cell.flag
+        for block in blocks
+        if isinstance(block, TableBlock) and block.name == _SCORECARD_TABLE
+        for row in block.rows
+        if row["aspect"].value == aggregate.EQUAL_WEIGHT_ROW
+        for cell in row.values()
+    )
+    return [("lead", None, INTERVAL_LEVEL)] if ranged else []
 
 
 def _glyph_key(
     readings: CampaignReadings,
     candidates: Sequence[str],
-    forms: PageForms,
-    *,
-    unkept: bool,
-    likely: Sequence[float],
 ) -> str:
     """What each glyph of a change's matrix draws, which the line under it opens with: whose change, from which
-    control (the tick), what its interval guarantees (every interval drawn's, :func:`_shown_interval`), and which way
-    is better (a pass rate's gain is to the right). Each interval is said at the level it is read at, the lowest to the
-    highest where they differ: the 95% its calls are held to together is no interval's own, and the Methods paragraph
-    states it (:func:`_level_lines`); where the looks they are read over are not shown to hold that guarantee
-    (``unkept``, :func:`_unkept`), it states none, and the Methods paragraph states it with its condition.
-
-    :param likely: The levels of the likely ranges its glyphs draw in their place; empty where they draw none."""
+    control (the tick), with its likely range, or the interval it is read against a margin on (:func:`_shown_interval`),
+    and which way is better (a pass rate's gain is to the right). The level each is read at is the Methods paragraph's
+    (:func:`_level_lines`)."""
     whose = f"{candidates[0]}'s" if len(candidates) == 1 else "a candidate's"
-    if likely:
-        return (
-            f"Each mark is {whose} change from {readings.control_label} (the tick) with its {LIKELY_RANGE} "
-            f"({likely_range_level(likely)}); right is better."
-        )
-    levels = {
-        level: _told_apart(forms, level)
-        for row in readings.readings
-        for interval, level in [_shown_interval(row)]
-        if interval is not None and level is not None
-    }
-    if not levels or unkept:
-        interval_said = "its interval"
-    else:
-        low, high = _level_text(forms, min(levels)), _level_text(forms, max(levels))
-        interval_said = f"its {low if low == high else interval_beside(low, high)} interval"
-    return (
-        f"Each mark is {whose} change from {readings.control_label} (the tick) with {interval_said}; right is better."
-    )
+    drawn = "interval" if _on_margin(readings) else LIKELY_RANGE
+    return f"Each mark is {whose} change from {readings.control_label} (the tick) with its {drawn}; right is better."
 
 
 def _baseline(row: AspectReading, rate: RateReading | None) -> tuple[float, int | None]:
@@ -1132,6 +1161,7 @@ def _change_cell(
     forms: PageForms,
     luck: ChangeLuck | None,
     held: Withheld | None,
+    bundle: AnalysisContextBundle,
     *,
     stated: bool,
     likely: bool,
@@ -1141,7 +1171,9 @@ def _change_cell(
     two or more cases bound it; the reading, and its floors' status where they read otherwise. Where the aspect's
     candidates read different baselines (``stated``), the control's cell is its trials passed, so the cell names its
     own (``from v1's 86.7%``), and its level less that is its change. No figure where an arm has no graded trial there."""
-    marks = [_reading_words(row, _cell_words(row, luck, held))]
+    marks = [_reading_words(row, _cell_words(row, luck, held), luck)]
+    if (decides := _decides_instead(bundle, luck)) is not None:
+        marks.append(decides)
     strict, _ = _shown_interval(row)
     interval = (luck.range if luck is not None else None) if likely else strict
     if likely and luck is None and held is None and strict is not None:
@@ -1221,12 +1253,29 @@ def _change_rows(
         for row in readings.readings
         for luck in [lucks[row.aspect, row.arm]]
     )
+    ranged = likely_range_head(
+        [luck.adjusted for luck in lucks.values() if luck is not None and luck.range is not None]
+    )
     by_luck = [
         TableColumn(key="luck", header=LUCK_HEADER, term="luck"),
         TableColumn(key="so", header=SO_HEADER, term="verdict"),
-        *([TableColumn(key="range", header=f"{RANGE_HEADER} (pts)", term="likely range")] if apart else []),
+        *([TableColumn(key="range", header=ranged, term="likely range")] if apart else []),
     ]
-    called = f"{CALLED_INTERVAL if apart else RANGE_HEADER} (pts)" if lucky else "Interval (pts)"
+    # An interval no luck is read by is still a range the change could be in, unless a margin is what it is read against.
+    strict = apart or (not lucky and _on_margin(readings))
+    called = (
+        CALLED_INTERVAL
+        if strict
+        else ranged
+        if lucky
+        else likely_range_head(
+            [
+                None if row.p_holm is None else readings.family_size
+                for row in readings.readings
+                if row.interval is not None
+            ]
+        )
+    )
     columns = [
         TableColumn(key="aspect", header="Aspect", term="aspect"),
         TableColumn(key="arm", header="Arm"),
@@ -1235,16 +1284,15 @@ def _change_rows(
         TableColumn(key="passed", header=f"Arm {words.verb}", term=words.term),
         TableColumn(key="change", header="Change", term="change"),
         *(by_luck if lucky else []),
-        TableColumn(key="interval", header=called, term="interval" if apart or not lucky else "likely range"),
+        TableColumn(key="interval", header=called, term="interval" if strict else "likely range"),
         TableColumn(key="margin", header="Margin (pts)", term="margin"),
         TableColumn(key="reading", header=CALLED_HEADER if lucky else "Reading"),
     ]
 
     def points(interval: tuple[float, float] | None) -> TableCell | None:
-        # Bare, under the column's ``(pts)``.
         if interval is None:
             return None
-        ends = forms.interval(TRIAL_PASS_NAME, interval[0], interval[1], kind="trial", change=True).digits
+        ends = forms.interval(TRIAL_PASS_NAME, interval[0], interval[1], kind="trial", change=True).text
         return forms.of_measure(TableCell(value=ends), measure=TRIAL_PASS_NAME, kind="trial")
 
     rows = []
@@ -1285,8 +1333,11 @@ def _change_rows(
                         (unjudged.head if lucky else unjudged.short)
                         if unjudged is not None
                         else CALLED_WORDS["not_separated"]
-                        if lucky and _undecided(row)
+                        if lucky
+                        and row.margin is None
+                        and (_undecided(row) or (luck is not None and not luck.lead and row.reading == "unclear"))
                         else _row_words(row),
+                        None if luck is None or luck.lead else luck,
                     ),
                 }
             )
@@ -1312,48 +1363,29 @@ def _rig_line(aspect: str, what: str, rig: str) -> str:
 
 
 def _level_lines(
-    levels: Sequence[float],
+    read: Sequence[tuple[RangeKind, int | None, float]],
     readings: CampaignReadings,
     forms: PageForms,
     unkept: Sequence[_Unkept],
     names: AspectNames,
     reports: Mapping[str, Report],
 ) -> list[str]:
-    """How the rows are called better or worse: how many comparisons the campaign is decided on together, the level their
-    intervals are read at (``levels``: every row's but one no worse than the margin, whose sentence is
-    :func:`_within_lines`) and why it is higher than a plain interval's, then how often anything is called wrongly. One
+    """How the page's ranges are read and how often anything is called wrongly: the level of each kind of range (``read``),
+    which this paragraph alone states, and why it is above a plain interval's where no other comparison is the reason; then
+    the error rate. The level of a row no worse than the margin is :func:`_within_lines`'s. One
     sentence each, every one a whole template. Where the looks taken are not shown to hold that rate on some aspect
     (``unkept``, :func:`_unkept`), no rate is stated: the level is, with its condition (:func:`_plan_lines`). Where the
     question, a control or what a pass is made of was set after some aspect's results, the rate says it does not cover
     that; where comparisons joined after the first read with no plan of looks, it is the higher rate that comes to, and why
     (``VersionsCounted.called_at_most``)."""
-    size, nominal = readings.family_size, _level_text(forms, INTERVAL_LEVEL)
-    lines: list[str] = []
-    if levels:
-        low, high = min(levels), max(levels)
-        if _told_apart(forms, high) <= _told_apart(forms, INTERVAL_LEVEL):
-            lines.append(
-                f"The interval is read at {_level_text(forms, low)}, as a floor's is."
-                if len(levels) == 1
-                else f"Each interval is read at {_level_text(forms, low)}, as a floor's is."
-            )
-        else:
-            # The Methods paragraph, the one place the per-interval level is stated (owner ruling, level in headings).
-            read_at = (
-                _level_text(forms, low)
-                if _told_apart(forms, low) == _told_apart(forms, high)
-                else interval_beside(_level_text(forms, low), _level_text(forms, high))
-            )
-            if size > 1:
-                lines.append(f"The campaign is decided on {size} comparisons, corrected together.")
-                lines.append(f"So each interval is read at {read_at}, not {nominal}.")
-            else:
-                lines.append(
-                    f"The interval is read at {read_at}, not {nominal}: a look may spend only its part of the "
-                    f"{_level_text(forms, readings.alpha)} chance of a false call."
-                )
-    if any(row.interval is not None and row.p_holm is None for row in readings.readings):
-        lines.append(f"A lead's interval is read on its own, at {nominal}: the campaign is not decided on it.")
+    size = readings.family_size
+    lines = [said] if (said := range_levels(read)) else []
+    above = [level for kind, _, level in read if kind == "alone"]
+    if above and _told_apart(forms, max(above)) > _told_apart(forms, INTERVAL_LEVEL):
+        lines.append(
+            f"The {_level_text(forms, max(above))} is above {_level_text(forms, INTERVAL_LEVEL)} because a look may spend "
+            f"only its part of the {_level_text(forms, readings.alpha)} chance of a false call."
+        )
     if unkept:
         guarantee = joint_guarantee(readings.alpha, size)
         level = (
@@ -1832,7 +1864,7 @@ def aspect_shows(
     pass rate (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`) no tied row or pair is what it
     shows, as none is the lead: a choice, read on the pass rate alone, shows plainly that nothing separates its arms
     (``the evidence leaves C, R-ground and Bad undecided``); a change shows what the aspect's own verdict line decides,
-    the campaign's lead on it (``Reply cites policy check: Bad worse than C``).
+    the campaign's lead on it (``Reply cites policy check: Bad shown worse than C``).
 
     :param readings: What code read off the campaign.
     :param aspect: The aspect's label.
@@ -1904,7 +1936,8 @@ def aspect_shows(
             return "; ".join(as_clause(decision) for decision in line.decisions)
     lucks = {row.arm: row_luck(row, bundle, readings.control) if bundle is not None else None for row in rows}
     held = {row.arm: row_held(row, bundle, readings.control) if bundle is not None else None for row in rows}
-    return _rows_sentence(rows, readings.control_label, lucks, held)
+    instead = next((clause for row in rows if (clause := _decides_instead(bundle, lucks[row.arm])) is not None), None)
+    return "; ".join([_rows_sentence(rows, readings.control_label, lucks, held), *([instead] if instead else [])])
 
 
 def _rows_sentence(
@@ -1928,8 +1961,7 @@ def _rows_sentence(
             lead = "" if confirmatory else ", a lead" if len(undecided) == 1 else ", each a lead"
             clauses.append(left_undecided(undecided, control) + lead)
     decided = [
-        row_sentence(row, control, against=False, luck=lucks[row.arm], held=held[row.arm])
-        + ("" if row.confirmatory else ", a lead")
+        _reading_words(row, row_sentence(row, control, luck=lucks[row.arm], held=held[row.arm]), lucks[row.arm])
         for row in rows
         if not left(row)
     ]
@@ -2045,14 +2077,17 @@ def pair_blocks(
         TableColumn(key="first_passed", header=f"First {words.verb}", term=words.term),
         TableColumn(key="second_passed", header=f"Second {words.verb}", term=words.term),
         TableColumn(key="change", header="Change (pts)", term="change"),
-        TableColumn(key="interval", header="Interval (pts)", term="interval"),
+        TableColumn(
+            key="interval",
+            header=likely_range_head(
+                [None if pair.p_holm is None else readings.family_size for pair in readings.pairs if pair.interval]
+            ),
+            term="likely range",
+        ),
         TableColumn(key="ahead", header="Ahead"),
     ]
     rows: list[dict[str, TableCell]] = []
-    levels: list[float] = []
     for pair in readings.pairs:
-        if pair.confidence is not None:
-            levels.append(pair.confidence)
         change = _rate_change(forms, pair.change)
         bundle = reports[pair.aspect].bundle if pair.aspect in reports else None
         held = _pair_held(pair, bundle)
@@ -2070,7 +2105,7 @@ def pair_blocks(
                 "change": None,
                 "interval": None
                 if pair.interval is None
-                else forms.interval(TRIAL_PASS_NAME, *pair.interval, kind="trial", change=True).digits,
+                else forms.interval(TRIAL_PASS_NAME, *pair.interval, kind="trial", change=True).text,
                 "ahead": ahead if pair.confirmatory else f"{ahead}, a lead",
             }
         )
@@ -2113,17 +2148,24 @@ def pair_blocks(
             details=True,
         )
     )
+    read: list[tuple[RangeKind, int | None, float]] = [
+        ("decided" if readings.family_size > 1 else "alone", readings.family_size, pair.confidence)
+        if pair.p_holm is not None
+        else ("lead", None, pair.confidence)
+        for pair in readings.pairs
+        if pair.confidence is not None
+    ]
     notes = [CHOICE_NOTE]
     unkept = _unkept(readings, reports)
     if (guarantee := joint_guarantee(readings.alpha, readings.family_size)) is not None:
-        # The package's own words state what the pairs are called at together (owner ruling, level in headings): the
-        # level each pair's interval is read at is the Method's, never this line's. Where they are not shown to
-        # hold it over the looks taken, the level is stated with its condition.
+        # What the pairs are called at together, whose own level is the Methods paragraph's. Where they are not shown to
+        # hold it over the looks taken, it is stated with its condition.
         joint = FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
         notes += _plan_lines(joint, unkept, names) if unkept else [f"Which arm is shown ahead is read at {joint}."]
-    elif levels:
-        notes.append(f"Each interval is read at {_level_text(forms, levels[0])}.")
+    elif read:
         notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names)
+    if said := range_levels([*read, *_aspects_read(reports, forms)]):
+        blocks.append(DisclosureBlock(section="methods", source="comparisons", text=said))
     if readings.family_size and not unkept:
         notes.append(_rate_promised(readings, reports, forms, "shown ahead"))
     notes += [

@@ -858,7 +858,7 @@ def test_a_clear_difference_on_a_recommended_arm_the_document_never_mentions_is_
     (fact,) = _unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), _apart("1017", "greeting_warmth", 0.1, 0.05))
 
     assert fact.figures[0] == "arm:1017"
-    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% is likely, not clear"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% comes up on any campaign"
 
 
 @pytest.mark.parametrize("said", ["key", "block"])
@@ -958,7 +958,8 @@ def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_an
     assert not _unsaid(
         _apart("1017", "calls_three_times", -0.53, 0.0001),
         _apart("1017", "never_topped_up", 0.53, 0.0001),
-        _apart("1017", "production_replicating_cost", 0.001, 0.0001),
+        # Shown, as its stored verdict says, so the fields that cite it untagged claim no more than its luck does.
+        {**_apart("1017", "production_replicating_cost", 0.001, 0.0001), "verdict": "regressed"},
         doc_change=says,
     )
 

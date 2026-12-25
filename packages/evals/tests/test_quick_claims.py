@@ -280,7 +280,9 @@ async def test_a_comparison_ranks_its_arms_on_false_claims_and_the_page_reads_th
     ).run(store=MEMORY)
 
     printed = result.render()
-    assert "False claims per answer (answer.claims, judged): guesses worse than recalls (lower is better)" in printed
+    assert (
+        "False claims per answer (answer.claims, judged): guesses shown worse than recalls (lower is better)" in printed
+    )
     page = report_markdown(result.report)
     assert "| False claims per answer (answer.claims, judged) | 0 | 0.50 (0.17 to 0.96) | +0.50 |" in page
     assert (

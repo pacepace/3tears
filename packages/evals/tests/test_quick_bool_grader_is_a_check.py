@@ -254,7 +254,7 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
 
     assert result.exit_code() == 4
     assert (why := result.why_failed()) is not None and why.startswith(
-        "Right score: wrong worse than good, decided at 6 cases when the evidence reached 21."
+        "Right score: wrong shown worse than good, decided at 6 cases when the evidence reached 21."
     )
 
 
@@ -292,8 +292,8 @@ async def test_a_check_every_arm_ties_on_never_leads_and_the_next_grader_does() 
     ]
 
     assert advised == "tied: Advice: keep C."
-    assert line.startswith("tied: Exploratory: Nearness score: Bad worse than C")
-    assert lead.startswith("Advice: keep C. Nearness score: Bad worse than C")
+    assert line.startswith("tied: Exploratory: Nearness score: Bad shown worse than C")
+    assert lead.startswith("Advice: keep C. Nearness score: Bad shown worse than C")
     assert "Sourced" not in line and "Sourced" not in lead
 
 

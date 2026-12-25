@@ -2168,8 +2168,9 @@ class FamilyComparison(EvalDocumentModel):
         default=False,
         exclude_if=lambda value: not value,
         description=(
-            "Whether this is the one check a pass is made of here, case for case: the row is then the overall pass rate "
-            "under its check's name, no `trial` row repeats it, and it decides wherever the pass rate would."
+            "Whether this is the overall pass rate here, case for case: the one check a pass is made of, or, on a quick "
+            "comparison, a reading it calls that every trial passed exactly where it did. The row is then the pass rate "
+            "under its own name, no `trial` row repeats it, and it decides wherever the pass rate would."
         ),
     )
     control: ComparedCell = Field(description="The control arm's cell under this rig.")

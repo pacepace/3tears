@@ -36,6 +36,7 @@ from threetears.evals.analysis.report.keys.figure import (
 )
 from threetears.evals.analysis.report.keys.luck import (
     contrast_levels,
+    contrast_luck,
     contrast_said,
     cost_contrast,
     cost_multiple,
@@ -393,7 +394,8 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
                 "rules nothing out",
             )
         read = _number(path, contrast.luck, "how often luck alone would give the delta", "share")
-        return replace(read, luck=True, luck_over=contrast.luck_over, luck_lead=contrast.lead)
+        held = contrast_luck(report_input, contrast)
+        return replace(read, luck=True, luck_over=contrast.luck_over, luck_tag=held.tag if held is not None else "")
     if statistic in ("aa_delta", "aa_luck"):
         # Another arm's figures beside this contrast: the control (or the arm) run twice, read on the same measure.
         apart = "how far identical arms read apart on the measure"

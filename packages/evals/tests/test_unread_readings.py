@@ -395,7 +395,7 @@ def test_a_check_s_own_row_reads_the_trials_it_was_not_recorded_on_and_never_cal
     campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
 
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
-    assert "| undecided |" in row and "clearly better" not in row
+    assert "| undecided |" in row and "shown better" not in row
     assert "96 of the control's left out, not read on the other side; 96 of the arm's 160 trials not read |" in row
     assert "not run" not in row
 
@@ -505,7 +505,7 @@ def test_one_failure_among_hundreds_of_trials_withholds_no_call() -> None:
     read = _contrasts(report_input(bundle, counted=True))
     assert {read[measure].verdict for measure in (RESOLVES, CITED, goal_check_measure(FILED))} == {"improved"}
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
-    assert "| clearly better |" in row
+    assert "| shown better |" in row
     assert "1 of the control's left out, the other side failed on it without answering; 1 of the arm's 400" in row
 
 
@@ -664,7 +664,7 @@ def test_an_arm_that_failed_wins_no_claim_on_a_measure_with_no_range_and_every_s
     rows = [line for line in code_page(campaign, bundle).splitlines() if "Depth score" in line and _UNCLAIMED in line]
     assert any("undecided" in row and "not read)" in row for row in rows), "the contrast's row, with no luck figure"
     assert any("undecided: the interval clears the bar only over the trials that were read" in row for row in rows)
-    assert not any(word in row for row in rows for word in ("clearly", "likely better", "improved", "cleared:"))
+    assert not any(word in row for row in rows for word in ("shown better", "likely better", "improved", "cleared:"))
     look, forms = block_look(held, fact_arms(held)), PageForms.of(held)
     compared = compare_table(held, PageCompare(arms=[BRISK], measures=[_DEPTH.name]), look, forms=forms)
     assert compared is not None and _UNCLAIMED.replace("read on it", "read on Depth score") in " ".join(compared.notes)

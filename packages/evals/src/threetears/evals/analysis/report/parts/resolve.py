@@ -18,9 +18,8 @@ from collections.abc import Mapping, Sequence
 
 from threetears.evals.analysis.errors import UnresolvableReference
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
-from threetears.evals.analysis.report.charts import level_head
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, likely_range_level
+from threetears.evals.analysis.report.luck_words import RangeRead
 from threetears.evals.analysis.report.parts import (
     resolve_cells,
     resolve_changes,
@@ -34,10 +33,9 @@ from threetears.evals.analysis.report.parts.charting import ChartContext, KindRe
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.parts.model import PageChart
 from threetears.evals.analysis.report.rows import config_grid
-from threetears.evals.analysis.report.words import label_case
 from threetears.evals.kernel.chart_query import ChartSpec
 
-__all__ = ["resolve_chart"]
+__all__ = ["as_drawn", "chart_and_ranges", "resolve_chart"]
 
 
 def _merged(registries: Mapping[str, Mapping[str, KindResolver]]) -> dict[str, KindResolver]:
@@ -93,6 +91,29 @@ def resolve_chart(
     :raises UnresolvableReference: No resolver draws the chart's kind, or its resolver cannot draw it from the input.
     :raises ValueError: The forms are a code page's or an off-page surface's, which carry no report input.
     """
+    return chart_and_ranges(spec, look, title=title, fallback_title=fallback_title, forms=forms)[0]
+
+
+def chart_and_ranges(
+    spec: ChartSpec,
+    look: PageLook,
+    *,
+    title: str,
+    fallback_title: str = "",
+    forms: PageForms,
+) -> tuple[PageChart, tuple[RangeRead, ...]]:
+    """:func:`resolve_chart`, with how the ranges it draws of its changes are read where they are not the changes'
+    likely ranges: no head states their level, so a page that draws the chart says it in its method.
+
+    :param spec: The stored chart.
+    :param look: The page's look.
+    :param title: As :func:`resolve_chart` takes it.
+    :param fallback_title: As :func:`resolve_chart` takes it.
+    :param forms: As :func:`resolve_chart` takes them.
+    :return: The chart as the page draws it, and how those ranges are read.
+    :raises UnresolvableReference: As :func:`resolve_chart` does.
+    :raises ValueError: As :func:`resolve_chart` does.
+    """
     resolver = _RESOLVERS.get(spec.kind)
     if resolver is None:
         raise UnresolvableReference(
@@ -104,29 +125,23 @@ def resolve_chart(
         forms = forms.over(config_grid(forms.report_input))
     context = ChartContext(spec=spec, look=look, title=title or fallback_title or spec.kind, forms=forms)
     drawn = resolver(context)
-    return PageChart(title=title, chart=drawn.block, notes=list(drawn.notes))
+    return PageChart(title=title, chart=drawn.block, notes=list(drawn.notes)), drawn.read
 
 
 def as_drawn(block: ChartBlock | TableBlock, spec: ChartSpec) -> tuple[str, Sequence[float]]:
     """The interval level and the axis a drawn block prints, for whoever tells of the block beside it: its spec's, but
-    where it draws its changes' likely ranges, whose name and level its head states and whose axis is fitted to them
-    (none is stated); and no level where it draws no interval at all.
+    where it draws ranges of its changes, whose head states what they are in a level's place, and an axis fitted to
+    likely ranges is not stated; and no level where it draws no interval at all.
 
     :param block: The block as it was drawn (:func:`resolve_chart`).
     :param spec: The chart it was drawn from.
     :return: ``(the level, empty for none; the axis's two ends, empty where it is fitted)``.
     """
     if isinstance(block, TableBlock):
-        named = level_head("", LIKELY_RANGE)
-        ranged = (
-            column.header[:1].lower() + column.header[1:]
-            for column in block.columns
-            if column.header.startswith(label_case(named))
-        )
-        return next(ranged, spec.level), ()
+        return next((one.header for one in block.columns if one.key == resolve_table.CHANGE_INTERVAL), spec.level), ()
     data = block.data
     if (name := getattr(data, "range_name", None)) is not None:
-        return level_head(getattr(data, "level", ""), name), ()
+        return name, spec.domain if list(getattr(data, "domain", None) or ()) == list(spec.domain) else ()
     if data is not None and spec.level and hasattr(data, "level") and data.level is None:
         return "", spec.domain
     return spec.level, spec.domain

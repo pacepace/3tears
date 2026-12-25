@@ -13,12 +13,11 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
-from threetears.evals.analysis.report.luck_words import NO_WORSE
+from threetears.evals.analysis.report.luck_words import NO_WORSE, NOT_SHOWN
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 
 __all__ = [
-    "LEADS_BY_LUCK",
     "LEADS_LOW",
     "LEADS_REST",
     "ORDER_NOTE_DECIDED",
@@ -42,9 +41,9 @@ __all__ = [
     "CHECKS_SAID",
     "COMPARED_SAID",
     "CONFOUNDS_NOTE",
-    "COULD_BE_CHANCE",
+    "NOT_SHOWN_HEADING",
     "COMPARED_WITH_TITLE",
-    "EXPECTED_BY_LUCK",
+    "RARE_BY_LUCK",
     "PAIRS_TITLE",
     "PAIR_OF",
     "EXPLORATORY_LEAD",
@@ -73,7 +72,6 @@ __all__ = [
     "SETTING_HEADER",
     "STORED_HEADER",
     "CALLED_HEADER",
-    "CALLED_INTERVAL",
     "CALLED_LEAD",
     "CALLED_LEAD_DECIDED",
     "CALLED_LEVEL",
@@ -143,23 +141,18 @@ PAIR_OF: Final = "{arm} against {base}"
 EXPLORATORY_LEAD: Final = "Leads to follow up: the question was not decided on any of these."
 
 #: What luck alone would make of this many comparisons, beside what was found: the warning a list this long needs.
-EXPECTED_BY_LUCK: Final = (
-    "If the arms were identical, luck alone would make {likely} of these {compared} read likely or better, {clear} of "
-    "them clear. In fact {found_likely} did, {found_clear} of them clear."
-)
-#: The same of the comparisons a campaign is not decided on, by their number alone.
-LEADS_BY_LUCK: Final = (
+RARE_BY_LUCK: Final = (
     "If the versions were identical, luck alone would give {expected} of these {compared} a luck of {edge} or less. In "
     "fact {found} {have} one."
 )
 ABOUT: Final = "about {count}"
 FEWER_THAN_ONE: Final = "fewer than one"
 
-#: An arm's comparisons in groups: what a reader asking which measures got better looks for.
+#: An arm's comparisons in groups: what a reader asking which measures got better looks for, and what is shown of none.
 IN_FAVOUR: Final = "In its favour"
 AGAINST: Final = "Against it"
 NO_DIRECTION: Final = "Different, with no better direction"
-COULD_BE_CHANCE: Final = "Could be chance"
+NOT_SHOWN_HEADING: Final = NOT_SHOWN[0].upper() + NOT_SHOWN[1:]
 NOTHING_THERE: Final = "Nothing."
 #: A lead's groups, by its number: those worth following up, then, folded, the rest.
 LEADS_LOW: Final = "Luck of {edge} or less"
@@ -182,7 +175,6 @@ CALLED_LEAD_DECIDED: Final = (
 )
 CALLED_SAID: Final = "{called} of {tested} called"
 CALLED_LEVEL: Final = "The intervals' confidence is {level}."
-CALLED_INTERVAL: Final = "Interval it is called on"
 CALLED_LEVEL_HEADER: Final = "Its confidence"
 CALLED_HEADER: Final = "Called"
 CALLED_WORDS: Final[dict[str, str]] = {

@@ -176,7 +176,10 @@ class RenderedBlock(BaseModel):
         "outside the query, so a report document's evidence carries it beside the query."
     )
     title: str = Field(description="Its title, its figure keys written out; empty for none.")
-    level: str = Field(description="The interval level it prints; empty where it draws no interval.")
+    level: str = Field(
+        description="What it says of its intervals: their level, or, for ranges of changes, what they are (`Likely range`), "
+        "whose level the page's method states. Empty where it draws no interval."
+    )
     unit: str = Field(description="The unit its values are in; empty for several (a panel each) or none.")
     domain: str = Field(description="Its value axis, low to high, where code fixes one; empty where it is fitted.")
     reference: CitedFigure | None = Field(description="Its reference line's figure, by its key; None for no line.")

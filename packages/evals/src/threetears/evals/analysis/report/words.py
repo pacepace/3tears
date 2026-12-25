@@ -27,7 +27,8 @@ from threetears.evals.analysis.arms import (
     elide_level,
     naming_levels,
 )
-from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, ComparisonVerdict
+from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
@@ -46,8 +47,8 @@ from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
-from threetears.evals.kernel.declaration import CampaignArm
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
+from threetears.evals.kernel.declaration import PASS_RATE_READING, CampaignArm
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_measure, goal_check_of
 from threetears.evals.kernel.surface import DecisionSurface, GuardrailDecision
 
 if TYPE_CHECKING:
@@ -105,8 +106,8 @@ CONFIDENCE_WORDS = worded(
 #: Filled by :func:`comparison_words`.
 COMPARISON_VERDICT_WORDS = worded(
     {
-        "improved": "{arm} better than {control}{better_end}",
-        "regressed": "{arm} worse than {control}{better_end}",
+        "improved": "{arm} shown better than {control}{better_end}",
+        "regressed": "{arm} shown worse than {control}{better_end}",
         "equivalent": "{arm} and {control} equivalent, within the measure's margin",
         "not_separated": left_undecided(["{arm}"], "{control}"),
         "untested": "untested",
@@ -164,6 +165,19 @@ _STORED_CALLED = re.compile(
     rf"(in at most \S+% of campaigns whose versions behave alike)\.(?: {re.escape(ADDED_WITH_NO_PLAN)})?"
 )
 
+#: What the other stored disclosures say of an interval's own level: a quick comparison's bet's, its even hedge's and a lead's.
+_STORED_AT_LEVEL = (
+    (re.compile(r"Each interval is at \S+%: "), "Each interval holds "),
+    (
+        re.compile(
+            r"Each interval is the even hedge's at \S+%: (every difference no read so far has ruled out), each end a \S+% bound "
+            r"on its own side\."
+        ),
+        r"Each interval is the even hedge's: \g<1>.",
+    ),
+    (re.compile(r"Each interval is at \S+%, read on its own\."), "Each interval is read on its own."),
+)
+
 #: Its sentence on each interval's own level.
 _STORED_OWN_LEVEL = re.compile(
     r"Each interval is read on its own, at \S+% unless it states another level: every difference its row's test does not "
@@ -186,13 +200,15 @@ def disclosure_at_each_look(disclosure: str) -> str:
 
 def disclosure_words(disclosure: str) -> str:
     """A family's disclosure, as the bundle stores it, as a page says it: what the family guarantees together, never each
-    interval's own adjusted level, which is the Method's and the glossary's (owner ruling, level in headings). Any other
-    disclosure reads unchanged.
+    interval's own level, which the method states once for the page
+    (:func:`~threetears.evals.analysis.report.luck_words.range_levels`). Any other disclosure reads unchanged.
 
     :param disclosure: The disclosure as stored.
     :return: The disclosure in the page's words.
     """
     said = _STORED_PER_INTERVAL.sub(r"The family's intervals hold together at \g<joint>.", disclosure)
+    for stored, reworded in _STORED_AT_LEVEL:
+        said = stored.sub(reworded, said)
     return _STORED_OWN_LEVEL.sub("Each interval leaves out zero exactly where its row is called better or worse.", said)
 
 
@@ -228,7 +244,7 @@ def written_reason(reason: str | None) -> str | None:
 
 
 def comparison_words(verdict: ComparisonVerdict, arm: str, control: str, *, higher_is_better: bool = True) -> str:
-    """A contrast's verdict in words, each arm by its label: ``v2 better than v1``, ``v2 worse than v1 (lower is
+    """A contrast's verdict in words, each arm by its label: ``v2 shown better than v1``, ``v2 shown worse than v1 (lower is
     better)``, ``the evidence leaves v2 and v1 undecided``.
 
     :param verdict: What the contrast's test came to.
@@ -615,6 +631,38 @@ def reading_heading(
     if reading == "judged":
         return judged_heading(name, declared)
     return reading_name(surface.measure_heading(name, reading))
+
+
+def decided_readings(bundle: AnalysisContextBundle) -> tuple[str, ...]:
+    """The readings an aspect's question is decided on where they are fewer than its evidence holds, as its page heads
+    them: a quick question's one reading, or those its design declared.
+
+    :param bundle: The aspect's evidence.
+    :return: The headings; empty where the pass rate or every reading decides, or nothing does.
+    """
+    surface = bundle_decision_surface(bundle)
+    for family in bundle.multiple_comparisons.families:
+        declared = family.primary_readings if family.decided_by == "declared" else []
+        if named := [family.primary] if family.primary is not None else declared:
+            return tuple(primary_heading(bundle, surface, reading) for reading in named)
+    return ()
+
+
+def primary_heading(bundle: AnalysisContextBundle, surface: DecisionSurface, reading: str) -> str:
+    """A primary reading, as the design names it, as the page heads it (:func:`reading_heading`): the pass rate, a goal
+    check by its name, a judged dimension or a measure by its own.
+
+    :param bundle: The aspect's evidence.
+    :param surface: Its decision surface.
+    :param reading: The reading, as the design names it.
+    :return: The heading.
+    """
+    if reading == PASS_RATE_READING:
+        return reading_heading(surface, TRIAL_PASS_NAME, "trial")
+    if any(judged.name == reading for judged in bundle.judged_measures):
+        return reading_heading(surface, reading, "judged", declared=bundle.judged_label(reading))
+    measure = reading if reading in bundle.measure_catalog else goal_check_measure(reading)
+    return reading_heading(surface, measure, declared=bundle.check_name(measure))
 
 
 #: The overall pass rate as every surface names it: a name, capitalised as every other reading's is.

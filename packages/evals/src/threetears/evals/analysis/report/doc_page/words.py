@@ -13,7 +13,15 @@ from __future__ import annotations
 
 from typing import Final
 
-from threetears.evals.analysis.report.luck_words import LUCK_WITHHELD, NO_WORSE, UNDECIDED, likely_luck
+from threetears.evals.analysis.report.luck_words import (
+    LEAD,
+    LIKELY_RANGE,
+    LUCK_WITHHELD,
+    NO_CLEAR_DIFFERENCE,
+    NO_WORSE,
+    UNDECIDED,
+    chance_luck,
+)
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
@@ -52,7 +60,7 @@ __all__ = [
     "COST_MONTHS",
     "COST_MONTH_OF",
     "COST_NO_VOLUME",
-    "COST_UNCLEAR",
+    "COST_UNSHOWN",
     "DEGRADED_BLOCK",
     "DEGRADED_PAGE",
     "DEGRADED_TABLE",
@@ -98,7 +106,6 @@ __all__ = [
     "PAGE_WORD",
     "PASS_HEAD",
     "PASS_RATE_NAME",
-    "RANGE_HEADER",
     "RANGE_LIKELY",
     "RANGE_SAID",
     "RANGE_TITLE",
@@ -111,6 +118,7 @@ __all__ = [
     "RUNS_REMEDY",
     "MONTH_SAID",
     "MONTH_TERM",
+    "RANGES_TERM",
     "RUNS_TERM",
     "RUN_ENDED",
     "SCALE_ON",
@@ -126,7 +134,6 @@ __all__ = [
     "SURE_BOTH",
     "SURE_COST",
     "SURE_FELL",
-    "SURE_HEAD",
     "STANDS_ALONE",
     "STANDS_CASES",
     "READ_TIMES",
@@ -139,7 +146,9 @@ __all__ = [
     "SURE_LEAD_SHORT",
     "SURE_ON",
     "SURE_ON_MORE",
-    "SURE_ON_SHORT",
+    "SURE_LEANS",
+    "SURE_OF",
+    "SURE_OTHER",
     "SURE_QUALITY",
     "SURE_SAID",
     "SWITCH_FROM",
@@ -227,8 +236,8 @@ OVER_ON: Final = "{measure} {over}"
 OVER_COST: Final = "Cost"
 
 #: What a drawn range prints under itself, and why a row draws none.
-RANGE_LIKELY: Final = "likely {range}"
-RANGE_TITLE: Final = "Change {change}, likely {range}"
+RANGE_LIKELY: Final = f"{LIKELY_RANGE} {{range}}"
+RANGE_TITLE: Final = f"Change {{change}}, {LIKELY_RANGE} {{range}}"
 NO_RANGE: Final[dict[str, str]] = {
     **{reason: f"no range: {held.why}" for reason, held in LUCK_WITHHELD.items()},
     "unpaired": "no range: cases not paired",
@@ -238,9 +247,6 @@ NO_RANGE: Final[dict[str, str]] = {
     "unheld": "no range held",
 }
 
-#: The table's head over the range or its reason, where a table is laid out in pipes.
-RANGE_HEADER: Final = "Likely change"
-
 #: What a comparison cell says for an arm that ran on the aspect and holds no figure on the measure.
 NOT_READ: Final = "not read"
 
@@ -249,8 +255,8 @@ NOT_COMPARED: Final = "not compared"
 
 #: What the engine's own test came to, where no luck figure is held: said before its range.
 ENGINE_VERDICTS: Final[dict[str, str]] = {
-    "improved": "{arm} better",
-    "regressed": "{arm} worse",
+    "improved": "{arm} shown better",
+    "regressed": "{arm} shown worse",
     "equivalent": NO_WORSE,
     "not_separated": UNDECIDED,
     "untested": NOT_TESTED_LABEL,
@@ -279,8 +285,8 @@ CASES_SAID: Final = "{cases} cases tried {tries} each."
 #: ``on`` the tests it is known for where that is not all of them, and ``SIZE_VARIES`` where the tests differ. It names
 #: the luck those words are read at, since a launch's estimate of the same run states a figure at another.
 MISSED_GAP: Final = (
-    "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
-    f"likely or clear ({likely_luck()})."
+    "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may read here as "
+    f"{NO_CLEAR_DIFFERENCE} ({chance_luck()})."
 )
 #: The same where the campaign is decided on several comparisons, whose words say what is shown among them all.
 MISSED_UNSHOWN: Final = "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not be shown here."
@@ -298,7 +304,7 @@ TRIED_UP_TO: Final = "up to {count} times"
 
 #: Under the table: what its drawn line is, by the colour of the one arm it compares; how far one version run twice read
 #: apart; and the aspects a measure was not read on, or luck was withheld on.
-RANGE_SAID: Final = "The {colour} line is where the true change likely lies; the upright line is no change."
+RANGE_SAID: Final = "The {colour} line is the change's {head}; the upright line is no change."
 LINE_COLOURS: Final[dict[str, str]] = {
     "--s1": "blue",
     "--s2": "magenta",
@@ -353,6 +359,9 @@ MONTH_SAID: Final = (
     "make, or leave out some it does."
 )
 
+#: Method's entry on the likely ranges the page draws and prints: the level each is read at.
+RANGES_TERM: Final = "Likely ranges"
+
 #: What page one's table is read with and had no line for.
 TABLE_TERM: Final = "Page one's table"
 RUNS_LISTED: Final = "By id: {runs}."
@@ -401,23 +410,20 @@ DO_NOTHING: Final = "Nothing changes yet: the report recommends no version."
 #: What would change the call, from the condition the document gives its weightiest caveat.
 CHANGE_IF: Final = "If {condition}."
 
-#: How sure, counted from the table's bands. A measure's strength, then how its tests fell; "partly shown" where the
-#: campaign calls some of them and not the rest.
+#: How sure, counted from the table's rows: what is shown of a measure and on how many of its tests, then how the rest fell.
 SURE_COST: Final = "Cost"
 SURE_QUALITY: Final = "Quality"
-SURE_HEAD: Final[dict[str, str]] = {
-    "some": "partly {clear}",
-    "shown": "partly shown",
-    "within": NO_WORSE,
-    "open": UNDECIDED,
-    "few": "too few cases to tell",
-    "none": "no luck figure",
-}
 SURE_ALL: Final = "in all {count} tests"
 SURE_BOTH: Final = "in both tests"
 SURE_ON: Final = "on {count} of {tests} tests"
-SURE_ON_SHORT: Final = "on {count} of {tests}"
 SURE_ON_MORE: Final = "on {count}"
+#: The tests that lean a way and are not shown to.
+SURE_LEANS: Final[dict[str, str]] = {
+    "one": "{which} leans {way} but is not shown",
+    "many": "{which} lean {way} but are not shown",
+}
+SURE_OF: Final = "{count} of {tests} tests"
+SURE_OTHER: Final = "the other"
 #: How a test fell that no band speaks for.
 SURE_FELL: Final[dict[str, str]] = {
     "within": NO_WORSE,
@@ -426,7 +432,7 @@ SURE_FELL: Final[dict[str, str]] = {
 }
 #: How sure a measure the campaign is not decided on is: its luck as a number, and no word for it.
 SURE_LEAD: Final = "**{name}:** luck alone would do this {luck} of the time, a lead."
-SURE_LEAD_SHORT: Final = "**{name}** a lead (luck {luck})"
+SURE_LEAD_SHORT: Final = "**{name}:** a lead (luck {luck})"
 #: What the call stands on: the surest figure it turns on, among how many comparisons, over how many cases, and which read
 #: this is where no number of them was planned.
 STANDS_ON: Final = "{test}: luck alone would do this {luck}{over}."
@@ -453,11 +459,12 @@ COST_EACH: Final = "each against {arm},"
 COST_ACROSS: Final = ", depending on the test"
 #: Which tests a saving or an extra cost is not shown on, beside it: the one a campaign has, the one or two by name, how
 #: many of several, or every one.
-COST_UNCLEAR: Final[dict[str, str]] = {
-    "one": " (not clear)",
-    "named": " (not clear on {places})",
-    "some": " (not clear on {count} of {tests} tests)",
-    "all": " (not clear on any test)",
+COST_UNSHOWN: Final[dict[str, str]] = {
+    "one": " (not shown)",
+    "named": " (not shown on {places})",
+    "some": " (not shown on {count} of {tests} tests)",
+    "all": " (not shown on any test)",
+    "lead": f" ({LEAD})",
 }
 COST_ABOUT: Final = "about {gap}"
 COST_MONTH: Final = "{gap} a month: this eval's cost {one} times the team's estimate of {volume} {noun} a month."

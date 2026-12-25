@@ -94,7 +94,7 @@ per case, ``.control_n_cases`` the control's where they differ, ``.paired`` the 
 reads how often two identical arms would differ by at least the delta. It prints only in the words
 :mod:`~threetears.evals.analysis.report.luck_words` holds: its share, ``|said`` for the phrase that completes "luck
 alone would do this", ``|tag`` for its band. A contrast's ``.verdict`` and a reading's say the direction as strongly as
-that figure supports (``likely worse``) wherever the input holds it, so no sentence's verdict disagrees with its luck.
+that figure supports (``shown worse``) wherever the input holds it, so no sentence's verdict disagrees with its luck.
 
 **A figure held on more than one aspect is named by its aspect.** Every figure that sits on an aspect has an
 ``aspects.<aspect>.`` form. Where the input holds a contrast's arm and measure, a stratum id or a contrast family on

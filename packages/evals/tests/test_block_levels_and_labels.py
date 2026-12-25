@@ -219,8 +219,8 @@ def test_a_forest_holding_a_stepped_reading_prints_the_level_of_the_interval_it_
     for name, aspect, reading in found:
         held = _inputs()[name]
         block, chart = _forest(held, aspect, _beside(held, aspect, reading))
-        assert block.level == chart.level == _within(reading), (name, aspect, reading.arm)
-        assert block.level == format_figure(
+        assert (block.level, chart.level) == (chart.range_name, _within(reading)), (name, aspect, reading.arm)
+        assert chart.level == format_figure(
             resolve(f"aspects.{aspect}.reading.{reading.arm}.level", held), forms=PageForms.of(held)
         )
         _drew_within(chart, held, aspect)
@@ -241,7 +241,7 @@ def test_a_forest_over_readings_at_different_levels_draws_at_the_one_level_it_dr
     assert mixed, "no aspect holds two readings"
     for name, held, aspect in mixed:
         block, chart = _forest(held, aspect.id, [r.arm for r in aspect.readings])
-        assert block.level == chart.level == _within(aspect.readings[0]), (name, aspect.id)
+        assert (block.level, chart.level) == (chart.range_name, _within(aspect.readings[0])), (name, aspect.id)
         assert {row.id for row in chart.rows} == {r.arm for r in aspect.readings}
         _drew_within(chart, held, aspect.id)
         bars = _bars(held, aspect.id, [r.arm for r in aspect.readings])
@@ -253,7 +253,7 @@ def test_a_reading_with_a_within_interval_and_no_gain_fields_draws_at_its_level(
     held = _inputs()[name]
     stripped = _with_reading(held, aspect_id, reading.model_copy(update={"interval": None, "confidence": None}))
     block, chart = _forest(stripped, aspect_id, _beside(stripped, aspect_id, reading))
-    assert block.level == chart.level == _within(reading)
+    assert (block.level, chart.level) == ("Range the margin is read on", _within(reading))
     _drew_within(chart, stripped, aspect_id)
     assert format_figure(
         resolve(f"aspects.{aspect_id}.reading.{reading.arm}.level", stripped), forms=PageForms.of(stripped)

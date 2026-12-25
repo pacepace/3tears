@@ -14,6 +14,7 @@ from typing import Final
 
 from threetears.evals.analysis.report.keys.figure import MULTIPLE_UNIT, Figure
 from threetears.evals.analysis.report.cost_unit import MoneySet
+from threetears.evals.analysis.report.luck_words import LEAD
 from threetears.evals.analysis.report.keys.reads import _the_page_s_cost, cost_set
 from threetears.evals.analysis.report.keys.settle import _ON_ASPECT, _family_of
 from threetears.evals.analysis.report.keys.vocabulary import (
@@ -166,8 +167,7 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
     if field == "luck":
         read = _number(path, part.luck, "how often luck alone would give the source's gap", "share")
         # No campaign is decided on a part of its cost.
-        decides = any(one.luck_over is not None for one in report_input.contrasts)
-        return replace(read, luck=True, luck_lead=decides)
+        return replace(read, luck=True, luck_tag=LEAD)
     return _number(path, part.gap_share, "the source's share of the cost gap", "share", whole=True)
 
 

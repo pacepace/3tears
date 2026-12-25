@@ -132,8 +132,9 @@ def _check(apart: float) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("luck", "delta", "said", "so", "strength"),
     [
-        (0.0004, -0.08, "under 0.1% of the time", "1017 clearly worse", "clear"),
-        (0.05, -0.03, "5% of the time", "1017 likely worse", "likely"),
+        (0.0004, -0.08, "under 0.1% of the time", "1017 shown worse", "shown"),
+        (0.05, -0.03, "5% of the time", "1017 shown worse", "shown"),
+        (0.0501, -0.03, "6% of the time", "1017 likely worse, not shown", "likely"),
         (0.2, -0.02, "20% of the time", "no clear difference", "chance"),
         # Over the campaign's sixteen comparisons a figure past half is a bound that stops at 1, so no share is said.
         (1.0, 0.0, "often", "no clear difference", "chance"),
@@ -187,7 +188,7 @@ def test_under_the_table_one_line_says_what_its_drawn_line_and_luck_are_then_the
 
     once, scaled = _page(_comparing([_OTHER], ["passed"])), _page(_comparing([_OTHER], ["passed"]), twice)
     line = (
-        f"The magenta line is where the true change likely lies; the upright line is no change. "
+        "The magenta line is the change's likely range (adjusted for 16 comparisons); the upright line is no change. "
         f"{how_to_read_luck(16, rereads=True)}"
     )
     promised = shown_means(0.05, fewest=299)
@@ -273,7 +274,7 @@ def test_a_call_that_favours_the_version_that_lost_more_trials_says_what_they_co
 
     page = _page(_comparing([_OTHER], ["passed"]), losing)
     (row,) = _rows(page)
-    assert row.shown and row.so == f"1017 clearly {'better' if delta > 0 else 'worse'}"
+    assert row.shown and row.so == f"1017 shown {'better' if delta > 0 else 'worse'}"
     for form in (doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)):
         assert "If they failed, " not in form if said is None else said in html.unescape(form)
 
@@ -345,7 +346,7 @@ def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_s
     assert (passed.measure, cost.measure) == ("Pass rate", "Production cost, per 1,000 replies")
     (row,) = cost.rows
     assert re.fullmatch(r"\$[\d.]+", row.control_value) and re.fullmatch(r"\$[\d.]+", row.value)
-    assert re.fullmatch(r"costs [\d.]+(×|%) (as much|more) \(clear\)", row.so), row.so
+    assert re.fullmatch(r"costs [\d.]+(×|%) (as much|more) \((shown|likely, not shown)\)", row.so), row.so
     drawn = doc_page_html(page).split('data-part="compare"')[1].split("</table>")[0]
     assert drawn.count('scope="colgroup"') == 2 and drawn.count("per 1,000 replies") == 1
 
@@ -909,10 +910,10 @@ def test_a_block_is_titled_by_its_caption_above_it_and_what_its_lines_are_for_is
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
     for form in (written, markdown, text):
         first, second = form.index("First look."), form.index("Second look.")
-        told = form.index("It assumes nothing about how results vary")
-        assert first < told < second and form.count("It assumes nothing about how results vary") == 1
+        told = form.index("the margin is read by a test of its own")
+        assert first < told < second and form.count("the margin is read by a test of its own") == 1
     drawn = written[written.index("First look.") - 40 :]
-    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("It assumes nothing about")
+    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("the margin is read by a test of its own")
 
 
 @pytest.mark.parametrize(

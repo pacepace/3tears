@@ -27,7 +27,7 @@ Spend your call budget on what the decision rests on. `action='help'` lists the 
 
 ## How sure a finding is
 
-A comparison carries a luck figure: if both arms behaved alike, how often would a gap this big appear? Under 1% is clear, 1% to 10% is likely, over 10% could be chance. Page one explains this once; after that a finding carries a tag, "10 points lower (likely)".
+A comparison carries a luck figure: if both arms behaved alike, how often would a gap this big appear? 5% or less is shown, over 5% to 10% is likely, not shown, and over 10% could be chance. Page one explains this once; after that a finding carries a tag, "10 points lower (likely, not shown)".
 
 On what the campaign is decided on, that figure covers every such comparison and every time it was read. It is the one the campaign's own call is made by, and at 5% or less the gap is shown. **Every other difference is a lead,** tagged "a lead", with a luck of its own. A lead is given by its numbers and called one, never shown or clear, and the call does not rest on one, cost aside: a cost gap luck can't explain may settle a call whose quality shows no clear difference. Page one can hold a lead that bears on the call when its luck times the number of comparisons read on that arm stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred, or when it leans the same way on every aspect it was read on, three or more. A finding that spans several comparisons is as strong as the weakest of them.
 

@@ -249,7 +249,7 @@ What it printed, first lines and errors:
 
 ```text
 compare: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
-compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 ...
 v1 (control): 90 result(s): 90 scored
   Whole invoice score: 81%, 73 of 90 trials
@@ -265,7 +265,7 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
 and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
-| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (a lead (luck 12%)) |
+| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (a lead (luck 12%); the question is decided on Whole invoice score) |
 | ▸ v1 | Whole invoice score | 81% ± 7 (n=90 over 30 cases) | 100% ± 0 (n=30 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 43% ± 13 (n=30 over 10 cases) |
 | v2 | Whole invoice score | 99% ± 1 (n=89 over 30 cases) | 100% ± 0 (n=29 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 97% ± 3 (n=30 over 10 cases) |
 ```
@@ -328,9 +328,9 @@ What it printed, and three rows of its page (both arms, the cases that would set
 
 ```text
 margin: Advice: keep high. low could be up to 14 points behind high, past the 5 points you allow.
-margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 16 points worse or 15 better. The margin is read by its own test, which allows low to be as much as 14 points worse. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The likely range allows low to be as much as 16 points worse or 15 better. The margin is read by its own test, which allows low to be as much as 14 points worse. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
-| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (a lead (luck 77%); unclear against the margin) |
+| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (a lead (luck 77%); unclear against the margin; the question is decided on Whole invoice score) |
 | low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |
 | Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
 ```

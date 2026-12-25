@@ -300,8 +300,8 @@ def test_both_roles_read_a_luck_in_the_pages_three_bands_and_call_every_other_di
         assert "as strong as the weakest of them" in text, name
         assert "no luck figure" in text.lower(), f"{name} says nothing of arms that were not paired"
     statistics = skill.files["statistics.md"]
-    for row, luck in (("| under 1% |", 0.005), ("| 1% to 10% |", 0.05), ("| over 10% |", 0.2)):
-        assert f"{row} {LUCK_TAGS[luck_band(luck)]} |" in statistics
+    for row, luck in (("| 5% or less |", 0.05), ("| over 5%, to 10% |", 0.1), ("| over 10% |", 0.2)):
+        assert f"{row} {LUCK_TAGS[luck_band(luck, called=luck <= SIGNIFICANCE_ALPHA)]} |" in statistics
     assert '**High luck is never "the same".**' in statistics
     assert 'without one, write "no clear difference"' in statistics
     assert '| "No clear difference", naming no direction. |' in statistics
@@ -356,7 +356,7 @@ def test_page_one_is_a_capped_decision_and_a_caveat_is_one_plain_clause() -> Non
         "it names its measure by the page's own name for it and carries both numbers or the one gap"
         in rows["`decision`"]
     )
-    assert 'Never type one: a typed "(clear)"' in writing
+    assert 'Never type one: a typed "(shown)"' in writing
     assert 'No "only if", no second sentence' in principles
     assert "You don't order them." in principles
 

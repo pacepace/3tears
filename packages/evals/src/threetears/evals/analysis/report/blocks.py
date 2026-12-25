@@ -265,7 +265,7 @@ class Verdict(EvalDocumentModel):
 
     The source of truth for every verdict the report prints: the contrasts table's ``verdict`` cell and the
     guardrails table's ``decision`` cell are each a verdict's :attr:`words`, rendered from it, never the reverse; an
-    contrast's cell in its short form (``likely worse``), since its row names both arms and has a column for its luck.
+    contrast's cell in its short form (``shown worse``), since its row names both arms and has a column for its luck.
     """
 
     kind: VerdictKind = Field(description="A contrast against the control, a bar on one cell, or a guardrail.")
@@ -583,6 +583,11 @@ class TableCell(EvalDocumentModel):
             "luck is its own and which is called neither better nor worse. On a quick comparison, None on every gap but "
             "a lead."
         ),
+    )
+    called: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether that gap is shown: called better or worse by the test that decides it.",
     )
     status: ChartStatus | None = Field(
         default=None,

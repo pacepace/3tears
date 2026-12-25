@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from threetears.evals.analysis import report_html
 from threetears.evals.analysis.report.chart_svg import DRAWERS
@@ -152,6 +153,7 @@ def _scorecard() -> TableBlock:
 def _page(*, static: bool) -> str:
     charts = [("forest", "Margin", MARGIN), ("forest", "Grouped", GROUPED), ("dot_interval", "Cost", COST)]
     charts += [("bars", "Dots", DOTS), ("bars", "Noted", NOTED_BARS), ("scatter_frontier", "Scatter", SCATTER)]
+    charts += [("forest", "Headed", HEADED), ("dot_interval", "Headed dots", HEADED)]
     blocks: list[Any] = [
         {"kind": "chart", "section": "memo", "chart": kind, "title": title, "data": data}
         for kind, title, data in charts
@@ -232,6 +234,21 @@ NOTED_BARS: dict[str, Any] = {
     "reference": {"value": 12, "label": "floor", "kind": "floor"},
 }
 
+#: A forest whose change lines leave the margin's label no room beside a long head: the billing chart of ``prototype2/s1``.
+HEADED: dict[str, Any] = {
+    "rows": [
+        {"label": "v2", "value": -60, "lo": -91, "hi": -13, "note": "-60 pts, shown worse (luck 2%)"},
+        {"label": "v3", "value": -5, "lo": -29, "hi": 24, "note": "-5 pts, no clear difference"},
+    ],
+    "domain": [-92, 39],
+    "fmt": "+pts",
+    "level": "99.84% (adjusted for 18 comparisons)",
+    "range_name": "Range the margin is read on (adjusted for 18 comparisons)",
+    "reference": {"value": -10, "label": "margin -10 pts; shaded: no worse than the margin", "kind": "margin"},
+    "zero_label": "no change vs production (90%, 18 of 20 trials)",
+    "better": "right",
+}
+
 #: A 12 px label's box as the drawing estimates it, in the face a host's frame falls back to.
 _WIDTH_PER_CHAR = 12 * 0.55 * 1.08
 
@@ -309,6 +326,30 @@ def test_a_gate_scatter_s_budget_line_stops_short_of_the_floor_s_label(width: in
     budget = [segment for segment in _floor_segments(drawn) if segment[0] == segment[2]]
     assert budget and box[0] < budget[0][0] < box[2], "the control: the label runs across the budget's x"
     assert not [segment for segment in budget if _crosses(segment, box)], (box, budget)
+
+
+@pytest.mark.parametrize("width", [360, 480, 640, 800, 960, 1072])
+@pytest.mark.parametrize("domain", [[-92, 39], [-40, 80], [-30, 60]], ids=["right", "middle", "left"])
+@pytest.mark.parametrize("kind", ["forest", "dot_interval", "bars"])
+def test_a_margin_s_label_and_the_head_stand_apart_wherever_the_margin_is(
+    kind: str, domain: list[int], width: int
+) -> None:
+    """The two share a row only where they stay apart in the wider face a host's frame falls back to, else the margin's
+    label takes a row of its own above the head, whole wherever one side of its line has the room."""
+    models: dict[str, type[BaseModel]] = {"forest": ForestChart, "dot_interval": DotIntervalChart, "bars": BarsChart}
+    drawn, _ = DRAWERS[kind](models[kind].model_validate(HEADED | {"domain": domain}), width)
+    found = re.findall(
+        r'<text x="([-\d.]+)" y="([-\d.]+)" text-anchor="(\w+)" class="tick">((?:<tspan[^>]*>[^<]*</tspan>)+|[^<]+)<',
+        drawn,
+    )
+    texts = [(float(x), float(y), anchor, re.findall(r">([^<]+)<", f">{text}<")) for x, y, anchor, text in found]
+    (margin,) = [one for one in texts if one[3][0].startswith("margin")]
+    (head,) = [one for one in texts if one[3][0].startswith("Range the margin")]
+    wide = len(HEADED["reference"]["label"]) * _WIDTH_PER_CHAR
+    assert len(margin[3]) == 1 or wide > max(margin[0], width - margin[0]), margin
+    last = margin[1] + 13 * (len(margin[3]) - 1)
+    ours, theirs = _box(margin[0], last, margin[3][-1].strip(), margin[2]), _box(head[0], head[1], head[3][0], head[2])
+    assert last <= head[1] - 13 or ours[2] < theirs[0] or theirs[2] < ours[0], (margin, head)
 
 
 @pytest.mark.parametrize("width", [360, 640, 960])

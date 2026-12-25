@@ -160,3 +160,12 @@ date = 2026-12-25
 basis = "unmeasured"
 monthly_envelope_usd = 50
 reason = "the owner's rulings of 2026-12-24 that 'shown better' and 'shown worse' mean luck of 5% or less over everything the campaign is decided on and every time it was read, and that nothing else decides: the writer and the editor are told that on those readings the luck figure is the one the campaign's own call is made by, that every other difference is a lead, given by its numbers and called one, which leads earn a place on page one, that a gate, floor or margin keeps its own stricter test, and that a row held back claims no direction; the round-b note reads its pass rates so, its headline says 'no clear gain in quality' where it said 'mixed', and its other differences are leads; the rubric is unchanged; no paid write was approved for it; not measured"
+
+[[shipped]]
+skill = "c75fcb11cde8a997b7e2c83dd4f1da8210f61e9b4c32fefd115d482cbcd48b8e"
+analyst = "3bc3c21cf6e3acd071c5b0cbd59f7b6b625139660c0992b15f6b95e1ce0a3673"
+editor = "7fd5f9e1ae86549b7ffbb0f2979be47ebac96223e380966193fcc462f9ba698e"
+date = 2026-12-25
+basis = "unmeasured"
+monthly_envelope_usd = 50
+reason = "the owner's ruling of 2026-12-25 that a gap the campaign calls has one word, 'shown', at 5% luck or less, and that one over 5% to 10% is 'likely, not shown': the table that turns luck into words, and the tagged finding the writer and the editor are each shown, say so in place of 'clear' under 1% and 'likely' to 10%; the rubric is unchanged; no paid write was approved for it; not measured"

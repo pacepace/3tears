@@ -6,14 +6,14 @@
 |---|---|---|---|
 | read once | 40 | 65% (26 of 40 cases) | 80% · +15 pts (no clear difference (luck 50% or more)) |
 | read twice | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
-| All aspects (equal weight) | — | 72% (mean of the aspects above, each weighted equally) | 78% · +6 pts (a lead; 95% interval -6 to +18) |
+| All aspects (equal weight) | — | 72% (mean of the aspects above, each weighted equally) | 78% · +6 pts (a lead; likely range -6 to +18) |
 
 <details><summary>By aspect, arm by arm</summary>
 
-| Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (pts) | Margin (pts) | Called |
+| Aspect | Arm | Cases | ▸ control | Arm passed | Change | Luck alone would do this | So | Likely range (adjusted for 4 comparisons) | Margin (pts) | Called |
 |---|---|---|---|---|---|---|---|---|---|---|
-| read once | candidate | 40 | 26 of 40 | 32 of 40 | +15 pts | often | no clear difference | -7 to +38 | — | No call |
-| read twice | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | often | no clear difference | -31 to +27 | — | No call |
+| read once | candidate | 40 | 26 of 40 | 32 of 40 | +15 pts | often | no clear difference | -7 to +38 pts | — | No call |
+| read twice | candidate | 40 | 31 of 40 | 30 of 40 | -3 pts | often | no clear difference | -31 to +27 pts | — | No call |
 
 </details>
 
@@ -29,13 +29,13 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 
 **Against control**
 
-| Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
+| Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range (adjusted for 4 comparisons) | Cases |
 |---|---|---|---|---|---|---|---|
 | Ok check | 65% (50 to 78) | 80% (65 to 90) | +15 pts | often | no clear difference | -7 to +38 pts | 40 paired |
 
 <details><summary>Calls and statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | 99.17% interval (adjusted for 4 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
+| Question | Reading | Arm | Control mean | Arm mean | Likely range (adjusted for 4 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
 |---|---|---|---|---|---|---|---|---|---|
 | Q1 | Ok check | candidate | 65% | 80% | -7 to +38 pts | No call | 0.28 | 0.29 | 0.88 |
 
@@ -62,7 +62,7 @@ Automatic gates read these calls. A gap is called at a luck of 5% or less, which
 
 The question is decided on the primary readings its design declared (Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 4 comparisons, corrected together by Holm's method, 1 of them here: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike. Its design plans no number of looks, so this one, look 1, may spend half of that 5% and leaves the rest to later ones. Each interval leaves out zero exactly where its row is called better or worse.
 
-These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own luck; none is corrected with another or called better or worse, so a difference among them is one for a later question to ask. Each interval is at 95%, read on its own.
+These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own luck; none is corrected with another or called better or worse, so a difference among them is one for a later question to ask. Each interval is read on its own.
 
 No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
@@ -74,15 +74,15 @@ No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 **Against control**
 
-| Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range | Cases |
+| Reading | ▸ control | candidate | Change | Luck alone would do this | So | Likely range (adjusted for 4 comparisons) | Cases |
 |---|---|---|---|---|---|---|---|
-| Field accuracy | 0.582 (0.561 to 0.603) | 0.667 (0.639 to 0.694) | +0.085 | under 0.1% of the time | clearly better | +0.051 to +0.118 | 40 paired |
+| Field accuracy | 0.582 (0.561 to 0.603) | 0.667 (0.639 to 0.694) | +0.085 | under 0.1% of the time | shown better | +0.051 to +0.118 | 40 paired |
 | Fields stripped | 5.0 | 5.0 | 0 | often | no clear difference | no variation (all 5.0) | 40 paired |
 | Ok check | 78% (62 to 88) | 75% (60 to 86) | -3 pts | often | no clear difference | -31 to +27 pts | 40 paired |
 
 <details><summary>Calls and statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | 99.72% interval (adjusted for 4 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
+| Question | Reading | Arm | Control mean | Arm mean | Likely range (adjusted for 4 comparisons) | Called | Hedges' g | Pairing r | Adjusted p |
 |---|---|---|---|---|---|---|---|---|---|
 | Q1 | Field accuracy | candidate | 0.582 | 0.667 | +0.051 to +0.118 | Better | 1.25 | 0.64 | < 0.001 |
 | Q1 | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call | — | — | 1.00 |
@@ -103,7 +103,7 @@ No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 
 ## Methods
 
-The campaign is decided on 4 comparisons, corrected together. So each interval is read at 99.17% to 99.72%, not 95%. If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most 5%.
+The 4 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at 99.17% to 99.72%. A lead's likely range is read on its own, at 95%. If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most 5%.
 
 A figure across aspects weighs every aspect alike, and its interval takes the aspects as independent.
 

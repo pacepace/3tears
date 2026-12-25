@@ -1309,7 +1309,7 @@ class ContrastRow(_Fact):
     aspect: str | None = Field(description="The aspect it is read on, where it names one.")
     confounds: list[str] = Field(description="Its confounds, by caveat id (caveats_list says what each touches).")
     figures: list[CitedFigure] = Field(
-        description="Its delta, interval, verdict (what the delta comes to by its luck: `likely worse`), adjusted p, "
+        description="Its delta, interval, verdict (what the delta comes to: `shown worse`), adjusted p, "
         "luck (how often two identical arms would differ this much; its key takes `|said` and `|tag`), range (how big "
         "the delta could be by the same reading), level, "
         "materiality, why, and where the input states them, "

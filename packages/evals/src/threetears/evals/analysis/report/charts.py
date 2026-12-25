@@ -648,10 +648,10 @@ _GLOSSED_LEVEL = re.compile(r"^(\S+) (\(.+\))$")
 
 def _interval_head(level: str | None, name: str | None = None) -> str:
     """A values table's interval column head: ``95% interval``; a glossed level keeps its gloss last, as the chart's
-    head does (``95% interval (adjusted for 16 comparisons)``); what the chart calls its intervals (``range_name``),
-    then the level (``Likely range, 90%``)."""
+    head does (``95% interval (adjusted for 16 comparisons)``); what the chart calls its intervals where it names them
+    (``range_name``), with no level."""
     if name:
-        return f"{name[:1].upper()}{name[1:]}, {level}"
+        return f"{name[:1].upper()}{name[1:]}"
     glossed = _GLOSSED_LEVEL.fullmatch(level or "")
     return f"{glossed[1]} interval {glossed[2]}" if glossed else f"{level} interval"
 
@@ -664,10 +664,12 @@ _LEVEL_HEAD_WORDS = (
 )
 
 
-#: What a chart's ``range_name`` says, on the kinds that draw a change's likely range.
+#: What a chart's ``range_name`` says, on the kinds that draw ranges of changes.
 _RANGE_NAME_WORDS = (
-    "What the chart calls its intervals, where they are not plainly intervals at the level (`likely range`): its head "
-    "prints the name, then the level (`likely range, 90%`). None for intervals."
+    "What the chart calls its intervals, where they are ranges of changes: `Likely range`, or `Range the margin is read "
+    "on`, with how many comparisons they are adjusted for where that is several (`Likely range (adjusted for 16 "
+    "comparisons)`). Its head prints the name and no level, which the page's method states. None for the intervals of "
+    "what each arm did by itself."
 )
 
 #: What a chart's ``unit_head`` says, on the kinds whose values are amounts of something counted.
@@ -682,25 +684,21 @@ def _value_head(name: str, unit: str | None) -> str:
     return f"{name}, {unit}" if unit else name
 
 
-def level_head(level: str, name: str | None = None) -> str:
+def level_head(level: str) -> str:
     """An interval level as a chart's head prints it (the kit's ``kLevelHead``): ``95% intervals``; a glossed level
-    keeps its gloss last, ``99.7% intervals (95% across 16 comparisons)``; a chart that names its intervals, the name
-    first (``likely range, 90%``).
+    keeps its gloss last, ``99.7% intervals (95% across 16 comparisons)``.
 
     :param level: The level, as a chart carries it.
-    :param name: What the chart calls its intervals (``range_name``); None for intervals.
     :return: The head.
     """
-    if name:
-        return f"{name}, {level}"
     glossed = _GLOSSED_LEVEL.fullmatch(level)
     return f"{glossed[1]} intervals {glossed[2]}" if glossed else f"{level} intervals"
 
 
 def drawn_head(chart: object) -> str:
-    """What a chart's head prints (the kit's ``kHead``): what its values are in (``unit_head``), then its level: its
-    ``level_head`` where its page set one (empty for nothing), else the level's own head (:func:`level_head`), else
-    nothing.
+    """What a chart's head prints (the kit's ``kHead``): what its values are in (``unit_head``), then what its intervals
+    are: its ``level_head`` where its page set one (empty for nothing), else what it calls them (``range_name``), else its
+    level's own head (:func:`level_head`), else nothing.
 
     :param chart: The chart or the panel as drawn: any kind, a kind carrying no level printing nothing.
     :return: The head; empty for none.
@@ -709,7 +707,7 @@ def drawn_head(chart: object) -> str:
     said: str | None = getattr(chart, "level_head", None)
     level: str | None = getattr(chart, "level", None)
     if said is None:
-        said = level_head(level, getattr(chart, "range_name", None)) if level else ""
+        said = getattr(chart, "range_name", None) or (level_head(level) if level else "")
     return " · ".join(part for part in (unit, said) if part)
 
 

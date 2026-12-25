@@ -20,7 +20,7 @@ from typing import Any
 
 import pytest
 
-from threetears.evals import Eval
+from threetears.evals import Eval, Result
 from threetears.evals.analysis.gate import gate_verdicts
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.blocks import TableBlock
@@ -416,7 +416,7 @@ def test_where_no_version_is_judged_the_first_sentence_is_what_stopped_it() -> N
     moment = _at([*waits, *_pair("tone", _dropped(9), base=14)], aspects=_TWO, planned=1)
     page = moment.page()
     assert "On billing: v2's run failed, so there is no verdict" in page
-    assert "Pass rate on tone: v2 against production shown worse" in page
+    assert "Pass rate on tone: v2 is 45 points lower than production, shown worse" in page
     alone = _at([replace(waits[0], status="running", landed=14), replace(waits[1], status="completed", landed=None)])
     assert "production's run has not finished, so there is no verdict" in alone.page()
 
@@ -426,7 +426,7 @@ def test_an_unfinished_run_whose_version_holds_no_result_is_named_under_the_verd
     lines = _CAMPAIGNS["one better, one with no result yet"]().page().splitlines()
     lead = next(at for at, line in enumerate(lines) if line.startswith("**"))
     said = "Run run-billing-v3-0-0 has not finished, so there is no verdict on its version."
-    assert "v2 against production shown better" in lines[lead] and lines[lead + 2] == said
+    assert "v2 is 45 points higher than production, shown better" in lines[lead] and lines[lead + 2] == said
 
 
 def _tables(moment: Moment) -> list[TableBlock]:
@@ -497,24 +497,28 @@ def _table(report_input: ReportInput, *measures: str, arms: Sequence[str] = ("v2
 
 
 def _promise(table: DocCompare) -> str:
-    """What "shown" promises, which stands once, right under what luck is."""
-    (at,) = [at for at, note in enumerate(table.notes) if note.startswith("A gap is shown when")]
-    assert "“Luck” is how often" in table.notes[at - 1]
-    return table.notes[at]
+    """What "shown" promises, which stands once, right under what luck is and when a gap is shown."""
+    (at,) = [
+        at
+        for at, note in enumerate(table.notes)
+        if "A gap is shown when its luck is 5% or less, likely up to 10%" in note
+    ]
+    assert "“Luck” is how often" in table.notes[at]
+    return table.notes[at + 1]
 
 
 def test_page_one_says_what_shown_means_once_and_what_the_call_stands_on() -> None:
     table = _table(_CAMPAIGNS["called and not shown"]().written_from, "passed")
     assert _promise(table) == (
-        "A gap is shown when its luck is 5% or less: if the versions behaved alike, at most 1 campaign in 20 would show any. "
+        "If the versions behaved alike, at most 1 campaign in 20 would show any gap. "
         "With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it."
     )
     assert lint_prose(_promise(table)) == []
     strong, stands = table.sure.split("\n")
-    assert strong == "**Quality: partly shown.** Likely better on 1 of 2 tests, likely better, not shown on 1."
+    assert strong == "**Quality: shown better** on 1 of 2 tests; the other leans better but is not shown."
     assert stands == "Billing: luck alone would do this 1% of the time, over 3 comparisons. 20 cases, each run once."
     assert [(row.so, row.shown) for group in table.groups for row in group.rows] == [
-        ("v2 likely better", True),
+        ("v2 shown better", True),
         ("v2 likely better, not shown", False),
     ]
 
@@ -526,7 +530,7 @@ def test_a_reading_the_campaign_is_not_decided_on_gives_its_luck_as_a_number() -
     checked, passed = table.groups
     assert {(row.strength, row.so) for row in checked.rows} == {("lead", "v2, a lead")}
     assert [row.luck for row in checked.rows] == ["0.4% of the time", "3% of the time"], "each its own"
-    assert [row.strength for row in passed.rows] == ["likely", "likely"]
+    assert [row.strength for row in passed.rows] == ["shown", "likely"]
 
 
 def test_an_unplanned_read_says_which_it_is() -> None:
@@ -541,7 +545,7 @@ def test_an_unplanned_read_says_which_it_is() -> None:
 def test_a_version_nothing_is_claimed_of_is_named_and_says_it_is_not_judged() -> None:
     """The one beside it was judged, so the line is of the version held back, never of the whole aspect."""
     table = _table(_CAMPAIGNS["late"]().written_from, "passed", arms=("v2", "v9"))
-    assert table.sure.split("\n")[1] == "v9: **quality: not judged**."
+    assert table.sure.split("\n")[1] == "v9 **quality: not judged.**"
     assert [note for note in table.notes if note.startswith("Nothing is claimed")] == [
         "Nothing is claimed of v9 on Billing, added after the campaign's first results."
     ]
@@ -553,8 +557,10 @@ def test_a_cost_shown_higher_and_within_its_margin_says_by_how_much() -> None:
     inside = dearer.model_copy(update={"within_margin": True})
     luck = contrast_luck(held, inside)
     assert luck is not None
-    assert re.fullmatch(r"costs \d+% more, within the margin", luck.verdict())
-    assert re.match(r"it costs \d+% more than the control, within the margin \(", luck.clause("it", "the control"))
+    assert re.fullmatch(r"costs \d+% more \(shown\), within the margin", luck.verdict())
+    assert re.match(
+        r"it costs \d+% more than the control \(shown\), within the margin \(", luck.clause("it", "the control")
+    )
 
 
 def test_a_reading_the_campaign_is_decided_on_that_no_test_can_read_is_no_lead() -> None:
@@ -572,7 +578,7 @@ def test_a_reading_the_campaign_is_decided_on_that_no_test_can_read_is_no_lead()
         "Nothing is claimed of Billing: every case changed by the same amount, which no test here can set against luck."
     ]
     laid = _laid(held, "contrasts")
-    assert laid.said == "2 comparisons: 1 clear, 1 not measured", "it was once counted as a lead"
+    assert laid.said == "2 comparisons: 1 shown; 1 not measured", "it was once counted as a lead"
     (cells,) = [
         cells for part in laid.parts if part.table for cells in part.table.rows if "cost" in cells["measure"].text
     ]
@@ -646,6 +652,104 @@ async def test_a_quick_question_with_a_margin_gives_one_figure_wherever_it_is_sa
     ]
     assert len(behind) == 3 - met - bool(unanswered), behind
     assert {round(float(one)) for one in behind} == {round(-ends[0])}, behind
+
+
+def _bright(case: Mapping[str, Any], answer: Any) -> bool:
+    """A second check, which every answer passes."""
+    return answer is not None
+
+
+def _brisk(case: Mapping[str, Any], answer: Any) -> bool:
+    """A second check, which right answers fail on every fifth case and wrong ones on none."""
+    return not answer or int(case["n"]) % 5 != 0
+
+
+def _passing(name: str, right: int) -> Callable[[Mapping[str, Any]], bool]:
+    """A version right on its first ``right`` cases."""
+
+    def answer(case: Mapping[str, Any]) -> bool:
+        return int(case["n"]) < right
+
+    answer.__name__ = name
+    return answer
+
+
+def _failing_once(name: str, right: int) -> Callable[[Mapping[str, Any]], bool]:
+    """:func:`_passing`, whose first try at the last case, which it gets wrong, raises instead of answering."""
+    tries: list[int] = []
+    answered = _passing(name, right)
+
+    def answer(case: Mapping[str, Any]) -> bool:
+        tries.append(int(case["n"]))
+        if int(case["n"]) == 19 and tries.count(19) == 1:
+            raise ValueError("no answer")
+        return answered(case)
+
+    answer.__name__ = name
+    return answer
+
+
+async def _of_three(
+    second: Callable[..., bool] | None, question: str | None, *, once: bool = False
+) -> tuple[Result, str]:
+    """``v2`` right on 17 cases of 20 and ``v3`` on 13, against 8, each graded on :func:`_right` and a ``second`` check;
+    ``once`` runs each case three times, one of ``v2``'s failing with no answer to grade."""
+    result = await Eval(
+        [{"id": f"c{index:02d}", "n": index} for index in range(20)],
+        {"v1": _passing("v1", 8), "v2": (_failing_once if once else _passing)("v2", 17), "v3": _passing("v3", 13)},
+        [_right, *([second] if second is not None else [])],
+        k=3 if once else 1,
+        name="yes no",
+        question=question,
+    ).run(store=":memory:")
+    return result, campaign_report_markdown(result.page)
+
+
+@pytest.mark.parametrize("question", ["Is any version better than v1?", None], ids=["asked", "asked nothing"])
+@pytest.mark.parametrize("second", [None, _bright], ids=["one check", "a second that every answer passes"])
+async def test_a_pass_rate_that_is_the_reading_called_on_every_trial_takes_its_call_and_its_word(
+    second: Callable[..., bool] | None, question: str | None
+) -> None:
+    """The first sentence, the main table, the fold's head and the table of comparisons say one thing of one gap: where
+    every trial passed exactly where the reading called did, the two are one comparison, whatever else was graded."""
+    result, page = await _of_three(second, question)
+    assert "Right score: v2 shown better than v1, decided at" in page.split("\n## ")[0]
+    (family,) = result.report.bundle.multiple_comparisons.families
+    called = [one for one in family.comparisons if one.name == "_right"]
+    assert [one.whole_pass for one in called] == [True, True] and not [
+        r for r in family.comparisons if r.reading == "trial"
+    ]
+    (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
+    changes = r"\+45 pts \(shown better \(luck \d%\)\) \| 65% · \+25 pts \(no clear difference \(luck \d+%\)\) \|$"
+    assert re.search(changes, cells), cells
+    assert re.search(
+        r"^v2 shown better, no clear difference between v3 and v1 \(luck [\w ]+ \d+% of the time\)\.$", page, re.M
+    )
+    rows = [line for line in page.splitlines() if re.match(r"\| yes no \| v[23] \|", line)]
+    assert [line.rsplit("|", 2)[1].strip() for line in rows] == ["shown better", "No call"]
+
+
+async def test_a_pass_rate_that_parts_from_the_reading_asked_about_is_a_lead_that_says_what_decides() -> None:
+    """The pass rate takes a second check here, which some right answers fail, so it is another figure than the question's:
+    a number, and beside it what the question is decided on, once where one line speaks of both versions."""
+    result, page = await _of_three(_brisk, "Is any version better than v1?")
+    (family,) = result.report.bundle.multiple_comparisons.families
+    assert not any(one.whole_pass for one in family.comparisons)
+    (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
+    assert len(re.findall(r"\(a lead \(luck \d+%\); the question is decided on Right score\)", cells)) == 2, cells
+    (head,) = [line for line in page.splitlines() if line.startswith("v2 reads higher than v1, a lead")]
+    assert head.endswith("; the question is decided on Right score.") and head.count("is decided on") == 1
+
+
+async def test_a_run_the_pass_rate_counts_as_failed_and_the_check_never_read_parts_the_two() -> None:
+    """Every case comes out alike on both, and still one trial of ``v2``'s has a pass and no reading: its pass rate is a
+    lead, and ``v3``'s, read on every trial, is the reading's own."""
+    result, page = await _of_three(_bright, "Is any version better than v1?", once=True)
+    (family,) = result.report.bundle.multiple_comparisons.families
+    assert [one.whole_pass for one in family.comparisons if one.name == "_right"] == [False, True]
+    (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
+    assert len(re.findall(r"\(a lead \(luck \d+%\); the question is decided on Right score\)", cells)) == 1, cells
+    assert cells.endswith("(no clear difference (luck 18%)) |"), cells
 
 
 @pytest.mark.parametrize("choice", [False, True], ids=["a change", "a choice"])
@@ -808,7 +912,7 @@ def test_comparisons_added_with_no_plan_say_the_higher_rate_and_why() -> None:
     ).written_from
     assert added.meta.called_at_most is not None and added.meta.called_at_most > 0.05
     promised = _promise(_table(added, "passed"))
-    assert re.search(r"if the versions behaved alike, at most [\d.]+% of campaigns would show any\.", promised)
+    assert re.search(r"[Ii]f the versions behaved alike, at most [\d.]+% of campaigns would show any gap\.", promised)
     assert ADDED_WITH_NO_PLAN in promised
 
 

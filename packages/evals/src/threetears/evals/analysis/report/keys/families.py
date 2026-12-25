@@ -273,7 +273,7 @@ _FAMILIES: tuple[_Family, ...] = (
         _Ids("<measure>", _contrasted),
         _Statistic(_CONTRAST_STATISTICS),
         what="a corrected contrast of an arm against the control on a measure or judged dimension; `luck` is how often "
-        "two identical arms would differ this much, `verdict` what the delta comes to by it (`likely worse`), and `range` how big "
+        "two identical arms would differ this much, `verdict` what the delta comes to (`shown worse`), and `range` how big "
         "the delta could be, leaving out zero exactly where luck is "
         f"{FixedForms().share(SIGNIFICANCE_ALPHA).text} or less ({FixedForms().share(LUCK_EDGE).text} in a quick "
         "comparison's luck of one read; `interval` is the one it is "

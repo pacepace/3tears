@@ -11,8 +11,9 @@ Contracts held here:
 - what a cost is made of stands under it, what the test itself spent comes last, and a few passes in many trials read as
   their count;
 - a comparison says how often luck alone would do it and what that comes to; what the stricter test reads sits in a fold
-  of its own; each table says how many luck alone would make read likely; everything the question was not decided on is
-  listed by arm, in its favour and against it, and what could be chance is folded; nothing the input holds is dropped;
+  of its own; each table says how many luck alone would give so rare a gap; everything the question was not decided on is
+  listed by arm, what is shown in its favour and against it, and what is not shown is folded; nothing the input holds is
+  dropped;
 - what a pass is is said in words, each check by its name; initials take the capitals the campaign writes them in.
 """
 
@@ -134,7 +135,7 @@ def _held() -> ReportInput:
             ],
             "contrast_families": [],
             "exploratory": [
-                _contrast("qwen3.8-flash", "habit", 0.5, 0.03, confounds=["observed:reasoning_ratio"]),
+                _contrast("qwen3.8-flash", "habit", 0.5, 0.03, "improved", confounds=["observed:reasoning_ratio"]),
                 _contrast("qwen3.8-flash", "never", 0.0, 1.0, confounds=["observed:reasoning_ratio"]),
                 _contrast(
                     "qwen3.8-flash",
@@ -190,7 +191,7 @@ def _headers(table: TableBlock | None) -> list[str]:
 
 
 def test_a_comparison_says_its_luck_and_what_it_comes_to_and_what_is_called_sits_in_a_fold_of_its_own() -> None:
-    """The adjusted p beside "clearly better" reads as a contradiction, so it is never a column there. What is called is
+    """The adjusted p beside "shown better" reads as a contradiction, so it is never a column there. What is called is
     called over every comparison of the campaign (owner ruling, 2026-12-24), and its fold says so."""
     table, laid = _laid("contrasts")
     assert [row["measure"].text for row in table.rows] == ["Noise", "Leap"], "the table keeps the input's order"
@@ -198,11 +199,11 @@ def test_a_comparison_says_its_luck_and_what_it_comes_to_and_what_is_called_sits
     assert _headers(decided.table) == ["Arm", "Measure", "Change", "Luck alone would do this", "So"]
     assert decided.table is not None and not decided.fold
     leap, noise = decided.table.rows
-    assert (leap["luck"].text, leap["verdict"].text) == ("under 0.1% of the time", "Clearly better")
+    assert (leap["luck"].text, leap["verdict"].text) == ("under 0.1% of the time", "Shown better")
     assert leap["verdict"].status == "good"
     assert (noise["luck"].text, noise["verdict"].text) == ("40% of the time", "No clear difference")
     assert noise["verdict"].status == "neutral", "what could be chance is no regression"
-    assert laid.said == "2 comparisons: 1 clear, 1 could be chance"
+    assert laid.said == "2 comparisons: 1 shown; 1 could be chance"
     assert (called.heading, called.fold) == ("What is called better or worse", "1 of 2 called")
     assert _headers(called.table) == ["Arm", "Measure", "Interval it is called on", "Adjusted p", "Called"]
     assert called.table is not None
@@ -222,20 +223,20 @@ def test_a_comparisons_table_says_how_many_luck_alone_would_make_and_how_many_th
         if one.name == "contrasts"
     ]
     assert laid_out(table).lead == (
-        "If the arms were identical, luck alone would make about 10 of these 100 read likely or better, about 1 of them "
-        "clear. In fact 10 did, 4 of them clear.",
+        "If the versions were identical, luck alone would give about 5 of these 100 a luck of 5% or less. In fact 10 have "
+        "one.",
     )
     _, few = _laid("contrasts")
-    assert "make fewer than one of these 2 read likely or better, fewer than one of them clear" in few.lead[0]
+    assert "give fewer than one of these 2 a luck of 5% or less. In fact 1 has one." in few.lead[0]
 
 
-def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_what_could_be_chance() -> None:
+def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_what_is_not_shown() -> None:
     """ "Which measures got better under this arm" is one table, not a hundred rows with the arms between each other."""
     held = _held()
     more = [
-        _contrast("1017", "leap", 0.4, 0.001),
-        _contrast("qwen3.8-flash", "leap", 0.7, 0.0002),
-        _contrast("qwen3.8-flash", "noise", 0.2, 0.004),
+        _contrast("1017", "leap", 0.4, 0.001, "improved"),
+        _contrast("qwen3.8-flash", "leap", 0.7, 0.0002, "improved"),
+        _contrast("qwen3.8-flash", "noise", 0.2, 0.004, "regressed"),
         _contrast("qwen3.8-flash", "steady", 0.1, 0.6),
         *held.exploratory,
     ]
@@ -250,7 +251,7 @@ def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_w
         ("A · qwen3.8-flash", "In its favour", False),
         ("A · qwen3.8-flash", "Against it", False),
         ("A · qwen3.8-flash", "Different, with no better direction", False),
-        ("A · qwen3.8-flash", "Could be chance", True),
+        ("A · qwen3.8-flash", "Not shown", True),
         ("B · 1017", "In its favour", False),
         ("B · 1017", "Against it", False),
     ]

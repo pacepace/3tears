@@ -10,7 +10,7 @@ from __future__ import annotations
 
 from typing import Literal
 
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, NO_WORSE, SO_HEADER, UNDECIDED, luck_band
+from threetears.evals.analysis.report.luck_words import ADJUSTED_FOR, LUCK_HEADER, NO_WORSE, SO_HEADER, UNDECIDED
 from threetears.evals.analysis.style import ADDITIONS_UNTIMED
 
 __all__ = [
@@ -281,8 +281,8 @@ FULL_RESULTS_HEADERS: dict[str, str] = {
 
 #: A corrected comparison's verdict as its pill says it, by the pipeline's verdict.
 CONTRAST_VERDICT_WORDS: dict[str, str] = {
-    "improved": "Improved",
-    "regressed": "Regressed",
+    "improved": "Shown better",
+    "regressed": "Shown worse",
     "equivalent": NO_WORSE.capitalize(),
     # A comparison that holds a luck figure says its verdict by it; this is one that holds none.
     "not_separated": UNDECIDED.capitalize(),
@@ -380,10 +380,10 @@ OPEN_MARKS_NOTE = "Open marks: no interval."
 MARGIN_BAND_TEMPLATE = "{line}; shaded: no worse than the margin"
 
 #: An interval's level where its family is corrected together: the joint guarantee the family's intervals hold at, in
-#: plain words, as a chart's head and a table both print it (``95% (adjusted for 16 comparisons)``; a chart's head reads
-#: ``95% intervals (adjusted for 16 comparisons)``). The intervals a campaign's calls are made on hold at no level together,
-#: so there it is each one's own that stands first (``99.69% (adjusted for 16 comparisons)``).
-FAMILY_LEVEL_TEMPLATE = "{joint} (adjusted for {size} comparisons)"
+#: plain words, as a table's cell prints it (``95% (adjusted for 16 comparisons)``). The intervals a campaign's calls
+#: are made on hold at no level together, so there it is each one's own that stands first (``99.69% (adjusted for 16
+#: comparisons)``).
+FAMILY_LEVEL_TEMPLATE = "{joint} " + ADJUSTED_FOR
 
 #: What a level is held of, where a family is called better or worse: its calls together, never its intervals, each of
 #: which holds at its own level alone.
@@ -589,7 +589,7 @@ _MARGIN_WORDS: dict[bool, str] = {True: "within margin", False: "outside margin"
 
 def reading_words(said: str, within: bool | None) -> str:
     """A reading's status as its pill says it: what its change comes to, then whether it is within the margin, where one
-    is declared (``Likely worse, within margin``).
+    is declared (``Likely worse, not shown, within margin``).
 
     :param said: What the change comes to (:func:`~threetears.evals.analysis.report.luck_words.luck_verdict`), or,
         with no luck figure, its direction (:func:`change_words`).
@@ -600,38 +600,31 @@ def reading_words(said: str, within: bool | None) -> str:
     return opened if within is None else f"{opened}, {_MARGIN_WORDS[within]}"
 
 
-def luck_status(
-    luck: float, better: bool | None, *, coloured: bool = True
-) -> Literal["good", "warn", "bad", "neutral"]:
-    """The status a verdict's pill is drawn in, by its luck's band and its direction: a clear change in its direction's
-    colour; a likely loss as a warning; everything else quiet, a likely gain included, since a gain drawn as settled is
-    the costlier mistake. The words beside the colour say which.
+def luck_status(better: bool | None, *, coloured: bool) -> Literal["good", "bad", "neutral"]:
+    """The status a verdict's pill is drawn in: a gap that is shown in its direction's colour, and every other quiet, so
+    the colour claims what the word does.
 
-    :param luck: How often luck alone would give the change, 0 to 1.
     :param better: Whether the change is in the arm's favour; None where the measure has no better direction.
-    :param coloured: Whether a colour may say it (``ChangeLuck.coloured``): nothing is called on a lead or a gap not shown.
-    :return: ``good``, ``warn``, ``bad`` or ``neutral``.
+    :param coloured: Whether a colour may say it (``ChangeLuck.coloured``).
+    :return: ``good``, ``bad`` or ``neutral``.
     """
-    band = luck_band(luck)
-    if better is None or band == "chance" or not coloured:
+    if better is None or not coloured:
         return "neutral"
-    if band == "clear":
-        return "good" if better else "bad"
-    return "neutral" if better else "warn"
+    return "good" if better else "bad"
 
 
 #: What a caption about a chart's strict intervals opens on.
-_STRICT_OPENING = "The lines are a stricter test's"
+_STRICT_OPENING = "These lines differ from the likely range"
 #: What one about the intervals each change is called on opens on.
 _CALLED_OPENING = "Each line is the interval its change is called better or worse on"
 
 #: The caption under a change chart that draws a margin, a floor or a budget beside its rows' luck: its lines are the
-#: intervals the ``line`` is read on, the bounded test's, which reach zero where luck is unlikely for what they do not
-#: assume. Every other change chart draws its likely ranges, which agree with the luck by construction and need no
-#: caption.
+#: intervals the ``line`` is read on, the bounded test's, wider or narrower than the likely ranges as each is read at
+#: its own level, and able to reach zero beside a gap the luck says is shown. Every other change chart draws its likely
+#: ranges, which agree with the luck by construction and need no caption.
 STRICT_INTERVAL_NOTE = (
-    _STRICT_OPENING + ", which the {line} is read on. It assumes nothing about how results vary, so they can reach zero "
-    "where luck is unlikely."
+    _STRICT_OPENING
+    + ", because the {line} is read by a test of its own. One can reach zero beside a gap that is shown."
 )
 #: The caption under one with no such line whose rows are read several ways, so it draws the intervals the engine calls
 #: a change on: they reach zero where luck is unlikely for the comparisons (``every``, :data:`EVERY_COMPARISON`, where

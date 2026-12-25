@@ -142,7 +142,9 @@ def test_all_wins_opens_on_switch_and_its_proof_below_it() -> None:
     first, second = result.render().splitlines()[:2]
     # Every case moved alike, so no interval says how far behind it could be, and the line claims none.
     assert first == "all-wins: Advice: switch to v2. At worst it is 13 points ahead of v1."
-    assert second.startswith("all-wins: Passed score: v2 better than v1, decided at 6 cases when the evidence reached")
+    assert second.startswith(
+        "all-wins: Passed score: v2 shown better than v1, decided at 6 cases when the evidence reached"
+    )
     assert [row["advice"] for row in result.contrasts()] == ["switch"]
 
 
@@ -400,7 +402,9 @@ def test_a_decision_of_better_leads_the_advice_after_its_evidence_fades() -> Non
     assert (family.comparisons[0].evidence_better or 0.0) < (family.advice_bar or 0.0)
     first, proof = result.render().splitlines()[:2]
     assert first == "fade: Advice: switch to v2. At worst it is 13 points ahead of v1."
-    assert proof.startswith("fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21.")
+    assert proof.startswith(
+        "fade: Passed score: v2 shown better than v1, decided at 6 cases when the evidence reached 21."
+    )
     assert [(row["advice"], row["outcome"]) for row in result.contrasts()] == [("switch", "improved")]
     assert result.gate().outcome == "passed"
 
@@ -595,5 +599,5 @@ def test_an_engine_campaign_gives_no_advice_and_says_what_to_read() -> None:
     (first, proof), advice = asyncio.run(engine())
     assert first == f"engine, against v1: {DECIDE_BY_PROOF_SENTENCE}"
     assert first.endswith("Decide by what is proven: this comparison is tested at a set number of cases.")
-    assert proof.startswith("engine, against v1: Passed score: v2 better than v1.")
+    assert proof.startswith("engine, against v1: Passed score: v2 shown better than v1.")
     assert advice == [None]

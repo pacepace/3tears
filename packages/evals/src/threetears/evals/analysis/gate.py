@@ -33,7 +33,7 @@ fail the build, because the caller did not name it, and the gate says how many i
 verdict gated was decided and none failed. A gate over no verdict at all is ``undecided``: nothing was shown.
 
 **A drop shown, and shown to be inside the margin the campaign accepts, fails nothing** (owner ruling, 2026-12-24). Such a
-contrast's outcome is the margin's, ``equivalent``, and its words say both: ``v2 worse than v1, within the margin``. A drop
+contrast's outcome is the margin's, ``equivalent``, and its words say both: ``v2 shown worse than v1, within the margin``. A drop
 not shown to be inside it fails. A quick comparison's question with a margin is read the same way, and its advice too.
 
 **A spent plan is never a pass.** Where an aspect was looked at more often than its design plans (``Verdict.past_plan``)
@@ -270,7 +270,7 @@ def _accepted_despite(verdict: Verdict) -> str:
 
 def _line(verdict: Verdict, *, on: str | None = None) -> str:
     """One verdict as a gate prints it: what, whose, against what, and the report's words; a contrast whose words
-    name both arms (``v2 worse than v1``) is not told whose twice. ``on`` is its aspect, where that is to be named."""
+    name both arms (``v2 shown worse than v1``) is not told whose twice. ``on`` is its aspect, where that is to be named."""
     what = {"contrast": "", "bar": f"bar {verdict.threshold} on ", "guardrail": "guardrail "}[verdict.kind]
     strong = ", with strong evidence that it is worse" if verdict.strong_evidence_worse else ""
     heading = verdict.heading if on is None else f"{verdict.heading} on {on}"

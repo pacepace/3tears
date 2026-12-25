@@ -879,7 +879,7 @@ GLOSSARY: dict[str, str] = {
         "How big the change could be; it leaves out zero exactly where luck is "
         f"{spell_share(SIGNIFICANCE_ALPHA)} or less ({spell_share(LUCK_EDGE)} on a quick comparison that counts one read)."
     ),
-    "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
+    "interval": "The range the evidence leaves the true value in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (
         "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10, each multiplied by "
         "the number of candidates on a yes/no reading."

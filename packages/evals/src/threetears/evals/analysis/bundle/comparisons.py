@@ -3234,6 +3234,17 @@ def _repeats_a_reading(
     )
 
 
+def _same_trials(reading: tuple[ComparisonReading, str], pair: tuple[_CellReads, _CellReads]) -> bool:
+    """Whether a reading whose every case holds the pass rate's value was read on the pass rate's trials too: as many of
+    each case, with as many of it unread."""
+    passed: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME)
+    return all(
+        cell.observed.get(reading, {}) == cell.observed.get(passed, {})
+        and (cell.counts[reading].unknown if reading in cell.counts else {}) == cell.passes.unknown
+        for cell in pair
+    )
+
+
 class _CellReads(NamedTuple):
     """What one cell reads on every reading a comparison could hold of it.
 
@@ -3431,7 +3442,8 @@ def multiple_comparisons(
     made of one check alone (the one a design declares, or the one every trial of a pair is graded on), the pass rate is
     that check case for case: the two are one hypothesis, the check carries it (``FamilyComparison.whole_pass``) and
     decides wherever the pass rate would, and the pass rate is not tested again on that pair
-    (:func:`_repeats_a_reading`).
+    (:func:`_repeats_a_reading`). So it is on a quick comparison where every trial passed exactly where the reading its
+    question is decided on did, or, asked nothing, where one of its readings did.
 
     **A quick comparison** (``reread_order``) is decided on its first grader alone (:func:`_primary_family`), or, asked
     nothing, on every reading corrected as one family; it holds no leads apart.
@@ -3571,15 +3583,30 @@ def multiple_comparisons(
     def whole_pass(
         pair: tuple[CellKey, CellKey], readings: Mapping[tuple[ComparisonReading, str], bool]
     ) -> tuple[ComparisonReading, str] | None:
-        """The one check that is the pair's pass rate, case for case (:func:`_repeats_a_reading`), or None."""
+        """The reading that is the pair's pass rate, case for case (:func:`_repeats_a_reading`), or None: the one check a
+        pass is made of, and on a quick comparison any reading it calls that every trial passed exactly where it did
+        (:func:`_same_trials`). That is read off the outcomes, which no campaign's may be: there it would count one
+        comparison fewer, or let the drop accepted on the pass rate stand for the reading's, by how the trials fell. A quick
+        comparison is held to the arms it compares, whatever it reads them on."""
         control_key, contrast_key = pair
         check = _one_check([*results_by_cell[control_key], *results_by_cell[contrast_key]], standard)
         passed: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME)
         sides = values[control_key].get(passed, {}), values[contrast_key].get(passed, {})
-        repeats = all(sides) and _repeats_a_reading(
-            check, readings, (values[control_key], values[contrast_key]), sides, range_of
+        if not all(sides):
+            return None
+        repeats = partial(
+            _repeats_a_reading,
+            readings=readings,
+            pair=(values[control_key], values[contrast_key]),
+            sides=sides,
+            range_of=range_of,
         )
-        return check if repeats else None
+        if repeats(check) or reread_order is None:
+            return check if repeats(check) else None
+        primary = _question_primary(declared)
+        called = (one for one in sorted(readings) if one != passed and primary in (None, one[1]))
+        cells = read[control_key], read[contrast_key]
+        return next((one for one in called if repeats(one) and _same_trials(one, cells)), None)
 
     @cache
     def so_far() -> tuple[dict[CellKey, list[ResultView]], dict[CellKey, _CellReads]]:
@@ -3593,9 +3620,9 @@ def multiple_comparisons(
     def tested_on(readings: dict[tuple[ComparisonReading, str], bool]) -> list[_Tested]:
         """Every contrast against the control on ``readings``, each tested and uncorrected."""
         tested: list[_Tested] = []
-        # Where a pass is one check, its rate is that check, case for case: one hypothesis, read once, on the quick
-        # path and the engine alike.
-        whole = {pair: whole_pass(pair, readings) for pair in pairs} if ("trial", TRIAL_PASS_NAME) in readings else {}
+        # Where the pass rate is one of the readings, case for case, the two are one hypothesis, read once. A quick
+        # comparison asked nothing holds no row for the rate, and still says which of its rows is that rate.
+        whole = {pair: whole_pass(pair, readings) for pair in pairs}
         for reading in sorted(readings):
             for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0])):
                 control_values = values[control_key].get(reading, {})

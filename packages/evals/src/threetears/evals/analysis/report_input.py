@@ -1122,7 +1122,7 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="How big the change could be by the same reading luck takes, low then high, in the measure's units. It "
         f"leaves out zero exactly where luck is {spell_share(SIGNIFICANCE_ALPHA)} or less, and on a quick comparison's luck of "
-        "one read (no `luck_at_most`) exactly where luck makes the change likely or clear. On a contrast the question is "
+        "one read (no `luck_at_most`) exactly where luck makes the change likely or shown. On a contrast the question is "
         "decided on, or whose luck is a ceiling (`luck_at_most`), it is `interval`. None where luck is, where every case moved "
         "alike, and, on a contrast's own luck, under five paired cases.",
     )

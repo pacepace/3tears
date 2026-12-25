@@ -59,14 +59,30 @@ packages (bumped in lock-step).
   so where one reading decides one aspect it no longer stays quiet on a gap that would be called; over several readings or
   aspects it can. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again.
 - One figure is behind every word a page says of a gap. On a comparison the campaign is decided on, the luck printed, its
-  word, the range drawn, the call and what a gate reads are all the call's own, so no page says "clearly worse" of a gap
-  called nothing. A luck between 5% and 10% reads "likely better, not shown". A lead prints its luck as a number, with "a
-  lead" where a verdict stood.
-- Pages say what "shown" promises, once: a gap is shown when its luck is 5% or less, so if the versions behaved alike at
-  most 1 campaign in 20 would show any; and how rare a kind of case so few cases may have missed. "How sure" names the
+  word, the range drawn, the call and what a gate reads are all the call's own.
+- **One word for a gap that is called** (owner ruling, 2026-12-25): "shown better" or "shown worse", at a luck of 5% or less,
+  on every page, chart, table, print and exit line. "Clearly", and "likely" at 1% to 5%, are gone: a page once said "likely worse"
+  of a row it called worse. Over 5% to 10% a gap reads "likely worse, not shown", and over 10% "no clear difference". The word
+  follows the call and never the printed figure, so a row that rounds to 5% and was not called is not shown. The luck
+  stays beside the word, and only a gap that is shown is coloured. A finding's tag reads "(shown)", "(likely, not shown)",
+  "(could be chance)" or "(a lead)". A lead keeps its number and "a lead", whatever its luck. A page says when a gap is
+  shown in one sentence, where it had two. Gate tokens, verdict names and stored fields are unchanged, and a report stored
+  before is read by the same words.
+- "How sure" counts the tests that are shown and says how the rest lean: "Quality: shown worse on 1 of 3 tests, no clear
+  difference on 2", or "undecided. 1 of 3 tests leans worse but is not shown". It said "partly shown" and "partly clear".
+- Pages say what "shown" promises, once: if the versions behaved alike, at most 1 campaign in 20 would show any gap; and
+  how rare a kind of case so few cases may have missed. "How sure" names the
   figure the call stands on, how many comparisons it was read among, and which read this is where none were planned.
-- An interval says the level it is read at and what that was adjusted for, `99.69% interval (adjusted for 16
-  comparisons)`, where the head said 95%: the calls are held to 95% together, and no interval of theirs is at it.
+- **A range of a change is headed `Likely range (adjusted for 16 comparisons)`** (owner ruling, 2026-12-25), or `Likely range`
+  where nothing was adjusted, on every table, chart and print. The head once gave a percentage, 95% or 99.69%. A chart that
+  draws a margin is headed `Range the margin is read on`, since those lines are the margin's own and not the likely range,
+  and its caption says so. The Methods state each range's level, once. A chart of each version's own pass rate, cost or
+  latency keeps its "95% intervals".
+- A margin's label no longer runs into a chart's head: where the two would share a row with little room between them, the
+  label takes a row of its own.
+- On a quick comparison a pass rate that comes out as the question's own check does on every trial has that check's call
+  and word. The page's first line said "shown better" and its table "a lead" of the same figures. Where the two part, the
+  row says what decides: "a lead (luck 5%); the question is decided on Right score".
 - A yes/no comparison whose cases mostly came out the same says so, "differed on only 8 cases, too few to tell", where it
   said "no clear difference". A row on which no case came out differently was read, and says "No call".
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
@@ -297,7 +313,7 @@ report, an earlier build can no longer list campaigns or read reports there, so 
 - "What would change this" takes a stored condition only where it finishes an "if". One that says what its caveat bears on
   ("Only for the low-reasoning alternative") stays beside the caveat as a sentence of its own, the next is read, and the
   editor is told of one in a new report.
-- "What switching costs" names the tests whose cost gap is not clear. It no longer says "depending on the test" of gaps
+- "What switching costs" names the tests whose cost gap is not shown. It no longer says "depending on the test" of gaps
   that are alike, or "about under $0.01".
 - **A report's arm colours stay apart for a colour-blind reader** (owner ruling, 2026-12-24). The first two candidates' blue
   and magenta read as two like blues to a reader without red cones, and past two candidates several pairs read as one
@@ -440,9 +456,8 @@ a host they were refused the same way. A run's digest now has one definition,
 **Changed.**
 
 - A report's evidence holds, for every comparison on each aspect, how often luck alone would give the gap between two
-  identical arms and the range the difference could have by the same reading. A page says it in three bands (under 1%
-  clear, 1% to 10% likely, over 10% could easily be chance), explained once. The figure is for a reader: no verdict,
-  gate, floor, margin or stopping rule reads it, and the stricter test's interval, adjusted p and call stay in a fold.
+  identical arms and the range the difference could have by the same reading. A page says what each comes to in one of three
+  words, explained once ("One word for a gap that is called", above).
 - Page one is drawn by code from what the document names: one comparison table against the control, at most four
   entries, the caveats code ranks, and a line for what stopped or is missing. It is refused past its caps, and a
   headline past 90 characters is refused where it is written.

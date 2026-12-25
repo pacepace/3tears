@@ -133,11 +133,11 @@ A change of two aspects, one regressing past its floor and one improving, with n
 
 production vs v2 · billing, tone
 
-**Pass rate on billing: v2 against production shown worse. production passed 90% and v2 30%, 60 points lower. Luck alone would do this 0.2% of the time, on at least one of 2 comparisons. Pass rate on tone: v2 against production shown better. production passed 50% and v2 90%, 40 points higher. Luck alone would do this 2% of the time, on at least one of 2 comparisons.**
+**Pass rate on billing: v2 is 60 points lower than production, shown worse: luck alone would do this 0.2% of the time, on at least one of 2 comparisons. production passed 90% and v2 30%. Pass rate on tone: v2 is 40 points higher than production, shown better: luck alone would do this 2% of the time, on at least one of 2 comparisons. production passed 50% and v2 90%.**
 
-“Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. Under 1% is clear, 1–10% is likely, and over 10% could be chance.
+“Luck” is how often two identical versions would differ at least this much on any of the campaign's 2 deciding comparisons, counting every time it may be read. A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that.
 
-A gap is shown when its luck is 5% or less: if the versions behaved alike, at most 1 campaign in 20 would show any. With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it.
+If the versions behaved alike, at most 1 campaign in 20 would show any gap. With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it.
 
 **Adopting v2 overrides the 10-point floor it breaks on billing.**
 ```
@@ -248,9 +248,9 @@ the render's):
 
 v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
-“Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance. On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read.
+“Luck” is how often two identical versions would differ at least this much. A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that. On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read.
 
 **Scoreboard**
 

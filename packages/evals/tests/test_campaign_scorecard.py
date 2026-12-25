@@ -91,14 +91,14 @@ def _unasked(label: str) -> Callable[[AnalysisContextBundle], AnalysisContextBun
     return change
 
 
-async def test_a_lead_with_no_margin_reads_its_drop_against_zero_and_has_no_row_to_settle() -> None:
-    """An aspect asked nothing reads its pass rate as every other does, over every comparison the campaign is decided on,
-    and marks what it shows a lead (owner ruling, 2026-12-24)."""
+async def test_an_aspect_asked_nothing_has_its_drop_read_against_zero_and_no_row_to_settle() -> None:
+    """An aspect asked nothing reads its pass rate as every other does, over every comparison the campaign is decided on
+    (owner ruling, 2026-12-24), so what it shows is shown, as the page's first line says, and no lead (2026-12-25)."""
     page = await page_of("billing", "tone", margins={"billing": None}, bundle=_unasked("billing"))
     said = _scorecard(page)
     (billing,) = page.readings.on_aspect("billing")
     assert (billing.reading, billing.margin) == ("worse", None)
-    assert "30% · -60 pts (shown worse (luck under 0.1%), a lead; floor broken)" in said
+    assert "30% · -60 pts (shown worse (luck under 0.1%); floor broken)" in said
     assert "cannot tell a drop of any size" not in said
     # Its row would be a row of dashes under "To settle": it has no margin to show it within, and its floor is broken.
     assert not [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
@@ -167,8 +167,8 @@ async def test_a_row_no_worse_than_the_margin_reads_so_beside_its_held_floor_and
     # rows no worse. Every comparison the campaign is decided on is one family, over its aspects and its arms alike
     # (owner ruling, 2026-12-24), so the error rate is the campaign's; it is said whatever the rows read.
     assert (
-        "The campaign is decided on 2 comparisons, corrected together. So each interval is read at 97.5%, not 95%. If "
-        "the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most "
+        "The 2 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at 97.5%. "
+        "If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most "
         "5%. A row no worse than the margin reads 97.5%, uncorrected: an arm is no worse only where it holds on every "
         "asked aspect at once." in said
     )
@@ -612,7 +612,7 @@ async def test_the_level_line_counts_every_comparison_the_campaign_is_decided_on
     """An aspect with no margin, or asked nothing, reads its pass rate in the one family the campaign is decided on (owner
     ruling, 2026-12-24)."""
     said = _methods(await page_of("billing", "tone", margins={"billing": None}, bundle=_unasked("billing")))
-    assert "The campaign is decided on 2 comparisons, corrected together." in said
+    assert "The 2 comparisons the campaign is decided on are adjusted together" in said
 
 
 async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_never_says_it_cannot_be_worse() -> None:
@@ -620,7 +620,7 @@ async def test_an_asked_aspect_with_no_margin_reads_its_drop_against_zero_and_ne
     no line says billing is never shown worse, and its row reads in the superiority question's words."""
     page = await page_of("billing", "tone", margins={"billing": None})
     assert "On billing, the evidence cannot tell a drop of any size from no change" not in _scorecard(page)
-    assert "The campaign is decided on 2 comparisons, corrected together." in _methods(page)
+    assert "The 2 comparisons the campaign is decided on are adjusted together" in _methods(page)
     (billing,) = page.readings.on_aspect("billing")
     assert billing.confirmatory and billing.margin is None and billing.p is not None
     # The fold's heading says what the row read, in the superiority question's words.
@@ -711,10 +711,15 @@ def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_th
         # 2026-11-14).
         (
             s1_change,
-            "The campaign is decided on 18 comparisons, corrected together. So each interval is read at 99.84%, not 95%.",
+            "The 18 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
+            "99.84%.",
         ),
         # One candidate on one aspect corrects nothing, and a first look with none planned spends half of the 5%.
-        (s4_change, "The interval is read at 97.5%, not 95%: a look may spend only its part of the 5% chance"),
+        (
+            s4_change,
+            "Each likely range is read on its own, at 97.5%. A lead's likely range is read on its own, at 95%. The 97.5% is "
+            "above 95% because a look may spend only its part of the 5% chance of a false call.",
+        ),
     ],
     ids=["s1", "s4"],
 )
@@ -923,12 +928,17 @@ async def test_a_measurement_s_money_reads_per_a_million_replies_in_one_form_nev
     }
 
 
-def test_a_choice_s_pairs_state_their_joint_guarantee_never_each_pair_s_own_level() -> None:
+def test_a_choice_s_pairs_state_their_joint_guarantee_and_the_methods_each_pair_s_own_level_once() -> None:
     """s2's pairs are read at their own level; the package's words under the table state what the family is called at
-    together, as every heading does (owner ruling, level in headings), and leave each pair's own level to the Method."""
+    together, a head says how many comparisons a range is adjusted for, and the Methods state each pair's own level, once
+    (owner ruling, 2026-12-25)."""
     said = campaign_report_markdown(s2_choice().page())
     assert "Which arm is shown ahead is read at 95% (adjusted for 3 comparisons)." in said.splitlines()
-    assert "98.3" not in said and "tested at, from" not in said
+    stated = (
+        "The 3 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
+    )
+    assert f"{stated}98.8%." in said.split("\n## Methods\n")[1]
+    assert said.count("98.8%") == 1 and "tested at, from" not in said
 
 
 def test_a_page_says_what_a_corrected_interval_guarantees_never_its_own_level() -> None:

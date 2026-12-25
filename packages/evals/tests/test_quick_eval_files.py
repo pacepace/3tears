@@ -104,8 +104,8 @@ def test_a_comparison_whose_gate_fails_exits_4(capsys: pytest.CaptureFixture[str
     # when it was made, and the interval is every gap no read has ruled out, though every case moved alike.
     exit_line = [line for line in capsys.readouterr().out.splitlines() if line.startswith("exit 4: ")]
     assert exit_line == [
-        "exit 4: Accuracy: wrong worse than right, decided at 6 cases when the evidence reached 21. Over 20 paired cases, "
-        "wrong is 100 points behind right. The interval puts wrong between 56 and 100 points worse. Of 20 trials each, "
+        "exit 4: Accuracy: wrong shown worse than right, decided at 6 cases when the evidence reached 21. Over 20 paired cases, "
+        "wrong is 100 points behind right. The likely range puts wrong between 56 and 100 points worse. Of 20 trials each, "
         "Accuracy was right on 20 for right and 0 for wrong. The gate failed on it."
     ]
 

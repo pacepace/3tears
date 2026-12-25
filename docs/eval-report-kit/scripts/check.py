@@ -83,7 +83,11 @@ PROBE = r"""async () => {
     const boxes = [...svg.querySelectorAll('text')].map(t => ({t: t.textContent, r: t.getBoundingClientRect()})).filter(b => b.r.width > 0 && b.t.trim());
     for (let i = 0; i < boxes.length; i++) for (let j = i + 1; j < boxes.length; j++) {
       const a = boxes[i].r, b = boxes[j].r, pad = -1;
-      if (a.left < b.right - pad && a.right > b.left + pad && a.top < b.bottom - pad && a.bottom > b.top + pad)
+      // two labels in words on one row with less than a letter between them read as one, as two that overlap do; an
+      // axis's figures, each under its own tick, do not
+      const worded = Math.abs(a.top - b.top) < 2 && Math.min(boxes[i].t.trim().length, boxes[j].t.trim().length) > 10;
+      const apart = worded ? 6 : 1;
+      if (a.left < b.right + apart && a.right > b.left - apart && a.top < b.bottom - pad && a.bottom > b.top + pad)
         overlaps.push(`${chartName(svg, si)}: "${boxes[i].t.slice(0,24)}" × "${boxes[j].t.slice(0,24)}"`);
     }
   });

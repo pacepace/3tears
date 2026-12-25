@@ -164,7 +164,7 @@ class TestAScorerGuardrail:
         above = [b.text for b in blocks[table - 2 : table] if isinstance(b, DisclosureBlock)]
         assert above == [breach, undecided], "directly above the contrasts"
         (gain,) = [row for row in comparison.contrasts("correct") if row["arm"] == "leaky"]
-        assert gain["verdict"] == "leaky better than current, decided at 36 cases when the evidence reached 79", (
+        assert gain["verdict"] == "leaky shown better than current, decided at 36 cases when the evidence reached 79", (
             "the breached arm gained, and its breach is still named"
         )
 

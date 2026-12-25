@@ -424,6 +424,6 @@ def test_a_range_that_parts_from_its_luck_is_seen(monkeypatch: pytest.MonkeyPatc
     assert luck_nulls.range_agrees([0.0] * 8, [0.5] * 8)
 
 
-def test_the_luck_claims_edges_are_a_pages_own() -> None:
-    assert luck_band(luck_nulls.CLEAR_EDGE) == "likely" and luck_band(luck_nulls.CLEAR_EDGE * 0.999) == "clear"
-    assert luck_band(luck_nulls.LIKELY_EDGE) == "likely" and luck_band(luck_nulls.LIKELY_EDGE * 1.001) == "chance"
+def test_the_luck_claims_wide_edge_is_where_a_page_stops_saying_which_way_a_gap_runs() -> None:
+    edge = luck_nulls.LIKELY_EDGE
+    assert [luck_band(luck, called=False) for luck in (edge, edge * 1.001)] == ["likely", "chance"]

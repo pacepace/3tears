@@ -111,7 +111,7 @@ from threetears.evals.analysis.report.luck_words import (
     NO_CLEAR_DIFFERENCE,
     TOO_FEW,
     TOO_FEW_ONE,
-    luck_band,
+    could_be_chance,
 )
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
@@ -777,7 +777,7 @@ def interval_words(
     """What an interval on an arm's change from the control allows, in a reader's words, the arm the subject: ``The
     interval allows v2 to be as much as 19.7 points worse or 17.8 better.`` where it reaches both sides of zero,
     ``The interval puts qwen3.8-flash between 3.4 and 10.8 points worse.`` where it lies on one side. Never a level:
-    the table's header states it. An interval reaching both sides never reads as "the same".
+    the page states each once, elsewhere. An interval reaching both sides never reads as "the same".
 
     :param arm: The arm, as the page names it.
     :param low: The interval's low end, on the change's ruler (points for a rate).
@@ -1298,7 +1298,7 @@ def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -
         and verdict.outcome == "not_separated"
         and _is_cost(verdict.name, bundle)
         and verdict.luck is not None
-        and luck_band(verdict.luck) != "chance"
+        and not could_be_chance(verdict.luck)
         and not graded_contrast(bundle, verdict)
     ]
 
@@ -1325,7 +1325,7 @@ def _undecided(
         if len(named) == 1:
             return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
         return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
-    said = f"The least likely to be luck is {least.heading}: {least.words}"
+    said = f"The closest to shown is {least.heading}: {least.words}"
     return f"no difference is shown{where}. {said}"
 
 
@@ -1526,7 +1526,7 @@ def _also(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], led: set[s
 
 
 def _told_apart(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict], *, asked: bool) -> list[str]:
-    """Each contrast shown better or worse, in its verdict's words (``Accuracy: v2 better than v1``), a cost after every
+    """Each contrast shown better or worse, in its verdict's words (``Accuracy: v2 shown better than v1``), a cost after every
     other reading; ``asked`` reads only the question's family."""
     found = [
         verdict
@@ -1708,7 +1708,7 @@ _DIRECTIONAL = ("improved", "regressed")
 
 def _separated(bundle: AnalysisContextBundle, arm: Callable[[str], str], *, asked: bool) -> list[str]:
     """Each contrast that separated from the control, in words, both arms by label:
-    ``v2 better than v1 on <reading>``, a lower-is-better reading's better end in brackets after it. ``asked`` reads
+    ``v2 shown better than v1 on <reading>``, a lower-is-better reading's better end in brackets after it. ``asked`` reads
     only the question's family; otherwise every family."""
     said = []
     for family in bundle.multiple_comparisons.families:

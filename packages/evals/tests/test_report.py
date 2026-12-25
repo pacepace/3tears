@@ -390,7 +390,7 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     assert by_reading["Field accuracy"] == "no clear difference"
     called = {row["reading"]: row["called"] for row in statistics.values()}
     assert (called["Field accuracy"], called["Turn time"]) == ("No call", "Worse")
-    assert by_reading["Turn time"] == "clearly worse"
+    assert by_reading["Turn time"] == "shown worse"
     assert any(
         isinstance(block, DisclosureBlock) and block.source == "comparisons" and "Holm" in block.text
         for block in report.blocks
@@ -420,8 +420,10 @@ def test_a_contrast_states_its_figures_on_the_measure_s_one_ruler() -> None:
     # Each interval says the level its row is called at, which is its own (owner ruling, 2026-12-24): the calls are held to
     # 95% together over the campaign's six comparisons, and no interval of theirs is at it, so the head says none.
     # A change reads signed, and it and its interval's ends at two significant figures of the set, as a count does.
-    assert (shown["change"].text, turn_time["interval"].text) == ("+0.50 s", "+0.45 to +0.55 s at 99.38%")
-    assert next(column.header for column in statistics.columns if column.key == "interval") == "Interval"
+    assert (shown["change"].text, turn_time["interval"].text) == ("+0.50 s", "+0.45 to +0.55 s")
+    assert next(column.header for column in statistics.columns if column.key == "interval") == (
+        "Likely range (adjusted for 6 comparisons)"
+    )
     # A program's row has no header, so its interval says its level: four of the six stand on a first look that may spend
     # half of the 5% (owner ruling, 2026-12-24), 1 − 0.025/4 as text, which reads to two significant figures of the
     # chance it misses (owner ruling, 2026-11-14: a text level rounds as a value does by its interval).
