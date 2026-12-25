@@ -7,6 +7,10 @@
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
 
+**2026-12-25 (#1691 rides 0.102.0).** While 0.102.0 was being built, the owner, in the metallm-deploy session: "this
+one too: 3tears 1691 fixes 21 flaky tests". So #1691 (fix flaky tests at their causes, head 51b8e089e) is merged into
+release/0.102.0, and the 2026-12-24 entry on what 0.102.0 carries gains it.
+
 **2026-12-24 (what 0.102.0 carries).** Asked in the metallm-deploy session whether 0.102.0 should hold #1676, #1677,
 #1637, the fix for tool arguments that accept an empty call their code refuses, #1645, #1646, #1651, #1623 to #1625,
 #1685, #1661 and scriob's two asks (a public renderer for the default metrics registry, and a per-attempt close hook
