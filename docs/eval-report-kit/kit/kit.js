@@ -237,8 +237,9 @@ const K_NOTE2=38,kRowH=(rows,lines,base,room)=>{const n=Math.max(...rows.map(r=>
 function kLabelText(g,lines,x,cy,strong){const t=S("text",{x,y:cy+4-6.5*(lines.length-1),"text-anchor":"end",class:strong?"lbl-strong":"lbl"},g);
   lines.forEach((l,j)=>S("tspan",{x,dy:j?13:0,text:l},t));return t;}
 // the label column, col wide as the labels' letters are counted, widened where the reader's face draws a line wider than
-// that count, so no label starts past the chart's left edge; pad is what stands between a label and the plot
-const kLabelCol=(rows,lines,col,pad)=>Math.max(col,Math.ceil(Math.max(0,...rows.flatMap(r=>lines(r).map(l=>textW(l,12,r.strong?600:400)))))+pad);
+// that count, so no label starts past the chart's left edge; pad is what stands between a label and the plot. It widens to
+// half the chart's width w at most, so a word too long to break leaves the plot its room and runs past that edge itself
+const kLabelCol=(rows,lines,col,pad,w)=>Math.max(col,Math.min(w*.5,Math.ceil(Math.max(0,...rows.flatMap(r=>lines(r).map(l=>textW(l,12,r.strong?600:400)))))+pad));
 // a dot strip's label column: the longest label on one line up to 42% of the width, else on two up to half of it
 const kDotLabelW=(rows,w)=>{const n=Math.max(...rows.map(r=>r.label.length)),one=n*6.6+18;return one<=w*.42?one:Math.max(w*.42,Math.min((Math.ceil(n/2)+4)*6.6+18,w*.5));};
 // the right margin that holds every row's note at the right edge, each wrapped at its spaces to 30% of the width
@@ -349,7 +350,7 @@ function barsH(el,w,rows,opt){const narrow=w<480,tagW=rows.some(r=>r.tag!=null)?
   const lw=opt.labelW||(dots?kDotLabelW(rows,w)+tagW:narrow?Math.min(130,w*.36):Math.min(220,w*.3));
   // one label form for the chart, every label whole on one line or two, else every row its short label, never a tag alone
   const lines=kRowLines(rows,Math.floor((lw-14-tagW)/6.6));
-  const head=kHeadLines(opt.head,w),m={l:kLabelCol(rows,lines,lw,10+tagW),r:narrow?52:70,t:(opt.ref||opt.head||opt.originLabel?20:6)+kHeadMore(head),b:22};const [d0,d1]=opt.domain;
+  const head=kHeadLines(opt.head,w),m={l:kLabelCol(rows,lines,lw,10+tagW,w),r:narrow?52:70,t:(opt.ref||opt.head||opt.originLabel?20:6)+kHeadMore(head),b:22};const [d0,d1]=opt.domain;
   // every note whole, wrapped at its spaces to two lines at most, the margin as wide as its widest line: a dot's note
   // at the right edge, a bar's past its bar's end
   if(rows.some(r=>r.note!=null))m.r=dots?kNoteMargin(rows,w):Math.max(m.r,kNoteMargin(rows,w));
@@ -439,7 +440,7 @@ function lineChart(el,w,cats,series,opt){const narrow=w<480;const h=opt.h||(narr
 function forest(el,w,rows,opt){const narrow=w<480,need=Math.max(...rows.map(r=>r.label.length))*6.6+18,lw=opt.labelW||Math.min(need,narrow?w*.42:Math.min(230,w*.32));
   // one label form for the chart: every label whole on one line or two, else every row its short label, never cut
   // while a whole form fits
-  const lines=kRowLines(rows,Math.floor((lw-14)/6.6)),m={l:kLabelCol(rows,lines,lw,10),r:narrow?60:96,t:opt.zeroLabel?36:22,b:24};
+  const lines=kRowLines(rows,Math.floor((lw-14)/6.6)),m={l:kLabelCol(rows,lines,lw,10,w),r:narrow?60:96,t:opt.zeroLabel?36:22,b:24};
   // every row's end label is its note where every row has one: wrapped at its spaces, two lines at most (the figure
   // with its unit, then the words), the margin widened to its widest line up to a third of the chart, never a coarser
   // number than the note states
@@ -567,7 +568,7 @@ function kScatter(el,w,d,gate){kNeed(d,["x_domain","y_domain","x_fmt","y_fmt"]);
 // Its column, margin, label form and rows are the dots barsH draws (kDotLabelW, kNoteMargin, kRowLines, kDotRow).
 function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(d,"rows"),w).map(r=>({...r,sl:r.short_label}));kNeedLevel(d,rows);const f=namedFmt(d.fmt),tf=kTickFmt(d.fmt);const [d0,d1]=d.domain;
   const col=kLabelW(d,w)||kDotLabelW(rows,w),lines=kRowLines(rows,Math.floor((col-12)/6.6)),noted=rows.some(r=>r.note!=null);
-  const m={l:kLabelCol(rows.map(r=>({...r,strong:r.strong||kIsEm(d,r.id)})),lines,col,8),r:14,t:22,b:22};
+  const m={l:kLabelCol(rows.map(r=>({...r,strong:r.strong||kIsEm(d,r.id)})),lines,col,8,w),r:14,t:22,b:22};
   if(noted)m.r=kNoteMargin(rows,w);
   const rowH=kRowH(rows,lines,d.row_height||28,noted?m.r-10:null);
   const x=lin(d0,d1,m.l,w-m.r);const head=kHeadLines(kHead(d),w);m.t+=kHeadMore(head);const hx=kLevelX(w,m.r,head,d.zero_label&&d0<=0&&0<=d1?x(0):null);const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,head.length?kHeadRoom(hx,head):w,w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
@@ -593,7 +594,7 @@ function kDotInterval(el,w,d){kNeed(d,["domain","fmt"]);const rows=kNoted(kList(
 const K_RANGE_HEAD="p50 to p95";
 function kRangeBars(el,w,d){kNeed(d,["domain","fmt"]);const groups=kList(d,"groups");const f=namedFmt(d.fmt);const [d0,d1]=d.domain;
   const rows=groups.flatMap(g=>kList(g,"rows")),narrow=w<480,col=kDotLabelW(rows,w);
-  const lines=kRowLines(rows,Math.floor((col-14)/6.6)),rowH=kRowH(rows,lines,18),m={l:kLabelCol(rows,lines,col,10),r:16,t:20,b:26};
+  const lines=kRowLines(rows,Math.floor((col-14)/6.6)),rowH=kRowH(rows,lines,18),m={l:kLabelCol(rows,lines,col,10,w),r:16,t:20,b:26};
   const band=g=>g.rows.length*rowH+(g.label?18:0)+6,x=lin(d0,d1,m.l,w-m.r),head=[K_RANGE_HEAD];
   const rl=d.reference&&d.reference.label?kRefLabel(x(d.reference.value),d.reference.label,0,kHeadRoom(w,head),w):null;if(rl)m.t+=(rl.lines.length-1)*13+(rl.raised||0)*K_RAISED;
   const h=m.t+m.b+groups.reduce((a,g)=>a+band(g),0);const s=svgIn(el,w,h);
