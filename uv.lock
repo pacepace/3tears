@@ -980,7 +980,7 @@ requires-dist = [
     { name = "langchain", specifier = ">=1.0" },
     { name = "langchain-core", specifier = ">=1.0" },
     { name = "langgraph", specifier = ">=1.0" },
-    { name = "langgraph-checkpoint", specifier = ">=4.0" },
+    { name = "langgraph-checkpoint", specifier = ">=4.2.0" },
     { name = "pydantic", specifier = ">=2.0" },
     { name = "sqlalchemy", marker = "extra == 'tables'" },
     { name = "uuid-utils" },

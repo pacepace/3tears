@@ -204,6 +204,15 @@ is not sent to the provider.
 **Consumers:** a host that ran the middleware with `max_corrections=0` so its rendered history showed no re-ask can
 render `without_corrections(messages)` and keep the corrective rounds.
 
+### langgraph: `langgraph-checkpoint` is 4.2.0 or newer
+
+**Changed:** `3tears-langgraph` requires `langgraph-checkpoint>=4.2.0` (was `>=4.0`). An earlier checkpoint builds
+langchain's `Reviver` without `allowed_objects`, so a current `langchain-core` (1.8) raises a
+`LangChainPendingDeprecationWarning` at every import of `threetears.langgraph.serde`.
+
+**Consumers:** a lock holding an older `langgraph-checkpoint` moves to 4.2.0 or newer when it takes this release; a
+warning filter for that import can go.
+
 ### models: a `UsageAccumulator` built without rates prices each call at its own model's prices
 
 **Changed:** `UsageAccumulator` built with no price at all prices each call, as it ends, at the prices
