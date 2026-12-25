@@ -545,7 +545,7 @@ def test_an_unplanned_read_says_which_it_is() -> None:
 def test_a_version_nothing_is_claimed_of_is_named_and_says_it_is_not_judged() -> None:
     """The one beside it was judged, so the line is of the version held back, never of the whole aspect."""
     table = _table(_CAMPAIGNS["late"]().written_from, "passed", arms=("v2", "v9"))
-    assert table.sure.split("\n")[1] == "v9 **quality: not judged.**"
+    assert table.sure.split("\n")[1] == "Candidate v9: **quality not judged.**"
     assert [note for note in table.notes if note.startswith("Nothing is claimed")] == [
         "Nothing is claimed of v9 on Billing, added after the campaign's first results."
     ]
@@ -559,7 +559,7 @@ def test_a_cost_shown_higher_and_within_its_margin_says_by_how_much() -> None:
     assert luck is not None
     assert re.fullmatch(r"costs \d+% more \(shown\), within the margin", luck.verdict())
     assert re.match(
-        r"it costs \d+% more than the control \(shown\), within the margin \(", luck.clause("it", "the control")
+        r"it costs \d+% more than the control: shown, and within the margin \(", luck.clause("it", "the control")
     )
 
 
@@ -720,10 +720,10 @@ async def test_a_pass_rate_that_is_the_reading_called_on_every_trial_takes_its_c
         r for r in family.comparisons if r.reading == "trial"
     ]
     (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
-    changes = r"\+45 pts \(shown better \(luck \d%\)\) \| 65% · \+25 pts \(no clear difference \(luck \d+%\)\) \|$"
+    changes = r"\+45 pts \(shown better, luck \d%\) \| 65% · \+25 pts \(ahead, could be chance, luck \d+%\) \|$"
     assert re.search(changes, cells), cells
     assert re.search(
-        r"^v2 shown better, no clear difference between v3 and v1 \(luck [\w ]+ \d+% of the time\)\.$", page, re.M
+        r"^v2 shown better; v3 ahead of v1, but that could be chance \(luck [\w ]+ \d+% of the time\)\.$", page, re.M
     )
     rows = [line for line in page.splitlines() if re.match(r"\| yes no \| v[23] \|", line)]
     assert [line.rsplit("|", 2)[1].strip() for line in rows] == ["shown better", "No call"]
@@ -736,7 +736,7 @@ async def test_a_pass_rate_that_parts_from_the_reading_asked_about_is_a_lead_tha
     (family,) = result.report.bundle.multiple_comparisons.families
     assert not any(one.whole_pass for one in family.comparisons)
     (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
-    assert len(re.findall(r"\(a lead \(luck \d+%\); the question is decided on Right score\)", cells)) == 2, cells
+    assert len(re.findall(r"\(a lead, luck \d+%; the question is decided on Right score\)", cells)) == 2, cells
     (head,) = [line for line in page.splitlines() if line.startswith("v2 reads higher than v1, a lead")]
     assert head.endswith("; the question is decided on Right score.") and head.count("is decided on") == 1
 
@@ -748,8 +748,8 @@ async def test_a_run_the_pass_rate_counts_as_failed_and_the_check_never_read_par
     (family,) = result.report.bundle.multiple_comparisons.families
     assert [one.whole_pass for one in family.comparisons if one.name == "_right"] == [False, True]
     (cells,) = [line for line in page.splitlines() if line.startswith("| yes no | 20 | ")]
-    assert len(re.findall(r"\(a lead \(luck \d+%\); the question is decided on Right score\)", cells)) == 1, cells
-    assert cells.endswith("(no clear difference (luck 18%)) |"), cells
+    assert len(re.findall(r"\(a lead, luck \d+%; the question is decided on Right score\)", cells)) == 1, cells
+    assert cells.endswith("(ahead, could be chance, luck 18%) |"), cells
 
 
 @pytest.mark.parametrize("choice", [False, True], ids=["a change", "a choice"])
@@ -833,7 +833,7 @@ def test_what_a_choice_is_decided_on_stands_before_its_leads_and_outside_their_l
     assert decided.table is not None and [row["measure"].text for row in decided.table.rows] == ["Pass rate"] * 3
     assert first_lead.lead[0] == "Leads to follow up: the question was not decided on any of these."
     leads = [one for one in held.every_contrast if one.kind != "trial"]
-    assert f"of these {len(leads)} a luck of 5% or less" in first_lead.lead[1], (
+    assert f"of these {len(leads)} to reach a luck of 5% or less" in first_lead.lead[1], (
         "what the choice is decided on is no lead"
     )
     assert laid.said.startswith(f"{3 + len(leads)} comparisons: ") and laid.said.endswith(f"{len(leads)} leads")

@@ -162,7 +162,7 @@ class TestHowManyCasesEquivalenceTakes:
         graders = [*(["label"] if expected else []), grader(correct, margin=margin)]
         scope = f"how-many-{margin}-{expected}"
         assert (await self._verdict(first - 1, graders, reading="correct", scope=scope)).startswith(
-            "cheaper level with current, undecided"
+            "no clear difference between cheaper and current"
         )
         assert (await self._verdict(first, graders, reading="correct", scope=scope)).startswith(
             "cheaper and current equivalent"
@@ -172,7 +172,7 @@ class TestHowManyCasesEquivalenceTakes:
         """A 1-to-5 score within 0.5, the only reading the family tests."""
         graders = [grader(rating, margin=0.5, range=(1, 5))]
         assert (await self._verdict(31, graders, reading="rating", scope="how-many-rating")).startswith(
-            "cheaper level with current, undecided"
+            "no clear difference between cheaper and current"
         )
         assert (await self._verdict(32, graders, reading="rating", scope="how-many-rating")).startswith(
             "cheaper and current equivalent"
@@ -207,7 +207,7 @@ class TestAPassFailInterval:
 class TestNoMargin:
     async def test_no_contrast_reads_equivalent_and_the_report_says_why_in_one_line(self) -> None:
         comparison = await _compare()
-        assert _row(comparison, "correct")["verdict"].startswith("cheaper behind current, undecided")
+        assert _row(comparison, "correct")["verdict"].startswith("cheaper behind current, but that could be chance")
         (line,) = _no_margin_lines(comparison)
         assert "a change luck could easily give never means the arms are alike" in line
         # One sentence, then each reading once in a table, with how it takes a margin.

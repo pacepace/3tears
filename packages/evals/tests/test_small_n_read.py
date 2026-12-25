@@ -223,7 +223,8 @@ def _primary(result: Result) -> Any:
             [1, 0, 1, 2, 0, 1, 2, 1],
             [3, 1, 2, 2, 1, 3, 1, 2],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.8).",
-            "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 29 points ahead of v1. "
+            "smalln: Passed score: v2 ahead of v1, but that could be chance; proof pending. Over 8 paired cases, "
+            "v2 is 29 points ahead of v1. "
             "The likely range allows v2 to be as much as 31 points worse or 68 better. The evidence that v2 is better is "
             "weak (1.8); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 15 for v2.",
         ),
@@ -232,7 +233,8 @@ def _primary(result: Result) -> Any:
             [1, 2, 1, 0, 2, 1, 1, 0],
             [2, 1, 1, 1, 2, 0, 2, 0],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (0.29).",
-            "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 4 points ahead of v1. The "
+            "smalln: Passed score: v2 ahead of v1, but that could be chance; proof pending. Over 8 paired cases, "
+            "v2 is 4 points ahead of v1. The "
             "likely range allows v2 to be as much as 45 points worse or 49 better. The evidence that v2 is better is weak "
             "(0.29); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 9 for v2.",
         ),
@@ -277,7 +279,9 @@ async def test_with_no_question_the_read_stays_two_sided_and_still_leads_on_the_
     the same lead."""
     result = await _tallied_result(3, [1, 0, 1, 2, 0, 1, 2, 1], [3, 1, 2, 2, 1, 3, 1, 2], question=None)
     printed = str(result).splitlines()[1]
-    assert printed.startswith("smalln: Exploratory: Passed score: v2 ahead of v1, undecided. Over 8 paired cases")
+    assert printed.startswith(
+        "smalln: Exploratory: Passed score: v2 ahead of v1, but that could be chance. Over 8 paired cases"
+    )
     family = _family(result)
     assert family.primary is None and family.interval_level == pytest.approx(0.95)
 

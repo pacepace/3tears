@@ -1202,6 +1202,37 @@ the line on the contrast's keys), `test_campaign_answer_blocks`, `test_campaign_
 `test_quick_answer`, `test_quick_bool_grader_is_a_check`, `test_quick_claims`, `test_quick_comparison`, `test_quick_eval_files`, `test_quick_factorial`, `test_quick_guardrails`, `test_quick_results`, `test_report`, `test_report_forms`, `test_report_presentation`, `test_report_vocabulary`, `test_scorecard_baseline`, `test_small_n_read`, `test_typed_verdicts`, `test_unread_readings`. Goldens: `looks_pages/planned.md` and `unplanned.md`,
 and five of `hot_path_oracle/`, read line by line against the pages before: words, heads and levels moved, first sentences say "on at least one of N comparisons" beside every luck that counts several, and five notes on unread trials are gone, which stood only for the edge at 1%.
 
+### One wording for one comparison
+
+Reading the eight pages of the section above found six faults of wording. Printed words only: no gate token, verdict name, stored field or exit code moves.
+
+- **A quick comparison still open is said one way everywhere**: the print, the page's first line, both scorecard tables, the head of the fold, the table of comparisons, and page one of a written report. The bands are the owner's (2026-12-25): over 10% "v3 ahead of v1, but that could be chance", in a cell "ahead, could be chance"; over 5% to 10% "v3 likely better than v1, not shown". "; proof pending" follows where a question is asked and its bet can still call it.
+- `[DECISION, the builder's: past 10% a quick row keeps the way it runs, where a campaign's says "no clear difference" | the page's own advice, one line up, says "v2 is ahead" and may say to switch, and the next cases may yet call it; a campaign is read once and its gap has no more to come | user can veto]`
+- `[DECISION, the builder's: two versions that read alike have "no clear difference" on the first line too, and too few cases say so | "level with v1" and "ahead" stood there beside those words in the row | user can veto]`
+- `[DECISION, the builder's: with no question asked, the first line says the same with no "proof pending", where it said "undecided" | nothing was asked, so no proof is waited for, and "undecided" stood beside "likely better, not shown" | user can veto]`
+- Where the first line leads on no reading, which is where the only check is one of the world's state, it names the closest to shown, as a campaign's does. It said that the evidence leaves the versions undecided, beside a row that said how it leans.
+- **What still says "undecided" or "proof pending" alone** is a row no luck speaks for: its lost trials could turn it round, or its cases disagree. So does a secondary reading beside a question, which its own row calls "a lead".
+- **Left.** On a written report over a quick comparison, a question about a score reads "no clear difference" past 10%: the stored row does not say that a bet reads it, and a field for it is more than words.
+- No bracket holds another. In a scorecard's cell the figure follows its word after a comma. A cost that is shown and accepted is "v2 costs 33% more than v1: shown, and within the margin", then its luck in the one bracket.
+- "How sure" over several versions opens each line on what it is of, as the table's head does, with no other colon: "Candidate 1214: **cost shown higher**; **quality no worse than the margin.**", or "Option alpha: …" where no control was named.
+- What no test holds is said of none of them: "No clear difference in either test", "in any of 3 tests".
+- **The line on what luck would make of a list** is "If nothing differed, we would expect fewer than 1 of these 18 to reach a luck of 5% or less. 3 did." It is checked over every count: "fewer than 1" is said under 20 comparisons, where 10 had read "about 1". From 20 up it is "at most about 2 of these 30", since a luck reaches 5% at most that often. Over a single comparison it says nothing: "fewer than 1 of these 1" tells no more than its own luck.
+- The head of a fold that opens on code's own words opens on a capital, and its clauses are parted by semicolons where one holds a comma.
+
+| Test | What moved |
+|---|---|
+| `test_quick_yes_no_reads.py` | new: an open comparison said one way on the print and all over the page, ahead, behind, with no figure, likely and over five cases, with a question and with none; two that read alike; a score; a check of the world's state. A row pinned as "behind v1, proof pending" has the word of its luck |
+| `test_appendix_layout.py` | new: the line on what luck would make of a list, over eight counts. "about 5 of these 100" is "at most about 5", "In fact 10 have one" is "10 did" |
+| `test_doc_first_screen.py` | new: what no test holds, in either and in any of three; a quick row's way in "How sure"; what each of several arms is, with a control and with none. A quick row that no figure is held for says "ahead, could be chance", where it said "no clear difference" |
+| `test_one_word_for_a_call.py` | new: a cost shown and accepted has one bracket |
+| `test_advice.py`, `test_campaign_warnings.py` | two versions that read alike have "no clear difference", where the first line said that the evidence leaves them undecided |
+| `test_presentation_one_reading.py` | the question's row is read whole, where it was cut at the first semicolon |
+| `test_report_doc_facts.py` | the editor is told a quick row's way, as the row says it, and still no figure where it holds none |
+
+Tests whose words moved and nothing else: `test_campaign_scorecard`, `test_invoices_rung`, `test_luck_words`, `test_one_figure_behind_the_words`, `test_onramp_reading`, `test_quick_factorial`, `test_quick_judged_compare`, `test_quick_margins`, `test_small_n_read`, `test_typed_verdicts`. Goldens: both of `looks_pages/`.
+
+**Found and not mended, since it is no wording.** A quick question over an eval whose first check is an expression on the world's state (`state.lit == "yes"`) is never decided. The question's reading is stored as the expression and the row as `goal_state:` before it, so the row counts as a secondary reading: 17 of 20 against 8 of 20 is called nothing and gets no advice. It is so at 2692dcd39 too.
+
 ## Chunk 07, as built
 
 **The rule is explained once.** `measuring-soundly.md`, "When a gap is shown, and what that promises", says what "shown" means, why to ask few comparisons, what to name before the first run, when a call waits and what the promise does not cover.
@@ -1260,6 +1291,7 @@ The ledger entry says it is not measured.
   Both are mended and pass. Two tests on the server images failed on one runner and passed on another.
 - 2026-12-25: the owner's wording ruling built ("One word for a gap that is called"), with what looking at its pages asked for: a pass rate that is the asked reading takes its call, no level in the head over any range of changes, and room for a margin's label. Eight pages were drawn again and read, the billing chart at full size.
   The 317 files the ruling reaches were run three times as it was built; the run of every evals test and every guard under `tests/enforcement/` on the commit itself is in the round's report.
+- 2026-12-25: six faults of wording that reading those pages found are mended ("One wording for one comparison"). The eight pages were drawn again and read. The 449 test files the words reach, the golden pages among them, and every guard under `tests/enforcement/`: 33,695 passed, 36 skipped. Lint and type check pass. The whole suite runs on the merged branch.
 - 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
   16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 

@@ -12,7 +12,9 @@ its test calls it, which is at a luck of 5% or less wherever the figure is that 
 10% it is **likely, not shown**; past that it comes to one phrase, "no clear difference", with its figure beside it and no
 direction (2026-12-24): "maybe worse" was said of a gap two identical versions would show 46% of the time. That is never
 "the same": this run shows no clear difference, which is not evidence that there is none. The word follows the call and
-never the figure as it is rounded, so a row that prints 5% and was not called is not shown.
+never the figure as it is rounded, so a row that prints 5% and was not called is not shown. A quick comparison is read
+while it runs, and its first sentence and its advice say which version is ahead: past 10% its row says that too, "ahead,
+could be chance", for as long as its bet may still call it.
 
 **Any other gap is a lead** (:data:`LEAD`): a number, its luck, and no word about it, since that luck is not corrected for
 the rest (owner, 2026-12-24).
@@ -27,7 +29,7 @@ from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
-from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, ADDITIONS_UNTIMED
+from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, ADDITIONS_UNTIMED, NO_CLEAR_DIFFERENCE
 
 __all__ = [
     "HALF_THE_TIME",
@@ -107,9 +109,10 @@ LIKELY_RANGE: Final = "likely range"
 #: What a level or a range that several comparisons are read together at says of them, after its name.
 ADJUSTED_FOR: Final = "(adjusted for {size} comparisons)"
 
-#: What a gap comes to past :data:`_LIKELY`, whichever way it runs and whatever it is of: never "the same", which nothing
-#: measured, so its figure goes beside it.
-NO_CLEAR_DIFFERENCE: Final = "no clear difference"
+#: Which way a gap runs that could be chance and that a quick comparison's bet may still call: in a cell, and of its two
+#: arms.
+_RUNS: Final = {"better": "ahead", "worse": "behind"}
+_RUNS_FROM: Final = {"better": "ahead of", "worse": "behind", "higher": "higher than", "lower": "lower than"}
 
 #: From here up luck alone does as much at least half the time, so the gap leans no way at all. Its words are those of any
 #: gap past :data:`_LIKELY`. What turns on it is the room a gap gets (a long table folds its row into one line, a page that
@@ -572,6 +575,7 @@ def luck_verdict(
     cases: int | None = None,
     needs: int | None = None,
     apart: int | None = None,
+    pending: bool = False,
 ) -> str:
     """What a gap a campaign or a question is decided on comes to for one arm, in a cell: its direction where it is shown or
     likely, or that there is no clear difference.
@@ -590,21 +594,33 @@ def luck_verdict(
     :param needs: The fewest cases that must come out differently before any gap can be shown, where the reading is one of
         several and that is known (``Contrast.needs_cases``): under it the cases are too few, or too few of them differed.
     :param apart: How many did.
+    :param pending: Whether a quick comparison's bet may still call it, so that past the "likely" band it still says
+        which way it runs; never True of two that read alike, which run no way.
     :return: ``1214 shown worse``, ``1214 likely better, not shown``, or ``no clear difference``; ``shown worse`` with no
-        arm. For money spent, ``costs 2.6× as much (shown)``, ``costs 27% more (likely, not shown)``, or, with no multiple
-        held, ``1214 costs more (shown)``. ``only 5 cases, too few to tell`` where they are.
+        arm; ``1214 ahead, could be chance`` where it is ``pending``. For money spent, ``costs 2.6× as much (shown)``,
+        ``costs 27% more (likely, not shown)``, or, with no multiple held, ``1214 costs more (shown)``. ``only 5 cases,
+        too few to tell`` where they are.
     """
     band = luck_band(luck, called=called)
-    if band == "chance":
-        if cases is not None and (cases < needs if needs is not None else too_few_cases(cases)):
-            return TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
-        if needs is not None and apart and apart < needs:
-            return TOO_FEW_APART_ONE if apart == 1 else TOO_FEW_APART.format(cases=apart)
-        return NO_CLEAR_DIFFERENCE
+    if band == "chance" and (told := _no_way(cases, needs, apart, pending=pending)) is not None:
+        return told
     if spend:
         said = f"{arm} {_costs(up)}".lstrip() if multiple is None else _spend_size(multiple)
         return f"{said} ({LUCK_TAGS[band]})"
-    return f"{arm} {luck_way(band, _way(better, up))}".lstrip()
+    way = _way(better, up)
+    if band == "chance":
+        return f"{arm} {_RUNS.get(way, way)}, {LUCK_TAGS[band]}".lstrip()
+    return f"{arm} {luck_way(band, way)}".lstrip()
+
+
+def _no_way(cases: int | None, needs: int | None, apart: int | None, *, pending: bool) -> str | None:
+    """What a gap past the "likely" band comes to, as :func:`luck_verdict` reads its cases; None where it says which way
+    it runs all the same."""
+    if cases is not None and (cases < needs if needs is not None else too_few_cases(cases)):
+        return TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
+    if needs is not None and apart and apart < needs:
+        return TOO_FEW_APART_ONE if apart == 1 else TOO_FEW_APART.format(cases=apart)
+    return None if pending else NO_CLEAR_DIFFERENCE
 
 
 def luck_way(band: Literal["shown", "likely"], way: str) -> str:
@@ -640,6 +656,8 @@ def luck_clause(
     apart: int | None = None,
     over: int | None = None,
     figure: bool = True,
+    pending: bool = False,
+    better_end: str = "",
 ) -> str:
     """What a gap comes to where a sentence says it of its two arms, with the figure it is read from: a line that opens a
     page, a listing's or an exit line, where no column holds either.
@@ -657,23 +675,29 @@ def luck_clause(
     :param apart: As :func:`luck_verdict` reads it.
     :param over: As :func:`luck_said` reads it.
     :param figure: Whether the figure is said after it; False where there is none to say (:data:`LUCK_NOT_READ`,
-        :data:`LUCK_UNBOUNDED`).
+        :data:`LUCK_UNBOUNDED`), or the sentence goes on to it.
+    :param pending: As :func:`luck_verdict` reads it.
+    :param better_end: What a gap's better side is, in brackets after the control, on a measure whose better end is not
+        the higher one (`` (lower is better)``); empty where the sentence leaves it out.
     :return: ``v2 likely worse than v1, not shown (luck alone would do this 6% of the time)``, ``no clear difference between
-        v2 and v1 (luck alone would do this 46% of the time)``, ``v2 costs 2.6× as much as v1 (shown: luck alone would do
-        this under 0.1% of the time)``, ``only 5 cases, too few to tell v2 from v1 (…)``; with no closing stop.
+        v2 and v1 (luck alone would do this 46% of the time)``, ``v2 ahead of v1, but that could be chance (…)``, ``v2
+        costs 2.6× as much as v1 (shown: luck alone would do this under 0.1% of the time)``, ``only 5 cases, too few to
+        tell v2 from v1 (…)``; with no closing stop.
     """
     does = f"luck alone would do this {luck_said(luck, over=over)}" if figure else ""
-    band = luck_band(luck, called=called)
-    if band != "chance" and spend:
+    band, way = luck_band(luck, called=called), _way(better, up)
+    told = _no_way(cases, needs, apart, pending=pending) if band == "chance" else None
+    if told is None and spend:
         size = _costs(up) if multiple is None else _spend_size(multiple)
         said = f"{arm} {size} {'as' if size.endswith(' as much') else 'than'} {control}"
         return f"{said} ({': '.join(filter(None, (LUCK_TAGS[band], does)))})"
-    if band != "chance":
-        said, comma, unshown = luck_way(band, _way(better, up)).partition(",")
-        said = f"{arm} {said} than {control}{comma}{unshown}"
+    if told is not None:
+        said = f"{told} between {arm} and {control}" if told == NO_CLEAR_DIFFERENCE else f"{told} {arm} from {control}"
+    elif band == "chance":
+        said = f"{arm} {_RUNS_FROM[way]} {control}{better_end}, but that {LUCK_TAGS[band]}"
     else:
-        said = luck_verdict(luck, "", called=called, better=better, up=up, cases=cases, needs=needs, apart=apart)
-        said = f"{said} between {arm} and {control}" if said == NO_CLEAR_DIFFERENCE else f"{said} {arm} from {control}"
+        said, comma, unshown = luck_way(band, way).partition(",")
+        said = f"{arm} {said} than {control}{better_end}{comma}{unshown}"
     return f"{said} ({does})" if does else said
 
 
@@ -702,14 +726,16 @@ def inside_clause(arm: str, control: str, *, worse: bool, multiple: float | None
     :param worse: As :func:`inside_verdict` reads it.
     :param multiple: As :func:`inside_verdict` reads it.
     :return: ``v2 against v1 no worse than the margin``, ``v2 shown worse than v1, within the margin``, ``v2 costs 27% more
-        than v1 (shown), within the margin``; with no closing stop.
+        than v1: shown, and within the margin``, with no bracket of its own, as its luck may follow in one; with no
+        closing stop.
     """
     if not worse:
         return f"{arm} against {control} {NO_WORSE}"
     if multiple is None:
         return f"{arm} shown worse than {control}, {WITHIN_MARGIN}"
     size = _spend_size(multiple)
-    return f"{arm} {size} {'as' if size.endswith(' as much') else 'than'} {control} ({LUCK_TAGS['shown']}), {WITHIN_MARGIN}"
+    than = "as" if size.endswith(" as much") else "than"
+    return f"{arm} {size} {than} {control}: {LUCK_TAGS['shown']}, and {WITHIN_MARGIN}"
 
 
 #: What a lead that reads the same on the two comes to.
@@ -764,17 +790,20 @@ def _spend_size(multiple: float) -> str:
     return f"costs {size} {'more' if multiple > 1.0 else 'less'}"
 
 
-def luck_beside(said: str, luck: float, *, over: int | None = None) -> str:
+def luck_beside(said: str, luck: float, *, over: int | None = None, in_brackets: bool = False) -> str:
     """A verdict with its figure after it, where there is no column for the figure: a chart's row, a line of reasons. The
     figure joins the tag a cost's verdict carries, so one bracket says how sure it is.
 
     :param said: The verdict (:func:`luck_verdict`).
     :param luck: The share, 0 to 1.
     :param over: As :func:`luck_aside` reads it.
-    :return: ``shown worse (luck 3%)``; ``costs 27% more (shown, luck 3%)`` for ``costs 27% more (shown)``.
+    :param in_brackets: Whether the verdict stands in brackets of its own, as a cell's does after its figures, so the
+        figure goes after a comma: no bracket holds another.
+    :return: ``shown worse (luck 3%)``; ``costs 27% more (shown, luck 3%)`` for ``costs 27% more (shown)``; ``shown
+        worse, luck 3%`` in brackets.
     """
     figure = f"luck {luck_aside(luck, over=over)}"
     for tag in LUCK_TAGS.values():
         if f" ({tag})" in said:
             return said.replace(f" ({tag})", f" ({tag}, {figure})")
-    return f"{said} ({figure})"
+    return f"{said}, {figure}" if in_brackets else f"{said} ({figure})"

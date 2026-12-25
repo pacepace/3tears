@@ -111,6 +111,8 @@ from threetears.evals.analysis.report.verdict import (
 from threetears.evals.analysis.report.words import (
     DECIDE_BY_PROOF_SENTENCE,
     ADVICE_CASES_DISAGREE,
+    LOWER_IS_BETTER,
+    PROOF_PENDING,
     advice_fallen_words,
     advice_held_words,
     advice_lost_words,
@@ -1248,19 +1250,27 @@ def _contrast_words(
     decided: bool = False,
 ) -> str:
     """A tested contrast's verdict in words: the verdict naming the arm and the control (``arms``) by label, why where
-    there is more to say, its margin, materiality. An undecided contrast the bet read, and every secondary reading of a
-    family decided on its primary, says where the arm stands (``v2 ahead of v1, undecided``), never that the evidence
-    leaves the arms undecided; any other undecided one is said by its luck where it holds one; a question's undecided primary (``provable``), which its bet can still decide, says its
-    proof is pending (``v2 ahead of v1, proof pending``). One a campaign is ``decided`` on that its margin's test shows
-    inside says what every page of the campaign says of it (``v2 against v1 no worse than the margin``)."""
+    there is more to say, its margin, materiality. An undecided contrast is said by its luck where it holds one, in the
+    words its row carries, the figure left to the evidence after it where its bet may still call it (``v2 ahead of v1,
+    but that could be chance``). One the bet read that no luck speaks for, and every secondary reading of a family
+    decided on its primary, says where the arm stands (``v2 ahead of v1, undecided``), never that the evidence leaves
+    the arms undecided. A question's undecided primary (``provable``), which its bet can still decide, says besides that
+    its proof is pending (``…; proof pending``). One a campaign is ``decided`` on that its margin's test shows inside
+    says what every page of the campaign says of it (``v2 against v1 no worse than the margin``)."""
     luck = comparison_change(bundle, comparison) if comparison.verdict == "not_separated" else None
-    if on_its_bet:
+    # Cases that disagree leave nothing pending.
+    provable = provable and comparison.evidence_better is not None and comparison.held_back != "disagree"
+    if luck is not None and luck.pending and not luck.undecided:
+        said = luck.clause(
+            *arms, figure=False, better_end=LOWER_IS_BETTER if comparison.higher_is_better is False else ""
+        )
+        said += PROOF_PENDING if provable else ""
+    elif on_its_bet:
         said = standing_words(
             standing_side(comparison.delta, higher_is_better=comparison.higher_is_better),
             *arms,
             higher_is_better=comparison.higher_is_better,
-            # Cases that disagree leave nothing pending.
-            provable=provable and comparison.evidence_better is not None and comparison.held_back != "disagree",
+            provable=provable,
         )
     elif luck is not None:
         # What a measure with no range leaves out is counted once, by the words added after it.

@@ -223,11 +223,49 @@ def test_a_comparisons_table_says_how_many_luck_alone_would_make_and_how_many_th
         if one.name == "contrasts"
     ]
     assert laid_out(table).lead == (
-        "If the versions were identical, luck alone would give about 5 of these 100 a luck of 5% or less. In fact 10 have "
-        "one.",
+        "If nothing differed, we would expect at most about 5 of these 100 to reach a luck of 5% or less. 10 did.",
     )
     _, few = _laid("contrasts")
-    assert "give fewer than one of these 2 a luck of 5% or less. In fact 1 has one." in few.lead[0]
+    assert (
+        "If nothing differed, we would expect fewer than 1 of these 2 to reach a luck of 5% or less. 1 did."
+        in few.lead[0]
+    )
+
+
+@pytest.mark.parametrize(
+    ("low", "high", "said"),
+    [
+        (0, 2, "If nothing differed, we would expect fewer than 1 of these 2 to reach a luck of 5% or less. None did."),
+        (2, 0, "If nothing differed, we would expect fewer than 1 of these 2 to reach a luck of 5% or less. 2 did."),
+        # Half a comparison is fewer than one, and so is all but a twentieth of one.
+        (1, 9, "If nothing differed, we would expect fewer than 1 of these 10 to reach a luck of 5% or less. 1 did."),
+        (1, 18, "If nothing differed, we would expect fewer than 1 of these 19 to reach a luck of 5% or less. 1 did."),
+        (
+            1,
+            19,
+            "If nothing differed, we would expect at most about 1 of these 20 to reach a luck of 5% or less. 1 did.",
+        ),
+        (
+            3,
+            27,
+            "If nothing differed, we would expect at most about 2 of these 30 to reach a luck of 5% or less. 3 did.",
+        ),
+        # Of one alone its own luck says it all.
+        (1, 0, None),
+        (0, 1, None),
+    ],
+)
+def test_what_luck_would_make_of_a_list_is_true_for_every_count(low: int, high: int, said: str | None) -> None:
+    held = _held()
+    rows = [_contrast("qwen3.8-flash", "noise", 0.05, luck) for luck in [0.05] * low + [0.5] * high]
+    held = held.model_copy(update={"contrasts": rows, "exploratory": []})
+    (table,) = [
+        one
+        for one in every_table(held, block_look(held, fact_arms(held)), forms=PageForms.of(held))
+        if one.name == "contrasts"
+    ]
+    lead = laid_out(table).lead
+    assert lead == (() if said is None else (said,))
 
 
 def test_everything_else_is_listed_by_arm_in_its_favour_against_it_then_folded_what_is_not_shown() -> None:

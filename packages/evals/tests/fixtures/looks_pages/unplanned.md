@@ -4,8 +4,8 @@
 
 | Aspect | Cases | ▸ control · pass rate | candidate · pass rate vs control |
 |---|---|---|---|
-| read once | 40 | 65% (26 of 40 cases) | 80% · +15 pts (no clear difference (luck 50% or more)) |
-| read twice | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
+| read once | 40 | 65% (26 of 40 cases) | 80% · +15 pts (no clear difference, luck 50% or more) |
+| read twice | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference, luck 50% or more) |
 | All aspects (equal weight) | — | 72% (mean of the aspects above, each weighted equally) | 78% · +6 pts (a lead; likely range -6 to +18) |
 
 <details><summary>By aspect, arm by arm</summary>

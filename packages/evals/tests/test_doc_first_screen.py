@@ -145,7 +145,11 @@ def _no_control(held: dict[str, Any]) -> None:
             "**Quality: shown worse** on 1 of 2 tests; the other leans better but is not shown.",
         ),
         ([(0.001, -0.1), (0.04, 0.2)], "**Quality: shown worse** on 1 of 2 tests, **shown better** on 1."),
-        ([(0.6, 0.0), (0.7, 0.1)], "**Quality: undecided.** No clear difference in both tests."),
+        ([(0.6, 0.0), (0.7, 0.1)], "**Quality: undecided.** No clear difference in either test."),
+        (
+            [(0.6, 0.0), (0.7, 0.1), (0.5, 0.0)],
+            "**Quality: undecided.** No clear difference in any of 3 tests.",
+        ),
         ([(0.05, -0.1)], "**Quality: shown worse.**"),
         ([(0.07, -0.1)], "**Quality: likely worse, not shown.**"),
     ],
@@ -213,7 +217,7 @@ def test_a_written_page_prints_no_figure_for_a_ceiling_that_rules_nothing_out() 
 
         return _page(given=(_tests((luck, 0.02)), make_quick, change))
 
-    for lead, so in ((False, "no clear difference"), (True, "a lead")):
+    for lead, so in ((False, "ahead, could be chance"), (True, "a lead")):
         for luck, figure in ((0.6, "60%"), (1.0, None)):
             page = capped(luck, lead=lead)
             assert page.compare is not None
@@ -230,9 +234,9 @@ def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:
 
     assert text.split("\n") == [
         # Both are inside the 15 points the campaign accepts, and one is shown worse besides (owner ruling, 2026-12-24).
-        "qwen3.8-flash **cost: shown higher**; **quality: shown worse, within the margin.** "
+        "Candidate qwen3.8-flash: **cost shown higher**; **quality shown worse, within the margin.** "
         "Pass rate: luck alone would do this under 0.1% of the time, over 16 comparisons.",
-        "1017 **cost: shown higher**; **quality: no worse than the margin.** "
+        "Candidate 1017: **cost shown higher**; **quality no worse than the margin.** "
         "Cost: luck alone would do this under 0.1% of the time, over 16 comparisons.",
     ]
 
@@ -243,19 +247,19 @@ def test_a_change_no_worse_than_the_margin_stands_on_no_luck_of_its_gap() -> Non
     page = _page(_set(compare={"arms": [_QWEN, _OTHER], "measures": ["passed"]}))
 
     assert _strip(page)["sure"][1].split("\n") == [
-        "qwen3.8-flash **quality: shown worse, within the margin.** "
+        "Candidate qwen3.8-flash: **quality shown worse, within the margin.** "
         "Luck alone would do this under 0.1% of the time, over 16 comparisons.",
-        "1017 **quality: no worse than the margin.**",
+        "Candidate 1017: **quality no worse than the margin.**",
     ]
 
 
 @pytest.mark.parametrize(
     ("luck", "quality", "stands"),
     [
-        (0.05, "**quality: shown worse** on 1 of 3 tests.", "Pass rate: luck alone would do this 5% of the time"),
+        (0.05, "**quality shown worse** on 1 of 3 tests.", "Pass rate: luck alone would do this 5% of the time"),
         (
             0.07,
-            "**quality: undecided,** 1 of 3 tests leans worse but is not shown.",
+            "**quality undecided,** 1 of 3 tests leans worse but is not shown.",
             "Cost: luck alone would do this under 0.1% of the time",
         ),
     ],
@@ -264,7 +268,7 @@ def test_a_line_of_several_arms_keeps_what_is_shown_or_likely(luck: float, quali
     page = _page(arms=(_QWEN, _OTHER), given=(_tests((luck, -0.1), (0.9, 0.01), (0.2, 0.07)),))
 
     assert _strip(page)["sure"][1].split("\n")[1] == (
-        f"1017 **cost: shown higher** in all 3 tests; {quality} {stands}, over 16 comparisons."
+        f"Candidate 1017: **cost shown higher** in all 3 tests; {quality} {stands}, over 16 comparisons."
     )
 
 
@@ -272,21 +276,21 @@ def test_a_line_of_several_arms_says_on_which_test_a_drop_inside_the_margin_is_s
     page = _page(arms=(_QWEN, _OTHER), given=(_tests((0.05, -0.1), (0.9, 0.01), (0.2, 0.07), inside=True),))
 
     assert (
-        "1017 **cost: shown higher** in all 3 tests; **quality: shown worse, within the margin,** on 1 of 3 tests. "
-        in (_strip(page)["sure"][1])
+        "Candidate 1017: **cost shown higher** in all 3 tests; **quality shown worse, within the margin,** on 1 of 3 "
+        "tests. " in (_strip(page)["sure"][1])
     )
 
 
 def test_each_of_several_arms_keeps_its_own_line_in_every_form() -> None:
     page = _page(arms=(_QWEN, _OTHER))
 
-    assert "- **How sure:**\n  - qwen3.8-flash **cost: " in doc_page_markdown(page)
-    assert "\nHow sure:\nqwen3.8-flash cost: " in above_appendix_text(page)
+    assert "- **How sure:**\n  - Candidate qwen3.8-flash: **cost " in doc_page_markdown(page)
+    assert "\nHow sure:\nCandidate qwen3.8-flash: cost " in above_appendix_text(page)
     drawn = doc_page_html(page).split('data-strip="sure"')[1].split("</dd>")[0]
     assert drawn.count("<p>") == 2
 
 
-def test_an_arm_no_luck_figure_speaks_for_says_so_after_a_colon() -> None:
+def test_an_arm_no_luck_figure_speaks_for_says_so() -> None:
 
     def unpaired(held: dict[str, Any]) -> None:
         for contrast in held["contrasts"]:
@@ -294,7 +298,63 @@ def test_an_arm_no_luck_figure_speaks_for_says_so_after_a_colon() -> None:
                 contrast.update(luck=None, luck_range=None)
 
     lines = _strip(_page(arms=(_QWEN, _OTHER), given=(unpaired,)))["sure"][1].split("\n")
-    assert len(lines) == 2 and all("**quality: no luck figure.**" in line for line in lines)
+    assert len(lines) == 2 and all("**quality has no luck figure.**" in line for line in lines)
+
+
+def test_what_no_test_holds_is_said_of_none_of_them() -> None:
+    """ "No luck figure in both tests" can be read as one that lacks it in both together."""
+
+    def unpaired(held: dict[str, Any]) -> None:
+        _tests((0.6, 0.0), (0.7, 0.1))(held)
+        for contrast in held["contrasts"]:
+            if contrast["measure"] == "passed":
+                contrast.update(luck=None, luck_range=None)
+
+    assert "**Quality: no luck figure** in either test." in _strip(_page(given=(unpaired,)))["sure"][1]
+
+
+@pytest.mark.parametrize(
+    ("lucks", "said"),
+    [
+        ([(0.18, 0.1)], "**Quality: undecided.** Ahead, could be chance."),
+        ([(0.18, 0.1), (0.4, 0.2)], "**Quality: undecided.** Ahead, could be chance, in both tests."),
+        (
+            [(0.18, 0.1), (0.4, -0.2)],
+            "**Quality: undecided.** Ahead, could be chance, on 1 of 2 tests; behind, could be chance, on 1.",
+        ),
+    ],
+)
+def test_how_sure_says_which_way_a_quick_comparison_still_open_runs(
+    lucks: list[tuple[float, float]], said: str
+) -> None:
+    """Its bet may still call it, so its row says "ahead, could be chance", and the strip says the same of it."""
+
+    def ceilings(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            contrast["luck_at_most"] = True
+
+    page = _page(given=(_tests(*lucks), make_quick, ceilings))
+    assert _strip(page)["sure"][1].endswith(said), _strip(page)["sure"][1]
+
+
+@pytest.mark.parametrize("luck", [0.02, 0.3])
+def test_a_line_of_several_arms_says_what_each_is(luck: float) -> None:
+    """ "1017 cost: shown higher" leaves a reader to guess what 1017 is: the line names it as the table's head does,
+    whether it is a candidate for the control's place or, with no control, an option."""
+
+    def lead(held: dict[str, Any]) -> None:
+        for contrast in held["contrasts"]:
+            if contrast["measure"] == _COST:
+                contrast.update(luck=luck, lead=True)
+                contrast.pop("luck_over", None)
+
+    for given, noun in (((lead,), "Candidate"), ((_no_control, lead), "Option")):
+        page = _page(arms=(_QWEN, _OTHER), given=given)
+        text = _strip(page)["sure"][1]
+        lines = [line for line in text.split("\n") if line.startswith(f"{noun} ")]
+        assert [line.split(":")[0] for line in lines] == [f"{noun} qwen3.8-flash", f"{noun} 1017"], text
+        assert all("**cost** is a lead (luck " in line for line in lines), text
+        assert not any(re.search(r"\*\*(?:cost|quality):", line) for line in lines), text
 
 
 def test_a_test_with_no_luck_figure_is_counted_as_one() -> None:

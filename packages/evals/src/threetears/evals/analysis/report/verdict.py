@@ -104,11 +104,16 @@ from threetears.evals.analysis.completeness import (
 )
 from threetears.evals.analysis.floors import definitions_moved, floor_readings, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import left_undecided, lost_lead_said, measure_name
+from threetears.evals.analysis.style import (
+    NO_CLEAR_DIFFERENCE,
+    NO_DIFFERENCE_SHOWN,
+    left_undecided,
+    lost_lead_said,
+    measure_name,
+)
 from threetears.evals.analysis.report.keys.luck import comparison_change
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
-    NO_CLEAR_DIFFERENCE,
     TOO_FEW,
     TOO_FEW_ONE,
     could_be_chance,
@@ -1273,6 +1278,15 @@ def _least_lucky(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> 
     return min(held, key=lambda verdict: verdict.luck or 0.0, default=None)
 
 
+def _graded_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[Verdict]:
+    """The contrasts a quick comparison's bet reads and leaves open."""
+    return [
+        verdict
+        for verdict in verdicts
+        if verdict.kind == "contrast" and verdict.outcome == "not_separated" and graded_contrast(bundle, verdict)
+    ]
+
+
 def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[ChangeLuck | None]:
     """What each contrast comes to by its luck, as its row reads it; None where it holds none."""
     held = {
@@ -1311,22 +1325,32 @@ def _undecided(
     holds a luck figure, that the evidence leaves them undecided (:func:`_left_undecided`).
 
     What it says of every reading holds of each row: too few cases to tell only where every one says so, and no clear
-    difference only where none reads undecided or over too few."""
-    least = _least_lucky(bundle, verdicts)
-    read = _changes(bundle, _open_contrasts(bundle, verdicts))
+    difference only where none reads undecided or over too few, nor, on a quick comparison, ahead or behind, which its
+    rows say of a gap that could be chance."""
+    least, held_open = _least_lucky(bundle, verdicts), _open_contrasts(bundle, verdicts)
+    graded = [] if held_open else _graded_contrasts(bundle, verdicts)
+    read = _changes(bundle, held_open or graded)
     named, control = [arm(key) for key in _read_against_control(bundle)], arm(_control_of(bundle))
     if read and all(change is not None and change.too_few and not change.undecided for change in read):
         cases = max(change.cases or 0 for change in read if change is not None)
         few = TOO_FEW_ONE if cases == 1 else TOO_FEW.format(cases=cases)
         return f"{few} {' or '.join(named)} from {control}{where}"
-    if least is None or (least.luck or 0.0) >= HALF_THE_TIME:
-        if least is None or any(change is None or change.undecided or change.too_few for change in read):
+    if graded:
+        apart = [
+            (change.luck, verdict)
+            for change, verdict in zip(read, graded, strict=True)
+            if change is not None and change.pending and not (change.level or change.too_few or change.undecided)
+        ]
+        least = min(apart, key=lambda one: one[0])[1] if apart else None
+    if least is None or (not graded and (least.luck or 0.0) >= HALF_THE_TIME):
+        unsaid = least is None and not (graded and all(change is not None and change.level for change in read))
+        if unsaid or any(change is None or change.undecided or change.too_few for change in read):
             return _left_undecided(bundle, arm) + where
         if len(named) == 1:
             return f"{NO_CLEAR_DIFFERENCE} between {named[0]} and {control}{where}"
         return f"{NO_CLEAR_DIFFERENCE} from {control} for {' or '.join(named)}{where}"
-    said = f"The closest to shown is {least.heading}: {least.words}"
-    return f"no difference is shown{where}. {said}"
+    closest = f"The closest to shown is {least.heading}: {least.words}"
+    return f"{NO_DIFFERENCE_SHOWN}{where}. {closest}"
 
 
 def _where_undecided(bundle: AnalysisContextBundle, *, but_cost: bool = False) -> str:

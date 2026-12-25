@@ -30,7 +30,7 @@ __all__ = [
     "TEXT_HEADING",
     "WHOLE_LEAD",
     "ABOUT_THE_TEST",
-    "ABOUT",
+    "AT_MOST_ABOUT",
     "AGAINST",
     "ALIKE_NOTE",
     "ARMS_SAID",
@@ -142,11 +142,13 @@ EXPLORATORY_LEAD: Final = "Leads to follow up: the question was not decided on a
 
 #: What luck alone would make of this many comparisons, beside what was found: the warning a list this long needs.
 RARE_BY_LUCK: Final = (
-    "If the versions were identical, luck alone would give {expected} of these {compared} a luck of {edge} or less. In "
-    "fact {found} {have} one."
+    "If nothing differed, we would expect {expected} of these {compared} to reach a luck of {edge} or less. "
+    "{found} did."
 )
-ABOUT: Final = "about {count}"
-FEWER_THAN_ONE: Final = "fewer than one"
+#: A luck reaches a share at most that often, and less where few results are possible, so what is expected is a most.
+AT_MOST_ABOUT: Final = "at most about {count}"
+FEWER_THAN_ONE: Final = "fewer than 1"
+NONE_DID: Final = "None"
 
 #: An arm's comparisons in groups: what a reader asking which measures got better looks for, and what is shown of none.
 IN_FAVOUR: Final = "In its favour"

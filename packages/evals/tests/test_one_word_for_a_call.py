@@ -164,6 +164,22 @@ def test_a_cost_says_its_size_and_the_same_word(luck: float, ends: str) -> None:
     assert not _RETIRED.search(read.said)
 
 
+def test_a_cost_shown_and_accepted_is_said_with_one_bracket_at_most() -> None:
+    """A sentence that puts the tag in one bracket and the luck in another reads as two asides."""
+
+    def planted(held: dict[str, Any]) -> None:
+        held.update(luck=0.02, luck_over=16, lead=False, verdict="regressed", within_margin=True)
+
+    read = _read(planted, _COST)
+    said = read.clause("1017", "September")
+    assert re.fullmatch(
+        r"1017 costs \d+% more than September: shown, and within the margin "
+        r"\(luck alone would do this 2% of the time\)",
+        said,
+    ), said
+    assert read.beside(read.said).count("(") == 1
+
+
 # --- a campaign's own page -----------------------------------------------------------------------------------------
 
 

@@ -22,6 +22,8 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    COMPARE_CANDIDATE,
+    COMPARE_OPTION,
     COST_ABOUT,
     COST_ACROSS,
     COST_AGAINST,
@@ -38,9 +40,13 @@ from threetears.evals.analysis.report.doc_page.words import (
     DO_PICK,
     DO_SWITCH,
     SURE_ALL,
+    SURE_ANY,
+    SURE_ARM,
     SURE_BOTH,
     SURE_COST,
+    SURE_EITHER,
     SURE_FELL,
+    SURE_LACKS,
     SURE_LEAD,
     SURE_LEADS,
     SURE_LEAD_SHORT,
@@ -57,6 +63,7 @@ from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
 from threetears.evals.analysis.report.luck_words import (
     LEAD,
     LUCK_WITHHELD,
+    NO_CLEAR_DIFFERENCE,
     UNDECIDED,
     WITHIN_MARGIN,
     luck_way,
@@ -110,10 +117,16 @@ def _fell(row: DocCompareRow, *, spend: bool) -> _Fell:
     return "chance", row.so.removeprefix(f"{row.arm} ")
 
 
-def _on(count: int, tests: int, *, first: bool, forms: PageForms) -> str:
-    """The tests a verdict holds on: ``in all 3 tests``, ``on 1 of 3 tests``, then ``on 2``; empty where there is one."""
+#: What a verdict that says a thing is missing is said of: none of the tests, never all of them.
+_MISSING: Final = frozenset((NO_CLEAR_DIFFERENCE, SURE_FELL["none"]))
+
+
+def _on(said: str, count: int, tests: int, *, first: bool, forms: PageForms) -> str:
+    """The tests a verdict holds on: ``in all 3 tests``, ``on 1 of 3 tests``, then ``on 2``; ``in either test`` for what
+    is missing from both; empty where there is one."""
     if count == tests:
-        return "" if tests == 1 else SURE_BOTH if tests == 2 else SURE_ALL.format(count=forms.count(tests).text)
+        each, both = (SURE_ANY, SURE_EITHER) if said in _MISSING else (SURE_ALL, SURE_BOTH)
+        return "" if tests == 1 else both if tests == 2 else each.format(count=forms.count(tests).text)
     said = SURE_ON if first else SURE_ON_MORE
     return said.format(count=forms.count(count).text, tests=forms.count(tests).text)
 
@@ -132,37 +145,48 @@ def _strong(said: str, after: str) -> str:
     """The strong words, then what they hold of; a comma of their own closes before it."""
     if not after:
         return f"**{said}**"
-    return f"**{said}{',' if ',' in said else ''}** {after}"
+    return f"**{_closed(said)}** {after}"
+
+
+def _closed(said: str) -> str:
+    """Words that may go on, a comma of their own closed: ``worse, within the margin,``."""
+    return f"{said}," if "," in said else said
 
 
 def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, short: bool, forms: PageForms) -> str:
     """How sure one arm's change on one measure is, with no closing stop: what is shown and on how many of its tests, then
     how the rest fell, so no word for the measure is stronger than its tests: ``**Quality: shown worse** on 1 of 3 tests,
     no clear difference on 2``, ``**Quality: undecided.** 1 of 3 tests leans worse but is not shown; no clear difference on
-    2``. ``short``, for a line of several arms', it is a clause that leaves out the tests that say nothing."""
+    2``. ``short``, for a line of several arms', it is a clause with no colon of its own that leaves out the tests that
+    say nothing: ``**quality shown worse** on 1 of 3 tests``."""
+    of = f"{name} {{}}" if short else f"{name}: {{}}"
     counted = Counter(_fell(row, spend=spend) for row in rows)
     falls = sorted(counted.items(), key=lambda fall: _ORDER.index(fall[0][0]))
     tests, (kind, only) = len(rows), falls[0][0]
     if len(falls) == 1 and (kind in ("likely", "within", "few", "none") or only == UNDECIDED):
         said = luck_way("likely", only) if kind == "likely" else only
-        every = "" if short and kind != "likely" else _on(tests, tests, first=True, forms=forms)
-        return _strong(f"{name}: {said}", every)
+        every = "" if short and kind != "likely" else _on(said, tests, tests, first=True, forms=forms)
+        if short and said in (SURE_FELL["few"], SURE_FELL["none"]):
+            return _strong(SURE_LACKS.format(name=name, said=said), every)
+        return _strong(of.format(said), every)
     parts: list[str] = []
     left, opened = tests, ""
     for (kind, said), count in falls:
-        on = _on(count, tests, first=left == tests, forms=forms)
+        on = _on(said, count, tests, first=left == tests, forms=forms)
         if kind == "shown":
             word = luck_way("shown", said)
-            parts.append(_strong(word if parts else f"{name}: {word}", on))
+            parts.append(_strong(word if parts else of.format(word), on))
         elif kind == "likely":
             parts.append(_leaning(said, count, tests, left, first=left == tests, forms=forms))
         elif not short:
-            parts.append(f"{said} {on}".strip())
+            parts.append(f"{_closed(said)} {on}" if on else said)
         left -= count
     if falls[0][0][0] != "shown":
-        opened = f"**{name}: {UNDECIDED}{',' if parts else ''}**" if short else f"**{name}: {UNDECIDED}.**"
+        opened = f"**{of.format(UNDECIDED)}{(',' if parts else '') if short else '.'}**"
         parts[:1] = [part if short else label_case(part) for part in parts[:1]]
-    between = "; " if not short and any(kind == "likely" for (kind, _), _ in falls) else ", "
+    # Commas part the tests, unless what is said of some holds one.
+    held = any(kind == "likely" or (kind == "chance" and "," in said) for (kind, said), _ in falls)
+    between = "; " if held and not short else ", "
     return f"{opened} {between.join(parts)}".strip()
 
 
@@ -218,7 +242,8 @@ def how_sure(
                 continue
             sure = _measure_sure(name, rows, spend=spend, short=several, forms=forms)
             said.append(sure if several else _ended(sure))
-        lines.append(_ended(f"{arm} {'; '.join(said)}") if several else " ".join(said))
+        role = COMPARE_CANDIDATE if controlled else COMPARE_OPTION
+        lines.append(_ended(SURE_ARM.format(role=role, arm=arm, said="; ".join(said))) if several else " ".join(said))
         if stands.get(arm):
             lines[-1:] = [f"{lines[-1]} {stands[arm]}"] if several else [lines[-1], stands[arm]]
     return "\n".join(lines)

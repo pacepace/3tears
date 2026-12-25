@@ -4,8 +4,8 @@
 
 | Aspect | Cases | ▸ control · pass rate | candidate · pass rate vs control |
 |---|---|---|---|
-| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
-| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
+| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference, luck 50% or more) |
+| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference, luck 50% or more) |
 | All aspects (equal weight) | — | 78% (mean of the aspects above, each weighted equally) | 75% · -3 pts (a lead; likely range -15 to +10) |
 
 <details><summary>By aspect, arm by arm</summary>
@@ -27,7 +27,7 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 
 ## kept
 
-no clear difference between candidate and control (luck alone would do this often).
+No clear difference between candidate and control (luck alone would do this often).
 
 <details><summary>kept in full</summary>
 
