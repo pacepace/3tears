@@ -823,8 +823,9 @@ function kLabelText(g,lines,x,cy,strong){const t=S("text",{x,y:cy+4-6.5*(lines.l
   lines.forEach((l,j)=>S("tspan",{x,dy:j?13:0,text:l},t));return t;}
 // the label column, col wide as the labels' letters are counted, widened where the reader's face draws a line wider than
 // that count, so no label starts past the chart's left edge; pad is what stands between a label and the plot. It widens to
-// half the chart's width w at most, so a word too long to break leaves the plot its room and runs past that edge itself
-const kLabelCol=(rows,lines,col,pad,w)=>Math.max(col,Math.min(w*.5,Math.ceil(Math.max(0,...rows.flatMap(r=>lines(r).map(l=>textW(l,12,r.strong?600:400)))))+pad));
+// a fifth over col, or to half the chart's width w where that is more: room for every line within the count in a wide
+// face, while one word too long to break leaves the plot its room and runs past that edge itself
+const kLabelCol=(rows,lines,col,pad,w)=>Math.max(col,Math.min(Math.max(w*.5,col*1.2),Math.ceil(Math.max(0,...rows.flatMap(r=>lines(r).map(l=>textW(l,12,r.strong?600:400)))))+pad));
 // a dot strip's label column: the longest label on one line up to 42% of the width, else on two up to half of it
 const kDotLabelW=(rows,w)=>{const n=Math.max(...rows.map(r=>r.label.length)),one=n*6.6+18;return one<=w*.42?one:Math.max(w*.42,Math.min((Math.ceil(n/2)+4)*6.6+18,w*.5));};
 // the right margin that holds every row's note at the right edge, each wrapped at its spaces to 30% of the width
