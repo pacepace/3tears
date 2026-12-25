@@ -1294,6 +1294,7 @@ Its top-level fields, in declaration order; each one's type is described in the 
 | `case_outcomes` | `list[CaseOutcomes]` | `[]` | How every trial of every case ended, in the trials' order, where `trials` leaves some out: what each per-case reading is computed from. |
 | `case_lists_differ` | `bool` | `False` | Whether the member runs' frozen case lists (`EvalRun.test_case_ids`) differ, so each trial's `case_place` is the order the campaign first launched its cases in, not one run's line, and a page says so where it numbers a case. |
 | `case_sets` | `list[CaseSetRef]` | `[]` | The named, versioned case sets the member runs were launched against, distinct and sorted. |
+| `versions_counted` | `VersionsCounted \| None` | `None` | Which versions count here, came late, or wait for a run. None where those with a result here are all that count, none came late and every run has finished. |
 | `design_frozen_at` | `str \| None` | `None` | When the campaign's design froze (ISO-8601): its first member run's `created_at`, archived runs included, after which a design edit is refused. |
 | `first_result_at` | `str \| None` | `None` | When the aspect's readings could first be seen (ISO-8601): the earliest `scored_at` among the results of the runs it reads. |
 | `package_version` | `str \| None` | `None` | The 3tears-evals version that assembled the bundle; None when the build carries no distribution metadata (a source tree on the path). |

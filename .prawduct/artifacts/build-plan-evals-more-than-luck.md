@@ -72,8 +72,22 @@ figure, a call and an interval. Nothing else turns a gap into "better" or "worse
 5. **The call.** At or under 5%: "shown better" or "shown worse", the way the average points. Otherwise no call.
 6. **The interval.** The same test turned around: every gap it does not reject at 5% x the read's share / the rows not called (5% x the share when every row is called). It excludes zero exactly
    where the row is called: 0 contradictions in 30,000 simulated campaigns. Reading each row at its own Holm step contradicts in 25. `luck_range` takes the level as an argument.
-7. **What holds a call back.** Uneven repeats (`luck_misled`); trials not read or failed, counted at both ends of the claim; too few cases that differ. A held-back row
+7. **What holds a call back.** Uneven repeats (`luck_misled`); trials not read or failed, counted at both ends of the claim; too few cases that differ; a run that feeds the row and has not finished. A held-back row
    stays in the family with a luck of 1, so dropping it never helps another row.
+8. **The family is fixed from the start.** It holds every row the campaign has declared, results or none: each aspect by each version named or ever launched. A row counts at a luck of 1 while it has no
+   result, and after its run is archived or taken out. Holm's figure for a row only falls as other rows' lucks fall, so what is called while others stand at 1 is still called at the end.
+
+`[DECISION: the family is fixed from the first read | over the finished rows alone, null campaigns read after every arrival call something in 8.9%, 10.9% and 13.2% at 3, 5 and 9 rows; fixed, 5.0% at each, the same as one read at the end (40,000 campaigns each) | user can veto]`
+
+`[DECISION: under a plan in force, an aspect or a version nobody declared before the campaign's first readable comparison is called nothing and is not in the family, so it moves no other row. The page shows its numbers, says why and names the free remedy: name it before the first result, or put its runs and the control's in a campaign of their own. One whose launch began before then, or that a stopped launch had still to run, is not late | user can veto]`
+
+`[DECISION: with no plan, one that comes later joins the family as it arrives | see "The reviews' round" for what that costs in larger campaigns | user can veto]`
+
+`[DECISION: a row is called only when every run that feeds it has finished, the version's and the control's on that aspect. Until then it counts at a luck of 1 and shows its numbers, with no word, corrected figure or interval. "Within the margin", an equivalence, a held floor and a held guardrail wait too; a broken one still warns. The headline keeps its own rule | user can veto]`
+
+`[DECISION: a launch stopped for any reason and taken up again is one look | nothing is called of a launch still to finish, so its two halves were never two reads. A new launch, a re-judge and a re-measure are looks; so is taking an unfinished run out where it feeds a row that remains, and not where it was the whole version | user can veto]`
+
+`[DECISION: lost trials hold back every yes/no row that decides, a check's among them | the values shown for a check still leave them out | user can veto]`
 
 `[DECISION: divide by the read's share, not lower the level | same calls as "Holm at 0.05/L or 0.05/(j(j+1))", but one figure is read against 5% at every read, so the bands, the verdict and the gate cannot part | user can veto]`
 
@@ -227,7 +241,8 @@ About 90 test files read a better-or-worse outcome somewhere. Where one moves on
 
 **new** `test_shown_rule.py`: the rule on hand-worked rows. Every hold-back. Called exactly where the interval excludes zero. Each kind of row by its own test. A spent plan. Two aspects at different reads.
 
-**new** `test_shown_rule_delivers.py`: fixed seeds through the product's own path, a few hundred campaigns a cell, 20 cases x 6, sized to stay under ten seconds.
+**new** `test_shown_rule_delivers.py`: fixed seeds, a few hundred campaigns a cell, 20 cases x 6. The first five rows of the table are counted on the arithmetic the product calls rows by, which one test holds to stored
+campaigns row for row. The three reads of a campaign as it grows go through the bundles.
 
 | Check | Must hold | Simulated |
 |---|---|---|
@@ -236,6 +251,9 @@ About 90 test files read a better-or-worse outcome somewhere. Where one moves on
 | 24-point drop from 90%, the same | at least 85% | 89% |
 | 24-point drop from 60%, first read, no plan | at least 50% | 57% |
 | Five reads with no plan, nothing differing, one row | a call by the fifth in at most 5% | 2.0% |
+| Five declared aspects read as each finishes, nothing differing | any call at any read in at most 5%, and none lost later | 5.0% at most |
+| One launch read after each case from the sixth, nothing differing | a call in at most 5%, and none before it has finished | |
+| Nine aspects nobody declared, no plan, read as each arrives, nothing differing | any call at any read in at most 5% | |
 | Quick: identical versions read after every case, one and three candidates | ever decided in at most 5% | 2.4 to 3.6% |
 | Quick: 24-point drop from 60% at 20 cases | at least 65% | 73% |
 
@@ -256,6 +274,8 @@ In `stats_certificate.py`, on the product's own path. Claims on a rule that is g
 The counts on real control-against-control runs grow as campaigns arrive. They are a record beside the claims, not a claim: no customer's data enters this repo.
 
 ## Chunks
+
+**Landing condition.** `[DECISION: the branch lands whole, and Chunks 02 and 04 never land apart | Chunk 02 calls by one figure and Chunk 04 brings the words to it, so between them a page can say a band word its call does not have. No release and no pin between Chunk 02 and Chunk 07 | until 07 the guides still describe the old rule | user can veto]`
 
 ### Chunk 01: What a campaign is decided on
 
@@ -301,6 +321,7 @@ Done when: `test_aa_check.py` and `test_typed_verdicts.py` hold each case both w
 - `packages/evals/src/threetears/evals/analysis/report/luck_words.py`, `report/keys/luck.py`: the bands read the corrected figure on a deciding row; a lead has a number and no word; the one sentence, written once.
 - `report/doc_page/strip.py`, `doc_page/compare.py`, `doc_page/words.py`, `report/verdict.py`, `report/campaign/scorecard.py`, `report/parts/full_results.py`, all under `packages/evals/src/threetears/evals/analysis/`: page one, "How sure", the scorecard, the full results. The scorecard's rule that "worse" means a broken floor goes.
 - The analyst's fact list: a clear lead left unsaid is still a fact, named as a lead.
+- The head of an interval column, "95% interval (adjusted for N comparisons)" (`_family_guarantee` in `report/aspect/contrasts.py`): 95% is what the calls are held to together, and no interval is at it. Say what each interval is, here and in the guides' explanation of the head (Chunk 07).
 
 Done when: for every fixture page the word, the range, the verdict and the gate token agree, held by one test over all of them, and the pages have been rendered and looked at.
 
@@ -328,6 +349,7 @@ Done when: the two quick rows of the every-suite table pass, the interval never 
 
 - `packages/evals/src/threetears/evals/analysis/analyst/skill/statistics.md`, `principles.md`, `editor.md`, `writing.md`, `charts.md`, and a ledger entry in `PROMOTIONS.toml` (unmeasured: a paid measurement is the owner's to start).
 - `packages/evals/docs/measuring-soundly.md`, `reading-reports.md`, `design.md` (the rejected "one family over every candidate" is now chosen, with why), `concepts.md`, `ladder.md`, `serving.md`, `cost-and-budgets.md`, `judges-and-calibration.md`, `open-problems.md`, the generated `reference.md`, `llms.txt`.
+- The guides' explanation of the interval column's head, to match what Chunk 04 makes it say.
 - A dated note at the end of `.prawduct/smalln-report.md` where it rejects the sign-flip. Its finding stands; the promise changed.
 
 Done when: no guide or instruction states a retired rule, held by a check on the retired sentences, and the guides say in a sentence each what the promise does not cover (the risks below).
@@ -348,7 +370,7 @@ Done when: every claim holds or the page states the measured figure instead, the
 - **A kind of case the bank lacks.** If one version collapses on a rare kind of case, "better" is false up to 18% of the time for one question and 7% in a family of nine. More cases do not cure it. The one sentence is the guard, and the owner accepted this.
 - **Runs that drift.** The same version 3 points off between runs is falsely called 8 to 12% of the time at 20 cases and 29 to 44% at 100, read alone. The guard is the control run twice, and the page says when it was not.
 - **A plan with a data-sized top-up** holds by a thin margin: 4.6% [4.3, 5.0]. If the count goes over 5%, only plans in fixed batches are said to hold.
-- **A candidate added after the first read** joins a larger family, but the earlier rows were read in a smaller one. The excess should be small. It is counted (claim 3). If it passes 5%, adding a candidate counts as a read.
+- **A candidate added after the first read, with no plan,** joins a larger family, but the earlier rows were read in a smaller one. The excess is small and it does pass 5% in larger campaigns (figures below). Under a plan it is called nothing, so there is no excess.
 - **What a pass is, set after the results,** is a choice this rule does not correct for. The owner ruled it a disclosure, so the disclosure also says the 1 in 20 does not cover it.
 - **An earlier call does not carry over.** A later read decides again on all the evidence, more strictly. The error bound holds and a clear drop only grows clearer, but a borderline call can lapse. The page of any second read says so. The store does not keep the evidence as it stood at each read (runs leave, results are judged again), so an earlier read cannot be rebuilt in general.
 - **A floor and a row can part.** A floor is read alone and a row across the campaign, so a floor may read broken while its row is not shown. That needs a drop the stricter test already sees, so it should be rare; the page already says a floor is read alone.
@@ -402,15 +424,14 @@ None of these changes what a reader is promised.
 
 **Limits left as they are**
 
-- **A launch that was stopped and taken up again is two looks.** The count is today's: a cancel, or a run out of its budget, leaves results there to read. It only fed a caveat until now. It now spends the plan, and past the plan nothing
-  is called: a campaign planned for one look calls nothing if its launch ran out of budget and was resumed. **For the owner,** with Chunk 03's words for a spent plan: `[OPEN: keep the count | count a budget stop with its take-up as one look, since nobody chose to stop on the data]`
+- **A re-judge or a re-measure is a look.** A campaign planned for one look and re-judged once is past its plan and calls nothing.
 - Looks that were never recorded are read as the first look, and a count known to be too low is read as it stands. Either charges a read too little; the page says the count is short.
-- The certificate's take-up claims now include looks past their plan, which call nothing. They hold more loosely.
+- The certificate's take-up claims now count a take-up as part of its own look. The certificate is stale until Chunk 08.
 
 **Shapes and fixtures**
 
 - The bundle shape moved once, in Chunk 02. A `v2:` fingerprint is still taken over shape 66, so the stored version-2 analyses verify with their assertion unchanged.
-- `fixtures/report_inputs/migrate_bundle_shape_67.py` moved the frozen files. Each keeps the verdicts it was frozen with. Rung 5's cases took new ids, so its recordings were filed again under them; nothing was sent to a model.
+- `fixtures/report_inputs/migrate_bundle_shape_67.py` moved the frozen files. Each contrast keeps the verdict it was frozen with. A campaign's row takes its word, figure, interval and reason from that contrast, so a row the two had disagreed on changes its word. Rung 5's cases took new ids, so its recordings were filed again under them; nothing was sent to a model.
 
 **Tests**
 
@@ -420,13 +441,64 @@ None of these changes what a reader is promised.
   held. Their other assertions stand.
 - Every other edited test cites the ruling where a rule it pinned changed. Most declare one planned look, or expect a figure doubled by a first look with none planned.
 
+## The reviews' round on Chunks 01 and 02
+
+Two reviews found one blocker and eight warnings. The decisions on them stand under "The rule" (family, late rows, unfinished rows, take-ups, lost trials) and "Chunks" (landing). What building them settled:
+
+**Which rows count**
+
+- `packages/evals/src/threetears/evals/analysis/bundle/counted.py` is new and owns which versions count. A version is counted once, under one key, on every aspect of the campaign.
+- An aspect with no comparison yet counts what its declaration says decides it: each declared primary, or the pass rate and one reading on each axis its question names. Where an axis turns out to hold two readings the family grows by one when results arrive.
+- A declared primary that no run ever carried counts too, and so does a comparison no test could read. So declaring a reading nobody measures makes every other one harder to call.
+- An archive has no stored time. An archived unfinished run is read as taken out when its last result was scored.
+- A run that stopped holds its rows until it is taken up again, other runs of its version run what it left, or it is archived or taken out. The second is how a relaunch at a raised cap finishes a stopped one (`test_spend_ceiling_is_no_rig.py`, unchanged).
+- The luck words follow: a row that waits, or came late, has no band word, and says why.
+
+**With no plan, versions added one at a time pass 5% in larger campaigns.** The decision to let them join rests on a measured 3.9% at nine arrivals. That holds at 20 cases. It does not hold everywhere, since each arrival is read among fewer rows than the last:
+
+| Nothing differs, no plan, read after each arrival, any call at any read | 3 | 5 | 9 arrivals |
+|---|---|---|---|
+| 20 cases x 6 (16,000 campaigns) | 3.0% | 3.6% | 4.2% |
+| 60 cases x 6 (8,000) | 3.4% | 4.4% | 5.2% [4.8, 5.8] |
+| The most it can be, a luck of any size (200,000) | 4.5% | 5.6% | 6.8% |
+
+Built as decided, and pinned at 20 cases. `docs/open-problems.md` states the limit. The remedy this plan named, an arrival counts as a look, gives 0.8 to 2.7% in the same settings, and leaves every row of such a campaign a sixth of the 5% at the second arrival instead of a half.
+`[OPEN: leave it, stated | count an arrival as a look when no plan is in force]`
+
+**The page**
+
+- The campaign's sentence on the 1 in 20 is said only where the test of every row it calls is shown to keep the plan, the t test's among them. Where a question, a control or a pass rule was set after the results it adds that the 1 in 20 does not cover that choice.
+- "95% is the level the calls of better and worse are held to together" replaces "the intervals are read to hold together". Under a table of leads, none of which is called, it reads "95% is the level each lead's interval is read to hold".
+
+**Frozen files.** `migrate_bundle_shape_67.py` now writes each row's reason in this build's words off the evidence beside it, and an input's row says what its campaign's says. An input with no such campaign beside it says no reason. Six held-out cases, the Kairo bundle, r5 and
+two of rung 5's cases were moved again. One of rung 5's has recordings, so 2 turn files and 16 judge calls were filed under its new id, with nothing sent.
+
+**Tests changed, and why**
+
+| Test | Change |
+|---|---|
+| `test_looks.py`, `engine_take_up.py`, `test_engine_take_up_null.py` | a launch and its take-up are one look (decision above). The pinned pages call their two aspects as one campaign, as the product does. The two sentences above |
+| `test_unread_readings.py` | a check's verdict waits on lost trials as the pass rate's does. Its values, and every other verdict, stand |
+| `test_writer_promotion.py`, `test_writer_batched_launches.py`, `test_writer_acceptance_dry.py` | the looks `WriterEval` files are the ones read; the campaign declares only readings its arms land |
+| `test_campaign_scorecard.py` | 18 comparisons for 17: one arm's cost that no test could read counts |
+| `test_multiple_comparisons.py` | a declared comparison no test could read counts, so two families are larger than they were. A question asked after the runs reads the same family, and its sentence says the 5% does not cover that choice. The fixture declares the pass only where something grades one |
+| `test_primary_readings.py` | the leads' own sentence on the level each one's interval is read to hold |
+| `test_report_docs_accepted.py` | the id of the moved r5 input. The kit's page and schema were rebuilt to match |
+| `test_what_each_test_decides.py` | also walks `bundle/comparisons.py` and `campaign_readings.py` for a floor, a margin or a guardrail read on luck |
+| `test_shown_rule.py` | seven comparisons the type checker could not follow, split. They were committed failing the type check, which had not been told of the new file |
+| `test_held_out_cases.py`, `fixtures/shape_move`, `test_host_surfaces_listing.py` and the other pins | ids and digests of the files moved above |
+
+`test_a_call_stands.py` is new. Its reads were written first and failed on the reviewed build for the reasons the reviews gave.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
 - 2026-12-24: Chunk 01 built (3cbfe7315, f0aa6aa6b). Both questions answered by the owner the same day.
-- 2026-12-25: Chunk 02 built. Not reviewed by the Critic yet: both chunks go to review together, and Chunk 03 waits for it.
+- 2026-12-25: Chunk 02 built (5113eb7a4).
+- 2026-12-25: both chunks reviewed, one fix round built. It waits for its verify; Chunk 03 has not started.
 
-**Measured,** through the product's own path at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`):
+**Measured,** at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`). The first five rows are counted on finished rows, by the arithmetic the product calls rows with; a stored campaign holds that arithmetic to the product. The last three go through the bundles,
+which are assembled for every campaign a call was possible in:
 
 | Check | Must hold | Planned | Measured |
 |---|---|---|---|
@@ -435,11 +507,21 @@ None of these changes what a reader is promised.
 | 24-point drop from 90%, the same | at least 85% | 89% | 90.7% |
 | 24-point drop from 60%, first read, no plan | at least 50% | 57% | 62.3% |
 | Five reads with no plan, nothing differing, one row (600 questions) | at most 5% | 2.0% | 2.7% |
+| Five declared aspects read as each finishes, nothing differing | at most 5%, none lost later | 5.0% at most | 1.3%, none lost (7.7% over finished rows alone) |
+| One launch read after each case from the sixth, nothing differing | at most 5%, none before it finished | | 2.7%, none (9.7% called as it runs) |
+| Nine aspects nobody declared, no plan, read as each arrives (1,000 campaigns) | at most 5% | | 4.9% on this seed; 4.2% over 16,000 |
+
+- All five first rows were counted again after the fix round and did not move: a finished campaign's family is the one it was. Every floor holds.
+- **A campaign read early.** Nine declared rows with results on three: the 24-point drop is found as often as at the end, 71.2% from 60%, 89.8% from 90% and 64.7% with no plan (1,000 campaigns each), and no early call was lost.
 
 - The rule alone, 600 campaigns a cell: any call 3.0%, 0.5% and 0.3% with nothing differing; drops called 73.7%, 89.2% and 60.8%. No interval contradicted its call.
 - Looks, 4,000 runs a cell (`test_simulated_looks.py`): the worst false-call rate by the last look is 3.7%, a t test with no plan. Every upper bound is under 5%.
 - Broken one at a time, the read share, the family, the lost-trials rule and the interval's level each turn at least two named tests red.
-- **Runs, on the pool.** Every file the change reaches, 384 of them: 12,286 passed, 10 failed, 30 skipped. The ten were two stale generated files, a type a public field names and no root exported, a fixture one shape too new, and six tests of the
+- **The fix round's runs, on the pool.** Every file it reaches, 385 of them: 12,310 passed, 16 failed, 30 skipped. Two of the sixteen were faults in the build: a stopped run kept holding its rows after a relaunch had run the rest, and a quick
+  row's reason said its aspect had been read on its own. The rest were expectations the decisions move, and files to generate again. Fixed, then the 125 files the fixes reach: 5,488 passed, 1 failed (a guide naming a function hosts cannot
+  call), now corrected. Then every other file and the guards on pages, 311: 9,188 passed, 30 skipped. A first try of that run passed the same tests and still ended failed, on four sessions of two rented runners with no test to blame.
+- Each new decision, broken on its own, turns named tests of `test_a_call_stands.py` and `test_shown_rule_delivers.py` red: the fixed family (8), the wait for unfinished runs (6), late versions under a plan (2), a stopped run another run finished (1).
+- **The first build's runs.** Every file the change reaches, 384 of them: 12,286 passed, 10 failed, 30 skipped. The ten were two stale generated files, a type a public field names and no root exported, a fixture one shape too new, and six tests of the
   sentence on the stricter test's reach. Fixed; then the 74 files those fixes reach: 4,092 passed, 5 failed (the wording of two tests), 29 skipped, two that hit an `OSError` on one runner passed on another. Those two files and the rule's own:
   140 passed. Lint and type check pass.
 - **The statistics certificate is stale** and is not rebuilt here (Chunk 08).

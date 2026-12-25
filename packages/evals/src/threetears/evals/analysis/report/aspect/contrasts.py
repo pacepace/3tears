@@ -61,7 +61,7 @@ from threetears.evals.analysis.report.model import (
     VerdictReason,
 )
 from threetears.evals.analysis.report.number_forms.fixed import Printed
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, comparison_withheld
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, luck_withheld
 from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,
     LUCK_UNKNOWN,
@@ -79,8 +79,10 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     listed,
 )
 from threetears.evals.analysis.report.parts.words import (
+    CALLS_HELD,
     FAMILY_LEVEL_TEMPLATE,
-    LUCK_WITHHELD_NOTE,
+    LEADS_HELD,
+    LUCK_WITHHELD_NOTES,
     NO_LUCK_FOR_ANY,
 )
 from threetears.evals.analysis.report.verdict import (
@@ -808,7 +810,12 @@ def _primary_heading(bundle: AnalysisContextBundle, surface: DecisionSurface, re
 
 
 def _plan_lines(
-    bundle: AnalysisContextBundle, surface: DecisionSurface, forms: PageForms, families: Sequence[ComparisonFamily]
+    bundle: AnalysisContextBundle,
+    surface: DecisionSurface,
+    forms: PageForms,
+    families: Sequence[ComparisonFamily],
+    *,
+    held: str = CALLS_HELD,
 ) -> list[str]:
     """Per family of ``families`` (a table's) not shown to hold its level over the looks taken (:func:`_unkept`),
     the sentence stating that level with its condition
@@ -836,7 +843,7 @@ def _plan_lines(
         # The joint level, or a family of one's: under a plan its 1 − α, never its interval's level at each look.
         joint = family.family_size > 1 or family.look_alpha is None
         level = _joint_text(family, forms) if joint else _level_text(1 - family.alpha, forms)
-        lines.append(plan_condition(level, unkept, list(dict.fromkeys(named))))
+        lines.append(plan_condition(level, unkept, list(dict.fromkeys(named)), held=held))
     return lines
 
 
@@ -1155,9 +1162,9 @@ class _ContrastRows(NamedTuple):
     lucky: bool
     #: Whether a row holds a likely range, which the table then draws and gives a column.
     ranged: bool
-    #: The rows whose luck is withheld for their arms' uneven repeats, each by its reading and arm: a line under the
-    #: table says why, since no cell of it does.
-    withheld: list[str]
+    #: The rows whose luck is withheld, each by its reading and arm, by why (``Contrast.luck_withheld``): a line under
+    #: the table says so, since no cell of it does.
+    withheld: dict[str, list[str]]
     #: Why a row on the pass is said no more strongly, where trials whose pass is unknown are the reason: each reading's
     #: heading and the sentence.
     unknown: list[str]
@@ -1184,7 +1191,7 @@ def _contrast_table_rows(
     shown: list[dict[str, TableCell]] = []
     statistics: list[dict[str, TableCell]] = []
     under: list[int] = []
-    withheld: list[str] = []
+    withheld: dict[str, list[str]] = {}
     unknown: list[str] = []
     lucks = [
         comparison_change(bundle, one)
@@ -1228,8 +1235,8 @@ def _contrast_table_rows(
                 kind=comparison.reading,
             )
             luck = comparison_change(bundle, comparison)
-            if luck is None and comparison_withheld(bundle, comparison):
-                withheld.append(f"{heading}, {verdict.arm}")
+            if luck is None and (why := luck_withheld(bundle, comparison)) is not None:
+                withheld.setdefault(why, []).append(f"{heading}, {verdict.arm}")
             if luck is not None and verdict.control is not None:
                 if (held_open := luck.unknown_said(verdict.arm, verdict.control)) is not None:
                     unknown.append(f"{heading}: {held_open}.")
@@ -1347,14 +1354,13 @@ def _contrast_table_rows(
 
 
 def _withheld_note(laid: _ContrastRows) -> list[ReportBlock]:
-    """The lines under a contrasts table that say why some row, or every one, holds no luck figure where its arms ran
-    different numbers of repeats, the run's design, which a rerun can mend; and which row on the pass is said no more
-    strongly for the trials whose pass is unknown."""
+    """The lines under a contrasts table that say why some row, or every one, holds no luck figure where it is withheld;
+    and which row on the pass is said no more strongly for the trials whose pass is unknown."""
     notes: list[ReportBlock] = [_note(said) for said in laid.unknown]
-    if not laid.withheld:
-        return notes
-    every = len(laid.withheld) == len(laid.shown)
-    return [*notes, _note(LUCK_WITHHELD_NOTE.format(which=NO_LUCK_FOR_ANY if every else "; ".join(laid.withheld)))]
+    for why, rows in laid.withheld.items():
+        which = NO_LUCK_FOR_ANY if len(rows) == len(laid.shown) else "; ".join(rows)
+        notes.append(_note(LUCK_WITHHELD_NOTES[why].format(which=which)))
+    return notes
 
 
 def _comparison_blocks(
@@ -1457,8 +1463,9 @@ def _comparison_blocks(
         if leads.shown:
             blocks += _contrasts_tables(bundle, [comparisons.exploratory], leads, arm, forms, exploratory=True)
             blocks += _withheld_note(leads)
-            # The leads' intervals hold at their own family's level, so an unkept plan is stated for them too.
-            blocks.extend(_note(line) for line in _plan_lines(bundle, surface, forms, [comparisons.exploratory]))
+            # No lead is called, so what an unkept plan leaves unshown is each one's own interval.
+            plan = _plan_lines(bundle, surface, forms, [comparisons.exploratory], held=LEADS_HELD)
+            blocks.extend(_note(line) for line in plan)
         if leads.under:
             blocks.append(
                 DisclosureBlock(

@@ -2,15 +2,18 @@
 anything in at most 1 of 20, however many rows it is decided on and however often it was read; and a real drop of 24
 points over twenty cases, each run six times, is shown more often than not.
 
-Rates are counted on fixed seeds through the arithmetic the product calls a campaign's rows by, a few hundred campaigns a
-cell, each case's own pass rate drawn about its version's, so cases differ as real ones do. The last test holds that
-arithmetic to the product: whole campaigns, stored trial by trial and assembled, are called row for row as it calls them.
+Rates are counted on fixed seeds, a few hundred campaigns a cell, each case's own pass rate drawn about its version's, so
+cases differ as real ones do. How often a campaign read whole calls anything is counted through the arithmetic the product
+calls its rows by; one test holds that arithmetic to the product, row for row. How often one read again and again as its
+results arrive does is counted through the product: every campaign whose own lucks could have anything called is stored
+trial by trial and assembled at each read that could call it, and the rest can call nothing.
 """
 
 from __future__ import annotations
 
 import random
 from collections.abc import Sequence
+from dataclasses import replace
 
 import pytest
 
@@ -18,6 +21,7 @@ from threetears.evals.analysis.shown import Call, Row, by_sign_flip, call_rows
 from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 
+from packages.evals.tests.campaign_moment_support import BEFORE, CONTROL, Launch, campaign_at
 from packages.evals.tests.report_shapes_support import ArmTrials, AspectTrials, shape_of
 
 _CASES = 20
@@ -117,3 +121,85 @@ def test_a_stored_campaign_is_called_row_for_row_by_the_arithmetic_the_rates_are
     assert [row.p_holm for row in readings] == pytest.approx([call.figure for call in calls])
     assert [row.reading in ("better", "worse") for row in readings] == [call.shown for call in calls]
     assert any(call.shown for call in calls) == (drop > 0.0)
+
+
+#: One aspect's two versions, as how many of its repeats each case passes.
+_Sides = tuple[list[int], list[int]]
+
+
+def _shown(lucks: Sequence[float], share: float, absent: int = 0) -> bool:
+    """Whether a campaign holding these rows calls any, ``absent`` more counted at a luck of 1."""
+    return any(call.shown for call in call_rows([Row(luck, share) for luck in [*lucks, *([1.0] * absent)]]))
+
+
+def _stored(label: str, sides: _Sides, at: float = 0.0) -> list[Launch]:
+    """One aspect's two versions, launched together."""
+    control, arm = sides
+    return [Launch(CONTROL, control, label, at, k=_REPEATS), Launch("v2", arm, label, at, k=_REPEATS)]
+
+
+def test_five_declared_aspects_read_as_each_arrives_call_something_in_at_most_one_campaign_in_twenty() -> None:
+    """Were only the aspects holding results counted, the first to finish would be read as the only one asked. Whatever is
+    called on the way is still called at the end."""
+    rng = random.Random("five aspects, one at a time")
+    aspects = {f"aspect {n}": BEFORE for n in range(1, 6)}
+    finished_alone = wrong = 0
+    for _ in range(_CAMPAIGNS):
+        sides = {label: _passes(rng, 0.5, 0.0) for label in aspects}
+        lucks = [_luck(*held) for held in sides.values()]
+        reads = [read for read in range(1, len(lucks) + 1) if _shown(lucks[:read], 1.0)]
+        if not reads:
+            continue  # a family no smaller calls nothing either
+        finished_alone += 1
+        arriving = [one for n, (label, held) in enumerate(sides.items()) for one in _stored(label, held, 100.0 * n)]
+        called = [
+            campaign_at(arriving[: 2 * read], aspects=aspects, planned=1).called for read in (reads[0], len(lucks))
+        ]
+        assert called[0] <= called[1]
+        assert bool(called[1]) == _shown(lucks, 1.0)
+        wrong += bool(called[1])
+    assert wrong / _CAMPAIGNS <= SIGNIFICANCE_ALPHA < finished_alone / _CAMPAIGNS
+
+
+def test_a_running_launch_read_after_each_case_calls_versions_that_behave_alike_apart_once_in_twenty_at_most() -> None:
+    """Read after every case from the sixth, a row whose luck is counted as it runs dips under the line far more often than
+    one read once. It is called when its runs have finished, and not before."""
+    rng = random.Random("read as it runs")
+    as_it_runs = wrong = 0
+    for _ in range(_CAMPAIGNS):
+        control, arm = _passes(rng, 0.5, 0.0)
+        dips = [n for n in range(6, _CASES + 1) if _luck(control[:n], arm[:n]) <= SIGNIFICANCE_ALPHA]
+        if not dips:
+            continue  # nothing is called of a row whose own luck is over the line
+        as_it_runs += 1
+        whole = _stored("billing", (control, arm))
+        running = [replace(one, status="running", landed=dips[0]) for one in whole]
+        assert campaign_at(running, planned=1).called == set()
+        called = campaign_at(whole, planned=1).called if dips[-1] == _CASES else set()
+        assert bool(called) == (dips[-1] == _CASES)
+        wrong += bool(called)
+    assert wrong / _CAMPAIGNS <= SIGNIFICANCE_ALPHA < as_it_runs / _CAMPAIGNS
+
+
+def test_nine_aspects_nobody_declared_ahead_call_something_in_at_most_one_campaign_in_twenty_with_no_plan() -> None:
+    """With no plan each joins the family as it arrives, and a first look may spend half of the 5%: at this size nine
+    arrivals, each read, call something 4.2% of the time (16,000 campaigns). At sixty cases it is 5.2% (8,000), a limit
+    ``docs/open-problems.md`` states. The first campaigns that call anything are
+    read through the product too."""
+    rng = random.Random("nine arrivals, no plan")
+    share, campaigns, wrong, stored = read_share(None, 1), 1000, 0, 0
+    for _ in range(campaigns):
+        sides = {f"aspect {n}": _passes(rng, 0.5, 0.0) for n in range(1, 10)}
+        lucks = [_luck(*held) for held in sides.values()]
+        called = next((read for read in range(1, len(lucks) + 1) if _shown(lucks[:read], share)), None)
+        wrong += called is not None
+        if called is None or called == 1 or stored == 5:
+            continue
+        stored += 1
+        declared = {label: 100.0 * n if n else BEFORE for n, label in enumerate(sides)}
+        arriving = [one for label, held in sides.items() for one in _stored(label, held, max(declared[label], 0.0))]
+        for read in (called - 1, called):
+            moment = campaign_at(arriving[: 2 * read], aspects=dict(list(declared.items())[:read]))
+            assert moment.readings.family_size == read
+            assert bool(moment.called) == (read == called)
+    assert stored == 5 and wrong / campaigns <= SIGNIFICANCE_ALPHA

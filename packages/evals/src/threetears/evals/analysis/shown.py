@@ -21,8 +21,15 @@ where the row is called. A row whose test fixes its level before Holm runs (``tu
 even share of the level instead, and its figure is never less than that share makes it: that can only withhold a call Holm
 would make, and leaves its figure, its call and its interval saying one thing.
 
-**A row that can claim nothing stays in the family with a luck of 1** (uneven repeats, trials that could turn its gap
-round), so leaving it out never helps another row.
+**Every row the campaign named or launched is in the family from the first read**
+(:mod:`~threetears.evals.analysis.bundle.counted`), with a luck of 1 while it can claim nothing: it holds no result yet, a
+run it reads has not finished, its result was archived or taken out, its repeats are uneven, or trials could turn its gap
+round. A row's figure only falls as the others' lucks do, so what is called while some stand at 1 is still called at the
+end, and reading as each result arrives calls no more by luck than reading once. Leaving a row out would: it would be read
+as if nobody had asked it.
+
+**A row that came late is out of it** (``late``): under a plan of looks the 1 in 20 was already spent, so it is called
+nothing, and moves no other row.
 
 **What never comes here.** "No worse than a margin", an equivalence, a floor and a guardrail are claims about the mean, each
 read by its own test beside the family (:mod:`~threetears.evals.analysis.luck` says why).
@@ -51,8 +58,9 @@ __all__ = [
 
 #: Why a row can claim nothing, whatever its gap: its two sides average too different numbers of trials on some cases
 #: (``repeats``), the trials nobody could read could turn the gap round (``unread``), the trials the setup lost could
-#: close it (``lost``), or the side it favours failed trials nothing bounds (``failed``).
-HeldBack = Literal["repeats", "unread", "lost", "failed"]
+#: close it (``lost``), the side it favours failed trials nothing bounds (``failed``), a run it reads has not finished
+#: (``unfinished``), or its arm or its aspect came after the campaign's first comparison could be read (``late``).
+HeldBack = Literal["repeats", "unread", "lost", "failed", "unfinished", "late"]
 
 
 class Alone(NamedTuple):

@@ -2209,8 +2209,10 @@ class FamilyComparison(EvalDocumentModel):
             "Why a row that decides can claim nothing whatever its gap, so its `p_raw` is 1: `repeats` = its two sides "
             "average too different numbers of trials; `unread` = the trials nobody could read turn its gap round, "
             "counted at one end and at the other; `lost` = the trials the setup lost could close it; `failed` = the "
-            "side it favours failed trials on a measure that declares no range. It stays in the family all the same. "
-            "None on every other row."
+            "side it favours failed trials on a measure that declares no range; `unfinished` = a run it reads has "
+            "trials to come. It stays in the family all the same. `late` = its version or its aspect came once the "
+            "campaign's first comparison could be read, under a plan of looks: its `p_raw` is its own, and it is not in "
+            "the family. The last two carry no `p_adjusted`. None on every other row."
         ),
     )
     bounded_interval: tuple[float, float] | None = Field(
@@ -2857,6 +2859,40 @@ class MultipleComparisons(EvalDocumentModel):
 #: question is declared to be decided on; ``pass_rule``, the checks its pass is declared to be made of; ``guardrail``, the margin of one of its judged guardrails; ``floor``, one of
 #: its floors.
 CriterionKind = Literal["aspect", "control", "margin", "bar", "primary_reading", "pass_rule", "guardrail", "floor"]
+
+
+class VersionsCounted(EvalDocumentModel):
+    """Which versions an aspect counts, where its results alone do not say
+    (:mod:`~threetears.evals.analysis.bundle.counted`)."""
+
+    counted: int | None = Field(
+        default=None,
+        ge=0,
+        description=(
+            "How many versions the campaign counts here, the control aside: each one it named or ever launched, whether "
+            "a result of its is here or not. None on an aspect read without the campaign's others."
+        ),
+    )
+    late: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda keys: not keys,
+        description=(
+            "The variant keys of the versions called nothing here and not counted: under a plan of looks, one named or "
+            "launched only once the campaign's first comparison could be read, or every one where the aspect was."
+        ),
+    )
+    unfinished: list[str] = Field(
+        default_factory=list,
+        exclude_if=lambda keys: not keys,
+        description=(
+            "The variant keys of the versions, the control among them, with a run here that has trials to come: running, "
+            "or stopped with trials no run of the version has run since. Nothing is claimed of a comparison that reads one."
+        ),
+    )
+
+    def waits_on(self, first: str, second: str) -> tuple[bool, bool]:
+        """Whether a run of each of two versions has trials to come."""
+        return first in self.unfinished, second in self.unfinished
 
 
 class LateCriterion(EvalDocumentModel):
@@ -4512,6 +4548,15 @@ class AnalysisContextBundle(EvalDocumentModel):
     case_sets: list[CaseSetRef] = Field(
         default_factory=list,
         description="The named, versioned case sets the member runs were launched against, distinct and sorted.",
+    )
+    versions_counted: VersionsCounted | None = Field(
+        default=None,
+        # Left out where the results say it all, so such a bundle is written as it was before the field.
+        exclude_if=lambda value: value is None,
+        description=(
+            "Which versions count here, came late, or wait for a run. None where those with a result here are all that "
+            "count, none came late and every run has finished."
+        ),
     )
     design_frozen_at: str | None = Field(
         default=None,

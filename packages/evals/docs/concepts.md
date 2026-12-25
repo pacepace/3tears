@@ -647,9 +647,11 @@ comparison); [rung 1](ladder.md#rung-1-your-own-function) says how to read them.
 #### Analysis bundle
 Everything code computed about one aspect of a campaign, assembled once and fingerprinted
 (`AnalysisContextBundle`, its `aspect` naming which), so two reads of the same fingerprint read the same evidence. A
-campaign of several aspects is assembled one aspect at a time (`assemble_context_bundle(..., aspect=...)`). The CLI's
-`bundle` prints it inside a `BundleInspection` wrapper (campaign, scope, fingerprint, and the bundle as its `bundle`
-field); save the bundle alone with `bundle.to_json()`.
+campaign's rows are called together over all its aspects, so read one with
+`inspect_campaign_bundle(host, campaign_id, scope_id, aspect=...)`, which assembles them all; one aspect assembled
+alone (`assemble_context_bundle(..., aspect=...)`) shows its numbers and calls nothing better or worse. The inspection,
+which the CLI's `bundle` prints too, is a `BundleInspection` (campaign, scope, fingerprint, and the bundle as its
+`bundle` field); save the bundle alone with `bundle.to_json()`.
 
 #### Report snapshot
 A campaign's bundles, built into the report input and frozen as one stored document the analyst's tools read. It is

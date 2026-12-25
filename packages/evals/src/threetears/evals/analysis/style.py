@@ -612,6 +612,31 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
+def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
+    """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
+
+    :param control: What the sentence calls the control, or the first arm.
+    :param arm: What it calls the arm.
+    :param waits_on: Whether a run of the control's has not finished, and one of the arm's; at least one.
+    :return: The clause, with no closing stop.
+    """
+    whose = f"{control} and a run of {arm}" if all(waits_on) else control if waits_on[0] else arm
+    return f"a run of {whose} {'have' if all(waits_on) else 'has'} not finished, so nothing is claimed of this yet"
+
+
+#: Why a comparison that came late is called nothing, and what to do about it at no cost.
+LATE_COMPARISON = (
+    "it was not named before the campaign's first comparison could be read, and the looks the design planned are spent on "
+    "the comparisons that were. Name a version or an aspect before the first result, or put its runs and the control's in "
+    "a campaign of their own; nothing has to run again"
+)
+
+
+#: What a stated error rate leaves out, where a question, a control or what a pass is made of was set after the results:
+#: whoever set it could see which way each choice would read.
+AFTER_THE_RESULTS = "That does not cover choices made after the results."
+
+
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
     """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
     its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no

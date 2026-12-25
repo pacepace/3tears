@@ -45,7 +45,7 @@ __all__ = [
     "arms_contrast",
     "change_luck",
     "comparison_change",
-    "comparison_withheld",
+    "luck_withheld",
     "contrast_levels",
     "contrast_luck",
     "contrast_said",
@@ -259,15 +259,16 @@ def _luck_held(luck: float | None, unknown: UnknownTrials | None) -> float | Non
     return None if luck is None else float(luck)
 
 
-def comparison_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> bool:
-    """Whether a comparison's luck is withheld for its arms' uneven repeats, by the reader :func:`comparison_change`
+def luck_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> str | None:
+    """Why a comparison's luck is withheld (``Contrast.luck_withheld``), by the reader :func:`comparison_change`
     reads: a page that prints no figure for it then says why, as it does not for arms never paired.
 
     :param bundle: The aspect's evidence.
     :param comparison: One of its comparisons against the control.
-    :return: Whether the figure is withheld.
+    :return: Why; None where it is not.
     """
-    return comparison_luck(bundle, comparison).get("luck_withheld") is not None
+    why: str | None = comparison_luck(bundle, comparison).get("luck_withheld")
+    return why
 
 
 def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> ChangeLuck | None:
@@ -333,8 +334,12 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     :param bundle: The aspect's evidence.
     :param control: The control's variant key.
     :param arm: The arm's.
-    :return: The luck; None where the arms were not paired, the figure is withheld, or two rigs each hold their own.
+    :return: The luck; None where the arms were not paired, the figure is withheld, or two rigs each hold their own; and
+        where a run of either has trials to come or the arm came late, when nothing is claimed of the change.
     """
+    versions = bundle.versions_counted
+    if versions is not None and (any(versions.waits_on(control, arm)) or arm in versions.late):
+        return None
     held = [
         one
         for one in bundle.floor_contrasts

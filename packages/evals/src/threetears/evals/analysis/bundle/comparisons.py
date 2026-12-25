@@ -7,12 +7,11 @@ family by Holm's method (:func:`_corrected_family`) and decides every guardrail 
 
 from __future__ import annotations
 
-from bisect import bisect_right
 from collections import defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
-from itertools import batched, pairwise
+from itertools import batched
 from typing import TYPE_CHECKING, Literal, NamedTuple
 
 from threetears.evals.kernel.claims.readings import claim_instruments, describe_judged_reading
@@ -61,7 +60,14 @@ from threetears.evals.analysis.stats import (
 from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.analysis.aspects import AspectDeclaration
-from threetears.evals.analysis.style import UNDO_LOWERING_IGNORED_SENTENCE, unknown_passes_said, unread_trials_said
+from threetears.evals.analysis.style import (
+    AFTER_THE_RESULTS,
+    LATE_COMPARISON,
+    UNDO_LOWERING_IGNORED_SENTENCE,
+    unfinished_said,
+    unknown_passes_said,
+    unread_trials_said,
+)
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.luck import gap_way, luck_p
 from threetears.evals.analysis.shown import (
@@ -84,7 +90,6 @@ from threetears.evals.analysis.significance import (
     looks_taken,
     read_share,
 )
-from threetears.evals.schema.campaign_upgrade import aware_instant
 from threetears.evals.kernel.declaration import (
     JUDGED_MERIT_AXIS,
     AspectDesign,
@@ -157,6 +162,7 @@ from threetears.evals.analysis.bundle.mechanisms import (
     served_model_confounds,
     ServedModels,
 )
+from threetears.evals.analysis.bundle.counted import VersionRun, ordered
 from threetears.evals.analysis.bundle.deciding import Deciding
 from threetears.evals.analysis.bundle.trials import RedrawnCells, read_trial
 from threetears.evals.analysis.bundle.cell_reads import (
@@ -168,6 +174,7 @@ from threetears.evals.analysis.bundle.cell_reads import (
     projected_readings,
     unread_by_case,
     failed_by_case,
+    lost_by_reading,
 )
 
 if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime import graph minimal.
@@ -759,13 +766,14 @@ class _Tested(NamedTuple):
 
 
 def _lost_could_close(control: ReadingCounts, contrast: ReadingCounts) -> bool:
-    """Whether the trials the setup lost could close the gap between two arms' pass rates or turn it round, each counted
-    as whatever would: a lost trial is in no case's share, so no test sees it.
+    """Whether the trials the setup lost could close the gap between two arms' rates on a yes/no reading or turn it round,
+    each counted as whatever would: a lost trial is in no case's share, so no test sees it. The figures shown leave it out
+    all the same.
 
     Counted over every trial, as a floor's bound over lost trials is
     (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`).
 
-    :param control: The control's trials on the pass.
+    :param control: The control's trials on the reading.
     :param contrast: The arm's.
     :return: Whether they could; False where neither arm lost one.
     """
@@ -1942,6 +1950,7 @@ def _corrected_family(
     redrawn: RedrawnCells = RedrawnCells(),
     primary: str | None = None,
     lean: Literal["better", "worse"] | None = None,
+    absent: int = 0,
 ) -> ComparisonFamily:
     """Correct one family's tests together, and read each comparison's verdict and interval off the result.
 
@@ -1997,13 +2006,15 @@ def _corrected_family(
         setting, not on the t test). None reads at α.
     :param rereadable: Whether the aspect is a quick-path comparison, read again as cases are appended, so the comparisons the mixture bet read are
         corrected as above and the disclosure says what that lets a reader do (:data:`REREAD_SENTENCE`).
+    :param absent: The comparisons the family counts that may claim nothing yet, or no longer, and are not in ``tested``:
+        each is corrected for as one whose p's are 1.
     :return: The corrected family.
     """
     if primary is not None and rereadable and aspect is not None:
         return _primary_family(aspect, axes, tested, primary, lean=lean, redrawn=redrawn)
     planned = looks if looks is not None and looks > 1 else None
     alpha = looks_alpha(planned)
-    family_size = sum(1 for one in tested if one.p_raw is not None)
+    family_size = absent + sum(1 for one in tested if one.p_raw is not None)
     # An engine reading on 0 to 1 is read again by its bounded test with its stakes tuned to the level each of the
     # family's intervals is read at, α/m (α/(L m) under a plan of L looks): the interval is that bet's inversion, so it
     # excludes zero exactly where this p clears α/m, and then Holm's adjusted p, at most m times it, clears α. A
@@ -2017,7 +2028,7 @@ def _corrected_family(
     by_bet = [
         one.bet_samples is not None for one in tested for p in (one.p_raw, one.equivalence_p_raw) if p is not None
     ]
-    held = holm_adjust(raw, max_true=family_size) if raw else []
+    held = holm_adjust([*raw, *[1.0] * (2 * absent)], max_true=family_size)[: len(raw)] if raw else []
     bet_held = (
         holm_adjust([p if bet else 1.0 for p, bet in zip(raw, by_bet, strict=True)], max_true=family_size)
         if any(by_bet)
@@ -2105,6 +2116,14 @@ class Undecided(NamedTuple):
     :ivar planned: The looks the plan in force allows; None where none is.
     :ivar taken: The looks taken, None where they were never recorded.
     :ivar redrawn: How many of its cells recorded no answer and ran again.
+    :ivar each: How many readings decide each version here: those some comparison carried and the declared ones none did, or,
+        while there is no comparison, what the declaration says.
+    :ivar unfinished: The arms a run of which has trials to come, the control's among them.
+    :ivar versions: The arms that count here, the control aside
+        (:func:`~threetears.evals.analysis.bundle.counted.count_versions`).
+    :ivar late: The arms called nothing here, having come late.
+    :ivar after_results: Whether what it reads was chosen after its results
+        (:func:`~threetears.evals.analysis.bundle.deciding.chosen_after_results`).
     """
 
     tested: tuple[_Tested, ...]
@@ -2113,11 +2132,39 @@ class Undecided(NamedTuple):
     planned: int | None
     taken: int | None
     redrawn: RedrawnCells
+    each: int
+    unfinished: Collection[str] = frozenset()
+    versions: tuple[str, ...] = ()
+    late: Collection[str] = frozenset()
+    after_results: bool = False
 
     @property
     def share(self) -> float:
         """The part of the 5% this read of the aspect may spend."""
         return read_share(self.planned, self.taken)
+
+    def waits_on(self, one: _Tested) -> tuple[bool, bool]:
+        """Whether a run of its control's, and one of its arm's, has not finished."""
+        comparison = one.comparison
+        return comparison.control.variant_key in self.unfinished, comparison.contrast.variant_key in self.unfinished
+
+    def came_late(self, one: _Tested) -> bool:
+        """Whether its arm came late, or its aspect did."""
+        return one.comparison.contrast.variant_key in self.late
+
+    @property
+    def absent(self) -> int:
+        """How many comparisons it counts that hold no result: not yet, or no longer."""
+        carried = {version: set[tuple[str, str]]() for version in self.versions}
+        for one in self.tested:
+            if (held := carried.get(one.comparison.contrast.variant_key)) is not None:
+                held.add(_decided_on(one.comparison))
+        return sum(max(0, self.each - len(held)) for held in carried.values())
+
+
+def _decided_on(comparison: FamilyComparison) -> tuple[str, str]:
+    """Which deciding reading a comparison is on, the one check that is the pass counting as the pass."""
+    return ("trial", TRIAL_PASS_NAME) if comparison.whole_pass else (comparison.reading, comparison.name)
 
 
 def _read_alone(one: _Tested, edge: float, most: float) -> tuple[_Tested, Alone]:
@@ -2161,6 +2208,10 @@ def _why_uncalled(
 ) -> str | None:
     """Why a deciding row is called nothing, where there is more to say than that luck alone could give its gap."""
     comparison, unknown = one.comparison, one.comparison.unknown_passes
+    if alone.held_back == "late":
+        return LATE_COMPARISON
+    if alone.held_back == "unfinished":
+        return unfinished_said("the control", "the arm", waits_on=aspect.waits_on(one))
     if call.edge is None:
         return (
             f"look {aspect.taken} is past the {aspect.planned} its design planned, which spent all it may on calling a "
@@ -2188,48 +2239,78 @@ def _why_uncalled(
 
 
 def called_together(
-    campaign: Sequence[tuple[ComparisonFamily, Undecided]],
-) -> list[ComparisonFamily]:
+    campaign: Sequence[tuple[ComparisonFamily | None, Undecided]],
+) -> list[ComparisonFamily | None]:
     """Call every row a campaign is decided on, over all its aspects, by the one rule
     (:mod:`~threetears.evals.analysis.shown`): each aspect's family with its rows' luck, their corrected figures, their
     intervals and their verdicts.
 
-    What a margin reads on them is left as it stands: a row called worse may be shown inside its margin too, by that
-    claim's own test.
+    **Every comparison the campaign counts is a row**, whether it holds a result or not
+    (:mod:`~threetears.evals.analysis.bundle.counted`). One that holds none, that no test could read, or that a run with
+    trials to come feeds, is a row with a luck of 1: it makes every other harder to call, and none is called of it. One
+    that came late is no row, and is called nothing.
 
-    :param campaign: Each aspect's family, with its margins read, and its deciding comparisons, in the campaign's order.
-        Every one of them: a family of one aspect of several is not the campaign's (:func:`called_nothing`).
+    What a margin reads on them is left as it stands, read again over the rows that may claim anything: a row called worse
+    may be shown inside its margin too, by that claim's own test.
+
+    :param campaign: Each aspect's family, with its margins read, None where its control holds no result yet, and its
+        deciding comparisons, in the campaign's order. Every one of them: a family of one aspect of several is not the
+        campaign's (:func:`called_nothing`).
     :return: The families, in order.
     """
-    tested = [(aspect, one) for _, aspect in campaign for one in aspect.tested if one.p_raw is not None]
-    size = len(tested)
-    alone = [
-        _read_alone(one, tuned_edge(aspect.share or 1.0, size), SIGNIFICANCE_ALPHA * aspect.share)
-        for aspect, one in tested
-    ]
-    rows = [
-        Row(read.luck, aspect.share, tuned=read.paired is None and one.comparison.basis == "bounded")
-        for (aspect, _), (one, read) in zip(tested, alone, strict=True)
-    ]
-    called = iter(zip(alone, call_rows(rows), strict=True))
-    families = []
-    for family, aspect in campaign:
+    size = sum(aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one)) for _, aspect in campaign)
+    counted: list[tuple[int, int]] = []
+    rows: list[Row] = []
+    read: dict[tuple[int, int], tuple[_Tested, Alone]] = {}
+    for place, (_, aspect) in enumerate(campaign):
+        for index, one in enumerate(aspect.tested):
+            luck = 1.0
+            tuned = False
+            if one.p_raw is not None:
+                edge = tuned_edge(aspect.share or 1.0, max(1, size))
+                one, alone = _read_alone(one, edge, SIGNIFICANCE_ALPHA * aspect.share)
+                if aspect.came_late(one):
+                    alone = alone._replace(held_back="late")
+                elif any(aspect.waits_on(one)):
+                    alone = Alone(1.0, "unfinished", alone.paired)
+                read[place, index] = one, alone
+                luck, tuned = alone.luck, alone.paired is None and one.comparison.basis == "bounded"
+            if not aspect.came_late(one):
+                counted.append((place, index))
+                rows.append(Row(luck, aspect.share, tuned=tuned))
+        rows += [Row(1.0, aspect.share)] * aspect.absent
+        counted += [(place, -1)] * aspect.absent
+    calls = dict(zip(counted, call_rows(rows), strict=True))
+    families: list[ComparisonFamily | None] = []
+    for place, (margins, aspect) in enumerate(campaign):
+        if margins is None:
+            families.append(None)
+            continue
         step = step_edge(aspect.share, rows) if aspect.share else None
         margin_alpha = looks_alpha(aspect.planned)
-        comparisons = []
-        for held, one in zip(family.comparisons, aspect.tested, strict=True):
-            if one.p_raw is None:
-                comparisons.append(held)
-                continue
-            (read, luck), call = next(called)
-            comparisons.append(_called(held, read, luck, call, aspect, step=step, margin_alpha=margin_alpha))
+        family = _margins_over_the_rows(margins, aspect)
+        comparisons = [
+            held
+            if (place, index) not in read
+            else _called(
+                held,
+                *read[place, index],
+                calls.get((place, index), Call(1.0, False, None)),
+                aspect,
+                step=step,
+                margin_alpha=margin_alpha,
+            )
+            for index, held in enumerate(family.comparisons)
+        ]
         families.append(
             family.model_copy(
                 update={
                     "alpha": SIGNIFICANCE_ALPHA,
                     "look_alpha": SIGNIFICANCE_ALPHA * aspect.share if aspect.share < 1.0 else None,
                     "family_size": size,
-                    "interval_level": 1.0 - step if step is not None and size else None,
+                    "interval_level": 1.0 - step
+                    if step is not None and any(one.p_adjusted is not None for one in comparisons)
+                    else None,
                     "bounded_level": family.interval_level,
                     "comparisons": comparisons,
                     "disclosure": _campaign_disclosure(aspect, comparisons, size=size, step=step),
@@ -2237,6 +2318,40 @@ def called_together(
             )
         )
     return families
+
+
+def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> ComparisonFamily:
+    """An aspect's family with what its margins read corrected over every row it counts, as its calls are: a comparison
+    that waits for a run, or came late, claims no equivalence, and one with no result counts against the rest.
+
+    :param family: The family, corrected over the comparisons that hold a result.
+    :param aspect: Its deciding comparisons.
+    :return: It, unchanged where every row holds a result nothing is held back of.
+    """
+    open_ = [not aspect.came_late(one) and not any(aspect.waits_on(one)) for one in aspect.tested]
+    rows = aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one))
+    if all(open_) and rows == family.family_size:
+        return family
+    kept = [one for one, claims in zip(aspect.tested, open_, strict=True) if claims]
+    standing = sum(1 for one in kept if one.p_raw is not None)
+    read = _corrected_family(
+        family.aspect,
+        family.merit_axes,
+        kept,
+        looks=aspect.planned,
+        redrawn=aspect.redrawn,
+        absent=rows - standing,
+    )
+    again = iter(read.comparisons)
+    return family.model_copy(
+        update={
+            "interval_level": read.interval_level,
+            "comparisons": [
+                next(again) if claims else held.model_copy(update={"equivalence_p_adjusted": None})
+                for held, claims in zip(family.comparisons, open_, strict=True)
+            ],
+        }
+    )
 
 
 def _called(
@@ -2261,7 +2376,8 @@ def _called(
     """
     interval: tuple[float, float] | None = None
     basis: Literal["t", "bounded", "sign_flip"] | None = None
-    if call.edge is not None and read.held_back not in ("repeats", "lost", "failed"):
+    waits = read.held_back in ("late", "unfinished")
+    if call.edge is not None and read.held_back not in ("repeats", "lost", "failed", "late", "unfinished"):
         if read.paired is not None:
             interval, basis = flip_interval(read.paired, call.edge), "sign_flip"
         else:
@@ -2276,7 +2392,7 @@ def _called(
         update={
             "basis": "sign_flip" if read.paired is not None else held.basis,
             "p_raw": read.luck,
-            "p_adjusted": call.figure,
+            "p_adjusted": None if waits else call.figure,
             "interval": interval,
             "interval_basis": basis if interval is not None else None,
             "interval_level": None if interval is None or call.edge is None or call.edge == step else 1.0 - call.edge,
@@ -2330,17 +2446,19 @@ def _campaign_disclosure(
     :param size: The rows of the campaign's family.
     :param step: The level the aspect's rows are read at; None past the last look planned.
     """
-    here = sum(1 for comparison in comparisons if comparison.p_raw is not None)
-    untested = len(comparisons) - here
+    late = sum(1 for comparison in comparisons if comparison.held_back == "late")
+    waiting = sum(1 for comparison in comparisons if comparison.held_back == "unfinished")
+    untested = sum(1 for comparison in comparisons if comparison.p_raw is None)
+    here = aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one))
     percent = format_number(100 * SIGNIFICANCE_ALPHA)
-    if not here:
+    if len(comparisons) == untested + late:
         said = "No comparison this aspect is decided on carried a p, so it calls no difference."
     else:
         said = (
             f"The campaign is decided on {size} comparison{'s' if size != 1 else ''}, corrected together by Holm's "
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
-            f"whose versions behave alike. {_read_said(aspect)}"
+            f"whose versions behave alike.{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} {_read_said(aspect)}"
         )
         if step is not None:
             said += (
@@ -2348,7 +2466,23 @@ def _campaign_disclosure(
                 "level: every difference its row's test does not reject there, so it leaves out zero exactly where the "
                 "row is called."
             )
-    if equivalence := sum(1 for comparison in comparisons if comparison.equivalence_p_raw is not None):
+    if absent := aspect.absent:
+        said += (
+            f" {absent} of them hold{'s' if absent == 1 else ''} no result: the campaign named or launched "
+            f"{'it' if absent == 1 else 'them'}, so {'it counts' if absent == 1 else 'they count'} all the same, and no call "
+            "made now is lost when one arrives."
+        )
+    if waiting:
+        said += (
+            f" {waiting} wait{'s' if waiting == 1 else ''} for a run that has not finished, and "
+            f"{'is' if waiting == 1 else 'are'} called nothing until it has."
+        )
+    if late:
+        said += (
+            f" {late} more came after the campaign's first comparison could be read: "
+            f"{'it is' if late == 1 else 'they are'} called nothing, and not counted."
+        )
+    if equivalence := sum(1 for comparison in comparisons if comparison.equivalence_p_adjusted is not None):
         said += (
             f" {equivalence} equivalence test{'s' if equivalence != 1 else ''} against a declared margin "
             f"{'are' if equivalence != 1 else 'is'} corrected apart, over this aspect alone."
@@ -2502,6 +2636,7 @@ class _CellReads(NamedTuple):
     :ivar left_out: The trials it was not read on each reading of that declares no range, by case: nothing bounds them.
     :ivar failed_left_out: How many of those its candidate failed, on each such reading but a turn's time or spend, which
         a failed trial has or has not and never hides.
+    :ivar lost: The trials the setup lost, by each reading their case was read on.
     """
 
     values: dict[tuple[ComparisonReading, str], dict[str, float]]
@@ -2509,11 +2644,26 @@ class _CellReads(NamedTuple):
     counts: dict[tuple[ComparisonReading, str], ReadingCounts]
     left_out: dict[tuple[ComparisonReading, str], dict[str, int]]
     failed_left_out: dict[tuple[ComparisonReading, str], int]
+    lost: Mapping[tuple[Literal["measure", "judged"], str], int]
 
     @property
     def passes(self) -> ReadingCounts:
         """Its trials on the pass."""
         return self.counts[("trial", TRIAL_PASS_NAME)]
+
+    def yes_or_no(self, reading: tuple[ComparisonReading, str]) -> ReadingCounts:
+        """Its trials on a yes/no reading: the pass's own, or how many held a check of how many read, with the trials not
+        read on it and those the setup lost among the ones it ran."""
+        if reading[0] == "trial":
+            return self.passes
+        observed = self.observed.get(reading, {})
+        graded = {
+            case: (value * observed[case], observed[case]) for case, value in self.values.get(reading, {}).items()
+        }
+        counts = self.counts.get(reading)
+        unread = sum(counts.unknown.values()) if counts is not None else 0
+        lost = self.lost.get((reading[0], reading[1]), 0)
+        return ReadingCounts(graded, {}, sum(observed.values()) + unread + lost)
 
 
 def _cells_read(
@@ -2567,6 +2717,7 @@ def _cells_read(
             {**counts, passed: passes},
             {reading: unread[key][reading] for reading in unbounded if reading in unread[key]},
             {reading: sum(failed[reading].values()) for reading in hidden if reading in failed},
+            lost_by_reading(members, standard.case_readings),
         )
     return read
 
@@ -2639,6 +2790,7 @@ def multiple_comparisons(
     redrawn: RedrawnCells = RedrawnCells(),
     first_result_at: str | None = None,
     deciding: Deciding,
+    unfinished: Collection[str] = frozenset(),
 ) -> tuple[MultipleComparisons, GuardrailReadings, list[FloorContrast], Undecided | None]:
     """Test each contrast against the control on the readings the aspect is decided on, show every other as a lead,
     decide every guardrail, and carry what the floors read.
@@ -2709,11 +2861,13 @@ def multiple_comparisons(
         says where any did (:func:`redrawn_sentence`).
     :param first_result_at: The aspect's first stored result's time, which a quick comparison's lean is set before.
     :param deciding: What the aspect is decided on, where it is no quick comparison.
+    :param unfinished: The arms a run of which has trials to come: no guardrail is held on one, nor against one.
     :return: The family the aspect is decided on, with its leads in ``exploratory``; or none, with the
         reason, when no control resolved. Beside it, every guardrail decided for each arm
         against the control, and the floors' per-case values; with no control, each pair of arms' pass rate per case
         instead (:func:`_choice_contrasts`), what a choice reads, and each arm's figures case by case
-        (:func:`_arm_cases`), what a reader of a report is told of two of them.
+        (:func:`_arm_cases`), what a reader of a report is told of two of them. Last, what its campaign calls together
+        (:class:`Undecided`), None on a quick comparison, which is decided here.
     """
     guardrail_readings = _guardrail_readings(catalog, measures_judged, declared.design if declared else None)
     if realized.control_arm is None:
@@ -2737,7 +2891,19 @@ def multiple_comparisons(
                 withheld=_NO_CONTROL_TO_HOLD_AGAINST if guardrail_readings else None,
             ),
             _choice_contrasts(results_by_cell, standard=standard, rigs=rigs or {}),
-            None,
+            None
+            if reread_order is not None
+            else Undecided(
+                (),
+                deciding.sentence,
+                "",
+                planned_looks,
+                taken_looks,
+                redrawn,
+                each=deciding.foreseen,
+                unfinished=unfinished,
+                after_results=deciding.after_results,
+            ),
         )
     axes_asked = question_axes(declared)
     # An aspect asked nothing holds every reading on a merit axis, and its family names no aspect.
@@ -2865,13 +3031,18 @@ def multiple_comparisons(
                     "whole_pass": reading == check,
                 }
                 rate = _is_rate(reading, catalog, judged_ranges)
-                passes = read[control_key].passes, read[contrast_key].passes
+                yes_no = rate and reading not in shares
+                # The one check that is the pass is read by the pass's own trials: it is one hypothesis.
+                held_by: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME) if reading == check else reading
                 tested.append(
                     one._replace(
                         comparison=one.comparison.model_copy(update=stated),
                         rate=rate,
-                        yes_no=rate and one.comparison.test == "paired" and reading not in shares,
-                        lost_open=(reading[0] == "trial" or reading == check) and _lost_could_close(*passes),
+                        yes_no=yes_no and one.comparison.test == "paired",
+                        lost_open=yes_no
+                        and _lost_could_close(
+                            read[control_key].yes_or_no(held_by), read[contrast_key].yes_or_no(held_by)
+                        ),
                     )
                 )
         return tested
@@ -2911,7 +3082,19 @@ def multiple_comparisons(
         family = _corrected_family(family_aspect, axes, decided, looks=planned_looks, redrawn=redrawn)
         family = family.model_copy(update={"primary_readings": list(deciding.primaries), "decided_by": deciding.by})
         undecided = Undecided(
-            tuple(decided), deciding.sentence, deciding.missing(carried), planned_looks, taken_looks, redrawn
+            tuple(decided),
+            deciding.sentence,
+            deciding.missing(carried),
+            planned_looks,
+            taken_looks,
+            redrawn,
+            each=len({_decided_on(one.comparison) for one in decided}) + len(deciding.uncarried(carried))
+            if decided
+            else 0
+            if tested and deciding.by == "nothing"
+            else deciding.foreseen,
+            unfinished=unfinished,
+            after_results=deciding.after_results,
         )
         exploratory = _lead_family(family_aspect, axes, leads, looks=planned_looks, redrawn=redrawn)
     checks = [
@@ -2928,6 +3111,7 @@ def multiple_comparisons(
             ),
             contended=_contended_sides(reading, (control_key, contrast_key), catalog, contended),
             looks=planned_looks,
+            waits_on=(control_key[0] in unfinished, contrast_key[0] in unfinished),
         )
         for reading in sorted(guardrail_readings)
         for control_key, contrast_key in sorted(pairs, key=lambda pair: (pair[0][1], pair[1][0]))
@@ -3320,10 +3504,12 @@ def aspect_looks(
     declared_at: str | None,
     membership: Sequence[MembershipChange],
     plannable: bool,
-    unread: bool = False,
-) -> Looks | None:
-    """How often the aspect's test was looked at, against how often its design planned: the most looks any one of its
-    contrasts has had (:func:`~threetears.evals.analysis.significance.looks_taken`), and the plan in force.
+    unread: Sequence[VersionRun] = (),
+    unresolved: bool = False,
+) -> AspectLooks:
+    """How often each of the aspect's contrasts was looked at
+    (:func:`~threetears.evals.analysis.significance.looks_taken`), and what decides whether a plan was in force; the
+    aspect's own looks are the most any one of them has had (:meth:`AspectLooks.over`).
 
     A contrast is the control's arm against another arm, or, with no control, any two arms. Every fact is read from
     what is stored, so removing a run never erases a look it made:
@@ -3333,9 +3519,12 @@ def aspect_looks(
       the decision to collect it: its launch, together with every launch made before anything of the first could be
       read (:func:`_decisions`). A run that joined late is still its launch's where it was running when the comparison
       could first be read, as if it had joined when it was launched; one that had finished by then and was left out
-      was put in with its results there to see, so its joining is the occasion.
+      was put in with its results there to see, so its joining is the occasion. A launch that was stopped and taken up
+      again is one launch: while it stands stopped no comparison it feeds is called (:func:`called_together`).
     - **Each run that left** is counted by what its departure recorded: when its evidence first reached the aspect
-      (its first result, or its later joining), under its launch. A run that held no result brought no evidence.
+      (its first result, or its later joining), under its launch, for the contrasts that read its arm, and for every
+      contrast where its arm is not known. A run that held no result brought no evidence. One archived before it had
+      finished counts as taken out when its last result was scored: when it was archived is not stored.
     - **Each write that removed runs, or put back runs removed before,** is an occasion where it left runs together
       that were not read together before (:func:`_recompositions`): runs taken out and put back are the same evidence.
     - **Each re-measure** that read a value again is one occasion, at when it finished (or began, where it has not),
@@ -3359,9 +3548,9 @@ def aspect_looks(
     is checked against.
 
     **The count is a lower bound** (``lower_bound``) where a fact it needs is not stored: a run that left with no first
-    result recorded (a deleted run), an archived or unresolved member (``unread``), any time a look is dated by that
-    cannot be ordered (a result's, a joining's or a leaving's, a take-up's, a re-measure's, a re-judge's), or any
-    re-judge after the first look.
+    result recorded (a deleted run), an archived member of a contrast's arms (``unread``) or an ``unresolved`` one, any time a
+    look is dated by that cannot be ordered (a result's, a joining's or a leaving's, a re-measure's, a re-judge's), or
+    any re-judge after the first look.
 
     **A plan declared after the first look is no plan** (``planned`` None, ``late_plan`` the looks it named): the
     looks it would count were taken before it, perhaps read at α. The first look here is timed by when both arms first
@@ -3375,17 +3564,20 @@ def aspect_looks(
     :param declared_at: When the aspect's design, and so its plan, was declared; None where no time is recorded.
     :param membership: The aspect's membership record.
     :param plannable: Whether the campaign was created once looks were counted (``EvalCampaign.looks_rule``).
-    :param unread: Whether a member run is archived or did not resolve, so its evidence is not read here.
-    :return: The looks; None where no two arms hold a result, so there is no contrast, or where they say nothing past
-        one look with no plan (:func:`_one_look_and_nothing_else`), so a bundle that could only have been read once
-        is written as it was before looks were counted.
+    :param unread: The runs the aspect held whose results are not read here and whose arm is known: archived, or taken
+        out since.
+    :param unresolved: Whether a member run did not resolve, so nothing of it is known.
+    :return: The looks, by contrast.
     """
     by_id = {run.id: run for run in runs}
     joined = {change.run_id for change in membership if change.change == "joined"}
     recorded = all(run_id in joined for run_id in by_id)
+    arm_of = {run.id: run.version for run in unread}
+    archived = [run for run in unread if run.archived]
+    membership = [*membership, *(change for run in archived if (change := _archived_unfinished(run)) is not None)]
     spells = {run_id: _spells(run_id, membership) for run_id in by_id}
-    launches, short = _launches(by_id)
-    lower = unread or short or any(_orderable(change.at) is None for change in membership)
+    launches = _launches(by_id)
+    lower = unresolved or any(ordered(change.at) is None for change in membership)
     held_by_arm: dict[str, list[_HeldResult]] = {}
     scored_first: dict[str, datetime] = {}
     rejudges: dict[str, list[list[datetime]]] = {}
@@ -3395,10 +3587,10 @@ def aspect_looks(
             run = by_id.get(result.eval_run_id)
             if run is None:
                 continue
-            ordered = _orderable(result.scored_at)
+            at = ordered(result.scored_at)
             # Dated by its run where its own time cannot be ordered, so a look it made may be missed.
-            lower = lower or ordered is None
-            scored = ordered or _orderable(run.created_at)
+            lower = lower or at is None
+            scored = at or ordered(run.created_at)
             if scored is None:
                 continue
             scored_first[variant] = min(scored, scored_first.get(variant, scored))
@@ -3409,34 +3601,37 @@ def aspect_looks(
                     case=result.test_case_id,
                     scored=scored,
                     reached=next((max(scored, start) for start, end in spells[run.id] if scored < end), scored),
-                    launch=launches[run.id].at(scored),
+                    launch=launches[run.id].key,
                 )
             )
             arm_runs.setdefault(variant, set()).add(run.id)
-            rejudged = [_orderable(rescore.rejudged_at) for rescore in rejudge_records(result)]
+            rejudged = [ordered(rescore.rejudged_at) for rescore in rejudge_records(result)]
             lower = lower or None in rejudged
             rejudges.setdefault(variant, []).append([at for at in rejudged if at is not None])
     # A run that left and is held again is read from its own results, and one that held none brought no evidence.
     brought = {change.run_id for change in membership if change.change == "left" and not change.empty}
     gone = [change for change in membership if change.run_id not in by_id and change.run_id in brought]
-    departed: list[tuple[datetime, Hashable]] = []
+    departed: list[_Departed] = []
+    undated: list[str | None] = []
     for index, change in enumerate(gone):
         if change.change != "left" or change.empty:
             continue
+        arm = arm_of.get(change.run_id)
         if (reached := _first_result(change)) is None:
-            lower = True
+            undated.append(arm)
             continue
         rejoined = [
             at
             for earlier in gone[:index]
             if earlier.change == "joined"
             and earlier.run_id == change.run_id
-            and (at := _orderable(earlier.at)) is not None
+            and (at := ordered(earlier.at)) is not None
         ]
         if rejoined and rejoined[-1] > reached:
-            departed.append((rejoined[-1], ("membership", rejoined[-1])))
+            departed.append(_Departed(rejoined[-1], ("membership", rejoined[-1]), arm, reached, ordered(change.at)))
         else:
-            departed.append((reached, ("launch", change.launch or change.run_id)))
+            occasion = ("launch", change.launch or change.run_id)
+            departed.append(_Departed(reached, occasion, arm, reached, ordered(change.at)))
     arms = sorted(held_by_arm)
     pairs = (
         [(control, arm) for arm in arms if arm != control]
@@ -3448,30 +3643,32 @@ def aspect_looks(
         for remeasure in run.measure_remeasures:
             if not (remeasure.reread or remeasure.recut):
                 continue
-            if (at := _orderable(remeasure.completed_at or remeasure.remeasured_at)) is None:
+            if (at := ordered(remeasure.completed_at or remeasure.remeasured_at)) is None:
                 lower = True
                 continue
             remeasured.setdefault(run.id, []).append((at, ("remeasure", tuple(sorted(remeasure.now.items())))))
-    counts: list[tuple[int, bool]] = []
-    since: list[int] = []
-    sizes: list[tuple[int, int]] = []
+    looked: list[_PairLooks] = []
     for pair in pairs:
+        # A run of an arm this contrast does not read moved nothing here; one whose arm is not known may have.
+        reads: Collection[str | None] = {*pair, None}
+        pair_gone = [change for change in gone if arm_of.get(change.run_id) in reads]
+        pair_left = _once_compared(pair, held_by_arm, [one for one in departed if one.arm in reads])
         pair_runs = sorted(arm_runs[pair[0]] | arm_runs[pair[1]])
         held = [*held_by_arm[pair[0]], *held_by_arm[pair[1]]]
-        decided = _decisions(held, launches, [at for change in gone if (at := _first_result(change)) is not None])
+        decided = _decisions(held, launches, [one.scored for one in pair_left])
         pair_deliveries = _deliveries(held, decided)
         pair_changes = [
-            *_recompositions(held, pair, gone, membership, departed),
+            *_recompositions(held, pair, pair_gone, membership, pair_left, arm_of),
             *(change for run_id in pair_runs for change in remeasured.get(run_id, ())),
         ]
-        pair_departed = [(at, decided.get(occasion, occasion)) for at, occasion in departed]
+        pair_departed = [(one.reached, decided.get(one.occasion, one.occasion)) for one in pair_left]
         pair_rejudges = [*rejudges[pair[0]], *rejudges[pair[1]]]
         counted = looks_taken(
             pair_deliveries, arms=pair, changes=pair_changes, departed=pair_departed, rejudges=pair_rejudges
         )
         if counted is None:
             continue
-        counts.append(counted)
+        since = None
         if not recorded:
             # The launches of runs whose joining was never recorded: occasions of how the runs were stored, not
             # recorded looks.
@@ -3485,53 +3682,164 @@ def aspect_looks(
                 rejudges=pair_rejudges,
                 uncounted=uncounted,
             )
-            since.append(recent[0] if recent is not None else 1)
-        if (sized := look_sizes(pair_deliveries, arms=pair)) is not None:
-            sizes.append(sized)
-    if not counts:
-        return None
-    taken = max(count for count, _ in counts)
-    # When the evidence could first be compared, whichever campaign held the runs then: both arms of some contrast
-    # holding a scored result, or a departed run's first result, whose arm is not stored.
-    first_compared = min(
-        [
-            *(max(scored_first[pair[0]], scored_first[pair[1]]) for pair in pairs),
-            *(reached for change in membership if (reached := _first_result(change)) is not None),
-        ]
-    )
-    declared = _orderable(declared_at) if declared_at is not None else None
-    in_force = planned is not None and declared is not None and declared <= first_compared
-    # Not recorded: the first comparison and the looks recorded since, a lower count, where any were.
-    recorded_since = max(since, default=1)
-    looks = Looks(
-        planned=planned if in_force else None,
-        taken=taken if recorded else (recorded_since if recorded_since > 1 else None),
+            since = recent[0] if recent is not None else 1
+        looked.append(
+            _PairLooks(
+                arms=pair,
+                taken=counted[0],
+                lower=counted[1]
+                or any(arm in reads for arm in undated)
+                or any(run.version in reads for run in archived if not run.unfinished),
+                since=since,
+                sizes=look_sizes(pair_deliveries, arms=pair),
+                # When its evidence could first be compared, whichever campaign held the runs then: both arms holding a
+                # scored result, or a departed run's first result where its arm is not known.
+                compared=min(
+                    [
+                        max(
+                            min([scored_first[arm], *(one.scored for one in pair_left if one.arm == arm)])
+                            for arm in pair
+                        ),
+                        *(one.scored for one in pair_left if one.arm is None),
+                    ]
+                ),
+            )
+        )
+    return AspectLooks(
+        looked,
+        planned=planned,
+        declared=ordered(declared_at),
         plannable=plannable,
-        lower_bound=(lower or any(lowered for _, lowered in counts)) if recorded else recorded_since > 1,
+        lower=lower,
         recorded=recorded,
-        evidence_changes=None if recorded else taken,
-        launched=min((launch for launch, _ in sizes), default=None),
-        largest_step=max((step for _, step in sizes), default=None),
-        late_plan=planned if planned is not None and not in_force else None,
     )
-    return None if _one_look_and_nothing_else(looks) else looks
 
 
-class _Launches(NamedTuple):
-    """The launches one run's results came in: its own, and each time it was taken up again after it was stopped.
+class _PairLooks(NamedTuple):
+    """How often one contrast was looked at.
 
-    :ivar taken_up: When each take-up after a stop began, in order.
-    :ivar keys: The run's launch, then each take-up; the runs of a launch group share each.
-    :ivar committed: When each was decided; None where that cannot be ordered.
+    :ivar arms: Its two arms.
+    :ivar taken: Its looks.
+    :ivar lower: Whether a fact they are counted by is not stored.
+    :ivar since: The looks recorded since, where a member's joining never was; None where every one was.
+    :ivar sizes: The cases its first look read, and the most a later one added; None where neither can be said.
+    :ivar compared: When its evidence could first be compared.
     """
 
-    taken_up: tuple[datetime, ...]
-    keys: tuple[Hashable, ...]
-    committed: tuple[datetime | None, ...]
+    arms: tuple[str, str]
+    taken: int
+    lower: bool
+    since: int | None
+    sizes: tuple[int, int] | None
+    compared: datetime
 
-    def at(self, scored: datetime) -> Hashable:
-        """The launch that brought a result scored then."""
-        return self.keys[bisect_right(self.taken_up, scored)]
+
+class AspectLooks(NamedTuple):
+    """How often each contrast of an aspect was looked at (:func:`aspect_looks`), kept apart until its campaign has said
+    which arms came late: a late one's looks spend nothing of the others'.
+
+    :ivar pairs: Each contrast's.
+    :ivar planned: The looks its design plans; None where none is.
+    :ivar declared: When it was declared; None where that is not recorded.
+    :ivar plannable: Whether the campaign was created once looks were counted.
+    :ivar lower: Whether a fact every contrast is counted by is not stored.
+    :ivar recorded: Whether every member's joining was recorded.
+    """
+
+    pairs: Sequence[_PairLooks]
+    planned: int | None
+    declared: datetime | None
+    plannable: bool
+    lower: bool
+    recorded: bool
+
+    def in_force_since(self) -> datetime | None:
+        """When the plan of looks in force was declared; None where none is, or it came after the first look."""
+        if self.planned is None or self.declared is None:
+            return None
+        first = min((pair.compared for pair in self.pairs), default=None)
+        return self.declared if first is None or self.declared <= first else None
+
+    def over(self, late: Collection[str] = ()) -> Looks | None:
+        """The aspect's looks over every contrast that reads no ``late`` arm.
+
+        :param late: The arms that came late (:mod:`~threetears.evals.analysis.bundle.counted`).
+        :return: They; None where no two arms hold a result, so there is no contrast, or where they say nothing past one
+            look with no plan (:func:`_one_look_and_nothing_else`), so a bundle that could only have been read once is
+            written as it was before looks were counted.
+        """
+        pairs = [pair for pair in self.pairs if not set(pair.arms) & set(late)]
+        if not pairs:
+            return None
+        taken = max(pair.taken for pair in pairs)
+        first_compared = min(pair.compared for pair in pairs)
+        in_force = self.planned is not None and self.declared is not None and self.declared <= first_compared
+        # Not recorded: the first comparison and the looks recorded since, a lower count, where any were.
+        recorded_since = max((pair.since for pair in pairs if pair.since is not None), default=1)
+        sizes = [pair.sizes for pair in pairs if pair.sizes is not None]
+        looks = Looks(
+            planned=self.planned if in_force else None,
+            taken=taken if self.recorded else (recorded_since if recorded_since > 1 else None),
+            plannable=self.plannable,
+            lower_bound=(self.lower or any(pair.lower for pair in pairs)) if self.recorded else recorded_since > 1,
+            recorded=self.recorded,
+            evidence_changes=None if self.recorded else taken,
+            launched=min((launch for launch, _ in sizes), default=None),
+            largest_step=max((step for _, step in sizes), default=None),
+            late_plan=self.planned if self.planned is not None and not in_force else None,
+        )
+        return None if _one_look_and_nothing_else(looks) else looks
+
+
+class _Departed(NamedTuple):
+    """A run the aspect no longer reads: when its evidence reached it, by which occasion, its arm (None where that is not
+    known), when its first result was scored, and when it left (None where that cannot be ordered)."""
+
+    reached: datetime
+    occasion: Hashable
+    arm: str | None
+    scored: datetime
+    left: datetime | None
+
+
+def _once_compared(
+    pair: tuple[str, str], held: Mapping[str, Sequence[_HeldResult]], departed: Sequence[_Departed]
+) -> list[_Departed]:
+    """The departed runs a contrast read, each dated by when it could first be compared: once both arms held a result. One
+    that had left by then was never compared; one of no known arm is taken to have been, as soon as it held a result."""
+    starts = [
+        min([*(one.reached for one in held[arm]), *(one.reached for one in departed if one.arm == arm)]) for arm in pair
+    ]
+    return [
+        one if one.arm is None else one._replace(reached=max(one.reached, *starts))
+        for one in departed
+        if one.arm is None or one.left is None or one.left > max(starts)
+    ]
+
+
+def _archived_unfinished(run: VersionRun) -> MembershipChange | None:
+    """A run archived before it had finished, as one taken out when its last result was scored; None for one that had
+    finished, or measured nothing. The page then says it cannot tell when, by reading the count a lower bound."""
+    if not run.unfinished or run.first is None or run.ended is None:
+        return None
+    return MembershipChange(
+        run_id=run.id,
+        change="left",
+        at=run.ended.isoformat(),
+        first_result_at=run.first.isoformat(),
+        launch=run.launch,
+    )
+
+
+class _Launch(NamedTuple):
+    """The launch one run came in.
+
+    :ivar key: Its name, which the runs of a launch group share.
+    :ivar committed: When it was decided: when the first of its runs was created; None where that cannot be ordered.
+    """
+
+    key: Hashable
+    committed: datetime | None
 
 
 class _HeldResult(NamedTuple):
@@ -3546,43 +3854,30 @@ class _HeldResult(NamedTuple):
     launch: Hashable
 
 
-def _launches(runs: Mapping[str, EvalRun]) -> tuple[dict[str, _Launches], bool]:
-    """Which launch each run's results came in, and whether a take-up's time could not be ordered.
+def _launches(runs: Mapping[str, EvalRun]) -> dict[str, _Launch]:
+    """Which launch each run came in: its launch group's, decided when the first of them was created, or its own.
 
-    - **Runs of one launch group** are one launch, decided when the first of them was created.
-    - **A run taken up again** (``EvalRun.lifetimes``) after it was stopped (cancelled, or out of its budget or its
-      account) is a second launch: what it had was there to be read before more came. The runs of a group taken up again
-      the same number of times share it. A holding that was lost is no stop: its process died, nobody ended it to read
-      it, so what finished it is the same launch, and an honest single reading is not charged for a restart.
+    A run stopped and taken up again (``EvalRun.lifetimes``) is still its one launch, whatever stopped it: it was sized
+    before any of it was read, and nothing it feeds is called until it has finished.
 
     :param runs: The aspect's runs, by id.
-    :return: Each run's launches, by run id, and whether one is missing for want of an ordered time.
+    :return: Each run's launch, by run id.
     """
-    short = False
-    taken_up: dict[str, tuple[datetime, ...]] = {}
-    begun: dict[Hashable, list[datetime | None]] = {}
-    keys: dict[str, tuple[Hashable, ...]] = {}
+    begun: dict[str, list[datetime]] = {}
     for run in runs.values():
-        again = [
-            _orderable(holding.started_at)
-            for before, holding in pairwise(run.lifetimes)
-            if before.lost is None and before.status != "running"
-        ]
-        short = short or None in again
-        taken_up[run.id] = tuple(sorted(at for at in again if at is not None))
-        launch = run.launch_group_id or run.id
-        keys[run.id] = (("launch", launch), *(("launch", launch, held + 1) for held in range(len(taken_up[run.id]))))
-        for key, at in zip(keys[run.id], (_orderable(run.created_at), *taken_up[run.id])):
-            begun.setdefault(key, []).append(at)
-    committed = {key: min(times) if (times := [at for at in every if at]) else None for key, every in begun.items()}
+        if (at := ordered(run.created_at)) is not None:
+            begun.setdefault(run.launch_group_id or run.id, []).append(at)
     return {
-        run_id: _Launches(taken_up[run_id], held, tuple(committed[key] for key in held))
-        for run_id, held in keys.items()
-    }, short
+        run.id: _Launch(
+            ("launch", run.launch_group_id or run.id),
+            min(begun.get(run.launch_group_id or run.id, ()), default=None),
+        )
+        for run in runs.values()
+    }
 
 
 def _decisions(
-    held: Sequence[_HeldResult], launches: Mapping[str, _Launches], departed: Sequence[datetime]
+    held: Sequence[_HeldResult], launches: Mapping[str, _Launch], departed: Sequence[datetime]
 ) -> dict[Hashable, Hashable]:
     """The decision to collect each launch belongs to, named by its first launch: one look's worth of evidence.
 
@@ -3601,10 +3896,10 @@ def _decisions(
 
     :param held: The contrast's results.
     :param launches: Each run's launches.
-    :param departed: When each run that has left for good first held a result.
+    :param departed: When each run of its arms, or of no known arm, that has left for good first held a result.
     :return: Each launch's decision.
     """
-    committed = {key: at for run_id in {one.run_id for one in held} for key, at in zip(*launches[run_id][1:])}
+    committed = {key: at for key, at in (launches[run_id] for run_id in {one.run_id for one in held})}
     arms: dict[Hashable, set[str]] = {}
     for one in held:
         arms.setdefault(one.launch, set()).add(one.arm)
@@ -3671,7 +3966,7 @@ def _spells(run_id: str, membership: Sequence[MembershipChange]) -> list[tuple[d
     spells: list[tuple[datetime, datetime]] = []
     start: datetime | None = before
     for change in membership:
-        if change.run_id != run_id or (at := _orderable(change.at)) is None:
+        if change.run_id != run_id or (at := ordered(change.at)) is None:
             continue
         if change.change == "joined":
             start = at
@@ -3686,7 +3981,8 @@ def _recompositions(
     pair: tuple[str, str],
     gone: Sequence[MembershipChange],
     membership: Sequence[MembershipChange],
-    departed: Sequence[tuple[datetime, Hashable]],
+    departed: Sequence[_Departed],
+    arms: Mapping[str, str],
 ) -> list[tuple[datetime, Hashable]]:
     """Each membership write that removed runs, or put removed ones back, and so left runs together that a contrast had
     not been read on before. Each is one more look; a run's first joining is counted by its results
@@ -3694,14 +3990,16 @@ def _recompositions(
 
     A write that leaves one arm alone leaves nothing to read, and one that restores runs read together before restores
     the same evidence, whose test comes out as it did (what was scored, or measured again, meanwhile is an occasion of
-    its own). A run that has left for good is of no known arm, so what it was held with is taken as comparable, and
-    its return as new.
+    its own). Where the arm of a run that has left for good is not known (it was deleted), what it was held with is taken
+    as comparable, and its return as new.
 
     :param held: The contrast's results.
     :param pair: Its two arms.
-    :param gone: The membership changes of runs no longer held, those that held no result left out.
+    :param gone: The membership changes of runs no longer held that this contrast may have read, those that held no result
+        left out.
     :param membership: The aspect's membership record.
-    :param departed: When each departed run's evidence first reached the aspect, with its occasion.
+    :param departed: Those runs, with when each one's evidence first reached the aspect.
+    :param arms: The arm of each run no longer read, by id, where it is known.
     :return: Each such write's time and occasion.
     """
     began: dict[str, datetime] = {}
@@ -3709,11 +4007,16 @@ def _recompositions(
     for one in held:
         began[one.run_id] = min(one.scored, began.get(one.run_id, one.scored))
         arm_of[one.run_id] = one.arm
-    strangers = {change.run_id for change in gone}
+    left = {change.run_id for change in gone}
+    strangers = {run_id for run_id in left if run_id not in arms}
+    arm_of |= {run_id: arms[run_id] for run_id in left if run_id in arms}
+    began |= {
+        change.run_id: at for change in gone if change.run_id in arms and (at := _first_result(change)) is not None
+    }
     times = [min(one.reached for one in held if one.arm == arm) for arm in pair]
-    first = min([max(times), *(at for at, _ in departed)])
-    spells = {run_id: _spells(run_id, membership) for run_id in [*began, *sorted(strangers)]}
-    writes = {at for change in membership if (at := _orderable(change.at)) is not None}
+    first = min([max(times), *(one.reached for one in departed)])
+    spells = {run_id: _spells(run_id, membership) for run_id in [*began, *sorted(strangers - began.keys())]}
+    writes = {at for change in membership if (at := ordered(change.at)) is not None}
 
     def together(at: datetime, *, before: bool) -> frozenset[str]:
         """The runs holding evidence just before a write, or just after it."""
@@ -3773,17 +4076,7 @@ def _first_result(change: MembershipChange) -> datetime | None:
     """When a departed run's first result was scored; None for a join, or a departure that recorded none."""
     if change.change != "left" or change.first_result_at is None:
         return None
-    return _orderable(change.first_result_at)
-
-
-def _orderable(stamp: str) -> datetime | None:
-    """``stamp`` as an aware instant; None where it cannot be ordered against another time."""
-    try:
-        return aware_instant(stamp, "a look")
-    except ValueError:
-        # NOSILENT: an unorderable time dates no look: the caller marks the count a lower bound, and the bundle counts
-        # results with no ordered time apart
-        return None
+    return ordered(change.first_result_at)
 
 
 #: Why no guardrail was checked, where some reading is one.
@@ -3884,6 +4177,7 @@ def _guardrail_check(
     failed: tuple[int, int] = (0, 0),
     contended: tuple[str, ...] = (),
     looks: int | None = None,
+    waits_on: tuple[bool, bool] = (False, False),
 ) -> GuardrailCheck:
     """Decide one guardrail for one arm against the control under one rig (:func:`~threetears.evals.analysis.stats.guardrail_decision`).
 
@@ -3897,6 +4191,8 @@ def _guardrail_check(
     (:func:`~threetears.evals.analysis.stats.guardrail_whichever_way`). On a reading that declares no range nothing
     bounds them: it is decided on the trials left, and the check says how many that leaves out (``left_out``). A breach
     favours the control, so it is not called where the control ``failed`` some of those.
+
+    **While a run it reads has not finished** (``waits_on``) it is not held. A breach still warns.
 
     The samples are the ones a comparison on the same reading would read (:func:`_test_samples`), so a
     guardrail and a comparison never disagree about which cases were compared. An undecided check says
@@ -3919,6 +4215,9 @@ def _guardrail_check(
     if uncalled:
         verdict = verdict._replace(decision="undecided", interval=None, basis=None)
         reason = unread_trials_said(0, sum(left_out or ()), sum(failed))
+    elif verdict.decision == "held" and any(waits_on):
+        verdict = verdict._replace(decision="undecided")
+        reason = unfinished_said("the control", "the arm", waits_on=waits_on)
     elif verdict.decision == "undecided":
         if contended and (len(a) < 2 or len(b) < 2):
             reason = (

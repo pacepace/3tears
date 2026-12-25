@@ -95,7 +95,9 @@ def _range(control: Sequence[float], arm: Sequence[float]) -> tuple[float, float
 
 def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison) -> dict[str, Any]:
     """What a contrast holds of luck (:func:`luck_read`), from its per-case values; no luck where its measure declares no
-    range and the side it favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
+    range and the side it favours failed some of the trials it leaves out (:func:`luck_unclaimed`), nor on a comparison a
+    campaign waits on or that came late: nothing is claimed of either, and every word a page says of a change is chosen by
+    its luck.
 
     A comparison carries them, and how many observations each averages. A bundle stored before every paired comparison
     did holds them only where the reading declares a range: cost declares none, and its values are then the floor
@@ -103,6 +105,11 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
     of the arm on the case.
     """
     held = _values_luck(aspect, comparison)
+    if held and comparison.held_back in ("unfinished", "late"):
+        return {
+            **{name: held[name] for name in ("baseline", "baseline_n_cases")},
+            "luck_withheld": comparison.held_back,
+        }
     if not comparison.failed_left_out:
         return held
     sides = (comparison.control, comparison.contrast)

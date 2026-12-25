@@ -245,7 +245,7 @@ def _no_range(contrast: Contrast | None, read: ChangeLuck | None) -> str:
     if contrast is None:
         return ""
     if read is None:
-        return NO_RANGE["withheld" if contrast.luck_withheld is not None else "unpaired"]
+        return NO_RANGE[contrast.luck_withheld or "unpaired"]
     return NO_RANGE["few" if read.cases is not None and read.cases < _RANGE_CASES else "unheld"]
 
 
@@ -869,16 +869,17 @@ def compare_table(
         for measure in compare.measures
         if any(place not in silent and (measure, place) not in ended for place in places)
     ]
-    withheld = [
-        label_case(name)
-        for (place, name), arm in ((place, arm) for place in places for arm in arms)
-        if any(
-            contrast is not None and contrast.luck_withheld is not None
-            for contrast in (_contrast(compared, place, arm, measure) for measure in compare.measures)
-        )
-    ]
-    if withheld:
-        unread.append(LUCK_WITHHELD_ON.format(places=listed(list(dict.fromkeys(withheld)))))
+    for why, said in LUCK_WITHHELD_ON.items():
+        withheld = [
+            label_case(name)
+            for (place, name), arm in ((place, arm) for place in places for arm in arms)
+            if any(
+                contrast is not None and contrast.luck_withheld == why
+                for contrast in (_contrast(compared, place, arm, measure) for measure in compare.measures)
+            )
+        ]
+        if withheld:
+            unread.append(said.format(places=listed(list(dict.fromkeys(withheld)))))
     unread += _unknown_said(report_input, compared, places, arms, compare.measures, control.name, look)
     figured = any(row.strength != "none" for group in groups for row in group.rows)
     first = drawn[0]

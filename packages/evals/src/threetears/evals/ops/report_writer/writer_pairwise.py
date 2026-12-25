@@ -956,8 +956,9 @@ async def _run(prepared: _Prepared, *, out_of_run_cap_usd: float | None) -> Writ
     """Ask the admitted pairs in both orders, case by case in the plan's order and up to the rule's stop, then read
     the shares; the report.
 
-    The stop reads the primary alone. Every arm has run every case launched before the pass starts, so the gated
-    readings and guardrails are read once, on every case launched, by the promotion read: one fixed-n read at the stop.
+    The stop reads the primary alone. Every arm has run every case launched before the pass starts, so the promotion
+    read finds the gated readings and guardrails on every case launched, at the share of the 5% the campaign's planned
+    looks leave that read.
     A pair an earlier pass answered keeps its answers and is not asked again.
     """
     collected = prepared.collected

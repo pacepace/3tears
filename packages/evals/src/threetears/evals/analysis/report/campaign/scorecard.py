@@ -36,15 +36,18 @@ from __future__ import annotations
 
 import math
 from collections import Counter
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from functools import reduce
 from types import MappingProxyType
+from typing import NamedTuple
 
 from threetears.evals.analysis.arms import short_digest
+from threetears.evals.analysis.bundle.deciding import chosen_after_results
 from threetears.evals.analysis.bundle.schema import (
     TRIAL_PASS_NAME,
     AnalysisContextBundle,
+    FamilyComparison,
 )
 from threetears.evals.analysis.campaign_readings import (
     AggregateFigure,
@@ -144,10 +147,14 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import (
+    AFTER_THE_RESULTS,
+    LATE_COMPARISON,
     UNDECIDED_TERM,
     all_left_undecided,
     as_clause,
+    judged_name,
     left_undecided,
+    unfinished_said,
     unread_trials_said,
 )
 from threetears.evals.kernel.campaign import EvalCampaign
@@ -736,12 +743,48 @@ def table_blocks(
         for row in readings.readings
         if row.rig is not None
     ]
+    notes += _unclaimed_lines(
+        [
+            (row.aspect, (readings.control, row.arm), (readings.control_label, row.arm_label))
+            for row in readings.readings
+        ],
+        names,
+        reports,
+    )
     notes += _unread_lines(campaign, readings, names, reports)
     # What a cost floor read held rests on, once for the page.
     if (rests := cost_held_note(readings.floors)) is not None:
         notes.append(f"{forms.said(rests)}.")
     blocks += [DisclosureBlock(section="scorecard", source="comparisons", text=note) for note in notes if note]
     return blocks
+
+
+def _unclaimed_lines(
+    compared: Iterable[tuple[str, tuple[str, str], tuple[str, str]]],
+    names: AspectNames,
+    reports: Mapping[str, Report],
+) -> list[str]:
+    """Why nothing is claimed of a comparison whose figures the scorecard shows: a run it reads has not finished, or it came
+    after the campaign's first comparison could be read. One line for each two arms and reason, naming their aspects.
+
+    :param compared: Each comparison's aspect, and its two arms by key and as the page names them.
+    :param names: The aspects, as the page names them.
+    :param reports: Each aspect's report.
+    :return: They.
+    """
+    why: dict[tuple[tuple[str, str], str], list[str]] = {}
+    for aspect, (first, second), labels in compared:
+        versions = reports[aspect].bundle.versions_counted if aspect in reports else None
+        if versions is None:
+            continue
+        waits_on = versions.waits_on(first, second)
+        if {first, second} & set(versions.late):
+            why.setdefault((labels, LATE_COMPARISON), []).append(names(aspect))
+        elif any(waits_on):
+            why.setdefault((labels, unfinished_said(*labels, waits_on=waits_on)), []).append(names(aspect))
+    return [
+        f"{second} against {first} on {_listed(aspects)}: {said}." for ((first, second), said), aspects in why.items()
+    ]
 
 
 class _PassRates:
@@ -1202,7 +1245,7 @@ def _level_lines(
     levels: Sequence[float],
     readings: CampaignReadings,
     forms: PageForms,
-    unkept: Sequence[tuple[str, UnkeptPlan]],
+    unkept: Sequence[_Unkept],
     names: AspectNames,
     reports: Mapping[str, Report],
 ) -> list[str]:
@@ -1210,7 +1253,9 @@ def _level_lines(
     intervals are read at (``levels``: every row's but one no worse than the margin, whose sentence is
     :func:`_within_lines`) and why it is higher than a plain interval's, then how often anything is called wrongly. One
     sentence each, every one a whole template. Where the looks taken are not shown to hold that rate on some aspect
-    (``unkept``, :func:`_unkept`), no rate is stated: the level is, with its condition (:func:`_plan_lines`)."""
+    (``unkept``, :func:`_unkept`), no rate is stated: the level is, with its condition (:func:`_plan_lines`). Where the
+    question, a control or what a pass is made of was set after some aspect's results, the rate says it does not cover
+    that."""
     size, nominal = readings.family_size, _level_text(forms, INTERVAL_LEVEL)
     lines: list[str] = []
     if levels:
@@ -1245,40 +1290,78 @@ def _level_lines(
             if guarantee is None
             else FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
         )
-        lines += _plan_lines(level, unkept, names, reports)
+        lines += _plan_lines(level, unkept, names)
     elif size:
+        after = any(chosen_after_results(report.bundle.reading_scope.late_criteria) for report in reports.values())
         lines.append(
             "If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at "
-            f"most {_level_text(forms, readings.alpha)}."
+            f"most {_level_text(forms, readings.alpha)}.{f' {AFTER_THE_RESULTS}' if after else ''}"
         )
     return lines
 
 
-def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[tuple[str, UnkeptPlan]]:
-    """Each aspect on which the campaign's calls are not shown to hold their level over its looks, on the tests a pass
-    rate is called by (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`), with why. The campaign is
-    decided on every aspect together, so one aspect not shown is its level not shown."""
+class _Unkept(NamedTuple):
+    """An aspect on which the campaign's calls are not shown to hold their level over its looks.
+
+    :ivar aspect: The aspect.
+    :ivar plan: Why.
+    :ivar readings: What the page calls the readings behind it: those read by a test not shown to keep the level, or, past
+        the plan or with looks uncounted, every one the aspect is decided on.
+    """
+
+    aspect: str
+    plan: UnkeptPlan
+    readings: tuple[str, ...]
+
+
+def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[_Unkept]:
+    """Each aspect on which the campaign's calls are not shown to hold their level over its looks, on the tests every
+    comparison it is decided on is called by, a cost's or a time's among them
+    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`). The campaign is decided on every aspect
+    together, so one aspect not shown is its level not shown."""
     found = []
     for aspect in readings.aspects:
-        looks = reports[aspect].bundle.reading_scope.looks if aspect in reports else None
-        by = [test for test in looks.tests if test != "t"] if looks is not None else []
-        if (unkept := plan_unshown(looks, by or ("bounded",))) is not None:
-            found.append((aspect, unkept))
+        if aspect not in reports:
+            continue
+        bundle = reports[aspect].bundle
+        noun = rate_words([bundle]).noun
+        called = [
+            (
+                noun if one.reading == "trial" or one.whole_pass else _reading_named(bundle, one),
+                one.basis,
+            )
+            for family in bundle.multiple_comparisons.families
+            for one in family.comparisons
+            if one.held_back != "late" and one.basis is not None and one.basis != "identical"
+        ]
+        # Pairs of arms with no control are in no family; each is a pass rate's.
+        plan = plan_unshown(bundle.reading_scope.looks, {test for _, test in called} or {"sign_flip"})
+        if plan is None:
+            continue
+        behind = dict.fromkeys(name for name, test in called if plan.why != "sized" or test in plan.tests)
+        found.append(_Unkept(aspect, plan, tuple(behind) or (noun,)))
     return found
+
+
+def _reading_named(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> str:
+    """What the page calls the reading a comparison is of."""
+    if comparison.reading == "judged":
+        return judged_name(comparison.name, bundle.judged_label(comparison.name))
+    return measure_name_of(bundle, comparison.name)
 
 
 def _plan_lines(
     level: str,
-    unkept: Sequence[tuple[str, UnkeptPlan]],
+    unkept: Sequence[_Unkept],
     names: AspectNames,
-    reports: Mapping[str, Report],
 ) -> list[str]:
-    """The plan's ``level`` with its condition (``plan_condition``), one per reason and count, naming each aspect's
-    rate as its page names it (:func:`rate_words`)."""
+    """The plan's ``level`` with its condition (``plan_condition``), one per reason and count, naming the readings behind
+    it as each aspect's page names them."""
     grouped: dict[tuple[str, int | None, bool], tuple[UnkeptPlan, list[str]]] = {}
-    for aspect, plan in unkept:
-        noun = rate_words([reports[aspect].bundle]).noun if aspect in reports else PASS_WORDS.noun
-        grouped.setdefault((plan.why, plan.taken, plan.at_least), (plan, []))[1].append(f"{noun} on {names(aspect)}")
+    for aspect, plan, behind in unkept:
+        grouped.setdefault((plan.why, plan.taken, plan.at_least), (plan, []))[1].extend(
+            f"{reading} on {names(aspect)}" for reading in behind
+        )
     return [plan_condition(level, plan, named) for plan, named in grouped.values()]
 
 
@@ -1924,17 +2007,20 @@ def pair_blocks(
         # level each pair's interval is read at is the Method's, never this line's. Where they are not shown to
         # hold it over the looks taken, the level is stated with its condition.
         joint = FAMILY_LEVEL_TEMPLATE.format(joint=_level_text(forms, guarantee[0]), size=guarantee[1])
-        notes += (
-            _plan_lines(joint, unkept, names, reports) if unkept else [f"Which arm is shown ahead is read at {joint}."]
-        )
+        notes += _plan_lines(joint, unkept, names) if unkept else [f"Which arm is shown ahead is read at {joint}."]
     elif levels:
         notes.append(f"Each interval is read at {_level_text(forms, levels[0])}.")
-        notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names, reports)
+        notes += _plan_lines(_level_text(forms, 1 - readings.alpha), unkept, names)
     notes += [
         _rig_line(names(pair.aspect), f"the difference between {pair.first_label} and {pair.second_label}", pair.rig)
         for pair in readings.pairs
         if pair.rig is not None
     ]
+    notes += _unclaimed_lines(
+        [(pair.aspect, (pair.first, pair.second), (pair.first_label, pair.second_label)) for pair in readings.pairs],
+        names,
+        reports,
+    )
     notes += _unread_without_control_lines(campaign, reports)
     blocks += [DisclosureBlock(section="scorecard", source="comparisons", text=note) for note in notes if note]
     # Each aspect with no pass rate to pair the arms on says so, after what holds of the pairs read.

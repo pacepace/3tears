@@ -462,12 +462,15 @@ def _contrasts(held: ReportInput) -> dict[str, Contrast]:
 def test_a_trial_the_arm_failed_is_unread_on_what_it_holds_nothing_of_and_one_the_setup_lost_is_left_out(
     how: str, verdict: str, why: str
 ) -> None:
-    """As good as ``steady``, and every trial it left a reading on was right."""
+    """As good as ``steady``, and every trial it left a reading on was right. Where the setup lost the trials, each reading
+    leaves them out of what it shows, and a yes/no one is still called nothing: a call must survive the lost trials
+    counted against it."""
     campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, primary=_CALLED, trials=_ended(how)))
     held = report_input(bundle, counted=True)
 
     read = _contrasts(held)
-    assert {read[measure].verdict for measure in (RESOLVES, CITED, goal_check_measure(FILED))} == {verdict}
+    assert read[RESOLVES].verdict == verdict
+    assert {read[measure].verdict for measure in (CITED, goal_check_measure(FILED))} == {"not_separated"}
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
     assert f"| 112 paired; 48 of the control's left out, {why} |" in row
     if how != "lost":

@@ -69,7 +69,7 @@ from threetears.evals.analysis.quantities import MONEY, is_money
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock, TableCell, TableColumn, bare_columns
 from threetears.evals.analysis.report.charts import OPEN_ABOVE
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_count
-from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level
+from threetears.evals.analysis.report.luck_words import LIKELY_RANGE, LUCK_UNKNOWN, LUCK_WITHHELD_BY, UNDECIDED, UNDECIDED_NO_LUCK, likely_range_level
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney
 from threetears.evals.analysis.report.parts.charting import (
     ChartContext,
@@ -218,10 +218,10 @@ def _words(value: str | None) -> TableCell:
     return TableCell(value=value or None)
 
 
-def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withheld: bool = False) -> _LaidRow:
+def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withheld: str | None = None) -> _LaidRow:
     """A change's two luck cells: how often luck alone would do it, and what it comes to, in a pill coloured by its band
     and direction. Where the input holds no luck the first says it was not measured (and why, where it
-    was ``withheld`` for the two arms' unequal repeats), and the second says ``otherwise``,
+    was ``withheld``: ``Contrast.luck_withheld``), and the second says ``otherwise``,
     the strict test's own answer (an undecided one as :data:`~threetears.evals.analysis.report.luck_words.UNDECIDED`,
     the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
     if luck is not None:
@@ -230,7 +230,7 @@ def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withhe
     if otherwise is None:
         return {"luck": TableCell(value=None), "so": TableCell(value=None)}
     said = UNDECIDED if otherwise == UNDECIDED_NO_LUCK else humanize("dimension", otherwise)
-    return {"luck": _words(LUCK_WITHHELD if withheld else LUCK_UNKNOWN), "so": _words(said)}
+    return {"luck": _words(LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD_BY[withheld]), "so": _words(said)}
 
 
 def _kept_arms(context: ChartContext, held: Iterator[str]) -> list[str]:
@@ -313,7 +313,7 @@ def _contrasts(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
             contrast = group.by_arm[arm]
             luck = contrast_luck(report_input, contrast)
             came_to = _luck_cells(
-                luck, contrast_said(report_input, contrast), withheld=contrast.luck_withheld is not None
+                luck, contrast_said(report_input, contrast), withheld=contrast.luck_withheld
             )
             drawn = drawn_as[units[arm]]
             change_said = printed_change(report_input, contrast)

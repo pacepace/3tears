@@ -39,7 +39,7 @@ from __future__ import annotations
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from dataclasses import replace
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from threetears.evals.analysis.aa_check import AaPair, aa_checks, aa_pairs
 from threetears.evals.analysis.aspects import aspect_view
@@ -114,6 +114,7 @@ from threetears.evals.analysis.bundle.schema import (
     LEVEL_TEXT_CHARS,
     LeverFacts,
     RunSummary,
+    VersionsCounted,
     AnalysisContextBundle,
     ComparisonFamily,
     ClaimCheckReading,
@@ -186,6 +187,7 @@ from threetears.evals.analysis.bundle.cell_notes import (
 from threetears.evals.analysis.bundle.comparisons import (
     multiple_comparisons,
     aspect_looks,
+    AspectLooks,
     Undecided,
     called_nothing,
     called_together,
@@ -193,7 +195,16 @@ from threetears.evals.analysis.bundle.comparisons import (
     reading_scope,
 )
 from threetears.evals.analysis.bundle.judges import judge_change
+from threetears.evals.analysis.bundle.counted import (
+    AspectVersions,
+    VersionRun,
+    count_versions,
+    ordered,
+    version_runs,
+)
 from threetears.evals.analysis.bundle.deciding import what_decides
+from threetears.evals.analysis.checks import Looks
+from threetears.evals.schema.hashing import input_digest
 from threetears.evals.analysis.bundle.trials import (
     bet_places,
     declared_pass_checks,
@@ -465,30 +476,113 @@ def assemble_context_bundle(
         :data:`~threetears.evals.analysis.reads.BUNDLE_READ_BUDGET` results by their matrices (refused before any
         result is read), or their read returned more than it.
     """
-    bundle, pairs, undecided = _assembled(
-        campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile
-    )
+    read = _assembled(campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile)
+    bundle = read.bundle
     if len(campaign.aspects) <= 1:
-        if pairs:
-            (bundle.checks,) = aa_checks([pairs])
-        _call_together([(bundle, undecided)])
-    elif undecided is not None:
-        (family,) = bundle.multiple_comparisons.families
-        _put_families(bundle, [called_nothing(family)])
+        if read.pairs:
+            (bundle.checks,) = aa_checks([read.pairs])
+        _call_together(campaign, [read])
+    elif read.undecided is not None:
+        _put_versions(bundle, VersionsCounted(unfinished=sorted(read.undecided.unfinished)))
+        if bundle.multiple_comparisons.families:
+            (family,) = bundle.multiple_comparisons.families
+            _put_families(bundle, [called_nothing(family)])
     return bundle
 
 
-def _call_together(campaign: Sequence[tuple[AnalysisContextBundle, Undecided | None]]) -> None:
-    """Call every row a campaign is decided on together, over all its aspects, and write each aspect's back
-    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A quick comparison's rows are decided
-    already, and an aspect with no control compares nothing here.
+class _Assembled(NamedTuple):
+    """One aspect as its runs alone give it, before its campaign's aspects are read together.
 
-    :param campaign: Every aspect's bundle, with its deciding comparisons, in the campaign's order.
+    :ivar bundle: Its bundle, with no A/A check and nothing called.
+    :ivar pairs: Its arms set up again, tested and not yet corrected.
+    :ivar undecided: The comparisons it is decided on, tested and not yet called; None on a quick comparison, whose are.
+    :ivar runs: The runs it holds or held, as the campaign counts its versions.
+    :ivar looks: How often each of its contrasts was looked at.
     """
-    open_ = [(bundle, undecided) for bundle, undecided in campaign if undecided is not None]
-    families = called_together([(bundle.multiple_comparisons.families[0], undecided) for bundle, undecided in open_])
+
+    bundle: AnalysisContextBundle
+    pairs: list[AaPair]
+    undecided: Undecided | None
+    runs: list[VersionRun]
+    looks: AspectLooks
+
+
+def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> None:
+    """Settle which versions the campaign counts on each aspect, call every row it is decided on together, over all its
+    aspects, and write each aspect's back
+    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A quick comparison's rows are decided
+    already.
+
+    :param campaign: The campaign.
+    :param aspects: Every aspect of it, in its order.
+    """
+    declared = {aspect.label: aspect for aspect in campaign.aspects}
+    counting = count_versions(
+        campaign,
+        [
+            AspectVersions(
+                one.bundle.aspect,
+                asked=min(
+                    (
+                        at
+                        for stamp in (declared[one.bundle.aspect].asked_at, declared[one.bundle.aspect].declared_at)
+                        if (at := ordered(stamp)) is not None
+                    ),
+                    default=None,
+                ),
+                planned=one.looks.in_force_since(),
+                runs=one.runs,
+            )
+            for one in aspects
+        ],
+    )
+    open_: list[tuple[AnalysisContextBundle, Undecided]] = []
+    for one in aspects:
+        if one.undecided is None:
+            continue
+        bundle, label = one.bundle, one.bundle.aspect
+        late = counting.late[label]
+        undecided = one.undecided._replace(versions=counting.on(label), late=late)
+        if late and any(late.isdisjoint(pair.arms) for pair in one.looks.pairs):
+            # A late version's looks are its own: they spend nothing of what the others may.
+            looks = one.looks.over(late)
+            undecided = undecided._replace(taken=1 if looks is None else looks.taken)
+            _put_looks(bundle, looks)
+        held = {run.version for run in one.runs if run.read and run.first is not None}
+        _put_versions(
+            bundle,
+            VersionsCounted(
+                counted=len(undecided.versions),
+                late=sorted(version for version in late if version in held),
+                unfinished=sorted(undecided.unfinished),
+            ),
+            shown=len(held & set(undecided.versions)),
+        )
+        open_.append((bundle, undecided))
+    families = called_together(
+        [(next(iter(bundle.multiple_comparisons.families), None), undecided) for bundle, undecided in open_]
+    )
     for (bundle, _), family in zip(open_, families, strict=True):
-        _put_families(bundle, [family])
+        if family is not None:
+            _put_families(bundle, [family])
+
+
+def _put_versions(bundle: AnalysisContextBundle, versions: VersionsCounted, *, shown: int | None = None) -> None:
+    """Hold which versions the aspect counts, and in its evidence what no run of it says, where its results do not say it
+    all (``shown``, how many of the counted ones hold a result here)."""
+    if versions.counted == shown and not versions.late and not versions.unfinished:
+        return
+    bundle.versions_counted = versions
+    if bundle.evidence is not None and (versions.counted != shown or versions.late):
+        named = {"counted": versions.counted, "late": versions.late}
+        bundle.evidence = bundle.evidence.model_copy(update={"versions": input_digest(named)})
+
+
+def _put_looks(bundle: AnalysisContextBundle, looks: Looks | None) -> None:
+    """Hold ``looks`` as the aspect's, keeping the tests its readings are read by."""
+    if looks is not None and (held := bundle.reading_scope.looks) is not None:
+        looks = looks.model_copy(update={"tests": held.tests})
+    bundle.reading_scope = bundle.reading_scope.model_copy(update={"looks": looks})
 
 
 def _put_families(bundle: AnalysisContextBundle, families: list[ComparisonFamily]) -> None:
@@ -523,12 +617,11 @@ def assemble_aspects(
         _assembled(campaign, aspect=aspect.label, storage=storage, insights_as_of=insights_as_of, profile=profile)
         for aspect in campaign.aspects
     ]
-    if any(pairs for _bundle, pairs, _undecided in assembled):
-        read = aa_checks([pairs for _bundle, pairs, _undecided in assembled])
-        for (bundle, _pairs, _undecided), checks in zip(assembled, read, strict=True):
-            bundle.checks = checks
-    _call_together([(bundle, undecided) for bundle, _pairs, undecided in assembled])
-    return [bundle for bundle, _pairs, _undecided in assembled]
+    if any(one.pairs for one in assembled):
+        for one, checks in zip(assembled, aa_checks([one.pairs for one in assembled]), strict=True):
+            one.bundle.checks = checks
+    _call_together(campaign, assembled)
+    return [one.bundle for one in assembled]
 
 
 def _with_shortfall(summaries: list[RunSummary], runs: Sequence[EvalRun], paused: Collection[str]) -> list[RunSummary]:
@@ -554,10 +647,9 @@ def _assembled(
     storage: CampaignReadStore,
     insights_as_of: str | None,
     profile: HostProfile,
-) -> tuple[AnalysisContextBundle, list[AaPair], Undecided | None]:
-    """One aspect's bundle, as :func:`assemble_context_bundle` documents it, with no A/A check and nothing called; its arms
-    set up again, tested and not yet corrected; and the comparisons it is decided on, tested and not yet called, None on a
-    quick comparison and with no control."""
+) -> _Assembled:
+    """One aspect's bundle, as :func:`assemble_context_bundle` documents it, with what its campaign's aspects are then read
+    together by."""
     view = aspect_view(campaign, aspect)
     declared = view.declared
     declared_design = declared.design if declared is not None else None
@@ -568,9 +660,13 @@ def _assembled(
     # One batch read, with the host's listing elisions: the bundle holds every member run at once
     # and reads none of what a host declares a listing may leave out — the elided runs carry the
     # mark that makes the one reader of it refuse.
-    loaded = {
-        run.id: run for run in storage.load_eval_runs(view.run_ids, scope_id, elide_payload=profile.listing_elisions)
+    # A run that has left is read with them, for its version alone: the campaign counts every one it ever launched.
+    left = sorted({change.run_id for change in view.membership} - set(view.run_ids))
+    stored = {
+        run.id: run
+        for run in storage.load_eval_runs([*view.run_ids, *left], scope_id, elide_payload=profile.listing_elisions)
     }
+    loaded = {run_id: run for run_id, run in stored.items() if run_id not in left}
     resolved: list[EvalRun] = []
     unresolved: list[str] = []
     archived: list[str] = []
@@ -859,6 +955,34 @@ def _assembled(
     )
     person_scores = person_scores_by_result(ratings, results)
     paused = taken_up(campaign.created_by, runs, results)
+    control = design.control_arm.variant_key if design.control_arm is not None else None
+    results_by_cell = group_results_by_cell(cells, results)
+    # How often the aspect's test was looked at, and the plan in force: a plan declared after the first look is none.
+    launched = version_runs(
+        stored.values(), every_result, view.membership, held=view.run_ids, paused=paused, profile=profile
+    )
+    looked = aspect_looks(
+        runs,
+        results_by_cell,
+        control=control,
+        planned=declared_design.planned_looks if declared_design is not None else None,
+        declared_at=declared.declared_at if declared is not None else None,
+        membership=view.membership,
+        plannable=campaign.looks_rule is not None,
+        unread=[run for run in launched if not run.read],
+        unresolved=bool(unresolved),
+    )
+    looks = looked.over()
+    planned_looks = (
+        looks.planned if looks is not None else declared_design.planned_looks if declared_design is not None else None
+    )
+    reread_order = bet_places(campaign.created_by, runs, results, planned_looks=planned_looks)
+    # A quick comparison's bets hold at every read, so nothing of one waits for a run to finish.
+    unfinished = (
+        frozenset(run.version for run in launched if run.read and run.unfinished)
+        if reread_order is None
+        else frozenset()
+    )
     bundle = AnalysisContextBundle(
         campaign_id=view.campaign_id,
         aspect=view.aspect,
@@ -900,8 +1024,9 @@ def _assembled(
             tiers=tiers,
             # The boundary pillar: each contestant's guardrail dimensions held against the campaign's control arm,
             # at the margins it declares, by the rule the bundle's guardrails are decided by (#613).
-            control_variant_key=design.control_arm.variant_key if design.control_arm is not None else None,
+            control_variant_key=control,
             earlier_control=design.earlier_control,
+            unfinished=unfinished,
             guardrail_margins=(
                 {entry.dimension: entry.margin for entry in declared_design.guardrail_margins}
                 if declared_design is not None
@@ -994,7 +1119,6 @@ def _assembled(
     # per-arm number here describes observations the bundle already calls one arm, and neither
     # enters `measures` or the catalog: judged dimensions stay off the ranking surface, and are
     # carried here so that staying off it is not read as never having been measured.
-    results_by_cell = group_results_by_cell(cells, results)
     bundle.cost_unmeasured_cells, bundle.cost_unmeasured = cost_unmeasured(results_by_cell)
     by_arm: dict[str, list[ResultView]] = {}
     for (variant_key, _), members in results_by_cell.items():
@@ -1064,7 +1188,6 @@ def _assembled(
     # and before the catalog: its collections are measure collections like any other here, so the
     # catalog has to describe their names too. Laid out in the surface's one row order (the control as
     # the reference, then the arms by name), which the writer reads and the frozen surface keeps.
-    control = design.control_arm.variant_key if design.control_arm is not None else None
     names = displayed
     case_facts = storage.load_case_strata(sorted({result.test_case_id for result in results}), scope_id)
     case_strata = {case.id: case.stratum for case in case_facts}
@@ -1134,21 +1257,6 @@ def _assembled(
     bundle.launch_declarations = launch_declarations
     # After the catalog, which says each measure's better direction and axis: a family is the readings a
     # question's axes name, and a reading with no better end has no verdict to correct.
-    # How often the aspect's test was looked at, and the plan in force: a plan declared after the first look is none.
-    looks = aspect_looks(
-        runs,
-        results_by_cell,
-        control=control,
-        planned=declared_design.planned_looks if declared_design is not None else None,
-        declared_at=declared.declared_at if declared is not None else None,
-        membership=view.membership,
-        plannable=campaign.looks_rule is not None,
-        unread=bool(unresolved or archived),
-    )
-    planned_looks = (
-        looks.planned if looks is not None else declared_design.planned_looks if declared_design is not None else None
-    )
-    reread_order = bet_places(campaign.created_by, runs, results, planned_looks=planned_looks)
     # What the aspect is decided on: settled by what was declared and what it grades, before any figure is read.
     deciding = what_decides(declared, rated=holds_a_check(bundle), first_result_at=first_result_at)
     bundle.multiple_comparisons, bundle.guardrails, bundle.floor_contrasts, undecided = multiple_comparisons(
@@ -1185,6 +1293,7 @@ def _assembled(
         redrawn=redrawn_cells(results),
         first_result_at=first_result_at,
         deciding=deciding,
+        unfinished=unfinished,
     )
     pairs: list[AaPair] = []
     if again:
@@ -1325,7 +1434,7 @@ def _assembled(
         retracted_insights=retracted,
         claim_reads=claim_reads,
     )
-    return bundle, pairs, undecided
+    return _Assembled(bundle, pairs, undecided, launched, looked)
 
 
 def _checked_claim_reads(reads: Sequence[ClaimRead], results: Sequence[ResultView]) -> list[ClaimRead]:

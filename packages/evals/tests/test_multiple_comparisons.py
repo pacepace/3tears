@@ -44,6 +44,7 @@ from threetears.evals.analysis.stats import (
 )
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock
 from threetears.evals.analysis.report.model import Report
+from threetears.evals.analysis.style import AFTER_THE_RESULTS
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema import EvalResult, RubricScore
@@ -126,7 +127,7 @@ def _bundle(
     dims = _dims(len(differences))
     if primary is None:
         carried = ["accuracy"] if matched is not None else ["field_accuracy"] if accuracy is not None else []
-        primary = [*dims, *carried, "passed"] if questions else []
+        primary = [*dims, *carried, *(["passed"] if dims else [])] if questions else []
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for model, rig in ((model, rig) for model in (CONTROL, CONTRAST) for rig in rigs):
@@ -332,7 +333,8 @@ class TestVerdicts:
         (single,) = _judged(thin)
         assert single.verdict == "untested"
         assert single.untested_reason is not None and "fewer than two" in single.untested_reason
-        assert _pass_rate(thin).verdict == "untested" and thin.family_size == 0
+        assert _pass_rate(thin).verdict == "untested"
+        assert thin.family_size == 2, "each was declared, so each still counts, at a luck of 1"
 
     @pytest.mark.parametrize("cases", [30, 40])
     def test_a_constant_shift_is_separated_by_the_bounded_test_with_its_interval(self, cases: int) -> None:
@@ -407,14 +409,19 @@ class TestWhatAFamilyCovers:
 
     def test_a_question_asked_after_the_runs_builds_the_family_one_asked_before_them_builds(self) -> None:
         """Disclosed, never enforced (owner, 2026-10-21): the same question over the same runs reads the same family,
-        corrected the same way, whenever it was asked; only the late criteria say the aspect came after them. Neither
-        plans its looks: a plan declared after the results is not in force."""
+        corrected the same way, whenever it was asked; only the late criteria say the aspect came after them, and the
+        family's sentence that its 5% does not cover that choice. Neither plans its looks: a plan declared after the
+        results is not in force."""
         timely = _bundle([CLEAR, *[NOISE] * 9], primary=(), planned=None)
         late = _bundle([CLEAR, *[NOISE] * 9], primary=(), planned=None, asked_after_runs=True)
 
         family = _family(late)
         assert (family.aspect, family.family_size) == ("b", 1), "the question's pass rate (owner ruling, 2026-12-24)"
-        assert late.multiple_comparisons == timely.multiple_comparisons
+        said = f" {AFTER_THE_RESULTS}"
+        assert said in family.disclosure
+        unsaid = family.model_copy(update={"disclosure": family.disclosure.replace(said, "")})
+        assert unsaid == _family(timely)
+        assert late.multiple_comparisons.exploratory == timely.multiple_comparisons.exploratory
         assert late.question_declared and timely.question_declared
         (aspect,) = [said for said in late.reading_scope.late_criteria if said.criterion == "aspect"]
         assert late.first_result_at is not None
@@ -507,8 +514,9 @@ def _accuracy_unranged() -> HostProfile:
 def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_why() -> None:
     """Every case 0.1 better on a measure that declares no range: no test of the mean can call that (#597).
 
-    The sign-flip reading called twelve such cases improved. Now the row is not separated, joins no family (no
-    test ran to correct), and its reason names the remedy, on the bundle and in the report's verdict words.
+    The sign-flip reading called twelve such cases improved. Now the row is not separated, counts in the family at a
+    luck of 1 (it was declared, and no test ran), and its reason names the remedy, on the bundle and in the report's
+    verdict words.
     """
     from threetears.evals.analysis.report.build import build_code_only_report
 
@@ -518,7 +526,7 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     (comparison,) = [c for c in family.comparisons if c.name == "field_accuracy"]
     assert (comparison.verdict, comparison.p_raw, comparison.interval) == ("not_separated", None, None)
     assert comparison.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE and comparison.untested_reason is None
-    assert family.family_size == 0 and family.n_untested == 0
+    assert family.family_size == 1 and family.n_untested == 0
 
     ranged = _family(_bundle([], accuracy=([0.8] * 12, [0.9] * 12)))
     (on_range,) = [c for c in ranged.comparisons if c.name == "field_accuracy"]

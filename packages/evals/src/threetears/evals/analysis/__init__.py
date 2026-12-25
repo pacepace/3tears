@@ -345,6 +345,7 @@ from threetears.evals.analysis.bundle.schema import (
     TelemetryRollup,
     TokenRollup,
     VerdictOrder,
+    VersionsCounted,
     WholeSwing,
 )
 from threetears.evals.analysis.campaigns import CampaignStore, OpenAxisFamily
@@ -756,6 +757,7 @@ __all__ = [
     "UnrepeatedScore",
     "UnpairedReason",
     "VerdictOrder",
+    "VersionsCounted",
     "WholeSwing",
     "add_runs_to_campaign",
     "build_code_only_report",

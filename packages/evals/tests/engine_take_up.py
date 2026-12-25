@@ -17,9 +17,9 @@ The engine path, as a host or an agent drives it (no quick path anywhere):
 - **read**: a campaign over the runs, control ``a``, read by ``assemble_context_bundle``: a check over the same cases by
   the paired sign-flip and a grade on 0 to 1 by the bounded test (the fixed-n plug-in bet its interval is drawn by), at
   α/2 at a fixed count, the first look of a campaign that plans none (owner ruling, 2026-12-24), or, under a plan of
-  ``L`` looks declared before the first (``AspectDesign.planned_looks``), each look at α/L. A launch cancelled
-  and taken up again could have been read in between, so each such take-up is a look of its own
-  (``bundle.comparisons.aspect_looks``), and a look past the plan calls nothing.
+  ``L`` looks declared before the first (``AspectDesign.planned_looks``), each look at α/L. Nothing
+  a stopped launch feeds is called until its take-up has finished it, so a launch and its take-ups are one look
+  (``bundle.comparisons.aspect_looks``).
 
 A cell cut in flight is drawn afresh by the take-up, and a cell in flight is a long one: where one arm's wrong answers
 are its slow ones, a cut takes its wrong answers away more often than its right ones, and the arm reads better than it
@@ -567,8 +567,7 @@ async def at_a_fixed_count(tag: str, law: Law, grader: Grader, stop: Stop) -> Ou
 async def watched_over_planned_looks(tag: str, law: Law, grader: Grader, stop: Stop) -> Outcome:
     """One comparison under a plan of :data:`PLANNED` looks, declared before its first: each look launches
     :data:`LOOK_CASES` new cases on both arms, held to its end as :func:`_launched` holds it, joins the campaign and is
-    read at α/L, or at nothing once its take-ups have spent the plan; the watcher stops at the first look that
-    separates."""
+    read at α/L, whatever its take-ups were; the watcher stops at the first look that separates."""
     rng = random.Random(tag)
     engine = make_engine(tag, law, grader)
     cuts = Cuts()
@@ -589,9 +588,7 @@ async def watched_over_planned_looks(tag: str, law: Law, grader: Grader, stop: S
         if look == 1:
             await act(engine, "campaign_update", campaign_id=campaign_id, control_from_run_id=a)
         family = family_of(engine, campaign_id)
-        level = family.look_alpha
-        assert level is not None and (not level or math.isclose(level, SIGNIFICANCE_ALPHA / PLANNED)), level
-        assert level or cuts.holdings > PLANNED, "a plan is spent by take-ups alone"
+        assert family.look_alpha is not None and math.isclose(family.look_alpha, SIGNIFICANCE_ALPHA / PLANNED)
         reads.append((look * LOOK_CASES, *_grader_p(family, grader)))
         if reading_separates(family, grader):
             break

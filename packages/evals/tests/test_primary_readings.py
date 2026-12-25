@@ -445,8 +445,8 @@ class TestThePage:
         assert methods["Readings not shown"] == "1 carried by no trial: Manual review rate"
 
     def test_a_plan_of_looks_the_leads_went_past_is_stated_for_them(self) -> None:
-        """The leads' intervals hold at their own family's level, so where their plan of looks is not kept the page
-        says so for them, naming them, as it does for the decision's."""
+        """Each lead's interval is read at its own level, so where the plan of looks is not kept the page says so for
+        them, naming them, as it does for the decision's calls."""
         bundle = _bundle(_TEN, primary=[_dim(0)], planned_looks=2)
         assert bundle.reading_scope.looks is not None
         past = bundle.reading_scope.looks.model_copy(update={"taken": 3, "recorded": True, "evidence_changes": None})
@@ -454,7 +454,11 @@ class TestThePage:
         report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
 
         notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
-        (leads,) = [text for text in notes if text.startswith("95% is the level") and "extraction d9" in text]
+        (leads,) = [
+            text
+            for text in notes
+            if text.startswith("95% is the level each lead's interval") and "extraction d9" in text
+        ]
         assert "extraction d9 (judged) and Pass rate had is 3, past the plan" in leads
 
     def test_the_campaign_code_page_reads_a_lead_at_the_aspect_page_s_places(self) -> None:

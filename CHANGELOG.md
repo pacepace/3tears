@@ -23,8 +23,18 @@ packages (bumped in lock-step).
   and cost, speed or reliability where the question asks about it. Every other reading is a lead: it keeps its own
   figure and interval, is called neither better nor worse, and trips no gate.
 - Every look is paid for. Under a plan of looks each may spend an equal part of the 5%, and a look past the plan calls
-  nothing. With no plan the first look may spend half, the second a sixth, the third a twelfth. Looks are counted as
-  before: a launch that was cancelled, or that ran out of its budget, and was then taken up again is two.
+  nothing. With no plan the first look may spend half, the second a sixth, the third a twelfth. A launch that stopped for
+  any reason and was taken up again is one look, where it was two. A new launch, a re-judge, a re-measure and taking an
+  unfinished run out are looks.
+- The comparisons counted are fixed from the start. Every aspect and version the campaign has named or ever launched
+  counts from the first read, with or without results, and still counts once its run is archived or taken out. So
+  declare only what you mean to run. Under a plan of looks, an aspect or a version nobody named before the campaign's
+  first comparison could be read is called nothing and moves no other call: its numbers show, with why. Name it before
+  the first result, or put its runs and the control's in a campaign of their own; nothing has to run again.
+- A comparison is called once every run that feeds it has finished. Until then it shows its numbers and nothing is
+  claimed of it, "no worse than the margin" and a held floor or guardrail among them. A broken floor or guardrail still
+  warns. A run that stopped holds its comparisons until it is taken up again, another run of its version runs what it
+  left, or it is archived or taken out.
 - Worse is read against zero, whatever margin was declared. Staying within the margin is read beside it by the margin's
   own test, so a version can be shown worse and shown within the margin, and both are said. A drop shown worse and
   neither inside nor past its margin still gets a row in To settle, with the cases that would place it. Floors, guardrails,
@@ -32,11 +42,15 @@ packages (bumped in lock-step).
 - A comparison whose sides ran too different numbers of repeats on a case, or whose lost trials could close its gap, is
   called nothing and still counts against the others.
 - An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
+- A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
+  `stop_when="separated"`.
 - Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.
 
 **Regenerate.** Analyses stored before this build, and reports frozen before it, were called by another rule. They are
 refused by name and must be generated and frozen again (evidence bundle shape 67, campaign bundle shape 5, report input
-schema `report-input/2`).
+schema `report-input/2`). A build before this one refuses the new shapes in turn, so after a rollback what this one stored
+cannot be read. A person's recorded call made against a campaign's `v3:` fingerprint reads as made on other evidence,
+though none moved: that fingerprint covers what the readings called.
 
 ### evals: a report says what is true, and a reader can act on it
 

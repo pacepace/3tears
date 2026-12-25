@@ -4,15 +4,18 @@ These shapes call every row a campaign is decided on together (owner ruling, 202
 aspect's contrast on the pass rate: one interval, one level, one figure and one word, with whether the drop is shown
 within the margin beside it. A frozen file is evidence of the build that froze it, so nothing is tested again: every
 contrast keeps the verdict, the interval and the figure it was frozen with, and only what a row holds is read again, off
-the contrast the file holds beside it:
+the contrast the file holds beside it. So a row whose own test and its contrast had disagreed changes its word:
 
 - each aspect bundle's ``schema_version`` becomes 67, and nothing else of it moves (every field the shape gained is one
   a comparison read by the earlier rule does not state);
 - each row of a campaign's readings, and of an input's, copies its contrast on the pass, or on the one check a pass is,
   whose delta is the row's change: ``interval``, ``confidence``, ``p`` and
   ``p_holm`` in place of ``gain_*`` and ``drop_*``, and ``better`` or ``worse`` where its contrast is ``improved`` or
-  ``regressed``. A row that was neither keeps ``within_margin`` or ``unclear``; ``within_margin`` says on every row
+  ``regressed``. A row that was neither reads ``within_margin`` or ``unclear``; ``within_margin`` says on every row
   whether its nominal interval lies wholly above minus its margin;
+- each of those rows says why it reads as it does in this build's words, off the evidence beside it
+  (:func:`~threetears.evals.analysis.campaign_readings.reading_reason`), and an input's row what its campaign's says; an
+  input with no such campaign beside it says no reason;
 - a campaign's readings say how many comparisons its aspects' families held (``family_size``), and drop the level and
   the count of a plan's looks, which each aspect's family states;
 - the campaign bundle's ``schema_version`` becomes 5, and an input's ``schema`` ``report-input/2``.
@@ -46,6 +49,7 @@ from typing import Any
 from threetears.evals.analysis import AnalysisContextBundle
 from threetears.evals.analysis.bundle.schema import evidence_digest
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
+from threetears.evals.analysis.campaign_readings import AspectReading, reading_reason
 from threetears.evals.analysis.report_input import ReportInput, report_input_document_digest
 from threetears.evals.kernel.report_snapshot import report_snapshot_id
 
@@ -97,8 +101,10 @@ def _row(row: Document, contrast: Mapping[str, Any], confidence: float | None, *
     return moved
 
 
-def _campaign_readings(readings: Document, aspects: Sequence[Document]) -> Document:
-    """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass."""
+def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Sequence[Document]) -> Document:
+    """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass, with why it reads so."""
+    evidence = {aspect["aspect"]: AnalysisContextBundle.from_dict(aspect) for aspect in aspects}
+    control = next((arm["label"] for arm in arms if arm["role"] == "control"), "")
     families = {aspect["aspect"]: aspect["multiple_comparisons"]["families"] for aspect in aspects}
     rows = []
     for row in readings.get("readings") or []:
@@ -112,7 +118,9 @@ def _campaign_readings(readings: Document, aspects: Sequence[Document]) -> Docum
         if len(found) != 1:
             raise SystemExit(f"row {row['arm']!r} on {row['aspect']!r} has {len(found)} contrasts; freeze it again")
         ((family, one),) = found
-        rows.append(_row(row, one, family.get("interval_level"), with_p=True))
+        called = _row(row, one, family.get("interval_level"), with_p=True)
+        said = reading_reason(AspectReading.model_validate(called), evidence[row["aspect"]], control_label=control)
+        rows.append({**called, "reason": said.stored()})
     moved = {key: value for key, value in readings.items() if key not in ("look_alpha", "planned_looks")}
     moved["readings"] = rows
     moved["family_size"] = len(readings.get("pairs") or []) or sum(
@@ -131,11 +139,12 @@ def _campaign(data: Document) -> Document:
     """A whole campaign bundle at shape 5."""
     if data.get("schema_version") != _FROM_CAMPAIGN:
         raise SystemExit(f"a campaign bundle is at shape {data.get('schema_version')}, not {_FROM_CAMPAIGN}")
+    aspects = [_aspect(aspect) for aspect in data["aspects"]]
     moved = {
         **data,
         "schema_version": _TO_CAMPAIGN,
-        "readings": _campaign_readings(data["readings"], data["aspects"]),
-        "aspects": [_aspect(aspect) for aspect in data["aspects"]],
+        "readings": _campaign_readings(data["readings"], aspects, data["arms"]),
+        "aspects": aspects,
     }
     CampaignBundle.from_dict(moved)
     return moved
@@ -147,14 +156,27 @@ def _level(contrast: Mapping[str, Any], families: Sequence[Mapping[str, Any]]) -
     return None if said is None else float(str(said).rstrip("%")) / 100
 
 
-def _input(data: Document) -> Document:
-    """A report input at schema 2, each row read off the input's contrast on the pass."""
+def _whys(
+    rows: Sequence[Document], aspect: str, before: Sequence[Document], after: Sequence[Document]
+) -> list[str | None]:
+    """Why each of an input's rows on an aspect reads as it does: what its campaign's row says now, where the input's rows
+    say in turn what that aspect's rows said before; None where they do not."""
+    said = [(old["reason"], new["reason"]) for old, new in zip(before, after, strict=True) if old["aspect"] == aspect]
+    if [row.get("why") for row in rows] != [old for old, _ in said]:
+        return [None] * len(rows)
+    return [new for _, new in said]
+
+
+def _input(data: Document, before: Sequence[Document] = (), after: Sequence[Document] = ()) -> Document:
+    """A report input at schema 2, each row read off the input's contrast on the pass. ``before`` and ``after`` are its
+    campaign's rows as frozen and as moved, whose reasons its own rows say."""
     if data.get("schema") != _FROM_INPUT:
         raise SystemExit(f"a report input is of schema {data.get('schema')!r}, not {_FROM_INPUT!r}")
     aspects = []
     for aspect in data["aspects"]:
         rows = []
-        for row in aspect.get("readings") or []:
+        held = aspect.get("readings") or []
+        for row, why in zip(held, _whys(held, aspect["id"], before, after), strict=True):
             compared = [
                 (None, str(one.get("kind")), one)
                 for one in data["contrasts"]
@@ -165,7 +187,7 @@ def _input(data: Document) -> Document:
                 raise SystemExit(f"row {row['arm']!r} on {aspect['id']!r} has {len(found)} contrasts; freeze it again")
             contrast = found[0][1] if found else {"verdict": "untested"}
             level = _level(contrast, data.get("contrast_families") or [])
-            rows.append(_row(row, contrast, level, with_p=False))
+            rows.append({**_row(row, contrast, level, with_p=False), **({"why": why} if "why" in row else {})})
         aspects.append({**aspect, "readings": rows} if "readings" in aspect else aspect)
     moved = {**data, "schema": _TO_INPUT, "aspects": aspects}
     ReportInput.model_validate(moved)
@@ -174,13 +196,15 @@ def _input(data: Document) -> Document:
 
 def _snapshot(snapshot: Document) -> tuple[Document, dict[str, str]]:
     """A report snapshot with its input and its bundle moved, and each id and digest of it that moved with them."""
-    moved = {**snapshot, "report_input": _input(snapshot["report_input"])}
-    moved["report_input_digest"] = report_input_document_digest(moved["report_input"])
-    moved["id"] = report_snapshot_id(snapshot["campaign_id"], moved["report_input_digest"])
-    bundle = snapshot.get("bundle")
+    moved = dict(snapshot)
+    bundle, rows = snapshot.get("bundle"), []
     if bundle is not None and bundle.get("schema_version") == _FROM_CAMPAIGN:
         moved["bundle"] = _campaign(bundle)
         moved["bundle_fingerprint"] = CampaignBundle.from_dict(moved["bundle"]).fingerprint()
+        rows = [held["readings"].get("readings") or [] for held in (bundle, moved["bundle"])]
+    moved["report_input"] = _input(snapshot["report_input"], *rows)
+    moved["report_input_digest"] = report_input_document_digest(moved["report_input"])
+    moved["id"] = report_snapshot_id(snapshot["campaign_id"], moved["report_input_digest"])
     kept = ("id", "report_input_digest", "bundle_fingerprint")
     return moved, {str(snapshot[key]): str(moved[key]) for key in kept if snapshot.get(key) != moved.get(key)}
 
@@ -198,7 +222,7 @@ def _analysis(stored: Document) -> Document:
     frame = {
         **held,
         "schema_version": _TO_CAMPAIGN,
-        "readings": _campaign_readings(held["readings"], [aspect["bundle"] for aspect in aspects]),
+        "readings": _campaign_readings(held["readings"], [aspect["bundle"] for aspect in aspects], held["arms"]),
         "aspects": [{**entry, "fingerprint": fingerprints[entry["aspect"]]} for entry in held["aspects"]],
     }
     whole = CampaignBundle.from_frame(frame, [AnalysisContextBundle.from_dict(aspect["bundle"]) for aspect in aspects])

@@ -1347,6 +1347,7 @@
 "threetears.evals.analysis.VerdictKind": "provisional",
 "threetears.evals.analysis.VerdictOrder": "provisional",
 "threetears.evals.analysis.VerdictReason": "provisional",
+"threetears.evals.analysis.VersionsCounted": "provisional",
 "threetears.evals.analysis.WholeSwing": "provisional",
 "threetears.evals.gen.default_system_prompt": "provisional",
 "threetears.evals.gen.EVAL_BOUNDARY_GEN_TEMPLATE_DEFAULT": "stable",

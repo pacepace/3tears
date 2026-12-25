@@ -1001,6 +1001,12 @@ class EvidenceManifest(EvalDocumentModel):
         description="Digest of each closed claim read a claim criterion's judge check stands on; None (left out) "
         "where none does.",
     )
+    versions: str | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Digest of how many versions the campaign counts here and which came late; None (left out) where "
+        "the results say it all.",
+    )
 
 
 def manifest_fingerprint(manifest: Mapping[str, Any]) -> str:

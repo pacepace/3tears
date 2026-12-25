@@ -9,7 +9,8 @@ guardrail, a rule to stop) read on it would be wrong more often than it says. Ea
   wherever it sits. One that starts to is red until someone says here what it does with it.
 - **No module a claim about size is computed in reaches either**, through any run of imports. The bundle's schema and the
   words of the style guide name what is stored and are not followed: a type is not a decision.
-- **In the one module that holds both**, the functions that touch either are named, and no guardrail's is among them.
+- **In each module that holds both and reads a claim about size beside them**, the functions that touch either are named,
+  and none that reads a margin, a floor or a guardrail is among them.
 """
 
 from __future__ import annotations
@@ -73,6 +74,8 @@ _KEEP_THEIR_OWN_TEST = (
     "analysis/bundle/design.py",
     "analysis/bundle/cell_reads.py",
     "analysis/bundle/trials.py",
+    # which versions count, and which came late
+    "analysis/bundle/counted.py",
     "analysis/cells.py",
     "schema/hashing.py",
     # which measures a question's family holds (family_measure)
@@ -164,19 +167,26 @@ def test_no_claim_about_how_big_a_gap_is_reaches_luck_through_any_import() -> No
     assert "threetears.evals.schema.models" in reached_from, "no import is followed, so this checks nothing"
 
 
-#: The functions of the module that holds both, by which of them name luck or the rule.
+#: The functions that name luck or the rule, in each module that holds both and reads a claim about size beside them.
 _TOUCH_EITHER = {
-    "_called",
-    "_in_every_reading",
-    "_read_alone",
-    "_tilted_p",
-    "_why_uncalled",
-    "called_together",
+    "bundle/comparisons.py": {
+        "_called",
+        "_in_every_reading",
+        "_read_alone",
+        "_tilted_p",
+        "_why_uncalled",
+        "called_together",
+    },
+    "campaign_readings.py": {"_Pair.alone", "_Pair.interval", "_open_on_unread", "_pair_readings"},
 }
 
+#: The functions there that read a claim about size, by their names.
+_READS_A_SIZE = re.compile("guardrail|margin|within|floor|drop")
 
-def test_in_the_module_that_holds_both_no_guardrail_or_margin_is_read_on_luck() -> None:
-    source = (_SRC / "threetears/evals/analysis/bundle/comparisons.py").read_text(encoding="utf-8")
+
+@pytest.mark.parametrize("module", _TOUCH_EITHER)
+def test_where_a_module_holds_both_no_guardrail_floor_or_margin_is_read_on_luck(module: str) -> None:
+    source = (_SRC / "threetears/evals/analysis" / module).read_text(encoding="utf-8")
     tree = ast.parse(source)
     taken = {
         name.asname or name.name
@@ -184,15 +194,21 @@ def test_in_the_module_that_holds_both_no_guardrail_or_margin_is_read_on_luck() 
         if isinstance(node, ast.ImportFrom) and node.module in (_LUCK, _SHOWN)
         for name in node.names
     }
-    functions = [node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef)]
+    functions = {
+        f"{owner.name}.{node.name}" if isinstance(owner, ast.ClassDef) else node.name: node
+        for owner in ast.walk(tree)
+        if isinstance(owner, ast.Module | ast.ClassDef)
+        for node in owner.body
+        if isinstance(node, ast.FunctionDef)
+    }
     touching = {
-        function.name
-        for function in functions
+        name
+        for name, function in functions.items()
         if any(isinstance(node, ast.Name) and node.id in taken for part in function.body for node in ast.walk(part))
     }
-    assert touching == _TOUCH_EITHER
-    guardrails = {function.name for function in functions if "guardrail" in function.name}
-    assert guardrails and not guardrails & touching
+    assert touching == _TOUCH_EITHER[module]
+    sizes = {name for name in functions if _READS_A_SIZE.search(name)}
+    assert sizes and not sizes & touching
 
 
 @pytest.mark.parametrize(

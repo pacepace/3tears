@@ -45,6 +45,7 @@ from threetears.evals.analysis import (
 )
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
 from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
@@ -257,7 +258,8 @@ def _bundle(
     amend_run: Callable[[EvalRun], EvalRun] = lambda run: run,
     amend_result: Callable[[EvalResult], EvalResult] = lambda result: result,
     label: str = _ASPECT,
-    ranged: bool = False,
+    decided_on: Sequence[str] | None = None,
+    beside: tuple[list[EvalRun], dict[str, list[EvalResult]]] | None = None,
 ) -> tuple[AnalysisContextBundle, EvalCampaign, dict[str, dict[str, float]]]:
     """A two-arm campaign asked a question, its runs launched as ``launches`` says: each a launch group (None: each
     arm launched alone, the candidate five minutes after the control), when it started in minutes, the cases it ran,
@@ -270,8 +272,9 @@ def _bundle(
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
     family holds it beside the checks. Where the arms pass a check, the design declares every reading they carry primary,
     so each is in the family (owner ruling, 2026-12-24: undeclared, the pass rate decides alone). ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
-    fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``ranged`` leaves accuracy its
-    declared range, so every reading is on the bounded test. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
+    fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``decided_on`` is
+    what its design declares primary, in place of every reading it carries. ``beside`` takes the runs and results stored
+    here too, for a campaign that asks several aspects. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
     rng = random.Random(seed)
     # Each other draw on a stream of its own, so the accuracy a seed was chosen for is drawn as it always was.
     passes, spend, calls = (random.Random(f"{seed}:{stream}") for stream in ("passes", "spend", "calls"))
@@ -288,7 +291,7 @@ def _bundle(
                 continue
             began = _at(start + (0 if group is not None else side * 5))
             run = make_eval_run(
-                id=f"run-{index}-{model}",
+                id=f"run-{index}-{model}" if label == _ASPECT else f"{label}-{index}-{model}",
                 status="completed",
                 candidate_model=model,
                 launch_group_id=group,
@@ -381,7 +384,7 @@ def _bundle(
                 )
             results[run.id] = members
     carried = ["field_accuracy", *(["fields_stripped"] if stripped else []), "ok", *(["filed"] if second_check else [])]
-    primary = [] if pass_rates is None else [*carried, "passed"]
+    primary = list(decided_on) if decided_on is not None else [] if pass_rates is None else [*carried, "passed"]
     campaign = make_aspect_campaign(
         label=label,
         run_ids=[run.id for run in runs],
@@ -393,6 +396,7 @@ def _bundle(
             role="control",
             variant_key=fixture_variant_key(_CONTROL),
             identity_version=IDENTITY_VERSION,
+            named_at=_stamp(declared),
         ),
         margin=margin,
         floors=floors,
@@ -407,11 +411,12 @@ def _bundle(
     held = campaign.aspects[0].model_copy(update={"membership": changes if record is None else list(record)})
     campaign = campaign.model_copy(update={"id": "looks-campaign", "aspects": [held]})
     profile = _unranged_accuracy() if guardrail_margin is None else _with_guardrail(guardrail_margin)
-    if ranged:
-        profile = toyhost_profile()
     runs = [amend_run(run) for run in runs]
     results = {run_id: [amend_result(result) for result in members] for run_id, members in results.items()}
     bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile)
+    if beside is not None:
+        beside[0].extend(runs)
+        beside[1].update(results)
     return bundle, campaign, written
 
 
@@ -687,16 +692,14 @@ def _half_after_the_take_up(result: EvalResult) -> EvalResult:
     return result.model_copy(update={"scored_at": _stamp(120 + case)}) if case >= 10 else result
 
 
-def test_a_run_taken_up_again_after_it_was_stopped_is_a_look_and_one_after_its_process_died_is_none() -> None:
-    """#1218: what a stopped run had was there to read before the rest came, so both arms' take-up is one more look. A
-    run whose process died was ended by nobody: finishing it is the launch it was, and an honest single reading takes
-    no caveat for a restart."""
-    stopped, _, _ = _bundle(
-        [("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up
-    )
-    assert _counted(stopped) == Looks(planned=None, taken=2)
-    lost, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=True), amend_result=_half_after_the_take_up)
-    assert lost.reading_scope.looks is None
+@pytest.mark.parametrize("ordered", [True, False], ids=["dated", "at a time that cannot be ordered"])
+@pytest.mark.parametrize("lost", [False, True], ids=["stopped", "its process died"])
+def test_a_run_taken_up_again_is_the_launch_it_was(lost: bool, ordered: bool) -> None:
+    """#1218: nothing a run feeds is called while it has trials to come, so what it had when it stopped was never
+    called, and finishing it is no further look, whoever stopped it."""
+    amend = _taken_up(lost=lost) if ordered else _unordered_take_up
+    bundle, _, _ = _bundle([("g1", 0, range(20))], amend_run=amend, amend_result=_half_after_the_take_up)
+    assert bundle.reading_scope.looks is None
 
 
 @pytest.mark.parametrize(("reread", "looks"), [(["field_accuracy"], Looks(planned=None, taken=2)), ([], None)])
@@ -749,7 +752,6 @@ def _unordered_take_up(run: EvalRun) -> EvalRun:
         {"amend_result": _unordered_score},
         {"rescores": 1, "amend_result": _unordered_rejudge},
         {"amend_run": _unordered_remeasure},
-        {"amend_run": _unordered_take_up},
         {"left": [MembershipChange(run_id="gone", change="left", at=_UNORDERED, first_result_at=_stamp(-60))]},
         {
             "left": [
@@ -758,7 +760,7 @@ def _unordered_take_up(run: EvalRun) -> EvalRun:
             ]
         },
     ],
-    ids=["scored", "rejudged", "remeasured", "taken-up", "left", "rejoined"],
+    ids=["scored", "rejudged", "remeasured", "left", "rejoined"],
 )
 def test_a_time_that_cannot_be_ordered_makes_the_count_a_lower_bound(stored: dict[str, Any]) -> None:
     """#1218: a look whose time cannot be ordered may be missing from the count, which then says so."""
@@ -1415,7 +1417,7 @@ def test_a_page_prints_a_plan_s_level_only_where_keeping_it_is_shown_and_otherwi
     assert head == "Interval", "not kept: the head prints no level"
     assert not [row for row in rows if "adjusted for" in row["interval"]], "nor does any cell"
     assert _conditions(lines) == [
-        f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together "
+        f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together "
         "over the 2 looks the design plans; it holds where each look's cases were fixed before its results, and is "
         "not shown where a look's cases were sized from an earlier reading, which is not shown to keep it for Field "
         "accuracy."
@@ -1428,7 +1430,7 @@ def test_looks_past_a_plan_or_short_counted_say_what_the_count_is_and_name_every
     name every reading of the family, whatever its test."""
     twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], planned=2, **_GAIN_TWICE)  # type: ignore[arg-type]
     (family,) = twice.multiple_comparisons.families
-    level = f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together"
+    level = f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together"
     head, lines, _ = _page_lines(_with_looks(twice, taken=3))
     assert head == "Interval"
     assert _conditions(lines) == [
@@ -1469,7 +1471,7 @@ def test_a_page_of_families_kept_and_not_prints_each_kept_family_s_level_in_its_
     assert "adjusted for" not in cells["Field accuracy"] and "%" not in cells["Field accuracy"]
     assert cells["Ok check"].endswith(" at 95% (adjusted for 2 comparisons)")
     assert _conditions(lines) == [
-        "95% is the level the intervals are read to hold together over the 2 looks the design plans; it holds where "
+        "95% is the level the calls of better and worse are held to together over the 2 looks the design plans; it holds where "
         "each look's cases were fixed before its results, and is not shown where a look's cases were sized from an "
         "earlier reading, which is not shown to keep it for Field accuracy."
     ]
@@ -1624,7 +1626,7 @@ def test_a_family_read_again_with_no_plan_prints_its_level_while_the_looks_it_pa
     assert head == "Interval"
     assert not [row for row in rows if "adjusted for" in row["interval"]]
     assert [line for line in lines if "is the level" in line] == [
-        f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together over "
+        f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together over "
         "every look taken; not every look behind Field accuracy and Ok check was counted, so more may have been taken "
         "than were paid for, and it is not shown."
     ]
@@ -1772,20 +1774,23 @@ _PAGES = Path(__file__).parent / "fixtures" / "looks_pages"
 def _pinned_page(planned: int | None) -> str:
     """What a campaign of two aspects prints of its levels: the scorecard, each aspect's contrasts and what is said
     under them, and the Methods paragraph. Under a plan of two looks both aspects are read twice, and the plan is shown
-    kept on the one whose accuracy the bounded test reads and not on the one where the t test does. With no plan one is
-    read once and the other twice. Each aspect is measured and called as a campaign of its own, three rows at a time."""
+    kept on the one decided on its pass rate and not on the one the t test decides too, by its accuracy. With no plan one
+    is read once and the other twice, each paying for the looks it had. Every row is called with the other aspect's."""
     twice = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
     kept, unkept = ("kept", "not shown kept") if planned else ("read once", "read twice")
-    first, campaign, _ = _bundle(
+    stored: tuple[list[EvalRun], dict[str, list[EvalResult]]] = ([], {})
+    _, campaign, _ = _bundle(
         twice if planned else [("g1", 0, range(40))],
         planned=planned,
         label=kept,
-        ranged=True,
+        decided_on=["passed"],
+        beside=stored,
         **_GAIN_TWICE,  # type: ignore[arg-type]
     )
-    second, other, _ = _bundle(twice, planned=planned, label=unkept, **_GAIN_TWICE)  # type: ignore[arg-type]
+    _, other, _ = _bundle(twice, planned=planned, label=unkept, beside=stored, **_GAIN_TWICE)  # type: ignore[arg-type]
     campaign = campaign.model_copy(update={"aspects": [*campaign.aspects, *other.aspects]})
-    bundles = {kept: first, unkept: second}
+    assembled = assemble_aspects(campaign, storage=ToyhostStorage(*stored), profile=_unranged_accuracy())
+    bundles = {bundle.aspect: bundle for bundle in assembled}
     read = campaign_readings(campaign, bundles, arms=[*campaign.arms, _candidate_arm()])
     reports = {
         label: build_code_only_report(bundle, assembled_at=_stamp(0), arm_labels=read.arm_labels())
@@ -1814,16 +1819,22 @@ def test_the_page_of_a_campaign_looked_at_twice_is_the_one_pinned(name: str, pla
 
 
 def test_a_campaign_s_scorecard_states_its_plan_s_error_rate_only_where_keeping_it_is_shown() -> None:
-    """The scorecard's pass rates are called by the count of luck. Two looks within a plan of two are shown kept, and
-    the Methods paragraph states the error rate; within a plan of four no planner-sized row measured it, so the rate is
-    not stated and one line states the level with its condition, naming the aspect's pass rate."""
-    for planned, kept in ((2, True), (4, False)):
+    """Pass rates are called by the count of luck. Two looks within a plan of two are shown kept on it, and the Methods
+    paragraph states the error rate. Within a plan of four no planner-sized row measured it, and a campaign decided on
+    accuracy too is read by the t test, which is not shown to keep either: the rate is not stated, and one line states
+    the level with its condition, naming each reading behind that."""
+    for planned, decided_on, unshown in (
+        (2, ["passed"], None),
+        (4, ["passed"], "the pass rate on b"),
+        (2, None, "Field accuracy on b"),
+    ):
         bundle, campaign, _ = _bundle(
             [("g1", 0, range(20)), ("g2", 120, range(20, 40))],
             planned=planned,
             shift=0.08,
             seed="gain-0",
             pass_rates=(0.6, 0.85),
+            decided_on=decided_on,
         )
         arms = [*campaign.arms, _candidate_arm()]
         read = campaign_readings(campaign, {_ASPECT: bundle}, arms=arms)
@@ -1834,13 +1845,13 @@ def test_a_campaign_s_scorecard_states_its_plan_s_error_rate_only_where_keeping_
             for block in page.blocks
             if isinstance(block, DisclosureBlock) and block.section == "methods" and "is read at" in block.text
         ]
-        assert ("wrongly shown better or worse is at most 5%" in methods) is kept, planned
-        if not kept:
-            size = read.family_size
+        assert ("wrongly shown better or worse is at most 5%" in methods) is (unshown is None), planned
+        if unshown is not None:
+            level = "95%" if read.family_size == 1 else f"95% (adjusted for {read.family_size} comparisons)"
             assert (
-                f"95% (adjusted for {size} comparisons) is the level the intervals are read to hold together over the 4 looks the design plans; it holds "
-                "where each look's cases were fixed before its results, and is not shown where a look's cases were "
-                "sized from an earlier reading, which is not shown to keep it for the pass rate on b."
+                f"{level} is the level the calls of better and worse are held to together over the {planned} looks the "
+                "design plans; it holds where each look's cases were fixed before its results, and is not shown where "
+                f"a look's cases were sized from an earlier reading, which is not shown to keep it for {unshown}."
             ) in methods
 
 
@@ -1883,9 +1894,9 @@ def test_a_change_of_several_candidates_states_the_chance_of_any_wrong_call_unti
     past = _read_past(shape, 2)
     methods = campaign_report_markdown(past)
     assert (
-        f"{joint} is the level the intervals are read to hold together over the 2 looks the design plans; the most "
-        "looks any contrast behind the pass rate on billing, the pass rate on tone and the pass rate on refunds had is "
-        "3, past the plan, so it is not shown."
+        f"{joint} is the level the calls of better and worse are held to together over the 2 looks the design plans; the most "
+        "looks any contrast behind the pass rate on billing, Reply cites policy check on tone, Reply total check on tone, "
+        "the pass rate on tone and the pass rate on refunds had is 3, past the plan, so it is not shown."
     ) in methods
     assert chance not in methods
     assert _glyph_key(past).endswith("with its interval; right is better.")
@@ -1900,7 +1911,7 @@ def test_a_choice_past_its_plan_states_its_pairs_level_with_its_condition() -> N
     said = campaign_report_markdown(_read_past(shape, 2))
     assert held not in said.splitlines()
     assert (
-        "95% (adjusted for 3 comparisons) is the level the intervals are read to hold together over the 2 looks the "
+        "95% (adjusted for 3 comparisons) is the level the calls of better and worse are held to together over the 2 looks the "
         "design plans; the most looks any contrast behind the pass rate on answers had is 3, past the plan, so it is "
         "not shown."
     ) in said.splitlines()

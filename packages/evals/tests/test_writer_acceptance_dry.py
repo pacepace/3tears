@@ -732,7 +732,7 @@ def test_a_batched_dry_run_launches_its_batches_and_its_readout_says_where_it_st
     # line counts the cases read, and no line restates either.
     launch = (
         "The arms ran every held-out case, 3 at a time in the bet's order, so the gated readings and guardrails were "
-        "read once, on every case."
+        "read on every case. The campaign planned 3 looks, one a batch, so each look may spend 1/3 of the 5%."
     )
     assert printed.count(launch) == 1
     assert printed.count("3 at a time") == 1

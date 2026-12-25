@@ -27,6 +27,7 @@ __all__ = [
     "LUCK_TAGS",
     "LUCK_UNKNOWN",
     "LUCK_WITHHELD",
+    "LUCK_WITHHELD_BY",
     "NO_CLEAR_DIFFERENCE",
     "NO_LUCK",
     "SO_HEADER",
@@ -96,6 +97,14 @@ LUCK_UNKNOWN: Final = "not measured"
 #: The same where they were paired and the figure is withheld, since identical arms run unequal numbers of times look
 #: different too often: said in full, because it is the run's design and the reader can mend it.
 LUCK_WITHHELD: Final = "not measured: the two ran different numbers of repeats"
+
+#: The same by why it is withheld (``Contrast.luck_withheld``): a comparison with a run still to finish, and one that came
+#: too late to be read, are called nothing, so no word is chosen by their luck.
+LUCK_WITHHELD_BY: Final[dict[str, str]] = {
+    "repeats": LUCK_WITHHELD,
+    "unfinished": "not given: a run has not finished",
+    "late": "not given: named after the first result",
+}
 
 #: The same where the trials nothing read on the measure could turn the change round: with no way shown, how often luck
 #: alone would give it is no question to answer.

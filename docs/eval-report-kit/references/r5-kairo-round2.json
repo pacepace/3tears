@@ -77,7 +77,7 @@
       299
      ],
      "confirmatory": true,
-     "why": "qwen3.8-flash's drop is shown to stay within 15 points (it is at most 10.8)",
+     "why": null,
      "precision": {
       "half_width": 3.705,
       "own_half_width": {
@@ -112,7 +112,7 @@
       299
      ],
      "confirmatory": true,
-     "why": "1017's drop is shown to stay within 15 points (it is at most 5.8)",
+     "why": null,
      "precision": {
       "half_width": 3.475,
       "own_half_width": {

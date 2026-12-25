@@ -63,6 +63,7 @@ def two_arm_bundle(
     host_measures: tuple[Sequence[dict[str, float]], Sequence[dict[str, float]]] | None = None,
     profile: HostProfile | None = None,
     primary: Sequence[str] = (),
+    running: bool = False,
 ) -> AnalysisContextBundle:
     """The control and one contrast over the same cases, each scored on every dimension in ``dimensions``.
 
@@ -86,6 +87,8 @@ def two_arm_bundle(
     :param primary: The readings the design declares decide the question; with none, its pass rate alone does and every
         other reading is a lead (owner ruling, 2026-12-24).
     :ptype primary: Sequence[str]
+    :param running: Whether the contrast's run has trials to come.
+    :ptype running: bool
     :return: The assembled bundle.
     :rtype: AnalysisContextBundle
     """
@@ -94,7 +97,9 @@ def two_arm_bundle(
     results: dict[str, list[EvalResult]] = {}
     for side, model in enumerate((CONTROL, CONTRAST)):
         run = make_eval_run(
-            status="completed", candidate_model=model, rubric_scales={name: scale for name, _, _ in dimensions}
+            status="running" if running and side else "completed",
+            candidate_model=model,
+            rubric_scales={name: scale for name, _, _ in dimensions},
         )
         runs.append(run)
         results[run.id] = [

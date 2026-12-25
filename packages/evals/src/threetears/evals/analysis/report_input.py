@@ -1050,11 +1050,13 @@ class Contrast(_Part):
         "it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None "
         "where luck is, where every case moved alike, and under five paired cases.",
     )
-    luck_withheld: Literal["repeats"] | None = Field(
+    luck_withheld: Literal["repeats", "unfinished", "late"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
-        "different numbers of repeats of a case, which would make identical arms look different too often.",
+        "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
+        "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
+        "under a plan of looks. Nothing is claimed of either of the last two.",
     )
     unknown_passes: UnknownTrials | None = Field(
         default=None,

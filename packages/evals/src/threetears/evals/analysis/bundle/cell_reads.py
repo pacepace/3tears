@@ -298,6 +298,24 @@ def failed_by_case(
     return unread_by_case(failed, judged_rows, applying, projected, catalog) if failed else {}
 
 
+def lost_by_reading(
+    members: Iterable[ResultView], applying: Mapping[str, frozenset[CaseReading]]
+) -> Counter[CaseReading]:
+    """How many of a cell's trials the setup lost, by each reading their case was read on elsewhere: in no case's value, so
+    a call on a yes/no reading is made only where it stands whichever way they had gone.
+
+    :param members: The cell's results.
+    :param applying: What each case was read on, over every arm.
+    :return: The trials lost, by reading.
+    """
+    return Counter(
+        reading
+        for result in members
+        if classify_result(result) is ResultOutcome.INFRA_EXCLUDE
+        for reading in applying.get(result.test_case_id, frozenset())
+    )
+
+
 def judged_measures(
     records: list[ScoreRecord],
     results_by_cell: dict[CellKey, list[ResultView]],

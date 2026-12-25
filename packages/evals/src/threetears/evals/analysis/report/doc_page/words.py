@@ -220,7 +220,9 @@ OVER_COST: Final = "Cost"
 RANGE_LIKELY: Final = "likely {range}"
 RANGE_TITLE: Final = "Change {change}, likely {range}"
 NO_RANGE: Final[dict[str, str]] = {
-    "withheld": "no range: uneven repeats",
+    "repeats": "no range: uneven repeats",
+    "unfinished": "no range: a run has not finished",
+    "late": "no range: named after the first result",
     "unpaired": "no range: cases not paired",
     "few": "no range: under 5 cases",
     "unheld": "no range held",
@@ -296,7 +298,11 @@ ANY_COLOUR: Final = "coloured"
 SCALE_SAID: Final = "{version} run twice differed by {amounts}{on}."
 SCALE_ON: Final = " on {measure}"
 ONE_VERSION: Final = "One version"
-LUCK_WITHHELD_ON: Final = "Luck is not measured on {places}: the two ran different numbers of repeats."
+LUCK_WITHHELD_ON: Final[dict[str, str]] = {
+    "repeats": "Luck is not measured on {places}: the two ran different numbers of repeats.",
+    "unfinished": "Nothing is claimed on {places} yet: a run has not finished.",
+    "late": "Nothing is claimed on {places}: it was named after the campaign's first result.",
+}
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
 #: Under the table of a campaign with no control, where nothing corrects for how many versions a best is picked from.

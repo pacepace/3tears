@@ -19,18 +19,28 @@ Every other reading is a lead: its gap, its own luck and its own range are shown
 
 from __future__ import annotations
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.aspects import AspectDeclaration
-from threetears.evals.analysis.bundle.schema import ComparisonReading, late_criteria, question_axes
+from threetears.evals.analysis.bundle.schema import (
+    ComparisonReading,
+    CriterionKind,
+    LateCriterion,
+    late_criteria,
+    question_axes,
+)
 from threetears.evals.kernel.declaration import JUDGED_MERIT_AXIS, PASS_RATE_READING, family_measure
 from threetears.evals.kernel.metrics import MeritAxis, MetricDescriptor, goal_check_of
 
-__all__ = ["Deciding", "what_decides"]
+__all__ = ["Deciding", "chosen_after_results", "what_decides"]
 
 #: How a sentence names each axis a question may add to its pass rate.
 _AXIS_WORDS: dict[MeritAxis, str] = {"cost": "cost", "latency": "speed", "reliability": "reliability"}
+
+#: What settles which comparisons are read, beside a primary reading: one of those set late is corrected for every reading
+#: it could have been picked from, and one of these for nothing.
+_CHOOSES_WHAT_IS_READ: frozenset[CriterionKind] = frozenset({"aspect", "control", "pass_rule"})
 
 
 class Deciding(NamedTuple):
@@ -41,12 +51,14 @@ class Deciding(NamedTuple):
     :ivar asked: Whether a question asks the aspect.
     :ivar primaries: The primary readings its design declares, in declared order.
     :ivar axes: The axes whose readings decide beside the pass rate, where the pass rate does.
+    :ivar after_results: Whether what it reads was chosen after its results (:func:`chosen_after_results`).
     """
 
     by: Literal["declared", "late", "pass_rate", "asked", "nothing"]
     asked: bool
     primaries: tuple[str, ...] = ()
     axes: tuple[MeritAxis, ...] = ()
+    after_results: bool = False
 
     def primary(self, reading: tuple[ComparisonReading, str], *, whole_pass: bool) -> set[str]:
         """The declared primary readings ``reading`` is, as the design names them, empty where it is none: the overall pass
@@ -84,10 +96,20 @@ class Deciding(NamedTuple):
             bool(self.axes) and kind == "measure" and name in catalog and family_measure(name, catalog[name], self.axes)
         )
 
+    @property
+    def foreseen(self) -> int:
+        """How many readings its declaration says decide it, where it holds no comparison to count them by: each declared
+        primary, or the pass rate and one on each axis asked about beside it; one where it says nothing."""
+        return max(1, len(self.primaries) if self.by in ("declared", "late") else 1 + len(self.axes))
+
+    def uncarried(self, carried: Collection[str]) -> list[str]:
+        """The declared primary readings no contrast carried, where they alone decide it."""
+        return [name for name in self.primaries if name not in carried] if self.by == "declared" else []
+
     def missing(self, carried: Collection[str]) -> str:
         """Which declared primary readings no contrast carried (``carried`` names those some did), as the disclosure of a
         family of them closes; empty where every one was, and where every reading decides."""
-        absent = [name for name in self.primaries if name not in carried] if self.by == "declared" else []
+        absent = self.uncarried(carried)
         if not absent:
             return ""
         one = len(absent) == 1
@@ -132,6 +154,17 @@ def _listed(words: Sequence[str]) -> str:
     return words[0] if len(words) == 1 else f"{', '.join(words[:-1])} and {words[-1]}"
 
 
+def chosen_after_results(late: Iterable[LateCriterion]) -> bool:
+    """Whether ``late`` holds a choice of which comparisons to read that nothing corrects for: the question, its control or
+    what a pass is made of, set once the results could be seen. The rate of false calls a campaign states does not
+    cover it.
+
+    :param late: The criteria set after the first result (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`).
+    :return: Whether one of them is such a choice.
+    """
+    return any(one.criterion in _CHOOSES_WHAT_IS_READ for one in late)
+
+
 def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_result_at: str | None) -> Deciding:
     """What an aspect of a campaign is decided on (the module's rules). A quick comparison is decided on its first
     grader and is not read here.
@@ -144,11 +177,14 @@ def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_resul
     :raises ValueError: ``first_result_at`` is not an ISO-8601 time with an offset.
     """
     axes = question_axes(declared)
+    late = late_criteria(declared, first_result_at)
+    after = chosen_after_results(late)
     if axes is None or declared is None:
-        return Deciding("pass_rate" if rated else "nothing", asked=False)
+        return Deciding("pass_rate" if rated else "nothing", asked=False, after_results=after)
     if primaries := tuple(declared.design.primary_readings):
-        late = any(one.criterion == "primary_reading" for one in late_criteria(declared, first_result_at))
-        return Deciding("late" if late else "declared", asked=True, primaries=primaries)
+        picked_late = any(one.criterion == "primary_reading" for one in late)
+        return Deciding("late" if picked_late else "declared", asked=True, primaries=primaries, after_results=after)
     if not rated:
-        return Deciding("asked", asked=True)
-    return Deciding("pass_rate", asked=True, axes=tuple(axis for axis in axes if axis != JUDGED_MERIT_AXIS))
+        return Deciding("asked", asked=True, after_results=after)
+    beside = tuple(axis for axis in axes if axis != JUDGED_MERIT_AXIS)
+    return Deciding("pass_rate", asked=True, axes=beside, after_results=after)

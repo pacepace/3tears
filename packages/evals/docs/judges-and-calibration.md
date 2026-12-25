@@ -1104,15 +1104,17 @@ each batch a run of every arm in one campaign. After each batch the pass judges 
 answers it already has, and reads the bet's prefix. The arms stop launching once every candidate's preference has
 separated, or at N. A host picks the batch from its concurrent-cell count and its admitted-runs limit: a batch of the
 cells a run holds in flight is one full wave. At k = N the side-by-side reading is the one-batch reading, number for
-number, and so are the gated readings. A batch run that stored no page judged nothing, yet it sits in its arm's test
+number. The gated readings then show the same changes too, called at a smaller share of the 5%: the campaign shows them
+after each batch, so its design plans one look for each batch it may launch (`planned_looks`), and each look may spend
+an even share. Launched all at once (`never`), it plans one look and spends the whole 5%. A batch run that stored no page judged nothing, yet it sits in its arm's test
 setup: a judge dimension none of its results exercised reads at the level its arm's runs read. Its unwritten reports
 count as failures in Report finished, the judged readings find no score of it, its pairs read side by side (a missing
 page losing its pair, or tying it), and the run says so once.
 
 | At the stop | What the run does |
 |---|---|
-| Separated, either way | Stops launching. The gated readings and guardrails are fixed-n tests, read once, on the cases launched; the page says how many. |
-| Separated improved, a guardrail not shown held | Goes on to N, and says the gated readings and guardrails had a second look. The writer template declares no guardrail, so only a scope whose template a host gave one reaches this row. |
+| Separated, either way | Stops launching. The gated readings and guardrails are read on the cases launched; the page says how many, and what share of the 5% each look may spend. |
+| Separated improved, a guardrail not shown held | Goes on to N, and says so. The batches it goes on to are among the looks the campaign planned. The writer template declares no guardrail, so only a scope whose template a host gave one reaches this row. |
 | Cannot tell apart | Launches the next batch, or ends at N. |
 
 The money is in the arms: a landslide over 25 cases stops near case 7 or 8 and saves the rest of the writing.

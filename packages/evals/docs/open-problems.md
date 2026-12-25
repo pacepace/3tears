@@ -156,17 +156,22 @@ differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
 
-### A count of looks misses two kinds of look (accepted limit)
+### Two choices a count of looks does not pay for
 
-A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and
+nothing is called better or worse until each has finished, so reading them part-way decides nothing. Two choices still
+cost more than is counted:
 
-- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
-  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+- **Versions or aspects added one at a time, with no plan of looks.** Each joins the comparisons the campaign is decided
+  on, but those called before it came were called among fewer. Nine added so, and the campaign read after each, call
+  something in 4.2% of campaigns whose versions behave alike at twenty cases run six times, and in 5.2% at sixty cases,
+  where 5% is stated. Under a plan, one nobody named before the first result is called nothing.
 - **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
   control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
   5% was stated.
 
-Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
+Name every version and aspect and decide the number of cases before the first run, with the looks declared
+(`planned_looks`), and neither arises.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

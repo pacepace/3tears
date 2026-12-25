@@ -74,7 +74,7 @@ A sixth, `01a170ae` ("Kairo persona model, round 2"), was exported and minted, t
   `PYTHONPATH=<worktree>/packages/evals/src:/opt/venv /opt/venv/.venv/bin/python -m threetears.evals.harness mint --documents $X/documents.json --profile $X/profile.json --manifest $X/manifest.json --campaign 01a14544-3001-778c-a4b7-0abe79cb8500 --name discodon-judge-shortlist-01a14544 --group discodon-judge-shortlist --stratum host --out held_out/discodon-judge-shortlist-01a14544.json.gz`
   Discodon's venv python, because the worktree venv lacks Discodon's dependencies (`psycopg`), so `discodon.evals.host` does not import there.
 - Withheld: nothing. No skill note names the campaign. The mint records both `reasoned_on` entries (an `eval_analysis` and an `eval_report_doc`) as unmatched.
-- Snapshot `report-snapshot:a4fa8dd4bdd6875e3967940bfc1ef548`, group `discodon-judge-shortlist`, stratum `host`.
+- Snapshot `report-snapshot:d25ff96eab836bc57a4c2aa2ac5446e7`, group `discodon-judge-shortlist`, stratum `host`.
 
 ### The third
 
@@ -88,7 +88,7 @@ A sixth, `01a170ae` ("Kairo persona model, round 2"), was exported and minted, t
   Discodon's venv python, as for the second case.
 - Withheld: nothing. No skill note names the campaign.
 - The skill note `kairo-round2.md` is not withheld: see "The withheld note" above.
-- Snapshot `report-snapshot:1bf81ddb533e208e29e6e52dca231a46`, group `kairo`, stratum `host`.
+- Snapshot `report-snapshot:b5459d4e33ffee95eef5287d635665d9`, group `kairo`, stratum `host`.
 
 ### The fourth
 
@@ -102,7 +102,7 @@ A sixth, `01a170ae` ("Kairo persona model, round 2"), was exported and minted, t
   Discodon's venv python, as for the second case.
 - Withheld: nothing. No skill note names the campaign.
 - The skill note `kairo-round2.md` is not withheld: see "The withheld note" above.
-- Snapshot `report-snapshot:a66bd3a918d107c6ab3e9370346ff9fc`, group `kairo`, stratum `host`.
+- Snapshot `report-snapshot:92ecab984af207fbebfe1438965f38a1`, group `kairo`, stratum `host`.
 
 ### The fifth
 
@@ -116,7 +116,7 @@ A sixth, `01a170ae` ("Kairo persona model, round 2"), was exported and minted, t
   Discodon's venv python, as for the second case.
 - Withheld: nothing. No skill note names the campaign.
 - The skill note `kairo-round2.md` is not withheld: see "The withheld note" above.
-- Snapshot `report-snapshot:42fece5b8e6b8a1adf45f87ee8ad2a67`, group `kairo`, stratum `host`.
+- Snapshot `report-snapshot:227bb28e66c11b76f3c30b5ba77709d2`, group `kairo`, stratum `host`.
 
 ### The sixth
 
@@ -144,7 +144,7 @@ A sixth, `01a170ae` ("Kairo persona model, round 2"), was exported and minted, t
   Discodon's venv python, as for the second case.
 - Withheld: nothing. No skill note names the campaign.
 - The skill note `kairo-round2.md` is not withheld: see "The withheld note" above.
-- Snapshot `report-snapshot:80e7dc3b27b9bc67da8820934b15fb68`, group `kairo`, stratum `host`.
+- Snapshot `report-snapshot:0b4590cfa0c8cbe58fe6fee73c4f851a`, group `kairo`, stratum `host`.
 
 ## The acceptance run
 

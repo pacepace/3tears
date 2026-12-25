@@ -144,7 +144,7 @@ from threetears.evals.analysis.report.parts.words import (
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     CALLED_INTERVAL_NOTE,
-    LUCK_WITHHELD_NOTE,
+    LUCK_WITHHELD_NOTES,
     NO_RANGE_NOTE,
     GRADED_COUNT_TEMPLATE,
     TRIALS_COUNT_TEMPLATE,
@@ -222,8 +222,8 @@ class _Change:
     holds one, else in the strict test's direction. A row read by its luck carries no weight of its own (``strong``
     None): its words and its range say how sure it is, and bold would pick out the arm with the largest gap, which is
     often the one set aside. ``likely`` marks an ``interval`` that is the likely range, ``shared`` a ``base``
-    over the cases both arms ran in place of the control's own figure, and ``withheld`` a luck not given
-    because the two arms ran different numbers of repeats."""
+    over the cases both arms ran in place of the control's own figure, and ``withheld`` why a luck
+    is not given (``Contrast.luck_withheld``)."""
 
     id: str
     label: str
@@ -245,7 +245,7 @@ class _Change:
     luck: ChangeLuck | None = None
     likely: bool = False
     shared: bool = False
-    withheld: bool = False
+    withheld: str | None = None
 
 
 def _with_interval(
@@ -289,7 +289,7 @@ def _read_by_luck(
         likely = (luck.range[0] * by, luck.range[1] * by)
     change = _with_interval(context, change, likely if ranged else strict, drawn)
     if luck is None:
-        return dataclasses.replace(change, withheld=contrast is not None and contrast.luck_withheld is not None)
+        return dataclasses.replace(change, withheld=None if contrast is None else contrast.luck_withheld)
     return dataclasses.replace(
         change,
         luck=luck,
@@ -366,8 +366,8 @@ def _luck_captions(
         )
     if any(change.shared for change in changes) and _one_base(changes) is None:
         notes.append(SHARED_CHANGES_NOTE)
-    for withheld, template in ((True, LUCK_WITHHELD_NOTE), (False, NO_LUCK_NOTE)):
-        without = [change for change in changes if change.luck is None and change.withheld is withheld]
+    for withheld, template in (*LUCK_WITHHELD_NOTES.items(), (None, NO_LUCK_NOTE)):
+        without = [change for change in changes if change.luck is None and change.withheld == withheld]
         if without:
             names = dict.fromkeys(f"{one.label}, {one.group}" if one.group else one.label for one in without)
             notes.append(template.format(which=NO_LUCK_FOR_ANY if len(without) == len(changes) else "; ".join(names)))

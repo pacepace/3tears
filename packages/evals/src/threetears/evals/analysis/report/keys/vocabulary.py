@@ -17,6 +17,7 @@ from threetears.evals.analysis.report.keys.figure import Figure, PERCENTILE_NAME
 from threetears.evals.analysis.report.number_forms.kinds import Role
 from threetears.evals.analysis.report.parts.words import (
     AT_EACH_LOOK,
+    CALLS_HELD,
     ONE_LOOK_LEVEL_TEMPLATE,
     ONE_LOOK_PAST_CLAUSE,
     UNPLANNED_LEVEL_TEMPLATE,
@@ -329,7 +330,7 @@ def margin_unshown(looks: Looks | None) -> bool:
     return (looks.taken or 0) > (looks.planned or 1) or plan_unshown(looks, ("bounded",)) is not None
 
 
-def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str]) -> str:
+def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, held: str = CALLS_HELD) -> str:
     """The sentence a page states in place of a level it cannot show held (:func:`plan_unshown`): the level, the plan it
     is for (or that it is over every look taken, where the design plans no number), and why it is not shown, naming the readings
     behind that, every word from :mod:`~threetears.evals.analysis.report.parts.words`. It never says the level holds
@@ -338,6 +339,7 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str]) -> s
     :param level: The level as the page prints it (``95% (adjusted for 16 comparisons)``).
     :param unkept: The plan, and why its level is not shown.
     :param readings: What the page calls the readings behind it, at least one.
+    :param held: What is held at the level: the calls, unless :data:`~threetears.evals.analysis.report.parts.words.LEADS_HELD`.
     :return: The sentence.
     """
     named = readings[0] if len(readings) == 1 else f"{', '.join(readings[:-1])} and {readings[-1]}"
@@ -353,6 +355,7 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str]) -> s
         template = PLAN_LEVEL_TEMPLATE if several else ONE_LOOK_LEVEL_TEMPLATE
     return template.format(
         level=level,
+        held=held,
         planned=unkept.planned,
         clause=clause.format(readings=named, taken=f"at least {unkept.taken}" if unkept.at_least else unkept.taken),
     )

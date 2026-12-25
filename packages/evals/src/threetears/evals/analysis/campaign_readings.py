@@ -103,7 +103,14 @@ from threetears.evals.analysis.stats import (
     interval_withheld,
     pooled_rate_interval,
 )
-from threetears.evals.analysis.style import code, measure_name, unknown_passes_said, unread_trials_said
+from threetears.evals.analysis.style import (
+    LATE_COMPARISON,
+    code,
+    measure_name,
+    unfinished_said,
+    unknown_passes_said,
+    unread_trials_said,
+)
 from threetears.evals.kernel.analysis_measures import BarDecision, BarVerdict
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
@@ -902,7 +909,10 @@ class _Row:
 
     @property
     def confidence(self) -> float | None:
-        """The level its interval is read at: the campaign's, or for a lead the level one look is read at."""
+        """The level its interval is read at: the campaign's, or for a lead the level one look is read at. None while a run
+        it reads has not finished."""
+        if any(self.rate.waits_on):
+            return None
         if self.called is None:
             return None if self.rate.interval is None else 1.0 - looks_alpha(self.rate.looks)
         family, comparison = self.called
@@ -914,6 +924,11 @@ class _Row:
             held = self.called[1].interval
             return None if held is None else (100 * held[0], 100 * held[1])
         return None if self.confidence is None else _points(self.at(self.confidence))
+
+    def luck(self) -> float | None:
+        """How often luck alone would give its gap, before any other row is looked at; None for a lead, and while a run it
+        reads has not finished."""
+        return None if self.called is None or any(self.rate.waits_on) else self.called[1].p_raw
 
     def reading(self) -> ShownReading:
         """What it shows: the campaign's call, else whether it is within the margin."""
@@ -949,7 +964,19 @@ def _call_on(
     bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None
 ) -> tuple[ComparisonFamily, FamilyComparison] | None:
     """The campaign's call on an arm's pass rate, with the family it was called in: the comparison on it, or on the one
-    check that is it case for case. None where the aspect is not decided on it."""
+    check that is it case for case. None where the aspect is not decided on it, where a quick comparison's bet reads it
+    instead, and where it was read without its campaign's others (:func:`_read_alone`)."""
+    found = _decided_on_the_pass(bundle, control, arm, rig)
+    if found is None:
+        return None
+    return found if found[1].p_adjusted is not None or found[1].held_back in ("late", "unfinished") else None
+
+
+def _decided_on_the_pass(
+    bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None
+) -> tuple[ComparisonFamily, FamilyComparison] | None:
+    """The comparison an aspect is decided on that reads an arm's pass rate, with its family; None where none does, or no
+    test could read it."""
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             sides = comparison.control, comparison.contrast
@@ -957,10 +984,17 @@ def _call_on(
                 (comparison.reading == "trial" or comparison.whole_pass)
                 and [side.variant_key for side in sides] == [control, arm]
                 and rig in (None, sides[0].apparatus_class_id)
-                and comparison.p_adjusted is not None
+                and comparison.p_raw is not None
             ):
                 return family, comparison
     return None
+
+
+def _read_alone(found: tuple[ComparisonFamily, FamilyComparison]) -> bool:
+    """Whether a deciding comparison was read without its campaign's other aspects, so nothing was called of it
+    (:func:`~threetears.evals.analysis.bundle.comparisons.called_nothing`): its family counts no comparison, though it
+    holds one."""
+    return found[0].family_size == 0
 
 
 def _choice_is_a_lead(bundle: AnalysisContextBundle) -> bool:
@@ -1168,7 +1202,8 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         depths=_depths(bundle),
         called=_call_on(bundle, control_key, reading.arm, rate.rig),
     )
-    return _reason(row)
+    found = _decided_on_the_pass(bundle, control_key, reading.arm, rate.rig)
+    return _reason(row, alone=found is not None and _read_alone(found))
 
 
 def margin_open(reading: AspectReading) -> bool:
@@ -1278,11 +1313,23 @@ def projection_by_repeats(reading: AspectReading, bundle: AnalysisContextBundle)
     return replace(projection, per_case_usd=sum(cost or 0.0 for cost in spent) / most)
 
 
-def _reason(row: _Row) -> Said:
+#: Why a pass rate its campaign is decided on is called nothing by an aspect's bundle read without the others, and which
+#: reading calls it.
+_READ_ALONE = (
+    "{arm}'s change is not called here: this aspect was read on its own, and its campaign calls every aspect's comparisons "
+    "together. Read the campaign's own bundle for its call"
+)
+
+
+def _reason(row: _Row, *, alone: bool = False) -> Said:
     """Why a row reads as it does, in one sentence naming the arms: for a row called better or worse, that its interval
     clears zero, and how its drop reads against the margin; for ``within_margin`` the floor's reason; and for an unclear row
     what kept it from being called, or with a margin, from being shown within it. Its figures are held as numbers; the
-    readings freeze it as text (:meth:`~threetears.evals.analysis.said.Said.stored`)."""
+    readings freeze it as text (:meth:`~threetears.evals.analysis.said.Said.stored`).
+
+    :param row: The row.
+    :param alone: Whether its aspect was read without its campaign's others.
+    """
     arm, control, reading = row.arm_label, row.control_label, row.reading()
     against_margin, margin_reason = row.drop_verdict(INTERVAL_LEVEL)
     # Where every case moved by the one amount there is no spread, so no interval says how big the gap could be.
@@ -1294,8 +1341,12 @@ def _reason(row: _Row) -> Said:
         shown = "every case fell by the same amount" if uniform else "its whole interval is below zero"
         said = Said.of(f"{arm}'s drop below {control} is shown: {shown}")
         return said if row.margin is None else said + "; " + margin_reason
+    late = row.called is not None and row.called[1].held_back == "late"
     if reading == "within_margin":
-        return margin_reason
+        return margin_reason + f"; its change is called nothing: {LATE_COMPARISON}" if late else margin_reason
+    if any(row.rate.waits_on):
+        waits = Said.of(unfinished_said(control, arm, waits_on=row.rate.waits_on))
+        return waits + "; " + margin_reason if against_margin == "broken" else waits
     fewest = row.fewest()
     if row.rate.interval is None:
         return Said.of(_no_interval(arm, control, row.rigs))
@@ -1303,6 +1354,9 @@ def _reason(row: _Row) -> Said:
         return Said.of("the usable cases were not counted on both arms")
     if fewest < _CASE_FLOOR:
         return Said.of(f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases")
+    if row.called is None and alone:
+        said = Said.of(_READ_ALONE.format(arm=arm))
+        return said if row.margin is None else said + "; " + margin_reason
     if row.called is None:
         span = row.interval()
         if row.margin is None or against_margin == "broken" or (span is not None and not span[0] <= 0 <= span[1]):
@@ -1339,6 +1393,8 @@ def _held_back(held: HeldBack | None, rate: RateReading, edge: float, first: str
     """Why a row or a pair can claim nothing whatever its gap, naming both arms, ``first`` the one its rate reads as the
     control; None where nothing holds it back. Trials not read hold one back too where those that were read would have it
     called at ``edge``."""
+    if held == "late":
+        return f"the gap between {first} and {second} is called nothing: {LATE_COMPARISON}"
     if held == "repeats":
         return f"{first} and {second} average too different numbers of trials on some cases, so luck cannot be counted"
     if held == "lost":
@@ -1410,12 +1466,12 @@ def campaign_readings(
     memo = _Floors()
     splits = _answer_splits(campaign, checked, every)
     if kind != "change" or control is None:
-        pairs = _pair_readings(campaign, checked, every, memo) if kind == "choice" else []
+        pairs, size = _pair_readings(campaign, checked, every, memo) if kind == "choice" else ([], 0)
         return _aggregated(
             CampaignReadings(
                 campaign_id=campaign.id,
                 alpha=SIGNIFICANCE_ALPHA,
-                family_size=sum(1 for pair in pairs if pair.p is not None),
+                family_size=size,
                 control=None,
                 control_label="",
                 aspects=labels,
@@ -1477,7 +1533,7 @@ def campaign_readings(
         # cases projected are read at too, so both are the ones the reading rests on.
         within_rate = (
             row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
-            if row.rate.interval is not None and row.margin is not None
+            if row.rate.interval is not None and row.margin is not None and not any(row.rate.waits_on)
             else None
         )
         read = AspectReading(
@@ -1488,7 +1544,7 @@ def campaign_readings(
             rig=_rig_read(row.rate, row.rigs),
             interval=row.interval(),
             confidence=row.confidence,
-            p=None if row.called is None else row.called[1].p_raw,
+            p=row.luck(),
             p_holm=None if row.called is None else row.called[1].p_adjusted,
             within_interval=_points(within_rate),
             within_margin=row.within_margin,
@@ -1565,12 +1621,16 @@ class _Pair:
     rigs: list[str]
     depths: Mapping[str, Depth | None]
     decides: bool
+    late: bool
     share: float
 
     def alone(self, edge: float) -> Alone:
         """How often luck alone would give its difference, before any other pair is looked at: by the paired sign-flip over
-        the cases both arms ran, or, where they share too few, by the bounded test read at ``edge``."""
+        the cases both arms ran, or, where they share too few, by the bounded test read at ``edge``. One that waits for a
+        run claims nothing."""
         rate = self.rate
+        if any(rate.waits_on):
+            return Alone(1.0, "unfinished", None)
         samples = rate.samples or ((), ())
         least, most = rate.drop_bounds()
         lost_open = bool(rate.control_remaining or rate.candidate_remaining) and least <= 0 <= most
@@ -1594,7 +1654,7 @@ class _Pair:
     def interval(self, alone: Alone | None, edge: float) -> tuple[float, float] | None:
         """The interval on its rate at ``edge``, as a share: the test that read its luck turned around, or a lead's bounded
         one."""
-        if alone is not None and alone.held_back in ("repeats", "lost"):
+        if any(self.rate.waits_on) or (alone is not None and alone.held_back in ("repeats", "lost")):
             return None
         if alone is not None and alone.paired is not None:
             return flip_interval(alone.paired, edge)
@@ -1606,19 +1666,32 @@ def _pair_readings(
     bundles: Mapping[str, AnalysisContextBundle],
     arms: Sequence[CampaignArm],
     memo: _Floors,
-) -> list[PairReading]:
+) -> tuple[list[PairReading], int]:
     """Every pair of a choice's arms on every aspect both ran on: the difference, its interval and which arm is shown
     ahead, called together over every pair × aspect by the rule a change's rows are
-    (:func:`~threetears.evals.analysis.shown.call_rows`)."""
+    (:func:`~threetears.evals.analysis.shown.call_rows`); and how many pairs that is, those of a version the campaign
+    counts and holds no result of among them (:mod:`~threetears.evals.analysis.bundle.counted`)."""
     pairs: list[_Pair] = []
+    size = 0
     for aspect in campaign.aspects:
         bundle = bundles[aspect.label]
+        counted = bundle.versions_counted
+        if not bundle.scoreboard:
+            # Nothing of it is read yet, and its pairs count all the same, on the one reading a choice is decided on.
+            primaries = bundle.declared.design.primary_readings if bundle.declared is not None else []
+            if counted is not None and (not primaries or not _choice_is_a_lead(bundle)):
+                size += math.comb(counted.counted or 0, 2)
+            continue
         if not reads_a_rate(bundle):
             # Nothing it grades can fail a trial and every arm answered, so a pass rate there tells no arm ahead.
             continue
         ran = {board.variant_key for board in bundle.scoreboard}
         present = [arm for arm in arms if arm.variant_key in ran]
         decides = not _choice_is_a_lead(bundle)
+        late = set() if counted is None else set(counted.late)
+        if decides:
+            standing = sum(1 for arm in present if arm.variant_key not in late)
+            size += math.comb(max(standing, 0 if counted is None else counted.counted or 0), 2)
         looks = bundle.reading_scope.looks
         share = read_share(looks.planned, looks.taken) if looks is not None else read_share(None, 1)
         for index, first in enumerate(present):
@@ -1640,18 +1713,23 @@ def _pair_readings(
                         rigs=_shared_rigs(bundle, low.variant_key, high.variant_key),
                         depths=_depths(bundle),
                         decides=decides,
+                        late=bool(late & {first.variant_key, second.variant_key}),
                         share=share,
                     )
                 )
-    family = [index for index, pair in enumerate(pairs) if pair.decides and pair.rate.interval is not None]
-    alone = {index: pairs[index].alone(tuned_edge(pairs[index].share or 1.0, len(family))) for index in family}
+    read_on = [index for index, pair in enumerate(pairs) if pair.decides and pair.rate.interval is not None]
+    alone = {index: pairs[index].alone(tuned_edge(pairs[index].share or 1.0, max(1, size))) for index in read_on}
+    family = [index for index in read_on if not pairs[index].late]
     rows = [Row(alone[index].luck, pairs[index].share, tuned=not pairs[index].rate.paired) for index in family]
-    calls: dict[int, Call] = dict(zip(family, call_rows(rows), strict=True))
+    absent = [Row(1.0, 1.0)] * (size - len(family))
+    calls: dict[int, Call] = dict(zip(family, call_rows([*rows, *absent])))
     read: list[PairReading] = []
     for index, pair in enumerate(pairs):
         call, luck, rate = calls.get(index), alone.get(index), pair.rate
-        # A lead is in no family: its interval is read on its own, at the level one look is read at.
-        edge = looks_alpha(rate.looks) if call is None else call.edge
+        # A lead is in no family: its interval is read on its own, at the level one look is read at. A pair that came late
+        # is read at none.
+        edge = None if luck is not None and call is None else looks_alpha(rate.looks) if call is None else call.edge
+        waits = luck is not None and luck.held_back == "unfinished"
         held = None if edge is None or rate.interval is None else pair.interval(luck, edge)
         level = None if held is None or edge is None else 1.0 - edge
         # The rate reads the arm second in key order minus the first.
@@ -1677,8 +1755,8 @@ def _pair_readings(
                 rig=_rig_read(rate, pair.rigs),
                 interval=None if interval is None else (interval[0], interval[1]),
                 confidence=level,
-                p=None if luck is None else luck.luck,
-                p_holm=None if call is None else call.figure,
+                p=None if luck is None or waits else luck.luck,
+                p_holm=None if call is None or waits else call.figure,
                 ahead=leader.variant_key if leader is not None else None,
                 ahead_label=leader.label if leader is not None else None,
                 reason=_pair_reason(pair, leader, luck, call),
@@ -1697,7 +1775,7 @@ def _pair_readings(
                 precision=_precision(pair.rate, tuple(sorted((pair.first.variant_key, pair.second.variant_key)))),
             )
         )
-    return read
+    return read, size
 
 
 def _pair_reason(pair: _Pair, leader: CampaignArm | None, luck: Alone | None, call: Call | None) -> str:
@@ -1711,12 +1789,16 @@ def _pair_reason(pair: _Pair, leader: CampaignArm | None, luck: Alone | None, ca
         return _no_interval(first, second, pair.rigs)
     if fewest is not None and fewest < _CASE_FLOOR:
         return f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases"
+    # The rate reads the arm second in key order minus the first.
+    named = (second, first) if pair.flipped else (first, second)
+    if any(pair.rate.waits_on):
+        return unfinished_said(*named, waits_on=pair.rate.waits_on)
+    if pair.decides and pair.late:
+        return f"the gap between {first} and {second} is called nothing: {LATE_COMPARISON}"
     if luck is None or call is None:
         return _LEAD_SAID.format(what=f"the difference between {first} and {second}", called="ahead either way")
     if call.edge is None:
         return "this look is past the last its design planned, which spent all it may on calling a difference"
-    # The rate reads the arm second in key order minus the first.
-    named = (second, first) if pair.flipped else (first, second)
     if (held := _held_back(luck.held_back, pair.rate, call.edge, *named)) is not None:
         return held
     return f"no separation: the interval between {first} and {second} reaches zero"

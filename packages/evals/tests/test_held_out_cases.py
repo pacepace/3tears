@@ -165,7 +165,7 @@ def test_the_second_production_minted_case_is_the_judge_shortlist() -> None:
         "discodon-judge-shortlist",
         "host",
         [],
-        "report-snapshot:a4fa8dd4bdd6875e3967940bfc1ef548",
+        "report-snapshot:d25ff96eab836bc57a4c2aa2ac5446e7",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 2
@@ -178,7 +178,7 @@ def test_the_third_production_minted_case_is_kairo_models_pilot() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:1bf81ddb533e208e29e6e52dca231a46",
+        "report-snapshot:b5459d4e33ffee95eef5287d635665d9",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 13
@@ -191,7 +191,7 @@ def test_the_fourth_production_minted_case_is_1017_reasoning_effort() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:a66bd3a918d107c6ab3e9370346ff9fc",
+        "report-snapshot:92ecab984af207fbebfe1438965f38a1",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 11
@@ -204,7 +204,7 @@ def test_the_fifth_production_minted_case_is_planted_effect() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:42fece5b8e6b8a1adf45f87ee8ad2a67",
+        "report-snapshot:227bb28e66c11b76f3c30b5ba77709d2",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 11
@@ -230,7 +230,7 @@ def test_the_seventh_production_minted_case_is_kairo_persona_r1() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:80e7dc3b27b9bc67da8820934b15fb68",
+        "report-snapshot:0b4590cfa0c8cbe58fe6fee73c4f851a",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 12

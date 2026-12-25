@@ -71,12 +71,12 @@ def test_two_aspects_at_different_reads_are_each_paid_for_and_called_in_one_fami
     """One aspect read once and one read twice, neither with a plan: a half and a sixth. The second's luck counts six
     times, and the first's twice, before either is corrected over both."""
     once, twice = read_share(None, 1), read_share(None, 2)
-    assert (once, twice) == (1 / 2, pytest.approx(1 / 6))
+    assert [once, twice] == pytest.approx([1 / 2, 1 / 6])
     first, second = call_rows([Row(0.004, once), Row(0.004, twice)])
-    assert (first.figure, second.figure) == (pytest.approx(0.016), pytest.approx(0.024))
+    assert [first.figure, second.figure] == pytest.approx([0.016, 0.024])
     assert first.shown and second.shown
     # Each interval is read at what its own look may spend.
-    assert (first.edge, second.edge) == (pytest.approx(0.05 / 2), pytest.approx(0.05 / 6))
+    assert [first.edge, second.edge] == pytest.approx([0.05 / 2, 0.05 / 6])
     first, second = call_rows([Row(0.004, once), Row(0.012, twice)])
     assert first.shown and not second.shown and second.figure == pytest.approx(0.072)
 
@@ -115,7 +115,7 @@ def test_a_test_that_fixes_its_level_in_advance_is_read_at_its_even_share() -> N
 def test_a_row_its_even_share_withholds_says_so_by_its_own_figure_and_moves_no_other() -> None:
     """Holm alone would read the second row at 4%, while its interval, at its even share, reaches zero."""
     first, withheld, *others = call_rows([Row(0.001, 1.0), Row(0.02, 1.0, tuned=True), Row(0.03, 1.0)])
-    assert (withheld.figure, withheld.shown) == (pytest.approx(0.06), False)
+    assert withheld.figure == pytest.approx(0.06) and not withheld.shown
     assert withheld.edge is not None and withheld.edge < 0.02
     plain = call_rows([Row(0.001, 1.0), Row(0.02, 1.0), Row(0.03, 1.0)])
     assert [first, *others] == [plain[0], plain[2]]
@@ -126,7 +126,7 @@ def test_a_row_its_even_share_withholds_says_so_by_its_own_figure_and_moves_no_o
 
 def test_a_row_with_nothing_against_it_brings_its_own_luck() -> None:
     read = _alone(_rose(7))
-    assert (read.luck, read.held_back) == (pytest.approx(2 / 2**7), None)
+    assert read.luck == pytest.approx(2 / 2**7) and read.held_back is None
 
 
 def test_sides_averaging_too_different_numbers_of_trials_on_a_case_claim_nothing() -> None:
@@ -143,7 +143,7 @@ def test_a_gap_the_trials_nobody_read_could_turn_round_claims_nothing() -> None:
     assert (read.luck, read.held_back) == (1.0, "unread")
     # Where both ends point one way it brings the larger of their lucks: never more than any filling would give.
     milder = _alone(_rose(10), both_ways=(_rose(8), _rose(12)))
-    assert (milder.luck, milder.held_back) == (pytest.approx(2 / 2**8), None)
+    assert milder.luck == pytest.approx(2 / 2**8) and milder.held_back is None
 
 
 def test_a_gap_the_trials_the_setup_lost_could_close_claims_nothing() -> None:
@@ -151,7 +151,7 @@ def test_a_gap_the_trials_the_setup_lost_could_close_claims_nothing() -> None:
     assert (read.luck, read.held_back) == (1.0, "lost")
     # A gap luck would give anyway is withheld for its luck, never for the trials lost.
     mild = _alone(_rose(2), lost_open=True)
-    assert (mild.luck, mild.held_back) == (pytest.approx(1 / 2), None)
+    assert mild.luck == pytest.approx(1 / 2) and mild.held_back is None
 
 
 def test_a_row_on_another_test_is_held_back_the_same_ways() -> None:

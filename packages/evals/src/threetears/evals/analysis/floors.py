@@ -95,6 +95,7 @@ from threetears.evals.analysis.style import (
     humanize,
     judged_name,
     measure_name,
+    unfinished_said,
     unknown_passes_said,
 )
 from threetears.evals.kernel.analysis_measures import MeasureSummary
@@ -117,7 +118,8 @@ FloorState = Literal["broken", "held", "unclear"]
 #: ``past_lost_trials`` or ``past_point_only`` (past on the point estimate alone: no interval computed, the lost trials
 #: could still bring it within, or its interval reaches back within), ``unshown_uncomputed``, ``unshown_reaches`` or
 #: ``unshown_lost_trials`` (not shown within: no interval computed, its interval reaching past, or the lost trials could
-#: still take it past); a floor that read no rate because none was ``unmeasured`` on both arms, or its usable cases were
+#: still take it past); ``unfinished``, a rate or a cost shown within its floor while a run it reads has trials to come;
+#: a floor that read no rate because none was ``unmeasured`` on both arms, or its usable cases were
 #: ``uncounted``; and a cost floor's: ``cost_unmeasured``, ``cost_uncompared`` (no case carries it on both arms),
 #: ``cost_too_few``, ``cost_alike`` (every case cost alike, so no interval exists), ``cost_more`` (broken),
 #: ``cost_less`` (held) and ``cost_unseparated``.
@@ -133,6 +135,7 @@ _FloorCase = Literal[
     "unshown_uncomputed",
     "unshown_reaches",
     "unshown_lost_trials",
+    "unfinished",
     "unmeasured",
     "uncounted",
     "cost_unmeasured",
@@ -163,6 +166,7 @@ class FloorDecision(EvalDocumentModel):
         "unshown_uncomputed",
         "unshown_reaches",
         "unshown_lost_trials",
+        "unfinished",
         "unmeasured",
         "uncounted",
         "cost_unmeasured",
@@ -175,9 +179,16 @@ class FloorDecision(EvalDocumentModel):
     ] = Field(
         description=(
             "Which reason applies, each one sentence a page words: a rate `broken` or `held`; unclear as "
-            "`inseparable`, `too_few_*`, `past_*` or `unshown_*`; a floor that read no rate as `unmeasured` or "
-            "`uncounted`; and a cost floor's `cost_*`."
+            "`inseparable`, `too_few_*`, `past_*` or `unshown_*`; `unfinished`, where it would read held and a run it "
+            "reads has trials to come; a floor that read no rate as `unmeasured` or `uncounted`; and a cost floor's "
+            "`cost_*`."
         )
+    )
+    # Left out of the document but on an unfinished one.
+    waits_on: tuple[bool, bool] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="For `unfinished`: whether a run of the control's has trials to come, then one of the candidate's.",
     )
     measure: str | None = Field(
         default=None,
@@ -364,6 +375,8 @@ class RateReading:
     (:meth:`held_worst_drop`), so it holds its tail over every planned look whose size was fixed before its data (over
     planner-sized extends, not shown); a drop shown past the margin is read at
     ``confidence`` whatever is planned, so it warns at every look.
+    ``waits_on`` is whether a run of the control's has trials to come, and one of the arm's: no claim that the drop stays
+    within a margin is made until none has, and a drop shown past it still warns.
     """
 
     name: str
@@ -384,6 +397,7 @@ class RateReading:
     judged: bool = False
     looks: int | None = None
     unknown: UnknownPasses | None = None
+    waits_on: tuple[bool, bool] = (False, False)
 
     def interval_at(self, confidence: float) -> tuple[float, float] | None:
         """The bounded interval on ``samples`` at ``confidence``; where some trials' pass is ``unknown``, one that covers
@@ -522,7 +536,8 @@ class FloorReadings:
     floor naming a check no rate here carries is said by. ``cost_held_interval`` is the cost interval a cost floor's
     ``held`` reads under a plan of more than one look, at ``cost_held_confidence``
     (:func:`~threetears.evals.analysis.significance.looks_confidence`); None reads ``cost_interval``. ``cost_cases`` is
-    the cases those intervals read, the ones both arms priced where they pair; None reads the arms' own.
+    the cases those intervals read, the ones both arms priced where they pair; None reads the arms' own. ``waits_on`` is
+    each rate's (:attr:`RateReading.waits_on`), read by a cost floor too.
     """
 
     rates: tuple[RateReading, ...]
@@ -537,6 +552,7 @@ class FloorReadings:
     cost_held_interval: tuple[float, float] | None = None
     cost_held_confidence: float | None = None
     cost_cases: int | None = None
+    waits_on: tuple[bool, bool] = (False, False)
 
     def fewest_cases(self) -> int | None:
         """The fewer usable cases of the two arms; None when either was not counted."""
@@ -714,11 +730,15 @@ def _to_settle(verdict: FloorVerdict) -> list[FloorRate]:
     """The rates a rerun must settle for the floor to be settled, as its status states them
     (:attr:`FloorStatus.to_settle`)."""
     lead, clause = verdict.rate, verdict.floor.clause
-    if lead is None or not isinstance(clause, RateDrop):
+    if lead is None or not isinstance(clause, RateDrop) or verdict.decision.case == "unfinished":
         return []
     rates = [lead]
     if verdict.outcome == "unclear" and lead.change() > -clause.max_points:
-        rates += [read.rate for read in verdict.rates if read.outcome == "unclear" and read.rate is not lead]
+        rates += [
+            read.rate
+            for read in verdict.rates
+            if read.outcome == "unclear" and read.decision.case != "unfinished" and read.rate is not lead
+        ]
     if len(rates) == 1 and lead.measure is None:
         return []
     return [
@@ -823,6 +843,8 @@ def _floor_reason(decision: FloorDecision, *, name: str, control: str, candidate
         known = decision.model_copy(update={"unknown_passes": None})
         return Said.of(_floor_reason(known, name=name, control=control, candidate=candidate), f": {held_open}")
     case = decision.case
+    if case == "unfinished":
+        return Said.of(unfinished_said(control, candidate, waits_on=decision.waits_on or (False, True)))
     if case in _COST_REASONS:
         return _cost_reason(decision, control, candidate)
     if case == "unmeasured":
@@ -996,7 +1018,8 @@ def _verdict(
 
 def _rate_decision(rate: RateReading, fewest: int, margin: float, *, named: bool) -> tuple[FloorOutcome, FloorDecision]:
     """One rate a rate floor reads, in one of three states, read in this order: broken (its whole interval past the
-    margin, over enough cases), then held (its interval within the margin, over enough cases), then unclear, whose
+    margin, over enough cases), then held (its interval within the margin, over enough cases and every run finished:
+    ``unfinished`` where one has not), then unclear, whose
     reason is the first that applies: both arms passing every trial or none (it cannot separate them), too few cases
     for any interval, a drop past the margin on the point estimate alone, then a drop not shown within the margin.
 
@@ -1016,6 +1039,8 @@ def _rate_decision(rate: RateReading, fewest: int, margin: float, *, named: bool
     if floored and near is not None and near > margin and least > margin:
         return "broken", decided("broken", low=min(near, least))
     if floored and shown_within is not None and shown_within <= margin and most <= margin:
+        if any(rate.waits_on):
+            return "unclear", on_rate.model_copy(update={"case": "unfinished", "waits_on": rate.waits_on})
         return "held", decided("held", high=shown_within)
     past = rate.point_drop() > margin
     if rate.degenerate():
@@ -1079,7 +1104,8 @@ def _rate_floor(
 
 def _cost_floor(readings: FloorReadings) -> tuple[FloorOutcome, FloorDecision]:
     """A cost floor, read on its own interval as a rate floor is: broken where the interval on the cost difference lies
-    wholly above zero, held where it lies wholly below, each over enough cases; otherwise unclear, saying why."""
+    wholly above zero, held where it lies wholly below, each over enough cases, and held only once every run it reads has
+    finished; otherwise unclear, saying why."""
     if readings.control_cost is None or readings.candidate_cost is None:
         return "unclear", FloorDecision(case="cost_unmeasured")
     if not readings.cost_compared:
@@ -1097,6 +1123,8 @@ def _cost_floor(readings: FloorReadings) -> tuple[FloorOutcome, FloorDecision]:
     # Cheaper is a claim of safety, read on the interval a plan of looks tightens.
     held = readings.cost_held_interval if readings.cost_held_interval is not None else interval
     if held[1] < 0:
+        if any(readings.waits_on):
+            return "unclear", FloorDecision(case="unfinished", waits_on=readings.waits_on)
         return "held", FloorDecision(case="cost_less", fewest=fewest)
     return "unclear", FloorDecision(case="cost_unseparated")
 
@@ -1351,7 +1379,7 @@ def floor_readings(
         if cost is None or held_at is None
         else difference_interval(*cost.case_values, paired=cost.test == "paired", confidence=held_at)
     )
-    rates = [_looked(bundle, rate) for rate in rates]
+    rates = [_looked(bundle, rate, control, candidate) for rate in rates]
     return FloorReadings(
         rates=tuple(rates),
         control_cost=ours.reply_cost_usd,
@@ -1365,6 +1393,7 @@ def floor_readings(
         cost_held_interval=cost_held_interval,
         cost_held_confidence=held_at,
         cost_cases=None if cost is None else min(len(side) for side in cost.case_values),
+        waits_on=_waits_on(bundle, control, candidate),
     )
 
 
@@ -1471,7 +1500,7 @@ def margin_held(bundle: AnalysisContextBundle, control: str, candidate: str) -> 
     if control not in boards or candidate not in boards or _answer_split(bundle, control, candidate):
         return False
     ours, theirs = boards[control], boards[candidate]
-    rate = _looked(bundle, _trials_rate(bundle, ours, theirs, confidence=INTERVAL_LEVEL))
+    rate = _looked(bundle, _trials_rate(bundle, ours, theirs, confidence=INTERVAL_LEVEL), control, candidate)
     if rate.interval is None:
         return False
     readings = FloorReadings(rates=(rate,), control_cases=ours.usable_cases, candidate_cases=theirs.usable_cases)
@@ -1488,11 +1517,22 @@ def _could_add(board: ArmScoreboard, read: int) -> int:
     return setup + min(unread, max(0, board.ran - setup - read))
 
 
-def _looked(bundle: AnalysisContextBundle, rate: RateReading) -> RateReading:
-    """``rate`` under the looks the aspect's design plans: a claim that a candidate is no worse holds its tail over
-    every one of them whose size was fixed before its data (over planner-sized extends, not shown)."""
+def _looked(bundle: AnalysisContextBundle, rate: RateReading, control: str, candidate: str) -> RateReading:
+    """``rate`` under the looks the aspect's design plans, and the runs it waits for: a claim that a candidate is no worse
+    holds its tail over every planned look whose size was fixed before its data (over planner-sized extends, not shown),
+    and is made only once every run it reads has finished."""
     planned = bundle.reading_scope.looks.planned if bundle.reading_scope.looks is not None else None
-    return replace(rate, looks=planned) if planned is not None and planned > 1 else rate
+    return replace(
+        rate,
+        looks=planned if planned is not None and planned > 1 else None,
+        waits_on=_waits_on(bundle, control, candidate),
+    )
+
+
+def _waits_on(bundle: AnalysisContextBundle, control: str, candidate: str) -> tuple[bool, bool]:
+    """Whether a run of each arm's on the aspect has trials to come."""
+    counted = bundle.versions_counted
+    return (False, False) if counted is None else counted.waits_on(control, candidate)
 
 
 def _trials_rate(
@@ -1849,6 +1889,9 @@ def floor_projection(verdict: FloorVerdict, *, per_case_usd: float | None = None
     fewest = readings.fewest_cases() if readings is not None else None
     if verdict.outcome != "unclear" or readings is None or fewest is None or fewest < 1:
         return None
+    if verdict.decision.case == "unfinished":
+        # What it waits for is a run already launched, which no count of cases is the answer to.
+        return None
     clause = verdict.floor.clause
     if isinstance(clause, CostLower):
         if readings.cost_interval is None:
@@ -1891,7 +1934,7 @@ def rate_projections(
     found = [
         (read, project_rate(read.rate, cases=run_cases, margin=clause.max_points, per_case_usd=per_case_usd))
         for read in verdict.rates
-        if read.outcome == "unclear"
+        if read.outcome == "unclear" and read.decision.case != "unfinished"
     ]
     projected = tuple((read, projection) for read, projection in found if projection is not None)
     if not projected or len(projected) < len(found):

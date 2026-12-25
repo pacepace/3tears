@@ -706,11 +706,11 @@ def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_th
     ("build", "level"),
     [
         # Three aspects by three arms, and tone's other declared readings: every one is in the family, over arms and
-        # aspects alike. A level as text reads its distance from 100% to two significant figures (owner ruling,
+        # aspects alike, one arm's cost that cannot be compared among them. A level as text reads its distance from 100% to two significant figures (owner ruling,
         # 2026-11-14).
         (
             s1_change,
-            "The campaign is decided on 17 comparisons, corrected together. So each interval is read at 99.83%, not 95%.",
+            "The campaign is decided on 18 comparisons, corrected together. So each interval is read at 99.84%, not 95%.",
         ),
         # One candidate on one aspect corrects nothing, and a first look with none planned spends half of the 5%.
         (s4_change, "The interval is read at 97.5%, not 95%: a look may spend only its part of the 5% chance"),

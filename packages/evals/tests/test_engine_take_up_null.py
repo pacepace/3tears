@@ -187,8 +187,7 @@ async def test_a_few_engine_comparisons_interrupted_and_taken_up_finish_whole_an
     """The unit suite's smoke check of every simulation: a few comparisons each, every launch held through its
     interrupts and take-ups to an end where every cell has one row and none runs again (inside
     ``engine_take_up._launched``; a drained launch's take-ups run no cell again), each read by the paired sign-flip, at α/2
-    at a fixed count and at α/L under the plan, where a look past it calls nothing (owner ruling, 2026-12-24), exactly
-    as an uninterrupted comparison whose answers were the draws that stood. Which cells a cut strikes follows the clock, so how many of a few cut comparisons separate differs from run
+    at a fixed count and at α/L under the plan (owner ruling, 2026-12-24), exactly as an uninterrupted comparison whose answers were the draws that stood. Which cells a cut strikes follows the clock, so how many of a few cut comparisons separate differs from run
     to run; what each reads on the draws it kept does not. Drained, the draws are the tag's alone, and at most one of
     the few separates."""
     separated, holdings = 0, 0
