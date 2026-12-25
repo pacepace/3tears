@@ -1347,7 +1347,7 @@ The ledger entry says it is not measured.
 - The evidence a quick comparison needs is 20 times the comparisons tested together, not times the candidates.
 - The CHANGELOG entry opens with what a host does first, and went from about 3,700 words to 2,450. It drops "Not moved: the check of the control against itself keeps its own test", which contradicted the entry's own line on it and the code.
 
-`[DECISION: the guide says that with no question the page does not say when the aspect and its control were chosen, and to name both before the first run | it is so, and the reason the guide and the code gave, that with no question nothing is decided, no longer holds. If the code comes to say it, the sentence goes | user can veto]`
+**The last pass over the guides,** on the pages as redrawn. What an aspect, a control or a rule for what passes costs when it is chosen after the results is now said in `reading-reports.md`, `measuring-soundly.md` and `design.md`: the page promises no rate, question or none, so name them before the first run. A choice's pairs, a margin's size in the first line, the advice on a margin and what a secondary reading is a lead beside are quoted as they print. `strong-evidence-worse` counts the comparisons tested together, in the guide, the CHANGELOG and `MIGRATIONS.toml`.
 
 ## Chunk 08, first half, as built: the claims
 
@@ -1501,3 +1501,4 @@ which are assembled for every campaign a call was possible in:
 - 2026-12-25: the guides, the exploratory story, the migration note and the CHANGELOG entry mended after the final page review ("What the final page review found in the guides"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,841 passed, 19 skipped. Two more,
   on the server images, failed on one runner and passed on the next, as before. Three lines went back into the CHANGELOG entry after that run, and the tests that read it were run again. Lint and type check pass. Not done: the size a page gives for a rerun, and the excerpts of sentences still changing.
 - 2026-12-25: the final statistics review's blocker and its small points built, and the two claims for a choice counted alone. FS2 is the other builder's.
+- 2026-12-25: the guides, the kit's generator guide, the migration notes and the CHANGELOG entry say what the redrawn pages print ("The last pass over the guides"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,938 passed, 19 skipped; two more, on the server images, failed on the same runner as before and passed on the next. Lint passes. No skill file, test or code changed.

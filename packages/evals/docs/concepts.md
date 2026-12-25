@@ -578,7 +578,7 @@ What a campaign can decide, read off its arms and never declared (`campaign_kind
 | Kind | Arms | Code reports, per aspect | The writer |
 |---|---|---|---|
 | measurement | one | each measure with its interval, and each bar met or missed | a status report: the arm against its bars and thresholds; no recommendation |
-| choice | two or more, no control | every pair's difference with its interval, and which arm is shown ahead | picks an arm, or says no clear winner |
+| choice | two or more, no control | every pair's difference with its interval, and which arm is shown better | picks an arm, or says no clear winner |
 | change | a control and candidates | each candidate against the control: shown better, shown worse, no worse than the margin or unclear | recommends a switch or keeping the control |
 
 A margin and a relative floor read a candidate against a control, so a campaign naming none is refused either,

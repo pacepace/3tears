@@ -254,7 +254,7 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
-| `strong-evidence-worse` | a question about a score, not decided, where the advice is to keep the control and the evidence that the arm is worse is strong: 10 or more for each candidate compared, so 20 with two |
+| `strong-evidence-worse` | a score the advice rests on, not decided, where the advice is to keep the control and the page calls the evidence that the arm is worse strong: 10 or more for each comparison tested together (20 with two candidates), doubled where you asked no question |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
