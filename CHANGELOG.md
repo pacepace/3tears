@@ -61,8 +61,8 @@ packages (bumped in lock-step).
 The row shows its numbers, says why nothing is claimed ("not judged: added after the first results", "not judged yet: a
 run has not finished"), and still counts against the others:
 
-- a run that feeds it has not finished. Until then nothing is within a margin and no floor or guardrail is held, though
-  a broken one still warns. A run that stopped is taken up again, replaced by another run of its version, archived or
+- a run that feeds it has not finished. Until then nothing is within a margin and no floor or guardrail is held
+  (`FloorDecision.case` reads `unfinished`), though a broken one still warns. A run that stopped is taken up again, replaced by another run of its version, archived or
   taken out. Another version whose runs are done is judged all the same;
 - lost trials could close the gap, or one version lost clearly more of them, on campaign and quick rows alike. An answer
   the grader could not read counts as lost, so have a grader return a fail for one and never raise. A few lost trials
@@ -164,14 +164,14 @@ that fingerprint covers what the readings called. Record it again where it matte
 
 ### evals: the statistics certification holds only what a page or a guide tells a reader
 
-**Changed, for maintainers only.** The certification counts 161 claims in 552 shards, where it counted 260 in about 2,300,
+**Changed, for maintainers only.** The certification counts 163 claims in 555 shards, where it counted 260 in about 2,300,
 and takes some ten minutes of the pool, where it took 25.
 
 - **Every claim names the sentence it holds,** and `test_stats_certificate.py` fails when those words are gone or give
   another figure. A claim that held nothing a reader sees is dropped.
 - **A new kind of claim, `states`:** the count must agree with a printed figure to its digits. What the method cannot do is
   held this way. `above` and `share_below` are gone.
-- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike; how often a 24-point drop is found
+- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike, with a control or without; how often a 24-point drop is found
   on one, five and nine comparisons; the interval; aspects added late, or read on more than was counted for them. `quick.*`: the same for the running score read after
   every case, with its interval, what it finds and how often it fails a build. `limit.*`: a rare kind of case, a setup that
   drifts, lost trials, a floor read again and again, a control picked for its result.

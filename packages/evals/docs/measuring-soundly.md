@@ -543,6 +543,8 @@ earlier cases disagree with the later ones, and once the planned reads are used 
 
 - a kind of case too rare to be in your set: at 20 cases, one rarer than about 1 in 7 may be missing;
 - something else that changed between the runs, which [the control run twice](concepts.md#aa-check) can show;
+- on a quick comparison, a version that helps many cases a little and breaks a few: it can be shown better a little more
+  often than 5% though it is no better on average, so read the cases that got worse;
 - answers lost because of what they said: have a grader return a fail for one it cannot read, never raise;
 - a declared floor or a guardrail read more than once with no plan.
 

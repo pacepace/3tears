@@ -1315,8 +1315,8 @@ The ledger entry says it is not measured.
 
 The count itself waits until the code is final. What follows is what will be counted, and what counting it here first turned up.
 
-**A claim is there because a sentence is.** `Claim.said` names the words it holds, in a guide or on a type a host reads, and `test_stats_certificate.py` fails when they are gone or give another figure. 260 claims in about 2,300 shards become 161 in 552: 90 kept,
-71 new, 170 merged, retired or dropped, each named in the change record.
+**A claim is there because a sentence is.** `Claim.said` names the words it holds, in a guide or on a type a host reads, and `test_stats_certificate.py` fails when they are gone or give another figure. 260 claims in about 2,300 shards become 163 in 555: 90 kept,
+73 new, 170 merged, retired or dropped, each named in the change record.
 
 `[DECISION: a third kind of claim, "states" | a figure the text prints is held to its digits. The limits are held this way: they are not promises, and when one moves the text is what to change | user can veto]`
 
@@ -1326,7 +1326,7 @@ The count itself waits until the code is final. What follows is what will be cou
 
 | The nine groups | What holds each |
 |---|---|
-| 1 nothing differs | `shown.alike.*`, five designs from 10 cases run once to 100 run ten times, one to nine deciding rows |
+| 1 nothing differs | `shown.alike.*`, five designs from 10 cases run once to 100 run ten times, one to nine deciding rows; `shown.choice.*`, three versions and no control |
 | 2 it can call | `shown.finds.*` for the figures the guides state; the floors in `test_shown_rule_delivers.py` |
 | 3 reads | `shown.no-plan.*`, 24 reads by each test; `shown.added.*` and `shown.later-aspect.*`; a rerun sized from the data in `test_simulated_looks.py` |
 | 4 the interval | `shown.interval` |
@@ -1364,6 +1364,27 @@ The count itself waits until the code is final. What follows is what will be cou
 **With the owner's ruling of 2026-12-25 on the word "shown" built,** no page names a 1% edge. The seven `luck.*.clear` claims are now `luck.*.shown`: luck of 5% or less, at most 5% of the time, and 5.5% on a cost, whose values never tie. The seven at 10% stay, with the new words.
 
 **Not held by a claim or a test:** `design.md`'s "up to 13%" for the rule it rejected, and the lost-trials rows other than the two whose every failing trial is lost at 90% and 95%. They are records of what was measured.
+
+## The final statistics review
+
+**A choice called nothing where every case moved alike (FS1, blocking).** 20 of 20 against 0 of 20 has no interval, and the pair's call asked for one. The call now follows its own test, as a change's does, and the side is the change's own sign. The stored reason said the interval reached zero where there was none. It is now one of:
+
+- "v1 is ahead of v2: it did better on every case, by the same amount";
+- "no separation: every case read the same on v1 and v2", for two versions that tied everywhere, whose reason was false in the same way.
+
+The page's note on a choice said an arm is ahead only where the whole interval is one side of zero. It now says "only where the gap is shown to be more than luck". That sentence moved six page goldens of the toy host, and nothing else in them. The reason moved one pinned `v3:` fingerprint, of three arms that tied on every case.
+
+**A choice's pairs have two claims.** `shown.choice.20x6`: three versions on three aspects, 2.7% [2.5, 3.0] of 20,000. `shown.choice.7x1`: 1.7% [1.5, 1.8] of 20,000. A guard launches some of the same draws as campaigns, and the product puts the same versions ahead.
+
+`[DECISION: the second is drawn by coin tosses, not at a high pass rate | on seven cases three versions can be told apart only where every case moves one way, so every call it counts is of the kind FS1 missed. At high pass rates versions that behave alike mostly tie, and such a move all but never comes by luck | user can veto]`
+
+**The notes.**
+
+- **FS3, FS6:** the texts now cover an aspect launched later.
+- **FS5:** the quick path's limit is in `measuring-soundly.md`, with its figures in `open-problems.md`: 7.1% by 40 cases and 7.8% by 100, of 20,000 simulated each.
+- **FS7:** `open-problems.md` quotes the certification's own counts, 4.3% and 5.5% of 40,000.
+- **FS4:** the five additions are named in `MIGRATIONS.toml`, and `unfinished` in the change record, since a host may switch on it.
+- **FS2** went to the other builder, with the promise.
 
 ## Status
 
@@ -1440,3 +1461,4 @@ which are assembled for every campaign a call was possible in:
 - 2026-12-25: the guides say what a quick comparison now prints, read beside five quick pages and two campaign pages ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,840 passed, 19 skipped. Lint and the evals type check pass. No skill file changed.
 - 2026-12-25: the guides, the exploratory story, the migration note and the CHANGELOG entry mended after the final page review ("What the final page review found in the guides"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,841 passed, 19 skipped. Two more,
   on the server images, failed on one runner and passed on the next, as before. Three lines went back into the CHANGELOG entry after that run, and the tests that read it were run again. Lint and type check pass. Not done: the size a page gives for a rerun, and the excerpts of sentences still changing.
+- 2026-12-25: the final statistics review's blocker and its small points built, and the two claims for a choice counted alone. FS2 is the other builder's.

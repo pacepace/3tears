@@ -358,23 +358,43 @@ def test_page_one_the_full_results_and_the_row_come_to_the_same_on_a_stored_camp
         assert contrast.verdict == verdict and (row.reading == reading or inside), said
 
 
-def test_a_choice_says_the_same_of_a_pair_everywhere() -> None:
-    """Which of two versions is ahead, where a campaign names no control: the pair's reading, its word, the matrix, the pairs'
-    fold, the first sentence and the full results."""
-    named = {CONTROL: BEFORE, "v2": BEFORE, "v3": BEFORE}
-    launches = [Launch(CONTROL, raised(0)), Launch("v2", raised(9)), Launch("v3", raised(6))]
-    moment = _at(launches, choice=True, arms=named)
+@pytest.mark.parametrize("planned", [None, 1, 3])
+@pytest.mark.parametrize(
+    ("passed", "ahead", "alike"),
+    [
+        pytest.param((8, 17, 14), ["v2", None, None], [], id="cases that moved apart"),
+        pytest.param((20, 0), [CONTROL], [0], id="every case moved alike"),
+        pytest.param((0, 20), ["v2"], [0], id="every case moved alike, up"),
+        pytest.param((20, 0, 10), [CONTROL, CONTROL, "v3"], [0], id="one pair of three moved alike"),
+        pytest.param((20, 20, 8), [None, CONTROL, "v2"], [0], id="two versions that read the same"),
+    ],
+)
+def test_a_choice_says_the_same_of_a_pair_everywhere(
+    passed: tuple[int, ...], ahead: list[str | None], alike: list[int], planned: int | None
+) -> None:
+    """Which of two versions is ahead, where a campaign names no control: the pair's reading and its reason, its word, the
+    matrix, the pairs' fold, the first sentence and the full results. ``alike`` are the pairs whose every case moved by one
+    amount, which have no interval to speak of."""
+    named = dict.fromkeys((CONTROL, "v2", "v3")[: len(passed)], BEFORE)
+    launches = [Launch(arm, raised(0, base=base)) for arm, base in zip(named, passed, strict=True)]
+    moment = _at(launches, choice=True, arms=named, planned=planned)
     report_input = moment.written_from
     tables = {block.name: block for block in _tables(moment)}
     lead = next(line for line in moment.page().splitlines() if line.startswith("**"))
     (matrix,) = [row for row in tables["scorecard"].rows if row["aspect"].text == "billing"]
     of = {one.header.split(" ")[0]: matrix[one.key].text for one in tables["scorecard"].columns if one.key in matrix}
+
+    def beats(arm: str, other: str) -> bool:
+        """Whether the matrix says the one is ahead of the other, alone or in a list."""
+        return re.search(rf"ahead of (\w+ and )?{other}\b", of[arm]) is not None
+
     look = block_look(report_input, fact_arms(report_input))
     (full,) = [
         one for one in every_table(report_input, look, forms=PageForms.of(report_input)) if one.name == "exploratory"
     ]
     ((pairs, held),) = [(one.pairs, one) for one in report_input.aspects]
-    assert [pair.ahead for pair in pairs] == ["v2", None, None], held.id
+    assert [pair.ahead for pair in pairs] == ahead, held.id
+    assert [index for index, pair in enumerate(pairs) if pair.interval is None] == alike
     for pair in pairs:
         first, second = pair.arms
         (contrast,) = [
@@ -394,10 +414,20 @@ def test_a_choice_says_the_same_of_a_pair_everywhere() -> None:
         if pair.ahead is None:
             assert not luck.shown and _comes_to(luck.verdict()) == "open"
             assert f"leaves {first} and {second} undecided" in lead
-            assert f"ahead of {second}" not in of[first] and f"ahead of {first}" not in of[second]
+            assert not beats(first, second) and not beats(second, first)
+            assert pair.why == (
+                f"no separation: every case read the same on {first} and {second}"
+                if pair.interval is None
+                else f"no separation: the interval between {first} and {second} reaches zero"
+            )
         else:
+            assert pair.why == f"{pair.ahead} is ahead of {other}: " + (
+                "it did better on every case, by the same amount"
+                if pair.interval is None
+                else "the whole interval on the difference is one side of zero"
+            )
             assert _comes_to(luck.verdict()) == ("better" if pair.ahead == contrast.arm else "worse")
-            assert f"{pair.ahead} ahead of {other}" in lead and f"ahead of {other}" in of[pair.ahead]
+            assert f"{pair.ahead} ahead of {other}" in lead and beats(pair.ahead, other)
 
 
 @pytest.mark.parametrize("status", ["running", "failed", "cancelled"])

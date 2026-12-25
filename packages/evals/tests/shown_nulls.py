@@ -24,12 +24,13 @@ from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
+from itertools import combinations
 from types import MappingProxyType
 from typing import Final, Literal
 
 from threetears.evals.analysis.bundle.counted import Counting, Decided
 from threetears.evals.analysis.floors import FloorReadings, RateReading, margin_reading, read_floor
-from threetears.evals.analysis.luck import luck_misled
+from threetears.evals.analysis.luck import gap_way, luck_misled
 from threetears.evals.analysis.shown import (
     Call,
     Row,
@@ -89,6 +90,9 @@ class Campaign:
     :ivar aspects: What decides each aspect, one reading an aspect.
     :ivar drop: How far the first candidate's rate lies below the control's on the first aspect; the rest behave alike.
     :ivar arriving: Whether the aspects come one at a time, each read once, and the campaign is read after each.
+    :ivar choice: Whether it names no control, so every pair of its versions on every aspect is a row.
+    :ivar tossed: Whether a coin says which of the first two versions passes each case, the other failing it, and a coin of
+        its own whether each further one does: alike, with every case moving one way as often as versions alike can.
     """
 
     says: str
@@ -101,6 +105,8 @@ class Campaign:
     aspects: tuple[Value, ...] = ("pass",)
     drop: float = 0.0
     arriving: bool = False
+    choice: bool = False
+    tossed: bool = False
 
 
 _NINE: Final[tuple[Value, ...]] = ("pass",) * 9
@@ -109,7 +115,7 @@ _TWENTY_FOUR: Final = tuple(range(5, 121, 5))
 
 #: The campaigns the certification counts. The ``alike`` ones cover the sizes a campaign runs at, from ten cases run once
 #: to a hundred run ten times, from versions that fail nearly everything to ones that pass it, and from one deciding row
-#: to nine; the ``read`` ones are read twenty-four times with no plan, by each test a row can have.
+#: to nine; the ``choice`` ones name no control; the ``read`` ones are read twenty-four times with no plan, by each test a row can have.
 CAMPAIGNS: Final[Mapping[str, Campaign]] = MappingProxyType(
     {
         "alike.10x1": Campaign(
@@ -147,6 +153,21 @@ CAMPAIGNS: Final[Mapping[str, Campaign]] = MappingProxyType(
             candidates=2,
             aspects=("pass", "score", "cost"),
         ),
+        "choice.20x6": Campaign(
+            "twenty cases run six times, passing about 50%, on three aspects",
+            candidates=2,
+            aspects=("pass",) * 3,
+            choice=True,
+        ),
+        # Three pairs over seven cases, the fewest one can be called on: only where every case moved alike.
+        "choice.7x1": Campaign(
+            "seven cases run once, a coin saying which of two versions passes each and another whether the third does",
+            repeats=1,
+            cases=(7,),
+            candidates=2,
+            choice=True,
+            tossed=True,
+        ),
         "read.pass": Campaign("a pass rate, each case run six times", cases=_TWENTY_FOUR, planned=None),
         "read.score": Campaign(
             "a score of 0 to 1, each case run once", repeats=1, cases=_TWENTY_FOUR, planned=None, aspects=("score",)
@@ -170,6 +191,9 @@ NINE_ADDED_AT_MOST: Final = called_at_most(math.fsum(1 / held for held in range(
 def _values(draw: random.Random, design: Campaign, value: Value, drop: float) -> list[float]:
     """One case's value on the control and then on each candidate, the first of them ``drop`` below it."""
     versions = design.candidates + 1
+    if design.tossed:
+        first, *rest = (float(draw.random() < 0.5) for _ in range(versions - 1))
+        return [first, 1.0 - first, *rest]
     if value == "cost":
         level = draw.gauss(-4.0, 1.0)
         return [
@@ -203,20 +227,34 @@ def _row(value: Value, sides: tuple[list[float], list[float]], repeats: int, sha
 def _reads(design: Campaign, draw: random.Random) -> Iterator[tuple[list[Call], list[tuple[list[float], list[float]]]]]:
     """What every read of one campaign calls, in the order read, with each row's two sides as they stood at it."""
     held = [[list[float]() for _ in range(design.candidates + 1)] for _ in design.aspects]
-    decided = [(aspect, arm) for aspect in range(len(design.aspects)) for arm in range(1, design.candidates + 1)]
+    pairs = [
+        (first, second)
+        for first, second in combinations(range(design.candidates + 1), 2)
+        if design.choice or first == 0
+    ]
+    decided = [(aspect, *pair) for aspect in range(len(design.aspects)) for pair in pairs]
     for look, cases in enumerate(design.cases, start=1):
         for at, (value, versions) in enumerate(zip(design.aspects, held, strict=True)):
             for _ in range(cases - len(versions[0])):
                 for side, one in zip(versions, _values(draw, design, value, 0.0 if at else design.drop), strict=True):
                     side.append(one)
-        sides = [(held[aspect][0], held[aspect][arm]) for aspect, arm in decided]
+        sides = [(held[aspect][first], held[aspect][second]) for aspect, first, second in decided]
         share = read_share(design.planned, look)
         rows = [
             _row(design.aspects[aspect], each, design.repeats, share, len(sides))
-            for (aspect, _), each in zip(decided, sides, strict=True)
+            for (aspect, *_), each in zip(decided, sides, strict=True)
         ]
         for came in range(1, len(rows) + 1) if design.arriving else (len(rows),):
             yield call_rows(rows[:came]), sides[:came]
+
+
+def pairs_ahead(name: str, index: int) -> tuple[list[tuple[list[float], list[float]]], list[int]]:
+    """One draw of a choice, for a caller that has the product call it too: each pair's two sides, aspect by aspect, and
+    which way each is called (1 the second ahead, -1 the first, 0 neither)."""
+    ((calls, sides),) = _reads(CAMPAIGNS[name], random.Random(f"campaign-{name}-{index}"))
+    return sides, [
+        gap_way(first, second) if call.shown else 0 for call, (first, second) in zip(calls, sides, strict=True)
+    ]
 
 
 def _campaigns(name: str, indices: Sequence[int]) -> dict[str, int]:

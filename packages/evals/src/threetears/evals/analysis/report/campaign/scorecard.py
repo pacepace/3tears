@@ -2046,7 +2046,7 @@ def _pair_words(pair: PairReading, held: Withheld | None, *, marked: bool = True
 #: What a choice's notes say once: the one family, and that ahead is a reading.
 CHOICE_NOTE = (
     "A pair is read both ways at once, so every pair on every aspect is one family, corrected together. An arm is "
-    "ahead only where the whole interval is one side of zero, and ahead is a reading, not a pick."
+    "ahead only where the gap is shown to be more than luck, and ahead is a reading, not a pick."
 )
 
 
