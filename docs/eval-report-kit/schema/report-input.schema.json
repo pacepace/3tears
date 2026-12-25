@@ -1492,7 +1492,8 @@
        "enum": [
         "uncounted",
         "untimed",
-        "sized"
+        "sized",
+        "chosen"
        ],
        "type": "string"
       },
@@ -1500,7 +1501,7 @@
        "type": "null"
       }
      ],
-     "description": "Why that is not known: the reads before this one are not all counted, when some comparison was added is not recorded, or a test was never measured over so many reads."
+     "description": "Why that is not known: the reads before this one are not all counted, when some comparison was added is not recorded, a test was never measured over so many reads, or what is compared was chosen after the results (`chosen`)."
     },
     "ran_apart": {
      "default": false,

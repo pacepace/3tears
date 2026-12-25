@@ -52,7 +52,7 @@ from threetears.evals.analysis.bundle.comparisons import (
     identical_arms_readings,
 )
 from threetears.evals.analysis.bundle.counted import run_elsewhere
-from threetears.evals.analysis.bundle.deciding import Deciding
+from threetears.evals.analysis.bundle.deciding import DecidedOn
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
 from threetears.evals.analysis.bundle.schema import FamilyComparison, JudgedMeasure
 from threetears.evals.analysis.checks import Check
@@ -172,7 +172,7 @@ def aa_pairs(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None,
     standard: PassStandard,
-    deciding: Deciding,
+    deciding: DecidedOn,
     unfinished: Collection[str],
 ) -> list[AaPair]:
     """Every arm an aspect's runs set up again, each tested against its first set-up on every reading, uncorrected.

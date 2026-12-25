@@ -273,13 +273,15 @@ def _analysed(host: EvalHost, campaign_id: str) -> CampaignLine:
 #: a mean spend or time took the interval that holds its level on skewed data, and again when a mean on a declared range
 #: took Wilson's shape (#1183): each time the ends of those intervals moved, and the labels and every other figure did
 #: not. It was pinned anew at bundle shape 67, where a campaign's comparisons came to be called together (owner ruling,
-#: 2026-12-24): what its contrasts and its rows state is a new figure, and the labels are what they were.
+#: 2026-12-24): what its contrasts and its rows state is a new figure, and the labels are what they were. And again when
+#: what a campaign that asks no question says of itself came to name its pass rate as what decides it, which is one
+#: sentence of the bundle and no figure.
 _FROZEN_LABELS = [
     "Read every invoice line twice an…endor's own wo…",
     "Read every invoice line once and…ndor's own wor…",
     "(none)",
 ]
-_FROZEN_FINGERPRINT = "v3:b34bcb7347fa3b389c78bb49596a2f966b6206fa369cd77445d20cf718e4d346"
+_FROZEN_FINGERPRINT = "v3:e082672f2db4a012d5374d2c7bff22edfd1f9d8e3afc3fc9c91a6ca247b709ae"
 
 
 def test_the_bundle_freezes_the_labels_and_fingerprint_it_froze_before() -> None:

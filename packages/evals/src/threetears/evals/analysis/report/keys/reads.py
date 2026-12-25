@@ -7,6 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import replace
 
+from threetears.evals.analysis.caveats import plan_unshown
 from threetears.evals.analysis.costs import (
     PER_THOUSAND_FACTORS,
     SCOREBOARD_COST,
@@ -69,8 +70,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _text,
     _unstated,
     at_each_look,
-    looks_of,
-    plan_unshown,
+    family_looks,
 )
 from threetears.evals.analysis.report.luck_words import rules_nothing_out
 from threetears.evals.analysis.report.number_forms.kinds import Role
@@ -1121,7 +1121,7 @@ def _family_figure(report_input: ReportInput, family: ContrastFamily, field: str
     what they do hold for: each look, or the looks planned."""
     if field == "family_size":
         return _number(path, family.family_size, "the family's size", "count")
-    unshown = plan_unshown(looks_of(report_input, family.aspect))
+    unshown = plan_unshown(family_looks(report_input, family))
     if field == "alpha":
         read = _number(path, family.alpha, "the family's alpha", "plain")
         if unshown is None:
@@ -1134,7 +1134,7 @@ def _family_figure(report_input: ReportInput, family: ContrastFamily, field: str
         )
     read = _text(path, getattr(family, field), f"the family's {field}")
     if field == "level":
-        return at_each_look(report_input, family.aspect, read)
+        return read if unshown is None else at_each_look(report_input, family.aspect, read)
     if field == "disclosure" and unshown is not None:
         return replace(read, value=disclosure_at_each_look(str(read.value)))
     return read

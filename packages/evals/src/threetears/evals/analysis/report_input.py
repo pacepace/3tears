@@ -134,11 +134,12 @@ class Meta(_Part):
         "most, 0 to 1: 0.05, or more where some comparisons joined after the first results and were not counted until then. "
         "None where nothing decides it, and where that is not known (`called_unknown`).",
     )
-    called_unknown: Literal["uncounted", "untimed", "sized"] | None = Field(
+    called_unknown: Literal["uncounted", "untimed", "sized", "chosen"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="Why that is not known: the reads before this one are not all counted, when some comparison was added is "
-        "not recorded, or a test was never measured over so many reads.",
+        "not recorded, a test was never measured over so many reads, or what is compared was chosen after the results "
+        "(`chosen`).",
     )
     ran_apart: bool = Field(
         default=False,

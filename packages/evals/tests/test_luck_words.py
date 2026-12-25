@@ -12,7 +12,6 @@ import pytest
 
 from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.luck_words import (
-    HOW_TO_READ_LUCK,
     how_to_read_luck,
     luck_band,
     luck_beside,
@@ -99,7 +98,7 @@ def test_a_retired_wording_is_matched(retired: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "plain", ["10 points lower (likely, not shown)", "could be chance", "no clear difference", HOW_TO_READ_LUCK]
+    "plain", ["10 points lower (likely, not shown)", "could be chance", "no clear difference", how_to_read_luck(None)]
 )
 def test_a_plain_wording_is_not(plain: str) -> None:
     assert not RETIRED_UNDECIDED.search(plain)

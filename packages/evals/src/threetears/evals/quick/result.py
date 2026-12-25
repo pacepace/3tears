@@ -253,7 +253,7 @@ class Result:
         A comparison's first line leads on the first of these the contrasts tested; empty when the result was built
         without them.
     :ivar question: The one sentence the comparison answers, as the eval declared it and its campaign asks it; ``None``
-        when none was declared, and every reading is a lead.
+        when none was declared, so every reading decides it, all corrected together.
     :ivar margin: The drop below the control the eval accepts in the pass rate, in the measure's units (a share of 0 to
         1): a version shown within it is no worse than the margin. A non-inferiority question's; ``None`` declares none: a
         question with no margin asks whether a candidate does better (a superiority question), read against zero.

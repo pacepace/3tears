@@ -23,8 +23,9 @@ from threetears.evals.analysis.bundle.assemble import assemble_aspects, assemble
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, FamilyComparison
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings, campaign_readings
+from threetears.evals.analysis.report.blocks import ReportBlock, TableBlock
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
-from threetears.evals.analysis.report.model import CampaignReport
+from threetears.evals.analysis.report.model import CampaignReport, Report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm
@@ -69,6 +70,7 @@ __all__ = [
     "GUARDED",
     "Launch",
     "Moment",
+    "called_columns",
     "campaign_at",
     "minutes",
     "profile_accepting",
@@ -390,6 +392,7 @@ def campaign_at(
     floors: Sequence[DecisionClause] = (),
     primary: Sequence[str] = (),
     choice: bool = False,
+    question: str = QUESTION,
     two_checks: bool = False,
     asks: Sequence[MeritAxis] = (),
     billed: bool = False,
@@ -409,6 +412,7 @@ def campaign_at(
     :param floors: What no version may fall below, on every aspect.
     :param primary: The readings each aspect's design declares primary; empty declares none.
     :param choice: Whether it names no control, and asks which version is ahead.
+    :param question: The question it asks; empty for a campaign that asks none.
     :param two_checks: Whether every trial is graded on a second check too, which it passes: the pass rate is then no one
         check's, so the two are readings apart.
     :param asks: The axes each aspect's question names; none by default, so its pass rate alone decides it.
@@ -450,9 +454,11 @@ def campaign_at(
             id="campaign-moment",
             label=label,
             run_ids=[launch.run_id for launch in here if launch.left is None],
-            design=minimal_aspect_design(merit_axes=list(asks), planned_looks=planned, primary_readings=list(primary)),
-            question=QUESTION,
-            asked_at=minutes(declared),
+            design=minimal_aspect_design(
+                merit_axes=list(asks) if question else None, planned_looks=planned, primary_readings=list(primary)
+            ),
+            question=question,
+            asked_at=minutes(declared) if question else None,
             control=None if choice else named[0],
             margin=margin,
             floors=floors,
@@ -474,7 +480,8 @@ def campaign_at(
             looks_rule=1,
         )
         (aspect,) = one.aspects
-        held.append(aspect.model_copy(update={"membership": _membership(here)}))
+        # The product dates an aspect when it is declared, whether or not its campaign asks a question.
+        held.append(aspect.model_copy(update={"membership": _membership(here), "asked_at": minutes(declared)}))
         base = one if base is None else base.model_copy(update={"floors": [*base.floors, *one.floors]})
     assert base is not None, "a campaign has an aspect"
     campaign = base.model_copy(update={"aspects": held})
@@ -493,3 +500,27 @@ def campaign_at(
     )
     bundles = dict(zip(aspects, assembled, strict=True))
     return Moment(campaign, bundles, campaign_readings(campaign, bundles, arms=read), read)
+
+
+def called_columns(
+    page: CampaignReport, own: Mapping[str, Report] | None = None
+) -> tuple[dict[str, str], dict[str, str]]:
+    """What each of the two columns headed "Called" says of an aspect's pass rate, by the aspect's label: the one arm by arm
+    on the page, and the one in the fold of calls on the aspect's own page.
+
+    :param page: A page of one version against its control, each aspect graded on one check.
+    :param own: Each aspect's own page, by its label; None where ``page`` holds them, as one of several aspects does.
+    :return: The first's words, then the second's.
+    """
+
+    def said(blocks: Sequence[ReportBlock], title: str, on: str | None) -> dict[str, str]:
+        (table,) = [one for one in blocks if isinstance(one, TableBlock) and one.title == title]
+        (called,) = [column.key for column in table.columns if column.header == "Called"]
+        return {on if on is not None else row["aspect"].text: row[called].text for row in table.rows}
+
+    by_aspect = said(page.blocks, "By aspect, arm by arm", None)
+    reports = own if own is not None else {one.aspect: one.report for one in page.aspects if one.aspect in by_aspect}
+    in_folds: dict[str, str] = {}
+    for label, report in reports.items():
+        in_folds |= said(report.blocks, "Calls and statistics", label)
+    return by_aspect, in_folds

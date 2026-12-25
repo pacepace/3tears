@@ -52,7 +52,7 @@ from threetears.evals.schema.models import EvalRun, replicate_of
 __all__ = [
     "AspectVersions",
     "Counting",
-    "Decided",
+    "CountedReadings",
     "VersionRun",
     "count_versions",
     "ordered",
@@ -225,7 +225,7 @@ class AspectVersions(NamedTuple):
     runs: Sequence[VersionRun]
 
 
-class Decided(NamedTuple):
+class CountedReadings(NamedTuple):
     """How many comparisons an aspect counts, as the ones a campaign holds are added up over time.
 
     :ivar over: How many one reading makes over a number of versions.
@@ -264,7 +264,7 @@ class Counting(NamedTuple):
         """The versions that count on an aspect."""
         return tuple(version for version in self.versions if version not in self.late[aspect])
 
-    def over_additions(self, aspects: Mapping[str, Decided]) -> float | None:
+    def over_additions(self, aspects: Mapping[str, CountedReadings]) -> float | None:
         """The sum, over additions, of the comparisons that came over those the campaign held once they had (the module's
         bound); 1 where all were counted at the first read.
 

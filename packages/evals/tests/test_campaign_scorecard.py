@@ -253,15 +253,15 @@ async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_an
     table = _table(page, "pairs")
     assert table.details
     assert [(row["aspect"].text, row["ahead"].text) for row in table.rows] == [
-        ("tone", "alpha"),
-        ("billing", "no separation"),
+        ("tone", "alpha shown better"),
+        ("billing", "no clear difference"),
     ]
     # The matrix marks the arm ahead in its own cell, and no other; each aspect's rate carries the count it is computed
     # over, first (a first-screen rate carries its count).
     matrix = _table(page, "scorecard")
     marks = {row["aspect"].text: {arm: cell.flag for arm, cell in _by_arm(matrix, row).items()} for row in matrix.rows}
     assert marks == {
-        "tone": {"alpha": "57 of 60 trials, 20 cases; ahead of beta", "beta": "18 of 60 trials, 20 cases"},
+        "tone": {"alpha": "57 of 60 trials, 20 cases; shown better than beta", "beta": "18 of 60 trials, 20 cases"},
         "billing": {"alpha": "30 of 60 trials, 20 cases", "beta": "27 of 60 trials, 20 cases"},
         # Two aspects: each arm's pass rate across them closes the matrix, marking nothing.
         aggregate.EQUAL_WEIGHT_ROW: {"alpha": None, "beta": None},
@@ -271,13 +271,14 @@ async def test_a_choice_shows_an_arm_ahead_on_one_aspect_and_no_separation_on_an
     # The scorecard after the first screen; no control-based table.
     markdown = campaign_report_markdown(page)
     assert "<summary>By aspect, pair by pair</summary>" in said and "▸" not in said
-    assert "alpha ahead of beta." in markdown and "the evidence leaves alpha and beta undecided." in markdown
+    assert "alpha shown better than beta (luck under 0.1%)" in markdown
+    assert "no clear difference between alpha and beta (luck 50% or more)" in markdown
 
 
 async def test_a_choice_with_nothing_separated_says_so_on_every_pair() -> None:
     page = await kind_page_of("billing", "refunds")
     table = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "pairs")
-    assert {row["ahead"].text for row in table.rows} == {"no separation"}
+    assert {row["ahead"].text for row in table.rows} == {"no clear difference"}
     assert all(pair.ahead is None for pair in page.readings.pairs)
 
 
@@ -503,14 +504,14 @@ def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_oth
         "v2": "no worse than the margin, luck 25%; floor unclear",
         # v3 ran each case twice where production ran it once, so its luck is withheld.
         "v3": "unclear, no luck figure",
-        "v4": "differed on only 2 cases, too few to tell, luck 50% or more; unclear against the margin; floor broken",
+        "v4": "only 2 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
         # Worse is against zero (owner ruling, 2026-12-24), so the cell says beside it that the drop breaks the floor.
         "v2": "shown worse, luck 2%; floor broken",
-        "v3": "differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin",
-        "v4": "differed on only 1 case, too few to tell, luck 50% or more; unclear against the margin",
+        "v3": "only 1 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin",
+        "v4": "only 1 of 20 cases differed, too few to tell, luck 50% or more; unclear against the margin",
     }
 
 
@@ -933,7 +934,7 @@ def test_a_choice_s_pairs_state_their_joint_guarantee_and_the_methods_each_pair_
     together, a head says how many comparisons a range is adjusted for, and the Methods state each pair's own level, once
     (owner ruling, 2026-12-25)."""
     said = campaign_report_markdown(s2_choice().page())
-    assert "Which arm is shown ahead is read at 95% (adjusted for 3 comparisons)." in said.splitlines()
+    assert "Which arm is shown better is read at 95% (adjusted for 3 comparisons)." in said.splitlines()
     stated = (
         "The 3 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
     )

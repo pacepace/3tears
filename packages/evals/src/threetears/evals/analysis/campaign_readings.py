@@ -45,12 +45,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from statistics import NormalDist, fmean, variance
 from types import MappingProxyType
-from typing import Final, Literal, Self
+from typing import Final, Literal, NamedTuple, Self
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from threetears.evals.analysis.bundle.comparisons import rate_luck
-from threetears.evals.analysis.bundle.deciding import decides_a_choice
+from threetears.evals.analysis.bundle.deciding import chosen_after_results, decides_a_choice
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
     AnalysisContextBundle,
@@ -97,7 +97,13 @@ from threetears.evals.analysis.shown import (
     lost_trials,
     tuned_edge,
 )
-from threetears.evals.analysis.separation import margin_rerun_parts
+from threetears.evals.analysis.separation import (
+    POWER,
+    NoSpread,
+    margin_rerun_parts,
+    reading_cases_to_settle,
+    rerun_read,
+)
 from threetears.evals.analysis.significance import looks_alpha, looks_confidence, read_share
 from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.stats import (
@@ -155,6 +161,8 @@ __all__ = [
     "held_open",
     "open_on_unread",
     "reading_projection",
+    "GapRerun",
+    "gap_rerun",
     "reading_reason",
 ]
 
@@ -1303,6 +1311,49 @@ def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) ->
     if rate is None or not run_cases:
         return None
     return _margin_projection(reading, rate, bundle, arms=(control, reading.arm), cases=run_cases)
+
+
+class GapRerun(NamedTuple):
+    """The run that would call a row better or worse in four of five, were its change what it is here
+    (:func:`gap_rerun`).
+
+    :ivar cases: The cases it runs in all, today's among them unless it is a ``new_campaign``'s.
+    :ivar new_campaign: Whether only a new campaign can call it: this one has no look left, or the question, a control or
+        what a pass is made of was set after its results.
+    :ivar cost_usd: What those cases cost over the two arms; None where unpriced.
+    """
+
+    cases: int
+    new_campaign: bool
+    cost_usd: float | None
+
+
+def gap_rerun(reading: AspectReading, bundle: AnalysisContextBundle, *, rows: int) -> GapRerun | None:
+    """The run that would call a row's change from no change, sized by the rule a written report's ``settle.passed.`` keys
+    size it by (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`, on the sign-flip), so a page and a
+    report state one count for it. A row read against a margin is sized by :func:`reading_projection`.
+
+    :param reading: The row, as read (relabelled for print or not).
+    :param bundle: The evidence of the row's aspect.
+    :param rows: The rows the campaign is decided on (:attr:`CampaignReadings.family_size`).
+    :return: The run; None where the arms do not pair by case, or no size can be promised: every case alike, or past any
+        plan.
+    """
+    spread = None if reading.precision is None else reading.precision.case_spread
+    control = _bundle_control(bundle)
+    if control is None or reading.margin is not None or spread is None or not reading.change:
+        return None
+    looks = bundle.reading_scope.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    late = chosen_after_results(bundle.reading_scope.late_criteria)
+    level, anew = rerun_read(planned, taken, rows, fresh=late)
+    try:
+        cases = reading_cases_to_settle(spread, reading.change, 0.0, level, sided=2, power=POWER, test="sign_flip")
+    except NoSpread:
+        # NOSILENT: no count can be promised, which is no fault: the page then says none.
+        return None
+    each = case_cost_usd(bundle, (control, reading.arm))
+    return GapRerun(cases, anew, None if each is None else cases * each)
 
 
 def _margin_projection(

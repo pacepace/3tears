@@ -71,6 +71,7 @@ from __future__ import annotations
 import math
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import partial
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
 from threetears.evals.analysis.bundle.schema import (
@@ -112,7 +113,7 @@ from threetears.evals.analysis.style import (
     lost_lead_said,
     measure_name,
 )
-from threetears.evals.analysis.report.keys.luck import comparison_change
+from threetears.evals.analysis.report.keys.luck import comparison_change, luck_withheld
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     TOO_FEW,
@@ -865,6 +866,7 @@ def led_sentences(
     on: str = "",
     evidence: Callable[[Verdict], str | None] | None = None,
     also: Sequence[str] = (),
+    words: Callable[[Verdict], str] | None = None,
 ) -> list[str]:
     """The result's sentence for each arm on the measure it leads on (:func:`_lead_measure`), in its verdict's words:
     ``Accuracy: the evidence leaves v2 and v1 undecided.`` A contrast the question does not ask, where one is asked,
@@ -879,14 +881,15 @@ def led_sentences(
         interval, and for an undecided one the cases that would settle it), said after its decision; None says the
         decision alone.
     :param also: What else the evidence tells apart, said after the last arm's decision, before its figures.
+    :param words: What the page's first lines say each verdict came to
+        (:func:`~threetears.evals.analysis.report.aspect.contrasts.contrast_lead`); None says its own words.
     :return: One decision per arm, each with its closing stop and its figures after it.
     """
     led = _led_verdicts(bundle, verdicts, order)
     said = []
     for index, verdict in enumerate(led):
-        decision = (
-            f"{verdict.heading}{on}: {verdict.words}{'' if verdict.aspect is not None or not asked else ', a lead'}"
-        )
+        came_to = verdict.words if words is None else words(verdict)
+        decision = f"{verdict.heading}{on}: {came_to}{'' if verdict.aspect is not None or not asked else ', a lead'}"
         if also and index == len(led) - 1:
             decision += f"; also {'; '.join(also)}"
         figures = evidence(verdict) if evidence is not None else None
@@ -932,6 +935,7 @@ def verdict_line(
     order: Sequence[str] = (),
     evidence: Callable[[Verdict], str | None] | None = None,
     advice: Callable[[Sequence[Verdict]], str | None] | None = None,
+    words: Callable[[Verdict], str] | None = None,
 ) -> VerdictLine:
     """The verdict line, by the first rule that fires (the module docstring's order).
 
@@ -948,6 +952,7 @@ def verdict_line(
     :param advice: The advice over the contrasts on the reading fixed in advance (:func:`advised_verdicts`), said above
         the line (:attr:`VerdictLine.advice`) whatever the line leads on; None, or one that says none, leaves the line
         without.
+    :param words: What the line says each lead verdict came to (:func:`led_sentences`); None says its own words.
     :return: The rule and its sentences.
     """
     boards = bundle.scoreboard
@@ -1005,14 +1010,11 @@ def verdict_line(
     if verdicts:
         if led := _led_verdicts(bundle, verdicts, order):
             others = _also(bundle, verdicts, {verdict.heading for verdict in led})
-            result = " ".join(led_sentences(bundle, verdicts, order, asked=declared_question, evidence=evidence))
-            text = " ".join(
-                led_sentences(bundle, verdicts, order, asked=declared_question, evidence=evidence, also=others)
-            )
+            led_as = partial(led_sentences, bundle, verdicts, order, asked=declared_question, words=words)
+            result = " ".join(led_as(evidence=evidence))
+            text = " ".join(led_as(evidence=evidence, also=others))
             # each decision alone, its closing stop off, as the line says it before its figures (or its "; also")
-            decisions = tuple(
-                said.removesuffix(".") for said in led_sentences(bundle, verdicts, order, asked=declared_question)
-            )
+            decisions = tuple(said.removesuffix(".") for said in led_as())
             return VerdictLine(
                 rule=rule,
                 text=prefix + text + ungraded + _guardrail_sentences(verdicts) + _not_compared_sentences(bundle, arm),
@@ -1043,6 +1045,7 @@ def verdict_line(
     not_compared = _not_compared_sentences(bundle, arm)
     # Whether the line says no reading tells any arm apart from the control (:func:`_undecided`).
     undecided = True
+    tied = ""
     if said and costs_only and read:
         # A cost is never the lead on its own: what the evidence leaves undecided first, then the cost. Only where
         # some arm is read against the control: an arm never compared with it is not undecided.
@@ -1055,6 +1058,9 @@ def verdict_line(
         result = f"{_undecided(bundle, arm, verdicts, _where_undecided(bundle, but_cost=True))}; " + "; ".join(leaning)
     elif read:
         result = _undecided(bundle, arm, verdicts, _where_undecided(bundle))
+        if advised_said and len(advised) == 1 and evidence is not None and arms_tie_on(bundle, advised[0].name):
+            # The advice says the action alone on a tie, so the counts and the range it rests on follow here.
+            tied = f" {evidence(advised[0]) or ''}".rstrip()
     else:
         # Every arm is apart from the control: nothing was compared, so nothing is undecided either, and the line is
         # why (an arm's name is never capitalised as a sentence's opening word would be).
@@ -1068,8 +1074,8 @@ def verdict_line(
     ) + not_compared
     return VerdictLine(
         rule=rule,
-        text=f"{prefix}{result}.{ungraded}{guardrails}",
-        lead=f"{result}.",
+        text=f"{prefix}{result}.{tied}{ungraded}{guardrails}",
+        lead=f"{result}.{tied}",
         decisions=(result,),
         undecided=undecided,
         by_luck=undecided and _least_lucky(bundle, verdicts) is not None,
@@ -1291,30 +1297,43 @@ def _graded_contrasts(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]
 
 def _changes(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[ChangeLuck | None]:
     """What each contrast comes to by its luck, as its row reads it; None where it holds none."""
-    held = {
-        (one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id): one
-        for family in bundle.multiple_comparisons.families
-        for one in family.comparisons
-    }
     return [
-        comparison_change(bundle, one)
-        if (one := held.get((said.reading, said.name, said.variant_key, said.apparatus_class_id))) is not None
-        else None
+        comparison_change(bundle, one) if (one := _comparison_of(bundle, said)) is not None else None
         for said in verdicts
     ]
 
 
+def _comparison_of(bundle: AnalysisContextBundle, said: Verdict) -> FamilyComparison | None:
+    """The comparison a contrast's verdict was read from; None where no family holds it."""
+    place = (said.reading, said.name, said.variant_key, said.apparatus_class_id)
+    return next(
+        (
+            one
+            for family in bundle.multiple_comparisons.families
+            for one in family.comparisons
+            if (one.reading, one.name, one.contrast.variant_key, one.contrast.apparatus_class_id) == place
+        ),
+        None,
+    )
+
+
 def _leaning_costs(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict]) -> list[str]:
-    """Each cost left undecided that luck is unlikely to give, as its row says it: a line that said no
-    reading differs would deny it."""
+    """Each cost left undecided that luck is unlikely to give, or that changed by the same amount on every case, which no
+    test can set against luck, as its row says it: a line that said no reading differs would deny it."""
+
+    def leans(verdict: Verdict) -> bool:
+        if verdict.luck is not None:
+            return not could_be_chance(verdict.luck)
+        found = _comparison_of(bundle, verdict)
+        return found is not None and luck_withheld(bundle, found) == "constant"
+
     return [
         f"{verdict.heading}: {verdict.words}"
         for verdict in verdicts
         if verdict.kind == "contrast"
         and verdict.outcome == "not_separated"
         and _is_cost(verdict.name, bundle)
-        and verdict.luck is not None
-        and not could_be_chance(verdict.luck)
+        and leans(verdict)
         and not graded_contrast(bundle, verdict)
     ]
 

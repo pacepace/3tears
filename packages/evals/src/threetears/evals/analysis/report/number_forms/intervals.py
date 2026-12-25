@@ -6,9 +6,10 @@ from __future__ import annotations
 
 import re
 
+from threetears.evals.analysis.caveats import plan_unshown
 from threetears.evals.analysis.report.keys.figure import Figure
 from threetears.evals.analysis.checks import Looks
-from threetears.evals.analysis.report.keys.vocabulary import joint_level, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import joint_level
 from threetears.evals.analysis.report.parts.look import Quantity, figure_text
 from threetears.evals.analysis.report.number_forms.policy import policy_level
 from threetears.evals.analysis.report.parts.words import (

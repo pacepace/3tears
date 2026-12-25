@@ -77,7 +77,7 @@ from threetears.evals.analysis.report.keys.reads import (
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_against
 from threetears.evals.analysis.report.keys.names import arms_shown, input_check_name
 from threetears.evals.analysis.report.keys.resolve import format_figure, held_figure, resolve
-from threetears.evals.analysis.report.keys.vocabulary import looks_of
+from threetears.evals.analysis.report.keys.vocabulary import family_looks, looks_of
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.number_forms.printed import ColumnMoney, MeasureForm
@@ -651,7 +651,8 @@ def _level(report_input: ReportInput, forms: PageForms, contrast: Contrast, *, e
         None,
     )
     level = contrast.level or (family.level if family is not None else None)
-    return forms.confidence(level, family, looks_of(report_input, contrast.aspect)).text if level else None
+    looks = looks_of(report_input, contrast.aspect) if family is None else family_looks(report_input, family)
+    return forms.confidence(level, family, looks).text if level else None
 
 
 def _called_verdict(contrast: Contrast) -> TableCell:

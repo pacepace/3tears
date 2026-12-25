@@ -8,6 +8,7 @@ import pytest
 
 from threetears.evals.analysis import CampaignReport, build_code_only_report, campaign_readings, campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.kernel.declaration import CampaignCall, OverriddenBar
@@ -101,13 +102,13 @@ async def test_a_call_that_keeps_the_control_overrides_nothing() -> None:
 
 async def test_a_choice_aspect_every_arm_ties_on_sets_its_plain_conclusion_in_bold_as_the_other_aspects() -> None:
     """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie on the pass rate,
-    concludes plainly that the evidence leaves them undecided, so that is bold too."""
+    concludes plainly that there is no clear difference between them, so that is bold too."""
     page = await kind_page_of("billing", "refunds")
     (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
 
     assert lead.emphasis == [
-        "On billing, the evidence leaves alpha and beta undecided",
-        "On refunds, the evidence leaves alpha and beta undecided",
+        "On billing, no clear difference between alpha and beta (luck 50% or more)",
+        "On refunds, no clear difference between alpha and beta",
     ]
 
 
@@ -121,10 +122,15 @@ async def test_a_choice_with_no_report_leads_on_its_pairs_then_lays_the_pairs_ou
     assert page.readings.kind == "choice" and "recommendation" not in page.json_document()
     # The lead is each aspect's pairs; the cost's routing is a Design & provenance row, not a first-screen line.
     lead = (
-        "On billing, the evidence leaves alpha and beta undecided. On refunds, the evidence leaves alpha and "
-        "beta undecided."
+        "On billing, no clear difference between alpha and beta (luck 50% or more). On refunds, no clear difference between "
+        "alpha and beta."
     )
-    assert opening(page) == [("verdict", lead)]
+    # Its pairs are what the campaign is decided on, so what luck means and how often it would show a gap follow the lead.
+    assert opening(page) == [
+        ("verdict", lead),
+        ("comparisons", how_to_read_luck(2, rereads=True)),
+        ("comparisons", shown_means(0.05, fewest=20)),
+    ]
     # The pairs are code's readings, laid out after the answer wherever the scorecard puts them.
     # The lead's words as printed: the undecided reading it first says is linked inside it, each decision in bold.
     markdown, html = campaign_report_markdown(page), _unbolded(unlinked(campaign_report_html(page)))

@@ -27,7 +27,7 @@ from functools import cache
 from types import MappingProxyType
 from typing import Final, Literal
 
-from threetears.evals.analysis.bundle.counted import Counting, Decided
+from threetears.evals.analysis.bundle.counted import CountedReadings, Counting
 from threetears.evals.analysis.floors import FloorReadings, RateReading, margin_reading, read_floor
 from threetears.evals.analysis.luck import luck_misled
 from threetears.evals.analysis.shown import (
@@ -373,7 +373,10 @@ def foreseen_at_most(brought: int) -> float:
         {"first": {"v2": first}, "second": {"v2": first}},
         {"first": first, "second": later},
     )
-    held = {"first": Decided(int, 2, 2, open_ended=True), "second": Decided(int, brought, 2, open_ended=True)}
+    held = {
+        "first": CountedReadings(int, 2, 2, open_ended=True),
+        "second": CountedReadings(int, brought, 2, open_ended=True),
+    }
     over = counting.over_additions(held)
     assert over is not None, "every time is recorded"
     return called_at_most(over, [(1, 1)] * 2)

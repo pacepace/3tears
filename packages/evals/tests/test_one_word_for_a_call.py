@@ -23,7 +23,15 @@ from typing import Any, Literal
 
 import pytest
 
-from packages.evals.tests.campaign_moment_support import BEFORE, CONTROL, Launch, Moment, campaign_at, raised
+from packages.evals.tests.campaign_moment_support import (
+    BEFORE,
+    CONTROL,
+    Launch,
+    Moment,
+    called_columns,
+    campaign_at,
+    raised,
+)
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
 from threetears.evals.analysis.analyst.cited import contrast_key
 from threetears.evals.analysis.report.blocks import ChartBlock, TableBlock
@@ -49,9 +57,9 @@ _ARM, _COST = "1017", "production_replicating_cost"
 #: a range, and in the one sentence that explains it.
 _RETIRED = re.compile(
     r"\bclearly\b|\bis clear\b|\(clear\)|\bpartly\b|\blikely\b(?! ranges?\b)(?! [\w ]+, not shown)(?!, not shown)"
-    r"(?! up to 10%)(?! up to a luck of 10%)"
+    r"(?! up to 10%)(?! up to a luck of 10%)(?! better or worse, but not shown)"
 )
-_EXPLAINS = re.compile(r"A gap is shown (?:when|where)")
+_EXPLAINS = re.compile(r"\ba gap is shown\.")
 #: A level in the head of a change's range.
 _LEVEL = re.compile(r"\d%")
 _RANGE_HEADS = re.compile(
@@ -193,13 +201,20 @@ def _dropped(worse: int, *, base: int = 14) -> list[int]:
 
 _THREE = {"billing": BEFORE, "tone": BEFORE, "refunds": BEFORE}
 
-#: One called better and one leaning so; one called worse; a cost that is a lead; and a single comparison.
+#: One called better and one leaning so; one called worse; one called worse and shown within its margin; a cost that is a
+#: lead; and a single comparison.
 _CAMPAIGNS: dict[str, Callable[[], Moment]] = {
     "better": lambda: campaign_at(
         [*_pair("billing", raised(9)), *_pair("tone", raised(6))], aspects=_THREE, planned=1, two_checks=True
     ),
     "worse": lambda: campaign_at(
         [*_pair("billing", _dropped(11), base=14), *_pair("tone", _dropped(6), base=14)], aspects=_THREE, planned=1
+    ),
+    "accepted": lambda: campaign_at(
+        [*_pair("billing", _dropped(7, base=20), base=20), *_pair("tone", raised(1))],
+        aspects=_THREE,
+        planned=1,
+        margin=60,
     ),
     "billed": lambda: campaign_at(_pair("billing", raised(9)), billed=True, planned=1),
     "again": lambda: campaign_at([*_pair("billing", raised(9)), *_pair("billing", raised(9), at=300.0)]),
@@ -227,29 +242,28 @@ def test_a_campaigns_pages_say_one_word_for_a_call_and_explain_it_once(name: str
         assert len(_EXPLAINS.findall(page)) <= 1
     first, *_ = _pages(moment)
     said = next(line for line in first.splitlines() if _EXPLAINS.search(line))
-    assert "A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that." in said
+    assert (
+        "At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse, but not shown. Over 10% it could be "
+        "chance."
+    ) in said
     assert "at most 1 campaign in 20 would show any" in first, "the promise stays"
 
 
-@pytest.mark.parametrize(("name", "called"), [("better", "shown better"), ("worse", "shown worse")])
-def test_both_columns_of_what_is_called_say_one_word_for_one_gap(name: str, called: str) -> None:
+@pytest.mark.parametrize(
+    ("name", "called"),
+    [
+        ("better", ("shown better", "No call")),
+        ("worse", ("shown worse", "No call")),
+        ("accepted", ("shown worse, within the margin", "no worse than the margin")),
+    ],
+)
+def test_both_columns_of_what_is_called_say_one_word_for_one_gap(name: str, called: tuple[str, str]) -> None:
     """A gap in the pass rate stands under "Called" on the campaign's page, arm by arm, and again in the fold of calls
-    on its aspect's page: the first said "shown better" where the second said "Better"."""
-    moment = _CAMPAIGNS[name]()
-    (arm_by_arm,) = [one for one in _tables(moment) if one.title == "By aspect, arm by arm"]
-    (head,) = [column.key for column in arm_by_arm.columns if column.header == "Called"]
-    by_aspect = {row["aspect"].text: row[head].text for row in arm_by_arm.rows}
-    in_folds = {}
-    for one in [aspect for aspect in moment.report.aspects if aspect.aspect in by_aspect]:
-        (fold,) = [
-            block
-            for block in one.report.blocks
-            if isinstance(block, TableBlock) and block.title == "Calls and statistics"
-        ]
-        assert [column.header for column in fold.columns].count("Called") == 1
-        (said,) = [row["called"].text for row in fold.rows]
-        in_folds[one.aspect] = said
-    assert by_aspect["billing"] == called and by_aspect["tone"] == "No call"
+    on its aspect's page: the first said "shown better" where the second said "Better", and of a drop shown inside its
+    margin one said it is worse where the other said it is no worse. ``test_quick_yes_no_reads.py`` holds a quick page's two
+    to the same."""
+    by_aspect, in_folds = called_columns(_CAMPAIGNS[name]().report)
+    assert (by_aspect["billing"], by_aspect["tone"]) == called
     assert {on: said.lower() for on, said in in_folds.items()} == {on: said.lower() for on, said in by_aspect.items()}
 
 

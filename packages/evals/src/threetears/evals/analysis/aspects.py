@@ -78,8 +78,8 @@ class AspectDeclaration(EvalDocumentModel):
     design: AspectDesign = Field(
         description=(
             "What this aspect set out to vary and hold itself to. Its `merit_axes` say what the question asks about "
-            "here: None when the campaign asks no question, so every reading is exploratory though a design is "
-            "declared; empty for an unscoped question, which asks about every axis."
+            "here: None when the campaign asks no question of it, so its pass rate decides it and every other "
+            "reading is a lead; empty for an unscoped question, which asks about every axis."
         )
     )
     control: CampaignArm | None = Field(

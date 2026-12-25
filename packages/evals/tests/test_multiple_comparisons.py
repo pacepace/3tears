@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 
 import random
 from collections.abc import Sequence
+from typing import Any
 from dataclasses import replace
 
 import pytest
@@ -403,7 +404,9 @@ class TestWhatAFamilyCovers:
         family = _family(bundle)
         assert bundle.multiple_comparisons.withheld is None
         assert (family.aspect, family.merit_axes, family.family_size) == (None, [], 1)
-        assert family.disclosure.startswith("This campaign asks no question of this aspect, so what it finds is a lead")
+        assert family.disclosure.startswith(
+            "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead. "
+        )
         leads = bundle.multiple_comparisons.exploratory
         assert leads is not None and {c.verdict for c in leads.comparisons} == {"not_separated"}
 
@@ -438,11 +441,35 @@ class TestWhatAFamilyCovers:
         assert borderline.verdict == "not_separated"
         assert borderline.p_adjusted is None
 
-    def test_no_control_means_no_family(self) -> None:
-        bundle = _bundle([CLEAR], control=None)
+    @pytest.mark.parametrize(
+        ("control", "graded", "said"),
+        [
+            (
+                None,
+                {"differences": [CLEAR]},
+                "No version is named the control, so nothing is compared with one here. The versions are compared with each "
+                "other in the scorecard, under By aspect, pair by pair.",
+            ),
+            # Versions are compared two by two on the pass rate alone, and a score fails no trial.
+            (
+                None,
+                {"differences": [], "accuracy": ([0.5] * 12, [0.6] * 12)},
+                "No version is named the control, so nothing is compared with one here.",
+            ),
+            (
+                "gone",
+                {"differences": [CLEAR]},
+                "The version named the control has no results here, so nothing is compared with it.",
+            ),
+        ],
+        ids=["none named", "none named and no pass rate", "no results"],
+    )
+    def test_no_control_means_no_family_and_says_where_the_versions_are_compared(
+        self, control: str | None, graded: dict[str, Any], said: str
+    ) -> None:
+        bundle = _bundle(control=control, **graded)
         assert bundle.multiple_comparisons.families == []
-        assert bundle.multiple_comparisons.withheld is not None
-        assert "No control resolved" in bundle.multiple_comparisons.withheld
+        assert bundle.multiple_comparisons.withheld == said
 
     def test_a_contrast_is_paired_with_the_control_on_its_own_rig_only(self) -> None:
         """Two rigs: each contrast cell meets the control cell of its rig, never the other's."""

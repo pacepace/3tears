@@ -75,6 +75,7 @@ from dataclasses import dataclass
 from typing import NamedTuple, get_args
 
 from threetears.evals.analysis.analyst.cited import CitedFigure
+from threetears.evals.analysis.caveats import plan_unshown
 from threetears.evals.analysis.analyst.compare import ComparisonRow
 from threetears.evals.analysis.analyst.levers import EffectRow, InteractionRow
 from threetears.evals.analysis.report.charts import (
@@ -182,7 +183,7 @@ from threetears.evals.analysis.report.keys.luck import (
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.keys.separation import correction_words, pairing_contrast
-from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import family_looks, joint_level
 from threetears.evals.analysis.report_input import (
     Contrast,
     ContrastFamily,
@@ -1523,7 +1524,7 @@ def strict_ranges(context: ChartContext, reference: ChartReference | None, *, ca
     """
     families = _drawn_families(context) if context.query.source in ("contrasts", "compare") else []
     family = families[0] if len(families) == 1 and families[0].level == context.level else None
-    looks = looks_of(context.report_input, family.aspect) if family is not None else None
+    looks = family_looks(context.report_input, family) if family is not None else None
     joint = joint_level(family, looks)
     size = joint[1] if joint is not None else None
     drawn = reference.kind if reference is not None else "margin" if context.query.source == "readings" else None
@@ -1570,7 +1571,7 @@ def _family_level(context: ChartContext) -> str:
     # family's, as a forest of the contrast has it.
     families = _drawn_families(context)
     family = families[0] if len(families) == 1 else None
-    looks = looks_of(context.report_input, family.aspect) if family is not None else None
+    looks = family_looks(context.report_input, family) if family is not None else None
     return context.forms.confidence(context.level, family, looks).text
 
 

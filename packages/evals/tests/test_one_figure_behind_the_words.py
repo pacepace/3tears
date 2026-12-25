@@ -20,8 +20,10 @@ from typing import Any
 
 import pytest
 
-from threetears.evals import Eval, Result
+from threetears.evals import Answer, Eval, Result
 from threetears.evals.analysis.gate import gate_verdicts
+from threetears.evals.analysis.caveats import from_states
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.blocks import TableBlock
 from threetears.evals.analysis.report.call import every_caveat
@@ -31,7 +33,8 @@ from threetears.evals.analysis.report.doc_page.model import DocCompare
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, contrast_luck, contrast_said
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, change_luck, contrast_luck, contrast_said
+from threetears.evals.analysis.report.keys.resolve import resolve
 from threetears.evals.analysis.report.luck_words import LUCK_WITHHELD
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
@@ -202,8 +205,8 @@ def test_the_word_the_range_the_verdict_and_the_token_agree(build: Callable[[], 
 
 #: What a surface comes to on a comparison, by its words: the first of these they hold.
 _COMES_TO = (
-    ("worse, inside", r"worse.*within the margin"),
-    ("inside", r"no worse than the margin"),
+    ("worse, inside", r"worse.*within the (?:\S+-\w+ )?margin"),
+    ("inside", r"no worse than the margin|no more than \S+ \S+ worse(?: than \S+)?, the most you accept"),
     ("not judged", r"not judged|there is no verdict"),
     ("open", r"not shown|no clear difference|too few to tell|no separation|undecided|unclear|no call|not measured"),
     ("better", r"\bbetter\b|\bimproved\b"),
@@ -389,15 +392,54 @@ def test_a_choice_says_the_same_of_a_pair_everywhere() -> None:
             if one["measure"].text == "Pass rate" and one["arm"].text == f"{contrast.arm} against {contrast.control}"
         ]
         assert row["verdict"].text.lower() == luck.verdict().lower()
-        assert fold["ahead"].text == (pair.ahead or "no separation")
-        other = second if pair.ahead == first else first
+        higher, lower = (first, second) if pair.change >= 0 else (second, first)
+        from_it = change_luck(report_input, higher, lower, "passed", abs(pair.change), aspect=held.id, kind="trial")
+        assert from_it is not None and fold["ahead"].text == from_it.verdict(higher)
+        assert fold["luck"].text == from_it.figure
+        assert from_it.beside(from_it.clause(higher, lower, figure=False)) in lead
         if pair.ahead is None:
             assert not luck.shown and _comes_to(luck.verdict()) == "open"
-            assert f"leaves {first} and {second} undecided" in lead
-            assert f"ahead of {second}" not in of[first] and f"ahead of {first}" not in of[second]
+            assert f"better than {second}" not in of[first] and f"better than {first}" not in of[second]
         else:
             assert _comes_to(luck.verdict()) == ("better" if pair.ahead == contrast.arm else "worse")
-            assert f"{pair.ahead} ahead of {other}" in lead and f"ahead of {other}" in of[pair.ahead]
+            assert f"{higher} shown better than {lower} (luck " in lead and f"shown better than {lower}" in of[higher]
+    # The figure in the first sentence is explained under it, among as many as were read together.
+    assert "on any of the campaign's 3 deciding comparisons" in moment.page()
+    assert "at most 1 campaign in 20 would show any gap" in moment.page()
+
+
+def test_a_choice_that_asks_nothing_says_its_pairs_as_it_is_decided_on_them() -> None:
+    """With no control and no question the campaign is still decided on its pairs, so neither its first sentence nor its
+    table calls one a lead."""
+    named = {CONTROL: BEFORE, "v2": BEFORE}
+    launches = [Launch(CONTROL, raised(0)), Launch("v2", raised(9))]
+    page = _at(launches, choice=True, arms=named, question="").page()
+    lead = next(line for line in page.splitlines() if line.startswith("**"))
+    assert (
+        lead.startswith(f"**v2 shown better than {CONTROL} (luck ")
+        or f", v2 shown better than {CONTROL} (luck " in lead
+    )
+    assert f"shown better than {CONTROL}" in next(line for line in page.splitlines() if line.startswith("| billing |"))
+    before_the_folds = page[: page.index("## Design & provenance")]
+    assert "a lead" not in before_the_folds
+
+
+def test_a_choice_past_its_plan_judges_no_pair_and_says_so_once() -> None:
+    """A plan with no reads left calls no pair, however far apart its versions are: the first line says which read this is and
+    what to do, no pair has a luck figure, and nothing says what a call would be read at."""
+    named = {CONTROL: BEFORE, "v2": BEFORE, "v3": BEFORE}
+    once = [Launch(CONTROL, raised(0)), Launch("v2", raised(9)), Launch("v3", raised(4))]
+    twice = [replace(one, at=200.0 * look, starts=20 * look) for look in range(2) for one in once]
+    read, spent = (_at(launches, choice=True, arms=named, planned=1) for launches in (once, twice))
+    assert _first(spent) == (
+        "**No pair is judged, since this is read 2 of a plan of 1. Ask the question again in a new campaign.**"
+    )
+    (pairs,) = [one for one in _tables(spent) if one.name == "pairs"]
+    assert [(row["luck"].text, row["ahead"].text) for row in pairs.rows] == [
+        ("not measured", "not judged: read past the last look planned")
+    ] * 3
+    for said in ("no clear difference", "“Luck” is how often", "Which arm is shown better is read at"):
+        assert (said in read.page().replace("No clear", "no clear")) and said not in spent.page(), said
 
 
 @pytest.mark.parametrize("status", ["running", "failed", "cancelled"])
@@ -406,7 +448,7 @@ def test_a_choice_says_which_pair_it_calls_beside_the_ones_that_wait(status: Eva
     moment = _at(_beside(status), choice=True, arms={CONTROL: BEFORE, "v2": BEFORE, "v3": BEFORE})
     first, *_ = [line for line in moment.page().splitlines() if line.startswith("**")]
     assert "no verdict" not in first
-    assert re.search(rf"{CONTROL} ahead of v2\b", first)
+    assert f"{CONTROL} shown better than v2 (luck " in first
     assert [first.count(f"{one} and v3 not judged yet (a run has not finished)") for one in (CONTROL, "v2")] == [1, 1]
 
 
@@ -501,7 +543,7 @@ def _promise(table: DocCompare) -> str:
     (at,) = [
         at
         for at, note in enumerate(table.notes)
-        if "A gap is shown when its luck is 5% or less, likely up to 10%" in note
+        if "At 5% or less, a gap is shown. Over 5% and up to 10% it is likely better or worse" in note
     ]
     assert "“Luck” is how often" in table.notes[at]
     return table.notes[at + 1]
@@ -619,7 +661,8 @@ async def test_a_quick_question_with_a_margin_gives_one_figure_wherever_it_is_sa
 ) -> None:
     """A quick comparison's margin is read by its bet, which holds however often it is read, and never by the test a
     campaign's pays for its looks by. Whether v2 is within the 10 points allowed is one answer in its verdict, its advice,
-    its gate, its page's row and the word there, and how far behind it could be is one figure in all that say it."""
+    its gate, its page's row and the word there, and how far behind it could be is one figure in all that say it: the
+    page's method, and why it is not met. The first lines give the likely range's worst case alone."""
     arms = {"v1": _answering("v1", wrong[0], ()), "v2": _answering("v2", wrong[1], unanswered)}
     result = await Eval(
         [{"id": f"c{index:02d}", "n": index} for index in range(60)],
@@ -646,11 +689,11 @@ async def test_a_quick_question_with_a_margin_gives_one_figure_wherever_it_is_sa
     (cells,) = [line for line in page.splitlines() if re.match(r"\| yes no \| v2 \| 60 \| \d+ of ", line)]
     assert cells.endswith(f"| 10 | {reads} |")
     behind = [
-        *re.findall(r"^yes no: Advice: .*?(?:At worst it is|could be up to) (\d+) points behind", str(result)),
-        *re.findall(r"to be as much as ([\d.]+) points worse\. The evidence", str(result)),
+        *re.findall(r"own test, which allows v2 to be as much as ([\d.]+) points worse\.", page),
         *re.findall(r"it could be as much as ([\d.]+)\)", page),
     ]
-    assert len(behind) == 3 - met - bool(unanswered), behind
+    assert len(behind) == 2 - met, behind
+    assert "own test" not in str(result) and str(result).count("as much as") == 1
     assert {round(float(one)) for one in behind} == {round(-ends[0])}, behind
 
 
@@ -861,6 +904,57 @@ def test_a_lead_prints_one_range() -> None:
 # --- what a page promises ------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("question", ["Is v2 better?", ""], ids=["asked", "not asked"])
+@pytest.mark.parametrize(
+    ("control_at", "aspect_at", "chosen"),
+    [
+        (BEFORE, BEFORE, None),
+        (500.0, BEFORE, "The control on billing was set after"),
+        (BEFORE, 500.0, "The aspect on billing was set after"),
+    ],
+    ids=["both before", "the control after", "the aspect after"],
+)
+def test_what_is_compared_chosen_after_the_results_is_said_and_no_rate_is_promised(
+    control_at: float, aspect_at: float, chosen: str | None, question: str
+) -> None:
+    """Whichever version reads worst could be named the control once the results are in, so nothing says how often luck alone
+    would then show a gap. The page says it was chosen late and states no rate, whether or not a question is asked: the
+    pass rate is called either way."""
+    moment = campaign_at(
+        _pair("billing", raised(9)),
+        aspects={"billing": aspect_at},
+        arms={CONTROL: control_at, "v2": BEFORE},
+        question=question,
+        planned=1,
+    )
+    page, promised = moment.page(), moment.written_from.meta
+    assert "v2 is 45 points higher than production, shown better" in page
+    first, methods = page.split("\n## Scorecard\n")[0], page.split("\n## Methods\n")[1]
+    unknown = "is not known: what is compared was chosen after the results."
+    if chosen is None:
+        assert "in advance" not in page and "chosen after" not in page
+        assert "at most 1 campaign in 20 would show any gap." in first
+        assert "wrongly shown better or worse is at most 5%." in methods
+        assert (promised.called_at_most, promised.called_unknown) == (0.05, None)
+    else:
+        assert chosen in page
+        assert f"How often luck alone would show a gap here {unknown}" in first and "1 campaign in 20" not in page
+        assert f"How often luck alone would show a gap here {unknown}" in methods and "wrongly shown" not in methods
+        assert (promised.called_at_most, promised.called_unknown) == (None, "chosen")
+
+
+def test_an_analysis_stored_before_a_late_control_was_recorded_says_nothing_new_of_it() -> None:
+    """One stored when a late control was recorded only under a question holds no word of it: its page says what it said, and
+    never that the control was chosen in time."""
+    moment = campaign_at(_pair("billing", raised(9)), arms={CONTROL: 500.0, "v2": BEFORE}, question="", planned=1)
+    held = moment.bundles["billing"]
+    assert [one.criterion for one in held.reading_scope.late_criteria] == ["control"]
+    scope = held.reading_scope.model_copy(update={"late_criteria": []})
+    page = replace(moment, bundles={"billing": held.model_copy(update={"reading_scope": scope})}).page()
+    assert "at most 1 campaign in 20 would show any gap." in page
+    assert "in advance" not in page and "chosen" not in page.split("\n## Methods\n")[0]
+
+
 @pytest.mark.parametrize(("added", "rate"), [(0, "5%"), (5, "8%")])
 def test_a_choice_says_how_often_luck_alone_would_put_any_version_ahead(added: int, rate: str) -> None:
     """The same promise a page with a control makes, and why the rate is over 5% where versions joined with no plan."""
@@ -873,9 +967,9 @@ def test_a_choice_says_how_often_luck_alone_would_put_any_version_ahead(added: i
         choice=True,
         arms={CONTROL: BEFORE, "v2": BEFORE},
     )
-    (said,) = [line for line in moment.page().splitlines() if "wrongly shown ahead" in line]
+    (said,) = [line for line in moment.page().splitlines() if "wrongly shown better" in line]
     assert said.startswith(
-        "If the versions behave alike on every case, the chance that anything is wrongly shown ahead"
+        "If the versions behave alike on every case, the chance that anything is wrongly shown better"
     )
     assert f"is at most {rate}." in said
     assert (COUNTED_SINCE in said) == (added > 0)
@@ -916,10 +1010,188 @@ def test_comparisons_added_with_no_plan_say_the_higher_rate_and_why() -> None:
     assert COUNTED_SINCE in promised
 
 
+# --- what the first lines say, and what to do next ------------------------------------------------------------------
+
+
+def _first(moment: Moment) -> str:
+    """The first bold line of the page: what it found, and what to do next."""
+    return next(line for line in moment.page().splitlines() if line.startswith("**"))
+
+
+@pytest.mark.parametrize(
+    ("planned", "where"), [(1, "in a new campaign"), (None, "in all")], ids=["one look", "no plan"]
+)
+def test_a_likely_gap_says_how_many_cases_would_show_it_as_a_written_report_counts_them(
+    planned: int | None, where: str
+) -> None:
+    """The first line sizes the run that would show the gap, from the row's own spread, and the key a writer cites the
+    count by gives the same one. A plan already spent needs a campaign of its own."""
+    moment = campaign_at(_pair("billing", raised(5 if planned else 6)), planned=planned, billed=True)
+    said = re.search(
+        rf"To show v2 better takes about (\d+) cases {where} \(\$0\.\d+\), if it differs as it did here\.",
+        _first(moment),
+    )
+    assert said is not None, _first(moment)
+    cited = resolve("settle.passed.billing.v2.production.cases_needed_80", moment.written_from).value
+    assert int(said[1]) == cited
+
+
+def test_a_spent_plan_is_named_for_what_it_is_with_what_to_do_next_said_once() -> None:
+    """Two aspects read twice on a plan of one: neither is judged, each says which read this is and of how many, and what to
+    do about it stands once, last."""
+    twice = [
+        replace(one, at=200.0 * look, starts=20 * look)
+        for look in range(2)
+        for aspect in ("billing", "tone")
+        for one in _pair(aspect, raised(9))
+    ]
+    moment = campaign_at(twice, aspects=_TWO, planned=1)
+    first = _first(moment)
+    assert "Its design planned one look and this is look 2, so " in moment.page()
+    assert first.count("not judged: this is read 2 of a plan of 1") == 2
+    assert first.endswith("Ask the question again in a new campaign.**")
+    assert first.count("new campaign") == 1 and "luck" not in first
+
+
+def test_what_would_settle_an_open_margin_follows_every_aspect_s_result() -> None:
+    """The first line gives each aspect's result before it says what would settle one, and beside a size that would, says on
+    which aspect no number of cases would: nobody pays for a run that cannot settle it."""
+    launches = [*_pair("billing", _dropped(5), base=14), *_pair("tone", _dropped(1), base=14)]
+    first = _first(campaign_at(launches, aspects=_TWO, planned=1, margin=20.0))
+    results, _, steps = first.partition("To show v2 no more than 20 points worse on tone takes about ")
+    assert "Pass rate on billing: " in results and "Pass rate on tone: " in results and "takes" not in results
+    assert re.match(r"\d+ cases in all\b.*, if it differs as it did here\. ", steps)
+    assert steps.endswith("On billing no number of cases would: v2 is already past the 20 points.**")
+
+
+@pytest.mark.parametrize(
+    ("worse", "margin", "first_said", "cell"),
+    [
+        (8, 80.0, "shown worse, within the 80-point margin you accept: ", "shown worse, within the margin, luck 0.8%"),
+        (1, 40.0, "no more than 40 points worse, the most you accept. ", "no worse than the margin, luck 50% or more"),
+    ],
+    ids=["shown worse", "not shown worse"],
+)
+def test_the_first_line_says_how_big_the_margin_is_and_a_cell_names_it(
+    worse: int, margin: float, first_said: str, cell: str
+) -> None:
+    """A reader meets the margin in the first line, so it says how much worse you said you would accept; a cell has no room,
+    and the glossary says what a margin is."""
+    moment = campaign_at(_pair("billing", _dropped(worse), base=14), planned=1, margin=margin)
+    assert first_said in _first(moment) and f"({cell})" in moment.page()
+    assert GLOSSARY["margin"] == "The biggest drop you said you would accept, declared before the run."
+
+
+def test_a_gap_over_too_few_cases_apart_says_how_many_of_how_many() -> None:
+    """Three of twenty cases came out differently, which no luck could call: the line and the cell both count them out of all
+    the cases, so nobody reads three as the size of the test."""
+    moment = campaign_at(_pair("billing", raised(3)), planned=1)
+    assert "but only 3 of 20 cases came out differently, too few to tell: luck alone would do this" in _first(moment)
+    assert "(only 3 of 20 cases differed, too few to tell, luck " in moment.page()
+
+
+@pytest.mark.parametrize(
+    ("moment", "explained"),
+    [
+        (lambda: campaign_at(_pair("billing", raised(9)), planned=1), True),
+        (
+            lambda: campaign_at(
+                [
+                    replace(one, at=200.0 * look, starts=20 * look)
+                    for look in (0, 1)
+                    for one in _pair("billing", raised(9))
+                ],
+                planned=1,
+            ),
+            False,
+        ),
+        (
+            lambda: campaign_at(
+                [Launch(CONTROL, raised(0)), replace(Launch("v2", raised(9)), status="running")], planned=1
+            ),
+            False,
+        ),
+    ],
+    ids=["judged", "past its plan", "still running"],
+)
+def test_luck_is_explained_only_where_a_figure_of_it_stands_above_the_folds(
+    moment: Callable[[], Moment], explained: bool
+) -> None:
+    """A reader told what luck is looks for the figure: a page that judges nothing prints none, and leaves the line out."""
+    first = moment().page().split("\n## Scorecard\n")[0]
+    assert ("“Luck” is how often" in first) == explained == ("luck alone would do this" in first)
+
+
+@pytest.mark.parametrize("question", [None, "Is v2 cheaper than v1?"], ids=["not asked", "asked"])
+async def test_a_quick_cost_that_changed_alike_on_every_case_is_not_judged_and_prints_no_luck(
+    question: str | None,
+) -> None:
+    """v2 costs twice what v1 does on every case, and the measure declares no range, so no test can set that against luck.
+    The print, its page and both of that row's cells say so in the same few words, question or none, with no figure."""
+
+    def spends(name: str, cost: float) -> Callable[[Mapping[str, Any]], Answer]:
+        def run(case: Mapping[str, Any]) -> Answer:
+            return Answer(value=case["n"] % 4 > 0, model="m-1", cost_usd=cost)
+
+        run.__name__ = name
+        return run
+
+    cases = [{"id": f"c{at:02d}", "n": at} for at in range(20)]
+    result = await Eval(
+        cases, {"v1": spends("v1", 0.001), "v2": spends("v2", 0.002)}, [_bright], k=1, name="spend", question=question
+    ).run(store=":memory:")
+    held = "not judged (every case changed by the same amount)"
+    page = campaign_report_markdown(result.page)
+    assert f"on every reading but cost; Production cost: v2 costs 2.0× as much as v1, {held}." in str(result)
+    (row,) = [line for line in page.splitlines() if line.startswith("| Production cost, per 1,000 replies |")]
+    assert [cell.strip() for cell in row.split("|")][5:7] == ["not measured", held]
+    for text in (str(result), page):
+        assert "luck alone would do this under" not in text and "under 0.1%" not in text
+        assert "declare value_range" not in text
+
+
 def test_no_rate_is_promised_where_when_a_comparison_came_is_not_recorded() -> None:
     untimed = _at(_pair("billing", raised(12)), arms={CONTROL: BEFORE, "v2": BEFORE, "v3": None}).written_from
     assert (untimed.meta.called_at_most, untimed.meta.called_unknown) == (None, "untimed")
     assert "is not known: when each comparison was added is not recorded" in _promise(_table(untimed, "passed"))
+
+
+@pytest.mark.parametrize(("planned", "looks"), [(2, 2), (3, 3), (None, 2)])
+def test_a_cost_nothing_is_decided_on_does_not_make_the_promise_unknown(planned: int | None, looks: int) -> None:
+    """A cost is read by a test never measured over two planned looks. It is a lead beside the pass rate the campaign is
+    decided on, whose own test keeps its level, so page one promises what the Methods state."""
+    launches = [
+        replace(one, at=200.0 * look, starts=20 * look) for look in range(looks) for one in _pair("billing", raised(8))
+    ]
+    moment = campaign_at(launches, planned=planned, billed=True, margin=10)
+    assert "t" in (moment.bundles["billing"].reading_scope.looks or Looks()).tests, "the cost is read beside it"
+    meta = moment.written_from.meta
+    assert (meta.called_at_most, meta.called_unknown) == (SIGNIFICANCE_ALPHA, None)
+    page = moment.page()
+    assert "If the versions behaved alike, at most 1 campaign in 20 would show any gap." in page
+    assert "is not known" not in page
+    # A written report says the same of the level its calls are held to, and warns of no call.
+    assert "at each look" not in str(resolve("family.level", moment.written_from).value)
+    warned = [one.reach for one in from_states(moment.written_from) if one.kind == "looks"]
+    assert warned == ([] if planned else ["method"])
+
+
+def test_an_aspect_past_its_plan_leaves_the_promise_of_the_others_as_it_is() -> None:
+    """One look was planned. Billing was read twice, so nothing is called on it and it adds no chance of a wrong call; tone
+    was read once and is shown better. The Methods hold the calls to the level page one promises."""
+    twice = [
+        replace(one, at=200.0 * look, starts=20 * look) for look in range(2) for one in _pair("billing", raised(8))
+    ]
+    moment = campaign_at([*twice, *_pair("tone", raised(9))], aspects=_TWO, planned=1)
+    looks = [moment.bundles[aspect].reading_scope.looks or Looks() for aspect in ("billing", "tone")]
+    assert [one.past_plan for one in looks] == [(2, 1), None]
+    meta = moment.written_from.meta
+    assert (meta.called_at_most, meta.called_unknown) == (SIGNIFICANCE_ALPHA, None)
+    page = moment.page()
+    assert "If the versions behaved alike, at most 1 campaign in 20 would show any gap." in page
+    methods = page[page.index("## Methods") :]
+    assert "the chance that anything is wrongly shown better or worse is at most 5%." in methods
+    assert "not shown to hold" not in methods
 
 
 def test_a_figure_names_its_measure_where_the_call_stands_on_two() -> None:

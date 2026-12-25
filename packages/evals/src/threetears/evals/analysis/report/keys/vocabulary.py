@@ -8,9 +8,8 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
-from typing import Literal
 
-from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
+from threetears.evals.analysis.caveats import UnkeptPlan, looks_kept, plan_unshown
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnresolvableReference, UnstatedFigure
 from threetears.evals.analysis.report.cost_unit import MoneySet
@@ -45,7 +44,6 @@ from threetears.evals.analysis.report_input import (
     Task,
 )
 from threetears.evals.analysis.report_margins import lead_aspect, rate_scale
-from threetears.evals.analysis.significance import SeparationTest
 
 
 # --- the vocabulary a path is matched against -------------------------------------------------------------------
@@ -300,47 +298,13 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
     return (1.0 - float(alpha), size)
 
 
-def plan_unshown(
-    looks: Looks | None,
-    tests: Iterable[SeparationTest | Literal["direction"]] | None = None,
-    *,
-    untimed: bool = False,
-) -> UnkeptPlan | None:
-    """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
-    (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
-
-    An aspect with no plan whose looks were never recorded (``Looks.taken`` None) keeps its level: how its evidence
-    was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
-    down, that they were not recorded.
-
-    A quick comparison's yes/no readings hold their level however often they are read (``direction``,
-    :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
-    one, or where no reading was tested at all, and only the others' tests are asked after where some are.
-
-    :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
-    :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
-    :param untimed: Whether when some comparison was added is not recorded (``VersionsCounted.untimed``).
-    :return: Why the level is not shown, or None.
-    """
-    read_by = None if tests is None else set(tests)
-    owing: set[SeparationTest] | None = None if read_by is None else {test for test in read_by if test != "direction"}
-    if owing is not None and not owing:
-        return None
-    counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
-    if looks is not None and counted and (unkept := unkept_plan(looks, owing)) is not None:
-        return unkept
-    return (
-        UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(sorted(owing or ()))) if untimed else None
-    )
-
-
 def margin_unshown(looks: Looks | None, *, paid: bool) -> bool:
     """Whether the level a claim of no worse than a margin is read at is not shown to hold over the looks an aspect had.
 
     The margin an aspect accepts on its pass rate pays for the looks before it, planned or not, as a call of better or worse
     does. A floor is read at one level at every look, which only a plan tightens, as that margin was before it paid: a look
     past the plan, or a second with none, loosens it. Either is loosened by whatever leaves the level of the bounded test
-    it is read by not shown (:func:`plan_unshown`).
+    it is read by not shown (:func:`~threetears.evals.analysis.caveats.plan_unshown`).
 
     :param looks: The aspect's looks; None for none.
     :param paid: Whether the claim pays for its looks (the reading states the level it was read at,
@@ -420,6 +384,21 @@ def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
     # A contrast naming no aspect, beside families that name every one, may be read on any of them.
     held = [read.looks for read in (reads if aspect is not None else reads or report_input.aspects) if read.looks]
     return next((looks for looks in held if plan_unshown(looks) is not None), held[0] if held else None)
+
+
+def family_looks(report_input: ReportInput, family: ContrastFamily) -> Looks | None:
+    """The looks a family's level is read over (:func:`looks_of`). The tests an aspect's looks name are its leads' as well,
+    and a lead is in no family: where the campaign is decided on this one and its calls are shown to hold their level
+    (:func:`~threetears.evals.analysis.caveats.looks_kept`), none of them is left to ask after.
+
+    :param report_input: The report input.
+    :param family: The family.
+    :return: Its aspect's looks, or None.
+    """
+    looks = looks_of(report_input, family.aspect)
+    if looks is None or not family.decides or not looks_kept(report_input):
+        return looks
+    return looks.model_copy(update={"tests": []})
 
 
 def at_each_look(
@@ -511,6 +490,7 @@ def _printed_stratum(report_input: ReportInput, stratum: Stratum) -> str:
 
 __all__ = [
     "at_each_look",
+    "family_looks",
     "looks_of",
     "joint_guarantee",
     "joint_level",

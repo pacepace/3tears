@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, QUICK_LUCK, how_to_read_luck
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, how_to_read_luck, quick_luck
 from threetears.evals.analysis.report.model import ReportBlock
 from threetears.evals.analysis.report.verdict import guardrail_name
 from threetears.evals.analysis.style import StyleViolation, lint_prose
@@ -82,8 +82,9 @@ def lint_page(markdown: str, *, question: str | None = None, names: Collection[s
     header_row = False
     titled = False
     for line in markdown.splitlines():
-        if _explains_luck(line.removesuffix(f" {QUICK_LUCK}")):
-            found += lint_prose(QUICK_LUCK) if line.endswith(QUICK_LUCK) else []
+        ceiling = next((said for said in (quick_luck(), quick_luck(unranged=True)) if line.endswith(f" {said}")), "")
+        if _explains_luck(line.removesuffix(f" {ceiling}")):
+            found += lint_prose(ceiling) if ceiling else []
             continue
         if line.startswith("```"):
             fenced = not fenced
@@ -129,6 +130,10 @@ _ABSENCE_SOURCES = frozenset({"floor", "bar", "guardrails", "caveat", "basis"})
 #: The id prefix of a report-wide caveat line, which states an absence where that absence changes the reading.
 _CAVEAT_ID = "caveat-"
 
+#: The line that explains luck, whose middle band is "likely better or worse, but not shown": what a word means, never
+#: what the page lacks.
+_LUCK_LINE = "how-to-read-luck"
+
 #: Code a reader copies, not prose.
 _CODE_SPAN = re.compile(r"`[^`]*`")
 
@@ -155,7 +160,8 @@ def reading_names(bundles: Iterable[AnalysisContextBundle]) -> list[str]:
 def absence_violations(blocks: Iterable[ReportBlock], *, names: Iterable[str] = ()) -> list[Absence]:
     """Every line of a page's first screen that opens or turns on an absence (``No``, ``Nothing``, ``not``,
     ``never``, ``none``): the page says what it is, never what it is not. What warns and the report-wide caveats are
-    exempt, since there the absence is the warning or changes the reading, and so is the question quoted; a block
+    exempt, since there the absence is the warning or changes the reading, and so are the question quoted and the line that
+    says what each band of luck means; a block
     with no words (a table, a chart) holds none.
 
     :param blocks: The page's first screen, in order (its blocks in the first-screen sections).
@@ -173,7 +179,7 @@ def absence_violations(blocks: Iterable[ReportBlock], *, names: Iterable[str] = 
             continue
         if getattr(block, "source", None) in _ABSENCE_SOURCES:
             continue
-        if str(getattr(block, "anchor", None) or "").startswith(_CAVEAT_ID):
+        if str(getattr(block, "anchor", None) or "").startswith((_CAVEAT_ID, _LUCK_LINE)):
             continue
         masked = _CODE_SPAN.sub("", text)
         for name in masks:

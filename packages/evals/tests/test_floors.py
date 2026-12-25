@@ -33,12 +33,10 @@ from threetears.evals.analysis import (
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.bundle.schema import (
-    NO_AXIS_EXPLORATORY,
-    NO_QUESTION_EXPLORATORY,
     asks_a_question,
-    exploratory_disclosure,
     question_axes,
 )
+from threetears.evals.analysis.bundle.deciding import unasked_disclosure, what_decides
 from threetears.evals.analysis.report import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.build import analysis_campaign_bundle
 from threetears.evals.analysis.floors import (
@@ -443,6 +441,17 @@ async def test_a_question_naming_no_axis_of_this_aspect_is_not_asked_of_it_and_s
         update={"design": bundle.declared.design.model_copy(update={"merit_axes": None})}
     )
     assert not asks_a_question(unasked) and question_axes(unasked) is None
-    assert exploratory_disclosure(unasked) == NO_AXIS_EXPLORATORY
-    assert "names no axis this aspect measures" in NO_AXIS_EXPLORATORY
-    assert exploratory_disclosure(unasked.model_copy(update={"question": ""})) == NO_QUESTION_EXPLORATORY
+    decided = (
+        "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+    )
+    on_the_pass = what_decides(unasked, rated=True, first_result_at=None)
+    assert unasked_disclosure(unasked, on_the_pass) == (
+        f"{decided} The campaign's question names no axis this aspect measures."
+    )
+    assert unasked_disclosure(unasked.model_copy(update={"question": ""}), on_the_pass) == decided
+    # With no pass rate nothing decides it, and a quick comparison is decided on every reading: neither is said of either.
+    on_nothing = what_decides(unasked, rated=False, first_result_at=None)
+    assert "so nothing here is decided: every reading is a lead." in (unasked_disclosure(unasked, on_nothing) or "")
+    assert (unasked_disclosure(unasked, None) or "").startswith(
+        "This comparison asks no question, so every reading decides"
+    )

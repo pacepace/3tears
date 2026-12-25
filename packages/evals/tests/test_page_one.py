@@ -191,7 +191,8 @@ def test_under_the_table_one_line_says_what_its_drawn_line_and_luck_are_then_the
         "The magenta line is the change's likely range (adjusted for 16 comparisons); the upright line is no change. "
         f"{how_to_read_luck(16, rereads=True)}"
     )
-    promised = shown_means(0.05, fewest=299)
+    # Kairo's aspect and control were set after its first results, so how often luck would show a gap is not known.
+    promised = shown_means(None, fewest=299, unknown="chosen")
 
     assert once.compare is not None and once.compare.notes == [line, promised]
     assert once.compare.groups[0].head == "Passed every check, 299 cases tried 3 times each"
@@ -655,7 +656,7 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
         "Passed every check",
         "of the time",
         how_to_read_luck(16, rereads=True),
-        shown_means(0.05, fewest=299),
+        shown_means(None, fewest=299, unknown="chosen"),
         "Another arm was also tested",
     ]
     # What is lost comes before what explains it, whatever order the document names them in: it is the headline's reason.

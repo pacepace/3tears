@@ -417,8 +417,8 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
         ),
         (
             9,
-            "v2 is 5 points higher than production, differed on only 1 case, too few to tell: luck alone would do this "
-            "almost always",
+            "v2 is 5 points higher than production, but only 1 of 20 cases came out differently, too few to tell: luck "
+            "alone would do this almost always",
             "The likely range puts v2 between 0 and 17 points better.",
         ),
     ],
@@ -542,14 +542,16 @@ def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pair
     """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, nothing separates them:
     the lead and the aspect's fold say so plainly, never each tied pair, which stays in the scorecard."""
     shape = _three_arms((0, 0, 0), control=False, question="")
-    pairs = pairs_words(shape.readings, "grounding", None, marked=False)
-    assert pairs is not None and "leaves C and R-ground undecided" in pairs, "the control: the pairs say a tie"
+    pairs = pairs_words(shape.readings, "grounding", None)
+    assert pairs is not None and "no clear difference between C and R-ground" in pairs, (
+        "the control: the pairs say a tie"
+    )
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "The evidence leaves C, R-ground and Bad undecided."
-    assert page.aspects[0].shows == "the evidence leaves C, R-ground and Bad undecided"
+    assert lead == "No clear difference between C, R-ground and Bad."
+    assert page.aspects[0].shows == "no clear difference between C, R-ground and Bad"
 
 
 def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
@@ -615,7 +617,7 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
     (lead,) = _warned(page.blocks, "verdict")
 
     assert not arms_tie_on_pass_rate(shape.bundles["billing"])
-    assert lead.startswith("Pass rate: v2 is level with production, no worse than the margin.")
+    assert lead.startswith("Pass rate: v2 is level with production, no more than 20 points worse, the most you accept.")
     assert page.aspects[0].shows == "v2 no worse than the margin"
 
 
@@ -623,7 +625,7 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
     """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
     nothing separates them: under the advice, which keeps the control and says its action alone, the page's lead and
     the quick print's line say plainly that there is no clear difference between them, as their row does, naming no
-    measure or check compared (owner, 2026-12-10)."""
+    measure or check compared (owner, 2026-12-10). The page's lead adds what each passed and how far apart they could be."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
@@ -635,10 +637,14 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
 
     (lead,) = _warned(result.page.blocks, "verdict")
 
-    assert lead == "Advice: keep current. No clear difference between same and current on any reading."
+    assert lead == (
+        "Advice: keep current. No clear difference between same and current on any reading. Right score was met on 20 of 30 "
+        "trials for each. The likely range allows same to be as much as 15 points worse or 15 better."
+    )
     assert result.render().splitlines()[:2] == [
         "current vs same: Advice: keep current.",
-        "current vs same: Exploratory: no clear difference between same and current on any reading.",
+        "current vs same: Exploratory: no clear difference between same and current on any reading. Right score was met on 20 "
+        "of 30 trials for each. The likely range allows same to be as much as 15 points worse or 15 better.",
     ]
 
 

@@ -148,7 +148,6 @@ from threetears.evals.analysis.bundle.schema import (
     ComparisonFamily,
     ComparisonReading,
     ComparisonVerdict,
-    exploratory_disclosure,
     FLOOR_COST_MEASURE,
     FamilyComparison,
     DescriptiveContrast,
@@ -182,7 +181,7 @@ from threetears.evals.analysis.bundle.mechanisms import (
     ServedModels,
 )
 from threetears.evals.analysis.bundle.counted import VersionRun, ordered
-from threetears.evals.analysis.bundle.deciding import Deciding
+from threetears.evals.analysis.bundle.deciding import DecidedOn, unasked_disclosure
 from threetears.evals.analysis.bundle.trials import RedrawnCells, listed_readings, read_trial
 from threetears.evals.analysis.bundle.cell_reads import (
     boundary_dimensions,
@@ -213,10 +212,23 @@ _LEADS = (
     "luck; none is corrected with another or called better or worse, so a difference among them is one for a later "
     "question to ask."
 )
-_NO_CONTROL_TO_COMPARE_AGAINST = (
-    "No control resolved, so there is no arm for a contrast to be tested against and no separation between arms is "
-    "tested here; every comparison in this campaign is marginal."
-)
+_NO_CONTROL = "No version is named the control, so nothing is compared with one here."
+_NO_CONTROL_READ = "The version named the control has no results here, so nothing is compared with it."
+#: Where a campaign that names no control compares its versions.
+_READ_IN_PAIRS = "The versions are compared with each other in the scorecard, under By aspect, pair by pair."
+
+
+def _no_control(realized: RealizedDesign, *, paired: bool) -> str:
+    """Why an aspect holds no contrast against a control.
+
+    :param realized: The derived design, which found none.
+    :param paired: Whether its versions are compared two by two: several have results on it, and something it grades can
+        fail a trial, since a pair is read on the pass rate alone.
+    :return: The sentences, which say where several versions are compared all the same.
+    """
+    if realized.control_excluded is not None:
+        return _NO_CONTROL_READ
+    return f"{_NO_CONTROL} {_READ_IN_PAIRS}" if paired else _NO_CONTROL
 
 
 #: Each reading's figure per case: its value, or how many observations that value is the mean of.
@@ -1747,7 +1759,7 @@ LATE_QUESTION_SENTENCE = (
 
 
 #: The same, where the direction bet decides the question's reading: that bet leans no way whenever it was asked.
-LATE_YES_NO_QUESTION_SENTENCE = (
+_LATE_YES_NO_QUESTION = (
     "The question was set after these results were in. What its decision promises, that at most 1 comparison in 20 of "
     "versions that behave alike decides anything, does not cover a choice made after them."
 )
@@ -1763,7 +1775,7 @@ def late_question_said(family: ComparisonFamily) -> str | None:
     if family.primary is None or family.lean is not None:
         return None
     by_direction = any(one.name == family.primary and one.basis == "direction" for one in family.comparisons)
-    return LATE_YES_NO_QUESTION_SENTENCE if by_direction else LATE_QUESTION_SENTENCE
+    return _LATE_YES_NO_QUESTION if by_direction else LATE_QUESTION_SENTENCE
 
 
 def _toward_of(lean: Literal["better", "worse"] | None, higher_is_better: bool) -> float:
@@ -2048,7 +2060,7 @@ def _row_held(
         and (switched or comparison.verdict == "equivalent")
     ):
         if (lost := _past_its_margin(one, rule)) is not None:
-            return "lost", f"{_lost_said(lost)}; {RUN_AGAIN}"
+            return "lost", f"{_lost_said(lost)}; {_RUN_AGAIN}"
         switched = False
     if _parted(one, level):
         return "disagree", _HELD_BACK["disagree"]
@@ -2067,7 +2079,7 @@ def _row_held(
             whole_pass=comparison.reading == "trial",
         )
     if decides and (called or switched) and (lost := one.lost()) is not None:
-        return "lost", f"{_lost_said(lost)}; {RUN_AGAIN}"
+        return "lost", f"{_lost_said(lost)}; {_RUN_AGAIN}"
     return None
 
 
@@ -2425,7 +2437,7 @@ def _primary_disclosure(
                 f"{'it' if uneven == 1 else 'them'}."
             )
     if lean is None:
-        sentence += f" {LATE_QUESTION_SENTENCE if uneven is None else LATE_YES_NO_QUESTION_SENTENCE}"
+        sentence += f" {LATE_QUESTION_SENTENCE if uneven is None else _LATE_YES_NO_QUESTION}"
     if n_untested:
         sentence += f" {n_untested} more could not be tested; each says why."
     if redrawn.any:
@@ -2738,7 +2750,7 @@ _HELD_BACK: dict[HeldBack, str] = {
 
 #: How a comparison held for the trials the setup lost is settled: run again it finds its own runs and plays only the cases
 #: added, so it is a new comparison that reads every case again (a new name, where its runs are kept).
-RUN_AGAIN = "fix why, and run it again as a new comparison to settle it"
+_RUN_AGAIN = "fix why, and run it again as a new comparison to settle it"
 
 
 def _lost_said(lost: LostTrials) -> str:
@@ -3072,7 +3084,8 @@ def _read_said(aspect: Undecided, level: str) -> str:
     read = aspect.taken or 1
     if aspect.planned:
         if not aspect.share:
-            return f"Its design planned {aspect.planned} looks and this is look {read}, so {level} is spent."
+            looks = "one look" if aspect.planned == 1 else f"{aspect.planned} looks"
+            return f"Its design planned {looks} and this is look {read}, so {level} is spent."
         if aspect.planned == 1:
             return f"Its design planned one look, this one, which may spend all of {level}."
         return (
@@ -3422,7 +3435,7 @@ def multiple_comparisons(
     reread_order: Mapping[str, int] | None = None,
     redrawn: RedrawnCells = RedrawnCells(),
     first_result_at: str | None = None,
-    deciding: Deciding,
+    deciding: DecidedOn,
     unfinished: Collection[str] = frozenset(),
 ) -> tuple[MultipleComparisons, GuardrailReadings, list[FloorContrast], Undecided | None]:
     """Test each contrast against the control on the readings the aspect is decided on, show every other as a lead,
@@ -3507,7 +3520,10 @@ def multiple_comparisons(
     if realized.control_arm is None:
         return (
             MultipleComparisons(
-                withheld=_NO_CONTROL_TO_COMPARE_AGAINST,
+                withheld=_no_control(
+                    realized,
+                    paired=len({variant for variant, _ in results_by_cell}) > 1 and deciding.rated,
+                ),
                 arm_cases=_arm_cases(
                     results_by_cell,
                     records,
@@ -3865,7 +3881,7 @@ def identical_arms_readings(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None = None,
     standard: PassStandard,
-    deciding: Deciding,
+    deciding: DecidedOn,
     waits: bool = False,
 ) -> IdenticalArmsReadings:
     """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
@@ -4163,7 +4179,7 @@ def reading_scope(
     *,
     first_result_at: str | None,
     looks: Looks | None = None,
-    deciding: Deciding | None,
+    deciding: DecidedOn | None,
     results: Iterable[ResultView],
     standard: PassStandard,
 ) -> ReadingScope:
@@ -4174,14 +4190,17 @@ def reading_scope(
     over the axes the question names), so a reading is exploratory exactly when the decision family could not test it;
     on a quick comparison (``deciding`` None), when its question does not ask about it. The one check a pass is made of
     is the pass rate. A criterion set after the aspect's first result labels nothing: it is disclosed with its time
-    (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`). ``looks`` is :func:`aspect_looks`'; ``results``
+    (:func:`~threetears.evals.analysis.bundle.schema.late_criteria`), but for a quick comparison that asks nothing: the
+    code that ran it chose what it compares, whenever it was filed. ``looks`` is :func:`aspect_looks`'; ``results``
     are the aspect's, and ``standard`` what it holds each to.
     """
     late = late_criteria(declared, first_result_at)
     axes = question_axes(declared)
     if axes is None:
+        if deciding is None:
+            late = [one for one in late if one.criterion not in ("aspect", "control")]
         return ReadingScope(
-            questions_declared=False, late_criteria=late, disclosure=exploratory_disclosure(declared), looks=looks
+            questions_declared=False, late_criteria=late, disclosure=unasked_disclosure(declared, deciding), looks=looks
         )
     check = _one_check(results, standard)
 
@@ -5020,10 +5039,8 @@ def _guardrails_of(
 
 __all__ = [
     "LATE_QUESTION_SENTENCE",
-    "LATE_YES_NO_QUESTION_SENTENCE",
     "REREAD_SENTENCE",
     "RESTART_SENTENCE",
-    "RUN_AGAIN",
     "PlanningReading",
     "IdenticalArmsReadings",
     "unread_ends",

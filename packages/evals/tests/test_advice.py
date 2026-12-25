@@ -48,8 +48,8 @@ def test_the_bars_are_the_evidence_words_own_steps() -> None:
 
 def test_the_promise_is_said_where_the_advice_is_defined() -> None:
     assert GLOSSARY["advice"] == (
-        "What to do beside the proof: switch while the candidate leads and its evidence has reached moderate (strong "
-        "where the switch is hard to undo), and keep otherwise."
+        "What to do beside the proof: switch while the candidate leads and its evidence reaches 3 per version read, 10 for a "
+        "switch hard to undo; else keep."
     )
     assert GLOSSARY["advice promise"] == (
         "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
@@ -168,12 +168,16 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
 def test_a_level_arm_keeps_the_control_and_never_says_there_is_not_enough_to_say() -> None:
     """Each arm passes 5 of 10 cases: the advice keeps the control and says its action alone, since where v2 stands is
     the tie, true but obvious; the proof under it leads on no tied reading, so it says plainly that nothing tells the
-    arms apart (owner, 2026-12-10), in the words their row carries."""
+    arms apart (owner, 2026-12-10), in the words their row carries, with the one count both passed and how far apart they
+    may still be."""
     level = [1, 0, 0, 1, 0, 1, 1, 0, 1, 0]
     result = asyncio.run(_eval(_HALF, level, "level", question=_QUESTION).run(store=":memory:"))
     first, second = result.render().splitlines()[:2]
     assert first == "level: Advice: keep v1."
-    assert second == "level: No clear difference between v2 and v1 on any reading the question asks."
+    assert second == (
+        "level: No clear difference between v2 and v1 on any reading the question asks. Passed score was met on 5 of "
+        "10 trials for each. The likely range allows v2 to be as much as 86 points worse or 44 better."
+    )
     assert "not enough" not in result.render()
 
 
@@ -202,7 +206,10 @@ def test_a_tied_first_grader_still_gives_the_advice_while_the_lead_moves_on() ->
     first, second = result.render().splitlines()[:2]
 
     assert first == "fixed: Advice: keep v1."
-    assert second.startswith("fixed: Right score: v2 ahead of v1")
+    assert second.startswith(
+        "fixed: Right score: v2 reads higher than v1, a lead (luck alone would do this under 0.1% of the time); the "
+        "question is decided on Passed score."
+    )
     assert [row["advice"] for row in result.contrasts("right")] == [None], "the later grader is never advised on"
 
 
@@ -212,21 +219,24 @@ def test_a_gate_reads_its_advice_against_its_margin_and_says_the_one_caveat() ->
         _eval(same, same, "gate", question="Is v2 no worse than v1?", margin=0.05).run(store=":memory:")
     )
     first, second = result.render().splitlines()[:2]
-    assert first == "gate: Advice: switch to v2. At worst it is 10 points behind v1, past the 5 points you allow."
+    assert first == "gate: Advice: switch to v2. It could still be worse by more than the 5 points you accept."
     # The arms read alike on the measure the bet reads, and the margin settles nothing: a switch the bet advises is
     # no proof, so the line after the advice says there is no clear difference, never that one leads.
-    assert second == "gate: No clear difference between v2 and v1 on any reading the question asks."
+    assert second == (
+        "gate: No clear difference between v2 and v1 on any reading the question asks. Passed score was met on 20 of "
+        "40 trials for each. The likely range allows v2 to be as much as 12 points worse or 12 better."
+    )
 
 
 @pytest.mark.parametrize(
-    ("scale", "worst", "allowed"),
+    ("scale", "accepted"),
     [
-        ((1, 5), "0.39", "0.20 you allow (5% of its 1 to 5 scale)"),
-        ((0, 100), "10", "5 you allow (5% of its 0 to 100 scale)"),
-        ((0, 0.5), "0.049", "0.025 you allow (5% of its 0 to 0.5 scale)"),
+        ((1, 5), "0.20 you accept (5% of its 1 to 5 scale)"),
+        ((0, 100), "5 you accept (5% of its 0 to 100 scale)"),
+        ((0, 0.5), "0.025 you accept (5% of its 0 to 0.5 scale)"),
     ],
 )
-def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, float], worst: str, allowed: str) -> None:
+def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, float], accepted: str) -> None:
     """Forty cases alike on a score's two ends are the same evidence as forty alike on pass or fail: five points are 5%
     of whatever the first grader scores on. Read as 0.05 of the score's own unit, a 1 to 5 score was held to a
     twentieth of a point and kept, and a 0 to 0.5 one was allowed a tenth of its whole range (#1279)."""
@@ -254,7 +264,7 @@ def test_a_margin_is_read_on_the_first_grader_s_own_scale(scale: tuple[float, fl
         ).run(store=":memory:")
     )
     assert result.render().splitlines()[0] == (
-        f"graded: Advice: switch to v2. At worst it is {worst} behind v1, past the {allowed}."
+        f"graded: Advice: switch to v2. It could still be worse by more than the {accepted}."
     )
 
 

@@ -702,8 +702,8 @@ class AspectDesign(EvalDocumentModel, CoreShapeModel):
         default=None,
         description=(
             "Which axes the campaign's question would move on this aspect. The bundle lists the bars on these axes "
-            "(`verdict_order`). None = the campaign asks no question, so every reading here is exploratory and none "
-            "confirms anything. Empty = an unscoped question, which asks about every axis."
+            "(`verdict_order`). None = the campaign asks no question of this aspect, so its pass rate decides it "
+            "and every other reading is a lead. Empty = an unscoped question, which asks about every axis."
         ),
     )
     merit_priority: list[MeritAxis] = Field(

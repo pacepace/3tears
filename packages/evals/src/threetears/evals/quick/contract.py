@@ -398,7 +398,7 @@ class Eval:
             reads its readings as asked rather than as leads. The question's measure is the first grader: the printed
             first line and the page's lead read it. Alone it asks whether a candidate does better (a superiority
             question): the pass rate reads shown better, shown worse or not separated, against zero, and no margin is
-            filed. ``None`` asks none, and every reading is a lead.
+            filed. ``None`` asks none: every reading decides it, all corrected together.
         :param margin: The drop below the control you accept in a candidate's pass rate, in the measure's units as
             ``grader(margin=)``'s are (``0.05`` is 5 points): a version shown within it is no worse than the margin. The
             author's own, which makes the question a non-inferiority one.

@@ -133,6 +133,10 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
         held = {**held, "lead": True}
     if decided is None and (comparison.bet_luck is not None or comparison.held_back == "unread"):
         return _as_bet(held, comparison)
+    tested = comparison.p_raw is not None or comparison.evidence_better is not None
+    if decided is None and not tested and comparison.verdict == "not_separated":
+        # No bet reads a measure that declares no range, and no test can where every case of it moved alike.
+        return luck_unread(held, "constant")
     if decided is not None and _place(comparison) in map(_place, decided.comparisons):
         held = _as_called(held, comparison, decided)
     elif decided is not None:

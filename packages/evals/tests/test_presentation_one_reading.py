@@ -47,7 +47,7 @@ from threetears.evals.analysis.style import (
     LUCK_TERM,
     UNDECIDED_TERM,
     EVIDENCE_TERM,
-    all_left_undecided,
+    all_alike,
     left_undecided,
     lint_prose,
 )
@@ -249,19 +249,23 @@ def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_a
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
     # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
     assert lead.text == (
-        "Pass rate: qwen3.8-flash is 7.6 points lower than September, shown worse, within the margin: luck alone would do "
-        "this under 0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
+        "Pass rate: qwen3.8-flash is 7.6 points lower than September, shown worse, within the 15-point margin you accept: luck "
+        "alone would do this under 0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
         "passed 765. Of 895 graded, qwen3.8-flash passed 695. The likely range puts qwen3.8-flash between 1.8 and "
-        "12.9 points worse. Pass rate: 1017 is 3.0 points lower than September, no worse than the margin. "
+        "12.9 points worse. Pass rate: 1017 is 3.0 points lower than September, no more than 15 points worse, the most you accept. "
         "The gap itself could be luck (28%). Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "
         "qwen3.8-flash's figures are over its graded trials: 2 of 897 were not graded. Not graded on qwen3.8-flash: "
         "sup-most-overrated-dj, sup-festival-closer (the judge's call failed)."
     )
-    # Each arm's first clause carries its scorecard cell's reading term, word for word, after its change.
+    # Each arm's first clause says its scorecard cell's reading after its change, with the size of the margin it is read by.
+    sized = {
+        "shown worse, within the margin": "shown worse, within the 15-point margin you accept",
+        "no worse than the margin": "no more than 15 points worse, the most you accept",
+    }
     (rows,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects"]
     for row in rows.rows:
-        term = row["reading"].text
+        term = sized[row["reading"].text]
         decision = (
             rf"Pass rate: {re.escape(row['arm'].text)} is [\d.]+ points lower than September, {re.escape(term)}[:.]"
         )
@@ -288,8 +292,8 @@ def test_any_other_counted_reading_s_verb_is_neutral_never_a_decision_word_of_th
 
 
 def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> None:
-    """The row's own count and price, with how often a run of it settles the reading; where every case read alike no
-    such share is promised, and both say the count is the fewest that could."""
+    """The row's own count and price, and what a run of it would show; where every case read alike both say the count is the
+    fewest that could."""
     page = s1_change(planned=1).page()
     (lead,) = _said(page.blocks, "verdict", "answer")
     (settle,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
@@ -299,13 +303,14 @@ def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> No
         if row["shows"].text.startswith("no worse") and row["observed"].text != "none would"
     ]
     sentences = (
-        r"If the arms differ as observed, a run of ([\d,]+) cases in all, about (\$[\d.]+), settles it four times in "
-        r"five \(the To settle table\)\."
-        r"|Every case read alike, so a run needs (at least [\d,]+) cases in all, about (\$[\d.]+), to settle it \(the "
-        r"To settle table\)\."
+        r"To show v\d no more than \d+ points worse on \w+ takes about ([\d,]+) cases in all \((\$[\d.]+)\), if it differs as "
+        r"it did here\."
+        r"|To show v\d no more than \d+ points worse on \w+ takes (at least [\d,]+) cases in all \((\$[\d.]+)\): every case "
+        r"read alike here\."
     )
     said = [f"{found[1] or found[3]} cases, {found[2] or found[4]}" for found in re.finditer(sentences, lead.text)]
-    assert said == counts and counts[:2] == ["352 cases, $1.41", "40 cases, $0.12"]
+    # The lead takes each version in turn, and the table each aspect.
+    assert sorted(said) == sorted(counts) and counts[:2] == ["352 cases, $1.41", "40 cases, $0.12"]
     assert "at least 41 cases, $0.16" in counts
 
 
@@ -380,13 +385,15 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     assert column.term == "verdict"
     cells = {row["reading"].text: row["verdict"].text for row in contrasts.rows}
     # The question's own reading, which its bet can still decide, says its proof is pending, and the one trial that
-    # keeps it so; every other reading is secondary and undecided.
-    assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
+    # keeps it so; every other reading says which one the question is decided on.
     assert cells.pop("Whole invoice score") == (
         "v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went unread on it, enough "
         "to change this)"
     ), cells
-    assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
+    assert len(cells) == 6 and all(
+        cell.endswith("the question is decided on Whole invoice score") and "proof pending" not in cell
+        for cell in cells.values()
+    ), cells
     # The page says its changes by their luck, so that is the word it defines.
     assert LUCK_TERM in report.terms
     html = report_html(report)
@@ -400,9 +407,9 @@ def test_the_sentence_form_names_every_arm_and_the_control_last() -> None:
 
 
 def test_the_form_with_no_control_names_every_arm_and_needs_two() -> None:
-    assert all_left_undecided(["C", "R-ground", "Bad"]) == "the evidence leaves C, R-ground and Bad undecided"
+    assert all_alike(["C", "R-ground", "Bad"]) == "no clear difference between C, R-ground and Bad"
     with pytest.raises(ValueError, match="two or more"):
-        all_left_undecided(["C"])
+        all_alike(["C"])
 
 
 # --- one name per guardrail and measure ------------------------------------------------------------------------------

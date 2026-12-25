@@ -1262,6 +1262,44 @@ A quick question over an eval whose first check is an expression such as `state.
 | `test_appendix_layout.py`, `test_one_figure_behind_the_words.py`, `test_report.py`, `test_report_presentation.py`, `test_unread_readings.py`, both of `looks_pages/`, and `scaled.json` of `hot_path_oracle/` (one cell, six bytes, in each of its six bodies) | "Better" and "Worse" under "Called" are "Shown better" and "Shown worse" |
 | `test_writer_case_minting.py` | the note it quotes was reworded with the guides (a33d41b86), so it quotes a sentence the note still holds |
 
+### The last reading of the pages
+
+A review drew the pages again and found 21 faults, and the guides' writer four more. What a page promises, what it calls a gap and what it advises now each come from one place.
+
+- **Whether the promise holds is decided once** (`promise`, `analysis/promise.py`), over the tests the campaign is decided on, and page one, Methods and a report's input all read it. It was decided twice. A plan at its last look with a cost beside the pass rate lost the promise on page one, since a cost's looks were never measured, though a cost beside the pass rate is a lead. An aspect past its plan lost it in Methods alone.
+- `[DECISION, the builder's: an aspect past its plan leaves the promise standing | it calls nothing, so it adds no chance of a wrong call | user can veto]`
+- **A campaign that asks no question is decided by each aspect's pass rate** (owner, 2026-12-24), and every place that still said "every finding is a lead" now says so: Methods, the sentence stored with the evidence, the glossary.
+- **An aspect or control chosen after the results is said with no question asked too**, and there the page does not promise 1 in 20: "How often luck alone would show a gap here is not known: what is compared was chosen after the results." A campaign that asks a question had the late line and still printed the promise under it, so it loses the promise as well; Kairo round 2 is one.
+- `[DECISION, the builder's: with no question, an aspect or control with no recorded time says nothing new | an analysis stored before the time was kept must not be told its control was chosen late, nor in time | user can veto]`
+- **Two versions compared with no control** are what such a campaign is decided on, so its first line, its folds and its tables say each pair as a change is said, with its luck. They said "alpha ahead of beta", "a lead" and "no separation" of one pair.
+- **Word, luck and call follow from one count.** The word for evidence ("weak", "moderate", "strong") was graded by the candidates alone where the luck beside it counted every comparison tested together.
+- `[DECISION, the builder's: a build fails on strong evidence that a candidate is worse exactly where the print calls it strong | the gate counted the candidates alone, so over a score nothing is asked of it would now fail a build on evidence of 13 that the print calls moderate, at a luck of 15%. Such a build passes, where it failed: the one exit code this round moves. With a question nothing changes | user can veto]`
+- **A quick cost that moved by the same amount on every case** says "not judged (every case changed by the same amount)" and no luck figure: the t test has no spread to measure luck by, so the figure it printed was not one.
+- **A spent plan is named in the first line, with what to do**: "not judged: this is read 3 of a plan of 2", then "Ask the question again in a new campaign." It said "not judged (read past the last look planned)" and nothing else.
+- **The first line says how many cases would settle a gap that is likely and not shown**, with no margin declared too, since the rerun size already knew it.
+- `[DECISION, the builder's: what to do about every row left open follows all the rows | a page of nine rows broke off after each for its own count of cases | user can veto]`
+- **A margin has one worst case beside the advice**, the likely range's, and the margin's own test says its figure in Methods. A first line gives the margin its size: "shown worse, within the 15-point margin you accept", "no more than 15 points worse, the most you accept". Cells and the gate keep the owner's words.
+- **What a figure of luck means is said over the page, where a figure stands**: a page whose only figures are inside a fold does not open on it.
+- **A chart's head that is wider than its chart takes a second row**, on the page and in the still picture, and the kit's check fails a text that starts left of its chart. That check found more than heads: on a phone, labels of rows and of margins began up to 19 px left. A column of labels is now as wide as the reader's own typeface draws them, and a margin's label allows for figures of one width, which a browser measures too narrow.
+
+| Test | What moved, and by which decision |
+|---|---|
+| `test_one_figure_behind_the_words.py`, `test_looks.py` | new: a cost beside the pass rate at the last look, and an aspect past its plan beside one inside it. A change read past its plan keeps the sentence on the 5%, where Methods said that it is not shown; a choice past its plan judges no pair and states no level |
+| `test_campaign_freeze.py`, `test_code_page_luck.py`, `test_page_one.py`, `test_report_docs_accepted.py` | the aspect's own time is listed with no question asked; Kairo's page says that how often luck would show a gap is not known; the id of the input its report was written on moved with that |
+| `test_evidence_fingerprint.py`, `test_host_surfaces_listing.py` | a sentence the evidence holds was reworded (no question asked, no control named): the stored one is put back before the old digest is taken, and the second file's pin is taken again. No figure moved |
+| `test_guardrails.py` | what decides a campaign with no question, pinned whole |
+| `test_campaign_answer_blocks.py`, `test_presentation_quiet_look.py`, `test_one_memo_per_decision.py` | a pair is said as a change is, with its luck; two versions that tie have "no clear difference" |
+| `test_typed_verdicts.py` | evidence of 13 that v2 is worse is "strong" with one candidate and "moderate" with two, as the exit code already had it. New: a build fails on it exactly where the print says strong, with a question and with none, over one score and two |
+| `test_presentation_one_reading.py`, `test_invoices_rung.py`, `test_advice.py` | the size of the margin in the first line, one worst case, the count of cases after the rows, and a secondary reading "the question is decided on Whole invoice score" |
+| `test_campaign_warnings.py` | a tie's first line says what each passed and how far apart they could be |
+| `test_one_word_for_a_call.py`, `test_presentation_first_screen.py`, `test_quick_yes_no_reads.py`, `style_support.py` | the line that explains luck names each band in words, "likely" and "not shown" among them, so what looks for those words reads around that one line |
+| `test_presentation_chart_clearance.py` | new: a long head on two rows, and the check on a text left of its chart. The kit's five example pages were built again |
+| `test_multiple_comparisons.py`, `test_campaign_create_declares.py`, `test_floors.py`, `test_campaign_scorecard.py` | why nothing is compared with a control, and where the versions are compared, which is said only where they are; the sentence on what decides an aspect nothing is asked of; pairs in the words of a change |
+
+Goldens: those of `hot_path_oracle/`, and the held-out writer cases that hold a reworded sentence. The five pages and their evidence were drawn before and after and compared line by line: words moved, and no figure.
+
+**Left.** A campaign that asks no question does not use the number of looks its design plans, so it pays for looks it may never take, which is on the safe side. A page of several versions on several aspects still opens on one paragraph of every reading (issue #1696). The line on criteria set late says "The aspect on billing was set after …", which now stands on a campaign with no question too and could say it better.
+
 ## Chunk 07, as built
 
 **The rule is explained once.** `measuring-soundly.md`, "When a gap is shown, and what that promises", says what "shown" means, why to ask few comparisons, what to name before the first run, when a call waits and what the promise does not cover.
@@ -1429,3 +1467,4 @@ which are assembled for every campaign a call was possible in:
 - **Nearest their limits,** as the count's 95% upper end against the limit: on a quick question read once between two identical versions, called worse 2.49% against 2.5%, and any gap 4.81% against 5%; a claim check's lower end over four arms, 5.85% against 6%.
 - 2026-12-25: the guides, the report kit's guides and the analyst's instructions moved to the owner's words ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,839 passed, 19 skipped. Lint and type check pass. The skill edit is not measured.
 - 2026-12-25: the guides say what a quick comparison now prints, read beside five quick pages and two campaign pages ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,840 passed, 19 skipped. Lint and the evals type check pass. No skill file changed.
+- 2026-12-25: the last reading of the pages is mended ("The last reading of the pages"). The 482 test files of the package it reaches and every guard under `tests/enforcement/`: 34,328 passed, 39 skipped. Two guards failed on one runner that could not read the tree, and passed on another. The release suite is red on one test, the API's growth with no minor bump, which stands until the release. Lint and the evals type check pass. The certificate is not counted again.

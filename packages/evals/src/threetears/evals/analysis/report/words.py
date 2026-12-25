@@ -17,7 +17,7 @@ import re
 import typing
 from types import MappingProxyType
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
 from threetears.evals.analysis.arms import (
     ELISION,
@@ -29,6 +29,7 @@ from threetears.evals.analysis.arms import (
 )
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, ComparisonVerdict
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
@@ -43,7 +44,6 @@ from threetears.evals.analysis.style import (
     measure_name,
 )
 from threetears.evals.analysis.report.level_words import EMPTY, NOT_CHANGED, is_empty, is_unset
-from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.kernel.campaign import (
     ConfidenceTier,
 )
@@ -187,7 +187,7 @@ _STORED_OWN_LEVEL = re.compile(
 
 def disclosure_at_each_look(disclosure: str) -> str:
     """A family's stored disclosure where its level is not shown to hold over the looks taken
-    (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`): how often a campaign calls anything wrongly
+    (:func:`~threetears.evals.analysis.caveats.plan_unshown`): how often a campaign calls anything wrongly
     is said not to be shown over them, and what a quick comparison's intervals hold together at is said of each look. The
     stored sentence is not reworded: looks are counted after it, and are no part of the input's digest.
 
@@ -371,48 +371,64 @@ def advice_words(
     return f"{said.removesuffix('.')}{_COULD_BE_LUCK}." if uncalled else said
 
 
-def allowed_words(size: str, *, points: str | None = None, scale: tuple[str, str] | None = None) -> str:
-    """What a question's margin allows, on the reading the advice reads: ``the 5 points you allow``; on a reading that
-    is no 0 to 1 rate, whose units the margin was not written in, with the share of the scale it is: ``the 0.2 you
-    allow (5% of its 1 to 5 scale)``.
+class Accepted(NamedTuple):
+    """The drop a question accepts, its margin, on the reading the advice reads.
 
-    :param size: The margin in the reading's units, in the page's form, its unit with it.
-    :param points: The margin as declared, in points; None on a rate, whose points are its units.
-    :param scale: The reading's two ends, in the page's form; None on a rate.
-    :return: The words.
+    :ivar size: It in the reading's units, in the page's form, its unit with it (``25 points``).
+    :ivar scale: On a reading that is no 0 to 1 rate, whose units the margin was not written in, what share of the scale it
+        is: `` (5% of its 1 to 5 scale)``. Empty on a rate.
     """
-    said = f"the {size} you allow"
-    return said if points is None or scale is None else f"{said} ({points}% of its {interval_beside(*scale)} scale)"
+
+    size: str
+    scale: str = ""
+
+    @property
+    def said(self) -> str:
+        """What a sentence calls it: ``the 5 points you accept``, ``the 0.2 you accept (5% of its 1 to 5 scale)``."""
+        return f"the {self.size} you accept{self.scale}"
 
 
-def advice_worst_words(
-    side: _StandingSide, arm: str, control: str, size: str, *, allowed: str | None = None, keep: bool = False
-) -> str:
+def advice_worst_words(side: _StandingSide, control: str, size: str) -> str:
     """The advice line's one caveat where its interval matters most: how far the arm could be behind the control at
     worst (the interval's low end), or the gain the low end still holds where it is above zero: ``At worst it is 25
-    points behind v1.``, ``At worst it is 21 points ahead of v1.``; past a question's margin, ``..., past the 5 points
-    you allow.``; advising keep, ``v2 could be up to 16 points behind v1, past the 5 points you allow.``
+    points behind v1.``, ``At worst it is 21 points ahead of v1.`` A question with a margin says what its margin's test
+    shows instead (:func:`advice_margin_words`).
 
     :param side: Which side of the control the low end lies on (:func:`standing_side` of it).
-    :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param size: The low end's size in the page's form, its unit with it; unread where ``side`` is level.
-    :param allowed: What the question's margin allows (:func:`allowed_words`), where the low end lies past it.
+    :return: The sentence, with its closing stop.
+    """
+    if side == "level":
+        return f"At worst it is level with {control}."
+    return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}."
+
+
+def advice_margin_words(arm: str, accepted: Accepted, *, shown: bool, worse: bool, keep: bool) -> str:
+    """The advice line's one caveat on a question with a margin: what the margin's own test shows, with no worst case of its
+    own beside the likely range's: ``It is worse, but by less than the 25 points you accept.``, ``It is no more than 25
+    points worse, the most you accept.``, or, where that test does not show it, ``It could still be worse by more than the 25
+    points you accept.``
+
+    :param arm: The arm, as the page names it, which a line that keeps the control says it of.
+    :param accepted: The margin.
+    :param shown: Whether that test shows the arm inside the margin.
+    :param worse: Whether the arm is shown worse all the same.
     :param keep: Whether the advice keeps the control, so the caveat is why.
     :return: The sentence, with its closing stop.
     """
-    past = f", past {allowed}" if allowed is not None else ""
     if keep:
-        return f"{arm} could be up to {size} behind {control}{past}."
-    if side == "level":
-        return f"At worst it is level with {control}."
-    return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}{past}."
+        return f"{arm} could be worse by more than {accepted.said}."
+    if not shown:
+        return f"It could still be worse by more than {accepted.said}."
+    if worse:
+        return f"It is worse, but by less than {accepted.said}."
+    return f"It is no more than {accepted.size} worse, the most you accept{accepted.scale}."
 
 
 def margin_test_words(arm: str, size: str) -> str:
-    """What the test a question's margin is read by allows, said beside the interval a yes/no reading is drawn by its own
-    bet, so the two figures on one screen are never taken for each other: ``The margin is read by its own test, which
-    allows v2 to be as much as 15 points worse.``
+    """What the test a question's margin is read by allows, for the method of a page whose rows draw a yes/no reading by its
+    own bet: ``The margin is read by its own test, which allows v2 to be as much as 15 points worse.``
 
     :param arm: The arm, as the page names it.
     :param size: How far behind the control that test leaves the arm at worst, in the page's form, its unit with it.
@@ -442,20 +458,20 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
     return f"{arm} is ahead, but {which} needs evidence of {bar} and this is {grade} ({figure})."
 
 
-def advice_lost_words(arm: str, *, allowed: str | None = None, switching: bool = False) -> str:
+def advice_lost_words(arm: str, *, accepted: Accepted | None = None, switching: bool = False) -> str:
     """The advice line's one caveat on a row held for the trials the test setup lost
     (:func:`~threetears.evals.analysis.shown.lost_trials`): that they leave the arm's lead open, or, on a question with a
     margin, whether it is within it, which is what a switch there rests on.
 
     :param arm: The arm, as the page names it.
-    :param allowed: What the question's margin allows (:func:`allowed_words`); None where it has none, and the arm leads.
+    :param accepted: The question's margin; None where it has none, and the arm leads.
     :param switching: Whether the advice is to switch, on a margin no lost trial could take the arm past.
     :return: The sentence, with its closing stop.
     """
-    if switching and allowed is not None:
-        return f"The trials that were not graded could not take {arm} past {allowed}."
-    if allowed is not None:
-        return f"The trials that were not graded leave open whether {arm} is within {allowed}."
+    if switching and accepted is not None:
+        return f"The trials that were not graded could not take {arm} past {accepted.said}."
+    if accepted is not None:
+        return f"The trials that were not graded leave open whether {arm} is within {accepted.said}."
     return f"{arm} is ahead, but the trials that were not graded leave that open."
 
 
@@ -647,10 +663,28 @@ def decided_readings(bundle: AnalysisContextBundle) -> tuple[str, ...]:
     """
     surface = bundle_decision_surface(bundle)
     for family in bundle.multiple_comparisons.families:
-        declared = family.primary_readings if family.decided_by == "declared" else []
-        if named := [family.primary] if family.primary is not None else declared:
-            return tuple(primary_heading(bundle, surface, reading) for reading in named)
+        if (measure := family.primary) is not None:
+            # A grader's own measure, whatever its name: one called as the pass rate's reading is keyed is no pass rate.
+            return (reading_heading(surface, measure, declared=bundle.check_name(measure)),)
+        if family.decided_by == "declared" and family.primary_readings:
+            return tuple(primary_heading(bundle, surface, reading) for reading in family.primary_readings)
     return ()
+
+
+#: The most readings a lead names as those its question is decided on; with more it says how many.
+_NAMED_DECIDING = 2
+
+
+def decided_instead(bundle: AnalysisContextBundle) -> str | None:
+    """What an aspect's question is decided on, said beside a reading that is a lead there.
+
+    :param bundle: The aspect's evidence.
+    :return: ``the question is decided on Right score``; None where no reading is named (:func:`decided_readings`).
+    """
+    if not (named := decided_readings(bundle)):
+        return None
+    by = listed(named) if len(named) <= _NAMED_DECIDING else f"{len(named)} other readings"
+    return f"the question is decided on {by}"
 
 
 def primary_heading(bundle: AnalysisContextBundle, surface: DecisionSurface, reading: str) -> str:
@@ -1211,9 +1245,11 @@ __all__ = [
     "advice_fallen_words",
     "advice_held_words",
     "advice_lost_words",
+    "advice_margin_words",
+    "Accepted",
     "advice_words",
     "advice_worst_words",
-    "allowed_words",
+    "decided_instead",
     "decided_words",
     "PROOF_PENDING",
     "proof_bar_words",

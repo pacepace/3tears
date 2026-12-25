@@ -54,6 +54,11 @@ def _score(case: Mapping[str, Any], answer: str) -> float:
     return float(answer == "right")
 
 
+def _score_again(case: Mapping[str, Any], answer: str) -> float:
+    """A second score, which reads each answer as the first does."""
+    return float(answer == "right")
+
+
 def _answers(wrong_below: int) -> Any:
     async def candidate(case: Mapping[str, Any]) -> str:
         return "wrong" if case["n"] < wrong_below else "right"
@@ -207,15 +212,34 @@ class TestTheGate:
     async def test_each_arm_compared_raises_the_evidence_a_build_fails_on(self) -> None:
         """On a score, evidence reaches ten by luck one time in ten, for each arm: over two arms a build that failed at ten
         would fail on luck one time in five."""
-        for others, exits in (({}, EXIT_GATE_FAILED), ({"v3": 0}, EXIT_OK)):
+        for others, word, exits in (({}, "strong", EXIT_GATE_FAILED), ({"v3": 0}, "moderate", EXIT_OK)):
             arms = {name: _answers(count) for name, count in {"v1": 0, "v2": 5, **others}.items()}
             scored = [grader(_score, range=(0.0, 1.0))]
             result = await Eval(CASES[:20], arms, scored, k=1, name="arms", question="Is v2 better than v1?").run(
                 store=":memory:"
             )
 
-            assert "that v2 is worse is strong (13)" in result.render(), "between ten and twenty, whatever the arms"
+            assert f"that v2 is worse is {word} (13)" in result.render(), "graded by the count its luck uses"
             assert result.exit_code() == exits, others
+
+    @pytest.mark.parametrize("question", [None, "Is v2 better than v1?"], ids=["no question", "a question"])
+    @pytest.mark.parametrize("graders", [1, 2])
+    async def test_a_build_fails_on_strong_evidence_exactly_where_the_print_calls_it_strong(
+        self, question: str | None, graders: int
+    ) -> None:
+        """The word and the gate read one count, so no build fails on evidence its print calls moderate, and none passes on
+        evidence it calls strong. With no question a score's evidence is counted once for each side and each reading."""
+        seen = set()
+        for wrong in (4, 5, 6):
+            arms = {"v1": _answers(0), "v2": _answers(wrong)}
+            scored = [grader(one, range=(0.0, 1.0)) for one in (_score, _score_again)[:graders]]
+            result = await Eval(CASES[:20], arms, scored, k=1, name="arms", question=question).run(store=":memory:")
+
+            assert {verdict.outcome for verdict in result.report.verdicts} == {"not_separated"}, "nothing is proven"
+            strong = "v2 is worse is strong" in result.render()
+            assert (result.exit_code() == EXIT_GATE_FAILED) == strong, (wrong, result.render())
+            seen.add(strong)
+        assert seen == {True, False} or (question is None and graders == 2), "the control: the word turns within these"
 
     @pytest.mark.parametrize(
         ("wrong", "outcome", "said", "exits"),

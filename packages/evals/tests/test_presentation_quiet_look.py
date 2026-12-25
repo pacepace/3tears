@@ -651,7 +651,7 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
     )
     assert bold[:2] == [
         "Pass rate on billing: v2 is 60 points lower than production, shown worse",
-        "Pass rate on billing: v3 is 5 points lower than production, differed on only 1 case, too few to tell",
+        "Pass rate on billing: v3 is 5 points lower than production, but only 1 of 20 cases came out differently, too few to tell",
     ]
     assert len(bold) == 9 and ": luck alone would do this often" in regular, (bold, regular)
     pairs = s2_choice()
@@ -659,7 +659,8 @@ def test_the_campaign_lead_sets_its_decisions_in_bold_in_its_rows_and_pairs_form
         campaign_report_html(build_campaign_report(pairs.campaign, pairs.readings, pairs.reports))
     )
     assert bold == [
-        "The evidence leaves alpha and beta undecided, alpha ahead of gamma, the evidence leaves beta and gamma undecided"
+        "alpha likely better than beta, not shown (luck 6%); alpha shown better than gamma (luck 1%); beta likely better than "
+        "gamma, not shown (luck 6%)"
     ], bold
     assert regular.strip() == ".", regular
 

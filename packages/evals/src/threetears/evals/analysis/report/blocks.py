@@ -322,7 +322,8 @@ class Verdict(EvalDocumentModel):
         exclude_if=lambda value: not value,
         description=(
             "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
-            "worse than the control (10 for each arm compared, or more), while its advice is to keep the control. "
+            "worse than the control (10 or more for each comparison tested together, twice that on a score nothing is "
+            "asked of), while its advice is to keep the control. "
             "Never a decision: `outcome` is. With every arm identical to the control, any reads so at most one time in "
             "ten."
         ),

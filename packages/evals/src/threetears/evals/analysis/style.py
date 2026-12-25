@@ -754,17 +754,17 @@ def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on
 _EVIDENCE_GRADES: tuple[str, str, str] = ("weak", "moderate", "strong")
 
 
-def evidence_grade(evidence: float, *, candidates: int = 1) -> str:
+def evidence_grade(evidence: float, *, together: int = 1) -> str:
     """The word every surface says an e-value's strength in (:data:`_EVIDENCE_GRADES`): ``weak`` below 3,
     ``moderate`` from 3, ``strong`` from 10 (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`). Never a
     verdict: a decision is the comparison's ``verdict``, read off the bet's capital at ``1/α``.
 
     :param evidence: The e-value.
-    :param candidates: How many times over each step is, on a yes/no reading of several candidates: the advice and the
-        decision on it need that many times more, and a word at another scale would read against them.
+    :param together: How many times over each step is: the comparisons its luck and its call count, since a word at another
+        scale would read against both.
     :return: The word.
     """
-    moderate, strong = (step * candidates for step in EVIDENCE_STEPS)
+    moderate, strong = (step * together for step in EVIDENCE_STEPS)
     return (
         _EVIDENCE_GRADES[2]
         if evidence >= strong
@@ -774,8 +774,7 @@ def evidence_grade(evidence: float, *, candidates: int = 1) -> str:
     )
 
 
-#: How the undecided reading opens in each of its forms (:func:`left_undecided`, :func:`all_left_undecided`): the
-#: one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
+#: How the undecided reading opens (:func:`left_undecided`): the one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
 #: copy of them that a rewording would leave behind.
 _UNDECIDED_OPENING = "the evidence leaves "
 
@@ -788,7 +787,13 @@ NO_DIFFERENCE_SHOWN = "no difference is shown"
 #: How a clause code writes about its arms opens where it opens on no arm's name: with one of these, or with how few
 #: cases there are.
 _OWN_OPENING = re.compile(
-    "|".join((*map(re.escape, (_UNDECIDED_OPENING, NO_CLEAR_DIFFERENCE, NO_DIFFERENCE_SHOWN)), r"only \d")),
+    "|".join(
+        (
+            *map(re.escape, (_UNDECIDED_OPENING, NO_CLEAR_DIFFERENCE, NO_DIFFERENCE_SHOWN)),
+            r"only \d",
+            "no pair is judged",
+        )
+    ),
     re.IGNORECASE,
 )
 
@@ -810,10 +815,9 @@ def left_undecided(arms: Sequence[str], control: str) -> str:
     return f"{_UNDECIDED_OPENING}{named} against {control} undecided"
 
 
-def all_left_undecided(arms: Sequence[str]) -> str:
-    """The undecided reading where no arm is the control, as a choice's arms are read: ``the evidence leaves alpha and
-    beta undecided``, with more arms ``the evidence leaves C, R-ground and Bad undecided``. Said where no reading
-    separates any of them, plainly, without naming what was compared.
+def all_alike(arms: Sequence[str]) -> str:
+    """What a choice comes to where every arm passed as many of the same trials: ``no clear difference between alpha and
+    beta``, with more arms ``no clear difference between C, R-ground and Bad``. The word each of their pairs says, said once.
 
     :param arms: The arms, as the page names them; at least two.
     :return: The clause, with no closing stop.
@@ -822,7 +826,7 @@ def all_left_undecided(arms: Sequence[str]) -> str:
     if len(arms) < 2:
         raise ValueError(f"deciding between arms needs two or more, and {len(arms)} were given")
     *first, last = arms
-    return f"{_UNDECIDED_OPENING}{', '.join(first)} and {last} undecided"
+    return f"{NO_CLEAR_DIFFERENCE} between {', '.join(first)} and {last}"
 
 
 def as_sentence(said: str) -> str:
@@ -894,13 +898,13 @@ GLOSSARY: dict[str, str] = {
     ),
     "interval": "The range the evidence leaves the true value in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (
-        "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10, each multiplied by "
-        "the number of candidates on a yes/no reading."
+        "How strongly the cases favour one arm: weak below 3, moderate from 3, strong from 10, times the comparisons "
+        "tested together, doubled for a score with no question."
     ),
     # The promise the advice keeps (stats.advice_path), said with what it is.
     "advice": (
-        "What to do beside the proof: switch while the candidate leads and its evidence has reached moderate (strong "
-        "where the switch is hard to undo), and keep otherwise."
+        "What to do beside the proof: switch while the candidate leads and its evidence reaches 3 per version read, 10 for a "
+        "switch hard to undo; else keep."
     ),
     "advice promise": (
         "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
@@ -928,10 +932,13 @@ GLOSSARY: dict[str, str] = {
     "decision": "What the guardrail or bar came to on this arm: held or breached, cleared or missed, else undecided.",
     "stratum": "A named group of cases the author set apart, read on its own beside the whole.",
     "label": "One class a classifier may predict; precision and recall are read per label.",
-    "margin": "The smallest change worth acting on, declared before the run.",
+    "margin": "The biggest drop you said you would accept, declared before the run.",
     "guardrail": "A reading an arm must not get worse on, whatever it gains elsewhere.",
     "bar": "A threshold a reading must clear on its own, without a control.",
-    "exploratory": "Run before any question was declared: each reading is a lead for a later run to test.",
+    "exploratory": (
+        "A campaign that asks no question: each aspect's pass rate decides it, in a quick comparison every reading does, "
+        "and any other reading is a lead."
+    ),
     "floor status": (
         "Broken where an interval shows the arm past the floor, or it costs no less; held where one shows it "
         "within, from 5 cases per arm."
@@ -1190,7 +1197,7 @@ __all__ = [
     "arm_display_name",
     "arm_name",
     "left_undecided",
-    "all_left_undecided",
+    "all_alike",
     "as_sentence",
     "as_clause",
     "evidence_grade",

@@ -327,12 +327,12 @@ within_margin = Eval(
 What it printed, and three rows of its page (both arms, the cases that would settle it, the price):
 
 ```text
-margin: Advice: keep high. low could be up to 14 points behind high, past the 5 points you allow.
-margin: Whole invoice score: low behind high, but that could be chance; proof pending. Over 30 paired cases, low is 1 point behind high. The likely range allows low to be as much as 16 points worse or 15 better. The margin is read by its own test, which allows low to be as much as 14 points worse. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+margin: Advice: keep high. low could be worse by more than the 5 points you accept.
+margin: Whole invoice score: low behind high, but that could be chance; proof pending. Over 30 paired cases, low is 1 point behind high. The likely range allows low to be as much as 16 points worse or 15 better. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
 | margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (a lead, luck 77%; unclear against the margin; the question is decided on Whole invoice score) |
 | low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |
-| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
+| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | costs 46% less, a lead; the question is decided on Whole invoice score | -$0.09 to -$0.02 | 30 paired |
 ```
 
 **The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
