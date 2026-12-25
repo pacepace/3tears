@@ -21,7 +21,7 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, make_quick, snapshot_of
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
@@ -109,12 +109,13 @@ def _no_control(held: dict[str, Any]) -> None:
 # --- how sure ------------------------------------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("quick", [False, True], ids=["campaign", "quick"])
 @pytest.mark.parametrize(
     ("lucks", "said"),
     [
         (
             [(0.05, -0.1), (0.9, 0.01), (0.2, 0.07)],
-            "**Quality: undecided.** Likely worse on 1 of 3 tests, no clear difference on 2.",
+            "**Quality: partly shown.** Likely worse on 1 of 3 tests, no clear difference on 2.",
         ),
         ([(0.001, -0.1), (0.002, -0.2), (0.003, -0.1)], "**Quality: clear.** Clearly worse in all 3 tests."),
         ([(0.05, -0.1), (0.04, -0.2)], "**Quality: likely.** Likely worse in both tests."),
@@ -126,11 +127,21 @@ def _no_control(held: dict[str, Any]) -> None:
         ([(0.05, -0.1)], "**Quality: likely.** Likely worse."),
     ],
 )
-def test_how_sure_counts_the_tests_in_the_words_their_rows_print(lucks: list[tuple[float, float]], said: str) -> None:
-    page = _page(given=(_tests(*lucks),))
-    title, text = _strip(page)["sure"]
+def test_how_sure_counts_the_tests_in_the_words_their_rows_print(
+    lucks: list[tuple[float, float]], said: str, quick: bool
+) -> None:
+    """A campaign's page says under the count what its call stands on (owner ruling, 2026-12-24); a quick comparison, which
+    calls none of its rows by its luck, says no gap is shown and stands on no figure."""
+    page = _page(given=(_tests(*lucks), *([make_quick] if quick else [])))
+    title, sure = _strip(page)["sure"]
+    text, *stands = sure.split("\n")
 
     assert title == "How sure"
+    if quick:
+        said = said.replace("partly shown", "undecided")
+    shown = min(luck for luck, _ in lucks) <= 0.05
+    assert stands == [] if quick else stands[0].startswith("Pass rate" if shown else "Cost")
+    assert quick or stands[0].endswith("% of the time, over 16 comparisons. 299 cases, each run 3 times.")
     # Cost has a clear loss on every test, whose size the next part says.
     every = {1: "**Cost: clear.**", 2: "**Cost: clear** in both tests.", 3: "**Cost: clear** in all 3 tests."}
     assert text == f"{every[len(lucks)]} {said}"
@@ -143,8 +154,11 @@ def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:
     _, text = _strip(_page(arms=(_QWEN, _OTHER)))["sure"]
 
     assert text.split("\n") == [
-        "qwen3.8-flash: **clearly costs more**, **quality clearly worse**.",
-        "1017: **clearly costs more**, **quality likely worse**.",
+        "qwen3.8-flash: **clearly costs more**, **quality clearly worse**. "
+        "Pass rate: luck alone would do this under 0.1% of the time, over 16 comparisons.",
+        # Read alone its loss was likely; over the campaign's comparisons it is not (owner ruling, 2026-12-24).
+        "1017: **clearly costs more**, **quality undecided**. "
+        "Cost: luck alone would do this under 0.1% of the time, over 16 comparisons.",
     ]
 
 
@@ -152,7 +166,8 @@ def test_a_line_of_several_arms_keeps_what_is_clear_or_likely() -> None:
     page = _page(arms=(_QWEN, _OTHER), given=(_tests((0.05, -0.1), (0.9, 0.01), (0.2, 0.07)),))
 
     assert _strip(page)["sure"][1].split("\n")[1] == (
-        "1017: **clearly costs more** in all 3 tests, **quality undecided** (likely worse on 1 of 3)."
+        "1017: **clearly costs more** in all 3 tests, **quality partly shown** (likely worse on 1 of 3). "
+        "Pass rate: luck alone would do this 5% of the time, over 16 comparisons."
     )
 
 
@@ -537,11 +552,12 @@ def test_a_quality_row_draws_its_likely_range_against_no_change_and_says_it_in_w
     drawn = _drawn(page)
 
     assert row.range is not None and row.range.low < row.range.change < row.range.high
-    assert row.range.text == "-5.4 to -0.6 pts"
-    assert "likely -5.4 to -0.6 pts" in drawn and 'class="viz-zero"' in drawn
-    assert f"<title>Change {row.change}, likely -5.4 to -0.6 pts</title>" in drawn, "said to who cannot see it"
+    # The interval the campaign's call is made on (owner ruling, 2026-12-24): it reaches past no change, as the words say.
+    assert row.range.text == "-7.4 to +2.6 pts" and row.so == "no clear difference"
+    assert "likely -7.4 to +2.6 pts" in drawn and 'class="viz-zero"' in drawn
+    assert f"<title>Change {row.change}, likely -7.4 to +2.6 pts</title>" in drawn, "said to who cannot see it"
     for form in (doc_page_markdown(page), above_appendix_text(page)):
-        assert "| Likely change |" in form and "-5.4 to -0.6 pts" in form
+        assert "| Likely change |" in form and "-7.4 to +2.6 pts" in form
 
 
 @pytest.mark.parametrize(
@@ -574,10 +590,21 @@ def test_two_amounts_of_money_are_drawn_as_two_bars_that_say_themselves() -> Non
     assert "(clear)" not in drawn, "the luck under a cost's verdict says its band once"
 
 
-@pytest.mark.parametrize(("luck", "figure"), [(0.46, "46% of the time"), (0.97, "almost always")])
-def test_a_row_with_no_clear_difference_prints_its_luck_beside_it_however_high(luck: float, figure: str) -> None:
-    """The figure is what keeps the words from reading as "the same" (owner, 2026-12-24)."""
-    drawn = _drawn(_page(given=(_tests((luck, -0.01)),)))
+@pytest.mark.parametrize(
+    ("luck", "quick", "figure"),
+    [
+        (0.46, True, "46% of the time"),
+        (0.97, True, "almost always"),
+        (0.46, False, "46% of the time"),
+        (1.0, False, "often"),
+    ],
+)
+def test_a_row_with_no_clear_difference_prints_its_luck_beside_it_however_high(
+    luck: float, quick: bool, figure: str
+) -> None:
+    """The figure is what keeps the words from reading as "the same" (owner, 2026-12-24). A campaign's, corrected over many
+    comparisons, is a bound that stops at 1, so past half the time it says how often and no share."""
+    drawn = _drawn(_page(given=(_tests((luck, -0.01)), *([make_quick] if quick else []))))
 
     assert f'No clear difference<span class="luck">luck: {figure}</span>' in drawn
     assert "luck: under 0.1% of the time" in drawn, "its cost, which is clear, keeps its own"
@@ -618,35 +645,33 @@ def _spreads(*spreads: float | None) -> _Change:
     return change
 
 
+@pytest.mark.parametrize("quick", [False, True], ids=["campaign", "quick"])
 @pytest.mark.parametrize(
     ("spreads", "said"),
     [
-        ((20.0,), "a real gap in pass rate smaller than about {0} points may not show here"),
-        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points may not show here"),
-        (
-            (20.0, 60.0),
-            "a real gap in pass rate smaller than about {0} to {1} points (depending on the test) may not show here",
-        ),
-        (
-            (60.0, None),
-            "a real gap in pass rate on Character adherence (v2) smaller than about {0} points may not show here",
-        ),
+        ((20.0,), "a real gap in pass rate smaller than about {0} points"),
+        ((20.0, 20.0), "a real gap in pass rate smaller than about {0} points"),
+        ((20.0, 60.0), "a real gap in pass rate smaller than about {0} to {1} points (depending on the test)"),
+        ((60.0, None), "a real gap in pass rate on Character adherence (v2) smaller than about {0} points"),
     ],
 )
 def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_page_s_words(
-    spreads: tuple[float | None, ...], said: str
+    spreads: tuple[float | None, ...], said: str, quick: bool
 ) -> None:
-    """Of the page's own words: a plain paired test at the edge of "likely", whose level the line names, since a launch
-    estimate reads the same run at another; never the stricter test, whose size is in Method under what it reads, a margin
-    or a floor (owner ruling, 2026-12-24: it no longer decides better or worse)."""
-    given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads))
+    """Of the page's own words: a plain paired test where a gap is shown over the campaign's 16 comparisons, or, on a quick
+    comparison, at the edge of "likely", whose level the line names, since a launch estimate reads the same run at another;
+    never the stricter test, whose size is in Method under what it reads, a margin or a floor (owner ruling, 2026-12-24: it
+    no longer decides better or worse)."""
+    given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads), *([make_quick] if quick else []))
     held = _input(*given)
     stated = [one.id for one, spread in zip(held.aspects, spreads, strict=True) if spread]
     prefixes = [f"settle.passed.{aspect}.{_OTHER}.{_CONTROL}" for aspect in stated]
     cases = int(float(str(resolve(f"{prefixes[0]}.cases", held).value)))
-    gaps = [round(paired_detectable_difference(cases, spread, alpha=LUCK_EDGE)) for spread in spreads if spread]
+    edge = LUCK_EDGE if quick else 0.05 / 16
+    gaps = [round(paired_detectable_difference(cases, spread, alpha=edge)) for spread in spreads if spread]
     strict = [round(float(str(resolve(f"{prefix}.detectable_gap_strict", held).value))) for prefix in prefixes]
-    line = f"With this many cases, {said.format(*gaps)} as likely or clear (luck of 10% or less)."
+    ending = "may not show here as likely or clear (luck of 10% or less)" if quick else "may not be shown here"
+    line = f"With this many cases, {said.format(*gaps)} {ending}."
     assert LUCK_EDGE == 0.10, "the level the line names is the one its size is read at"
 
     page = _page(given=given)
@@ -657,7 +682,7 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
         assert form(page).index(line) < form(page).index("true change likely lies")
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
     assert "which a margin or a floor is read by, would usually call a gap in pass rate" in method
-    assert max(strict) > max(gaps) and all(f"{points}" in method for points in strict)
+    assert all(f"{points}" in method for points in strict) and (not quick or max(strict) > max(gaps))
     assert "would usually call a gap in pass rate" not in above_appendix_text(page)
 
 
@@ -675,12 +700,12 @@ def _in_common(shared: int, *, of: int) -> _Change:
 
 def test_the_gap_a_page_can_miss_is_read_on_the_cases_both_arms_ran() -> None:
     """Two arms of 40 cases with 20 in common are read on those 20 alone, so that is the run the sizes are for, in the
-    page's own words and for the test that decides: 40 cases would tell 12 points, or 18."""
+    page's own words and for the test a margin is read by: 40 cases would tell 19 points, or 18."""
     page = _page(given=(_spreads(30.0), _in_common(20, of=40)))
-    assert page.compare is not None and "smaller than about 17 points" in page.compare.missed
+    assert page.compare is not None and "smaller than about 29 points" in page.compare.missed
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
     assert "31 points" in method
-    assert [round(paired_detectable_difference(cases, 30.0, alpha=LUCK_EDGE)) for cases in (20, 40)] == [17, 12]
+    assert [round(paired_detectable_difference(cases, 30.0, alpha=0.05 / 16)) for cases in (20, 40)] == [29, 19]
 
 
 def test_no_line_on_a_missed_gap_where_no_case_s_change_is_stated() -> None:

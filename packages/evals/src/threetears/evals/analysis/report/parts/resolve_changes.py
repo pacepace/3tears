@@ -158,10 +158,10 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.luck_words import (
+    LEAD,
     LIKELY_RANGE,
     LUCK_TAGS,
     LUCK_UNKNOWN,
-    luck_band,
     likely_range_level,
 )
 from threetears.evals.analysis.report.setting_words import arm_setting_said
@@ -316,13 +316,19 @@ def _row_note(change: _Change) -> str:
     return ", ".join(part for part in (change.note, so) if part)
 
 
+def _range_levels(changes: Sequence[_Change]) -> list[float]:
+    """The levels of the likely ranges some changes draw."""
+    return [change.luck.range_level for change in changes if change.likely and change.luck is not None]
+
+
 def _short_note(change: _Change) -> str | None:
     """A change's note on a phone, where the whole one would leave its plot no width: its value and its band's tag
     (``-10 pts (likely)``), the direction its sign's and the axis's to say; None for a change with no luck, whose note
     is short already."""
     if change.luck is None:
         return None
-    tag = change.luck.said if change.luck.opposed else LUCK_TAGS[luck_band(change.luck.luck)]
+    band = change.luck.band
+    tag = change.luck.said if change.luck.opposed else LEAD if band == "lead" else LUCK_TAGS[band]
     return LUCK_TAGGED.format(change=change.note, tag=tag)
 
 
@@ -351,19 +357,20 @@ def _luck_captions(
     strict = [change for change in changes if drawn_level and change.interval is not None and not change.likely]
     beside = [change for change in strict if change.luck is not None]
     crossing = any(
-        change.luck is not None and luck_band(change.luck.luck) != "chance" and low <= 0 <= high
+        change.luck is not None and change.luck.over is None and change.luck.told and low <= 0 <= high
         for change in beside
         for low, high in [change.interval or (0.0, 0.0)]
     )
     if beside and (reference is not None or crossing):
         several = compared_together(_drawn_families(context))
-        notes.append(
+        lines_note = (
             STRICT_INTERVAL_NOTE.format(line=reference.kind)
             if reference is not None
             else CALLED_INTERVAL_NOTE.format(
                 every=EVERY_COMPARISON.format(n=context.forms.count_alone(several).text) if several else ""
             )
         )
+        notes.append(lines_note)
     if any(change.shared for change in changes) and _one_base(changes) is None:
         notes.append(SHARED_CHANGES_NOTE)
     for withheld, template in (*LUCK_WITHHELD_NOTES.items(), (None, NO_LUCK_NOTE)):
@@ -1578,7 +1585,11 @@ def _forest(context: ChartContext) -> Drawn:
         rows=[_forest_row(change, context, lucky) for change in changes],
         domain=(domain[0], domain[1]),
         fmt=drawn.fmt,
-        level=likely_range_level() if ranged else _family_level(context) if source == "contrasts" else context.level,
+        level=likely_range_level(_range_levels(changes))
+        if ranged
+        else _family_level(context)
+        if source == "contrasts"
+        else context.level,
         range_name=LIKELY_RANGE if ranged else None,
         reference=reference,
         zero_label=zero,
@@ -1689,7 +1700,7 @@ def _diverging(context: ChartContext) -> Drawn:
     # Contrasts corrected together print the family's level in the head, as a forest of them does.
     ranged = any(change.likely for change in changes)
     level = (
-        likely_range_level()
+        likely_range_level(_range_levels(changes))
         if ranged
         else _family_level(context)
         if source in ("contrasts", "compare")

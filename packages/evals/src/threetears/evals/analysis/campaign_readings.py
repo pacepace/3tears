@@ -217,6 +217,15 @@ class AspectReading(EvalDocumentModel):
             "exactly where the row reads `better` or `worse`. None when untested."
         )
     )
+    alike: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether the row was read and no case came out differently on the two arms, so there is no gap to put an "
+            "interval on. False on a row that waits, came late, is held back or is past the last look planned, whose "
+            "`reason` says which."
+        ),
+    )
     within_interval: tuple[float, float] | None = Field(
         default=None,
         description=(
@@ -930,6 +939,14 @@ class _Row:
         reads has not finished."""
         return None if self.called is None or any(self.rate.waits_on) else self.called[1].p_raw
 
+    def alike(self) -> bool:
+        """Whether its call was read and no case came out differently on the two arms."""
+        if self.called is None or any(self.rate.waits_on):
+            return False
+        family, comparison = self.called
+        read = comparison.held_back is None and comparison.p_raw is not None and family.look_alpha != 0
+        return read and comparison.interval is None and self.rate.change() == 0
+
     def reading(self) -> ShownReading:
         """What it shows: the campaign's call, else whether it is within the margin."""
         called = None if self.called is None else self.called[1].verdict
@@ -1540,6 +1557,7 @@ def campaign_readings(
             confidence=row.confidence,
             p=row.luck(),
             p_holm=None if row.called is None else row.called[1].p_adjusted,
+            alike=row.alike(),
             within_interval=_points(within_rate),
             within_margin=row.within_margin,
             reading=row.reading(),

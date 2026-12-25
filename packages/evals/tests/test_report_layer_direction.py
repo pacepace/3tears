@@ -221,6 +221,7 @@ _NUMBERS_MODULES = frozenset(
         "checks",
         "comparison_luck",
         "completeness",
+        "promise",
         "confusion",
         "contention",
         "costs",

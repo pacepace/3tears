@@ -57,6 +57,17 @@ packages (bumped in lock-step).
   same as the control it fails at most one build in ten together, where it was one in ten for each.
 - A control run twice to check the setup is read against itself by the rule that calls versions, on the readings that decide,
   so it no longer stays quiet on a gap that would be called. It raises an alarm by luck in at most 1 campaign in 20.
+- One figure is behind every word a page says of a gap. On a comparison the campaign is decided on, the luck printed, its
+  word, the range drawn, the call and what a gate reads are all the call's own, so no page says "clearly worse" of a gap
+  called nothing. A luck between 5% and 10% reads "likely better, not shown". A lead prints its luck as a number, with "a
+  lead" where a verdict stood.
+- Pages say what "shown" promises, once: a gap is shown when its luck is 5% or less, so if the versions behaved alike at
+  most 1 campaign in 20 would show any; and how rare a kind of case so few cases may have missed. "How sure" names the
+  figure the call stands on, how many comparisons it was read among, and which read this is where none were planned.
+- An interval says the level it is read at and what that was adjusted for, `99.69% interval (adjusted for 16
+  comparisons)`, where the head said 95%: the calls are held to 95% together, and no interval of theirs is at it.
+- A yes/no comparison whose cases mostly came out the same says so, "differed on only 8 cases, too few to tell", where it
+  said "no clear difference". A row on which no case came out differently was read, and says "No call".
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
   `stop_when="separated"`.
 - Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.

@@ -144,8 +144,13 @@ class DocCompareRow(EvalDocumentModel):
         description="How often luck alone would give the gap, in words; empty where an arm has no figure."
     )
     so: str = Field(description="What the gap comes to, in words.")
-    strength: Literal["clear", "likely", "chance", "none"] = Field(
-        description="The luck's band, which sets how strongly the words are set and nothing else; none with no luck."
+    strength: Literal["clear", "likely", "chance", "lead", "none"] = Field(
+        description="The luck's band, which sets how strongly the words are set and nothing else; lead for a gap the "
+        "campaign is not decided on; none with no luck."
+    )
+    shown: bool = Field(
+        default=False,
+        description="Whether the campaign is decided on the gap and it is more than luck: called better or worse.",
     )
     way: Literal["better", "worse", "higher", "lower", ""] = Field(
         default="",

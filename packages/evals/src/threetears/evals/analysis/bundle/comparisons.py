@@ -63,7 +63,7 @@ from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.analysis.style import (
     ADDED_WITH_NO_PLAN,
     AFTER_THE_RESULTS,
-    ARRIVALS_UNTIMED,
+    ADDITIONS_UNTIMED,
     LATE_COMPARISON,
     UNDO_LOWERING_IGNORED_SENTENCE,
     unfinished_said,
@@ -2477,7 +2477,7 @@ def _campaign_disclosure(
             f"The campaign is decided on {size} comparison{'s' if size != 1 else ''}, corrected together by Holm's "
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
-            f"whose versions behave alike{f', {ARRIVALS_UNTIMED}' if at_most is None else ''}."
+            f"whose versions behave alike{f', {ADDITIONS_UNTIMED}' if at_most is None else ''}."
             f"{f' {ADDED_WITH_NO_PLAN}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
             f"{_read_said(aspect, f'{"the" if more else "that"} {format_number(100 * SIGNIFICANCE_ALPHA)}%')}"
         )

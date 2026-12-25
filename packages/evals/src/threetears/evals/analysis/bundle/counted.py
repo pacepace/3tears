@@ -20,8 +20,8 @@ no other call. With no plan it joins: each look already leaves the rest for late
 **How often a campaign added to with no plan calls anything by luck.** A comparison that joins later was not there to
 count against the ones read before it. A comparison that came when the campaign then held ``n`` is read at one part in
 ``n`` at least, at every look, so the chance of any wrong call is at most the 1 in 20, times what its looks may have spent
-of it, times the sum over arrivals of the comparisons that came over those held once they had
-(:meth:`Counting.over_arrivals`). Everything there at the first read adds one; each later arrival adds its own part.
+of it, times the sum over additions of the comparisons that came over those held once they had
+(:meth:`Counting.over_additions`). Everything there at the first read adds one; each later addition adds its own part.
 
 **What this cannot see.** A deleted run's version is not recorded, so a version nobody named whose every run was deleted no
 longer counts. The aspect's looks are then a lower bound (:class:`~threetears.evals.analysis.bundle.schema.Looks`), and no
@@ -33,6 +33,7 @@ from __future__ import annotations
 from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
+from itertools import combinations
 from typing import NamedTuple
 
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
@@ -44,7 +45,7 @@ from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.schema.campaign_upgrade import aware_instant
 from threetears.evals.schema.models import EvalRun, replicate_of
 
-__all__ = ["AspectVersions", "Counting", "VersionRun", "count_versions", "ordered", "version_runs"]
+__all__ = ["AspectVersions", "Counting", "VersionRun", "count_versions", "ordered", "ran_apart", "version_runs"]
 
 
 def ordered(stamp: str | None) -> datetime | None:
@@ -175,6 +176,27 @@ def run_elsewhere(run: EvalRun, ran: Mapping[str, int]) -> bool:
     return stopped and all(ran.get(case, 0) >= run.k_runs for case in run.test_case_ids)
 
 
+def ran_apart(runs: Sequence[VersionRun], control: str | None, versions: Collection[str]) -> bool:
+    """Whether some version an aspect compares ran at another time than the one it is read against: no run of the one was
+    under way while any of the other was, so what changed between them is in the gap too.
+
+    :param runs: The aspect's runs.
+    :param control: The control's variant key; None for a choice, whose every pair is compared.
+    :param versions: The versions it counts, the control aside.
+    :return: Whether one did; False for a run whose times are not recorded, which says nothing.
+    """
+    spans: dict[str, list[tuple[datetime, datetime]]] = {}
+    for run in runs:
+        if run.read and run.launched is not None and run.ended is not None:
+            spans.setdefault(run.version, []).append((run.launched, run.ended))
+    ran = [version for version in versions if version in spans]
+    pairs = combinations(ran, 2) if control is None else [(control, one) for one in ran if control in spans]
+    return any(
+        all(ended < began or finished < launched for launched, ended in spans[a] for began, finished in spans[b])
+        for a, b in pairs
+    )
+
+
 class AspectVersions(NamedTuple):
     """One aspect, as the counting reads it.
 
@@ -209,8 +231,8 @@ class Counting(NamedTuple):
         """The versions that count on an aspect."""
         return tuple(version for version in self.versions if version not in self.late[aspect])
 
-    def over_arrivals(self, rows: Mapping[str, Callable[[int], int]]) -> float | None:
-        """The sum, over arrivals, of the comparisons that came over those the campaign held once they had (the module's
+    def over_additions(self, rows: Mapping[str, Callable[[int], int]]) -> float | None:
+        """The sum, over additions, of the comparisons that came over those the campaign held once they had (the module's
         bound); 1 where all were there at the first read.
 
         :param rows: By aspect, how many comparisons decide it over a number of versions.

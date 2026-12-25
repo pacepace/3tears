@@ -1,15 +1,15 @@
 """How likely luck is for one change: the one place a key, a chart and a table find the luck figure of the gap they
 print, and what the gap comes to by it.
 
-The figure sits on a contrast of an arm against the control (:attr:`~threetears.evals.analysis.report_input.Contrast.luck`),
-corrected or exploratory. A surface that draws the same two arms on the same measure and aspect some other way (a
+The figure sits on a contrast of an arm against the control (:attr:`~threetears.evals.analysis.report_input.Contrast.luck`):
+the one the campaign calls it by where it is decided on it, and its own where it is a lead. A surface that draws the same two arms on the same measure and aspect some other way (a
 reading's change, each arm less the control, two arms compared, one setting's effect) reads the figure of that contrast,
 so one gap never carries a luck in one block and none in the next.
 
 What a gap comes to is its direction, as strongly as its luck supports (:func:`~threetears.evals.analysis.report.
-luck_words.luck_verdict`), never the campaign's own call: a call is over every comparison the campaign is decided on and
-every look it may have, so "undecided" beside a luck of 0.1% reads as a contradiction. Two facts are taken from the
-comparison itself: that an arm is within its margin, and, where no luck figure is held, which way it was called.
+luck_words.luck_verdict`). The figure is the one the campaign's call is made by, so the two agree; a lead has a number and no
+word (:func:`~threetears.evals.analysis.report.luck_words.lead_verdict`). Two facts are taken from the comparison itself:
+that an arm is within its margin, and, where no luck figure is held, which way it was called.
 """
 
 from __future__ import annotations
@@ -17,18 +17,23 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
-from typing import Any
+from typing import Any, Literal
 
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
-from threetears.evals.analysis.comparison_luck import comparison_luck, luck_read
+from threetears.evals.analysis.comparison_luck import comparison_luck, decided_family, luck_read
 from threetears.evals.analysis.costs import cost_source
+from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LUCK_NOT_READ,
+    SHOWN_WORSE_WITHIN,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
     WITHIN_MARGIN,
+    LuckBand,
+    lead_clause,
+    lead_verdict,
     luck_band,
     luck_beside,
     luck_clause,
@@ -38,6 +43,8 @@ from threetears.evals.analysis.report.luck_words import (
 )
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, UnknownTrials
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
+from threetears.evals.analysis.separation import level_share
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.style import unknown_passes_said
 
 __all__ = [
@@ -66,7 +73,8 @@ __all__ = [
 class ChangeLuck:
     """One change's luck, and which way the change runs.
 
-    :ivar luck: How often two identical arms would differ by at least the change, 0 to 1.
+    :ivar luck: How often two identical arms would differ by at least the change, 0 to 1, on at least one of ``over``
+        comparisons where that is held.
     :ivar better: Whether the change is in the first arm's favour; None where the measure has no better direction.
     :ivar up: Whether the first arm reads higher.
     :ivar within: Whether the change was shown within the measure's margin, by the margin's own test.
@@ -79,6 +87,13 @@ class ChangeLuck:
         range hold with every one of them at either end of the scale. Where they could turn the change round
         (:attr:`opposed`), ``luck`` is 1 and is said as no figure.
     :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.
+    :ivar over: How many comparisons its luck is read among, where the campaign is decided on it; None where the luck is its
+        own.
+    :ivar lead: Whether the campaign is not decided on it, so it is called neither better nor worse.
+    :ivar needs: The fewest cases that must come out differently on the two before any change can be shown among so many.
+    :ivar apart: How many did.
+    :ivar level: Whether the two read the same.
+    :ivar range_level: The level ``range`` is read at, as a share.
     """
 
     luck: float
@@ -91,6 +106,12 @@ class ChangeLuck:
     cases: int | None = None
     unknown: UnknownTrials | None = None
     whole_pass: bool = False
+    over: int | None = None
+    lead: bool = False
+    needs: int | None = None
+    apart: int | None = None
+    level: bool = False
+    range_level: float = 1.0 - LUCK_EDGE
 
     @property
     def opposed(self) -> bool:
@@ -101,17 +122,39 @@ class ChangeLuck:
     def figure(self) -> str:
         """How often luck alone would do this, as a cell prints it (:func:`~threetears.evals.analysis.report.luck_words.
         luck_said`), or that it was not read."""
-        return LUCK_NOT_READ if self.opposed else luck_said(self.luck)
+        return LUCK_NOT_READ if self.opposed else luck_said(self.luck, over=self.over)
 
     def beside(self, said: str) -> str:
         """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
         where there is none."""
-        return said if self.opposed else luck_beside(said, self.luck)
+        return said if self.opposed else luck_beside(said, self.luck, over=self.over)
+
+    @property
+    def band(self) -> LuckBand | Literal["lead"]:
+        """How strongly a page sets its words: its luck's band, or that it is a lead."""
+        return "lead" if self.lead and not self.too_few else luck_band(self.luck)
+
+    @property
+    def told(self) -> bool:
+        """Whether a page says a direction of it: clear or likely, on what the campaign is decided on."""
+        return self.band in ("clear", "likely")
+
+    @property
+    def coloured(self) -> bool:
+        """Whether a page may colour its words: never a lead, a gap not shown, or one the campaign accepts."""
+        return not self.lead and (self.over is None or (self.shown and not self.within))
+
+    @property
+    def shown(self) -> bool:
+        """Whether the campaign is decided on it and it is more than luck: called better or worse."""
+        return self.over is not None and not self.opposed and self.luck <= SIGNIFICANCE_ALPHA
 
     @property
     def too_few(self) -> bool:
         """Whether its cases are too few for a gap luck could easily give to say anything, one way or the other."""
-        return self.cases is not None and luck_band(self.luck) == "chance" and too_few_cases(self.cases)
+        if self.cases is None or luck_band(self.luck) != "chance":
+            return False
+        return self.cases < self.needs if self.needs is not None else too_few_cases(self.cases)
 
     @property
     def undecided(self) -> bool:
@@ -167,6 +210,10 @@ class ChangeLuck:
         """
         if self.undecided:
             return UNDECIDED
+        if self.lead and not self.too_few:
+            return lead_verdict(arm, level=self.level, multiple=self.multiple if self.spend else None)
+        if self.within and self.shown and self.better is False:
+            return f"{arm} {SHOWN_WORSE_WITHIN}".lstrip()
         words = luck_verdict(
             self.luck,
             arm,
@@ -175,6 +222,9 @@ class ChangeLuck:
             spend=self.spend,
             multiple=self.multiple,
             cases=None if self.within else self.cases,
+            needs=None if self.within else self.needs,
+            apart=self.apart,
+            over=None if self.within else self.over,
         )
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
@@ -190,6 +240,14 @@ class ChangeLuck:
         if self.undecided:
             said = f"{UNDECIDED} between {arm} and {control}"
             return f"{said} ({self.unknown_said(arm, control)})" if why else said
+        if self.lead and not self.too_few:
+            return lead_clause(
+                self.luck,
+                arm,
+                control,
+                up=None if self.level else self.up,
+                multiple=self.multiple if self.spend else None,
+            )
         return luck_clause(
             self.luck,
             arm,
@@ -199,6 +257,9 @@ class ChangeLuck:
             spend=self.spend,
             multiple=self.multiple,
             cases=None if self.within else self.cases,
+            needs=None if self.within else self.needs,
+            apart=self.apart,
+            over=self.over,
             figure=not self.opposed,
         )
 
@@ -241,13 +302,35 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         luck=luck,
         better=None if higher is None else (change > 0) == higher,
         up=change > 0,
-        within=contrast.verdict == "equivalent",
+        within=contrast.verdict == "equivalent" or contrast.within_margin,
         spend=_is_spend(report_input, contrast.measure, higher),
         multiple=multiple,
         range=None if ends is None else (float(ends[0]), float(ends[1])),
         cases=contrast.baseline_n_cases if contrast.baseline_n_cases is not None else contrast.n_cases,
         unknown=unknown.turned() if turned and unknown is not None else unknown,
         whole_pass=contrast.kind == "trial",
+        over=contrast.luck_over,
+        lead=contrast.lead,
+        needs=contrast.needs_cases,
+        apart=contrast.apart_on,
+        level=change == 0,
+        range_level=_range_level(
+            contrast.luck_over, contrast.lead, level_share(contrast.own_level) or level_share(contrast.level)
+        ),
+    )
+
+
+def _range_level(over: int | None, lead: bool, own: float | None) -> float:
+    """The level a change's range is read at: its call's where the campaign is decided on it (``over``), 95% on a lead, and
+    the one a quick comparison's words turn at elsewhere."""
+    if lead:
+        return 1.0 - SIGNIFICANCE_ALPHA
+    return own if over is not None and own is not None else 1.0 - LUCK_EDGE
+
+
+def _family_level(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    return next(
+        (one.interval_level for one in bundle.multiple_comparisons.families if comparison in one.comparisons), None
     )
 
 
@@ -292,13 +375,23 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         luck=luck,
         better=(comparison.delta > 0) == comparison.higher_is_better,
         up=comparison.delta > 0,
-        within=comparison.verdict == "equivalent",
+        within=comparison.verdict == "equivalent" or comparison.within_margin,
         spend=spend,
         multiple=own / base if spend and base is not None and own is not None and base > 0 and own > 0 else None,
-        range=held["luck_range"],
-        cases=held["baseline_n_cases"],
+        range=held.get("luck_range"),
+        cases=held.get("baseline_n_cases"),
         unknown=unknown,
         whole_pass=comparison.reading == "trial",
+        over=held.get("luck_over"),
+        lead=held.get("lead", False),
+        needs=held.get("needs_cases"),
+        apart=held.get("apart_on"),
+        level=comparison.delta == 0,
+        range_level=_range_level(
+            held.get("luck_over"),
+            held.get("lead", False),
+            comparison.interval_level or _family_level(bundle, comparison),
+        ),
     )
 
 
@@ -328,8 +421,10 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     """The luck of an arm's change on the aspect's pass rate, in points as a campaign's reading states it
     (:func:`reading_luck`'s, for a page with no report input).
 
-    It is read off the values the row's own reading is computed from (``floor_contrasts``), which the bundle carries
-    whatever its families compare: an eval graded on one check tests that check alone, so no family holds its pass rate.
+    It is the figure the campaign calls the rate by, where the aspect is decided on it, off the comparison that carries it:
+    the pass rate's own, or, where an eval is graded on one check, that check's, which is the rate case for case. Where the
+    aspect is decided on something else the rate is a lead, and holds its own, read off the values the row's reading is
+    computed from (``floor_contrasts``).
 
     :param bundle: The aspect's evidence.
     :param control: The control's variant key.
@@ -340,6 +435,16 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     versions = bundle.versions_counted
     if versions is not None and (any(versions.waits_on(control, arm)) or arm in versions.late):
         return None
+    decided = decided_family(bundle)
+    called = [
+        one
+        for one in (decided.comparisons if decided is not None else ())
+        if (one.reading == "trial" or one.whole_pass)
+        and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
+    ]
+    if called:
+        found = comparison_change(bundle, called[0]) if len(called) == 1 else None
+        return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
     held = [
         one
         for one in bundle.floor_contrasts
@@ -348,21 +453,28 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     if len(held) != 1 or held[0].test != "paired":
         return None
     values = held[0].case_values
-    read = luck_read(values, held[0].case_observations or held[0].case_trials, held[0].unknown_passes)
+    edge = LUCK_EDGE if decided is None else SIGNIFICANCE_ALPHA
+    read = luck_read(values, held[0].case_observations or held[0].case_trials, held[0].unknown_passes, edge=edge)
     unknown = _unknown(read)
     if (luck := _luck_held(read.get("luck"), unknown)) is None:
         return None
-    up = math.fsum(values[1]) > math.fsum(values[0])
-    ends = read["luck_range"]
+    before, after = (math.fsum(side) for side in values)
     return ChangeLuck(
         luck=luck,
-        better=up,
-        up=up,
-        range=None if ends is None else (ends[0] * 100.0, ends[1] * 100.0),
+        better=after > before,
+        up=after > before,
+        range=_in_points(read["luck_range"]),
         cases=read["baseline_n_cases"],
         unknown=unknown,
         whole_pass=True,
+        lead=decided is not None,
+        level=after == before,
+        range_level=1.0 - edge,
     )
+
+
+def _in_points(ends: tuple[float, float] | None) -> tuple[float, float] | None:
+    return None if ends is None else (ends[0] * 100.0, ends[1] * 100.0)
 
 
 def _own_figure(report_input: ReportInput, contrast: Contrast, arm: str) -> tuple[float, int | None] | None:
@@ -416,7 +528,7 @@ def small_aspects(report_input: ReportInput, base: str) -> set[str]:
     for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
         read = contrast_luck(report_input, contrast) if contrast.aspect is not None else None
         if read is not None and contrast.aspect is not None:
-            small = read.cases is not None and too_few_cases(read.cases)
+            small = read.cases is not None and (read.cases < read.needs if read.needs else too_few_cases(read.cases))
             few[contrast.aspect] = few.get(contrast.aspect, True) and small
     return {aspect for aspect, small in few.items() if small} if not all(few.values()) else set()
 
@@ -633,8 +745,7 @@ def reading_luck(report_input: ReportInput, aspect: str, reading: Reading) -> Ch
     if luck is None:
         return None
     # A reading is in points, where its contrast is a share.
-    points = None if luck.range is None else (luck.range[0] * 100.0, luck.range[1] * 100.0)
-    return replace(luck, within=reading.within_margin and reading.reading != "better", range=points)
+    return replace(luck, within=reading.within_margin and reading.reading != "better", range=_in_points(luck.range))
 
 
 def reading_said(report_input: ReportInput, aspect: str, reading: Reading) -> str:

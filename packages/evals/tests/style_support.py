@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, how_to_read_luck
 from threetears.evals.analysis.report.model import ReportBlock
 from threetears.evals.analysis.report.verdict import guardrail_name
 from threetears.evals.analysis.style import StyleViolation, lint_prose
@@ -42,6 +42,17 @@ def _unnamed(header: str, names: Collection[str]) -> str:
     return header
 
 
+#: Among how many comparisons a page says its luck is read.
+_AMONG = re.compile(r"on at least one of these (\d+) comparisons")
+
+
+def _explains_luck(line: str) -> bool:
+    """Whether a line is the one that explains luck, over as many comparisons as it says, with what a lead is or not."""
+    among = _AMONG.search(line)
+    over = int(among[1]) if among else None
+    return any(line == how_to_read_luck(count, leads=leads) for count in (over, over or 1) for leads in (False, True))
+
+
 def lint_page(markdown: str, *, question: str | None = None, names: Collection[str] = ()) -> list[StyleViolation]:
     """Every rule a rendered ``report.md`` breaks, outside the data it quotes.
 
@@ -66,7 +77,7 @@ def lint_page(markdown: str, *, question: str | None = None, names: Collection[s
     header_row = False
     titled = False
     for line in markdown.splitlines():
-        if line == HOW_TO_READ_LUCK:
+        if _explains_luck(line):
             continue
         if line.startswith("```"):
             fenced = not fenced

@@ -163,6 +163,16 @@ class FixedForms:
         digits = spell_at(size / 10**places, places)
         return self._issue("", "", "share", share, digits + PERCENT, digits, PERCENT)
 
+    def one_in(self, share: float) -> Printed:
+        """How many there are to each one a small share counts, whole: the ``20`` of "1 campaign in 20" for a share of
+        0.05. The words around it are the caller's.
+
+        :param share: The share, over 0 and at most 1.
+        :return: The count.
+        """
+        text = spell_count(round(1 / share))
+        return self._issue("", "", "count", 1 / share, text, text, "")
+
     def multiple(self, ratio: float) -> Printed:
         """A ratio read as a multiple (:func:`~threetears.evals.kernel.numbers.spell_multiple`); the unit word is the
         caller's.

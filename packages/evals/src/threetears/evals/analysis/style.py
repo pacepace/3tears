@@ -641,7 +641,7 @@ ADDED_WITH_NO_PLAN = (
     "That is more than 5% because comparisons were added after the first results, with no plan of looks."
 )
 #: What a stated error rate closes with where when some comparison was added is not recorded, so nothing bounds it.
-ARRIVALS_UNTIMED = "which is not shown to hold: when each comparison was added is not recorded"
+ADDITIONS_UNTIMED = "which is not shown to hold: when each comparison was added is not recorded"
 
 
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
@@ -822,8 +822,8 @@ GLOSSARY: dict[str, str] = {
     ),
     "pairing r": "How much a case's result on one arm predicts its result on the other; high means pairing helped.",
     "adjusted p": (
-        "The chance of a change this large with no real difference, raised for every comparison decided on together and "
-        "every look at them. At 0.05 or less the change is called better or worse."
+        "The chance that luck alone gives a change this large on any of the comparisons decided together; at 0.05 or "
+        "less it is called better or worse."
     ),
     "decision": "What the guardrail or bar came to on this arm: held or breached, cleared or missed, else undecided.",
     "stratum": "A named group of cases the author set apart, read on its own beside the whole.",

@@ -317,8 +317,9 @@ def test_a_reference_nothing_changed_for_gets_no_line_and_a_described_one_is_sai
     assert "own is" not in " ".join([*untouched.notes, untouched.aside]), "that nothing changed says nothing"
     described = [arm.model_copy(update={"description": "Today's."}) if arm.id == "own" else arm for arm in held.arms]
     alone, beside = tables(held.model_copy(update={"arms": described}))
-    assert len(alone.notes) == 3 and not alone.aside
-    assert len(beside.notes) == 2 and beside.aside == alone.notes[2]
+    # Three lines, and what "shown" promises, which no other line crowds out.
+    assert len(alone.notes) == 4 and not alone.aside
+    assert len(beside.notes) == 3 and beside.aside == alone.notes[3]
     assert sum("own is the reference: Today's." in note for note in beside.notes) == 1
 
 

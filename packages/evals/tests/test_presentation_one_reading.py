@@ -244,11 +244,11 @@ def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_a
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
     # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
     assert lead.text == (
-        "Pass rate: qwen3.8-flash against September shown worse, within the margin. It is called over every comparison "
-        "the campaign is decided on; read alone, luck would do this under 0.1% of the time. Of 897 trials, September "
+        "Pass rate: qwen3.8-flash against September shown worse, within the margin. Luck alone would do this under "
+        "0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
         "passed 765. Of 895 graded, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 1.8 and 12.9 "
         "points worse. Pass rate: 1017 against September no worse than the margin. The stricter test calls it; "
-        "luck alone would do this 5% of the time. Of 897 trials each, September "
+        "luck alone would do this 28% of the time. Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "
         "qwen3.8-flash's figures are over its graded trials: 2 of 897 were not graded. Not graded on qwen3.8-flash: "
         "sup-most-overrated-dj, sup-festival-closer (the judge's call failed)."

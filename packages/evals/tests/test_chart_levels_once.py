@@ -181,14 +181,15 @@ def _doc_page(name: str) -> DocPage:
 
 def test_a_written_report_states_its_main_level_once_across_its_claims() -> None:
     """s2's written report draws three charts at 95%: the first states it, the others are drawn without a head. s1's
-    draws its adjusted level four times and 95% three: the adjusted level heads its first chart alone, and each 95%
-    chart keeps its own head, the mark of a level other than the main one."""
+    draws the level its calls are made at four times and 95% three: that level heads its first chart alone, and each 95%
+    chart keeps a head of its own, the mark of a level other than the main one (owner ruling, 2026-12-24: 99.84% is each
+    interval's own, and the 95% the calls are held to together is none's)."""
     plain = _drawn_heads(doc_page_html(_doc_page("prototype2/s2"), static=True))
     assert plain == ["$ per 1,000 replies · 95% intervals"] * 3, plain
     mixed = _drawn_heads(doc_page_html(_doc_page("prototype2/s1"), static=True))
-    adjusted = "95% intervals (adjusted for 11 comparisons)"
-    own = ["95% intervals"] * 3
-    assert mixed == [adjusted] * 3 + own + ["$ per 1,000 replies · 95% intervals"] * 3 + own, mixed
+    adjusted = "99.84% intervals (adjusted for 18 comparisons)"
+    own = ["95% intervals, not 99.84%"] * 3
+    assert mixed == [adjusted] * 3 + own + ["$ per 1,000 replies · 95% intervals, not 99.84%"] * 3 + own, mixed
 
 
 def _own_heads(page: DocPage) -> list[str]:
@@ -206,6 +207,6 @@ def test_the_written_reports_draw_the_levels_the_test_reads() -> None:
     ]
     s1 = [head for head in _own_heads(_doc_page("prototype2/s1")) if head]
     assert (
-        s1.count("95% intervals (adjusted for 11 comparisons)") == 4
+        s1.count("99.84% intervals (adjusted for 18 comparisons)") == 4
         and sum(head.endswith("95% intervals") for head in s1) == 3
     )

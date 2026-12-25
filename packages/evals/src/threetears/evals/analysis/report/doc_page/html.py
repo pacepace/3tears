@@ -181,7 +181,7 @@ def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     """What the gap comes to over how often luck alone would give it, in one cell: a verdict and the figure it is read
     from. A cost's drops the word its column's head says where it has one."""
     words = row.so.removeprefix(_COSTS) if headed else row.so
-    if headed and row.strength != "none":
+    if headed and row.strength != "lead" and row.strength != "none":
         # The luck under it and its weight say the band, so the tag is not said twice.
         words = words.replace(f" ({LUCK_TAGS[row.strength]})", "")
     said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), words)

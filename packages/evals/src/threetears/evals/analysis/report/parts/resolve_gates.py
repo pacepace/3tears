@@ -419,7 +419,8 @@ def _reading_cell(context: ChartContext, aspect: Aspect, reading: Reading | None
     status, comes_to = _READING_STATUS[direction], change_words(direction)
     reasons = [said]
     if luck is not None:
-        status, comes_to = luck_status(luck.luck, luck.better), dataclasses.replace(luck, within=False).said
+        status = luck_status(luck.luck, luck.better, coloured=luck.coloured)
+        comes_to = dataclasses.replace(luck, within=False).said
         if not luck.opposed:
             reasons.append(LUCK_REASON.format(said=luck.figure))
         if likely is not None and strict is not None and margin is not None:

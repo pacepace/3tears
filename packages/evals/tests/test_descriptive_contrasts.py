@@ -93,7 +93,8 @@ def test_the_analyst_reads_it_last_with_its_luck_and_no_better_direction() -> No
     assert contrast not in held.contrasts and contrast not in held.exploratory
     stem = f"aspects.{ASPECT}.contrast.{FAST}.{FIELD_COUNT_ERROR}"
     assert resolve(f"{stem}.luck", held).value == contrast.luck
-    assert resolve(f"{stem}.verdict", held).value == "likely higher"
+    # The campaign is not decided on it, so it has a number and no word (owner ruling, 2026-12-24).
+    assert resolve(f"{stem}.verdict", held).value == "a lead"
     listed = contrasts_list(held, limit=1_000).contrasts
     assert listed[-1].standing == "descriptive" and [row.standing for row in listed].count("descriptive") == 1
 

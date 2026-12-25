@@ -14,6 +14,10 @@ from dataclasses import dataclass, field
 from typing import Final, Protocol
 
 __all__ = [
+    "LEADS_BY_LUCK",
+    "LEADS_LOW",
+    "LEADS_REST",
+    "ORDER_NOTE_DECIDED",
     "every_check_said",
     "PASS_CHECK_REACH",
     "PassGaps",
@@ -101,6 +105,12 @@ ORDER_NOTE: Final = (
     "last."
 )
 
+#: The same where a campaign is decided on some of them.
+ORDER_NOTE_DECIDED: Final = (
+    "The pass rate comes first, then what else the campaign is decided on, then the leads, the least likely by luck first; "
+    "measures with no luck figure come last."
+)
+
 #: The order of a table turned a figure per row, in words.
 FIGURES_LAID_ORDER: Final = "the pass rate first, then the least likely by luck; the arms as columns in their order"
 
@@ -134,6 +144,11 @@ EXPECTED_BY_LUCK: Final = (
     "If the arms were identical, luck alone would make {likely} of these {compared} read likely or better, {clear} of "
     "them clear. In fact {found_likely} did, {found_clear} of them clear."
 )
+#: The same of the comparisons a campaign is not decided on, by their number alone.
+LEADS_BY_LUCK: Final = (
+    "If the versions were identical, luck alone would give {expected} of these {compared} a luck of {edge} or less. In "
+    "fact {found} {have} one."
+)
 ABOUT: Final = "about {count}"
 FEWER_THAN_ONE: Final = "fewer than one"
 
@@ -143,6 +158,9 @@ AGAINST: Final = "Against it"
 NO_DIRECTION: Final = "Different, with no better direction"
 COULD_BE_CHANCE: Final = "Could be chance"
 NOTHING_THERE: Final = "Nothing."
+#: A lead's groups, by its number: those worth following up, then, folded, the rest.
+LEADS_LOW: Final = "Luck of {edge} or less"
+LEADS_REST: Final = "Luck over {edge}"
 
 #: The head of the column that gives the range of real gaps the evidence leaves likely.
 RANGE_HEADER: Final = "Likely range"

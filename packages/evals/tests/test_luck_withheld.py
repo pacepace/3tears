@@ -144,7 +144,8 @@ def test_a_comparison_over_even_repeats_states_its_luck(measure: str) -> None:
     assert contrast.luck_withheld is None
     (cell,) = _cells(held, "contrasts", FAST, (measure,))
     printed, said = _page_one(held, FAST, measure)
-    assert "%" in cell or "always" in cell
+    # Read among several comparisons, half the time and more is said as often.
+    assert "%" in cell or cell == "often"
     assert printed != [LUCK_UNKNOWN] and said == []
 
 

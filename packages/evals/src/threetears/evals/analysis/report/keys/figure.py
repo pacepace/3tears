@@ -221,6 +221,8 @@ class Figure:
     distance: bool = field(default=False, compare=False, repr=False)
     joint: tuple[float, int] | None = field(default=None, compare=False, repr=False)
     luck: bool = field(default=False, compare=False, repr=False)
+    luck_over: int | None = field(default=None, compare=False, repr=False)
+    luck_lead: bool = field(default=False, compare=False, repr=False)
 
 
 def _count(path: str, value: int) -> Figure:

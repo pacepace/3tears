@@ -48,7 +48,6 @@ from threetears.evals.analysis.report.campaign.answer_blocks import (
 )
 from threetears.evals.analysis.report.campaign.common import ANSWERED_WORDS, rate_words
 from threetears.evals.analysis.report.campaign.names import AspectNames
-from threetears.evals.analysis.report.luck_words import luck_said
 from threetears.evals.analysis.report.campaign.provenance import (
     caveat_blocks,
     for_the_campaign,
@@ -492,7 +491,7 @@ def _lead_blocks(
                 if by_figure and luck is not None and luck.undecided:
                     closed = f"{decision}: {held_open}{against}."
                 elif by_figure and luck is not None:
-                    chance = "" if luck.opposed else f": luck alone would do this {luck_said(luck.luck)}"
+                    chance = "" if luck.opposed else f": luck alone would do this {luck.figure}"
                     closed = f"{decision}{chance}{against}."
                     closed += f" {held_open}." if held_open else ""
                 else:

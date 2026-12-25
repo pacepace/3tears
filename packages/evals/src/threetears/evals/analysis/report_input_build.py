@@ -113,8 +113,10 @@ from threetears.evals.analysis.comparison_luck import (
     comparison_luck,
     cost_observations,
     luck_over_rigs,
+    luck_called,
     luck_read,
     luck_unclaimed,
+    luck_unread,
 )
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
@@ -170,7 +172,8 @@ from threetears.evals.analysis.report_input import (
     Unanswered,
 )
 from threetears.evals.analysis.luck import LUCK_EDGE
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples
+from threetears.evals.analysis.promise import promise
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, SIGNIFICANCE_ALPHA, contrast_samples
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -384,6 +387,7 @@ class _Builder:
         """The masthead's facts: the campaign, its question and kind, its design and when it ran."""
         bundle = self.bundle
         created = [summary.created_at for aspect in bundle.aspects for summary in aspect.run_summaries]
+        promised = promise(bundle.aspects, pairs=any(one.p_holm is not None for one in bundle.readings.pairs))
         return Meta(
             campaign=bundle.name,
             question=bundle.declaration.question or None,
@@ -395,6 +399,9 @@ class _Builder:
             provenance=provenance,
             synthetic=False,
             volume_per_month=bundle.declaration.volume_per_month,
+            called_at_most=promised.at_most,
+            called_unknown=promised.unknown,
+            ran_apart=promised.apart,
         )
 
     def arms(self) -> list[Arm]:
@@ -1192,11 +1199,17 @@ class _Builder:
         ends = unread_ends((kind, name), aspect.measure_catalog, aspect.judged_measures)
         base, arm = cells
         delta = math.fsum(after) / len(after) - math.fsum(before) / len(before)
-        luck = luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends))
+        luck = luck_read(
+            (before, after) if paired else None,
+            counts,
+            cells_unknown(cells, kind, name, ends=ends),
+            edge=SIGNIFICANCE_ALPHA,
+        )
         left_out = cells_left_out(cells, kind, name) if ends is None else None
         failed = cells_failed(cells, kind, name, favoured=_favoured(aspect, kind, name, delta))
         if failed and left_out is not None:
             luck = luck_unclaimed(luck, left_out, (base.ran or 0, arm.ran or 0))
+        luck = self._claimed(aspect, kind, base.variant_key, arm.variant_key, luck)
         return Contrast(
             arm=self.arm(arm.variant_key),
             control=self.arm(base.variant_key),
@@ -1215,11 +1228,45 @@ class _Builder:
             failed_left_out=failed or None,
         )
 
+    def _claimed(
+        self, aspect: AnalysisContextBundle, kind: str, control: str, arm: str, luck: dict[str, Any]
+    ) -> dict[str, Any]:
+        """What two arms' contrast holds of luck in a campaign with no control. A choice is decided on the pass rate of
+        every pair of arms, so such a pair holds the figure and the interval it is called by; everything else is a lead."""
+        versions = aspect.versions_counted
+        if versions is not None and any(versions.waits_on(control, arm)):
+            return luck_unread(luck, "unfinished")
+        if versions is not None and {control, arm} & set(versions.late):
+            return luck_unread(luck, "late")
+        looks = aspect.reading_scope.looks
+        readings = self.bundle.readings
+        pairs = [one for one in readings.pairs if kind == "trial" and one.aspect == aspect.aspect]
+        pair = next((one for one in pairs if {one.first, one.second} == {control, arm}), None)
+        if pair is None or pair.p_holm is None or "luck" not in luck:
+            return {**luck, "lead": True}
+        if looks is not None and looks.past_plan is not None:
+            return luck_unread(luck, "spent")
+        way = 0.01 if pair.first == arm else -0.01
+        ends = None if pair.interval is None else (pair.interval[0] * way, pair.interval[1] * way)
+        called = luck_called(
+            luck,
+            figure=pair.p_holm,
+            alone=pair.p,
+            ends=None if ends is None else (min(ends), max(ends)),
+            over=readings.family_size,
+            turned_round=False,
+        )
+        return {**called, "own_level": _level(pair.confidence)}
+
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
         """One descriptive contrast, from its per-case values."""
         paired = one.test == "paired"
         cases = one.contrast.n_cases
-        luck = luck_read(one.case_values if paired and one.case_values is not None else None, one.case_observations)
+        luck = luck_read(
+            one.case_values if paired and one.case_values is not None else None,
+            one.case_observations,
+            edge=SIGNIFICANCE_ALPHA,
+        )
         return Contrast(
             arm=self.arm(one.contrast.variant_key),
             control=self.arm(one.control.variant_key),
@@ -1232,6 +1279,7 @@ class _Builder:
             n_cases=cases,
             control_n_cases=one.control.n_cases if one.control.n_cases != cases else None,
             paired=paired,
+            lead=True,
             **luck,
         )
 
@@ -1315,6 +1363,7 @@ class _Builder:
             own_level=_level(comparison.interval_level),
             margin_interval=by_margin,
             margin_level=_level(family.bounded_level) if by_margin is not None else None,
+            within_margin=comparison.within_margin,
             p_adjusted=comparison.p_adjusted,
             materiality=comparison.materiality,
             confounds=[confound.dimension for confound in comparison.mechanism_confounds],
@@ -1340,6 +1389,7 @@ class _Builder:
                 family_size=family.family_size,
                 disclosure=family.disclosure,
                 level=_level(family.interval_level),
+                decides=family.decided_by is not None,
             )
             for aspect in self.bundle.aspects
             for family in aspect.multiple_comparisons.families

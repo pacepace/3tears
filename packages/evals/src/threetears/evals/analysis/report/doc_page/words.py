@@ -17,6 +17,7 @@ from threetears.evals.analysis.report.luck_words import UNDECIDED, likely_luck
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
+    "MISSED_UNSHOWN",
     "AGAINST_SAID",
     "ALL_ALIKE",
     "ALL_ALIKE_ON",
@@ -127,7 +128,14 @@ __all__ = [
     "SURE_COST",
     "SURE_FELL",
     "SURE_HEAD",
+    "STANDS_ALONE",
+    "STANDS_CASES",
+    "STANDS_LOOK",
+    "STANDS_ON",
+    "STANDS_OVER",
+    "SURE_LEAD",
     "SURE_LEADS",
+    "SURE_LEAD_SHORT",
     "SURE_ON",
     "SURE_ON_MORE",
     "SURE_ON_SHORT",
@@ -224,7 +232,12 @@ NO_RANGE: Final[dict[str, str]] = {
     "unfinished": "no range: a run has not finished",
     "late": "no range: named after the first result",
     "unpaired": "no range: cases not paired",
+    "lost": "no range: the trials lost could close it",
+    "spent": "no range: past the last look planned",
+    "alone": "no range: read without the campaign's other aspects",
     "few": "no range: under 5 cases",
+    "needs": "no range: too few cases",
+    "alike": "no range: no case came out differently",
     "unheld": "no range held",
 }
 
@@ -272,6 +285,8 @@ MISSED_GAP: Final = (
     "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not show here as "
     f"likely or clear ({likely_luck()})."
 )
+#: The same where the campaign is decided on several comparisons, whose words say what is shown among them all.
+MISSED_UNSHOWN: Final = "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not be shown here."
 #: The same of the test a margin or a floor is read by, in Method: it asks for more than the page's words do.
 STRICT_REACH: Final = (
     "The stricter test, which a margin or a floor is read by, would usually call a gap in pass rate{on} only from about {points} points "
@@ -302,6 +317,9 @@ LUCK_WITHHELD_ON: Final[dict[str, str]] = {
     "repeats": "Luck is not measured on {places}: the two ran different numbers of repeats.",
     "unfinished": "Nothing is claimed on {places} yet: a run has not finished.",
     "late": "Nothing is claimed on {places}: it was named after the campaign's first result.",
+    "lost": "Nothing is claimed on {places}: the trials the setup lost could close the gap.",
+    "spent": "Nothing is claimed on {places}: it was read past the last look planned.",
+    "alone": "Nothing is claimed on {places}: it was read without the campaign's other aspects.",
 }
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
@@ -392,11 +410,13 @@ DO_NOTHING: Final = "Nothing changes yet: the report recommends no version."
 #: What would change the call, from the condition the document gives its weightiest caveat.
 CHANGE_IF: Final = "If {condition}."
 
-#: How sure, counted from the table's bands. A measure's strength, then how its tests fell.
+#: How sure, counted from the table's bands. A measure's strength, then how its tests fell; "partly shown" where the
+#: campaign calls some of them and not the rest.
 SURE_COST: Final = "Cost"
 SURE_QUALITY: Final = "Quality"
 SURE_HEAD: Final[dict[str, str]] = {
     "some": "partly {clear}",
+    "shown": "partly shown",
     "within": "within the margin",
     "open": UNDECIDED,
     "few": "too few cases to tell",
@@ -413,6 +433,16 @@ SURE_FELL: Final[dict[str, str]] = {
     "few": "too few cases to tell",
     "none": "no luck figure",
 }
+#: How sure a measure the campaign is not decided on is: its luck as a number, and no word for it.
+SURE_LEAD: Final = "**{name}:** luck alone would do this {luck} of the time, a lead."
+SURE_LEAD_SHORT: Final = "**{name}** a lead (luck {luck})"
+#: What the call stands on: the surest figure it turns on, among how many comparisons, over how many cases, and which read
+#: this is where no number of them was planned.
+STANDS_ON: Final = "{test}: luck alone would do this {luck}{over}."
+STANDS_ALONE: Final = "Luck alone would do this {luck}{over}."
+STANDS_OVER: Final = ", over {count} comparisons"
+STANDS_CASES: Final = "{cases} cases, each run {tries}."
+STANDS_LOOK: Final = "This is read {count}, and no number of reads was planned."
 #: With no control: page one's one statement of what that leaves open, so no verdict in the table hedges for it.
 SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
 

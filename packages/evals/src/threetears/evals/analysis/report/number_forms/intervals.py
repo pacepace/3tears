@@ -28,7 +28,9 @@ def interval_level(level: str, family: ContrastFamily | None, looks: Looks | Non
     """An interval's level as every heading prints it, a chart's head and a table's column alike: where ``family``
     corrects its comparisons together at this level, the joint guarantee they hold at, in plain words (``95% (adjusted
     for 16 comparisons)``, which a chart's head prints ``95% intervals (adjusted for 16 comparisons)``), so a reader
-    meets the guarantee they act on; any other level as the one rule prints a level as text
+    meets the guarantee they act on. Where the campaign is decided on the family (``ContrastFamily.decides``) no interval
+    is at that level, so it is the level each is read at that stands before what it was adjusted for (``99.69% (adjusted
+    for 16 comparisons)``). Any other level reads as the one rule prints a level as text
     (:func:`~threetears.evals.analysis.report.number_forms.policy.policy_level`: ``95%``, an uncorrected 98.33% as
     ``98.3%``), so a level reads alike in a head, a cell and the prose (owner ruling, 2026-11-14). A level the input
     states in no percent's digits reads as stated. The per-interval level is Method's and the glossary's. Where the
@@ -51,7 +53,9 @@ def interval_level(level: str, family: ContrastFamily | None, looks: Looks | Non
         return UNSHOWN_LOOKS_LEVEL if joint is None and (unshown.planned or 1) < 2 else UNSHOWN_PLAN_LEVEL
     if joint is None:
         return level_text(stated)
-    return FAMILY_LEVEL_TEMPLATE.format(joint=policy_level(joint[0] * 100), size=joint[1])
+    # The calls of a campaign are held to its level together, one after another, and no interval of theirs is at it.
+    at = level_text(stated) if family.decides else policy_level(joint[0] * 100)
+    return FAMILY_LEVEL_TEMPLATE.format(joint=at, size=joint[1])
 
 
 #: A level as an input states it in percent: its digits, then ``%``.

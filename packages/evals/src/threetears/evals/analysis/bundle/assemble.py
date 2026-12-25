@@ -208,6 +208,7 @@ from threetears.evals.analysis.bundle.counted import (
     VersionRun,
     count_versions,
     ordered,
+    ran_apart,
     version_runs,
 )
 from threetears.evals.analysis.bundle.deciding import decides_a_choice, what_decides
@@ -549,7 +550,7 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
             for one in aspects
         ],
     )
-    open_: list[tuple[AnalysisContextBundle, Undecided, set[str]]] = []
+    open_: list[tuple[AnalysisContextBundle, Undecided, set[str], Sequence[VersionRun]]] = []
     most = max(
         (one.undecided.each for one in aspects if one.undecided and one.undecided.tested and one.undecided.open_ended),
         default=0,
@@ -575,11 +576,13 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
         if late:
             _claim_nothing_of(bundle, late)
         held = {run.version for run in one.runs if run.read and run.first is not None}
-        open_.append((bundle, undecided, held))
-    over_arrivals = counting.over_arrivals(rows)
-    reads = [(one.planned, one.taken) for _, one, _ in open_]
-    at_most = None if over_arrivals is None else called_at_most(over_arrivals, reads)
-    for bundle, undecided, held in open_:
+        open_.append((bundle, undecided, held, one.runs))
+    over_additions = counting.over_additions(rows)
+    reads = [(one.planned, one.taken) for _, one, *_ in open_]
+    at_most = None if over_additions is None else called_at_most(over_additions, reads)
+    for bundle, undecided, held, runs in open_:
+        side = None if choice else bundle.design.control_arm
+        control = None if side is None else side.variant_key
         _put_versions(
             bundle,
             VersionsCounted(
@@ -588,14 +591,15 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
                 unfinished=sorted(undecided.unfinished),
                 called_at_most=at_most if at_most is not None and at_most > SIGNIFICANCE_ALPHA else None,
                 untimed=at_most is None,
+                ran_apart=ran_apart(runs, control, undecided.versions),
             ),
             shown=len(held & set(undecided.versions)),
         )
     families = called_together(
-        [(next(iter(bundle.multiple_comparisons.families), None), undecided) for bundle, undecided, _ in open_],
+        [(next(iter(bundle.multiple_comparisons.families), None), undecided) for bundle, undecided, *_ in open_],
         at_most=at_most,
     )
-    for (bundle, _, _), family in zip(open_, families, strict=True):
+    for (bundle, *_), family in zip(open_, families, strict=True):
         if family is not None:
             _put_families(bundle, [family])
     for one in aspects:

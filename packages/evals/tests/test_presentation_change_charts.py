@@ -316,16 +316,16 @@ def test_a_factor_label_is_never_cut_so_two_rows_read_alike() -> None:
 
 def test_the_margin_band_is_named_and_the_family_level_said() -> None:
     """Kairo's forest shaded its margin band with no word for it, and printed 99.69% with no word for why: the forest
-    that shades the margin names its band, and the contrasts forest's head says the guarantee the family's intervals
-    hold at together, "95% intervals (adjusted for 16 comparisons)"."""
+    that shades the margin names its band, and the contrasts forest's head says what the level was adjusted for, "99.69%
+    intervals (adjusted for 16 comparisons)" (owner ruling, 2026-12-24)."""
     margin = _margin_forest("prototype5/kairo")
     assert margin.reference is not None
     # The margin is declared, so it reads as declared (number policy, rule 4), never ``-15.0``.
     assert margin.reference.label == "margin -15 pts; shaded: no worse than the margin"
     drawn, _ = _kairo_passes()
     assert isinstance(drawn.data, ForestChart)
-    assert drawn.data.level == "95% (adjusted for 16 comparisons)"
-    assert "95% intervals (adjusted for 16 comparisons)" in _drawn_texts(drawn)
+    assert drawn.data.level == "99.69% (adjusted for 16 comparisons)"
+    assert "99.69% intervals (adjusted for 16 comparisons)" in _drawn_texts(drawn)
 
 
 def _levels_read(held: ReportInput) -> tuple[set[str], set[str]]:
@@ -355,15 +355,15 @@ def _levels_read(held: ReportInput) -> tuple[set[str], set[str]]:
 @pytest.mark.parametrize(
     ("stored", "read"),
     [
-        ("99.69%", "95% (adjusted for 16 comparisons)"),
-        ("99.95%", "95% (adjusted for 16 comparisons)"),
-        ("99.951%", "95% (adjusted for 16 comparisons)"),
+        ("99.69%", "99.69% (adjusted for 16 comparisons)"),
+        ("99.95%", "99.95% (adjusted for 16 comparisons)"),
+        ("99.951%", "99.951% (adjusted for 16 comparisons)"),
     ],
 )
 def test_a_family_level_reads_alike_in_a_chart_head_and_in_full_results(stored: str, read: str) -> None:
     """The chart head and the Full results table each formatted the family's level, by two rules, so one level could
-    read two ways on one page (``99.951%`` in the head, ``99.95%`` in the table). One function reads it for both: the
-    joint guarantee the family holds at, whatever its per-interval level, which never reads ``100%``."""
+    read two ways on one page (``99.951%`` in the head, ``99.95%`` in the table). One function reads it for both: the level
+    each interval the campaign's calls are made on is read at, which never reads ``100%``, and what it was adjusted for."""
     held = _input("prototype5/kairo")
     if stored != held.contrast_families[0].level:
         held = held.model_copy(

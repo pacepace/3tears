@@ -116,12 +116,17 @@ def as_drawn(block: ChartBlock | TableBlock, spec: ChartSpec) -> tuple[str, Sequ
     :param spec: The chart it was drawn from.
     :return: ``(the level, empty for none; the axis's two ends, empty where it is fitted)``.
     """
-    likely = level_head(likely_range_level(), LIKELY_RANGE)
     if isinstance(block, TableBlock):
-        return (likely if any(column.header == label_case(likely) for column in block.columns) else spec.level), ()
+        named = level_head("", LIKELY_RANGE)
+        ranged = (
+            column.header[:1].lower() + column.header[1:]
+            for column in block.columns
+            if column.header.startswith(label_case(named))
+        )
+        return next(ranged, spec.level), ()
     data = block.data
-    if getattr(data, "range_name", None) is not None:
-        return likely, ()
+    if (name := getattr(data, "range_name", None)) is not None:
+        return level_head(getattr(data, "level", ""), name), ()
     if data is not None and spec.level and hasattr(data, "level") and data.level is None:
         return "", spec.domain
     return spec.level, spec.domain

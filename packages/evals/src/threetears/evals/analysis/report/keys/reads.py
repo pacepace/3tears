@@ -387,7 +387,8 @@ def _contrast_figure(report_input: ReportInput, contrast: Contrast, statistic: s
     if statistic == "p_adjusted":
         return _number(path, contrast.p_adjusted, "the adjusted p", "plain")
     if statistic == "luck":
-        return replace(_number(path, contrast.luck, "how often luck alone would give the delta", "share"), luck=True)
+        read = _number(path, contrast.luck, "how often luck alone would give the delta", "share")
+        return replace(read, luck=True, luck_over=contrast.luck_over, luck_lead=contrast.lead)
     if statistic in ("aa_delta", "aa_luck"):
         # Another arm's figures beside this contrast: the control (or the arm) run twice, read on the same measure.
         apart = "how far identical arms read apart on the measure"

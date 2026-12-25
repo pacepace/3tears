@@ -164,7 +164,10 @@ def _cost_source(report_input: ReportInput, values: tuple[str, ...], path: str) 
     if field == "change":
         return _number(path, part.change, "the source's dollars less the control's", "usd", change=True)
     if field == "luck":
-        return replace(_number(path, part.luck, "how often luck alone would give the source's gap", "share"), luck=True)
+        read = _number(path, part.luck, "how often luck alone would give the source's gap", "share")
+        # No campaign is decided on a part of its cost.
+        decides = any(one.luck_over is not None for one in report_input.contrasts)
+        return replace(read, luck=True, luck_lead=decides)
     return _number(path, part.gap_share, "the source's share of the cost gap", "share", whole=True)
 
 

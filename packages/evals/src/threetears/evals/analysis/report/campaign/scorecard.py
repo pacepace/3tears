@@ -126,7 +126,8 @@ from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, pass_rate_change
 from threetears.evals.analysis.report.luck_words import (
-    CALLED_AND_LUCK,
+    LUCK_ALONE,
+    LUCK_AMONG,
     LIKELY_RANGE,
     LUCK_HEADER,
     LUCK_UNKNOWN,
@@ -389,8 +390,9 @@ def row_figures(
             [f"{row.arm_label} is {change_size(row, forms)} {way}."] if row.reading != "unclear" and row.change else []
         )
     if luck is not None and row.reading != "unclear" and not luck.opposed:
-        called = STRICT_AND_LUCK if row.reading == "within_margin" else CALLED_AND_LUCK
-        said.insert(len(said) if brief else 0, called.format(luck=luck.figure))
+        several = luck.over is not None and luck.over > 1
+        called = STRICT_AND_LUCK if row.reading == "within_margin" else LUCK_AMONG if several else LUCK_ALONE
+        said.insert(len(said) if brief else 0, called.format(luck=luck.figure, over=luck.over))
     projection = row.projection if bundle is None else reading_projection(row, bundle)
     need = projection.if_observed if projection is not None else None
     if margin_open(row) and need is not None and need.kind == "more":
@@ -407,9 +409,10 @@ def row_figures(
 
 def _undecided(row: AspectReading) -> bool:
     """Whether a row reads as a contrast neither side of zero does: unclear under a superiority question, its interval
-    read on enough cases."""
-    read = row.interval is not None and min(row.control_cases, row.arm_cases) >= SMALL_N_BAND_FLOOR
-    return row.reading == "unclear" and _against_zero(row) and read
+    read on enough cases, or no case on it come out differently (``AspectReading.alike``)."""
+    read = row.interval is not None or row.alike
+    enough = min(row.control_cases, row.arm_cases) >= SMALL_N_BAND_FLOOR
+    return row.reading == "unclear" and _against_zero(row) and read and enough
 
 
 def reads_undecided(readings: CampaignReadings, aspect: str) -> bool:
@@ -881,7 +884,7 @@ def _change_matrix(
                     forms,
                     lucks[row.aspect, arm],
                     stated=uneven,
-                    likely=likely,
+                    likely=bool(likely),
                 )
             )
         rows.append(cells)
@@ -894,7 +897,7 @@ def _change_matrix(
         arms,
         _across_levels(control, named, rows, stated, split=split, forms=forms),
         forms=forms,
-        likely=likely,
+        likely=bool(likely),
     )
     return TableBlock(
         section="scorecard",
@@ -965,13 +968,13 @@ _ACROSS_BASIS = "mean of the aspects above, each weighted equally"
 _MEASURE = PASS_RATE.lower()
 
 
-def _draws_likely(readings: CampaignReadings, lucks: Mapping[tuple[str, str], ChangeLuck | None]) -> bool:
-    """Whether a change's matrix draws its rows' likely ranges, as a written page's change chart does: wherever one is
-    held and no row reads a margin, which its own interval alone is read against. A row with none then draws no
-    line, since two kinds of line in one table would read as one."""
-    return all(row.margin is None for row in readings.readings) and any(
-        luck is not None and luck.range is not None for luck in lucks.values()
-    )
+def _draws_likely(readings: CampaignReadings, lucks: Mapping[tuple[str, str], ChangeLuck | None]) -> list[float]:
+    """The levels of the likely ranges a change's matrix draws, as a written page's change chart does: wherever a row
+    holds one and no row reads a margin, which its own interval alone is read against; empty where it draws none. A row
+    with none then draws no line, since two kinds of line in one table would read as one."""
+    if any(row.margin is not None for row in readings.readings):
+        return []
+    return [luck.range_level for luck in lucks.values() if luck is not None and luck.range is not None]
 
 
 def _glyph_key(
@@ -980,36 +983,33 @@ def _glyph_key(
     forms: PageForms,
     *,
     unkept: bool,
-    likely: bool,
+    likely: Sequence[float],
 ) -> str:
     """What each glyph of a change's matrix draws, which the line under it opens with: whose change, from which
     control (the tick), what its interval guarantees (every interval drawn's, :func:`_shown_interval`), and which way
-    is better (a pass rate's gain is to the right). Intervals corrected over the campaign's rows state the joint
-    guarantee its calls hold at together (owner ruling, level in headings), never their own level, which the
-    Methods paragraph states (:func:`_level_lines`); where the looks they are read over are not shown to hold
-    that guarantee (``unkept``, :func:`_unkept`), it states none, and the Methods paragraph states it with its
-    condition."""
+    is better (a pass rate's gain is to the right). Each interval is said at the level it is read at, the lowest to the
+    highest where they differ: the 95% its calls are held to together is no interval's own, and the Methods paragraph
+    states it (:func:`_level_lines`); where the looks they are read over are not shown to hold that guarantee
+    (``unkept``, :func:`_unkept`), it states none, and the Methods paragraph states it with its condition.
+
+    :param likely: The levels of the likely ranges its glyphs draw in their place; empty where they draw none."""
     whose = f"{candidates[0]}'s" if len(candidates) == 1 else "a candidate's"
     if likely:
         return (
             f"Each mark is {whose} change from {readings.control_label} (the tick) with its {LIKELY_RANGE} "
-            f"({likely_range_level()}); right is better."
+            f"({likely_range_level(likely)}); right is better."
         )
     levels = {
-        _told_apart(forms, level)
+        level: _told_apart(forms, level)
         for row in readings.readings
         for interval, level in [_shown_interval(row)]
         if interval is not None and level is not None
     }
-    corrected = any(level > _told_apart(forms, INTERVAL_LEVEL) for level in levels)
-    guarantee = joint_guarantee(readings.alpha, readings.family_size, corrected=corrected)
     if not levels or unkept:
         interval_said = "its interval"
-    elif guarantee is None:
-        interval_said = f"its {_level_text(forms, min(levels))} interval"
     else:
-        joint = FAMILY_LEVEL_TEMPLATE.format(joint=f"{_level_text(forms, guarantee[0])} interval", size=guarantee[1])
-        interval_said = f"its {joint}"
+        low, high = _level_text(forms, min(levels)), _level_text(forms, max(levels))
+        interval_said = f"its {low if low == high else interval_beside(low, high)} interval"
     return (
         f"Each mark is {whose} change from {readings.control_label} (the tick) with {interval_said}; right is better."
     )
@@ -1158,11 +1158,18 @@ def _change_rows(
     on, the margin and the reading. ``control`` is the control's variant key."""
     words = rate_words(reports[row.aspect].bundle for row in readings.readings if row.aspect in reports)
     lucky = any(luck is not None for luck in lucks.values())
+    # Where a campaign's own figure calls every row, the range drawn is the interval called on: one column holds both.
+    apart = any(
+        luck is not None and luck.range is not None and luck.range != _shown_interval(row)[0]
+        for row in readings.readings
+        for luck in [lucks[row.aspect, row.arm]]
+    )
     by_luck = [
         TableColumn(key="luck", header=LUCK_HEADER, term="luck"),
         TableColumn(key="so", header=SO_HEADER, term="verdict"),
-        TableColumn(key="range", header=f"{RANGE_HEADER} (pts)", term="likely range"),
+        *([TableColumn(key="range", header=f"{RANGE_HEADER} (pts)", term="likely range")] if apart else []),
     ]
+    called = f"{CALLED_INTERVAL if apart else RANGE_HEADER} (pts)" if lucky else "Interval (pts)"
     columns = [
         TableColumn(key="aspect", header="Aspect", term="aspect"),
         TableColumn(key="arm", header="Arm"),
@@ -1171,7 +1178,7 @@ def _change_rows(
         TableColumn(key="passed", header=f"Arm {words.verb}", term=words.term),
         TableColumn(key="change", header="Change", term="change"),
         *(by_luck if lucky else []),
-        TableColumn(key="interval", header=f"{CALLED_INTERVAL} (pts)" if lucky else "Interval (pts)", term="interval"),
+        TableColumn(key="interval", header=called, term="interval" if apart or not lucky else "likely range"),
         TableColumn(key="margin", header="Margin (pts)", term="margin"),
         TableColumn(key="reading", header=CALLED_HEADER if lucky else "Reading"),
     ]
@@ -1207,7 +1214,7 @@ def _change_rows(
                     else None,
                     **(
                         {
-                            "range": points(luck.range if luck is not None else None),
+                            **({"range": points(luck.range if luck is not None else None)} if apart else {}),
                             "luck": luck.figure if luck is not None else LUCK_UNKNOWN,
                             "so": luck.said if luck is not None else _row_words(row),
                         }
@@ -1350,7 +1357,7 @@ def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[_
         )
         if plan is None:
             continue
-        behind = dict.fromkeys(name for name, test in called if plan.why != "sized" or test in plan.tests)
+        behind = dict.fromkeys(name for name, test in called if test in plan.tests)
         found.append(_Unkept(aspect, plan, tuple(behind) or (noun,)))
     return found
 

@@ -261,6 +261,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "schema/judge_attribution.py:JudgeAttributionState",
         "Confound.status",
         "DeclaredCellCoverage.state",
+        "Meta.called_unknown",
         "DeclaredLevelCoverage.state",
         "FactorPairCell.status",
         "LeverCoverageInput.status",

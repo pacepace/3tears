@@ -225,7 +225,7 @@ def _luck_cells(luck: ChangeLuck | None, otherwise: str | None = None, *, withhe
     the strict test's own answer (an undecided one as :data:`~threetears.evals.analysis.report.luck_words.UNDECIDED`,
     the cell before it saying what is missing); a row that says neither (``otherwise`` None) leaves both empty."""
     if luck is not None:
-        status = luck_status(luck.luck, luck.better)
+        status = luck_status(luck.luck, luck.better, coloured=luck.coloured)
         return {"luck": _words(luck.figure), "so": TableCell(value=luck.said, status=status)}
     if otherwise is None:
         return {"luck": TableCell(value=None), "so": TableCell(value=None)}
@@ -597,7 +597,7 @@ def _likely(context: ChartContext, luck: ChangeLuck | None, key: str) -> _LaidRo
     if luck is None or luck.range is None:
         return None
     ends = context.forms.interval(key, *luck.range, kind=figure_kind(context, key), change=True)
-    return {"interval": _words(ends.text), "level": _words(f"{LIKELY_RANGE}, {likely_range_level()}")}
+    return {"interval": _words(ends.text), "level": _words(f"{LIKELY_RANGE}, {likely_range_level([luck.range_level])}")}
 
 
 def _compare(context: ChartContext, _laid: _Laid) -> Iterator[_Row]:
@@ -849,10 +849,10 @@ def _filled(
     return kept, [{column.key: row[column.key] for column in kept if column.key in row} for row in rows]
 
 
-def _ranged(context: ChartContext) -> bool:
-    """Whether a table of the pipeline's own changes prints likely ranges, as a chart of them draws them: wherever the
-    input holds one for a change it lists. A change with none then has a dash, never the stricter interval under the
-    same head."""
+def _ranged(context: ChartContext) -> list[float]:
+    """The levels of the likely ranges a table of the pipeline's own changes prints, as a chart of them draws them:
+    wherever the input holds one for a change it lists; empty for none. A change with none then has a dash, never the
+    stricter interval under the same head."""
     read = query_aspect(context.query.aspect, context.report_input)
     lucks: list[ChangeLuck | None] = []
     for row in context.rows():
@@ -860,7 +860,7 @@ def _ranged(context: ChartContext) -> bool:
             lucks.append(contrast_luck(context.report_input, row.item))
         elif isinstance(row.item, Reading) and read is not None:
             lucks.append(reading_luck(context.report_input, read.id, row.item))
-    return any(luck is not None and luck.range is not None for luck in lucks)
+    return [luck.range_level for luck in lucks if luck is not None and luck.range is not None]
 
 
 def _table(context: ChartContext) -> Drawn:
@@ -887,9 +887,10 @@ def _table(context: ChartContext) -> Drawn:
     # Every rate prints its measure's decided text, so no column respells it: a table of what an analysis computes
     # prints each figure as its key reads it (this module's docstring), and every other is recorded as it prints.
     laid = money if context.query.source in _AS_KEYED else context.forms.as_printed(money, bare=bare_columns(columns))
+    levels = _ranged(context) if context.query.source in ("contrasts", "readings") else []
     headed = (
-        f"{LIKELY_RANGE}, {likely_range_level()}"
-        if context.query.source in ("contrasts", "readings") and _ranged(context)
+        f"{LIKELY_RANGE}, {likely_range_level(levels)}"
+        if levels
         else INTERVAL_HEADER.format(level=context.spec.level).strip()
     )
     columns, filled = _with_intervals(context, columns, laid, label_case(headed))

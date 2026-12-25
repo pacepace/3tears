@@ -111,6 +111,20 @@ def strict_only(report_input: ReportInput) -> ReportInput:
     )
 
 
+def make_quick(held: dict[str, Any]) -> None:
+    """Make an input's comparison a quick one, in place: nothing is decided with anything else, so each luck is its own.
+
+    :param held: The input, as JSON.
+    """
+    for contrast in [*held["contrasts"], *(held.get("exploratory") or [])]:
+        for name in ("luck_over", "lead", "needs_cases", "apart_on"):
+            contrast.pop(name, None)
+    for family in held["contrast_families"]:
+        family.pop("decides", None)
+    for name in ("called_at_most", "called_unknown", "ran_apart"):
+        held["meta"].pop(name, None)
+
+
 def _input(name: str) -> ReportInput:
     return ReportInput.model_validate(snapshot_of(name).report_input)
 

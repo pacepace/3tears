@@ -83,12 +83,16 @@ def test_a_campaign_with_a_control_holds_no_arm_s_cases_and_compares_with_the_co
 
 
 def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     assert held.contrasts == [] and held.contrast_families == []
     assert {(one.arm, one.control) for one in held.every_contrast} == {(DEAR, FIRST), (LIKE, FIRST)}
     passed = _held(DEAR, TRIAL_PASS_NAME, held)
-    assert passed.kind == "trial" and passed.delta == pytest.approx(-0.5) and passed.n_cases == 12
-    assert passed.luck == pytest.approx(2.0 ** (1 - 6)) and passed.luck_range is not None and passed.luck_range[1] < 0
+    assert passed.kind == "trial" and passed.delta == pytest.approx(-0.5) and passed.n_cases == 20
+    # A choice is decided on every pair of its three arms, and a first look may spend half of the 5% (owner ruling,
+    # 2026-12-24): six times its own luck.
+    assert (
+        passed.luck == pytest.approx(6 * 2.0 ** (1 - 10)) and passed.luck_range is not None and passed.luck_range[1] < 0
+    )
     assert {(one.verdict, one.p_adjusted, one.interval) for one in held.every_contrast} == {("untested", None, None)}
     assert all("no control" in (one.reason or "") for one in held.every_contrast)
     # A measure with no better direction is described, as with a control.
@@ -125,14 +129,14 @@ def test_past_eight_arms_each_is_read_against_the_first_listed(arms: int, pairs:
 
 
 def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     key = contrast_key(held, _held(DEAR, TRIAL_PASS_NAME, held))
     assert key == f"aspects.{ASPECT}.contrast.{DEAR}.{TRIAL_PASS_NAME}"
     assert (
         render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", {}, forms=PageForms.of(held)) == "50 points (likely)"
     )
     assert resolve(f"multiples.{DEAR}.{FLOOR_COST_MEASURE}", held).value == pytest.approx(2.0, abs=0.05)
-    pairs = analyst_input(no_control_bundle(reference=False))
+    pairs = analyst_input(no_control_bundle(reference=False, cases=20))
     (one,) = [c for c in pairs.exploratory if (c.arm, c.control, c.measure) == (LIKE, DEAR, TRIAL_PASS_NAME)]
     named = contrast_key(pairs, one)
     assert named == f"aspects.{ASPECT}.contrast.{LIKE}.from.{DEAR}.{TRIAL_PASS_NAME}"
@@ -154,7 +158,7 @@ _BEST_OF = "The best of several versions usually looks a little better than it i
 
 
 def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     table = _table(held, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
@@ -184,7 +188,7 @@ def test_a_best_is_said_to_be_flattered_only_where_several_versions_are_still_in
 
 
 def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_marked() -> None:
-    held = analyst_input(no_control_bundle(reference=False))
+    held = analyst_input(no_control_bundle(reference=False, cases=20))
     assert _table(held, arms=[LIKE], measures=[TRIAL_PASS_NAME]) is None
     # The pair is held the other way round: read from the named arm's side, its sign and values turn together.
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)

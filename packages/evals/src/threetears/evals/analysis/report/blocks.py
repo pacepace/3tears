@@ -553,6 +553,14 @@ class TableCell(EvalDocumentModel):
             "paired the arms."
         ),
     )
+    read_as: Literal["decides", "lead"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What that gap is to its campaign: one it is decided on, whose luck allows for every other, or a lead, whose "
+            "luck is its own and which is called neither better nor worse. None on a quick comparison."
+        ),
+    )
     status: ChartStatus | None = Field(
         default=None,
         description=(

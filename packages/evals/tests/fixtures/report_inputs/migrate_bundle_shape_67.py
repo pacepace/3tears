@@ -6,8 +6,12 @@ within the margin beside it. A frozen file is evidence of the build that froze i
 contrast keeps the verdict, the interval and the figure it was frozen with, and only what a row holds is read again, off
 the contrast the file holds beside it. So a row whose own test and its contrast had disagreed changes its word:
 
-- each aspect bundle's ``schema_version`` becomes 67, and nothing else of it moves (every field the shape gained is one
-  a comparison read by the earlier rule does not state);
+- each aspect bundle's ``schema_version`` becomes 67, and each family that holds a comparison says what it was decided on,
+  every reading its question asked about (``decided_by`` ``asked``): that is the rule that corrected it. Nothing else of
+  it moves;
+- an input whose contrasts hold luck says it as its campaign calls them: a contrast corrected with others holds the
+  corrected figure, the interval it was called on and how many were corrected together (``luck``, ``luck_range``,
+  ``luck_over``), its family ``decides``, and every other contrast is a ``lead``;
 - each row of a campaign's readings, and of an input's, copies its contrast on the pass, or on the one check a pass is,
   whose delta is the row's change: ``interval``, ``confidence``, ``p`` and
   ``p_holm`` in place of ``gain_*`` and ``drop_*``, and ``better`` or ``worse`` where its contrast is ``improved`` or
@@ -151,7 +155,41 @@ def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Se
 def _aspect(bundle: Document) -> Document:
     if bundle.get("schema_version") != _FROM_ASPECT:
         raise SystemExit(f"an aspect bundle is at shape {bundle.get('schema_version')}, not {_FROM_ASPECT}")
-    return {**bundle, "schema_version": _TO_ASPECT}
+    compared = bundle["multiple_comparisons"]
+    families = [
+        {**family, "decided_by": "asked"} if family.get("family_size") else family for family in compared["families"]
+    ]
+    return {
+        **bundle,
+        "schema_version": _TO_ASPECT,
+        "multiple_comparisons": {**compared, "families": families},
+    }
+
+
+def _as_called(data: Document) -> Document:
+    """An input's contrasts, each holding the luck its campaign calls it by; as it is where it holds none."""
+    if not any(one.get("luck") is not None for one in data["contrasts"]):
+        return data
+    families = {family.get("aspect"): family for family in data.get("contrast_families") or []}
+
+    def called(one: Document) -> Document:
+        family = families.get(one.get("aspect")) or families.get(None)
+        if one.get("luck") is None or one.get("p_adjusted") is None or family is None:
+            return one
+        own = {"luck": one["p_adjusted"], "luck_range": one.get("interval"), "luck_over": family["family_size"]}
+        return {**one, **own}
+
+    def lead(one: Document) -> Document:
+        return {**one, "lead": True}
+
+    return {
+        **data,
+        "contrasts": [called(one) for one in data["contrasts"]],
+        **{key: [lead(one) for one in data[key]] for key in ("exploratory", "descriptive") if key in data},
+        "contrast_families": [
+            {**family, "decides": True} if family.get("family_size") else family for family in families.values()
+        ],
+    }
 
 
 def _campaign(data: Document) -> Document:
@@ -208,7 +246,7 @@ def _input(data: Document, before: Sequence[Document] = (), after: Sequence[Docu
             level = _level(contrast, data.get("contrast_families") or [])
             rows.append({**_row(row, contrast, level, with_p=False), **({"why": why} if "why" in row else {})})
         aspects.append({**aspect, "readings": rows} if "readings" in aspect else aspect)
-    moved = {**data, "schema": _TO_INPUT, "aspects": aspects}
+    moved = _as_called({**data, "schema": _TO_INPUT, "aspects": aspects})
     ReportInput.model_validate(moved)
     return moved
 

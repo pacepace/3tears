@@ -190,11 +190,10 @@ def test_the_line_under_the_matrix_names_the_tick_as_the_control_and_says_which_
     control = page.readings.control_label
     assert f"change from {control} (the tick)" in line, line
     assert "right is better" in line, line
-    # What the marks' intervals guarantee, the joint guarantee where they are corrected (owner ruling, level in
-    # headings), the unit once: never a corrected interval's own level ("read at 95% to 98.33%"), which is Method's.
+    # The level each mark's interval is read at, the lowest to the highest where they differ: the 95% the calls are held to
+    # together is no interval's own (owner ruling, 2026-12-24), and Method says it.
     assert re.search(
-        r"with its (?:95% interval(?: \(adjusted for \d+ comparisons\)|, adjusted across that candidate(?:'|&#x27;)s aspects)?"
-        r"|interval|likely range \(90%\)); right is better\.",
+        r"with its (?:9[\d.]+%(?: to 9[\d.]+%)? interval|interval|likely range \(9[\d.]+%(?: to 9[\d.]+%)?\)); right is better\.",
         line,
     ), line
     assert "read at" not in line, line

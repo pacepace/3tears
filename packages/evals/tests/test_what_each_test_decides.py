@@ -41,6 +41,9 @@ _READ_LUCK = {
         'reads the edge of "likely" alone, to say under the table how big a gap the page\'s luck words could miss'
     ),
     "threetears/evals/analysis/report/luck_words.py": "says it in words",
+    "threetears/evals/analysis/report/keys/luck.py": (
+        'reads the edge of "likely" alone, to say the level a quick comparison\'s range is read at'
+    ),
 }
 
 #: The modules that read the rule, each with what it asks it.
@@ -50,6 +53,7 @@ _READ_THE_RULE = {
     "threetears/evals/analysis/bundle/assemble.py": (
         "asks how often a campaign could call anything by luck, where versions joined it with no plan of looks"
     ),
+    "threetears/evals/analysis/comparison_luck.py": "asks how few cases could tell two versions apart, to say beside a row",
     "threetears/evals/analysis/bundle/schema.py": "names why a row was held back, as a stored field's type",
     "threetears/evals/analysis/__init__.py": "exports that type, which a host reads off the stored field",
 }

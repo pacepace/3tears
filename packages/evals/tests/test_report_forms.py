@@ -290,7 +290,7 @@ def _named(blocks: list[ReportBlock], name: str) -> TableBlock:
 def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> None:
     """Each candidate's change in points and the level it lands at in percent, at the one precision the pass rate's
     narrowest interval sets across the campaign (whole points here), and its interval in the one form, bare under its
-    ``(pts)`` head: ``23% · +2 pts`` and ``-1 to +6``, the likely range it draws; the stricter interval in the same form."""
+    ``(pts)`` head: ``23% · +2 pts`` and ``-3 to +8``, the likely range it draws and is called on, in one column."""
     scaled = _scaled()
     forms = PageForms.of_campaign(scaled.readings, scaled.reports)
     matrix = _named(scaled.page.blocks, "scorecard")
@@ -307,10 +307,11 @@ def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> N
         assert (change.digits, change.unit) == (change.text.removesuffix(" pts"), "pts")
         assert interval.digits == f"{interval.low_digits} to {interval.high_digits}"
         assert interval.text == f"{interval.digits} pts"
-        assert (line["change"].text, line["range"].text) == (change.text, interval.digits)
-    drawn = (changes[0].figure, aspects.rows[0]["range"].text, aspects.rows[0]["interval"].text)
+        assert (line["change"].text, line["interval"].text) == (change.text, interval.digits)
+        assert "range" not in line
+    drawn = (changes[0].figure, aspects.rows[0]["interval"].text)
     # Its narrowest interval, the campaign's own call's (owner ruling, 2026-12-24), is under ten points wide.
-    assert drawn == ("23.0% · +2.5 pts", "-1.1 to +6.1", "-2.9 to +7.9")
+    assert drawn == ("23.0% · +2.5 pts", "-2.9 to +7.9")
 
 
 def test_a_measurement_s_scorecard_reads_as_its_forms() -> None:

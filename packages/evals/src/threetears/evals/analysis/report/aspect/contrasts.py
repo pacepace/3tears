@@ -68,7 +68,8 @@ from threetears.evals.analysis.report.luck_words import (
     LUCK_HEADER,
     LUCK_UNKNOWN,
     SO_HEADER,
-    CALLED_AND_LUCK,
+    LUCK_ALONE,
+    LUCK_AMONG,
     STRICT_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
@@ -276,8 +277,9 @@ def contrast_evidence(
             return " ".join([*lead, *said])
         if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
             # An undecided contrast's own words say its luck; a decided one's say what called it.
-            called = STRICT_AND_LUCK if comparison.verdict == "equivalent" else CALLED_AND_LUCK
-            said.insert(0, called.format(luck=luck.figure))
+            several = luck.over is not None and luck.over > 1
+            called = STRICT_AND_LUCK if comparison.verdict == "equivalent" else LUCK_AMONG if several else LUCK_ALONE
+            said.insert(0, called.format(luck=luck.figure, over=luck.over))
         if paired and luck is not None and comparison.verdict == "not_separated":
             size = page.ruled_change_size(
                 ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
@@ -750,7 +752,12 @@ def _side_text(
 
 
 def _family_guarantee(
-    bundle: AnalysisContextBundle, family: ComparisonFamily, forms: PageForms, *, noun: str = ""
+    bundle: AnalysisContextBundle,
+    family: ComparisonFamily,
+    forms: PageForms,
+    *,
+    comparison: FamilyComparison | None = None,
+    noun: str = "",
 ) -> str | None:
     """What a family's calls guarantee together, as the heading of its intervals or a cell says it (owner ruling, level
     in headings): the joint level its correction holds them at, over its size (``95% (adjusted for 11 comparisons)``),
@@ -758,9 +765,20 @@ def _family_guarantee(
     level. A
     ``noun`` follows the level, as a column's head names what it holds (``95% interval (adjusted for 11
     comparisons)``). None where the family is not shown to hold that level over the looks taken (:func:`_unkept`): the
-    head and the cell then print no level, and :func:`_plan_lines` states it with its condition."""
+    head and the cell then print no level, and :func:`_plan_lines` states it with its condition.
+
+    The comparisons a campaign is decided on are held to their level together by their calls, one after another, so no
+    interval of theirs is at it: each says the level it is read at, the ``comparison``'s own where it has one, and a head
+    says beside it what it was adjusted for (``99.17% interval (adjusted for 4 comparisons)``)."""
     if _unkept(bundle, family) is not None:
         return None
+    if family.decided_by is not None:
+        own = comparison.interval_level if comparison is not None else None
+        level = own if own is not None else family.interval_level
+        said = _level_text(INTERVAL_LEVEL if level is None else level, forms)
+        if not noun or family.family_size < 2:
+            return f"{said} {noun}".strip()
+        return FAMILY_LEVEL_TEMPLATE.format(joint=f"{said} {noun}", size=family.family_size)
     return _joint_text(family, forms, noun=noun)
 
 
@@ -1231,7 +1249,7 @@ def _contrast_table_rows(
     ranged = any(luck is not None and luck.range is not None for luck in lucks)
     # What every shown interval guarantees: one guarantee, and the header says it; more, and each cell says its own.
     levels = {
-        _family_guarantee(bundle, family, forms)
+        _family_guarantee(bundle, family, forms, comparison=comparison)
         for family in families
         for comparison in family.comparisons
         if family.interval_level is not None and comparison.interval is not None and forms.small_n(comparison) is None
@@ -1256,7 +1274,9 @@ def _contrast_table_rows(
                 ruler,
                 forms,
                 places=places,
-                said_level=None if len(levels) == 1 else _family_guarantee(bundle, family, forms),
+                said_level=None
+                if len(levels) == 1
+                else _family_guarantee(bundle, family, forms, comparison=comparison),
                 measure=comparison.name,
                 kind=comparison.reading,
             )
@@ -1723,7 +1743,15 @@ def _contrasts_tables(
         if family.interval_level is not None and any(c.interval is not None for c in family.comparisons)
     ]
     interval_head = (
-        _family_guarantee(bundle, guaranteed[0], forms, noun="interval") if len(levels) == 1 and guaranteed else None
+        _family_guarantee(
+            bundle,
+            guaranteed[0],
+            forms,
+            comparison=next(one for one in guaranteed[0].comparisons if one.interval is not None),
+            noun="interval",
+        )
+        if len(levels) == 1 and guaranteed
+        else None
     ) or "Interval"
     candidates = list(dict.fromkeys(str(row["contrast"].value) for row in shown))
     controls = list(dict.fromkeys(str(row["control_label"].value) for row in shown))

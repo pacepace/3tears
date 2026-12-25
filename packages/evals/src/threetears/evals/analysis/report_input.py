@@ -125,6 +125,25 @@ class Meta(_Part):
         default=None,
         description="Replies or calls per month, when the host declares it; enables monthly cost.",
     )
+    called_at_most: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How often a campaign like this one would call any difference at all if its versions behaved alike, at "
+        "most, 0 to 1: 0.05, or more where comparisons were added after the first results with no plan of looks. None where "
+        "nothing decides it, and where that is not known (`called_unknown`).",
+    )
+    called_unknown: Literal["uncounted", "untimed", "sized"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Why that is not known: the reads before this one are not all counted, when some comparison was added is "
+        "not recorded, or a test was never measured over so many reads.",
+    )
+    ran_apart: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether some arm ran at another time than the one it is compared with, and the control was not run "
+        "twice to check that nothing else changed.",
+    )
 
 
 class Arm(_Part):
@@ -985,6 +1004,12 @@ class Contrast(_Part):
     margin_level: str | None = Field(
         default=None, exclude_if=lambda value: value is None, description="The level margin_interval is at."
     )
+    within_margin: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether a change shown worse is also shown to be inside the drop the campaign accepts, by the margin's "
+        "own test: it fails no build, and both facts are said.",
+    )
     p_adjusted: Number | None = Field(
         default=None,
         description="How often luck alone would give a change this big somewhere among the family's contrasts, over every "
@@ -1040,23 +1065,50 @@ class Contrast(_Part):
     luck: Number | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a "
-        "reader, uncorrected, never the verdict's test. None where the test did not pair the arms.",
+        description="How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the "
+        "question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over "
+        "every look they may have. On any other it is the contrast's own, as if it were the only one, and None where the "
+        "test did not pair the arms.",
+    )
+    luck_over: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="How many contrasts `luck` is read among: every one the campaign's question is decided on, over every "
+        "aspect and arm. None where it is the contrast's own.",
+    )
+    lead: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the contrast is a lead: a number, called neither better nor worse whatever its luck, since the "
+        "question is not decided on it, or its test can read no gap like it.",
+    )
+    needs_cases: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="On a yes/no contrast the question is decided on, the fewest cases that must come out differently on the "
+        "two arms before any change can be shown among so many contrasts.",
+    )
+    apart_on: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="Beside `needs_cases`, how many of the paired cases came out differently on the two arms.",
     )
     luck_range: tuple[Number, Number] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
-        description="How big the change could be by the same reading luck takes, low then high, in the measure's units: "
-        "it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None "
-        "where luck is, where every case moved alike, and under five paired cases.",
+        description="How big the change could be by the same reading luck takes, low then high, in the measure's units. On "
+        "a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on "
+        "any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a "
+        "contrast's own luck, under five paired cases.",
     )
-    luck_withheld: Literal["repeats", "unfinished", "late"] | None = Field(
+    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "spent", "alone"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
         "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
-        "under a plan of looks. Nothing is claimed of either of the last two.",
+        "under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look "
+        "planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first.",
     )
     unknown_passes: UnknownTrials | None = Field(
         default=None,
@@ -1139,6 +1191,12 @@ class ContrastFamily(_Part):
     )
     disclosure: str | None = Field(default=None, description="What the correction means, in plain words.")
     level: str | None = Field(default=None, description="Each interval's level.")
+    decides: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether these are the contrasts the campaign is decided on: `alpha` is then what the calls are held to "
+        "together, and each interval is read at `level`, or at its contrast's own.",
+    )
 
 
 class Stratum(_Part):

@@ -197,8 +197,8 @@ fingerprint as it was.
 
 | Reader | Change |
 |---|---|
-| **Page one** | Calls appear for gaps of 15 to 30 points at 20 cases. Each quality row's words and range come from the one figure. "How sure" gives the figure of the row the call turns on, how many comparisons it was corrected over, "20 cases, each run 6 times" (never "120"), the read if it was not planned, and what is not shown. The cost line gives its luck as a number: it is not a deciding row |
-| **The one sentence** | "Shown means: over these 20 cases, each run 6 times, a gap this large would turn up by luck in fewer than 1 campaign in 20 if the two versions behaved alike. It cannot speak for a kind of case the bank does not hold: with 20 cases, a kind rarer than about 1 in 7." Where versions ran at different times and the control was not run twice, it adds: "It assumes nothing else changed between the runs." |
+| **Page one** | Calls appear for gaps of 15 to 30 points at 20 cases. Each quality row's words and range come from the one figure. "How sure" gives the figure of the row the call turns on, how many comparisons it was read among, the read if it was not planned, and what is not shown. "20 cases, each run 6 times" (never "120") stands there where one version is compared, and over the table where several are. The cost line gives its luck as a number: it is not a deciding row |
+| **The one sentence** | "A gap is shown when its luck is 5% or less: if the versions behaved alike, at most 1 campaign in 20 would show any. With 20 cases, a kind of case rarer than about 1 in 7 may be missing, and this cannot speak for it." Where versions ran at different times and the control was not run twice, it adds: "It assumes nothing else changed between the runs." Where comparisons were added with no plan, it gives the higher rate and why |
 | **What "luck" means** | One clause more: "...at least this much, on at least one of these 9 comparisons" |
 | **The full results** | Deciding rows first, with the figure; leads after, with their own luck and no word. "The stricter test calls no difference" goes from better-or-worse rows and stays on margin rows. A row not shown gives its number and its next step |
 | **Between 5% and 10%** | Reads "likely" and is not shown. The approved bands stay; the line above says "shown" starts at 5% |
@@ -233,7 +233,7 @@ Each edit cites the 2026-12-24 ruling in the test. The tests are under `packages
 | `test_typed_verdicts.py` | strong evidence of worse fails a default gate on any quick primary | on rows today's bet still reads, times the candidates; a drop inside its margin does not fail |
 | `test_quick_results.py`, `test_quick_margins.py`, `test_rereadable_bet.py`, `test_advice.py`, `test_small_n_read.py` | the leaning bet decides a quick yes/no primary | the even bet on each case's direction. Scores and margins stay |
 | `test_aa_check.py`, `test_simulated_aa_check.py` | the control against itself is read by the bounded test | by the rule that calls arms; over the readings that decide; one family for each arm set up twice, and its "met", stay |
-| `test_campaign_scorecard.py`, `test_scorecard_baseline.py`, `test_page_one.py`, `test_doc_first_screen.py`, `test_code_page_luck.py`, `test_luck_words.py`, `test_luck_on_written_blocks.py`, `test_luck_range.py`, `test_luck_withheld.py`, `test_presentation_one_reading.py`, `test_analyst_facts.py`, `test_analyst_skill.py`, `test_analyst_separation.py`, `test_report_input_build.py` | today's words, or luck uncorrected beside a stricter verdict | the one figure and the new sentences |
+| `test_campaign_scorecard.py`, `test_scorecard_baseline.py` and the other page tests listed under "Chunk 04, as built", `test_page_one.py`, `test_doc_first_screen.py`, `test_code_page_luck.py`, `test_luck_words.py`, `test_luck_on_written_blocks.py`, `test_luck_range.py`, `test_luck_withheld.py`, `test_presentation_one_reading.py`, `test_analyst_facts.py`, `test_analyst_skill.py`, `test_analyst_separation.py`, `test_report_input_build.py` | today's words, or luck uncorrected beside a stricter verdict | the one figure and the new sentences |
 
 Goldens and frozen fixtures move with the shapes, by a migration script as the last bump had: `fixtures/report_inputs`, `fixtures/report_docs`, `fixtures/looks_pages`, `fixtures/hot_path_oracle`, `fixtures/writer_cases`.
 
@@ -332,7 +332,7 @@ Done when: `test_aa_check.py` and `test_typed_verdicts.py` hold each case both w
 - `packages/evals/src/threetears/evals/analysis/report/luck_words.py`, `report/keys/luck.py`: the bands read the corrected figure on a deciding row; a lead has a number and no word; the one sentence, written once.
 - `report/doc_page/strip.py`, `doc_page/compare.py`, `doc_page/words.py`, `report/verdict.py`, `report/campaign/scorecard.py`, `report/parts/full_results.py`, all under `packages/evals/src/threetears/evals/analysis/`: page one, "How sure", the scorecard, the full results. The scorecard's rule that "worse" means a broken floor goes.
 - The analyst's fact list: a clear lead left unsaid is still a fact, named as a lead.
-- The head of an interval column, "95% interval (adjusted for N comparisons)" (`_family_guarantee` in `report/aspect/contrasts.py`): 95% is what the calls are held to together, and no interval is at it. Say what each interval is, here and in the guides' explanation of the head (Chunk 07).
+- The head of an interval column, "95% interval (adjusted for N comparisons)" (`_family_guarantee` in `report/aspect/contrasts.py`): 95% is what the calls are held to together, and no interval is at it. It gives the interval's own level in that place, "99.69% interval (adjusted for 16 comparisons)". The guides' explanation of the head follows (Chunk 07).
 
 Done when: for every fixture page the word, the range, the verdict and the gate token agree, held by one test over all of them, and the pages have been rendered and looked at.
 
@@ -360,7 +360,7 @@ Done when: the two quick rows of the every-suite table pass, the interval never 
 
 - `packages/evals/src/threetears/evals/analysis/analyst/skill/statistics.md`, `principles.md`, `editor.md`, `writing.md`, `charts.md`, and a ledger entry in `PROMOTIONS.toml` (unmeasured: a paid measurement is the owner's to start).
 - `packages/evals/docs/measuring-soundly.md`, `reading-reports.md`, `design.md` (the rejected "one family over every candidate" is now chosen, with why), `concepts.md`, `ladder.md`, `serving.md`, `cost-and-budgets.md`, `judges-and-calibration.md`, `open-problems.md`, the generated `reference.md`, `llms.txt`.
-- The guides' explanation of the interval column's head, to match what Chunk 04 makes it say.
+- The guides' explanation of the interval column's head, to match what Chunk 04 makes it say: `design.md` (number rule 4 and its worked example), `reading-reports.md` ("A heading states…" and its excerpts) and `docs/eval-report-kit/GENERATOR.md`.
 - A dated note at the end of `.prawduct/smalln-report.md` where it rejects the sign-flip. Its finding stands; the promise changed.
 
 Done when: no guide or instruction states a retired rule, held by a check on the retired sentences, and the guides say in a sentence each what the promise does not cover (the risks below).
@@ -532,6 +532,38 @@ Tests: `test_a_call_stands.py`, `test_primary_readings.py`, `test_report_writer_
 Tests changed: `test_aa_check.py` and `test_simulated_aa_check.py` are held to `campaign_verdicts`, the rule restated, in place of `family_verdicts` (the first decision above; owner ruling, 2026-12-24). `test_unknown_passes.py` names what decides, which the check now
 asks. `test_typed_verdicts.py` only gained tests.
 
+## Chunk 04, as built
+
+- **The luck of a deciding row is its call's figure.** `comparison_luck.py` hands every page the corrected figure, how many comparisons it was read among and the interval the call was made on. So the word, the number, the range and the verdict have one source, and
+  `test_one_figure_behind_the_words.py` holds them, and the gate's token, to it over every fixture page.
+- **A lead has a number and no word**, in every table. A page still folds it where it folded it before.
+- **What "shown" promises is worked out once** (`promise.py`), held on the frozen input, and printed once a page.
+- **A row on which no case came out differently** was read, and says "No call" (`AspectReading.alike`). A row that waits for a run, came late, is spent or is held back keeps its own reason: the mark is set where the row is read, not worked out from a change of 0 and a luck of 1.
+
+Decisions, each open to the owner's veto:
+
+- `[DECISION: the promise reads "A gap is shown when its luck is 5% or less…", shorter than the sentence planned | half the pages say "clearly worse" and never use the word "shown", so "Shown means" explained a word the reader had not met; the cases and tries stand beside it already | user can veto]`
+- `[DECISION: between 1% and 5% a row reads "likely better" by its luck and "shown better" by its call | the approved bands stay, and the line beside them says where "shown" starts | user can veto]`
+- `[DECISION: with several versions compared, "how sure" leaves the cases to the table's head | each version's line repeated them | user can veto]`
+- `[DECISION: a cost on which every case moved alike, on a measure with no declared range, is a lead with no word | no test here can read such a gap, so nothing calls it; it used to say "clearly better" beside "No call" | user can veto]`
+- `[DECISION: on a campaign's deciding comparisons a head gives the interval's own level, "99.69% interval (adjusted for 16 comparisons)" | this departs from the owner's earlier rule that a head states the joint level, "95%" (design.md, number rule 4). That was true when every interval stood at one corrected level. The calls are now made one after another, and the intervals hold no level together, so "95%" there would be false. A quick comparison keeps the old head | user can veto]`
+- `[DECISION: a page of several aspects says a change's size in its first sentence and leaves the control's level to the table under it, as before | user can veto]`
+
+A version named late still reads "unclear" in the first sentence, with its reason under the table.
+
+**Expectations moved, each by the ruling of 2026-12-24.** The figure printed is the call's, so on a campaign the numbers and words below are read over all its deciding rows:
+
+| Tests | What moved |
+|---|---|
+| `test_campaign_answer_blocks.py`, `test_campaign_first_screen.py`, `test_campaign_scorecard.py`, `test_campaign_warnings.py`, `test_code_page_luck.py`, `test_pass_checks_pages.py`, `test_presentation_one_reading.py`, `test_presentation_quiet_look.py`, `test_report.py` | a row's luck, its word and its likely range are the call's; "differed on only 1 case, too few to tell" where that is why |
+| `test_doc_first_screen.py`, `test_page_one.py`, `test_aspect_tests.py`, `test_what_was_tested.py` | page one says how many comparisons a figure was read among, and carries the promise. Their old words and ranges are still held, on a quick comparison |
+| `test_looks.py`, `test_report_forms.py`, `test_scorecard_baseline.py`, `test_number_policy_every_table.py`, `test_number_policy_written_page.py`, `test_chart_levels_once.py`, `test_presentation_axes.py`, `test_presentation_change_charts.py`, `test_presentation_number_forms.py` | an interval says its own level and what that was adjusted for; one column where the likely range and the call's interval are now the same. The old head is still held, on a quick comparison |
+| `test_descriptive_contrasts.py`, `test_multiple_comparisons.py` | a lead, and a gap no test can read, give no word |
+| `test_no_control_comparisons.py` | a choice is decided on every pair, so its cases go from 12 to 20 for the same gap to be shown |
+| `test_floors.py` | **on the list that must not change.** Only where its warning's line stands under the verdict: the promise is one line more between them. No assertion on a floor moved |
+| `test_hostneutral_sweepables.py`, `host_vocabulary_register.py` | a row for bundle shape 67, and one for each new module, all owed since Chunk 02 |
+| `test_luck_withheld.py`, `test_what_each_test_decides.py`, `test_report_layer_direction.py`, `test_report_markdown_escapes.py`, `test_report_docs_accepted.py`, `reading_state_vocabularies.py` | names of new modules, fields and frozen inputs |
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -539,6 +571,11 @@ asks. `test_typed_verdicts.py` only gained tests.
 - 2026-12-25: Chunk 02 built (5113eb7a4).
 - 2026-12-25: both chunks reviewed, one fix round built (2692dcd39) and verified; the six points left are built (547d6be3b).
 - 2026-12-25: Chunk 03 built. The 416 files it reaches: 13,893 passed, 30 skipped, 1 failed on one loaded runner and passed on the next (below). Lint and type check pass.
+- 2026-12-25: Chunk 04 built. Every evals test and every guard under `tests/enforcement/`: 40,705 passed, 40 skipped, 12 failed, all twelve the page goldens that a glossary sentence moved, taken again from that run. Two more, on which server images the tests
+  name, failed on one runner and passed on the next: that runner held a stray package under `packages/` they could not read. Lint and type check pass.
+- **The runs reported above for Chunks 01 to 03 were not every file those chunks reach.** They were about 390 of evals' 786 test files, and only some of the guards. The rest had never been run on this branch. Run now, eighteen of them failed.
+  Ten were page tests pinning the old figures. Eight were faults, in the chunks before and in this one: no row for bundle shape 67, none for the new modules, a host's word ("arrival") in engine names, a glossary entry of two sentences, a range joined by hand, a figure rounded
+  by hand, a closed word compared with no waiver, and a note a guard reads as late. All are fixed here, in the code wherever the code was wrong.
 - **Open, found by that one failure, not fixed here.** A writer eval launches a batch's arms one after the other, in no launch group. Where the first arm has scored a case before the second is launched, that batch counts as two looks. One look too many is
   past the plan, and then nothing is decided. A real writer takes minutes and the launches are a moment apart, so only scripted arms on a loaded machine meet it (`test_writer_batched_launches.py`). The cure is one launch group a batch, which also changes how
   the arms share time and budget, so it is its own change.

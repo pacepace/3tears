@@ -2918,6 +2918,14 @@ class VersionsCounted(EvalDocumentModel):
             "is not known."
         ),
     )
+    ran_apart: bool = Field(
+        default=False,
+        exclude_if=lambda apart: not apart,
+        description=(
+            "Whether some version ran at another time than the one it is compared with, no run of either overlapping one of "
+            "the other: anything else that changed in between is part of the difference."
+        ),
+    )
 
     def waits_on(self, first: str, second: str) -> tuple[bool, bool]:
         """Whether a run of each of two versions has trials to come."""

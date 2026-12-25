@@ -382,7 +382,8 @@ MARGIN_BAND_TEMPLATE = "{line}; shaded: no worse than the margin"
 
 #: An interval's level where its family is corrected together: the joint guarantee the family's intervals hold at, in
 #: plain words, as a chart's head and a table both print it (``95% (adjusted for 16 comparisons)``; a chart's head reads
-#: ``95% intervals (adjusted for 16 comparisons)``). The per-interval level (``99.69%``) is Method's and the glossary's.
+#: ``95% intervals (adjusted for 16 comparisons)``). The intervals a campaign's calls are made on hold at no level together,
+#: so there it is each one's own that stands first (``99.69% (adjusted for 16 comparisons)``).
 FAMILY_LEVEL_TEMPLATE = "{joint} (adjusted for {size} comparisons)"
 
 #: What a level is held of, where a family is called better or worse: its calls together, never its intervals, each of
@@ -600,17 +601,20 @@ def reading_words(said: str, within: bool | None) -> str:
     return opened if within is None else f"{opened}, {_MARGIN_WORDS[within]}"
 
 
-def luck_status(luck: float, better: bool | None) -> Literal["good", "warn", "bad", "neutral"]:
+def luck_status(
+    luck: float, better: bool | None, *, coloured: bool = True
+) -> Literal["good", "warn", "bad", "neutral"]:
     """The status a verdict's pill is drawn in, by its luck's band and its direction: a clear change in its direction's
     colour; a likely loss as a warning; everything else quiet, a likely gain included, since a gain drawn as settled is
     the costlier mistake. The words beside the colour say which.
 
     :param luck: How often luck alone would give the change, 0 to 1.
     :param better: Whether the change is in the arm's favour; None where the measure has no better direction.
+    :param coloured: Whether a colour may say it (``ChangeLuck.coloured``): nothing is called on a lead or a gap not shown.
     :return: ``good``, ``warn``, ``bad`` or ``neutral``.
     """
     band = luck_band(luck)
-    if better is None or band == "chance":
+    if better is None or band == "chance" or not coloured:
         return "neutral"
     if band == "clear":
         return "good" if better else "bad"
@@ -676,6 +680,9 @@ LUCK_WITHHELD_NOTES = {
         "No luck figure for {which}: it was not named before the campaign's first comparison could be read, so nothing is "
         "claimed of it."
     ),
+    "lost": "No luck figure for {which}: the trials the setup lost could close the gap, so nothing is claimed of it.",
+    "spent": "No luck figure for {which}: it was read past the last look planned, so nothing is claimed of it.",
+    "alone": "No luck figure for {which}: it was read without the campaign's other aspects, so nothing is claimed of it.",
 }
 
 #: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.

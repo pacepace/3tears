@@ -699,6 +699,11 @@
      "default": null,
      "description": "The level margin_interval is at."
     },
+    "within_margin": {
+     "default": false,
+     "description": "Whether a change shown worse is also shown to be inside the drop the campaign accepts, by the margin's own test: it fails no build, and both facts are said.",
+     "type": "boolean"
+    },
     "p_adjusted": {"type": ["number", "null"], "description": "How often luck alone would give a change this big somewhere among the family's contrasts, over every look they may have: the verdict calls it at 5% or less. None on a lead."},
     "materiality": {"type": ["string", "null"], "description": "Whether the delta is material."},
     "confounds": {
@@ -727,22 +732,91 @@
      "description": "The arms' correlation across the paired cases: how much pairing narrowed the interval."
     },
     "luck": {
-     "type": ["number", "null"],
-     "description": "How often two identical arms would differ by at least the delta, either way, 0 to 1: a figure for a reader, uncorrected, never the verdict's test. None where the test did not pair the arms."
-    },
-    "luck_range": {
      "anyOf": [
       {
-       "type": "array",
-       "prefixItems": [{"type": "number"}, {"type": "number"}],
-       "minItems": 2,
-       "maxItems": 2
+       "type": "integer"
+      },
+      {
+       "type": "number"
       },
       {
        "type": "null"
       }
      ],
-     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units: it holds zero exactly where luck is over 10%. A range for a reader, never one a decision is read on. None where luck is, where every case moved alike, and under five paired cases."
+     "description": "How often luck alone would give a change at least this big, either way, 0 to 1. On a contrast the question is decided on (`luck_over`) it is `p_adjusted`, which the verdict reads: somewhere among all of them, over every look they may have. On any other it is the contrast's own, as if it were the only one, and None where the test did not pair the arms."
+    },
+    "luck_over": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How many contrasts `luck` is read among: every one the campaign's question is decided on, over every aspect and arm. None where it is the contrast's own."
+    },
+    "lead": {
+     "default": false,
+     "description": "Whether the contrast is a lead: a number, called neither better nor worse whatever its luck, since the question is not decided on it, or its test can read no gap like it.",
+     "type": "boolean"
+    },
+    "needs_cases": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "On a yes/no contrast the question is decided on, the fewest cases that must come out differently on the two arms before any change can be shown among so many contrasts."
+    },
+    "apart_on": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Beside `needs_cases`, how many of the paired cases came out differently on the two arms."
+    },
+    "luck_range": {
+     "anyOf": [
+      {
+       "maxItems": 2,
+       "minItems": 2,
+       "prefixItems": [
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        },
+        {
+         "anyOf": [
+          {
+           "type": "integer"
+          },
+          {
+           "type": "number"
+          }
+         ]
+        }
+       ],
+       "type": "array"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How big the change could be by the same reading luck takes, low then high, in the measure's units. On a contrast the question is decided on it is `interval`, which leaves out zero exactly where the verdict calls it; on any other, it holds zero exactly where luck is over 10%. None where luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases."
     },
     "luck_withheld": {
      "anyOf": [
@@ -750,7 +824,10 @@
        "enum": [
         "repeats",
         "unfinished",
-        "late"
+        "late",
+        "lost",
+        "spent",
+        "alone"
        ],
        "type": "string"
       },
@@ -758,7 +835,7 @@
        "type": "null"
       }
      ],
-     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks. Nothing is claimed of either of the last two."
+     "description": "Why luck is not given for arms compared case by case: repeats, the two arms' values average too different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any but the first."
     },
     "state": {
      "anyOf": [
@@ -886,7 +963,12 @@
      "type": ["string", "null"],
      "description": "What the correction means, in plain words."
     },
-    "level": {"type": ["string", "null"], "description": "Each interval's level."}
+    "level": {"type": ["string", "null"], "description": "Each interval's level."},
+    "decides": {
+     "default": false,
+     "description": "Whether these are the contrasts the campaign is decided on: `alpha` is then what the calls are held to together, and each interval is read at `level`, or at its contrast's own.",
+     "type": "boolean"
+    }
    },
    "additionalProperties": false,
    "description": "One aspect's part of the contrasts its campaign is decided on, which are corrected together over every aspect."
@@ -1386,6 +1468,41 @@
     "volume_per_month": {
      "type": ["number", "null"],
      "description": "Replies or calls per month, when the host declares it; enables monthly cost."
+    },
+    "called_at_most": {
+     "anyOf": [
+      {
+       "type": "integer"
+      },
+      {
+       "type": "number"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "How often a campaign like this one would call any difference at all if its versions behaved alike, at most, 0 to 1: 0.05, or more where comparisons were added after the first results with no plan of looks. None where nothing decides it, and where that is not known (`called_unknown`)."
+    },
+    "called_unknown": {
+     "anyOf": [
+      {
+       "enum": [
+        "uncounted",
+        "untimed",
+        "sized"
+       ],
+       "type": "string"
+      },
+      {
+       "type": "null"
+      }
+     ],
+     "description": "Why that is not known: the reads before this one are not all counted, when some comparison was added is not recorded, or a test was never measured over so many reads."
+    },
+    "ran_apart": {
+     "default": false,
+     "description": "Whether some arm ran at another time than the one it is compared with, and the control was not run twice to check that nothing else changed.",
+     "type": "boolean"
     }
    },
    "additionalProperties": false,

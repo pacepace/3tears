@@ -54,7 +54,7 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _refuse,
 )
 from threetears.evals.analysis.report.keys.weakest import _COMPARISONS_SLOT
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band, luck_said, luck_share
+from threetears.evals.analysis.report.luck_words import LEAD, LUCK_TAGS, luck_band, luck_said, luck_share
 from threetears.evals.analysis.per_input import kept_for
 from threetears.evals.analysis.report_input import SHARE_UNIT, ReportInput
 from threetears.evals.analysis.report_margins import held_means
@@ -961,7 +961,7 @@ def _spell(value: float, figure: Figure, spelling: str, absolute: bool, forms: P
 
 
 def _luck_text(figure: Figure, value: float, filters: tuple[str, ...]) -> str:
-    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` or ``tag`` its phrase or its band; every
+    """A luck figure's text (:attr:`Figure.luck`): its share, or by ``said`` or ``tag`` its phrase or its band (that it is a lead, where the campaign is not decided on it); every
     other filter is refused, since each would print it as something its band does not say."""
     refused = [name for name in filters if name not in ("pct", "said", "tag")]
     if refused:
@@ -969,8 +969,10 @@ def _luck_text(figure: Figure, value: float, filters: tuple[str, ...]) -> str:
             figure.path, f"is how often luck alone would do this, which `said` or `tag` spells, not {refused[0]}"
         )
     if "said" in filters:
-        return luck_said(value)
-    return LUCK_TAGS[luck_band(value)] if "tag" in filters else luck_share(value)
+        return luck_said(value, over=figure.luck_over)
+    if "tag" not in filters:
+        return luck_share(value)
+    return LEAD if figure.luck_lead else LUCK_TAGS[luck_band(value)]
 
 
 def format_figure(figure: Figure, filters: Sequence[str] = (), *, forms: PageForms) -> str:

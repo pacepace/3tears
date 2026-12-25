@@ -50,9 +50,10 @@ from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
+from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import comparison_change
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -149,25 +150,50 @@ _PROVENANCE_TABLES = frozenset({"criteria_set", "test_setup"})
 
 #: The mark of the line that explains luck, which a campaign's page or the written report it sits in says once.
 LUCK_ANCHOR = "how-to-read-luck"
+#: The mark of the line under it, on what "shown" promises.
+_SHOWN_ANCHOR = "what-shown-means"
 
 
 def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
-    """The one line that explains the luck figure and its bands, near the top of the page; nothing where no comparison
-    the page lays out holds one (one under the case floor states no change).
+    """The line that explains the luck figure and its bands, near the top of the page, then what "shown" promises where a
+    campaign is decided on what it lays out; nothing where no comparison there holds a figure (one under the case floor
+    states no change). A lead says what it is in its own row, so neither line speaks of one.
 
     :param bundles: The evidence the page reads.
-    :param section: Where the page's lead is, which the line follows.
-    :return: The line, or nothing.
+    :param section: Where the page's lead is, which the lines follow.
+    :return: The lines, or nothing.
     """
-    held = any(
-        PageForms.small_n(comparison) is None and comparison_change(bundle, comparison) is not None
+    held = [
+        change
         for bundle in bundles
         for family in bundle.multiple_comparisons.stated_families()
         for comparison in family.comparisons
-    )
+        if PageForms.small_n(comparison) is None and (change := comparison_change(bundle, comparison)) is not None
+    ]
     if not held:
         return []
-    return [DisclosureBlock(section=section, source="comparisons", text=HOW_TO_READ_LUCK, anchor=LUCK_ANCHOR)]
+    over = next((change.over for change in held if change.over is not None), None)
+    said = how_to_read_luck(over)
+    means = _shown_said(bundles) if over is not None else ""
+    return [
+        DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),
+        *([DisclosureBlock(section=section, source="comparisons", text=means, anchor=_SHOWN_ANCHOR)] if means else []),
+    ]
+
+
+def _shown_said(bundles: Sequence[AnalysisContextBundle]) -> str:
+    """What "shown" promises over a campaign's aspects (:func:`~threetears.evals.analysis.report.luck_words.shown_means`);
+    empty where an aspect does not count its cases."""
+    cases = [
+        board.depth.cases
+        for bundle in bundles
+        for board in bundle.scoreboard
+        if board.depth is not None and board.depth.cases
+    ]
+    if not cases:
+        return ""
+    promised = promise(bundles)
+    return shown_means(promised.at_most, fewest=min(cases), unknown=promised.unknown, apart=promised.apart)
 
 
 def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlock]:
@@ -796,7 +822,7 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     :param alone: Whether the fold is laid out without the campaign's own blocks.
     :return: The page without them.
     """
-    marks = {LUCK_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
+    marks = {LUCK_ANCHOR, _SHOWN_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
         {_SETUP_ANCHORS["judge"]} if alone else set()
     )
     kept = [

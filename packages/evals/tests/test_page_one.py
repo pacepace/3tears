@@ -34,7 +34,7 @@ from threetears.evals.analysis.report.doc_page.text import above_appendix_text, 
 from threetears.evals.analysis.report.doc_page.words import APPENDIX_TITLE, SURE_SAID
 from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_UNKNOWN
+from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, how_to_read_luck, shown_means
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import ReportDoc
 
@@ -134,7 +134,8 @@ def _check(apart: float) -> dict[str, Any]:
         (0.0004, -0.08, "under 0.1% of the time", "1017 clearly worse", "clear"),
         (0.05, -0.03, "5% of the time", "1017 likely worse", "likely"),
         (0.2, -0.02, "20% of the time", "no clear difference", "chance"),
-        (1.0, 0.0, "almost always", "no clear difference", "chance"),
+        # Over the campaign's sixteen comparisons a figure past half is a bound that stops at 1, so no share is said.
+        (1.0, 0.0, "often", "no clear difference", "chance"),
     ],
 )
 def test_a_row_says_its_luck_and_what_it_comes_to(luck: float, delta: float, said: str, so: str, strength: str) -> None:
@@ -184,14 +185,17 @@ def test_under_the_table_one_line_says_what_its_drawn_line_and_luck_are_then_the
             contrast["aa"] = _check(apart)
 
     once, scaled = _page(_comparing([_OTHER], ["passed"])), _page(_comparing([_OTHER], ["passed"]), twice)
-    line = f"The magenta line is where the true change likely lies; the upright line is no change. {HOW_TO_READ_LUCK}"
+    line = (
+        f"The magenta line is where the true change likely lies; the upright line is no change. {how_to_read_luck(16)}"
+    )
+    promised = shown_means(0.05, fewest=299)
 
-    assert once.compare is not None and once.compare.notes == [line]
+    assert once.compare is not None and once.compare.notes == [line, promised]
     assert once.compare.groups[0].head == "Passed every check, 299 cases tried 3 times each"
     assert scaled.compare is not None
-    assert scaled.compare.notes == [f"{line} {_CONTROL} run twice differed by 3.0 to 7.0 points."]
+    assert scaled.compare.notes == [f"{line} {_CONTROL} run twice differed by 3.0 to 7.0 points.", promised]
     drawn = doc_page_html(scaled)
-    assert drawn.count('<p class="how">') == 1 and "How to read" not in drawn
+    assert drawn.count('<p class="how">') == 2 and "How to read" not in drawn
 
 
 def test_every_figure_on_page_one_s_table_is_the_appendix_s_for_that_arm_aspect_and_measure() -> None:
@@ -606,7 +610,13 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
 
     page = _page(said)
     order = ["Keep September", "What to do", "How sure", "What switching costs", "What would change this"]
-    order += ["Passed every check", "of the time", HOW_TO_READ_LUCK, "Another arm was also tested"]
+    order += [
+        "Passed every check",
+        "of the time",
+        how_to_read_luck(16),
+        shown_means(0.05, fewest=299),
+        "Another arm was also tested",
+    ]
     # What is lost comes before what explains it, whatever order the document names them in: it is the headline's reason.
     order += [
         "What switching from September would change",
@@ -618,7 +628,9 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
     ]
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page).split("<body>")[1]))
     for form in (plain, doc_page_markdown(page).replace("**", ""), above_appendix_text(page)):
-        places = [form.index(part) for part in order]
+        # The strip says a figure too: the one here is the table's.
+        table = form.index("Passed every check")
+        places = [form.index(part, table if part == "of the time" else 0) for part in order]
         assert places == sorted(places)
         assert "Why it costs more::" not in form
 

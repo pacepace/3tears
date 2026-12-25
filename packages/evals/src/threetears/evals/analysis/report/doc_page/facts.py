@@ -964,6 +964,8 @@ def _set_rate_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
 
 #: The most differences one fact names; the rest are counted.
 _UNSAID_NAMED = 3
+#: What such differences are where a campaign is decided on others: worth citing, by the number, and as leads.
+_LEADS_SAID = " Each is a lead: the campaign is not decided on it, and its luck is its own."
 
 
 def _queries(doc: ReportDoc) -> list[ChartQuery]:
@@ -1041,10 +1043,16 @@ def _alike(contrasts: Sequence[Contrast]) -> list[list[Contrast]]:
 
 def _same_move(one: Contrast, other: Contrast) -> bool:
     """Whether two measures show one difference: on one aspect, exactly as far either way and exactly as unlikely by
-    luck, as a check and its complement are."""
-    if one.aspect != other.aspect or one.luck != other.luck or one.delta is None or other.delta is None:
+    luck, as a check and its complement are. A lead's luck is its own and a decided row's covers every row decided with
+    it, so between those two it is the cases they were read on that match, and how closely the arms moved together."""
+    if one.aspect != other.aspect or one.delta is None or other.delta is None:
         return False
-    return abs(abs(one.delta) - abs(other.delta)) <= 1e-9
+    if one.lead == other.lead:
+        alike = one.luck == other.luck
+    else:
+        apart = [0.0 if held.pairing_r is None else held.pairing_r for held in (one, other)]
+        alike = one.n_cases == other.n_cases and abs(apart[0] - apart[1]) <= 1e-9
+    return alike and abs(abs(one.delta) - abs(other.delta)) <= 1e-9
 
 
 def _way(report_input: ReportInput, contrast: Contrast) -> str:
@@ -1100,7 +1108,8 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
             (silent if at is None else left_out.setdefault(at, [])).append(contrast)
         if silent:
             head = " on what the document does not mention: "
-            parts = [_arm(arm), " differs clearly from ", *against, head, *_named(silent, report_input), "."]
+            named_as = _LEADS_SAID if any(one.lead for one in silent) else ""
+            parts = [_arm(arm), " differs clearly from ", *against, head, *_named(silent, report_input), f".{named_as}"]
             yield _fact("clear_difference_unsaid", "", parts, report_input)
         for at, contrasts in sorted(left_out.items()):
             head = " on what the document only lists as left out: "
@@ -1112,7 +1121,7 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
                 *against,
                 head,
                 *_named(contrasts, report_input),
-                f'. The reason given: "{reason}"',
+                f'.{_LEADS_SAID if any(one.lead for one in contrasts) else ""} The reason given: "{reason}"',
             ]
             yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)
 
@@ -1220,12 +1229,13 @@ def _untagged_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
         if not read and not path.endswith((".caption", ".title")):
             silent.append(path)
         stems = {id(one): contrast_key(report_input, one) for one in read}
-        # A clear difference is stated flatly: untagged, it claims no more than its luck supports.
+        # A clear difference is stated flatly: untagged, it claims no more than its luck supports. A lead is called
+        # nothing, however clear, so a field says it with its luck or its verdict.
         bare = [
             one
             for one in read
             if not {f"{stems[id(one)]}.luck", f"{stems[id(one)]}.verdict"} & set(keys)
-            and (one.luck is None or luck_band(one.luck) != "clear")
+            and (one.luck is None or one.lead or luck_band(one.luck) != "clear")
         ]
         if bare:
             more = len(bare) - _LUCKS_NAMED
@@ -1236,7 +1246,12 @@ def _untagged_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
         parts += ["What page one's rows come to, for the headline: "]
         parts += [*_joined([_luck_said(report_input, one) for one in rows]), ". "]
     if cited:
-        parts += ["Fields that cite a difference that is not clear, and not its luck: ", *_joined(cited), ". "]
+        named = (
+            "a difference that is not clear, or a lead"
+            if any(one.lead for one in held)
+            else "a difference that is not clear"
+        )
+        parts += [f"Fields that cite {named}, and not its luck: ", *_joined(cited), ". "]
     if silent and rows:
         parts += [
             f"Fields that cite no comparison, so the page shows no luck for what they say: {', '.join(silent)}",

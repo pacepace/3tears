@@ -16,11 +16,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from threetears.evals.analysis import Verdict, build_code_only_report
+from threetears.evals.analysis.analyst.snapshot import analyst_input
 from threetears.evals.analysis.bundle.assemble import assemble_aspects, assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, FamilyComparison
+from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings, campaign_readings
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.model import CampaignReport
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm
 from threetears.evals.kernel.declaration import (
     Aspect,
@@ -130,11 +134,12 @@ class Launch:
 
 @dataclass(frozen=True)
 class Moment:
-    """The campaign read: itself, each aspect's bundle, and its rows."""
+    """The campaign read: itself, each aspect's bundle, its rows, and its versions."""
 
     campaign: EvalCampaign
     bundles: Mapping[str, AnalysisContextBundle]
     readings: CampaignReadings
+    arms: Sequence[CampaignArm]
 
     def row(self, arm: str = "v2", aspect: str = "billing") -> AspectReading:
         """One version's row on one aspect."""
@@ -150,14 +155,27 @@ class Moment:
             and (one.name == name if name is not None else one.reading == "trial" or one.whole_pass)
         )
 
-    def page(self) -> str:
-        """The campaign's page, as a reader is served it."""
+    @property
+    def report(self) -> CampaignReport:
+        """The campaign's page, its tables cell by cell."""
         labels = self.readings.arm_labels()
         reports = {
             label: build_code_only_report(bundle, assembled_at=minutes(1000), arm_labels=labels)
             for label, bundle in self.bundles.items()
         }
-        return campaign_report_markdown(build_campaign_report(self.campaign, self.readings, reports))
+        return build_campaign_report(self.campaign, self.readings, reports)
+
+    def page(self) -> str:
+        """The campaign's page, as a reader is served it."""
+        return campaign_report_markdown(self.report)
+
+    @property
+    def written_from(self) -> ReportInput:
+        """What a written report on it is built from."""
+        whole = build_campaign_bundle(
+            self.campaign, list(self.bundles.values()), arms=self.arms, readings=self.readings
+        )
+        return analyst_input(whole)
 
     @property
     def verdicts(self) -> list[Verdict]:
@@ -372,4 +390,4 @@ def campaign_at(
         else assemble_aspects(campaign, storage=storage, profile=profile)
     )
     bundles = dict(zip(aspects, assembled, strict=True))
-    return Moment(campaign, bundles, campaign_readings(campaign, bundles, arms=read))
+    return Moment(campaign, bundles, campaign_readings(campaign, bundles, arms=read), read)
