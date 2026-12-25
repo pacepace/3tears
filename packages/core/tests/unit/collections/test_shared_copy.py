@@ -27,7 +27,7 @@ from prometheus_client import REGISTRY
 
 from packages.core.tests.copy_workers_support import as_the_pool
 from packages.core.tests.unit.collections import copy_hooks
-from packages.core.tests.unit.collections.loop_reads import VERSION_READERS, loop_reads
+from packages.core.tests.unit.collections.loop_reads import FILE_READERS, loop_reads
 from threetears.core import arrow_keys
 from threetears.core.collections.copy_key_work import epoch_plan_job, ipc_bytes, merged_answer, merged_job
 from threetears.core.collections.copy_parts import WHOLE_PART, Locator, PartRule, part_name, scope_of_part, tier_part
@@ -2508,10 +2508,10 @@ def test_the_copy_stamp_column_is_the_row_epoch_column() -> None:
     assert COPY_STAMP_COLUMN == EPOCH_COLUMN
 
 
-#: what reads or writes a copy's files, or runs a worker's file job, in this process: wider than the version readers
-#: every copy test is held to (``loop_reads.VERSION_READERS``), as this module also reads part files whole, publishes
-#: versions of its own and runs a merge job in the test's process
-_FILE_WORK = VERSION_READERS | {"open_file", "memory_map", "read_bytes", "publish", "write_delta_file", "as_the_pool"}
+#: what reads or writes a copy's files, or runs a worker's file job, in this process: wider than the file readers
+#: every copy test is held to (``loop_reads.FILE_READERS``), as this module also publishes versions of its own, writes
+#: a delta file and runs a merge job in the test's process
+_FILE_WORK = FILE_READERS | {"publish", "write_delta_file", "as_the_pool"}
 
 
 def test_no_async_function_here_does_file_work_on_its_loop() -> None:

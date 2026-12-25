@@ -193,7 +193,7 @@ async def test_a_damaged_part_or_one_of_other_rows_fails_the_load_in_the_apply_w
     part = write_full_part(tmp_path, _TABLE, "state:TX", _votes("TX", [1, 2, 3]), "inc:9", key=_KEY)
     with pytest.raises(ValueError, match="its manifest says"):
         await _loaded(tmp_path, (replace(part, rows=4),))
-    damaged = bytearray((tmp_path / part.whole_file).read_bytes())
+    damaged = bytearray(await asyncio.to_thread((tmp_path / part.whole_file).read_bytes))
     damaged[len(damaged) // 2] ^= 0xFF
     (tmp_path / part.whole_file).write_bytes(bytes(damaged))
     with pytest.raises(DeltaFileUnreadableError):

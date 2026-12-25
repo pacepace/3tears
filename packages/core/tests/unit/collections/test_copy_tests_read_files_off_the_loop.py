@@ -1,6 +1,7 @@
-"""No async test or helper of the copy's unit tests reads a version on its event loop: each read of a version's
-files (its mapping, its manifest, its parts) in an async function runs on a thread (``asyncio.to_thread``), directly
-or through a sync helper handed to one. Why: :mod:`loop_reads`."""
+"""No async test or helper of the collections unit tests reads a file on its event loop: each read of a version's
+files (its mapping, its manifest, its parts) and of any other file (a delta file, a delta list's block, a file set's
+file, a volume full) in an async function runs on a thread (``asyncio.to_thread``), directly or through a sync helper
+handed to one. Why: :mod:`loop_reads`."""
 
 from __future__ import annotations
 
@@ -11,7 +12,7 @@ from packages.core.tests.unit.collections.loop_reads import loop_reads, module_r
 
 
 def _imported(tree: ast.Module, support: dict[str, frozenset[str]]) -> frozenset[str]:
-    """the names ``tree`` imports from this directory's support modules that read a version."""
+    """the names ``tree`` imports from this directory's support modules that read a file."""
     found: set[str] = set()
     for node in ast.walk(tree):
         if isinstance(node, ast.ImportFrom) and node.module:
@@ -20,9 +21,10 @@ def _imported(tree: ast.Module, support: dict[str, frozenset[str]]) -> frozenset
     return frozenset(found)
 
 
-def test_no_copy_test_reads_a_version_on_its_loop() -> None:
-    """Flips if an async function of any module of this directory reads a version on its loop: a direct call of a
-    version reader, or of a sync helper over one (its own, or a support module's imported by name)."""
+def test_no_collections_test_reads_a_file_on_its_loop() -> None:
+    """Flips if an async function of any module of this directory reads a file on its loop: a direct call of a
+    file reader (``loop_reads.FILE_READERS``), or of a sync helper over one (its own, or a support module's imported by
+    name)."""
     trees = {
         path.stem: ast.parse(path.read_text(encoding="utf-8")) for path in sorted(Path(__file__).parent.glob("*.py"))
     }
@@ -54,9 +56,20 @@ def test_the_walker_finds_a_read_put_back_on_a_loop() -> None:
         "    return world.votes()\n"
         "async def through_support(world):\n"
         "    return record_entries(world, None)\n"
-        "async def on_a_thread(store, world):\n"
+        "def _live(root):\n"
+        "    return json.loads((root / 'live.json').read_text())\n"
+        "async def a_file_whole(root):\n"
+        "    return (root / 'd-1.arrow').read_bytes()\n"
+        "async def a_file_mapped(path):\n"
+        "    with pa.memory_map(str(path)) as source:\n"
+        "        return pa.ipc.open_file(source).read_all()\n"
+        "async def a_listing_through_a_helper(root):\n"
+        "    return _live(root)['live']\n"
+        "async def on_a_thread(store, world, root):\n"
         "    await asyncio.to_thread(_over_whole, store)\n"
         "    await asyncio.to_thread(world.votes)\n"
+        "    await asyncio.to_thread((root / 'd-1.arrow').read_bytes)\n"
+        "    await asyncio.to_thread(_live, root)\n"
         "    return await asyncio.to_thread(lambda: held_parts(store.root, 'v', 'results'))\n"
     )
     found = loop_reads(planted, imported=frozenset({"record_entries"}))
@@ -65,4 +78,7 @@ def test_the_walker_finds_a_read_put_back_on_a_loop() -> None:
         "through_helpers": ["_over_whole"],
         "through_a_method": ["votes"],
         "through_support": ["record_entries"],
+        "a_file_whole": ["read_bytes"],
+        "a_file_mapped": ["memory_map", "open_file"],
+        "a_listing_through_a_helper": ["_live"],
     }

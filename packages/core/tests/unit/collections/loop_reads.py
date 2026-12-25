@@ -1,10 +1,10 @@
 """Which async functions of a test module read files on their event loop: the walker behind
-``test_copy_tests_read_versions_off_the_loop`` and ``test_shared_copy``'s own check.
+``test_copy_tests_read_files_off_the_loop`` and ``test_shared_copy``'s own check.
 
-**Why** (2026-12-25): an async test that maps a copy's version, lists its parts or reads a part file in its own body
-holds the loop for as long as the pages take to fault in, and from a cold page cache that is past the loop-stall
-guard's 0.25 s whatever the part's row count (a 5,000-row read failed a test on a busy pool runner). The guard sees it
-only when the host is slow; this sees it every run."""
+**Why** (2026-12-25): an async test that maps a copy's version, lists its parts, or reads a part, a delta file, a
+file set's file or a volume full in its own body holds the loop for as long as the pages take to fault in, and from a
+cold page cache that is past the loop-stall guard's 0.25 s whatever the file's row count (a 5,000-row read failed a
+test on a busy pool runner). The guard sees it only when the host is slow; this sees it every run."""
 
 from __future__ import annotations
 
@@ -13,8 +13,14 @@ from collections.abc import Iterator
 
 #: what maps a copy's version, reads its manifest or reads its parts, in this process
 VERSION_READERS = frozenset(
-    {"read_version", "held_parts", "keyed_version_rows", "record_version_entries", "version_files"}
+    {"read_version", "held_parts", "keyed_version_rows", "record_version_entries", "version_files", "version_parts"}
 )
+
+#: what reads a file in this process: a version's, and any other a test reads (a delta file, a delta list's block, a
+#: file set's file or ``live.json``, a volume full), whole (``read_bytes``, ``read_text``) or mapped (``memory_map``,
+#: ``open_file``). An IPC file opened over bytes already read (``open_file(BufferReader(...))``) is named too: its
+#: decode is the test's own work, kept off the loop with the read
+FILE_READERS = VERSION_READERS | {"read_bytes", "read_text", "memory_map", "open_file"}
 
 
 def _own_nodes(function: ast.FunctionDef | ast.AsyncFunctionDef) -> Iterator[ast.AST]:
@@ -68,14 +74,14 @@ def _sync_readers(tree: ast.Module, readers: frozenset[str], imported: frozenset
     return functions, methods
 
 
-def module_readers(tree: ast.Module, readers: frozenset[str] = VERSION_READERS) -> frozenset[str]:
+def module_readers(tree: ast.Module, readers: frozenset[str] = FILE_READERS) -> frozenset[str]:
     """the sync functions of a support module that call a reader, so a test importing one by name is judged by it."""
     functions, _ = _sync_readers(tree, readers, frozenset())
     return frozenset(functions)
 
 
 def loop_reads(
-    tree: ast.Module, readers: frozenset[str] = VERSION_READERS, imported: frozenset[str] = frozenset()
+    tree: ast.Module, readers: frozenset[str] = FILE_READERS, imported: frozenset[str] = frozenset()
 ) -> dict[str, list[str]]:
     """each async function of ``tree`` whose own body calls a reader, and what it calls: a name in ``readers`` (by
     name or as an attribute), a sync function or method of ``tree`` that calls one at any depth, or one of

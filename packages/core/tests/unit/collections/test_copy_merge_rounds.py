@@ -418,10 +418,10 @@ class TestRunTimesByScope:
             await lane.drained()
             # the policy was asked about that state alone, a table each, and handed its 11 runs
             # (the round after it looks at the state again, its parts rewritten, and finds nothing due)
-            first = _asked(asked)[: len(TABLES)]
+            first = (await asyncio.to_thread(_asked, asked))[: len(TABLES)]
             assert sorted(first) == [(table, 11) for table in TABLES]
-            assert {table for table, _ in _asked(asked)} == set(TABLES)
-            assert len(_asked(asked)) == 2 * len(TABLES)
+            assert {table for table, _ in await asyncio.to_thread(_asked, asked)} == set(TABLES)
+            assert len(await asyncio.to_thread(_asked, asked)) == 2 * len(TABLES)
             # the runs' times read: that state's held-runs part, 11 rows, whatever the states held (6 or 50)
             assert rounds[0].run_rows == 11
             assert rounds[0].merged == len(TABLES)
@@ -448,12 +448,12 @@ class TestRunTimesByScope:
             asked.unlink(missing_ok=True)
             await lane.apply(_timed_run(6, names[:1]))
             await lane.drained()
-            assert len(_asked(asked)) == len(TABLES) * len(names)
+            assert len(await asyncio.to_thread(_asked, asked)) == len(TABLES) * len(names)
             asked.unlink()
             # the next change looks at its own state alone
             await lane.apply(_timed_run(7, names[:1]))
             await lane.drained()
-            assert sorted(_asked(asked)) == [(table, 7) for table in TABLES]
+            assert sorted(await asyncio.to_thread(_asked, asked)) == [(table, 7) for table in TABLES]
             assert rounds == []  # nothing came due: no round published
         finally:
             await lane.close()
