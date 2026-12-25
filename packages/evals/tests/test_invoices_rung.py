@@ -66,15 +66,15 @@ CASES = [json.loads(line) for line in (RUNG / "invoices.jsonl").read_text(encodi
 
 
 #: What to do, said above the result on the print, the aspect's page and the campaign's.
-_ADVICE = "Advice: switch to v2. At worst it is 1 point behind v1."
+_ADVICE = "Advice: switch to v2. At worst it is 2 points behind v1."
 
 #: The result's sentences on every surface: the decision, then the figures it rests on, as the contrasts table
 #: prints them.
 _LEAD = (
-    "Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The "
-    "interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); "
-    "proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was "
-    "met on 88 of 89 for v2."
+    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials was not read on it, enough to change "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or "
+    "41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
+    "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
 
 
@@ -183,14 +183,16 @@ async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_
     assert result.control == "high" and result.margin == 0.05
     printed = str(result).splitlines()
     assert printed[0] == (
-        "margin: Advice: keep high. low could be up to 15 points behind high, past the 5 points you allow."
+        "margin: Advice: keep high. low could be up to 15.1 points behind high, past the 5.0 points you allow."
     )
     (whole,) = result.contrasts("whole_invoice")
-    assert (whole["outcome"], whole["interval"]) == ("not_separated", "-15 to +12 pts at 90%")
+    assert (whole["outcome"], whole["interval"]) == ("not_separated", "-7.6 to +1.1 pts at 95%")
+    # The margin is a claim about the average gap, read by its own test, so the line says which figure is whose.
+    assert "The margin is read by its own test, which allows low to be as much as 15.1 points worse." in printed[1]
     page = campaign_report_markdown(result.page).splitlines()
     assert (
         "| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its "
-        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |"
+        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 15.5) |"
     ) in page
     # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
     assert any(
@@ -385,7 +387,7 @@ async def test_3e_the_grid_crosses_two_factors_and_reads_one_lever_against_anoth
     # Against what runs today the advice is the dearest cell; asked what high effort adds once v2 is in, it is to keep
     # v2 at low effort. The question's own reading is the only one decided, so a dearer cell fails no gate.
     assert str(result).splitlines()[0] == (
-        "grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind Prompt v1, effort low."
+        "grid: Advice: switch to Prompt v2, effort high. At worst it is 0.02 points ahead of Prompt v1, effort low."
     )
     assert not result.gate().failed and result.exit_code() == 0
     # The same runs read against another control, no run repeated: what high effort adds once v2 is in.
@@ -393,7 +395,7 @@ async def test_3e_the_grid_crosses_two_factors_and_reads_one_lever_against_anoth
     assert again.control == _CELLS[1] and again.run_ids == result.run_ids
     assert str(again).splitlines()[0] == (
         "grid, against Prompt v2, effort low: Advice: keep Prompt v2, effort low. Prompt v2, effort high is ahead, but "
-        "a switch needs evidence of 9 and this is weak (1.2)."
+        "a switch needs evidence of 9 and this is weak (0.79)."
     )
     # Read again, it asks what the grid asked, on the same readings in the same order.
     assert again.question == result.question and again.grader_readings == result.grader_readings

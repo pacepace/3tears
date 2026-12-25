@@ -292,15 +292,15 @@ all-`NONE` batch with several messages, so a model cannot learn that more messag
 
 ### How many cases
 
-**To compare two versions**, it depends on how big a difference matters to you. Say today's version passes 80% of cases.
-With this many cases, four comparisons in five reach an answer:
+**To compare two versions** on a yes/no check, it depends on how big a difference matters to you. Say today's version
+passes 80% of cases. With this many cases, each run once, four quick comparisons in five reach an answer:
 
 | The new version really passes | To be advised to switch | To prove it is better |
 |---|---|---|
 | 100% | 20 | 40 |
-| 95% | 30 to 45 | 50 to 95 |
-| 90% | 40 to 140 | 80 to 320 |
-| 85% | 90 to 930 | 160 to over 1,600 |
+| 95% | 30 to 70 | 50 to 135 |
+| 90% | 40 to 220 | 80 to 375 |
+| 85% | 85 to 1,300 | 155 to 2,300 |
 
 The low count is for a version that only fixes misses and breaks nothing; the high one is for two versions that fail on
 unrelated cases. So a small edit aimed at known misses is cheap to test, and a change of model is not. Test it on fresh

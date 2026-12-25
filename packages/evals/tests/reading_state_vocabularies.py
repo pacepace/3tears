@@ -166,6 +166,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "ops/report_writer/writer_promotion.py:PromotionDecision",
     ),
     _KIND: (
+        "ComparisonFamily.correction",
         "ComparisonFamily.decided_by",
         "ComparisonFamily.lean",
         "GuardrailCheck.interval_basis",
@@ -209,6 +210,7 @@ NOT_ABOUT_A_READING: dict[str, tuple[str, ...]] = {
         "Criterion.scope",
         "Criterion.statistic",
         "FamilyComparison.basis",
+        "FamilyComparison.interval_basis",
         "analysis/significance.py:SeparationTest",
         "analysis/significance.py:Unquoted",
         "FamilyComparison.margin_source",

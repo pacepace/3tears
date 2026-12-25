@@ -2855,6 +2855,155 @@ def bet_decided_at(
     return None
 
 
+#: How hard the direction bet stakes on a case, as the multiples of its gap :func:`direction_bet` averages over: the least
+#: pay where many cases each move a little, ``16`` where a few move a lot. Any fixed set is valid. On cases run once every
+#: gap is a whole case, and a stake too big for the difference loses more on the cases that fall the other way than it wins,
+#: so its evidence shrinks as cases are added: from 60%, ``1/4`` gains on a drop of 5.5 points or more, ``1`` only from 21.
+_DIRECTION_SIZES = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+
+#: The most two cases' gaps, or a sum of them, sit apart and still count as the same: a third off by a float's last digits
+#: is a third.
+_SAME_GAP = 1e-9
+
+#: The most evidence stored, as a log: a thousand agreeing cases would otherwise run past what a float holds.
+_MOST_LOG_EVIDENCE = 700.0
+
+#: How many times the direction bet's interval halves the bracket each of its ends is searched for in.
+_DIRECTION_HALVINGS = 40
+
+
+class DirectionBet(NamedTuple):
+    """What the bet on which way each case falls holds, over a yes/no reading's cases in the order they were added
+    (:func:`direction_bet`): one figure per side after every case, which the decision, the advice, the evidence shown and
+    the interval all read, so none of them can part.
+
+    **What it promises.** Versions that behave alike on each case are as likely to differ one way there as the other, whatever
+    the size of the difference, so neither side's evidence grows on average at any case. Each side starts at a half, so it
+    ever reaches ``c`` at most ``1 / 2c`` of the time and the two together at most ``1 / c`` (Ville's inequality), however
+    often it is read. It says nothing of versions that differ case by case and are alike on average: a claim about the mean
+    ("no worse than a margin") reads :func:`bounded_mean_p`, never this.
+
+    **What it does not.** Reading often is safe; it does not make every difference show. On cases run once a drop under about
+    5 points may never be decided however many are added (:data:`_DIRECTION_SIZES`). A planned campaign is the place for a
+    difference that small.
+
+    :ivar lows: Each case's gap, the arm's share less the control's, its unread trials counted against the arm.
+    :ivar highs: The same with them counted for it; ``lows`` where every trial was read.
+    :ivar up: The evidence that the arm is above the control, after each case.
+    :ivar down: The evidence that it is below.
+    """
+
+    lows: tuple[float, ...]
+    highs: tuple[float, ...]
+    up: tuple[float, ...]
+    down: tuple[float, ...]
+
+    @property
+    def evidence(self) -> tuple[float, float]:
+        """The evidence held now that the arm is above the control, and that it is below."""
+        return self.up[-1], self.down[-1]
+
+    @property
+    def p(self) -> float:
+        """One over the most either side's evidence ever reached, a two-sided p valid however often it is read."""
+        return min(1.0, 1.0 / max(*self.up, *self.down))
+
+    def decided_at(self, bar: float) -> tuple[int, bool, float] | None:
+        """When a side's evidence first reached ``bar``: after how many cases, whether it was the arm's being above, and
+        the evidence then. It stands once made, however the evidence moves after. None where neither ever did."""
+        for count, (up, down) in enumerate(zip(self.up, self.down), start=1):
+            if max(up, down) >= bar:
+                return count, up >= down, max(up, down)
+        return None
+
+    def advises(self, bar: float, *, upward: bool = True) -> bool:
+        """Whether to switch to the arm now: its evidence on its better side (``upward`` where higher is better) reached
+        ``bar`` after some case, and it is still ahead there."""
+        ahead = math.fsum(self.lows) > _SAME_GAP if upward else math.fsum(self.highs) < -_SAME_GAP
+        return ahead and max(self.up if upward else self.down) >= bar
+
+    def interval(self, bar: float) -> tuple[float, float] | None:
+        """How big the gap could be: every gap which, taken off each case, leaves both sides' evidence now under ``bar``.
+
+        It is the bet turned around, so it leaves zero out exactly where a side's evidence is at the bar, and it always
+        holds the gap observed. Its model is one shift, alike on every case up to noise as likely either way: read after
+        every case to 20 at a bar of 20, it ever leaves out a true shift of 15 points 1.9% of the time and a rate drop of
+        24 points 1.8%, and a change that sits in one case of ten 6.8% (20,000 campaigns each).
+
+        None where every case moved by the same amount. There is no spread to turn around then, and on cases run once an
+        interval read off none leaves the true gap out up to 30% of the time (12 cases, a true gap of 90 points).
+        """
+        if _all_one(self.lows) and _all_one(self.highs):
+            return None
+        return _least_kept(self.lows, bar), -_least_kept([-gap for gap in self.highs], bar)
+
+
+def direction_bet(
+    control: Sequence[float],
+    arm: Sequence[float],
+    *,
+    at_best: tuple[Sequence[float], Sequence[float]] | None = None,
+) -> DirectionBet:
+    """Bet on which way each case of a yes/no reading falls, staking more where its gap is bigger (:class:`DirectionBet`).
+
+    On a case whose gap is ``d`` the bet that the arm is above multiplies its capital by ``1 + tanh(size * d)`` and the
+    other side's by ``1 - tanh(size * d)``, for each of :data:`_DIRECTION_SIZES`; a side's evidence is the average over
+    them, times the half it starts with.
+
+    :param control: The control's share of trials passed on each case, in the order the cases were added. A trial nobody
+        could read counts against the arm: passed here, and failed on the arm's side.
+    :param arm: The arm's, aligned with it.
+    :param at_best: Both sides again with those trials counted for the arm; None where every trial was read. Each side's
+        evidence is then the one that holds whichever way they went.
+    :return: The bet, read after every case.
+    :raises ValueError: No case, or sides of different lengths.
+    """
+    lows, highs = (
+        tuple(float(b) - float(a) for a, b in zip(*sides, strict=True))
+        for sides in ((control, arm), at_best or (control, arm))
+    )
+    if not lows or len(lows) != len(highs):
+        raise ValueError(f"a bet reads the same cases both ways, at least one: {len(lows)} and {len(highs)}")
+    return DirectionBet(
+        lows, highs, tuple(_direction_evidence(lows)), tuple(_direction_evidence([-gap for gap in highs]))
+    )
+
+
+def _direction_evidence(gaps: Sequence[float]) -> list[float]:
+    """The evidence after each case that its gaps lie above zero."""
+    # log(1 + tanh x), written so that no gap, however far from the centre tried, rounds to a stake that loses everything.
+    log1p, exp, log2 = math.log1p, math.exp, math.log(2.0)
+    paths = [list(accumulate([log2 - log1p(exp(-2.0 * size * gap)) for gap in gaps])) for size in _DIRECTION_SIZES]
+    return [
+        math.fsum(exp(min(held, _MOST_LOG_EVIDENCE)) for held in each) / (2.0 * len(_DIRECTION_SIZES))
+        for each in zip(*paths, strict=True)
+    ]
+
+
+def _all_one(gaps: Sequence[float]) -> bool:
+    """Whether every case moved by the same amount, to a float's last digits."""
+    return max(gaps) - min(gaps) <= _SAME_GAP
+
+
+def _least_kept(gaps: Sequence[float], bar: float) -> float:
+    """The least gap which, taken off every case, leaves the evidence that they lie above it under ``bar``: that evidence
+    only falls as the gap taken off grows, and at their mean it is at most the half it started with."""
+
+    def kept(centre: float) -> bool:
+        return _direction_evidence([gap - centre for gap in gaps])[-1] < bar
+
+    refused, held = -1.0, math.fsum(gaps) / len(gaps)
+    if kept(refused):
+        return refused
+    if held > 0.0:
+        # Zero is asked first, so that the end lies off it exactly where the evidence now is at the bar.
+        refused, held = (refused, 0.0) if kept(0.0) else (0.0, held)
+    for _ in range(_DIRECTION_HALVINGS):
+        centre = (refused + held) / 2.0
+        refused, held = (refused, centre) if kept(centre) else (centre, held)
+    return held
+
+
 def _check_planned(planned_n: int | None, *, paired: bool, given: int) -> None:
     """Refuse a ``planned_n`` no bet can be read under: on an unpaired reading, whose cut between the two means moves
     with each case read, or below the cases already given.
@@ -4279,6 +4428,7 @@ __all__ = [
     "UNPAIRED_TEST_NAME",
     "ChangeLabel",
     "ChangeVerdict",
+    "DirectionBet",
     "KappaMoments",
     "LevelDifference",
     "SignificanceResult",
@@ -4297,6 +4447,7 @@ __all__ = [
     "composite_significance",
     "contrast_cases",
     "contrast_samples",
+    "direction_bet",
     "ReadingCounts",
     "unread_samples",
     "difference_interval",

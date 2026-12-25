@@ -146,8 +146,8 @@ def test_seeded_noise_only_runs_separate_with_apps_as_cases_less_often_than_with
 
     Fifteen seeded runs whose arms differ only by noise (12 apps, 10 trials each, an arm-by-app draw of sd 0.4 that a
     binomial over trials has no term for). Read with the app as the case, none separates; read with each trial as its
-    own case, the arm-by-app draw counted ten times over, three do. The counts are the ones this code gave on this seed
-    under the package's reading of 2026-11-18; a replay that pooled trials reads the second count in the first place.
+    own case, the arm-by-app draw counted ten times over, five do. The counts are the ones this code gave on this seed
+    under the package's reading of 2026-12-24; a replay that pooled trials reads the second count in the first place.
     """
 
     def separated(rows: list[dict[str, Any]]) -> bool:
@@ -160,7 +160,7 @@ def test_seeded_noise_only_runs_separate_with_apps_as_cases_less_often_than_with
         rows = simulated_rows(rng, apps=12, k=10, effect=0.0, spread=0.4)
         as_cases += separated(rows)
         pooled += separated([{**row, "app": f"{row['app']}#{row['repeat']}"} for row in rows])
-    assert (as_cases, pooled) == (0, 3)
+    assert (as_cases, pooled) == (0, 5)
 
 
 def _plan(**changed: Any) -> Plan:
@@ -404,7 +404,7 @@ def test_the_primary_opens_on_the_package_s_advice_and_a_secondary_on_its_proof_
     rows = _rows(
         {
             "docs@control": {app: (1, 3) for app in "abcdefgh"},
-            "docs@candidate": {**{app: (3, 3) for app in "abcdef"}, "g": (1, 3), "h": (2, 3)},
+            "docs@candidate": {**{app: (3, 3) for app in "abcde"}, "f": (1, 3), "g": (1, 3), "h": (2, 3)},
         }
     )
 
@@ -412,9 +412,9 @@ def test_the_primary_opens_on_the_package_s_advice_and_a_secondary_on_its_proof_
 
     (primary,) = [line for line in said if line.startswith(f"  {PRIMARY} (primary): ")]
     assert primary.startswith(
-        f"  {PRIMARY} (primary): onramp: Advice: switch to docs@candidate. At worst it is 8 points behind docs@control. "
+        f"  {PRIMARY} (primary): onramp: Advice: switch to docs@candidate. At worst it is 1 point behind docs@control. "
         "Measures the app score: docs@candidate ahead of docs@control, proof pending. Over 8 paired cases"
     ), primary
-    assert "; proving it needs evidence of 22." in primary
+    assert "; proving it needs evidence of 20." in primary
     secondaries = [line for line in said if "(secondary, a lead only): " in line]
     assert secondaries and not any("Advice" in line for line in secondaries), secondaries

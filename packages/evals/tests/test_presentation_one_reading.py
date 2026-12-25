@@ -134,14 +134,14 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 #: Rung 3's result as every surface says it: the decision, what the interval allows, what the whole-invoice check was
 #: met on for each arm.
 _RUNG_3_LEAD = (
-    "Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The "
-    "interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); "
-    "proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was "
-    "met on 88 of 89 for v2."
+    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials was not read on it, enough to change "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or "
+    "41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
+    "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
 
 #: What to do on rung 3's result, said above it on the print, the aspect's page and the campaign's.
-_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 1 point behind v1."
+_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 2 points behind v1."
 
 #: What rung 3's undecided guardrail means for the decision, as its verdict line says it.
 _RUNG_3_GUARDRAIL = "v2 may do worse than v1 on the No invented total score guardrail."
@@ -193,7 +193,11 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
         assert found is not None, name
         line = found.group(1)
         bold = [re.sub(r"<[^>]+>", "", said) for said in re.findall(r"<strong>(.*?)</strong>", line, re.S)]
-        assert bold == ["Whole invoice score: v2 ahead of v1, proof pending"], (name, line)
+        # The decision and what holds it back: one reply that was no JSON was read on neither side.
+        assert bold == [
+            "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm&#x27;s 90 trials was not read on it, "
+            "enough to change this)"
+        ], (name, line)
         regular = re.sub(r"<strong>.*?</strong>", "", line, flags=re.S)
         assert "73 of 90 trials" in regular and "interval allows v2" in regular, (name, line)
         links = re.findall(r"<a\b[^>]*>(.*?)</a>", line)
@@ -209,7 +213,7 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
     # that was no JSON was not read on it, so each arm's count names its own trials.
     met = f"Whole invoice score {reading_verb('Whole invoice score')} on"
     assert f"{met} 73 of 90 trials for v1. {met} 88 of 89 for v2." in lead
-    assert "as much as 1 point worse or 38 better" in lead
+    assert "as much as 2 points worse or 41 better" in lead
     # No level the first screen leaves unexplained, no subject but an arm, no count of cases to settle without a margin.
     assert "%" not in lead and " It " not in lead and "settle" not in lead
     (contrasts,) = [
@@ -223,7 +227,7 @@ def test_page_b_s_lead_says_what_the_interval_allows_each_arm_the_subject(rungs:
         for row in block.rows
         if row["reading"].text == "Whole invoice score"
     ]
-    assert stats["interval"].text == "-1 to +38 pts"
+    assert stats["interval"].text == "-2 to +41 pts"
     assert row["cases"].text == "30 paired; 1 of the arm's 90 trials not read"
     assert lint_prose(lead) == []
     # The lead links the graded evidence's one definition at its first use, in the header, before any table says it.
@@ -372,10 +376,12 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     (column,) = [column for column in contrasts.columns if column.key == "verdict"]
     assert column.term == "verdict"
     cells = {row["reading"].text: row["verdict"].text.split(";")[0] for row in contrasts.rows}
-    # The question's own reading, which its bet can still decide, says its proof is pending; every other reading is
-    # secondary and undecided.
+    # The question's own reading, which its bet can still decide, says its proof is pending, and the one trial that
+    # keeps it so; every other reading is secondary and undecided.
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
-    assert cells.pop("Whole invoice score").endswith("proof pending"), cells
+    assert cells.pop("Whole invoice score") == (
+        "v2 ahead of v1, proof pending (1 of the arm's 90 trials was not read on it, enough to change this)"
+    ), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
     # The page says its changes by their luck, so that is the word it defines.
     assert LUCK_TERM in report.terms

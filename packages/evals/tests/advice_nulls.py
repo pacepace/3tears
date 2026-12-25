@@ -1,11 +1,13 @@
-"""Comparisons whose candidate is not better, read by the advice (:func:`~threetears.evals.analysis.stats.advice_path`)
-after every case: what the statistics certification counts its advice claims on (``stats_certificate.py``).
+"""Comparisons whose candidate is not better, read by the advice after every case: what the statistics certification counts
+its advice claims on (``stats_certificate.py``).
 
 The advice keeps one promise: if the candidate is not really better, it says switch at most one time in three (the
 ``easy`` bar of :data:`~threetears.evals.analysis.stats.ADVICE_BARS`), or one time in ten (``hard``), however often
-anyone looks. It is read here on the package's own function over paired per-case values, the very path a comparison's
-family reads it on (``comparisons._advice_of``), in the order the cases arrive, at every count from two to
-:data:`HORIZON`. The worst case for the promise is a candidate exactly as good as the control, and that is every
+anyone looks. It is read here on the package's own bets over paired per-case values, each family of data by the one a
+comparison's family reads it on (``comparisons._advice_of``): a yes/no reading by the bet on which way each case falls
+(:func:`~threetears.evals.analysis.stats.direction_bet`), a score, and any question with a margin, by the mixture bet
+(:func:`~threetears.evals.analysis.stats.advice_path`). It is read in the order the cases arrive, at every count from two
+to :data:`HORIZON`. The worst case for the promise is a candidate exactly as good as the control, and that is every
 comparison here, on four families of data:
 
 - **pass/fail**: one trial a case; both arms pass at one share drawn from 0.2 to 0.7 per case;
@@ -13,8 +15,8 @@ comparison here, on four families of data:
   0.6, each arm's share on the app moved by a normal draw of sd 0.1 and held to 0 to 1, three trials an arm;
 - **full swing**: every case a full win or a full loss for the candidate, each half the time: the most spread a
   difference on the range can have;
-- **skewed**: the candidate gains a third of the range on three cases in four and loses all of it on the fourth, a
-  mean of zero that is not symmetric, where a symmetric test reads a gain.
+- **skewed**: a score. The candidate gains a third of the range on three cases in four and loses all of it on the
+  fourth, a mean of zero that is not symmetric, where a symmetric test reads a gain.
 
 Each comparison is seeded by its family and index alone (``advice-<family>-<index>``), so a count is reproducible.
 """
@@ -29,12 +31,9 @@ from typing import Literal
 from threetears.evals.analysis.bundle.comparisons import question_margin
 from threetears.evals.analysis.stats import (
     ADVICE_BARS,
-    DECLARED_DIRECTION_SHARE,
     SIGNIFICANCE_ALPHA,
     advice_path,
-    bet_decided_at,
-    bounded_separation_p,
-    holm_adjust,
+    direction_bet,
 )
 
 #: The families of not-better candidates (the module docstring).
@@ -72,6 +71,17 @@ def comparison(family: Family, index: int) -> tuple[list[Fraction], list[Fractio
     return [a for a, _ in pairs], [b for _, b in pairs]
 
 
+def _switches(control: Sequence[Fraction], candidate: Sequence[Fraction], bar: float) -> list[bool]:
+    """Whether the advice says switch on a yes/no reading after each case: the candidate is ahead, and its evidence reached
+    ``bar`` after some case so far."""
+    bet = direction_bet(list(map(float, control)), list(map(float, candidate)))
+    said, reached, ahead = [], False, Fraction(0)
+    for before, after, held in zip(control, candidate, bet.up, strict=True):
+        reached, ahead = reached or held >= bar, ahead + after - before
+        said.append(reached and ahead > 0)
+    return said
+
+
 def advised(family: Family, index: int) -> dict[str, bool]:
     """What the advice said on one comparison at each bar: ``ever<bar>`` whether it said switch at any count from two to
     :data:`HORIZON` (a reader who looks after every case, and acts the first time it says switch), and
@@ -79,7 +89,11 @@ def advised(family: Family, index: int) -> dict[str, bool]:
     control, candidate = comparison(family, index)
     said: dict[str, bool] = {}
     for bar in ADVICE_BARS.values():
-        path = advice_path(control, candidate, value_range=(0.0, 1.0), bar=bar)
+        path = (
+            advice_path(control, candidate, value_range=(0.0, 1.0), bar=bar)
+            if family == "skewed"
+            else _switches(control, candidate, bar)
+        )
         assert path is not None
         tag = f"{bar:g}"
         said[f"ever{tag}"] = any(path)
@@ -185,9 +199,8 @@ def _cases_of_arms(family: ArmsFamily, draw: random.Random, arms: int) -> list[F
 def decided_arms_advised(family: ArmsFamily, index: int, arms: int) -> dict[str, bool]:
     """Whether any of ``arms`` arms, none better than the control, was advised switch at any count from two to
     :data:`HORIZON`, where a standing decision leads the advice as a family reads it: an arm the proof decided better is
-    advised switch whatever its evidence. The proof is the question's, each arm's bet staked
-    :data:`~threetears.evals.analysis.stats.DECLARED_DIRECTION_SHARE` toward better and Holm across the arms at α, a
-    decision standing once made (so one by the last count is one the advice followed from where it was made, and the
+    advised switch whatever its evidence. The proof is the question's, each arm decided once a side's evidence reaches 20
+    for each arm, a decision standing once made (so one by the last count is one the advice followed from where it was made, and the
     count is of every arm decided better at the last count, or advised switch by its evidence at any count). Seeded
     ``advice-decided-<arms>-<family>-<index>``; ``ever<bar>`` at each bar times the arms."""
     draw = random.Random(f"advice-decided-{arms}-{family}-{index}")
@@ -201,8 +214,8 @@ MIXED_BETTER = 0.25
 
 def mixed_arms_advised(index: int) -> dict[str, bool]:
     """:func:`decided_arms_advised` with one arm truly better: :data:`ARMS` pass/fail arms, the first passing
-    :data:`MIXED_BETTER` more often than the control and the rest exactly as often. Holm steps down, so a decision on the
-    better arm lowers the level the others are held to; the count (``ever<bar>``) is of the null arms alone, and
+    :data:`MIXED_BETTER` more often than the control and the rest exactly as often. A decision on the better arm lowers
+    the bar of none of the others; the count (``ever<bar>``) is of the null arms alone, and
     ``better`` counts the better arm decided. Seeded ``advice-mixed-<index>``."""
     draw = random.Random(f"advice-mixed-{index}")
     cases = []
@@ -219,28 +232,14 @@ def _decided_advised(control: list[Fraction], each: list[list[Fraction]], *, nul
     """The family read of :func:`decided_arms_advised` over ``each`` arm against ``control``: ``ever<bar>`` counts the
     arms from ``nulls_from`` on, ``decided`` any of those decided better, ``better`` any arm before them decided."""
     arms = len(each)
-    raws = []
-    for values in each:
-        p = bounded_separation_p(
-            control, values, paired=True, value_range=(0.0, 1.0), mixture=True, toward=DECLARED_DIRECTION_SHARE
-        )
-        raws.append(1.0 if p is None else p)
-    adjusted = holm_adjust(raws, max_true=arms)
-    improved = []
-    for raw, adjusted_p, values in zip(raws, adjusted, each, strict=True):
-        if adjusted_p >= SIGNIFICANCE_ALPHA:
-            improved.append(False)
-            continue
-        level = SIGNIFICANCE_ALPHA * raw / adjusted_p if adjusted_p > 0 else SIGNIFICANCE_ALPHA
-        held = bet_decided_at(
-            control, values, value_range=(0.0, 1.0), toward=DECLARED_DIRECTION_SHARE, alpha=min(1.0, level)
-        )
-        improved.append(held is not None and held[1])
+    bets = [direction_bet(list(map(float, control)), list(map(float, values))) for values in each]
+    decided_at = [bet.decided_at(arms / SIGNIFICANCE_ALPHA) for bet in bets]
+    improved = [point is not None and point[1] for point in decided_at]
     said: dict[str, bool] = {}
     for bar in ADVICE_BARS.values():
-        paths = [advice_path(control, values, value_range=(0.0, 1.0), bar=bar * arms) for values in each]
+        paths = [_switches(control, values, bar * arms) for values in each]
         said[f"ever{bar:g}"] = any(
-            decided or any(path or ()) for decided, path in list(zip(improved, paths, strict=True))[nulls_from:]
+            decided or any(path) for decided, path in list(zip(improved, paths, strict=True))[nulls_from:]
         )
     said["decided"] = any(improved[nulls_from:])
     if nulls_from:
@@ -256,11 +255,8 @@ def arms_advised(family: ArmsFamily, index: int) -> dict[str, bool]:
     control = [case[0] for case in cases]
     said: dict[str, bool] = {}
     for bar in ADVICE_BARS.values():
-        paths = [
-            advice_path(control, [case[arm] for case in cases], value_range=(0.0, 1.0), bar=bar * ARMS)
-            for arm in range(1, ARMS + 1)
-        ]
-        said[f"ever{bar:g}"] = any(any(path or ()) for path in paths)
+        paths = [_switches(control, [case[arm] for case in cases], bar * ARMS) for arm in range(1, ARMS + 1)]
+        said[f"ever{bar:g}"] = any(any(path) for path in paths)
     return said
 
 

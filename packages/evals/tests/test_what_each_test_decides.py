@@ -170,6 +170,7 @@ def test_no_claim_about_how_big_a_gap_is_reaches_luck_through_any_import() -> No
 #: The functions that name luck or the rule, in each module that holds both and reads a claim about size beside them.
 _TOUCH_EITHER = {
     "bundle/comparisons.py": {
+        "_by_direction",
         "_called",
         "_in_every_reading",
         "_read_alone",

@@ -142,12 +142,12 @@ stricter one, so the words stay true there. A campaign that decides on a report 
 A quick comparison is read again after every few cases, so it cannot pay per read. It keeps a running score. A drop of 24 points at 20 cases is decided about 0% of the time today when the question
 leans "better", and 10 to 15% with no lean.
 
-- **The new bet.** On each case, bet on which way it falls, staking more where the gap is bigger: `tanh(size x |gap|)` for sizes 1, 2, 4, 8 and 16, both ways, mixed evenly. It is fair whenever the two versions behave
-  alike on each case, so it may be read after every case. Simulated over 8 to 100 cases: false 2.8 to 3.6% for one candidate, 2.4 to 3.6% for two or three with the bar times the
-  candidates. It decides that 24-point drop 73 to 99.5% of the time.
+- **The new bet.** On each case, bet on which way it falls, staking more where the gap is bigger: `tanh(size x |gap|)` for sizes 1/4, 1/2, 1, 2, 4, 8 and 16, both ways, mixed evenly. It is fair whenever the two versions
+  behave alike on each case, so it may be read after every case. Read after every case to 100, it decides falsely in 1.7 to 3.7% of campaigns, for one candidate and for three with the bar times the candidates. It decides
+  that 24-point drop 73% of the time from 60%, and 89% from 90%, on 20 cases of six runs.
 - **One evidence figure** serves the advice (3), the word "strong" (10) and the decision (20). With several candidates the advice and the decision need that many times more.
 - **No lean on these rows.** `[DECISION: mix both ways evenly whatever the question asks | leaning "better" catches the 24-point drop from 60% 48% of the time, evenly 73%; the lean is also why strong evidence can sit beside a weak p; a gain gives up about as much | user can veto]`
-- **Its interval** is the bet turned around for each possible gap. Nobody has built or measured it, so this chunk does both before it ships.
+- **Its interval** is the bet turned around for each possible gap, built and measured in Chunk 06 (figures under "What building Chunks 05 and 06 settled").
 - **The exit code.** `strong-evidence-worse` is no longer raised on a row the new bet reads: the verdict now catches what it was added for. A scored primary stays on today's
   bet, where the token still does real work, so it stays there with its bar times the candidates. Without that, identical versions read after every case fail 6.6, 11.7 and 15.9% of builds for one, two and three candidates.
 - **If it fails its counts,** quick comparisons stay on today's bet with the corrected token, and the guide says they are blinder than a campaign. The other chunks do not wait on this one.
@@ -254,8 +254,11 @@ campaigns row for row. The three reads of a campaign as it grows go through the 
 | Five declared aspects read as each finishes, nothing differing | any call at any read in at most 5%, and none lost later | 5.0% at most |
 | One launch read after each case from the sixth, nothing differing | a call in at most 5%, and none before it has finished | |
 | Nine aspects nobody declared, no plan, read as each arrives, nothing differing | any call at any read in at most 5% | |
-| Quick: identical versions read after every case, one and three candidates | ever decided in at most 5% | 2.4 to 3.6% |
-| Quick: 24-point drop from 60% at 20 cases | at least 65% | 73% |
+| Quick: identical versions read after every case, one and three candidates, cases run 6, 3 and 1 times | ever decided in at most 5% | 1.7 to 3.7% |
+| Quick: 24-point drop from 60% at 20 cases, one candidate, 6 runs a case | at least 65% | 73% |
+| The same, 3 runs a case | at least 34% | 39% |
+| The same, 1 run a case | at least 14% | 18% |
+| The same at 100 cases, 1 run a case | at least 65% | 72% |
 
 ### What `certify_stats.py` counts when it is run
 
@@ -489,6 +492,103 @@ two of rung 5's cases were moved again. One of rung 5's has recordings, so 2 tur
 | `test_held_out_cases.py`, `fixtures/shape_move`, `test_host_surfaces_listing.py` and the other pins | ids and digests of the files moved above |
 
 `test_a_call_stands.py` is new. Its reads were written first and failed on the reviewed build for the reasons the reviews gave.
+
+## What building Chunks 05 and 06 settled
+
+### The quick bet
+
+`[DECISION: seven sizes, 1/4 to 16 | the plan's five stall on cases run once: a 24-point drop is found in 76% at 200 cases against 98%, a 15-point drop in 23% against 56% | cost at 20 cases of 6 runs: 77.2% to 73.4% for one candidate, 61.6% to 56.5% for three | user can veto]`
+
+It is the coordinating session's decision, not an owner ruling. Every figure below is a share of simulated campaigns read after every case, at a bar of 20 times the candidates. A square bracket is a 95% range.
+
+**What the two small sizes buy, on cases run once** (one candidate, the control at 60%):
+
+| | Five sizes, 1 to 16 | Seven, 1/4 to 16 |
+|---|---|---|
+| 24-point drop found by 200 cases | 76.0% | 97.9% |
+| 15-point drop | 23.0% | 56.0% |
+| 10-point drop | 10.3% | 24.2% |
+| Width of the interval at 200 cases | 46 points | 31 points |
+
+**What they cost, on 20 cases of 6 runs** (a 24-point drop found):
+
+| | Five sizes | Seven |
+|---|---|---|
+| One candidate, from 60% | 77.2% | 73.4% |
+| One candidate, from 90% | 91.8% | 89.7% |
+| Three candidates, from 60% | 61.6% | 56.5% |
+| Three candidates, from 90% | 82.2% | 78.4% |
+
+**It held.** The seven-size bet, counted on its own before any product code:
+
+| Check | Bound | Counted |
+|---|---|---|
+| Identical versions, 5%, 50% and 95%, one and three candidates, to 100 cases (20,000 a cell) | 5% | 6 runs 1.7 to 2.7%, 3 runs 1.7 to 2.7%, 1 run 2.1 to 3.7%; the highest 3.67% [3.41, 3.93] |
+| The same from 50%, one candidate, read on to 1,000 cases (6,000) | 5% | 3 runs 3.6%, 1 run 4.45% [3.96, 5.00] |
+| 24-point drop from 60%, 20 cases of 6 (20,000) | at least 65% | 73.3% [72.6, 73.9] |
+| A decision whose interval, at that moment, reaches zero | none | 0 of 58,238 |
+| The true gap left out of the 95% interval by 20 cases, one shift alike on every case | 5% | 1.9% at 15 points; 1.8% for a 24-point drop in the rate |
+
+- **Three candidates** find the 24-point drop from 60% in 56.4% [55.7, 57.0]. It is recorded and held to no floor.
+- **The floors at 3 runs and 1** in the table of new tests were set from this count, about three standard errors of the test's own size under it. They were not set before it.
+
+**Today's bet, with no lean, is ahead of it in places.** One last count settled which bet to ship, its rule written before it ran. A is the seven sizes, B is today's bet with no lean, C is the plain average of their evidence. Found by 20, 40, 60 and
+100 cases, one candidate, 4,000 campaigns a cell on common draws, in %:
+
+| Runs a case, control, drop | A | B | C |
+|---|---|---|---|
+| 3, 60%, 10 | 6.0 12.0 19.1 35.5 | 0.5 10.3 25.4 49.6 | 3.8 11.3 22.4 43.6 |
+| 3, 60%, 15 | 12.7 30.2 49.7 80.2 | 1.7 31.2 61.3 89.1 | 8.8 30.8 56.3 86.0 |
+| 3, 60%, 24 | 39.4 78.2 94.7 99.9 | 17.1 82.0 97.5 100 | 33.6 80.5 96.6 100 |
+| 3, 90%, 10 | 12.6 25.5 40.8 67.9 | 0.1 10.0 35.1 75.6 | 7.9 21.1 39.6 72.2 |
+| 3, 90%, 15 | 25.5 55.2 77.8 96.5 | 1.1 39.5 77.7 98.2 | 19.6 50.8 78.2 97.5 |
+| 3, 90%, 24 | 56.8 92.9 99.3 100 | 14.4 91.6 99.8 100 | 49.1 92.7 99.6 100 |
+| 1, 60%, 10 | 5.6 7.1 8.2 11.8 | 3.9 7.8 10.5 15.4 | 3.3 5.9 8.6 13.1 |
+| 1, 60%, 15 | 8.0 11.5 15.8 27.2 | 6.2 14.3 20.6 33.5 | 5.3 11.2 18.1 30.0 |
+| 1, 60%, 24 | 16.7 29.5 43.9 72.8 | 15.1 37.8 52.9 78.7 | 13.1 31.9 50.1 76.0 |
+| 1, 90%, 10 | 4.9 11.0 14.1 22.1 | 1.7 9.8 17.0 28.2 | 1.7 8.1 13.2 24.8 |
+| 1, 90%, 15 | 10.4 20.2 28.0 46.5 | 5.2 21.6 34.5 55.0 | 5.1 18.4 30.0 52.3 |
+| 1, 90%, 24 | 26.2 43.7 63.4 88.9 | 19.3 52.1 73.1 92.6 | 18.5 45.5 68.3 91.4 |
+| 6, 60%, 10 | 12.0 26.8 44.8 73.1 | 0.0 10.0 38.6 81.4 | 8.2 22.4 43.0 78.1 |
+| 6, 60%, 15 | 28.1 63.8 86.6 99.2 | 0.6 44.1 85.7 99.7 | 20.9 59.0 86.4 99.6 |
+| 6, 60%, 24 | 72.8 98.7 100 100 | 14.9 96.7 100 100 | 64.8 98.4 100 100 |
+| 6, 90%, 10 | 25.2 55.0 76.8 96.3 | 0.0 7.6 47.3 94.7 | 17.9 47.1 72.3 95.9 |
+| 6, 90%, 15 | 52.4 88.8 98.2 100 | 0.1 51.5 94.9 100 | 42.4 84.9 97.6 100 |
+| 6, 90%, 24 | 89.5 100 100 100 | 12.6 99.2 100 100 | 85.0 99.9 100 100 |
+
+- **The rule:** ship C if it leads A by 5 points or more somewhere at 3 runs, never trails A by more than 5 points anywhere, and its own counts hold. Otherwise keep A, and change the bet no more.
+- **A stays.** C leads it by up to 8.1 points at 3 runs, and trails it by more than 5 in 10 cells, by 10.0 at worst (6 runs, 90%, a 15-point drop, 20 cases). C also finds the drop with a floor in 64.8%, under the 65%. Its false decisions held, 3.02% [2.70, 3.37] at most.
+  Its interval was not counted, since the rule had failed.
+- **Where B is ahead of A by 5 points or more,** 14 cells in all. At 3 runs, on a moderate drop read late: by up to 14.1 points (60%, a 10-point drop, 100 cases) and 11.6 (60%, a 15-point drop, 60 cases). At 1 run, from 40 cases on: up to 9.7 (90%, a
+  24-point drop, 60 cases). At 6 runs, a 10-point drop from 60% at 100 cases: 8.3.
+- **A small difference on cases run once takes many cases:** about a thousand at 5 points, about three thousand at 3. No surface may say that adding cases will show any difference.
+
+**The interval**
+
+- **None is drawn where every case moved by the same amount.** There is no spread to turn around, and one read off none leaves the true gap out too often. On cases run once, at 95% and one read of 6,000 campaigns: a true gap of 80 points is left out in
+  16% at 8 cases, and one of 90 points in 20% at 8 cases or 30% at 12. Where the cases differ the most is 2.3%. The line says why there is none (`no_interval_said` in `analysis/style.py`), and keeps the estimate, the evidence and the decision.
+- **It assumes one shift, alike on every case.** A change that sits whole in one case of ten is left out of the 95% interval at some read in 6.8% [6.5, 7.2] by 20 cases and 9.6% [9.2, 10.0] by 100.
+- **A decision stands** when later cases carry the interval back over zero. The line then gives both: where it was decided, and where it stands now.
+- A quick question's interval is at 95% for one candidate, and at 1 - 5%/candidates for several.
+
+**What reads it, and what does not**
+
+- Every yes/no reading of a quick question over the same cases. `FamilyComparison.basis` reads `direction`. With several candidates each needs the bar times the candidates, so the family's `correction` reads `bonferroni`.
+- A score, and an arm with too different numbers of trials on some cases, are read by today's bet at their own level, and the page says so.
+- "No worse than the margin" is read by today's bet, at the level it had. The line names that test and the most it allows, since its figure is not the interval's.
+- **A trial nobody read counts against both sides** after every case, so a lead that turns on it waits.
+- **A question asked after the results** is read as any other, since the bet leans no way, and the page says it was asked late.
+- `[DECISION: the evidence word on a direction row is scaled by the candidates (3 and 10 times as many) | unscaled, a switch among five could read "needs evidence of 15 and this is strong (13)" | user can veto]`
+
+**Open**
+
+- The rule under "The rule" says lost trials hold back every yes/no row that decides. A quick yes/no row does not wait on a **lost** trial today, before this chunk or after it. `[OPEN: hold it back too | leave a quick row as it is and say so]`
+
+**Tests changed, each citing the ruling:** `test_small_n_read.py`, `test_advice.py`, `test_rereadable_bet.py`, `test_quick_margins.py`, `test_onramp_reading.py`, `test_invoices_rung.py`, `test_presentation_one_reading.py`,
+`test_typed_verdicts.py`, `test_what_each_test_decides.py`, `test_stats_guards.py`, `null_newcomers.py`, `advice_nulls.py`, `reading_state_vocabularies.py`, and `test_case_count_table.py` with its guide's table, `building-an-inventory.md`.
+The table is drawn on the bet a yes/no question is read by. For two versions that fail on unrelated cases, run once, it asks for more cases than before (a true 90% against 80%: 375 to prove for 320), which is B's lead above.
+`test_direction_bet.py` and `test_quick_yes_no_reads.py` are new.
+`test_quick_results.py::test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin[undecided]` fails until Chunk 04 is merged: the scorecard says "unclear" for "No call" on a row that has no interval.
 
 ## Status
 

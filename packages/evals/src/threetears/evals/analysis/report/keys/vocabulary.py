@@ -8,6 +8,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from typing import Literal
 
 from threetears.evals.analysis.caveats import UnkeptPlan, unkept_plan
 from threetears.evals.analysis.checks import Looks
@@ -298,7 +299,9 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
     return (1.0 - float(alpha), size)
 
 
-def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = None) -> UnkeptPlan | None:
+def plan_unshown(
+    looks: Looks | None, tests: Iterable[SeparationTest | Literal["direction"]] | None = None
+) -> UnkeptPlan | None:
     """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
     (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
 
@@ -306,13 +309,21 @@ def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = N
     was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
     down, that they were not recorded.
 
+    A quick comparison's yes/no readings hold their level however often they are read (``direction``,
+    :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
+    one, and only the others' tests are asked after where some are.
+
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
     :return: Why the level is not shown, or None.
     """
     if looks is None or (looks.taken is None and (looks.planned or 1) < 2):
         return None
-    return unkept_plan(looks, tests)
+    if tests is None:
+        return unkept_plan(looks)
+    read_by = set(tests)
+    owing: set[SeparationTest] = {test for test in read_by if test != "direction"}
+    return None if read_by and not owing else unkept_plan(looks, owing)
 
 
 def margin_unshown(looks: Looks | None) -> bool:

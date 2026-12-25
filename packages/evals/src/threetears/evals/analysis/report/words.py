@@ -376,6 +376,18 @@ def advice_worst_words(
     return f"At worst it is {size} {'ahead of' if side == 'ahead' else 'behind'} {control}{past}."
 
 
+def margin_test_words(arm: str, size: str) -> str:
+    """What the test a question's margin is read by allows, said beside the interval a yes/no reading is drawn by its own
+    bet, so the two figures on one screen are never taken for each other: ``The margin is read by its own test, which
+    allows v2 to be as much as 15 points worse.``
+
+    :param arm: The arm, as the page names it.
+    :param size: How far behind the control that test leaves the arm at worst, in the page's form, its unit with it.
+    :return: The sentence, with its closing stop.
+    """
+    return f"The margin is read by its own test, which allows {arm} to be as much as {size} worse."
+
+
 def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str, bar: str, hard: bool) -> str:
     """The advice line's one caveat where it keeps the control: where the arm stands, and, where it is ahead, the bar a
     switch needs beside the evidence it holds: ``v2 is ahead, but a switch needs evidence of 3 and this is weak
