@@ -657,9 +657,9 @@ _EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199
 #: Diffed against the text served before: what ``contrasts_list`` says its interval is, and, in the editor's, what the
 #: grammar's ``contrast.`` line says it is and what its ``settle.passed.`` line says ``detectable_gap_strict`` reads.
 #: The editor's moved again when two arms' pass rates came to be sized for the test that calls one better or worse, at the
-#: level of the look that would read the rerun. Diffed against the text served before: the grammar's ``settle.passed.``
-#: line alone.
-_EDITOR_BYTES = "737b15bf65d0391e1d364cfc08c217b5fbfc25c23870f5ae7c24b5bd745197b9"
+#: level of the look that would read the rerun, and once more when that line was cut to fit its help page. Diffed
+#: against the text served before: the grammar's ``settle.passed.`` line alone.
+_EDITOR_BYTES = "df64594cb7594abf5a1a97741c95a0d81cfe6672be450da973edf1a971f53bce"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

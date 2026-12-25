@@ -829,8 +829,8 @@ GLOSSARY: dict[str, str] = {
     ),
     "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (
-        "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10. On a yes/no reading "
-        "of several candidates each step is that many times higher."
+        "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10, each multiplied by "
+        "the number of candidates on a yes/no reading."
     ),
     # The promise the advice keeps (stats.advice_path), said with what it is.
     "advice": (
@@ -838,8 +838,8 @@ GLOSSARY: dict[str, str] = {
         "where the switch is hard to undo), and keep otherwise."
     ),
     "advice promise": (
-        "However often anyone looks, the advice says switch to a candidate that behaves as the control does (with a "
-        "margin, one worse by more than it) at most one time in three (one in ten)."
+        "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
+        "worse by more) at most one time in three (one in ten)."
     ),
     "change": "The arm's value minus the control's: in points for a rate, in the reading's own unit otherwise.",
     "cases": "How many independent cases are behind a figure; paired means both arms ran the same ones.",

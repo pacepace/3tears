@@ -223,13 +223,15 @@ def test_a_run_of_two_arms_reports_the_continued_primary_as_its_headline_and_sta
 def test_a_continuations_power_is_counted_through_the_continued_reading() -> None:
     """Pinned at what this code counts on its seed: a draw that read only the new apps, or never the earlier run, or
     resampled the wrong arm's share, reads otherwise."""
-    apps = [f"app-{index}" for index in range(16)]
-    # Every app's control passes 1 of 3; every third app's candidate passes 3: alone it reads not separated (p 0.12).
-    tallies = {"docs@control": {app: (1, 3) for app in apps},
-               "docs@candidate": {app: (3 if index % 3 == 0 else 1, 3) for index, app in enumerate(apps)}}  # fmt: skip
+    apps = [f"app-{index}" for index in range(8)]
+    # The control fails every app and the candidate passes every other one: alone it reads not separated, on evidence of
+    # 5.7 where a call needs 20. Counted 800 times on the bet itself, the continuation separates in 96% where the effect
+    # holds and in none where it is gone; the new apps read alone separate in 14%, and with the shares swapped, in none.
+    tallies = {"docs@control": {app: (0, 3) for app in apps},
+               "docs@candidate": {app: (3 if index % 2 == 0 else 0, 3) for index, app in enumerate(apps)}}  # fmt: skip
     earlier = Stage(tuple(_rows(tallies)), tuple(ARMS), tuple(apps))
     alone = asyncio.run(read(list(earlier.rows), PRIMARY, question=QUESTION, arms=list(ARMS), apps=apps))
     assert alone.contrasts(PRIMARY)[0]["outcome"] == "not_separated"
     full = continued_power(earlier, add=8, scale=1.0, reps=6, seed=3, question=QUESTION)
     none = continued_power(earlier, add=8, scale=0.0, reps=6, seed=3, question=QUESTION)
-    assert (full, none) == ((2, 6), (0, 6))
+    assert (full, none) == ((6, 6), (0, 6))

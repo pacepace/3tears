@@ -52,8 +52,8 @@ def test_the_promise_is_said_where_the_advice_is_defined() -> None:
         "where the switch is hard to undo), and keep otherwise."
     )
     assert GLOSSARY["advice promise"] == (
-        "However often anyone looks, the advice says switch to a candidate that behaves as the control does (with a "
-        "margin, one worse by more than it) at most one time in three (one in ten)."
+        "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
+        "worse by more) at most one time in three (one in ten)."
     )
 
 

@@ -743,6 +743,17 @@ It is the builder's decision, not an owner ruling. The sign-flip judges a gap ag
 **Tests changed, each by the plan's "The rerun size":** `test_rerun_size.py` (a paired row's size, level and gap; the lead line; a rerun against no change is levelled by its look), `test_rerun_sizes_deliver.py` (one gap), `test_analyst_settle_pass_rate.py` (the row's level
 and size), the pinned texts of `test_analyst_report_check.py`, and the `planning` goldens of `test_hot_path_oracle.py`. Every size against a margin, a floor or a bar stands as it was.
 
+### Four tests the branch had missed
+
+The whole evals suite had not been run on the quick branch, so the merge found these. One was a page over its budget, one a sentence over its rule, and two were expectations a decision here moves.
+
+| Test | Cause | What was done |
+|---|---|---|
+| `test_report_style.py` (glossary) | the "evidence" entry had become two sentences. Behind it, "advice promise" had become 33 words, over the 28 a sentence may have | both said again in one short sentence |
+| `test_analyst_contract.py` (help pages) | the `settle.passed` line took the "separation" page to 12,021 characters of 12,000 | the line says the same in fewer words. The budget stands. `test_analyst_report_check.py` holds the served text's new digest |
+| `test_onramp_continuation.py` (a continuation's power) | right, by "The quick bet". The first run there already held 18.3 of the 20 a call needs, so 8 more apps with no effect call it in 52% of runs, and with the effect in 80%. On its seed that is 3 of 6 for both, which no longer tells the two apart | a first run holding 5.7. The count is 6 of 6 with the effect and 0 of 6 without. Reading the new apps alone gives 3, swapped shares 0, and a scale ignored 6 for both |
+| `test_held_out_cases.py` (frozen cases) | right, by "The rerun size". One step of one case, `hot-path-scaled`, asked for 4,151 cases by the strict test, and asks for 3,262 by the one that will judge it (a 2.5-point gap, three rows, a new campaign's one look) | exported again with the script. No other file moved, and every row's reason still agrees with its figures |
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
