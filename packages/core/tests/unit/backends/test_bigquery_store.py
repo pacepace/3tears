@@ -30,6 +30,7 @@ from threetears.core.collections.schema_backed import (
     UniqueConstraint,
 )
 from threetears.core.ddl.row_epoch import ROW_STAMPED, row_versions
+from threetears.core.exceptions import DataLayerUnavailableError
 
 _ABORT = (
     "Transaction is aborted due to concurrent update against table proj:ds.things. "
@@ -751,6 +752,24 @@ class TestRawStatements:
         client = _Client()
         await _store(client).execute_batch([{"query": "UPDATE things SET n = $1", "params": [1]}], transaction=False)
         assert client.statements() == ["UPDATE things SET n = @p1"]
+
+    async def test_a_batch_without_a_transaction_refused_part_way_never_asks_to_be_run_again(self) -> None:
+        """Flips if a batch whose first statement committed raises the error that says nothing landed, run it again."""
+        client = _Client(lambda sent: _Job(refusal=_abort()) if sent.sql.startswith("SELECT") else None)
+        with pytest.raises(DataLayerUnavailableError):
+            await _store(client).execute_batch(
+                [{"query": "UPDATE things SET n = $1", "params": [1]}, {"query": "SELECT id FROM things"}],
+                transaction=False,
+            )
+        assert len(client.sent) == 2
+
+    async def test_a_batch_without_a_transaction_of_one_refused_statement_keeps_bigquery_s_error(self) -> None:
+        """Flips if a one-statement batch, refused, is reported as possibly part-committed: nothing of it landed, so
+        the error that asks for it to be run again is the true one."""
+        client = _Client(lambda sent: _Job(refusal=_abort()) if sent.sql.startswith("SELECT") else None)
+        with pytest.raises(asyncpg.SerializationError):
+            await _store(client).execute_batch([{"query": "SELECT id FROM things"}], transaction=False)
+        assert len(client.sent) == 1
 
     async def test_truncate_empties_the_table(self, ensured: list[str]) -> None:
         client = _Client()

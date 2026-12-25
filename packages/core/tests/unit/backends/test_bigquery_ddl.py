@@ -25,6 +25,7 @@ from threetears.core.collections.schema_backed import (
     INT_TYPE,
     JSONB_TYPE,
     NUMERIC_TYPE,
+    STRING_LIST_TYPE,
     STRING_TYPE,
     TSVECTOR_TYPE,
     UUID_TYPE,
@@ -242,6 +243,23 @@ class TestDefaults:
             (Column("c", STRING_TYPE, server_default="gen_random_uuid()::text"), "GENERATE_UUID()"),
             (Column("c", UUID_TYPE, server_default="gen_random_uuid()"), "GENERATE_UUID()"),
             (Column("c", STRING_TYPE), None),
+            # a constant written as its typed literal, or as the store binds the type, so a row it fills compares
+            # as one written with the value
+            (Column("c", DATE_TYPE, server_default="'2026-11-03'::date"), "DATE '2026-11-03'"),
+            (
+                Column("c", DATETIMETZ_TYPE, server_default="'2026-01-02 03:04:05+00'"),
+                "TIMESTAMP '2026-01-02T03:04:05+00:00'",
+            ),
+            (Column("c", BOOL_TYPE, server_default="'t'"), "TRUE"),
+            (Column("c", BOOL_TYPE, server_default="'off'::boolean"), "FALSE"),
+            (
+                Column("c", UUID_TYPE, server_default="'0123456789ABCDEF0123456789ABCDEF'::uuid"),
+                "'01234567-89ab-cdef-0123-456789abcdef'",
+            ),
+            (Column("c", INT_TYPE, server_default="'5'"), "5"),
+            (Column("c", NUMERIC_TYPE, precision=12, scale=2, server_default="'1.50'"), "1.50"),
+            # an array column holds the empty array in a row without one; BigQuery keeps no default on it
+            (Column("c", STRING_LIST_TYPE, server_default="'{}'::text[]"), None),
         ],
     )
     def test_a_default_this_store_can_spell_is_declared_in_googlesql(
@@ -284,6 +302,21 @@ class TestRefusals:
         schema = _schema(Column("n", INT_TYPE, server_default="nextval('s')"))
         with pytest.raises(BigQueryStoreFormatError, match="nextval"):
             refuse_unstorable("things", schema)
+
+    @pytest.mark.parametrize(
+        "column",
+        [
+            Column("c", BOOL_TYPE, server_default="'maybe'"),
+            Column("c", INT_TYPE, server_default="'many'"),
+            Column("c", BYTES_TYPE, server_default="'\\x0a'::bytea"),
+            Column("c", VECTOR_TYPE, vector_dim=2, server_default="'[1, 2]'"),
+        ],
+        ids=["no-boolean", "no-number", "bytes", "array"],
+    )
+    def test_a_constant_it_cannot_keep_as_its_type_is_refused(self, column: Column) -> None:
+        """Flips if a constant is declared as a string BigQuery would refuse, or keep in a column of another type."""
+        with pytest.raises(BigQueryStoreFormatError, match="cannot spell the default"):
+            refuse_unstorable("things", _schema(column))
 
     def test_a_unique_index_whose_condition_has_no_googlesql_form_is_refused(self) -> None:
         schema = _schema(indexes=(Index("things_label_key", "label", unique=True, where="label::inet IS NOT NULL"),))

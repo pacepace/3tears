@@ -57,6 +57,20 @@
 # callers.
 
 [[release]]
+version = "0.102.0"
+since = "v0.101.0"
+summary = """
+In 3tears-evals, an action's parameters refuse, before its handler runs, every argument combination and single value
+its operation refused from the arguments alone, with the operation's own reason. Elsewhere: core's row-filter, keyset,
+SQLite NUMERIC and nearest-vector fixes, an L1 cache that frees space on a full volume, the git store's op-log trimmed
+after a push, search's decoding fixes, reply text read past thinking blocks, tool argument rules and per-model usage
+prices. No public name of 3tears-evals moved or was removed, and no judge wording changed.
+"""
+notes = [
+    "Twenty-six eval actions now refuse at their parameters a call their operation refused (owner ruling 2026-12-24): no source or two, nothing to change, a parameter given without the one it needs, a skip carrying an answer, and the single values a schema admitted (a list cursor, bars_overridden, a second judge's names, built_by, predicted_cost, arm_ids). The refusal carries the text it was refused with before and names the parameters at fault. Port: none, unless a host sent such a call and read the handler's refusal; it now reads the same text from the parameter check.",
+]
+
+[[release]]
 version = "0.101.0"
 since = "v0.100.1"
 summary = """

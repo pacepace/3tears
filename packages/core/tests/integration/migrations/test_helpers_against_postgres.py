@@ -39,6 +39,7 @@ from threetears.core.data.migrations.helpers import (
     replace_primary_key,
 )
 from threetears.core.testing.fixtures import PGVECTOR_IMAGE
+from threetears.core.utils import retry_serialization_conflicts
 
 # canonical testcontainer harness; see test-harness-task-01.
 
@@ -495,7 +496,11 @@ async def test_add_index_rebuilds_an_invalid_index_a_failed_build_left(
         await add_index(store, table="u", name="ux_u_c", columns=("c",), unique=True)
     assert isinstance(failed.value.error, asyncpg.PostgresError)
 
-    await pg_conn.execute("DELETE FROM u WHERE id = 2")
+    # the statement after a failed build can meet YugabyteDB's "schema version mismatch" (40001), which it asks a client
+    # to run again
+    await retry_serialization_conflicts(
+        lambda: pg_conn.execute("DELETE FROM u WHERE id = 2"), attempts=6, first_wait=0.1
+    )
     await add_index(store, table="u", name="ux_u_c", columns=("c",), unique=True)
 
     assert await _index_validity(pg_conn, "ux_u_c") is True

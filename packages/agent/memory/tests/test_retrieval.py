@@ -33,6 +33,7 @@ from threetears.agent.memory.types import MemoryConfig
 from threetears.langgraph.embeddings import EmbeddingUnavailableError
 from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
+from threetears.core.testing.keyed_statements import decode_nearest
 
 
 # -- retrieve_memories call-site (agent-internal authorizes agent-only) -------
@@ -183,9 +184,11 @@ class TestRetrieveMemoriesCallSite:
 class _HybridPool:
     """L3 pool stand-in answering the memories hybrid search's two legs.
 
-    the vector leg returns ``vector_rows``; the FTS leg (the statement carrying
-    ``ts_rank_cd``) returns ``fts_rows`` and records the parameters it was sent,
-    so a test reads the FTS query text the search actually issued.
+    the vector leg ranks ``vector_rows``; the FTS leg (the statement carrying
+    ``ts_rank_cd``) ranks ``fts_rows`` and records the parameters it was sent,
+    so a test reads the FTS query text the search actually issued. Each leg's
+    ranked read is answered as the database answers it over its rows
+    (:func:`~threetears.core.testing.keyed_statements.decode_nearest`).
     """
 
     def __init__(self, vector_rows: list[dict[str, Any]], fts_rows: list[dict[str, Any]] | None = None) -> None:
@@ -196,8 +199,8 @@ class _HybridPool:
     async def fetch(self, sql: str, *params: Any) -> list[dict[str, Any]]:
         if "ts_rank_cd" in sql:
             self.fts_params.append(params)
-            return [dict(r) for r in self.fts_rows]
-        return [dict(r) for r in self.vector_rows]
+            return decode_nearest(sql, params).answer(self.fts_rows)
+        return decode_nearest(sql, params).answer(self.vector_rows)
 
 
 def _memories_over(pool: Any, authorizer: MemoryAuthorizerDependencies) -> MemoriesCollection:
@@ -1042,7 +1045,9 @@ def _make_mock_pool(
 ) -> AsyncMock:
     """Create a mock pool that returns predetermined rows for each fetch call.
 
-    FTS queries (containing ``ts_rank_cd``) return empty -- only vector rows are mocked.
+    FTS queries (containing ``ts_rank_cd``) return empty -- only vector rows are mocked. Each table's vector
+    read is answered as the database answers it over its rows
+    (:func:`~threetears.core.testing.keyed_statements.decode_nearest`).
     """
     pool = AsyncMock()
     mem = memory_rows or []
@@ -1050,15 +1055,16 @@ def _make_mock_pool(
     chk = chunk_rows or []
 
     async def _fetch(sql: str, *args: object) -> list[dict[str, Any]]:
-        sql_lower = sql.lower().strip()
+        # the helpers quote the table they read (FROM "media_content" AS t): read by its name either way
+        sql_lower = sql.lower().replace('"', "").strip()
         if "ts_rank_cd" in sql_lower:
             return []
         if "from memories" in sql_lower:
-            return mem
+            return decode_nearest(sql, args).answer(mem)
         elif "from media_content" in sql_lower:
-            return med
+            return decode_nearest(sql, args).answer(med)
         elif "from memory_chunks" in sql_lower:
-            return chk
+            return decode_nearest(sql, args).answer(chk)
         return []
 
     pool.fetch = AsyncMock(side_effect=_fetch)
@@ -1303,7 +1309,6 @@ def _make_null_embedding_recording_pool(fts_null_rows: list[dict[str, Any]]) -> 
     ]
 
     async def _fetch(sql: str, *args: object) -> list[dict[str, Any]]:
-        _ = args
         sql_lower = sql.lower()
         if "from memories" not in sql_lower:
             return []
@@ -1312,9 +1317,9 @@ def _make_null_embedding_recording_pool(fts_null_rows: list[dict[str, Any]]) -> 
             # guard is absent from the query.
             if "embedding is not null" in sql_lower:
                 return []
-            return fts_null_rows
+            return decode_nearest(sql, args).answer(fts_null_rows)
         # vector leg
-        return vec_rows
+        return decode_nearest(sql, args).answer(vec_rows)
 
     pool.fetch = AsyncMock(side_effect=_fetch)
     pool.execute = AsyncMock(return_value="INSERT 0 1")

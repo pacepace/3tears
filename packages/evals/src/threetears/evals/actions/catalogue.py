@@ -795,7 +795,9 @@ class MountedTool:
         Every argument is held to its parameter in one place (:func:`_validated`), for every action: a value that
         does not fit (``null`` where a value is required, a wrong type, a list where a string is expected) is
         refused ``validation_failed`` naming the parameter and the type it takes, so a model can call again, however
-        pydantic raised it. ``null`` is that parameter not given only where the parameter declares so
+        pydantic raised it. Parameters that break a rule over several of them (one the operation states, which the
+        parameter model holds) are refused as the operation refuses them, its reason and remedy, before it runs.
+        ``null`` is that parameter not given only where the parameter declares so
         (:class:`~threetears.evals.actions.params.NullIsOmitted`); elsewhere it is a value, held to the parameter as
         any other. A ``TypeError`` raised by the package's own code while validating, like one its handler raises,
         propagates as the defect it is.
@@ -822,6 +824,11 @@ class MountedTool:
         try:
             params = _validated(action, given)
         except (ValidationError, _DoesNotFit) as invalid:
+            ruled = _ruled(invalid)
+            if ruled is not None:
+                return _refused(
+                    render.refuse_by_engine(self, action, ruled), Refusal.of(ruled), _named(action, ruled), name
+                )
             problems = _problems(invalid)
             at_fault = list(dict.fromkeys(loc[0] for loc, _ in problems if loc))
             recovery = self._form(action, at_fault, valid_values=_enum(action, at_fault))
@@ -945,6 +952,26 @@ def _problems(invalid: ValidationError | _DoesNotFit) -> tuple[tuple[tuple[str, 
     if isinstance(invalid, _DoesNotFit):
         return invalid.problems
     return tuple((tuple(str(part) for part in error["loc"]), error["msg"]) for error in invalid.errors())
+
+
+def _ruled(invalid: ValidationError | _DoesNotFit) -> ValidationFailedError | None:
+    """The operation's refusal of a call whose parameters break a rule over several of them, where that is why they
+    did not validate; ``None`` for a value that does not fit its parameter.
+
+    A parameter model holds such a rule (neither of two sources, two parameters that exclude each other) in a
+    validator that raises :class:`~threetears.evals.kernel.RefusedInput`, naming the parameters at fault and the
+    remedy, as the operation would raise it (:func:`~threetears.evals.actions.params.refused_as_input`). Refused as
+    the operation's refusal, so the call reads exactly as it did when the operation refused it, now before anything
+    runs. A model validator runs only once every field fits, and stops at the first rule broken, so such an error
+    is the only one.
+    """
+    if not isinstance(invalid, ValidationError):
+        return None
+    errors = invalid.errors()
+    if len(errors) != 1 or errors[0]["loc"]:
+        return None
+    refused = errors[0].get("ctx", {}).get("error")
+    return ValidationFailedError.refusing(refused) if isinstance(refused, RefusedInput) else None
 
 
 def _validated(action: Action, given: Mapping[str, Any]) -> BaseModel:

@@ -25,11 +25,14 @@ run with::
 
 from __future__ import annotations
 
+import uuid
+
 import pytest
 
 from threetears.nats import (
     NatsClient,
     OpLog,
+    OpLogError,
     OpLogSequenceConflict,
     set_default_namespace,
 )
@@ -132,3 +135,25 @@ async def test_replay_is_ordered_full_and_tail(nats_container: str) -> None:
         tail = [r async for r in oplog.replay(from_seq=4)]
         assert [r.seq for r in tail] == [4, 5]
         assert [r.payload for r in tail] == [b"op-4", b"op-5"]
+
+
+async def test_a_trim_keeps_the_sequence_named_and_the_numbering(nats_container: str) -> None:
+    """Flips if a trim drops the op it names, keeps the ops below it, or moves the head an append is fenced on."""
+    async with await _connect(nats_container) as nc:
+        oplog = await OpLog.open(client=nc, repo=f"proof-trim-{uuid.uuid4().hex[:8]}", branch="main")
+        last = 0
+        for i in range(1, 6):
+            last = (await oplog.append(payload=f"op-{i}".encode(), op_id=f"t{i}", expected_last_seq=last)).seq
+
+        await oplog.trim(keep_from=3)
+        info = await nc.jetstream_context().stream_info(oplog.stream)
+        assert (info.state.first_seq, info.state.last_seq) == (3, 5)
+        assert [r.seq for r in [r async for r in oplog.replay(from_seq=3)]] == [3, 4, 5]
+        with pytest.raises(OpLogError, match="purged or trimmed"):
+            [r async for r in oplog.replay(from_seq=2)]
+
+        await oplog.trim(keep_from=2)  # already dropped past: nothing changes
+        assert (await nc.jetstream_context().stream_info(oplog.stream)).state.first_seq == 3
+        assert await oplog.last_seq() == 5
+        appended = await oplog.append(payload=b"op-6", op_id="t6", expected_last_seq=5)
+        assert appended.seq == 6

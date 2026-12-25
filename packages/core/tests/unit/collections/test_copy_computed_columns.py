@@ -6,6 +6,7 @@ rows alone. Each fails on the copy before the hook (reports R-1 moving ``Compute
 
 from __future__ import annotations
 
+import asyncio
 import os
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
@@ -104,11 +105,11 @@ class TestComputedColumns:
         backend = _backend(store, NewestUpload())
         try:
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, pa.concat_tables([_uploads("GA", 1), _uploads("VA", 1)]))])
-            assert set(_ranks(store).values()) == {1}
-            va = _inodes(store)["VA"]
+            assert set((await asyncio.to_thread(_ranks, store)).values()) == {1}
+            va = (await asyncio.to_thread(_inodes, store))["VA"]
             # a newer upload of GA's candidates 0 and 1: theirs is 1 now, their upload 1 is 2; candidate 2 keeps 1
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 2, candidates=2))])
-            ranks = _ranks(store)
+            ranks = await asyncio.to_thread(_ranks, store)
             assert {key: rank for key, rank in ranks.items() if key[0] == "GA"} == {
                 ("GA", 0, 2): 1,
                 ("GA", 1, 2): 1,
@@ -117,7 +118,9 @@ class TestComputedColumns:
                 ("GA", 2, 1): 1,
             }
             assert {rank for key, rank in ranks.items() if key[0] == "VA"} == {1}
-            assert _inodes(store)["VA"] == va, "a state the change does not touch keeps its file"
+            assert (await asyncio.to_thread(_inodes, store))["VA"] == va, (
+                "a state the change does not touch keeps its file"
+            )
         finally:
             await backend.close()
 
@@ -128,10 +131,10 @@ class TestComputedColumns:
         try:
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 1))])
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 2))])
-            assert _ranks(store)[("GA", 0, 1)] == 2
+            assert (await asyncio.to_thread(_ranks, store))[("GA", 0, 1)] == 2
             newest = _uploads("GA", 2).select(list(SNAPSHOTS_KEY))
             await backend.apply([ChangePage(KEYS, SNAPSHOTS, newest)])
-            assert _ranks(store) == {("GA", 0, 1): 1, ("GA", 1, 1): 1, ("GA", 2, 1): 1}
+            assert await asyncio.to_thread(_ranks, store) == {("GA", 0, 1): 1, ("GA", 1, 1): 1, ("GA", 2, 1): 1}
         finally:
             await backend.close()
 
@@ -141,7 +144,7 @@ class TestComputedColumns:
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 7))])
             whole = pa.concat_tables([_uploads("GA", 1), _uploads("GA", 2), _uploads("VA", 3)])
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, whole)], whole={SNAPSHOTS})
-            ranks = _ranks(store)
+            ranks = await asyncio.to_thread(_ranks, store)
             assert ("GA", 0, 7) not in ranks
             assert ranks[("GA", 0, 2)] == 1 and ranks[("GA", 0, 1)] == 2 and ranks[("VA", 0, 3)] == 1
         finally:
@@ -225,6 +228,6 @@ class TestComputedReach:
         try:
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 1))])
             await backend.apply([ChangePage(ROWS, SNAPSHOTS, _uploads("GA", 2))])
-            assert _ranks(store)[("GA", 0, 1)] == 2
+            assert (await asyncio.to_thread(_ranks, store))[("GA", 0, 1)] == 2
         finally:
             await backend.close()

@@ -17,6 +17,7 @@
 /** @typedef {import("./socket.js").BuildCheck} BuildCheck */
 /** @typedef {import("./socket.js").ChatSocket} ChatSocket */
 /** @typedef {import("./socket.js").Frame} Frame */
+/** @typedef {import("./socket.js").SocketClose} SocketClose */
 export { PART_KINDS, TOOL_STATUSES, addLocal, applyEvent, applyEvents, parseEvent, settle } from "./turns.js";
 export {
   IDLE,

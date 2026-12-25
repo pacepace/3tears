@@ -6,9 +6,10 @@ kind, all of which a row must meet:
 
 ==============  ===========================================================================================
 ``equals``      column -> value: the column holds it; ``None`` matches a null
-``among``       column -> values: the column holds one of them; no values name no row
-``not_among``   column -> values: the column holds none of them; a null column never matches, so no values
-                names every row whose column holds a value
+``among``       column -> values: the column holds one of them, a ``None`` among them matching a null; no values
+                name no row
+``not_among``   column -> values: the column holds none of them; a null column never matches, so no values (or
+                only ``None``) name every row whose column holds a value
 ``not_null``    columns that hold a value
 ``like_any``    column -> patterns: the column matches one (``%`` any run, ``_`` any one character, by case)
 ``older_than``  column -> instant: the column is null or before it
@@ -23,7 +24,7 @@ engines differ in how a set of values is bound and how a pattern is matched, and
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -43,6 +44,7 @@ __all__ = [
     "RowFilter",
     "checked",
     "conditions",
+    "delete_named",
     "filters_to_delete",
     "nearest_checked",
     "newest_checked",
@@ -113,9 +115,9 @@ class RowFilter:
 
     :param equals: column -> the value it holds; ``None`` matches a null
     :ptype equals: Mapping[str, Any]
-    :param among: column -> the values it holds one of
+    :param among: column -> the values it holds one of; ``None`` among them matches a null
     :ptype among: Mapping[str, Sequence[Any]]
-    :param not_among: column -> the values it holds none of; a null column never matches
+    :param not_among: column -> the values it holds none of; a null column never matches, ``None`` among them or not
     :ptype not_among: Mapping[str, Sequence[Any]]
     :param not_null: the columns that hold a value
     :ptype not_null: Sequence[str]
@@ -390,6 +392,69 @@ def _equal(spelling: _Spelling, schema: TableSchema, name: str, value: Any) -> s
     return f"{quoted} = {spelling.value(schema.column(name), value)}"
 
 
+def _held_values(values: Sequence[Any]) -> tuple[list[Any], bool]:
+    """``values`` without ``None``, and whether a ``None`` was among them.
+
+    A ``None`` names the null, as it does in ``equals``. It is never bound into a set: ``x IN (..., NULL)`` is
+    null for every ``x`` the set does not hold, so ``NOT`` of it is never true, and BigQuery binds no array that
+    holds a null.
+
+    :param values: the values a set condition was given
+    :ptype values: Sequence[Any]
+    :return: the values that are not None, in order, and whether one was None
+    :rtype: tuple[list[Any], bool]
+    """
+    held = [value for value in values if value is not None]
+    return held, len(held) < len(values)
+
+
+def _among(spelling: _Spelling, schema: TableSchema, name: str, values: Sequence[Any]) -> str:
+    """the test that the column ``name`` holds one of ``values``, a ``None`` among them naming the null.
+
+    :param spelling: the engine's spelling
+    :ptype spelling: _Spelling
+    :param schema: the column's table
+    :ptype schema: TableSchema
+    :param name: the column
+    :ptype name: str
+    :param values: the values
+    :ptype values: Sequence[Any]
+    :return: the test; no row's when no value is given
+    :rtype: str
+    """
+    held, null = _held_values(values)
+    tests = [spelling.one_of(schema, schema.column(name), held)] if held else []
+    if null:
+        tests.append(f"{spelling.name(name)} IS NULL")
+    if not tests:
+        return _NO_ROW
+    return tests[0] if len(tests) == 1 else "(" + " OR ".join(tests) + ")"
+
+
+def _not_among(spelling: _Spelling, schema: TableSchema, name: str, values: Sequence[Any]) -> str:
+    """the test that the column ``name`` holds a value and none of ``values``.
+
+    A null column never matches, with values or with none, ``None`` among them or not: a filter that names a
+    column is a condition on its value.
+
+    :param spelling: the engine's spelling
+    :ptype spelling: _Spelling
+    :param schema: the column's table
+    :ptype schema: TableSchema
+    :param name: the column
+    :ptype name: str
+    :param values: the values
+    :ptype values: Sequence[Any]
+    :return: the test
+    :rtype: str
+    """
+    held, _ = _held_values(values)
+    if not held:
+        return f"{spelling.name(name)} IS NOT NULL"
+    # NOT of a set test is null for a null column, so such a row is left out, as the None asked
+    return f"NOT ({spelling.one_of(schema, schema.column(name), held)})"
+
+
 def conditions(
     where: RowFilter,
     schema: TableSchema,
@@ -417,14 +482,9 @@ def conditions(
     if with_equals:
         written += [_equal(spelling, schema, name, value) for name, value in where.equals.items()]
     for name, values in where.among.items():
-        written.append(spelling.one_of(schema, schema.column(name), values) if values else _NO_ROW)
+        written.append(_among(spelling, schema, name, values))
     for name, values in where.not_among.items():
-        # a null column never matches, with values or with none: a filter that names a column is a condition
-        written.append(
-            f"NOT ({spelling.one_of(schema, schema.column(name), values)})"
-            if values
-            else f"{spelling.name(name)} IS NOT NULL"
-        )
+        written.append(_not_among(spelling, schema, name, values))
     written += [f"{spelling.name(name)} IS NOT NULL" for name in where.not_null]
     for name, patterns in where.like_any.items():
         column = schema.column(name)
@@ -510,7 +570,8 @@ async def read_where(
     """the rows of a table a filter names, read as the Postgres and the SQLite store read them.
 
     In key order the read is paged by the declared index the equality conditions lead
-    (:meth:`TableSchema.keyset_order`), ``page_size`` rows a statement, as a scan is. Newest first it is one statement.
+    (:meth:`TableSchema.keyset_order`), ``page_size`` rows a statement, as a scan is; with a limit it is paged by the
+    primary key, so the rows a limit keeps are the first by the key, on every store. Newest first it is one statement.
 
     :param reader: what runs the statements: the store, or a caller's connection of it
     :ptype reader: Any
@@ -563,7 +624,10 @@ async def read_where(
         for name, value in where.equals.items()
         if value is not None
     }
-    order_by = schema.keyset_order(pinned)
+    # every row named is read in the order of the index the equality filters lead, so no page sorts the rows the
+    # filters leave; a limited read answers the first rows by the primary key, which every store reads in, so a
+    # limit names the same rows on each
+    order_by = schema.keyset_order(pinned) if limit is None else schema.pk_columns
     selected = names + [name for name in order_by if name not in names]
     rest = spelling()
     written = [f"{rest.name(name)} IS NULL" for name, value in where.equals.items() if value is None]
@@ -614,6 +678,126 @@ def filters_to_delete(
                 "that is truncate, asked for by name"
             )
     return filters
+
+
+#: the referential actions by which deleting a referenced row changes the rows that reference it
+_CHANGING_ACTIONS: Final = frozenset({"CASCADE", "SET NULL"})
+
+
+def _deletes_reach(start: str, table: str, schema_of: Callable[[str], TableSchema | None]) -> bool:
+    """whether deleting rows of ``table`` can delete rows of ``start``: it is ``table``, or a foreign key it declares
+    ``ON DELETE CASCADE`` references a table such a delete reaches.
+
+    :param start: the table asked about
+    :ptype start: str
+    :param table: the table deleted from
+    :ptype table: str
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :return: whether its rows can go with the delete
+    :rtype: bool
+    """
+    seen: set[str] = set()
+    waiting = [start]
+    while waiting:
+        name = waiting.pop()
+        if name == table:
+            return True
+        if name in seen:
+            continue
+        seen.add(name)
+        schema = schema_of(name)
+        if schema is not None:
+            waiting.extend(fk.ref_table for fk in schema.foreign_keys if fk.on_delete == "CASCADE")
+    return False
+
+
+def _judged_by_the_delete(where: RowFilter, table: str, schema_of: Callable[[str], TableSchema | None]) -> bool:
+    """whether a delete from ``table`` can change which rows ``where`` names while it runs: a membership in
+    ``table`` itself, or in a table whose declared foreign keys delete or null its rows when a row the delete reaches
+    goes (``ON DELETE CASCADE`` / ``SET NULL``). Every other condition reads the row's own columns, or a table the
+    delete leaves as it was.
+
+    :param where: the filter
+    :ptype where: RowFilter
+    :param table: the table deleted from
+    :ptype table: str
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :return: whether the filter must be read before any row is deleted
+    :rtype: bool
+    """
+    for membership in where.within:
+        if membership.table == table:
+            return True
+        other = schema_of(membership.table)
+        if other is not None and any(
+            fk.on_delete in _CHANGING_ACTIONS and _deletes_reach(fk.ref_table, table, schema_of)
+            for fk in other.foreign_keys
+        ):
+            return True
+    return False
+
+
+async def delete_named(
+    store: Any,
+    table: str,
+    key: Sequence[str],
+    filters: Sequence[RowFilter],
+    conn: Any,
+    *,
+    page: int,
+    schema_of: Callable[[str], TableSchema | None],
+    delete_keys: Callable[[list[tuple[Any, ...]]], Awaitable[int]],
+) -> int:
+    """delete the rows ``filters`` name from ``table`` on ``conn``, a page of keys a ``delete_keys`` call; the rows
+    deleted.
+
+    WHY two ways: a filter the delete can change (:func:`_judged_by_the_delete`: a row whose parent in the same table
+    is named) read after an earlier page or filter went judges what the delete left, and loses the rows whose parent
+    went first. So the key of every row such a filter names is read before any row is deleted, each filter judging
+    the rows as they were when the delete began, and held, only the keys, until they are deleted. Every other filter
+    names the same rows however much was deleted before it, so it is read and deleted a page at a time, holding one
+    page of keys, however many rows it names.
+
+    :param store: the store, whose ``fetch_where`` reads each filter a page a statement
+    :ptype store: Any
+    :param table: the table
+    :ptype table: str
+    :param key: its primary-key columns, in declared order
+    :ptype key: Sequence[str]
+    :param filters: the filters, each checked and holding a condition
+    :ptype filters: Sequence[RowFilter]
+    :param conn: the connection whose transaction holds the delete
+    :ptype conn: Any
+    :param page: the most keys one ``delete_keys`` call is given, and one read of a filter answers
+    :ptype page: int
+    :param schema_of: the registered schema of a table by name
+    :ptype schema_of: Callable[[str], TableSchema | None]
+    :param delete_keys: deletes the rows of the keys given (each key's values in ``key``'s order) on ``conn``; the
+        rows deleted
+    :ptype delete_keys: Callable[[list[tuple[Any, ...]]], Awaitable[int]]
+    :return: the rows deleted
+    :rtype: int
+    """
+    columns = list(key)
+    judged = [_judged_by_the_delete(one, table, schema_of) for one in filters]
+    held: dict[tuple[Any, ...], None] = {}
+    for one in (one for one, first in zip(filters, judged, strict=True) if first):
+        for row in await store.fetch_where(table, one, columns=columns, conn=conn):
+            held.setdefault(tuple(row[column] for column in columns), None)
+    named = list(held)
+    deleted = 0
+    for start in range(0, len(named), page):
+        deleted += await delete_keys(named[start : start + page])
+    for one in (one for one, first in zip(filters, judged, strict=True) if not first):
+        while True:
+            rows = await store.fetch_where(table, one, columns=columns, limit=page, conn=conn)
+            if rows:
+                deleted += await delete_keys([tuple(row[column] for column in columns) for row in rows])
+            if len(rows) < page:
+                break
+    return deleted
 
 
 #: the distances a nearest-vector read orders by

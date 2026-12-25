@@ -41,6 +41,7 @@ from uuid import UUID
 from langgraph.types import Command
 from pydantic import BaseModel, Field, TypeAdapter
 from threetears.observe.text_block import under
+from threetears.interfaces.message_text import message_text
 from threetears.langgraph.tool_structure import (
     DEFAULT_STRUCTURED_INLINE_MAX_CHARS,
     StructuredToolResultFields,
@@ -1217,22 +1218,10 @@ def _extract_token(event: dict[str, Any]) -> str:
     else:
         chunk = raw_data
     content = getattr(chunk, "content", None) if chunk is not None else None
-    if isinstance(content, str):
-        return content
-    if isinstance(content, list):
-        # a provider with tools bound streams content blocks (langchain-anthropic:
-        # ``[{"type": "text", "text": ...}]``); only text blocks are reply text --
-        # tool_use, input_json_delta and thinking blocks never reach the reader.
-        parts: list[str] = []
-        for block in content:
-            if isinstance(block, str):
-                parts.append(block)
-            elif isinstance(block, dict) and block.get("type") == "text":
-                text = block.get("text")
-                if isinstance(text, str):
-                    parts.append(text)
-        return "".join(parts)
-    return ""
+    # a provider with tools bound streams content blocks (langchain-anthropic:
+    # ``[{"type": "text", "text": ...}]``); only text blocks are reply text --
+    # tool_use, input_json_delta and thinking blocks never reach the reader.
+    return message_text(chunk) if isinstance(content, str | list) else ""
 
 
 async def detect_interrupt(compiled_graph: Any, config: dict[str, Any]) -> Any:

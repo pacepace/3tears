@@ -23,7 +23,7 @@ import re
 import secrets
 from datetime import UTC, datetime, tzinfo
 from collections.abc import Iterable
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 from uuid import UUID
 
 from jinja2.exceptions import TemplateError
@@ -48,6 +48,7 @@ from threetears.agent.wake.tools.schedule_tools import (
     validate_name,
 )
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import ArgumentRule, HoldsArgumentRules, never_together
 
 __all__ = [
     "PAYLOAD_TEMPLATE_MAX_BYTES",
@@ -149,7 +150,7 @@ class WebhookSubscriptionCreateInput(BaseModel):
     )
 
 
-class WebhookSubscriptionUpdateInput(BaseModel):
+class WebhookSubscriptionUpdateInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``webhook_subscription_update``.
 
     Because LangChain ``@tool`` cannot distinguish "field absent" from
@@ -163,11 +164,19 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     Passing the attach value AND its detach flag together is rejected.
     """
 
+    # a value and the flag that clears it say two things, and neither may win silently
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        never_together("name", "clear_name"),
+        never_together("default_skill_id", "detach_default_skill"),
+        never_together("allowed_source_pattern", "clear_allowed_source_pattern"),
+        never_together("rate_limit_per_minute", "clear_rate_limit_per_minute"),
+    )
+
     subscription_id: str = Field(description="The [webhook:<id>] to change.")
-    name: str | None = None
+    name: str | None = Field(default=None, description="A new name. To remove the name, use clear_name instead.")
     clear_name: bool = Field(
         default=False,
-        description="True removes the name. Do not also pass name.",
+        description="True removes the name.",
     )
     task_prompt_template: str | None = None
     default_skill_id: str | None = Field(
@@ -176,17 +185,23 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     )
     detach_default_skill: bool = Field(
         default=False,
-        description="True removes the attached skill. Do not also pass default_skill_id.",
+        description="True removes the attached skill.",
     )
-    allowed_source_pattern: str | None = None
+    allowed_source_pattern: str | None = Field(
+        default=None,
+        description="A new source address pattern. To remove it, use clear_allowed_source_pattern instead.",
+    )
     clear_allowed_source_pattern: bool = Field(
         default=False,
-        description="True removes allowed_source_pattern. Do not also pass allowed_source_pattern.",
+        description="True removes allowed_source_pattern.",
     )
-    rate_limit_per_minute: int | None = None
+    rate_limit_per_minute: int | None = Field(
+        default=None,
+        description="A new fires-per-minute limit. To go back to the default, use clear_rate_limit_per_minute instead.",
+    )
     clear_rate_limit_per_minute: bool = Field(
         default=False,
-        description="True puts the fires-per-minute limit back to the default. Do not also pass rate_limit_per_minute.",
+        description="True puts the fires-per-minute limit back to the default.",
     )
 
 
@@ -765,30 +780,7 @@ def load_webhook_subscription_update_tool(
         clear_rate_limit_per_minute: bool = False,
     ) -> str:
         """Edit a webhook subscription in place. Pass only fields to change."""
-        if rate_limit_per_minute is not None and clear_rate_limit_per_minute:
-            return tool_error(
-                "webhook_subscription_update",
-                "rate_limit_per_minute and clear_rate_limit_per_minute=true cannot be combined; "
-                "pass exactly one (or neither).",
-            )
-        # Contradictory-input guards.
-        if default_skill_id is not None and detach_default_skill:
-            return tool_error(
-                "webhook_subscription_update",
-                "default_skill_id and detach_default_skill=true cannot be combined; "
-                "pass exactly one (or neither, to leave the attachment unchanged).",
-            )
-        if name is not None and clear_name:
-            return tool_error(
-                "webhook_subscription_update",
-                "name and clear_name=true cannot be combined; pass exactly one (or neither).",
-            )
-        if allowed_source_pattern is not None and clear_allowed_source_pattern:
-            return tool_error(
-                "webhook_subscription_update",
-                "allowed_source_pattern and clear_allowed_source_pattern=true "
-                "cannot be combined; pass exactly one (or neither).",
-            )
+        # WebhookSubscriptionUpdateInput refuses a value passed with the flag that clears it before this runs
 
         parsed = parse_subscription_id(subscription_id)
         if parsed is None:

@@ -21,6 +21,7 @@ import asyncpg
 import pytest
 
 from threetears.core.data.migrations import ConnectionSession, MigrationRunner, MigrationScope, PackageMigrations
+from threetears.core.utils import retry_serialization_conflicts
 
 pytestmark = pytest.mark.integration
 
@@ -67,7 +68,11 @@ async def test_a_migrate_run_builds_an_index_left_invalid_again(schema_conn: asy
     # PostgreSQL's unique violation; YugabyteDB 2026.1's internal error for the same refused build
     assert refused.value.sqlstate in ("23505", "XX000")
     assert await schema_conn.fetchval(_VALIDITY_SQL, "ux_u_c") is False
-    await schema_conn.execute("DELETE FROM u WHERE id = 2")
+    # the statement after a failed build can meet YugabyteDB's "schema version mismatch" (40001), which it asks a client
+    # to run again; the migrate run below retries its own
+    await retry_serialization_conflicts(
+        lambda: schema_conn.execute("DELETE FROM u WHERE id = 2"), attempts=6, first_wait=0.1
+    )
 
     # nothing left to apply: the run still repairs its schema
     assert await runner.apply_for_agent_schema(ConnectionSession(schema_conn)) == 0

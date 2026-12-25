@@ -10,10 +10,13 @@ parameters without a cycle.
 
 from __future__ import annotations
 
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Annotated, Any
 
 from pydantic import BeforeValidator, Field
+
+from threetears.evals.kernel.errors import RefusedInput, ValidationFailedError
 
 
 @dataclass(frozen=True, slots=True)
@@ -26,6 +29,28 @@ class NullIsOmitted:
     from leaving it out) and refuses as ``validation_failed`` where it does not. Only a parameter with a default may
     declare it (:class:`~threetears.evals.actions.Action` refuses a required one).
     """
+
+
+def refused_as_input(rule: Callable[[], object], *, parameters: Sequence[str]) -> None:
+    """Hold an action's parameters to a rule over several of them that the operation it calls states.
+
+    An operation refuses some combinations of its arguments (neither of two sources, two that exclude each other); a
+    parameter model that admits such a combination tells its caller a call is valid that the operation then refuses.
+    The model's validator calls the operation's own rule through this, so the rule is stated once, where the operation
+    states it for every caller, and the action refuses the call as one whose parameters do not fit
+    (``validation_failed``, naming the parameters at fault) before its handler runs.
+
+    :param rule: The operation's rule over the call's values: returns (what it returns is not read), or raises
+        :class:`~threetears.evals.kernel.ValidationFailedError`.
+    :param parameters: The action's parameters the rule is over, by the names the action gives them (which may not be
+        the operation's): what the refusal's recovery names.
+    :raises RefusedInput: The rule refused them, with its fault and remedy; a ``ValueError``, which pydantic reports
+        as the model's own refusal.
+    """
+    try:
+        rule()
+    except ValidationFailedError as refused:
+        raise RefusedInput(refused.message, remedy=refused.remedy, parameters=parameters) from refused
 
 
 #: The most rows one page of a listing may ask for: a page is read into an agent's context.
@@ -121,5 +146,6 @@ __all__ = [
     "ReadAspect",
     "SizedLimit",
     "SnapshotId",
+    "refused_as_input",
     "written_arm",
 ]

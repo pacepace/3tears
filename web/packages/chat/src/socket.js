@@ -8,7 +8,7 @@
  * - `connecting`: the first open is on its way
  * - `connected`: open
  * - `reconnecting`: it dropped (or never opened); the next try waits its turn
- * - `stopped`: `stop()` was called; nothing more happens
+ * - `stopped`: `stop()` was called, or `onClose` said to reopen no more; nothing more happens
  * @typedef {"connecting" | "connected" | "reconnecting" | "stopped"} SocketStatus
  */
 
@@ -28,6 +28,33 @@
  * @property {(frame: Frame) => void} [onError]      an `error` frame
  * @property {(frame: Frame) => void} [onFrame]      any other frame (a `turn_line` frame, the app's own)
  * @property {() => void} [onStale]   the server's pages are a newer build than this page (once per page)
+ * @property {(event: SocketClose, attempt: number) => boolean | void} [onClose]   one socket closed, before any
+ *   reopen: `event` is what its close carried, `attempt` numbers the sockets this one has made, from 1. Return
+ *   false to reopen no more (a close code that says retrying is pointless): the status becomes `stopped`, as
+ *   after `stop()`. Anything else, or a throw, reopens as usual (the throw is raised again after the reopen is
+ *   scheduled).
+ */
+
+/**
+ * Every callback `openChatSocket` calls, by name: a wrapper that hands the socket its own handlers (the React
+ * hook does) forwards each one in this list, so a new callback reaches it without the wrapper naming it.
+ * @type {readonly (keyof SocketHandlers)[]}
+ */
+export const SOCKET_HANDLERS = Object.freeze([
+  "onOpen",
+  "onStatus",
+  "onConnected",
+  "onStream",
+  "onResponse",
+  "onError",
+  "onFrame",
+  "onStale",
+  "onClose",
+]);
+
+/**
+ * What a socket's close carried: the WebSocket's own close event, as the browser gave it.
+ * @typedef {{ code?: number, reason?: string, wasClean?: boolean }} SocketClose
  */
 
 /**
@@ -194,6 +221,7 @@ export function openChatSocket(url, handlers = {}, options = {}) {
   /** @type {SocketStatus} */
   let status = "connecting";
   let tries = 0;
+  let attempts = 0;
   let stopped = false;
   let stale = false;
   /** @type {string | null} */
@@ -268,6 +296,7 @@ export function openChatSocket(url, handlers = {}, options = {}) {
     retryTimer = undefined;
     if (stopped) return;
     const s = new Ws(typeof url === "function" ? url() : url);
+    const attempt = ++attempts;
     sock = s;
     s.onopen = () => {
       if (stopped || sock !== s) return;
@@ -277,11 +306,27 @@ export function openChatSocket(url, handlers = {}, options = {}) {
       // a server restart drops the socket: each (re)open is when a deploy may have changed the pages
       void checkBuild();
     };
-    s.onclose = () => {
+    s.onclose = (ev) => {
       if (stopped || sock !== s) return;
       sock = null;
-      setStatus("reconnecting");
-      retryTimer = timers.setTimeout(connect, retryDelay(tries++, firstMs, maxMs));
+      let reopen = true;
+      let thrown;
+      let threw = false;
+      try {
+        reopen = handlers.onClose?.(/** @type {SocketClose} */ (ev ?? {}), attempt) !== false;
+      } catch (e) {
+        thrown = e;
+        threw = true;
+      }
+      if (reopen) {
+        setStatus("reconnecting");
+        retryTimer = timers.setTimeout(connect, retryDelay(tries++, firstMs, maxMs));
+      } else {
+        stopped = true;
+        if (staleTimer !== undefined) timers.clearTimeout(staleTimer);
+        setStatus("stopped"); // told: the socket ended itself on the app's word, and a status display reads it here
+      }
+      if (threw) throw thrown;
     };
     s.onmessage = (ev) => {
       if (stopped || sock !== s) return;

@@ -1486,7 +1486,7 @@ def record_campaign_call(
         arm did not break or miss; or a floor or bar is named twice.
     :raises ConflictError: The campaign changed while its readings were read.
     """
-    _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="call")
+    refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="call")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
     bundle = _decision_bundle(host, campaign, analysis_id)
     readings = bundle.readings
@@ -1541,7 +1541,7 @@ def record_campaign_call(
     return _save_call(host.storage, campaign, call)
 
 
-def _refuse_a_misnamed_maker(made_by: Maker | None, model: str | None, on_behalf_of: str | None, *, what: str) -> None:
+def refuse_a_misnamed_maker(made_by: Maker | None, model: str | None, on_behalf_of: str | None, *, what: str) -> None:
     """Refuse a model named on what no model made, or a model's ``what`` naming no model.
 
     :raises ValidationFailedError: ``model`` is set exactly when ``made_by`` is not ``model``, or ``on_behalf_of`` is
@@ -1640,7 +1640,7 @@ def record_arm_disposition(
         campaign's report, or frozen over a bundle of a shape this build no longer reads.
     :raises ConflictError: The campaign changed while its readings were read.
     """
-    _refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
+    refuse_a_misnamed_maker(made_by, model, on_behalf_of, what="disposition")
     campaign = _load_campaign(host.storage, campaign_id, scope_id)
     bundle = _decision_bundle(host, campaign, analysis_id)
     decided = _named_arm(bundle, campaign_id, arm)

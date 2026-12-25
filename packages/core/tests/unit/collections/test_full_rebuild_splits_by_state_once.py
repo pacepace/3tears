@@ -402,8 +402,8 @@ async def test_a_states_part_costs_no_pass_over_the_tables_chunks(tmp_path: Path
     runs = 4
     many = await asyncio.to_thread(_staged_publishes, tmp_path / "many", _PAGE_ROWS, runs + 1)
     few = await asyncio.to_thread(_staged_publishes, tmp_path / "few", _REAL_CHUNKS * _PAGE_ROWS, runs + 1)
-    assert _chunks(*many[0]) == _REAL_CHUNKS
-    assert _chunks(*few[0]) == _STATES
+    assert await asyncio.to_thread(_chunks, *many[0]) == _REAL_CHUNKS
+    assert await asyncio.to_thread(_chunks, *few[0]) == _STATES
     many_seconds = await _publish_cpu_seconds(many)
     few_seconds = await _publish_cpu_seconds(few)
     said = f"published in {_REAL_CHUNKS:,} chunks {many_seconds:.3f} s, in {_STATES} chunks {few_seconds:.3f} s"

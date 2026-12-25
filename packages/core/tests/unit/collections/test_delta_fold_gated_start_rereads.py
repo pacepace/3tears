@@ -256,8 +256,10 @@ async def test_a_gated_start_rereads_the_withheld_states_parts_flags_the_table_a
 
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == IL_COMMITTED, "the copy serves a row of a write that never committed IL"
-        assert copy.votes("VA") == {1: 1, 2: 1}
+        assert await asyncio.to_thread(copy.votes, "IL") == IL_COMMITTED, (
+            "the copy serves a row of a write that never committed IL"
+        )
+        assert await asyncio.to_thread(copy.votes, "VA") == {1: 1, 2: 1}
 
 
 async def test_a_second_gated_start_reads_nothing(tmp_path: Path, workers: ProcessWorkers) -> None:
@@ -385,7 +387,7 @@ async def test_an_older_writer_s_committed_clear_before_the_state_s_last_commit_
 
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == IL_COMMITTED
+        assert await asyncio.to_thread(copy.votes, "IL") == IL_COMMITTED
 
 
 OH = "state:OH"
@@ -442,8 +444,10 @@ async def test_only_the_states_an_unstamped_clear_may_have_emptied_stay_unvouche
 
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("OH") == OH_COMMITTED
-        assert copy.votes("IL") == dict.fromkeys(_RESCUED, 5), "IL served other than as the rescue committed it"
+        assert await asyncio.to_thread(copy.votes, "OH") == OH_COMMITTED
+        assert await asyncio.to_thread(copy.votes, "IL") == dict.fromkeys(_RESCUED, 5), (
+            "IL served other than as the rescue committed it"
+        )
 
 
 @pytest.mark.parametrize("unstamped_clear", [False, True])
@@ -594,7 +598,7 @@ async def test_an_operator_reset_leaves_no_withheld_state_doubted(
 
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == {}
+        assert await asyncio.to_thread(copy.votes, "IL") == {}
 
 
 @pytest.mark.parametrize("recreate", [False, True], ids=["truncate", "recreate"])
@@ -623,7 +627,7 @@ async def test_a_rebuild_after_an_operator_reset_counts_the_withheld_states(
         await folds.close()
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == {}
+        assert await asyncio.to_thread(copy.votes, "IL") == {}
 
 
 async def test_rows_a_write_committed_after_an_operator_reset_count(tmp_path: Path, workers: ProcessWorkers) -> None:
@@ -652,7 +656,7 @@ async def test_rows_a_write_committed_after_an_operator_reset_count(tmp_path: Pa
         await folds.close()
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == {1: 6, 2: 6}
+        assert await asyncio.to_thread(copy.votes, "IL") == {1: 6, 2: 6}
 
 
 @pytest.mark.parametrize("unstamped_clear", ["run", "reset"])
@@ -674,7 +678,7 @@ async def test_an_unstamped_clear_older_than_an_operator_reset_is_no_doubt(
         await folds.close()
     async with _Copy(tmp_path, world) as copy:
         await copy.follower.catch_up()
-        assert copy.votes("IL") == {}
+        assert await asyncio.to_thread(copy.votes, "IL") == {}
 
 
 @pytest.mark.parametrize("unstamped_clear", ["run", "reset"])

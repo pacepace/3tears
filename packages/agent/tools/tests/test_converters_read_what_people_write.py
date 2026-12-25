@@ -12,6 +12,7 @@ from datetime import UTC, datetime
 
 import pytest
 
+from threetears.agent.tools.base_tool import MALFORMED_REQUEST, TearsTool
 from threetears.agent.tools.builtin.calculator import CalculatorTool
 from threetears.agent.tools.builtin.date_math import DateMathTool
 from threetears.agent.tools.builtin.timezone_converter import TimezoneConverterTool
@@ -242,3 +243,39 @@ class TestDateMath:
     @pytest.mark.parametrize("zone", ["Asia/Tokyo", "UTC"])
     def test_a_zone_already_on_saturday_says_saturday(self, zone: str) -> None:
         assert _dates(person_zone=zone).startswith("Saturday, October 10, 2026")
+
+
+class TestTheArgumentRulesAreTheCallBoundarys:
+    """A combination the body would refuse is refused by run before the tool runs, and the schema says it."""
+
+    @pytest.mark.parametrize(
+        ("tool", "arguments", "says"),
+        [
+            (DateMathTool(clock=_frozen), {"add": "3 days", "until": "Dec 25"}, "Give add or until, never both."),
+            (TimezoneConverterTool(clock=_frozen), {"time_str": "3pm"}, "Give at least one of from_timezone and"),
+            (UnitConverterTool(), {"to_unit": "cm"}, "Give at least one of value, quantity and from_unit."),
+            (UnitConverterTool(), {"value": 5, "to_unit": "cm"}, "value was given without from_unit."),
+        ],
+    )
+    def test_a_call_that_breaks_a_rule_is_a_malformed_request(
+        self, tool: TearsTool, arguments: dict[str, object], says: str
+    ) -> None:
+        result = asyncio.run(tool.run(**arguments))
+
+        assert result.success is False
+        assert result.error_code == MALFORMED_REQUEST
+        assert result.content.startswith("[TOOL ERROR]")
+        assert says in result.content
+
+    @pytest.mark.parametrize("tool", [DateMathTool(), TimezoneConverterTool(), UnitConverterTool()])
+    def test_each_rule_is_said_on_every_argument_it_is_on(self, tool: TearsTool) -> None:
+        properties = tool.mcp_schema().input_schema["properties"]
+
+        assert tool.argument_rules
+        for rule in tool.argument_rules:
+            for field in rule.described_on():
+                assert rule.sentence in properties[field]["description"]
+
+    def test_a_value_with_its_unit_and_a_unit_holding_its_amount_both_run(self) -> None:
+        assert _units(value=1, from_unit="km", to_unit="m").startswith("1 km = 1000 m")
+        assert _units(from_unit="5 feet", to_unit="cm").startswith("5 feet = 152.4 cm")

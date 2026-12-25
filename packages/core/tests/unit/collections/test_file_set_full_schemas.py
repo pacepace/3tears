@@ -4,6 +4,7 @@ table declares to merge the cut's chain."""
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 from collections.abc import AsyncIterator
@@ -122,7 +123,7 @@ async def test_a_schema_not_its_recorded_digest_is_refused(writer: FileSetWriter
     spec = await _written(writer)
     with pytest.raises(FullSchemaUnfitError, match="panel"):
         read_live_full_schemas(root, spec.set_name, spec.cut, {"panel": ("shown",)})
-    _recorded(root, spec, lambda entry: entry["defined"].update({"counts": "k1:" + "0" * 16}))
+    await asyncio.to_thread(_recorded, root, spec, lambda entry: entry["defined"].update({"counts": "k1:" + "0" * 16}))
     with pytest.raises(FullSchemaUnfitError, match="counts"):
         read_live_full_schemas(root, spec.set_name, spec.cut, _KEYS)
     # the other table still answers: the refusal is of the table that does not fit
@@ -136,10 +137,10 @@ async def test_a_columns_only_record_is_held_to_the_columns(writer: FileSetWrite
     # the columns-only form as the module's docs spell it: each column's name and type, hashed, 16 hex
     columns = [[field.name, str(field.type)] for field in _PANEL]
     columns_only = hashlib.sha256(json.dumps(columns, separators=(",", ":")).encode()).hexdigest()[:16]
-    _recorded(root, spec, lambda entry: entry["defined"].update({"panel": columns_only}))
+    await asyncio.to_thread(_recorded, root, spec, lambda entry: entry["defined"].update({"panel": columns_only}))
     _, schemas = read_live_full_schemas(root, spec.set_name, spec.cut, {"panel": ("anything",)})
     assert schemas["panel"].equals(_PANEL)
-    _recorded(root, spec, lambda entry: entry["defined"].update({"panel": "0" * 16}))
+    await asyncio.to_thread(_recorded, root, spec, lambda entry: entry["defined"].update({"panel": "0" * 16}))
     with pytest.raises(FullSchemaUnfitError):
         read_live_full_schemas(root, spec.set_name, spec.cut, {"panel": _KEYS["panel"]})
 
@@ -152,6 +153,6 @@ async def test_no_record_no_table_or_no_chain_is_refused(writer: FileSetWriter, 
     spec = await _written(writer)
     with pytest.raises(FullSchemaUnfitError, match="other"):
         read_live_full_schemas(root, spec.set_name, spec.cut, {"other": ("race_id",)})
-    _recorded(root, spec, lambda entry: entry.pop("defined"))
+    await asyncio.to_thread(_recorded, root, spec, lambda entry: entry.pop("defined"))
     with pytest.raises(FullSchemaUnfitError, match="records no definition"):
         read_live_full_schemas(root, spec.set_name, spec.cut, _KEYS)

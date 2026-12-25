@@ -136,6 +136,7 @@ import time
 import warnings
 import urllib.request
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterable, Iterator, Mapping, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import AsyncExitStack, asynccontextmanager, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
@@ -1694,14 +1695,19 @@ class StandaloneTransport:
             backoff sleeps are all spent out of it, never one copy of it
             each
         :ptype timeout_seconds: float | None
-        :return: the completed exchange, with the attempt count on it
+        :return: the completed exchange, with the attempt count on it. A
+            non-2xx answer whose body does not decode comes back with its
+            status and headers, an empty ``body`` and ``content_undecodable``
+            saying why, so the adapter still maps the status (a 429's
+            ``Retry-After``)
         :rtype: TransportResponse
         :raises threetears.search.contracts.errors.TimedOut: when the
             attempts timed out, or when the whole-call bound ran out before
             another attempt could be made
         :raises threetears.search.contracts.errors.TransportFailed: on a
-            refused address, a refused redirect, or a connect/protocol
-            failure that outlasted the attempts
+            refused address, a refused redirect, a connect/protocol
+            failure that outlasted the attempts, a 2xx body that does not
+            decode, or a worker that died decoding the body ("try again")
         :raises threetears.search.contracts.errors.LocalCapExceeded: when a
             response body exceeds the configured cap (SR-G5)
         """
@@ -1773,8 +1779,9 @@ class StandaloneTransport:
         :raises threetears.search.contracts.errors.TimedOut: when the attempts
             timed out, or the whole-call bound ran out before another fit
         :raises threetears.search.contracts.errors.TransportFailed: on a
-            refused address, a refused redirect, or a connect/protocol failure
-            that outlasted the attempts
+            refused address, a refused redirect, a connect/protocol failure
+            that outlasted the attempts, or a worker that died decoding the
+            body ("try again")
         :raises threetears.search.contracts.errors.LocalCapExceeded: when the
             body exceeds the effective cap, or the content-type gate refuses
         """
@@ -1935,7 +1942,9 @@ class StandaloneTransport:
         :ptype timeout_seconds: float | None
         :param undecodable_is_an_answer: answer a body that does not decode
             as what was received (``fetch``), rather than raise (``request``,
-            whose caller parses the body and has no use for its fingerprint)
+            whose caller parses the body and has no use for its fingerprint).
+            Either way a non-2xx answer comes back: its status and headers
+            (``Retry-After``) are what its caller acts on, not its body
         :ptype undecodable_is_an_answer: bool
         :return: the completed exchange, with the attempt count on it
         :rtype: TransportResponse
@@ -1966,7 +1975,8 @@ class StandaloneTransport:
         outcome = await self._retrying(url, timeout_seconds=timeout_seconds, attempt_once=attempt_once)
         read, final_url, response_headers = outcome.value
         elapsed = self._clock() - outcome.started
-        if read.undecodable is not None and not undecodable_is_an_answer:
+        succeeded = 200 <= outcome.status_code < 300
+        if read.undecodable is not None and not undecodable_is_an_answer and succeeded:
             raise TransportFailed(
                 f"the response from {final_url} could not be decoded: {read.undecodable}",
                 spend=Spend(wall_clock_seconds=elapsed, bytes_transferred=read.received_length),
@@ -2586,6 +2596,8 @@ class StandaloneTransport:
         :rtype: _ReadBody
         :raises threetears.search.contracts.errors.LocalCapExceeded: when
             the received or the decoded body exceeds the cap
+        :raises threetears.search.contracts.errors.TransportFailed: when the
+            worker decoding the body died (``BrokenProcessPool``), "try again"
         """
         self._refuse_declared_overrun(response, url, max_bytes=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen)
         codings = _content_codings(response.headers.get("content-encoding"))
@@ -2601,9 +2613,22 @@ class StandaloneTransport:
             return _ReadBody(
                 body=b"", received_length=total, received_sha1_base32="", content_encoding=codings, undecodable=None
             )
-        body, fingerprint, undecodable, decoded_past_cap = await run_job(
-            self._workers, received_body, tuple(chunks), codings, max_bytes
-        )
+        try:
+            body, fingerprint, undecodable, decoded_past_cap = await run_job(
+                self._workers, received_body, tuple(chunks), codings, max_bytes
+            )
+        except BrokenProcessPool as exc:
+            # The worker died, not the upstream: the read failed typed, worth trying again (the host's pool replaces
+            # itself at its next job), and every other body in the pool's hands fails the same way, each its own read.
+            _logger.warning(
+                "the worker decoding a response body died; that read failed",
+                extra={"extra_data": {"url": url, "received_bytes": total, "error": str(exc)}},
+            )
+            raise TransportFailed(
+                f"the worker decoding the response from {url} stopped before it finished; try again",
+                spend=Spend(wall_clock_seconds=elapsed, bytes_transferred=bytes_seen + total),
+                remediation="try again",
+            ) from exc
         if decoded_past_cap is not None:
             raise self._over_cap(url, decoded_past_cap, cap=max_bytes, elapsed=elapsed, bytes_seen=bytes_seen + total)
         return _ReadBody(

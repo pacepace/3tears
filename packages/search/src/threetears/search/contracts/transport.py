@@ -174,11 +174,13 @@ class TransportResponse:
     #: response with no content coding (the received bytes are the body);
     #: None exactly when :attr:`received_sha1_base32` is.
     content_encoding: tuple[str, ...] | None = None
-    #: why the received bytes could not be content-decoded (an unknown
-    #: coding, bytes that do not match the header), or None when they were.
-    #: When set, ``body`` is empty and stands for nothing: a decoded body is
-    #: never invented, and the received facts above say what arrived. Only
-    #: :meth:`FetchTransport.fetch` answers this way; ``request`` raises.
+    #: why the received bytes could not be content-decoded (a coding the
+    #: implementation does not decode, bytes that do not match the header),
+    #: or None when they were. When set, ``body`` is empty and stands for
+    #: nothing: a decoded body is never invented, and the received facts
+    #: above say what arrived. :meth:`FetchTransport.fetch` answers this
+    #: way; ``request`` raises for a 2xx and answers a non-2xx this way, so
+    #: its status and headers still reach the adapter.
     content_undecodable: str | None = None
 
     def __post_init__(self) -> None:

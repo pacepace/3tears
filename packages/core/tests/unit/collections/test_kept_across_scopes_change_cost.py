@@ -131,10 +131,10 @@ async def test_one_states_change_reads_and_writes_its_own_rows_of_a_table_kept_a
         night = [(state, geo, 1) for state in _STATES for geo in range(_ROWS_A_STATE)]
         await _applied(shared, _rows(*night), mark=1)
         assert len(shared.rows(copy_hooks.MIRRORED)) == len(_STATES) * _ROWS_A_STATE
-        before = _parts(shared)
+        before = await asyncio.to_thread(_parts, shared)
         change = [(_CHANGED, geo, 2) for geo in range(_ROWS_A_STATE)]
         await _applied(shared, _rows(*change), mark=2)
-        after = _parts(shared)
+        after = await asyncio.to_thread(_parts, shared)
         # the change is in and nothing else moved: every other state's rows as the night left them
         held = shared.rows(copy_hooks.MIRRORED)
         assert sorted(row for row in held if row[0] == _CHANGED) == sorted(change)
@@ -188,7 +188,7 @@ async def test_a_keyed_read_of_a_table_kept_across_scopes_maps_the_parts_its_key
     try:
         current = shared.store.current
         assert current is not None
-        files = held_parts(shared.store.root, current.name, copy_hooks.MIRRORED)
+        files = await asyncio.to_thread(held_parts, shared.store.root, current.name, copy_hooks.MIRRORED)
         assert len(files) == len(_STATES)
         found = keyed_prefix_rows(
             files, _PER_STATE, pa.table({"state": pa.array([_CHANGED], pa.string())}), copy_hooks.MIRRORED_SCHEMA

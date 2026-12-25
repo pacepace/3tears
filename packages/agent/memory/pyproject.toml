@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "3tears-agent-memory"
-version = "0.101.0"
+version = "0.102.0"
 description = "Memory system for LLM agents -- extraction, retrieval, hybrid search, and MMR reranking"
 readme = "README.md"
 requires-python = ">=3.14"
@@ -22,11 +22,13 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "3tears>=0.101.0,<0.102.0",
-    "3tears-agent-acl>=0.101.0,<0.102.0",
-    "3tears-langgraph>=0.101.0,<0.102.0",
-    "3tears-nats>=0.101.0,<0.102.0",
-    "3tears-observe>=0.101.0,<0.102.0",
+    "3tears>=0.102.0,<0.103.0",
+    "3tears-agent-acl>=0.102.0,<0.103.0",
+    "3tears-interfaces>=0.102.0,<0.103.0",  # message_text: the text of a model's reply
+    "3tears-langgraph>=0.102.0,<0.103.0",
+    "3tears-nats>=0.102.0,<0.103.0",
+    "3tears-observe>=0.102.0,<0.103.0",
+    "3tears-tool-contract>=0.102.0,<0.103.0",  # the argument rules its tool inputs hold (HoldsArgumentRules)
     "pgvector",
     "uuid-utils",  # uuid7 ids (memory.tools, .dream, .extraction)
     "langchain-core",
@@ -50,6 +52,8 @@ packages = ["src/threetears"]
 [tool.uv.sources]
 3tears = { workspace = true }
 3tears-agent-acl = { workspace = true }
+3tears-interfaces = { workspace = true }
 3tears-langgraph = { workspace = true }
 3tears-nats = { workspace = true }
 3tears-observe = { workspace = true }
+3tears-tool-contract = { workspace = true }

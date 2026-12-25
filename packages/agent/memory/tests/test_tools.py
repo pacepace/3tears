@@ -17,11 +17,34 @@ from threetears.agent.memory.tools import (
     ChunkSearchInput,
     MemoryRecallInput,
     MemorySearchInput,
+    MemoryUpdateInput,
     load_memory_search_tool,
 )
 
 
 # -- Input schema validation --------------------------------------------------
+
+
+class TestMemoryUpdateInput:
+    """an empty memory_type or alias is no change, as memory_update reads it, so a call giving only those is refused
+    by the schema, naming what to give, before the tool runs."""
+
+    @pytest.mark.parametrize("fields", [{}, {"memory_type": ""}, {"alias": ""}, {"memory_type": "", "alias": ""}])
+    def test_a_call_naming_no_change_is_refused(self, fields: dict[str, str]) -> None:
+        with pytest.raises(
+            ValidationError,
+            match="none of content, memory_type or alias was given. Give at least one of content, memory_type and alias.",
+        ):
+            MemoryUpdateInput(memory_id="m", **fields)
+
+    @pytest.mark.parametrize("field", ["content", "memory_type", "alias"])
+    def test_the_schema_the_model_reads_says_the_rule(self, field: str) -> None:
+        description = MemoryUpdateInput.model_json_schema()["properties"][field]["description"]
+        assert description.endswith(" Give at least one of content, memory_type and alias.")
+
+    @pytest.mark.parametrize("fields", [{"content": "new"}, {"memory_type": "fact"}, {"alias": "home"}])
+    def test_one_change_is_taken(self, fields: dict[str, str]) -> None:
+        assert MemoryUpdateInput(memory_id="m", **fields).memory_id == "m"
 
 
 class TestMemorySearchInput:
@@ -46,8 +69,13 @@ class TestMemorySearchInput:
             MemorySearchInput()
 
     def test_empty_query_no_ids_raises(self) -> None:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="none of query, ids or alias was given"):
             MemorySearchInput(query="")
+
+    @pytest.mark.parametrize("field", ["query", "ids", "alias"])
+    def test_the_schema_the_model_reads_says_the_rule(self, field: str) -> None:
+        description = MemorySearchInput.model_json_schema()["properties"][field]["description"]
+        assert description.endswith(" Give at least one of query, ids and alias.")
 
     def test_type_filter(self) -> None:
         inp = MemorySearchInput(query="test", type_filter="preference")
@@ -113,8 +141,17 @@ class TestMemoryRecallInput:
             )
 
     def test_missing_memory_id_raises(self) -> None:
-        with pytest.raises(ValidationError):
+        with pytest.raises(ValidationError, match="none of memory_id or alias was given"):
             MemoryRecallInput()
+
+    def test_the_schema_the_model_reads_says_each_rule(self) -> None:
+        properties = MemoryRecallInput.model_json_schema()["properties"]
+        for field in ("memory_id", "alias"):
+            assert properties[field]["description"].endswith(" Give at least one of memory_id and alias.")
+        for field in ("chunk_query", "chunk_indexes", "chunk_id_after", "chunk_id_before"):
+            assert properties[field]["description"].endswith(
+                " Give at most one of chunk_query, chunk_indexes, chunk_id_after and chunk_id_before."
+            )
 
     def test_limit_clamping(self) -> None:
         with pytest.raises(ValidationError):

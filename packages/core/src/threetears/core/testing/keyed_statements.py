@@ -18,6 +18,15 @@ built on it fails loudly rather than matching rows it should not.
             return statement.update(self.rows)
         return statement.select(self.rows)
 
+A ranked read (:func:`~threetears.core.keyed.read_nearest`'s, by a vector's distance or a text query's rank) is
+read back by :func:`decode_nearest`, and its :class:`NearestStatement` answers the rows a test ranks for it as the
+database answers the statement: its limits, and the repeat guard of its one-statement joined form.
+
+.. code-block:: python
+
+    async def fetch(self, sql: str, *args: Any) -> list[dict[str, Any]]:
+        return decode_nearest(sql, args).answer(self.ranked_rows)
+
 A route test that stubs one row per read on a mock pool answers the helpers' reads by key with :func:`keyed_fetch`
 instead: each read by key of a table it names gets the next queued row, every other statement the test's own double.
 """
@@ -26,16 +35,18 @@ from __future__ import annotations
 
 import functools
 import re
-from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Final, Literal
 from unittest.mock import AsyncMock
 
 __all__ = [
     "KeyedStatement",
+    "NearestStatement",
     "as_lists",
     "bound_values",
     "decode",
+    "decode_nearest",
     "keyed_fetch",
 ]
 
@@ -75,6 +86,16 @@ _ORDER_ITEM: Final = re.compile(_IDENT + r"(?:\s+(ASC|DESC))?(?:\s+NULLS\s+(FIRS
 _TUPLE_IN: Final = re.compile(r"^\(([^)]*)\)\s+IN\s+\(SELECT\s+(.+)\)$", re.IGNORECASE)
 _UNNEST: Final = re.compile(r"unnest\(" + _PLACE + r"\)", re.IGNORECASE)
 _OPERATORS: Final = ("<=", ">=", "!=", "<>", "=", "<", ">")
+#: a ranked read's bound limits: the first its ranked read's, the last the rows the statement answers
+_NEAREST_LIMIT: Final = re.compile(r"\bLIMIT\s+\$(\d+)\b", re.IGNORECASE)
+#: what a ranked read orders by: a vector distance (pgvector's operator) or a text query's rank
+_NEAREST_RANK: Final = re.compile(r"<=>|\bts_rank(?:_cd)?\(", re.IGNORECASE)
+#: the one-statement joined ranked read's repeat guard: one row a key, the ranked rows counted before it drops any
+_NEAREST_DISTINCT: Final = re.compile(
+    r"\bSELECT\s+DISTINCT\s+ON\s+\((?P<on>[^)]*)\)\s+d\.\*\s*,\s*count\(\*\)\s+OVER\s+\(\)\s+AS\s+"
+    r'"?(?P<counted>\w+)"?\s+FROM\s+\(',
+    re.IGNORECASE,
+)
 
 
 @dataclass(frozen=True)
@@ -203,6 +224,79 @@ class _Sql:
     """a SET value written as SQL (a fragment), not bound."""
 
     text: str
+
+
+@dataclass(frozen=True)
+class NearestStatement:
+    """one ranked read :func:`~threetears.core.keyed.read_nearest` sent (by a vector's distance or a text query's
+    rank), read back: how many ranked rows it asks the store for, how many rows it answers, and, for the one-statement
+    joined read, the key it keeps a repeated ranked row once by and the column it counts the ranked rows under.
+
+    :ivar ask: the ranked rows its ranked read asks for (the statement's first ``LIMIT``)
+    :ivar kept: the rows it answers at most (its last ``LIMIT``; the same as ``ask`` when it has one)
+    :ivar distinct: the columns a ranked row the store answered twice is kept once by (``DISTINCT ON``); none when it
+        keeps every ranked row
+    :ivar counted: the column each row it answers carries the count of ranked rows under, taken before a repeat is
+        dropped; None when it counts none
+    """
+
+    ask: int
+    kept: int
+    distinct: tuple[str, ...] = ()
+    counted: str | None = None
+
+    def answer(self, ranked: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
+        """the rows the database answers the statement with when its ranked read finds ``ranked``: the first ``ask``,
+        each copy of a row after its first dropped (told by ``distinct``), each carrying the count of the ranked rows
+        under ``counted``, the first ``kept`` of them (copies).
+
+        The ranking is the caller's: ``ranked`` comes in the order the store ranks the rows (nearest, or best, first),
+        each row with every column the statement answers, a joined read's parent columns beside its own (one parent
+        a row).
+
+        :param ranked: the rows the ranked read finds, ranked
+        :ptype ranked: Iterable[Mapping[str, Any]]
+        :return: what the database would answer
+        :rtype: list[dict[str, Any]]
+        """
+        asked = [dict(row) for row in ranked][: self.ask]
+        rows = asked
+        if self.distinct:
+            seen: set[tuple[Any, ...]] = set()
+            rows = []
+            for row in asked:
+                told = tuple(row[column] for column in self.distinct)
+                if told not in seen:
+                    seen.add(told)
+                    rows.append(row)
+        if self.counted is not None:
+            for row in rows:
+                row[self.counted] = len(asked)
+        return rows[: self.kept]
+
+
+def decode_nearest(sql: str, args: Sequence[Any]) -> NearestStatement:
+    """read back one ranked read :func:`~threetears.core.keyed.read_nearest` rendered, by a vector's distance or a
+    text query's rank, with the values it was bound to; :meth:`NearestStatement.answer` then answers it over the rows
+    a test's store ranks.
+
+    :param sql: the statement
+    :ptype sql: str
+    :param args: its bound values, in placeholder order
+    :ptype args: Sequence[Any]
+    :return: the statement, read back
+    :rtype: NearestStatement
+    :raises ValueError: when the statement is no ranked read by a distance or a text rank under a bound ``LIMIT``
+    """
+    limits = _NEAREST_LIMIT.findall(sql)
+    if not limits or _NEAREST_RANK.search(sql) is None:
+        raise ValueError(f"not a ranked read the keyed helpers write: {sql}")
+    ask, kept = (int(args[int(place) - 1]) for place in (limits[0], limits[-1]))
+    repeat = _NEAREST_DISTINCT.search(sql)
+    if repeat is None:
+        return NearestStatement(ask=ask, kept=kept)
+    on = tuple(_column(item) for item in _split(repeat.group("on"), ","))
+    return NearestStatement(ask=ask, kept=kept, distinct=on, counted=repeat.group("counted"))
 
 
 def decode(sql: str, args: Sequence[Any]) -> KeyedStatement:

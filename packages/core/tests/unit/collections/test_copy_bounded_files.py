@@ -145,13 +145,13 @@ class TestFewFiles:
         all) were 200 files and 800 arrays a version; packed they are one file a 2 MiB."""
         rows = _rows_of([_state(n) for n in range(200)], 2_600)
         await backend.apply([ChangePage(ROWS, "results", rows)])
-        parts = _parts(store)
+        parts = await asyncio.to_thread(_parts, store)
         assert all(is_pack(part) for part in parts), sorted(parts)
         packs = math.ceil(rows.nbytes / PACK_TARGET_BYTES)
         assert len(parts) <= packs + 1, (len(parts), packs)
         # the table's packs, its schema file and packs index, the version's mark at most
-        assert _files(store) <= len(parts) + 3
-        assert _arrays(store) <= len(SCHEMA) * (packs + 1) + 2 * 2
+        assert await asyncio.to_thread(_files, store) <= len(parts) + 3
+        assert await asyncio.to_thread(_arrays, store) <= len(SCHEMA) * (packs + 1) + 2 * 2
         # 520k rows sorted twice took 0.38 s of loop CPU, over the 0.25 s stall limit: compare off the loop
         assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(rows)))
 
@@ -165,8 +165,8 @@ class TestFewFiles:
             for n in range(60):
                 await lane.apply([ChangePage(ROWS, "results", _rows(_state(n), 50, votes=n))])
                 await lane.drained()
-                most = max(most, len(_parts(store)))
-                assert _files(store) <= _MAX_VERSION_FILES
+                most = max(most, len(await asyncio.to_thread(_parts, store)))
+                assert await asyncio.to_thread(_files, store) <= _MAX_VERSION_FILES
             assert most <= 2, most
             assert lane.status().merges >= 1
             held = await asyncio.to_thread(_held, store)
@@ -184,9 +184,11 @@ class TestAChangeRewritesOnlyItsParts:
         """Flips if a change rewrites more than the pack it lands in: a vote in one small state rewrites that state's
         pack, and every other pack and the big state's own part keep their files."""
         small = [_state(n) for n in range(50)]
-        rows = pa.concat_tables([_rows_of(small, 2_600), _rows("BIG", 40_000)])
+        # 51 states' rows made on a thread: the test's setup, never a turn of its loop (0.843 s on brooks-14th-mbp at
+        # host factor 3.15, 2026-12-08: #1445)
+        rows = await asyncio.to_thread(lambda: pa.concat_tables([_rows_of(small, 2_600), _rows("BIG", 40_000)]))
         await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
-        before = _parts(store)
+        before = await asyncio.to_thread(_parts, store)
         packs = sorted(part for part in before if is_pack(part))
         assert len(packs) >= 2 and "BIG" in before, sorted(before)
         fix = _rows(_state(30), 1, votes=99)
@@ -194,7 +196,7 @@ class TestAChangeRewritesOnlyItsParts:
         written = [part for part, wrote in applied.parts["results"].items() if wrote]
         assert len(written) == 1 and is_pack(written[0]), applied.parts
         assert set(applied.parts) == {"results"}
-        after = _parts(store)
+        after = await asyncio.to_thread(_parts, store)
         assert set(after) == set(before)
         assert all(after[part] == before[part] for part in after if part != written[0])
         held = await asyncio.to_thread(_held, store)
@@ -207,21 +209,27 @@ class TestAChangeRewritesOnlyItsParts:
         """Flips if a pack grows without bound: a packed state given 3 MiB more moves to a part of its own as its
         pack is rewritten, the pack's other states kept in a pack, and no row lost."""
         small = [_state(n) for n in range(20)]
-        rows = _rows_of(small, 1_000)
+        rows = await asyncio.to_thread(_rows_of, small, 1_000)
         await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
-        assert all(is_pack(part) for part in _parts(store))
-        grown = _rows(_state(5), 120_000, start=1_000)
+        assert all(is_pack(part) for part in await asyncio.to_thread(_parts, store))
+        grown = await asyncio.to_thread(_rows, _state(5), 120_000, start=1_000)
         assert grown.nbytes >= PACK_TARGET_BYTES + TEST_PACK_BELOW_BYTES
         await backend.apply([ChangePage(ROWS, "results", grown)])
-        parts = _parts(store)
+        parts = await asyncio.to_thread(_parts, store)
         assert _state(5) in parts, sorted(parts)
         assert any(is_pack(part) for part in parts)
         assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(pa.concat_tables([rows, grown]))))
         current = store.current
         assert current is not None
-        with read_version(store.root, current.name) as mapped:
-            index = mapped.tables[f"{_PACKED}results"]
-            assert _state(5) not in index.column(0).to_pylist()
+        version = current.name
+
+        def packed_scopes() -> list[str]:
+            with read_version(store.root, version) as mapped:
+                index = mapped.tables[f"{_PACKED}results"]
+                scopes: list[str] = index.column(0).to_pylist()
+                return scopes
+
+        assert _state(5) not in await asyncio.to_thread(packed_scopes)
 
 
 class TestTheFileBound:
@@ -235,11 +243,11 @@ class TestTheFileBound:
         try:
             rows = _rows_of([_state(n) for n in range(20)], 2_600)
             applied = await backend.apply([ChangePage(ROWS, "results", rows)], whole={"results"})
-            assert len(_parts(store)) == 20
+            assert len(await asyncio.to_thread(_parts, store)) == 20
             assert applied.files > 8 and applied.merge_due
             while await backend.merge() is not None:
                 pass
-            assert _files(store) <= 8, sorted(_parts(store))
+            assert await asyncio.to_thread(_files, store) <= 8, sorted(await asyncio.to_thread(_parts, store))
             assert await asyncio.to_thread(lambda: _held(store).equals(_sorted(rows)))
         finally:
             await backend.close()
@@ -276,10 +284,15 @@ class TestTheRecordIsNeverPacked:
                     *(ChangePage(ROWS, record, _record(backend, m, 5)) for m in minutes),
                 ]
             )
-            assert all(is_pack(part) for part in _parts(store)), sorted(_parts(store))
+            assert all(is_pack(part) for part in await asyncio.to_thread(_parts, store)), sorted(
+                await asyncio.to_thread(_parts, store)
+            )
             current = store.current
             assert current is not None
-            before = {part: os.stat(path).st_ino for part, path in held_parts(store.root, current.name, record).items()}
+            before = {
+                part: os.stat(path).st_ino
+                for part, path in (await asyncio.to_thread(held_parts, store.root, current.name, record)).items()
+            }
             assert sorted(before) == [str(minute) for minute in minutes]
             # a new small state and a new 5-row bucket: each lands as a part, and the packing pass packs the state alone
             applied = await backend.apply(
@@ -288,19 +301,24 @@ class TestTheRecordIsNeverPacked:
                     ChangePage(ROWS, record, _record(backend, minutes[-1] + 1, 5)),
                 ]
             )
-            assert applied.merge_due and _state(99) in _parts(store)
+            assert applied.merge_due and _state(99) in await asyncio.to_thread(_parts, store)
             merged = 0
             while await backend.merge() is not None:
                 merged += 1
             assert merged >= 1
-            assert all(is_pack(part) for part in _parts(store)), sorted(_parts(store))
+            assert all(is_pack(part) for part in await asyncio.to_thread(_parts, store)), sorted(
+                await asyncio.to_thread(_parts, store)
+            )
             current = store.current
             assert current is not None
-            after = {part: os.stat(path).st_ino for part, path in held_parts(store.root, current.name, record).items()}
+            after = {
+                part: os.stat(path).st_ino
+                for part, path in (await asyncio.to_thread(held_parts, store.root, current.name, record)).items()
+            }
             assert sorted(after) == [str(minute) for minute in [*minutes, minutes[-1] + 1]]
             assert all(after[part] == before[part] for part in before)
             assert f"{_PACKED}{record}" not in {
-                name.partition("@")[0] for name in version_files(store.root, current.name)
+                name.partition("@")[0] for name in await asyncio.to_thread(version_files, store.root, current.name)
             }
         finally:
             await backend.close()
@@ -322,7 +340,7 @@ class TestReloads:
         try:
             states = [_state(n) for n in range(10)]
             await lane.apply([ChangePage(ROWS, "results", _rows_of(states, 100))], whole={"results"})
-            assert all(is_pack(part) for part in _parts(store))
+            assert all(is_pack(part) for part in await asyncio.to_thread(_parts, store))
             reload = await reloads.reload(
                 [ChangePage(ROWS, "results", _rows(_state(3), 5, votes=42, start=200))],
                 scopes={"results": ReloadScope("state", frozenset({_state(3)}))},
@@ -481,8 +499,13 @@ class TestApplyPieces:
             assert held.filter(pc.equal(held["state"], "VA"))["votes"].to_pylist()[0] == 5
             current = store.current
             assert current is not None
-            with read_version(store.root, current.name) as mapped:
-                assert mapped.tables[copy_hooks.BULK].num_rows == bulk_rows
+            version = current.name
+
+            def bulk_held() -> int:
+                with read_version(store.root, version) as mapped:
+                    return int(mapped.tables[copy_hooks.BULK].num_rows)
+
+            assert await asyncio.to_thread(bulk_held) == bulk_rows
             assert store.refused == 0
         finally:
             gate.touch()

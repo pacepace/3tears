@@ -9,12 +9,16 @@ serving its tools locally installs no NATS client, Postgres driver, LangGraph or
 
 from __future__ import annotations
 
+import dataclasses
+import functools
 from abc import ABC, abstractmethod
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Final
 
 from threetears.observe import contain, get_logger
 
+from threetears.tool_contract.argument_rules import ArgumentRule, given_arguments, with_argument_rules
 from threetears.tool_contract.coercion import normalize_kwargs
 
 if TYPE_CHECKING:
@@ -30,6 +34,7 @@ __all__ = [
     "MALFORMED_REQUEST",
     "PERMISSION_DENIED",
     "TOOL_AUTHORIZATION_UNAVAILABLE",
+    "TOOL_ERROR_PREFIX",
     "TOOL_NOT_READY",
     "TOOL_RESULT_ERROR_CODES",
     "MCPToolDefinition",
@@ -38,6 +43,9 @@ __all__ = [
 ]
 
 _log = get_logger(__name__)
+
+#: how the text of a failed call opens, so a reader of the text alone (a model, a transcript) knows it failed
+TOOL_ERROR_PREFIX: Final[str] = "[TOOL ERROR]"
 
 #: what the call changes was changed by someone else at the same moment -- the tool's write lost
 #: its compare-and-swap race past any bounded re-read and retry, and nothing was written. the caller
@@ -261,6 +269,13 @@ class TearsTool(ABC):
         (the default) keeps ``requires_confirmation`` exactly as before: ``True``
         means always ask the default approvers. A rule gates the tool whether or
         not ``requires_confirmation`` is set.
+    :cvar argument_rules: which arguments a call may give together, beyond the schema's ``required``: at least
+        one of some, never two together, one that needs another
+        (:mod:`threetears.tool_contract.argument_rules`). ``run`` refuses a call that breaks one before
+        ``execute`` runs, as ``MALFORMED_REQUEST`` naming the arguments to give, and the base passes the schema
+        every ``mcp_schema`` returns through :func:`~threetears.tool_contract.argument_rules.with_argument_rules`,
+        so each argument's description says the rule on every face that reads the schema. A subclass declares
+        the rules and writes its schema plainly; it never applies them itself. Empty by default.
     """
 
     tool_eligible: bool = True
@@ -271,6 +286,7 @@ class TearsTool(ABC):
     face_rest: RestAffordance | None = None
     requires_confirmation: bool = False
     confirmation: ConfirmationRule | None = None
+    argument_rules: tuple[ArgumentRule, ...] = ()
 
     def __init_subclass__(cls, **kwargs: Any) -> None:
         """enforce the run/execute contract at subclass-creation time.
@@ -285,9 +301,16 @@ class TearsTool(ABC):
         check here would wrongly reject those intermediate-base
         dispatch patterns.
 
+        the class's own ``mcp_schema`` is wrapped so the schema it returns says
+        :attr:`argument_rules`: ``run`` holds the rules for every subclass, so
+        the base states them for every subclass too, and every reader of the
+        schema (``run``'s coercion, the mesh registration, the MCP face, the
+        LangChain adapter, a consumer's own) reads the rules without asking.
+
         :param kwargs: forwarded to ``object.__init_subclass__``
         :ptype kwargs: Any
-        :raises TypeError: when ``run`` is overridden by a subclass
+        :raises TypeError: when ``run`` is overridden by a subclass, or ``mcp_schema`` is a property, classmethod or
+            staticmethod, which is not called with the tool
         """
         super().__init_subclass__(**kwargs)
         if "run" in cls.__dict__:
@@ -297,24 +320,40 @@ class TearsTool(ABC):
                 "coercion. override ``execute`` instead."
             )
             raise TypeError(msg)
+        own = cls.__dict__.get("mcp_schema")
+        if own is None or getattr(own, "__isabstractmethod__", False):
+            return
+        if isinstance(own, property | classmethod | staticmethod) or not callable(own):
+            # none of these is called with the instance, so a wrapper could not read self.argument_rules
+            msg = (
+                f"{cls.__name__}.mcp_schema is not a method called with the tool; "
+                "the base states argument_rules through it"
+            )
+            raise TypeError(msg)
+        setattr(cls, "mcp_schema", _stating_argument_rules(own))
 
     async def run(self, **kwargs: Any) -> ToolResult:
-        """normalize loose LLM-supplied kwargs then dispatch to subclass.
+        """normalize loose LLM-supplied kwargs, hold the argument rules, then dispatch to subclass.
 
         coerces wrong-shape object/array values (empty strings or
         JSON-encoded strings) toward their declared JSON schema
         types, then calls subclass ``execute`` with the normalized
         kwargs. if ``mcp_schema`` itself raises, falls back to the
-        original kwargs so coercion never breaks a tool.
+        original kwargs so coercion never breaks a tool. a call that
+        breaks one of :attr:`argument_rules` is refused here, before
+        ``execute`` runs: a failed result coded ``MALFORMED_REQUEST``
+        whose text names what to give.
 
         :param kwargs: raw tool input parameters
         :ptype kwargs: Any
         :return: execution result from subclass ``execute``
         :rtype: ToolResult
         """
+        properties: dict[str, Any] = {}
         try:
             schema = self.mcp_schema()
             normalized = normalize_kwargs(kwargs, schema.input_schema)
+            properties = schema.input_schema.get("properties") or {}
         except Exception as exc:
             # coercion never breaks a tool: fall back to raw kwargs if
             # mcp_schema() or normalize_kwargs raises. log so the fallback
@@ -327,6 +366,15 @@ class TearsTool(ABC):
                 extra={"tool_class": type(self).__name__},
             )
             normalized = kwargs
+        # an argument sent at the value its schema declares as the default says what leaving it out says
+        defaults = {
+            name: spec["default"] for name, spec in properties.items() if isinstance(spec, dict) and "default" in spec
+        }
+        given = given_arguments(normalized, defaults)
+        broken = [refusal for rule in self.argument_rules if (refusal := rule.refusal(given)) is not None]
+        if broken:
+            refused = f"{TOOL_ERROR_PREFIX} {self.mcp_name()}: call refused, nothing ran: {' '.join(broken)}"
+            return ToolResult(success=False, content=refused, error=refused, error_code=MALFORMED_REQUEST)
         return await self.execute(**normalized)
 
     @abstractmethod
@@ -373,3 +421,27 @@ class TearsTool(ABC):
         :rtype: str
         """
         ...
+
+
+def _stating_argument_rules(mcp_schema: Callable[[Any], MCPToolDefinition]) -> Callable[[Any], MCPToolDefinition]:
+    """``mcp_schema`` returning its definition with the tool's argument rules said in its input schema.
+
+    :func:`~threetears.tool_contract.argument_rules.with_argument_rules` copies the schema and is idempotent, so a
+    subclass whose ``mcp_schema`` calls its parent's, or a schema that already says a rule, says each rule once.
+
+    :param mcp_schema: a subclass's own ``mcp_schema``
+    :ptype mcp_schema: Callable[[Any], MCPToolDefinition]
+    :return: the method the class is given in its place
+    :rtype: Callable[[Any], MCPToolDefinition]
+    """
+
+    @functools.wraps(mcp_schema)
+    def stating(self: TearsTool) -> MCPToolDefinition:
+        definition = mcp_schema(self)
+        if not self.argument_rules:
+            return definition
+        return dataclasses.replace(
+            definition, input_schema=with_argument_rules(definition.input_schema, self.argument_rules)
+        )
+
+    return stating

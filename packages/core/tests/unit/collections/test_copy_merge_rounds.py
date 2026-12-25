@@ -9,7 +9,7 @@ peaks, and the store held 6.84 of its 8 GiB while the superseded versions waited
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -106,6 +106,15 @@ def _written(root: Path, version: str) -> dict[str, VersionFile]:
     }
 
 
+def _rows_in(files: Iterable[VersionFile]) -> int:
+    """the rows of ``files``, each read whole: the async tests call it on a thread, never on the loop."""
+    rows = 0
+    for held in files:
+        with pa.memory_map(str(held.path), "r") as source:
+            rows += pa.ipc.open_file(source).read_all().num_rows
+    return rows
+
+
 def _reserved(store: SharedArrowStore) -> tuple[int, int, int, int]:
     status = store.status()
     return status["slots_open"], status["pieces_open"], status["handoffs_open"], status["reserved_bytes"]
@@ -146,14 +155,11 @@ class TestOneVersionARound:
             status = lane.status()
             assert (status.merges, status.merge_rounds) == (MERGES_DUE, 1)
             # the round wrote the merged parts alone, each once: every other part is the change's version's own file
-            written = _written(store.root, current.name)
+            written = await asyncio.to_thread(_written, store.root, current.name)
             assert set(written) == {
                 file_name(table, tier_part(state, 1, 1, 10)) for table in TABLES for state in STATES
             }
-            merged_rows = 0
-            for held in written.values():
-                with pa.memory_map(str(held.path), "r") as source:
-                    merged_rows += pa.ipc.open_file(source).read_all().num_rows
+            merged_rows = await asyncio.to_thread(_rows_in, written.values())
             # rows read and written: the ten merged runs of each (table, state), the change's run 11 left as it was
             assert merged_rows == MERGES_DUE * 10 * width
         finally:
@@ -172,7 +178,7 @@ class TestOneVersionARound:
             assert merged.merged == MERGES_DUE
             assert sum(len(one.written) for one in merged.merges) == MERGES_DUE
             assert {one.version for one in merged.merges} == {merged.version}
-            written = _written(store.root, merged.version)
+            written = await asyncio.to_thread(_written, store.root, merged.version)
             assert set(written) == {
                 file_name(table, tier_part(state, 1, 1, 10)) for table in TABLES for state in STATES
             }
@@ -226,11 +232,11 @@ class TestBounded:
         probe = _backend(probe_store)
         try:
             version = await _held_runs(probe, 20, range(1, 12))
-            files = version_files(probe_store.root, version)
+            files = await asyncio.to_thread(version_files, probe_store.root, version)
             groups = {
                 sum(
                     files[file_name(table, part)].nbytes
-                    for part in held_parts(probe_store.root, version, table)
+                    for part in await asyncio.to_thread(held_parts, probe_store.root, version, table)
                     if (tier := tier_of(part)) is not None and tier[0] == state and tier[3] <= 10
                 )
                 for table in TABLES
@@ -412,10 +418,10 @@ class TestRunTimesByScope:
             await lane.drained()
             # the policy was asked about that state alone, a table each, and handed its 11 runs
             # (the round after it looks at the state again, its parts rewritten, and finds nothing due)
-            first = _asked(asked)[: len(TABLES)]
+            first = (await asyncio.to_thread(_asked, asked))[: len(TABLES)]
             assert sorted(first) == [(table, 11) for table in TABLES]
-            assert {table for table, _ in _asked(asked)} == set(TABLES)
-            assert len(_asked(asked)) == 2 * len(TABLES)
+            assert {table for table, _ in await asyncio.to_thread(_asked, asked)} == set(TABLES)
+            assert len(await asyncio.to_thread(_asked, asked)) == 2 * len(TABLES)
             # the runs' times read: that state's held-runs part, 11 rows, whatever the states held (6 or 50)
             assert rounds[0].run_rows == 11
             assert rounds[0].merged == len(TABLES)
@@ -442,12 +448,12 @@ class TestRunTimesByScope:
             asked.unlink(missing_ok=True)
             await lane.apply(_timed_run(6, names[:1]))
             await lane.drained()
-            assert len(_asked(asked)) == len(TABLES) * len(names)
+            assert len(await asyncio.to_thread(_asked, asked)) == len(TABLES) * len(names)
             asked.unlink()
             # the next change looks at its own state alone
             await lane.apply(_timed_run(7, names[:1]))
             await lane.drained()
-            assert sorted(_asked(asked)) == [(table, 7) for table in TABLES]
+            assert sorted(await asyncio.to_thread(_asked, asked)) == [(table, 7) for table in TABLES]
             assert rounds == []  # nothing came due: no round published
         finally:
             await lane.close()
@@ -501,7 +507,7 @@ class TestRunTimesByScope:
             current = store.current
             assert current is not None
             for table in TABLES:
-                assert tier_part("VA", 1, 1, 10) in held_parts(store.root, current.name, table)
+                assert tier_part("VA", 1, 1, 10) in await asyncio.to_thread(held_parts, store.root, current.name, table)
         finally:
             gate.unlink(missing_ok=True)
             await lane.close()
@@ -548,7 +554,10 @@ class TestReviewed:
             current = store.current
             assert current is not None and current.name == applied.version
             for table in TABLES:
-                assert any(part.startswith("AK-r000000000012") for part in held_parts(store.root, current.name, table))
+                assert any(
+                    part.startswith("AK-r000000000012")
+                    for part in await asyncio.to_thread(held_parts, store.root, current.name, table)
+                )
         finally:
             await backend.close()
 

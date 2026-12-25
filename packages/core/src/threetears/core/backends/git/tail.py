@@ -33,6 +33,11 @@ from two clocks (the broker's and the committing process's), and the allowance c
 git's whole seconds. Within it, or from a log that does not stamp its ops, the number decides: the
 trailer is stale when it is ahead of the log, and stays so, in this process, until a newer trailer commit
 under the scope. Either way it becomes the checked form at the next commit under the scope.
+
+Only the op the newest trailer names and the ops after it are read again, so once origin holds that commit the
+ops below it are dropped from the log (:meth:`OpLogTail.pushed`, which :class:`GitRepo` calls after a push that
+carried a commit under the scope). Never before origin has it: a clone that lacks the commit would read an older
+trailer, whose op the log no longer holds.
 """
 
 from __future__ import annotations
@@ -54,7 +59,7 @@ if TYPE_CHECKING:
     from threetears.core.backends.git.repo import GitRepo
     from threetears.nats.oplog import AppendResult, OpRecord
 
-__all__ = ["OpLogLike", "OpLogTail", "PendingTail", "committed_seq_from"]
+__all__ = ["OpLogLike", "OpLogTail", "PendingTail", "PushedTail", "committed_seq_from"]
 
 log = get_logger(__name__)
 
@@ -142,6 +147,44 @@ class OpLogLike(Protocol):
         ...
 
 
+@runtime_checkable
+class _TrimmableOpLog(Protocol):
+    """an :class:`OpLogLike` that can drop the ops no reader needs again, with ``trim(keep_from=)``
+    (:class:`threetears.nats.OpLog` can). A log without it keeps every op; :class:`OpLogTail` trims only a log with it.
+    """
+
+    async def trim(self, *, keep_from: int) -> None:
+        """drop every op below ``keep_from``; it and every op after stay, numbered as they were.
+
+        :param keep_from: the first sequence to keep
+        :ptype keep_from: int
+        :return: None
+        :rtype: None
+        """
+        ...
+
+
+@runtime_checkable
+class PushedTail(Protocol):
+    """a :class:`PendingTail` told when origin holds every commit under its folder, so it can let go of what no
+    reader needs again. A tail that is not one is never told. :class:`OpLogTail` is one.
+
+    :ivar scope: the folder, relative to the root; ``None`` for the whole repository
+    """
+
+    scope: str | None
+
+    async def pushed(self, repo: GitRepo) -> None:
+        """origin took a push carrying a commit under the folder. Runs on the writer, under the repository's lock.
+
+        :param repo: the repository
+        :ptype repo: GitRepo
+        :return: None
+        :rtype: None
+        """
+        ...
+
+
 def committed_seq_from(message: str, trailer: str = DEFAULT_TRAILER) -> int:
     """the committed-through sequence a commit message records: its last ``trailer`` line (none: 0).
 
@@ -190,11 +233,14 @@ class _Read:
     :ivar committed: the committed-through sequence
     :ivar named: the op at ``committed``, when it was read (a checked trailer); ``None`` otherwise
     :ivar pending: the logged ops after ``committed``
+    :ivar unreached: why git reaches no op of this log, when ``named`` is ``None``: no trailer, one at 0, or a stale
+        one, and why it is stale
     """
 
     committed: int
     named: OpRecord | None
     pending: list[OpRecord]
+    unreached: str = ""
 
 
 class OpLogTail(Generic[OpT]):
@@ -205,6 +251,8 @@ class OpLogTail(Generic[OpT]):
 
     The log must keep every op after the newest trailer and the op that trailer names: the committed-through
     check reads that op back (a :class:`threetears.nats.OpLog` refuses a replay from an op it no longer holds).
+    Once origin holds that trailer's commit, the ops below it are never read again, so the tail trims them
+    (:meth:`pushed`, on a log with ``trim(keep_from=)``).
 
     :ivar scope: the folder its ops change; ``None`` for the whole repository
     :ivar oplog: the log
@@ -280,7 +328,7 @@ class OpLogTail(Generic[OpT]):
         grep = rf"^{self.trailer}:[[:space:]]*[0-9]+"
         found = await asyncio.to_thread(repo.git.last_commit, self.scope, grep=grep)
         if found is None:
-            return _Read(0, None, await self.records(0))
+            return _Read(0, None, await self.records(0), "no commit under the folder carries a trailer")
         sha, committed_at, message = found
         in_git = committed_seq_from(message, self.trailer)
         if self._stale_commit is not None and self._stale_commit != sha:
@@ -290,10 +338,10 @@ class OpLogTail(Generic[OpT]):
                 extra={"extra_data": {"key": repo.config.key, "scope": self.scope}},
             )
         if in_git == 0:
-            return _Read(0, None, await self.records(0))
+            return _Read(0, None, await self.records(0), "the newest trailer is at 0")
         recorded = _recorded_digest(message, self._hash_key)
         if recorded is None and self._stale_commit == sha:
-            return _Read(0, None, await self.records(0))
+            return _Read(0, None, await self.records(0), "the newest trailer is stale, as found before")
         held = await self.records(in_git - 1)
         if held and held[0].seq != in_git:
             raise GitStoreError(
@@ -320,7 +368,7 @@ class OpLogTail(Generic[OpT]):
                 "counts as uncommitted until a commit under the folder",
                 extra={"extra_data": {"key": repo.config.key, "scope": self.scope, "git": in_git, "why": why}},
             )
-        return _Read(0, None, await self.records(0))
+        return _Read(0, None, await self.records(0), f"the newest trailer, at {in_git}, is stale: {why}")
 
     async def records(self, after: int) -> list[OpRecord]:
         """the logged ops after sequence ``after``.
@@ -403,6 +451,49 @@ class OpLogTail(Generic[OpT]):
         if op is not None:
             trailers[self._hash_key] = _op_digest(op)
         return trailers
+
+    async def pushed(self, repo: GitRepo) -> None:
+        """origin holds every commit under the scope: drop the logged ops below the one the newest trailer names.
+
+        That op stays: the committed-through check reads it back, here and in a process that takes the repository
+        over. Nothing is dropped when no commit under the scope carries a trailer, when the trailer is stale or at
+        0 (every logged op is uncommitted then), or when the log has no ``trim(keep_from=)``.
+
+        :param repo: the repository; its HEAD is what origin took
+        :ptype repo: GitRepo
+        :return: None
+        :rtype: None
+        :raises GitStoreError: when the log holds ops after the trailer's but not the op it names
+        :raises OpLogError: when the log refuses the read or the trim
+        """
+        if not isinstance(self.oplog, _TrimmableOpLog):
+            self._trim_skipped(repo, "the op-log has no trim(keep_from=), so it keeps every op")
+            return
+        read = await self._read(repo)
+        if read.named is None:  # no trailer, a stale one, or 0: git reaches no op of this log
+            # said each push it holds: a folder whose trailer stays stale grows its op-log, and this line finds it
+            self._trim_skipped(repo, read.unreached)
+            return
+        await self.oplog.trim(keep_from=read.committed)
+        log.debug(
+            "git_store.tail.trimmed: the op-log keeps the op the newest trailer names and the ops after",
+            extra={"extra_data": {"key": repo.config.key, "scope": self.scope, "keep_from": read.committed}},
+        )
+
+    def _trim_skipped(self, repo: GitRepo, why: str) -> None:
+        """say, at DEBUG, that a push origin took trimmed nothing of this folder's op-log, and why.
+
+        :param repo: the repository
+        :ptype repo: GitRepo
+        :param why: what kept the trim from running
+        :ptype why: str
+        :return: None
+        :rtype: None
+        """
+        log.debug(
+            "git_store.tail.trim_skipped: origin took the push, and the op-log keeps every op",
+            extra={"extra_data": {"key": repo.config.key, "scope": self.scope, "why": why}},
+        )
 
     async def save(
         self,

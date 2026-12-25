@@ -8,11 +8,13 @@ PostgreSQL / YugabyteDB proof of each rewrite is the repo's generated equivalenc
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Iterator
 from typing import Any
 
 import duckdb
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.keyed import (
     AnyOf,
@@ -227,7 +229,7 @@ async def test_a_nearest_read_orders_by_the_distance_alone_under_its_limit() -> 
     assert sql == (
         f'SELECT n."memory_id", n."similarity" FROM (SELECT t."memory_id", 1 - ({distance}) AS "similarity", '
         f'{distance} AS "_nearest_distance" FROM "recalled" AS t WHERE t."agent_id" = $1 AND t."user_id" = $2 AND '
-        f'(t.salience >= $3) ORDER BY {distance} LIMIT $5) AS n ORDER BY n."_nearest_distance"'
+        f'(t.salience >= $3) ORDER BY {distance} LIMIT $5) AS n ORDER BY n."_nearest_distance" + 0'
     )
     assert params == ("a", "u", 0.5, "[1,0]", 4)
     conn.calls.clear()
@@ -246,10 +248,10 @@ async def test_a_nearest_read_orders_by_the_distance_alone_under_its_limit() -> 
     distance = 't."embedding" OPERATOR(public.<=>) $2::text::public.vector'
     assert whole == (
         f'SELECT (n."_nearest_row").* FROM (SELECT t AS "_nearest_row", {distance} AS "_nearest_distance" FROM '
-        f'"recalled" AS t WHERE t."agent_id" = $1 ORDER BY {distance} LIMIT $3) AS n ORDER BY n."_nearest_distance"'
+        f'"recalled" AS t WHERE t."agent_id" = $1 ORDER BY {distance} LIMIT $3) AS n ORDER BY n."_nearest_distance" + 0'
     )
     assert named.startswith('SELECT n."embedding" FROM (SELECT embedding::text AS "embedding", ')
-    assert named.endswith('LIMIT $3) AS n ORDER BY n."_nearest_distance"')
+    assert named.endswith('LIMIT $3) AS n ORDER BY n."_nearest_distance" + 0')
 
 
 async def test_a_text_ranked_read_orders_by_the_rank_best_first_under_its_limit() -> None:
@@ -473,6 +475,9 @@ async def test_a_ranked_read_with_a_left_join_is_one_statement_joining_each_rank
     each, and the copies count against the limit, as ``ORDER BY ... LIMIT`` over the hand-written join counted them);
     or if the column read only to join on is left in the rows. That the database answers this as the
     hand-written join did is the memory package's same-results tests' (PostgreSQL and YugabyteDB)."""
+    # a table no test declares a key for (the key registry is the process's): a declared key adds the repeat guard,
+    # pinned by the test after this one
+    assert primary_key("joined_chunks_probe") is None
     conn = _Answering(
         [
             {"chunk_id": "c1", "agent_id": "a", "memory_id": "m1", "similarity": 0.9, "media_id": "f1"},
@@ -482,7 +487,7 @@ async def test_a_ranked_read_with_a_left_join_is_one_statement_joining_each_rank
     )
     rows = await read_nearest(
         conn,
-        "memory_chunks",
+        "joined_chunks_probe",
         by={"agent_id": "a", "user_id": "u"},
         nearest=Nearest("embedding", "[1,0]", similarity="similarity"),
         limit=3,
@@ -506,9 +511,9 @@ async def test_a_ranked_read_with_a_left_join_is_one_statement_joining_each_rank
     distance = 't."embedding" OPERATOR(public.<=>) $3::text::public.vector'
     ranked = (
         'SELECT n."chunk_id", n."agent_id", n."memory_id", n."similarity" FROM (SELECT t."chunk_id", t."agent_id",'
-        f' t."memory_id", 1 - ({distance}) AS "similarity", {distance} AS "_nearest_distance" FROM "memory_chunks"'
+        f' t."memory_id", 1 - ({distance}) AS "similarity", {distance} AS "_nearest_distance" FROM "joined_chunks_probe"'
         f' AS t WHERE t."agent_id" = $1 AND t."user_id" = $2 ORDER BY {distance} LIMIT $4) AS n'
-        ' ORDER BY n."_nearest_distance"'
+        ' ORDER BY n."_nearest_distance" + 0'
     )
     assert sql == (
         f'SELECT r.*, j1."media_id" AS "media_id" FROM ({ranked}) AS r LEFT JOIN LATERAL (SELECT "media_id" FROM'
@@ -569,3 +574,168 @@ async def test_a_ranked_read_joins_left_only() -> None:
             limit=2,
             joins=[Joined("media", on={"agent_id": "agent_id"}, columns={"m": "media_id"})],
         )
+
+
+def _keyed(table: str) -> str:
+    """``table`` declared with the primary key ``(agent_id, doc_id)``: a name only the test using it declares."""
+    register_table_indexes(table, [DeclaredIndex(f"{table}_pkey", ("agent_id", "doc_id"), primary=True)])
+    return table
+
+
+def _docs(*ids: str) -> list[dict[str, Any]]:
+    """ranked rows of those documents, in that order, each carrying its key and a similarity."""
+    return [{"doc_id": i, "title": f"title {i}", "similarity": 0.9} for i in ids]
+
+
+async def _nearest_docs(conn: Any, table: str, limit: int, **kwargs: Any) -> list[Any]:
+    """a vector read of ``table``'s documents for agent ``a``."""
+    return await read_nearest(
+        conn,
+        table,
+        by={"agent_id": "a"},
+        nearest=Nearest("embedding", "[1,0]", similarity="similarity"),
+        limit=limit,
+        **{"columns": ("doc_id", "title"), **kwargs},
+    )
+
+
+async def test_a_row_answered_twice_is_answered_once_and_the_read_asks_again_for_the_rows_it_lacks() -> None:
+    """Flips if a nearest read answers a row the engine answered twice (YugabyteDB repeats the last rows of a vector
+    index scan's page when a filter makes it read a second page, pacepace/3tears#1685), or answers fewer rows than its
+    limit while the store may hold more: it keeps the nearest copy and asks again for twice the rows."""
+    table = _keyed("nearest_repeat_probe")
+    conn = _Answering(_docs("d1", "d2", "d2"), _docs("d1", "d2", "d2", "d3", "d4", "d5"))
+    rows = await _nearest_docs(conn, table, 3)
+    assert [row["doc_id"] for row in rows] == ["d1", "d2", "d3"]
+    assert [params[-1] for _sql, params in conn.calls] == [3, 6]
+
+
+def _widenings(table: str) -> float:
+    """how many times a ranked read of ``table`` has asked again, as the process's metric counts it."""
+    return REGISTRY.get_sample_value("threetears_nearest_widenings_total", {"table": table}) or 0.0
+
+
+async def test_each_ask_again_is_counted_by_table() -> None:
+    """Flips if a read that widens is not counted, or counted once a read rather than once an ask: how often a
+    store's repeats cost a costlier statement is the rate to watch."""
+    table = _keyed("nearest_counted_probe")
+    before = _widenings(table)
+    once = _Answering(_docs("d1", "d2", "d2"), _docs("d1", "d2", "d2", "d3", "d4", "d5"))
+    await _nearest_docs(once, table, 3)
+    assert _widenings(table) == before + 1
+    # five asked: three distinct of five, then four of ten, then five of twenty
+    twice = _Answering(
+        _docs("d1", "d1", "d1", "d2", "d3"),
+        _docs("d1", "d2", "d3", *["d4"] * 7),
+        _docs(*[f"d{n % 5}" for n in range(20)]),
+    )
+    rows = await _nearest_docs(twice, table, 5)
+    assert len(rows) == 5
+    assert [params[-1] for _sql, params in twice.calls] == [5, 10, 20]
+    assert _widenings(table) == before + 3
+
+
+async def test_a_read_with_no_repeat_is_one_statement_as_before() -> None:
+    """Flips if a read whose rows are each answered once is sent more than once, or counted as asked again."""
+    table = _keyed("nearest_once_probe")
+    before = _widenings(table)
+    conn = _Answering(_docs("d1", "d2", "d3"))
+    rows = await _nearest_docs(conn, table, 3)
+    assert [row["doc_id"] for row in rows] == ["d1", "d2", "d3"]
+    assert len(conn.calls) == 1
+    assert _widenings(table) == before
+
+
+async def test_a_short_page_is_the_store_holding_no_more() -> None:
+    """Flips if a read asks again after the store answered fewer rows than asked: it holds no more."""
+    conn = _Answering(_docs("d1", "d1"))
+    rows = await _nearest_docs(conn, _keyed("nearest_short_probe"), 3)
+    assert [row["doc_id"] for row in rows] == ["d1"]
+    assert len(conn.calls) == 1
+
+
+async def test_a_larger_page_with_no_new_row_is_the_store_holding_no_more() -> None:
+    """Flips if a read keeps asking when twice the rows brought no row it did not hold: the store repeats what it
+    has, and asking again would never end."""
+    conn = _Answering(_docs("d1", "d1", "d2"), _docs("d1", "d2", "d1", "d2", "d1", "d2"))
+    rows = await _nearest_docs(conn, _keyed("nearest_exhausted_probe"), 3)
+    assert [row["doc_id"] for row in rows] == ["d1", "d2"]
+    assert len(conn.calls) == 2
+
+
+async def test_the_widening_is_bounded_and_says_so_when_it_stops(caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if a read that gains a row a round but never reaches its limit asks without end, or stops without an
+    ERROR naming the table."""
+    rounds = [_docs(*[f"d{i % (n + 1)}" for i in range(10 * 2**n)]) for n in range(7)]
+    conn = _Answering(*rounds)
+    before = _widenings("nearest_bounded_probe")
+    with caplog.at_level(logging.ERROR, logger="threetears.core.keyed.point"):
+        rows = await _nearest_docs(conn, _keyed("nearest_bounded_probe"), 10)
+    assert len(conn.calls) == 7
+    assert len(rows) == 7
+    assert _widenings("nearest_bounded_probe") == before + 6, "one count an ask again, none past the last"
+    [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
+    assert record.extra_data["table"] == "nearest_bounded_probe"  # type: ignore[attr-defined]
+
+
+async def test_a_key_column_the_read_does_not_select_is_read_and_dropped() -> None:
+    """Flips if a read that does not select a key column it needs to tell rows apart does not read it, or leaves it in
+    the rows; a key column pinned to one value is not read for it."""
+    conn = _Answering([{"title": "a", "similarity": 0.9, "doc_id": "d1"}])
+    rows = await _nearest_docs(conn, _keyed("nearest_unselected_probe"), 1, columns=("title",))
+    assert rows == [{"title": "a", "similarity": 0.9}]
+    [(sql, _params)] = conn.calls
+    assert sql.startswith('SELECT n."title", n."doc_id", n."similarity" FROM (SELECT t."title", t."doc_id", ')
+    assert 'n."agent_id"' not in sql
+
+
+async def test_a_table_with_no_declared_key_is_answered_as_the_engine_answers() -> None:
+    """Flips if a read of a relation with no declared key drops or asks again: nothing tells its rows apart."""
+    assert primary_key("recalled") is None
+    conn = _Answering(_docs("d1", "d1"))
+    rows = await _nearest_docs(conn, "recalled", 2)
+    assert [row["doc_id"] for row in rows] == ["d1", "d1"]
+    assert len(conn.calls) == 1
+
+
+async def test_a_joined_ranked_read_drops_a_repeated_ranked_row_inside_its_one_statement() -> None:
+    """Flips if a ranked read joined in one statement does not keep each ranked row once (``DISTINCT ON`` its key,
+    the ranked rows counted before), keep the joined rows to the caller's limit apart from the ranked read's, ask again
+    when a repeat left it short of that limit, or leave the count in its rows."""
+    table = _keyed("nearest_joined_repeat_probe")
+    first = [
+        {"doc_id": "d1", "agent_id": "a", "memory_id": "m1", "similarity": 0.9, "media_id": "f1", "_nearest_ranked": 3},
+        {"doc_id": "d2", "agent_id": "a", "memory_id": "m2", "similarity": 0.8, "media_id": None, "_nearest_ranked": 3},
+    ]
+    second = [
+        {**first[0], "_nearest_ranked": 6},
+        {**first[1], "_nearest_ranked": 6},
+        {"doc_id": "d3", "agent_id": "a", "memory_id": "m3", "similarity": 0.7, "media_id": None, "_nearest_ranked": 6},
+    ]
+    conn = _Answering(first, second)
+    rows = await read_nearest(
+        conn,
+        table,
+        by={"agent_id": "a"},
+        nearest=Nearest("embedding", "[1,0]", similarity="similarity"),
+        limit=3,
+        columns=("doc_id", "agent_id"),
+        joins=[
+            Joined(
+                "media",
+                on={"agent_id": "agent_id", "memory_id": "memory_id"},
+                columns={"media_id": "media_id"},
+                left=True,
+            )
+        ],
+    )
+    assert rows == [
+        {"doc_id": "d1", "agent_id": "a", "similarity": 0.9, "media_id": "f1"},
+        {"doc_id": "d2", "agent_id": "a", "similarity": 0.8, "media_id": None},
+        {"doc_id": "d3", "agent_id": "a", "similarity": 0.7, "media_id": None},
+    ]
+    (sql, params), (_again, again_params) = conn.calls
+    assert ' FROM (SELECT DISTINCT ON (d."doc_id") d.*, count(*) OVER () AS "_nearest_ranked" FROM (SELECT ' in sql
+    assert sql.endswith('ORDER BY r."similarity" DESC LIMIT $4')
+    assert params == ("a", "[1,0]", 3, 3)
+    assert again_params == ("a", "[1,0]", 6, 3)

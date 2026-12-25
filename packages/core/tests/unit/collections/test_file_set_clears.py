@@ -360,7 +360,7 @@ async def _vectors(writer: FileSetWriter, root: Path) -> dict[str, Any]:
     for index, case in enumerate(_CASES):
         set_name = f"vector{index}"
         records = await _write_case(writer, case, set_name)
-        cases.append(_case_vector(root, case, records, set_name))
+        cases.append(await asyncio.to_thread(_case_vector, root, case, records, set_name))
     return {
         "format": VECTORS_FORMATS["file_set_clears_vectors"],
         "about": (
@@ -437,7 +437,7 @@ async def test_an_empty_first_table_and_a_clear_only_version_hold_one_batch_each
     rows stream each hold one batch of no row; the reset's stream holds the key's columns and no row."""
     case = _CASES[5]
     records = await _write_case(writer, case, "empties")
-    vector = _case_vector(root, case, records, "empties")
+    vector = await asyncio.to_thread(_case_vector, root, case, records, "empties")
     full = base64.b64decode(vector["files"][vector["full_path"]])
     assert _batches_per_stream(full) == [("other", 1, 0), ("rows", 1, 4)]
     clear_only = base64.b64decode(vector["files"][vector["singles"][0]["path"]])
@@ -453,7 +453,7 @@ async def test_a_bundle_over_a_clear_then_an_upsert_under_it_is_its_singles(writ
     records = await _write_case(writer, case, "fold")
     kinds = [[entry["kind"] for entry in record.written] for record in records[1:]]
     assert kinds == [["d"], ["md"], ["d", "mb1"]]
-    vector = _case_vector(root, case, records, "fold")
+    vector = await asyncio.to_thread(_case_vector, root, case, records, "fold")
     bundle = next(entry for entry in vector["listing"]["files"] if entry["kind"] == "mb1")
     streams = _decoded({bundle["path"]: vector["files"][bundle["path"]]})[bundle["path"]]
     assert [metadata for metadata, _ in streams] == [
@@ -476,7 +476,7 @@ async def test_a_reset_and_its_rows_between_two_deltas_folds_to_exactly_them(wri
     case = _CASES[2]
     records = await _write_case(writer, case, "reset")
     assert [[entry["kind"] for entry in record.written] for record in records[1:]] == [["d"], ["md"], ["d", "mb1"]]
-    vector = _case_vector(root, case, records, "reset")
+    vector = await asyncio.to_thread(_case_vector, root, case, records, "reset")
     middle = vector["singles"][1]["path"]
     streams = _decoded({middle: vector["files"][middle]})[middle]
     assert [metadata for metadata, _ in streams] == [{"table": "rows", "clears": "all"}, {"table": "rows"}]
@@ -503,7 +503,7 @@ async def test_clears_fold_through_two_bundle_levels_and_mark_each(writer: FileS
     records = await _write_case(writer, case, "levels")
     written = [entry["kind"] for record in records[1:] for entry in record.written]
     assert written == ["md", "d", "mb1", "md", "d", "mb1", "mb2", "d"]
-    vector = _case_vector(root, case, records, "levels")
+    vector = await asyncio.to_thread(_case_vector, root, case, records, "levels")
     planned = [entry["path"] for entry in _plan(vector["listing"])]
     assert [path.split("/")[1] for path in planned] == ["full", "mb2", "d"]
     assert _rebuilt(vector, planned) == vector["expected"]
@@ -527,7 +527,7 @@ async def test_the_live_rows_after_clears_are_the_truth_and_the_folded_full(
     folded = {**case, "full_share": 1e-9}
     records = await _write_case(writer, folded, "folded")
     (full,) = records[-1].live["files"]
-    whole = (file_set_dir(root, "folded", "whole") / full["name"]).read_bytes()
+    whole = await asyncio.to_thread((file_set_dir(root, "folded", "whole") / full["name"]).read_bytes)
     written = {metadata["table"]: rows for metadata, rows in _streams(whole)}
     assert sorted(written) == sorted(tables)
     for name, rows in written.items():
@@ -544,11 +544,11 @@ async def test_a_full_rebuilt_over_a_clear_applies_it(writer: FileSetWriter, roo
     full = records[-1].live["files"][0]
     assert full["kind"] == "full"
     held: dict[str, Rows] = {}
-    _apply(held, (directory / full["name"]).read_bytes(), {"rows": ("g", "k")}, full=True)
+    _apply(held, await asyncio.to_thread((directory / full["name"]).read_bytes), {"rows": ("g", "k")}, full=True)
     assert _sorted_rows(held) == _sorted_rows(_truth(case))
-    assert json.loads((directory / "live.json").read_text())["format"] == 1
+    assert json.loads(await asyncio.to_thread((directory / "live.json").read_text))["format"] == 1
     # the version that wrote the marked delta names it in its record, so the record is format 2
-    assert json.loads((directory / "versions" / "1.json").read_text())["format"] == 2
+    assert json.loads(await asyncio.to_thread((directory / "versions" / "1.json").read_text))["format"] == 2
 
 
 async def test_a_chain_naming_a_marked_file_is_listed_in_format_2_until_a_full(
@@ -564,16 +564,16 @@ async def test_a_chain_naming_a_marked_file_is_listed_in_format_2_until_a_full(
     await writer.write_full(spec, 0, full, data_time=_at(0))
     upsert = {"rows": _arrow([{"g": 1, "k": "q", "v": 1}], case["tables"]["rows"])}
     await writer.write_version(spec, 1, upsert, {}, data_time=_at(1))
-    assert json.loads((directory / "live.json").read_text())["format"] == 1
+    assert json.loads(await asyncio.to_thread((directory / "live.json").read_text))["format"] == 1
     clear = {"rows": [_arrow([{"g": 2}], case["tables"]["rows"], ["g"])]}
     record = await writer.write_version(spec, 2, {}, {}, data_time=_at(2), cleared=clear)
     assert [entry["kind"] for entry in record.written] == ["md"]
-    assert json.loads((directory / "live.json").read_text())["format"] == 2
-    assert json.loads((directory / "versions" / "2.json").read_text())["format"] == 2
-    assert json.loads((directory / "versions" / "1.json").read_text())["format"] == 1
+    assert json.loads(await asyncio.to_thread((directory / "live.json").read_text))["format"] == 2
+    assert json.loads(await asyncio.to_thread((directory / "versions" / "2.json").read_text))["format"] == 2
+    assert json.loads(await asyncio.to_thread((directory / "versions" / "1.json").read_text))["format"] == 1
     # the next version, with no clear, still lists the marked file in its chain, so it stays format 2
     await writer.write_version(spec, 3, upsert, {}, data_time=_at(3))
-    assert json.loads((directory / "live.json").read_text())["format"] == 2
+    assert json.loads(await asyncio.to_thread((directory / "live.json").read_text))["format"] == 2
     assert {entry["kind"] for entry in record.live["files"]} <= FILE_SET_KINDS
     assert {"md", "mb1", "mb2"} <= FILE_SET_KINDS
     # a writer of this version reads both formats: the record answers as written
@@ -588,7 +588,7 @@ async def test_a_delta_files_cleared_prefixes_are_taken_whole_as_one_table_of_th
     width: every version's single holds the same streams, and the files rebuild the truth. A consumer hands the
     file's prefixes (or a slice of them) on as they are, never converting them."""
     case = _CASES[1]
-    split = _case_vector(root, case, await _write_case(writer, case, "split"), "split")
+    split = await asyncio.to_thread(_case_vector, root, case, await _write_case(writer, case, "split"), "split")
     table = case["tables"]["rows"]
     schema = _schema(table)
     tagged_schema = prefix_table_schema([schema.field(column) for column in table["key"]])
@@ -613,7 +613,7 @@ async def test_a_delta_files_cleared_prefixes_are_taken_whole_as_one_table_of_th
         records.append(
             await writer.write_version(spec, number, rows, deletes, data_time=_at(number), cleared=cleared or None)
         )
-    tagged = _case_vector(root, case, records, "tagged")
+    tagged = await asyncio.to_thread(_case_vector, root, case, records, "tagged")
     assert [entry["kind"] for entry in tagged["singles"]] == [entry["kind"] for entry in split["singles"]]
     for one, other in zip(tagged["singles"], split["singles"], strict=True):
         assert _decoded({"f": tagged["files"][one["path"]]}) == _decoded({"f": split["files"][other["path"]]})
@@ -671,10 +671,13 @@ async def test_every_stream_holds_a_batch_even_with_no_row(writer: FileSetWriter
     directory = file_set_dir(root, "batches", "whole")
     rows = {"rows": _arrow(case["full"]["rows"], case["tables"]["rows"])}
     full = await writer.write_full(spec, 0, rows, data_time=_at(0))
-    assert _batches_per_stream((directory / full.written[0]["name"]).read_bytes()) == [("other", 1, 0), ("rows", 1, 6)]
+    assert _batches_per_stream(await asyncio.to_thread((directory / full.written[0]["name"]).read_bytes)) == [
+        ("other", 1, 0),
+        ("rows", 1, 6),
+    ]
     reset = {"rows": [pa.table({})]}
     record = await writer.write_version(spec, 1, {}, {}, data_time=_at(1), cleared=reset)
-    found = _batches_per_stream((directory / record.written[0]["name"]).read_bytes())
+    found = _batches_per_stream(await asyncio.to_thread((directory / record.written[0]["name"]).read_bytes))
     assert found == [("rows", 1, 0), ("rows", 1, 0)]
 
 
@@ -706,7 +709,9 @@ async def test_a_clear_writes_bytes_sized_to_its_prefixes_and_rows(
         record = await writer.write_version(spec, 1, {"rows": back}, {}, data_time=_at(1), cleared=cleared)
         (entry,) = record.written
         sizes[name] = int(entry["bytes"])
-        streams = _streams((file_set_dir(root, spec.set_name, "whole") / entry["name"]).read_bytes())
+        streams = _streams(
+            await asyncio.to_thread((file_set_dir(root, spec.set_name, "whole") / entry["name"]).read_bytes)
+        )
         assert {metadata["table"] for metadata, _ in streams} == {"rows"}
         full_bytes = int(record.live["files"][0]["bytes"])
     clear_stream = _stream_bytes(

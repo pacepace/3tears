@@ -5,6 +5,7 @@ reading no column whose token moved, ``build_memo``)."""
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncIterator
 from pathlib import Path
 
@@ -100,19 +101,22 @@ class TestAVoteOnlyChangeKeepsStaticTokens:
         every column but the counts; a part the change never touched keeps its own file, tokens and all."""
         rows = pa.concat_tables([_rows(state, 50, 1) for state in ("AZ", "GA", "VA")])
         await by_state.apply([ChangePage(ROWS, "results", rows)])
-        va, ga = _tokens(store, "results", "VA"), _tokens(store, "results", "GA")
+        va, ga = (
+            await asyncio.to_thread(_tokens, store, "results", "VA"),
+            await asyncio.to_thread(_tokens, store, "results", "GA"),
+        )
         await by_state.apply([ChangePage(ROWS, "results", _rows("VA", 50, 9).slice(10, 5))])
-        _vote_only(va, _tokens(store, "results", "VA"), _STATIC)
-        assert _tokens(store, "results", "GA") == ga
+        _vote_only(va, await asyncio.to_thread(_tokens, store, "results", "VA"), _STATIC)
+        assert await asyncio.to_thread(_tokens, store, "results", "GA") == ga
 
     async def test_on_a_table_held_as_one_part(self, store: SharedArrowStore) -> None:
         """the same on a table never split: its one part keeps every static column's token."""
         backend = SharedCopyBackend(store, {"results": SCHEMA}, {"results": WHOLE}, pack_below=0)
         try:
             await backend.apply([ChangePage(ROWS, "results", _rows("VA", 40, 1))])
-            before = _tokens(store, "results", "all")
+            before = await asyncio.to_thread(_tokens, store, "results", "all")
             await backend.apply([ChangePage(ROWS, "results", _rows("VA", 40, 2).slice(0, 3))])
-            _vote_only(before, _tokens(store, "results", "all"), _STATIC)
+            _vote_only(before, await asyncio.to_thread(_tokens, store, "results", "all"), _STATIC)
         finally:
             await backend.close()
 
@@ -128,13 +132,17 @@ class TestAVoteOnlyChangeKeepsStaticTokens:
             )
             current = store.current
             assert current is not None
-            packs = sorted(part for part in held_parts(store.root, current.name, "results") if is_pack(part))
+            packs = sorted(
+                part
+                for part in await asyncio.to_thread(held_parts, store.root, current.name, "results")
+                if is_pack(part)
+            )
             assert packs, "the small states are packed"
-            before = {pack: _tokens(store, "results", pack) for pack in packs}
+            before = {pack: await asyncio.to_thread(_tokens, store, "results", pack) for pack in packs}
             applied = await backend.apply([ChangePage(ROWS, "results", _rows("S07", 30, 5).slice(0, 4))])
             [written] = [part for part, wrote in applied.parts["results"].items() if wrote]
             assert is_pack(written)
-            _vote_only(before[written], _tokens(store, "results", written), _STATIC)
+            _vote_only(before[written], await asyncio.to_thread(_tokens, store, "results", written), _STATIC)
         finally:
             await backend.close()
 
@@ -147,9 +155,13 @@ class TestAVoteOnlyChangeKeepsStaticTokens:
                 await backend.apply([ChangePage(ROWS, "runs", _run_rows("NC", run, 20, run))])
             merged = await backend.merge()
             assert merged is not None
-            before = _tokens(store, "runs", merged.into)
+            before = await asyncio.to_thread(_tokens, store, "runs", merged.into)
             applied = await backend.apply([ChangePage(ROWS, "runs", _run_rows("NC", 3, 20, -1).slice(5, 2))])
             assert applied.parts == {"runs": {merged.into: True}}
-            _vote_only(before, _tokens(store, "runs", merged.into), ("state", "run_id", "candidate_id"))
+            _vote_only(
+                before,
+                await asyncio.to_thread(_tokens, store, "runs", merged.into),
+                ("state", "run_id", "candidate_id"),
+            )
         finally:
             await backend.close()

@@ -224,7 +224,13 @@ class L3Backend(Protocol):
     async def execute_batch(
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
-        """Run a batch of ``{operation, query, params}`` dicts, atomically when ``transaction``."""
+        """Run a batch of ``{operation, query, params}`` dicts, atomically when ``transaction``.
+
+        Without a transaction each statement commits as it runs, so a batch of more than one statement refused part
+        way raises :class:`~threetears.core.exceptions.DataLayerUnavailableError` for a conflict or a deadlock, never
+        ``asyncpg.SerializationError`` or ``asyncpg.DeadlockDetectedError``: those say nothing landed, run it again. A
+        batch of one statement raises the database's own error, since nothing of it landed.
+        """
         ...
 
     def acquire(self) -> Any:
@@ -984,6 +990,8 @@ class LoadingStore(Protocol):
         :ptype write_version: int | None
         :return: the rows written, every file's and each file's
         :rtype: LoadResult
+        :raises DataLayerUnavailableError: when the database refuses one of the load's transactions with a conflict or a
+            deadlock: those before it stay committed, so never the error that asks for the load to be run again
         """
         ...
 
@@ -1262,8 +1270,9 @@ class FilteredReadingStore(Protocol):
 
         In key order the read is paged as :meth:`DurableStore.scan` is, by the declared index the filter's equality
         conditions lead, so no statement reads more than the store's page; a filter with no condition reads every
-        row. With ``newest_by`` it is one statement: the rows ordered by that column, newest first, a row holding
-        no value last, rows of one value in key order.
+        row. With a ``limit`` and no ``newest_by`` the rows answered are the first the filter names in primary-key
+        order, on every store. With ``newest_by`` it is one statement: the rows ordered by that column, newest first,
+        a row holding no value last, rows of one value in key order.
 
         :param table: the table; its schema registered with the store
         :ptype table: str
@@ -1293,8 +1302,10 @@ class FilterDeletingStore(Protocol):
 
     For a delete no key list names: every row of a kind older than an instant, every row a parent no longer holds.
     The Postgres, SQLite and BigQuery stores conform, with the same answers. No method takes SQL. A store whose
-    tables hold a key index deletes as it reads by a filter: a page of the named rows' keys read, those rows deleted
-    by key, until none is left, so no statement of it reads or writes a whole table.
+    tables hold a key index reads a page of the named rows' keys a statement and deletes those rows by key, a page a
+    statement, so no statement of it reads or writes a whole table; the keys of every row a filter the delete can
+    change names (a membership in the table itself, or in one its declared foreign keys cascade into) are read
+    before any row goes, so every filter judges the rows as they were before the delete began.
     """
 
     async def delete_where(
@@ -1306,7 +1317,10 @@ class FilterDeletingStore(Protocol):
     ) -> int:
         """Delete every row of ``table`` that ``where`` names; return how many went.
 
-        Given several filters, a row any of them names goes, and is counted once. The delete is whole: on the
+        Given several filters, a row any of them names goes, and is counted once. Every filter judges the rows as
+        they were before the delete began: a membership in the table deleted from (a row whose parent is named), or
+        in a table the delete changes through a declared ``ON DELETE CASCADE`` or ``SET NULL``, reads its rows before
+        any of them goes. The delete is whole: on the
         caller's transaction when ``conn`` is given, else in one of the store's own, so every filter's rows go or
         none does. A filter holding no condition is refused, never read as the whole table: that is
         :meth:`TruncatingStore.truncate`.

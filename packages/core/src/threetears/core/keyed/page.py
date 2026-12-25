@@ -512,4 +512,6 @@ async def copy_text(conn: Any, sql: str, params: Sequence[Any], options: Mapping
     # a pool has no transaction of its own: each read acquires a connection outside any
     in_transaction = getattr(conn, "is_in_transaction", None)
     attempts = 1 if in_transaction is not None and in_transaction() else _COPY_ATTEMPTS
-    return await retry_serialization_conflicts(attempt, attempts=attempts, first_wait=_COPY_FIRST_WAIT)
+    return await retry_serialization_conflicts(
+        attempt, attempts=attempts, first_wait=_COPY_FIRST_WAIT, what="a keyed copy's read"
+    )

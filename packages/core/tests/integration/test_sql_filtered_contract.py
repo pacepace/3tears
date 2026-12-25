@@ -21,10 +21,12 @@ from packages.core.tests.filtered_contract import (
     FILTERED_SCHEMAS,
     NEAREST_SCHEMAS,
     FilteredDeleteContract,
+    FilteredDeletePages,
     FilteredReadContract,
     NearestReadContract,
 )
 from threetears.core.backends import SqlL3Backend, l3_store
+from threetears.core.backends.protocol import L3_RAIL_ROW_CAP
 
 pytestmark = pytest.mark.integration
 
@@ -80,6 +82,12 @@ class TestTheSqlStoreReadsByAFilter(FilteredReadContract):
 
 class TestTheSqlStoreDeletesByAFilter(FilteredDeleteContract):
     """the filtered delete, on Postgres."""
+
+
+class TestTheSqlStoreHoldsAPageOfWhatItDeletes(FilteredDeletePages):
+    """the filtered delete's pages, on Postgres over a direct pool: one key under the rail's row cap a read."""
+
+    page = L3_RAIL_ROW_CAP - 1
 
 
 class TestTheSqlStoreReadsTheNearestRows(NearestReadContract):

@@ -25,7 +25,7 @@ from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.types import Command
 from pydantic import Field
 
-from threetears.langgraph import ToolLoopBudgetMiddleware, recursion_limit_for
+from threetears.langgraph import ToolLoopBudgetMiddleware, recursion_limit_for, without_corrections
 from threetears.langgraph.middleware_written_tool_calls import WrittenToolCallMiddleware
 from threetears.models.written_tool_calls import WRITTEN_CALLS_DROPPED
 
@@ -158,6 +158,26 @@ class TestACallThatCannotRun:
         assert kinds == ["HumanMessage", "AIMessage", "HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
         assert state["messages"][2].content == _CORRECTIVE_TEXT
         # the second call saw the written reply and the correction, last
+        assert [m.content for m in model.calls[1]["messages"][-2:]] == [_UNKNOWN, _CORRECTIVE_TEXT]
+
+    @pytest.mark.asyncio
+    async def test_a_host_rendering_the_saved_thread_leaves_the_corrective_round_out(self) -> None:
+        """the rejected reply and the request are marked; the person's message, the call and the answer are not."""
+        model = _ScriptedModel(
+            replies=[AIMessage(content=_UNKNOWN), AIMessage(content=_WRITTEN), AIMessage(content="Six.")]
+        )
+        agent = _agent(model)
+        await agent.ainvoke({"messages": [HumanMessage(content="tides?")]}, _CONFIG)
+
+        saved = (await agent.aget_state(_CONFIG)).values["messages"]
+        shown = without_corrections(saved)
+
+        assert [type(m).__name__ for m in shown] == ["HumanMessage", "AIMessage", "ToolMessage", "AIMessage"]
+        assert [m.content for m in shown if isinstance(m, HumanMessage)] == ["tides?"]
+        assert _UNKNOWN not in [m.content for m in shown]
+        assert shown[-1].content == "Six."
+        # the model still read the round: the thread it is given holds both marked messages
+        assert len(saved) == len(shown) + 2
         assert [m.content for m in model.calls[1]["messages"][-2:]] == [_UNKNOWN, _CORRECTIVE_TEXT]
 
     @pytest.mark.asyncio

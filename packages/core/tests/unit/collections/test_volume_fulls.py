@@ -350,7 +350,7 @@ async def test_each_part_a_copy_loads_is_checked_and_counted_by_outcome_with_its
         await VolumeFulls(tmp_path, [_FOLLOWED]).stage(_backend())
     assert _part_checks("rows_differ") == (differ[0] + 1, differ[1] + 1)
     damaged = tmp_path / va.whole_file
-    body = bytearray(damaged.read_bytes())
+    body = bytearray(await asyncio.to_thread(damaged.read_bytes))
     body[len(body) // 2] ^= 0xFF
     damaged.write_bytes(bytes(body))
     publish_full_manifest(tmp_path, term=3, tables={_TABLE: FullTable(version="inc:6", parts=(va,))})

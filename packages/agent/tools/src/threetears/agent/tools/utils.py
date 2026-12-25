@@ -17,6 +17,8 @@ from __future__ import annotations
 
 from typing import Final, Literal
 
+from threetears.tool_contract.tool import TOOL_ERROR_PREFIX
+
 __all__ = [
     "NO_CHANGE_PREFIX",
     "TOOL_ERROR_PREFIX",
@@ -26,8 +28,8 @@ __all__ = [
     "tool_result_status",
 ]
 
-#: How a result opens when the tool could not do what it was asked.
-TOOL_ERROR_PREFIX: Final[str] = "[TOOL ERROR]"
+# TOOL_ERROR_PREFIX, how a result opens when the tool could not do what it was asked, is the contract's:
+# TearsTool.run writes it on a call it refuses before the tool runs.
 
 #: How a result opens when the tool ran and changed nothing because nothing was there to change.
 NO_CHANGE_PREFIX: Final[str] = "[NO CHANGE]"

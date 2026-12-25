@@ -19,7 +19,7 @@ from __future__ import annotations
 
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, model_validator
 
 from threetears.evals.actions.catalogue import Action, Caller
 from threetears.evals.actions.params import ArmFilter, AspectFilter, MeasureKey, Offset, SizedLimit, SnapshotId
@@ -45,6 +45,7 @@ from threetears.evals.ops.analyst_facts import (
     examples_list,
     measure_read,
     readings_list,
+    refuse_a_read_no_slice_gives,
 )
 from threetears.evals.ops.host import OpsHost
 from threetears.evals.schema.base import EvalBaseModel
@@ -122,6 +123,15 @@ class MeasureReadParams(EvalBaseModel):
     arm_filter: ArmFilter = None
     limit: SizedLimit = None
     offset: Offset = 0
+
+    @model_validator(mode="after")
+    def _a_read_its_slices_give(self) -> MeasureReadParams:
+        """Refuse a read its slices cannot give, as the read does.
+
+        :raises RefusedInput: ``vs_control`` named by arm; or ``aspect_filter`` by task or cell.
+        """
+        refuse_a_read_no_slice_gives(self.by, self.statistics, self.aspect_filter)
+        return self
 
 
 class ExamplesListParams(EvalBaseModel):

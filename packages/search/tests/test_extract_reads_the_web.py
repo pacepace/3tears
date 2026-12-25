@@ -8,6 +8,7 @@ which keeps the real transport's cap and content-type gate.
 
 from __future__ import annotations
 
+import gzip
 import re
 from collections.abc import Callable, Mapping
 from concurrent.futures.process import BrokenProcessPool
@@ -40,7 +41,8 @@ from threetears.search.extract import (
     robots_agent_token,
     same_site,
 )
-from threetears.search.testing import RecordedFetchTransport, RecordedPage
+from threetears.search.standalone import StandaloneTransport
+from threetears.search.testing import LocalHttpServer, RecordedFetchTransport, RecordedPage, Reply
 
 from packages.search.tests.facet_text import facet_text
 from packages.search.tests.search_instances import PROVENANCE
@@ -158,6 +160,56 @@ async def test_a_deployment_that_allows_unreadable_robots_reads_the_page_and_say
     assert result.facets[EXTRACTION_NOTES_FACET] == [
         "robots.txt could not be read (timed out after 5 s); this deployment reads a page whose robots.txt "
         "cannot be read."
+    ]
+
+
+#: a robots file that forbids everything, sent coded in a way the transport cannot undo: br (unasked), or gzip cut off
+_UNDECODABLE_ROBOTS = [
+    pytest.param(
+        Reply(body=b"User-agent: *\nDisallow: /\n", headers={"Content-Type": "text/plain", "Content-Encoding": "br"}),
+        "it is coded br, which this transport does not decode (it decodes gzip, deflate)",
+        id="br",
+    ),
+    pytest.param(
+        Reply(
+            body=gzip.compress(b"User-agent: *\nDisallow: /\n" * 40)[:-12],
+            headers={"Content-Type": "text/plain", "Content-Encoding": "gzip"},
+        ),
+        "the gzip stream ended before its end",
+        id="cut-gzip",
+    ),
+]
+
+
+@pytest.mark.parametrize(("robots", "why"), _UNDECODABLE_ROBOTS)
+async def test_a_robots_file_that_does_not_decode_is_unreadable_not_empty(robots: Reply, why: str) -> None:
+    """Read as empty it would allow every page; its rules are unknown, so the deployment's stance (deny) decides."""
+    async with LocalHttpServer((robots, Reply(body=_ARTICLE, headers={"Content-Type": "text/html"}))) as server:
+        result = await extract(
+            _candidate(f"{server.base_url}/article/42"), transport=StandaloneTransport(allow_private_addresses=True)
+        )
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_FAILED
+    assert result.facets[EXTRACTION_REASON_FACET] == f"robots.txt could not be read (it could not be decoded: {why})"
+    assert result.facets[EXTRACTION_NEXT_STEP_FACET] == "try again"
+    assert len(server.requests) == 1, "denied by default: the page is not read"
+
+
+@pytest.mark.parametrize(("robots", "why"), _UNDECODABLE_ROBOTS)
+async def test_a_deployment_that_allows_unreadable_robots_reads_past_one_that_does_not_decode(
+    robots: Reply, why: str
+) -> None:
+    async with LocalHttpServer((robots, Reply(body=_ARTICLE, headers={"Content-Type": "text/html"}))) as server:
+        result = await extract(
+            _candidate(f"{server.base_url}/article/42"),
+            transport=StandaloneTransport(allow_private_addresses=True),
+            robots_unreadable="allow",
+        )
+
+    assert result.facets[EXTRACTION_STATUS_FACET] == EXTRACTION_STATUS_COMPLETE
+    assert result.facets[EXTRACTION_NOTES_FACET] == [
+        f"robots.txt could not be read (it could not be decoded: {why}); this deployment reads a page whose "
+        "robots.txt cannot be read."
     ]
 
 
