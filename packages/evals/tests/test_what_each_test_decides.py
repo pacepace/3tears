@@ -176,9 +176,11 @@ _TOUCH_EITHER = {
         "_called",
         "_in_every_reading",
         "_read_alone",
+        "_read_together",
         "_tilted_p",
         "_why_uncalled",
         "called_together",
+        "identical_arms_family",
     },
     "campaign_readings.py": {"_Pair.alone", "_Pair.interval", "_open_on_unread", "_pair_readings"},
 }

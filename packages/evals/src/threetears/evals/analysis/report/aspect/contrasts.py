@@ -12,6 +12,7 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.bundle.schema import (
+    ComparisonVerdict,
     AnalysisContextBundle,
     ComparedCell,
     ComparisonFamily,
@@ -63,6 +64,7 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.report.number_forms.fixed import Printed
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, luck_withheld
 from threetears.evals.analysis.report.luck_words import (
+    WITHIN_MARGIN,
     LUCK_HEADER,
     LUCK_UNKNOWN,
     SO_HEADER,
@@ -850,6 +852,8 @@ def _plan_lines(
 
 def _contrast_margin(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
     """The margin a contrast's reading has — its equivalence margin, or the margin no equivalence test could read."""
+    if (accepted := _accepted_drop(bundle, comparison)) is not None:
+        return accepted
     if comparison.equivalence_margin is not None:
         return comparison.equivalence_margin
     if comparison.reading != "measure":
@@ -858,6 +862,15 @@ def _contrast_margin(bundle: AnalysisContextBundle, comparison: FamilyComparison
     if descriptor is not None and descriptor.materiality_threshold is not None:
         return descriptor.materiality_threshold
     return bundle.run_margins.get(comparison.name)
+
+
+def _accepted_drop(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    """The drop the aspect accepts on its pass rate, in the rate's units, where a comparison shown worse is shown inside
+    it; None for any other comparison."""
+    declared = bundle.declared
+    if not comparison.within_margin or declared is None or declared.margin is None:
+        return None
+    return declared.margin / 100 if comparison.reading == "trial" or comparison.whole_pass else None
 
 
 def _margin_text(margin: float, ruler: MeasureRuler, forms: PageForms, comparison: FamilyComparison) -> str:
@@ -889,6 +902,8 @@ def _contrast_reason(comparison: FamilyComparison) -> tuple[VerdictReason, str |
     stored reason reworded by :func:`~threetears.evals.analysis.report.words.reason_words`)."""
     if comparison.verdict == "untested":
         return "untestable", reason_words(comparison.untested_reason)
+    if comparison.within_margin:
+        return "inside_margin", None
     if comparison.verdict in ("improved", "regressed"):
         return "separated", None
     if comparison.verdict == "equivalent":
@@ -950,6 +965,7 @@ def contrast_verdicts(
     verdicts = []
     leads = bundle.multiple_comparisons.exploratory
     for family in ([leads] if leads is not None else []) if exploratory else bundle.multiple_comparisons.families:
+        advised = sum(1 for one in family.comparisons if one.advice is not None)
         for comparison in family.comparisons:
             heading = reading_heading(
                 surface,
@@ -962,7 +978,8 @@ def contrast_verdicts(
             reason, detail = _contrast_reason(comparison)
             named = arm(comparison.contrast.variant_key, comparison.contrast.apparatus_class_id)
             control = arm(comparison.control.variant_key, comparison.control.apparatus_class_id)
-            outcome = comparison.verdict
+            # Shown worse and shown inside the margin: the build is judged by the margin, and the words say both.
+            outcome: ComparisonVerdict = "equivalent" if comparison.within_margin else comparison.verdict
             small = PageForms.small_n(comparison)
             if (nothing := _nothing_graded_why(comparison, silent, named, control)) is not None:
                 detail = nothing
@@ -1007,26 +1024,31 @@ def contrast_verdicts(
                     else None,
                     p_adjusted=None if nothing else comparison.p_adjusted,
                     margin=margin,
-                    margin_source=comparison.margin_source,
+                    margin_source="campaign"
+                    if _accepted_drop(bundle, comparison) is not None
+                    else comparison.margin_source,
                     materiality=None if nothing else comparison.materiality,
                     luck=luck.luck if luck is not None else None,
-                    strong_evidence_worse=small is None and _strong_evidence_worse(comparison),
+                    shown_worse=comparison.within_margin,
+                    strong_evidence_worse=small is None and _strong_evidence_worse(comparison, arms=advised),
                     words=words,
                 )
             )
     return verdicts
 
 
-def _strong_evidence_worse(comparison: FamilyComparison) -> bool:
+def _strong_evidence_worse(comparison: FamilyComparison, *, arms: int) -> bool:
     """Whether an undecided contrast is advised against on strong evidence: its advice is to keep the control, and its
-    evidence that the arm is worse reads strong, by the step the page's own word is
-    (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`), so a gate on it and the sentence never disagree. A reading
-    no advice is on is never one: of a page of readings, some would read strong by chance."""
+    evidence that the arm is worse reaches the step the page calls strong
+    (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`) times the ``arms`` advised on. Evidence reaches a figure by
+    chance at most one time in it, so over every arm together a gate on this fails a build whose arms are all the control
+    at most one time in ten. A reading no advice is on is never one: of a page of readings, some would read strong by
+    chance."""
     return (
         comparison.verdict == "not_separated"
         and comparison.advice == "keep"
         and comparison.evidence_worse is not None
-        and comparison.evidence_worse >= EVIDENCE_STEPS[1]
+        and comparison.evidence_worse >= EVIDENCE_STEPS[1] * arms
     )
 
 
@@ -1105,6 +1127,7 @@ def _contrast_words(
         said = luck.clause(*arms, why=not comparison.failed_left_out)
     else:
         said = comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
+        said += f", {WITHIN_MARGIN}" if comparison.within_margin else ""
     by_luck = luck is not None and not on_its_bet
     return said + _added_words(comparison, margin, heading, ruler, forms, by_luck=by_luck)
 
@@ -1134,12 +1157,14 @@ def _added_words(
         + (f" ({undecided_why})" if undecided_why else "")
         + (
             f" (margin {_margin_text(margin, ruler, forms, comparison)}{on_runs})"
-            if comparison.verdict == "equivalent" and margin is not None
+            if (comparison.verdict == "equivalent" or comparison.within_margin) and margin is not None
             else ""
         )
         + (
             _immaterial_words(margin, heading, ruler, forms, comparison)
-            if comparison.materiality == "immaterial" and comparison.verdict != "equivalent"
+            if comparison.materiality == "immaterial"
+            and comparison.verdict != "equivalent"
+            and not comparison.within_margin
             else ""
         )
         + (f" ({left_out})" if left_out else "")

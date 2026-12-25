@@ -48,8 +48,15 @@ packages (bumped in lock-step).
 - A comparison whose sides ran too different numbers of repeats on a case, or whose lost trials could close its gap, is
   called nothing and still counts against the others.
 - An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
-- A campaign read past its plan of looks is neither promoted nor kept by the report writer's promotion read: it is undecided,
-  and says to ask again of a new campaign.
+- A drop that is shown, and is also shown to be inside the margin the campaign accepts, no longer fails a build: its typed
+  verdict is `equivalent`, the margin's, and its words say both, `v2 worse than v1, within the margin`. A drop not shown to
+  be inside the margin still fails.
+- A plan of looks that is spent never passes a gate. The gate reads undecided, says the plan is spent and says to ask the
+  question again of a new campaign. The report writer's promotion read then neither promotes nor keeps.
+- `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates that are all the
+  same as the control it fails at most one build in ten together, where it was one in ten for each.
+- A control run twice to check the setup is read against itself by the rule that calls versions, on the readings that decide,
+  so it no longer stays quiet on a gap that would be called. It raises an alarm by luck in at most 1 campaign in 20.
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
   `stop_when="separated"`.
 - Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.

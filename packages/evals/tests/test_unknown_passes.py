@@ -43,6 +43,7 @@ from packages.evals.tests.pass_checks_support import (
 )
 from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
 from threetears.evals.analysis import build_code_only_report, campaign_readings, gate_verdicts
+from threetears.evals.analysis.bundle.deciding import Deciding
 from threetears.evals.analysis.bundle.comparisons import identical_arms_family, identical_arms_readings
 from threetears.evals.analysis.campaign_bundle import CampaignBundle, build_campaign_bundle
 from threetears.evals.analysis.caveats import caveat_list
@@ -248,6 +249,7 @@ def test_an_arm_set_up_twice_is_not_told_from_itself_by_the_trials_nobody_read()
             pass_checks=frozenset(declared),
             case_checks=case_pass_checks([*first, *again], catalog=bundle.measure_catalog, pass_checks=declared),
         ),
+        deciding=Deciding("pass_rate", asked=True),
     )
     (corrected,) = identical_arms_family([tested])
     (passed,) = (one for one in corrected if one.reading == "trial")

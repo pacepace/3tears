@@ -1558,17 +1558,7 @@ def _lead_family(
     planned = looks if looks is not None and looks > 1 else None
     alpha = looks_alpha(planned)
     level = 1.0 - alpha
-    comparisons = []
-    for one in tested:
-        if one.p_raw is None:
-            comparisons.append(one.comparison)
-            continue
-        read = _in_every_reading(_tuned_to(one, alpha) if one.tuned else one)
-        comparisons.append(
-            read.comparison.model_copy(
-                update={**_interval_fields(read, _drawn(read, level)), **_uncalled(_LEAD_READING)}
-            )
-        )
+    comparisons = [one.comparison if one.p_raw is None else _lead(one, alpha) for one in tested]
     n_untested = sum(1 for comparison in comparisons if comparison.verdict == "untested")
     disclosure = f"{_LEADS} Each interval is at {format_number(100 * level)}%, read on its own."
     if n_untested:
@@ -1584,6 +1574,14 @@ def _lead_family(
         n_untested=n_untested,
         comparisons=comparisons,
         disclosure=disclosure,
+    )
+
+
+def _lead(one: _Tested, alpha: float) -> FamilyComparison:
+    """A reading that decides nothing, as it is shown: its own figures, its interval read on its own, called nothing."""
+    read = _in_every_reading(_tuned_to(one, alpha) if one.tuned else one)
+    return read.comparison.model_copy(
+        update={**_interval_fields(read, _drawn(read, 1.0 - alpha)), **_uncalled(_LEAD_READING)}
     )
 
 
@@ -2265,29 +2263,8 @@ def called_together(
         (:func:`~threetears.evals.analysis.shown.called_at_most`); None where when some comparison came is not recorded.
     :return: The families, in order.
     """
-    size = sum(aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one)) for _, aspect in campaign)
-    counted: list[tuple[int, int]] = []
-    rows: list[Row] = []
-    read: dict[tuple[int, int], tuple[_Tested, Alone]] = {}
-    for place, (_, aspect) in enumerate(campaign):
-        for index, one in enumerate(aspect.tested):
-            luck = 1.0
-            tuned = False
-            if one.p_raw is not None:
-                edge = tuned_edge(aspect.share or 1.0, max(1, size))
-                one, alone = _read_alone(one, edge, SIGNIFICANCE_ALPHA * aspect.share)
-                if aspect.came_late(one):
-                    alone = alone._replace(held_back="late")
-                elif any(aspect.waits_on(one)):
-                    alone = Alone(1.0, "unfinished", alone.paired)
-                read[place, index] = one, alone
-                luck, tuned = alone.luck, alone.paired is None and one.comparison.basis == "bounded"
-            if not aspect.came_late(one):
-                counted.append((place, index))
-                rows.append(Row(luck, aspect.share, tuned=tuned))
-        rows += [Row(1.0, aspect.share)] * aspect.absent
-        counted += [(place, -1)] * aspect.absent
-    calls = dict(zip(counted, call_rows(rows), strict=True))
+    rows, read = _read_together([aspect for _, aspect in campaign])
+    size = len(rows)
     families: list[ComparisonFamily | None] = []
     for place, (margins, aspect) in enumerate(campaign):
         if margins is None:
@@ -2299,14 +2276,7 @@ def called_together(
         comparisons = [
             held
             if (place, index) not in read
-            else _called(
-                held,
-                *read[place, index],
-                calls.get((place, index), Call(1.0, False, None)),
-                aspect,
-                step=step,
-                margin_alpha=margin_alpha,
-            )
+            else _called(held, *read[place, index], aspect, step=step, margin_alpha=margin_alpha)
             for index, held in enumerate(family.comparisons)
         ]
         families.append(
@@ -2325,6 +2295,41 @@ def called_together(
             )
         )
     return families
+
+
+def _read_together(
+    aspects: Sequence[Undecided],
+) -> tuple[list[Row], dict[tuple[int, int], tuple[_Tested, Alone, Call]]]:
+    """Every deciding comparison of ``aspects`` read alone, then called with the rest.
+
+    :param aspects: Each aspect's deciding comparisons, or each part of one arm's set-up read against another.
+    :return: The rows they are called over, and each comparison that holds a figure by its aspect's place and its own: as
+        its luck read it, its own luck, and what it comes to.
+    """
+    size = sum(aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one)) for aspect in aspects)
+    counted: list[tuple[int, int]] = []
+    rows: list[Row] = []
+    read: dict[tuple[int, int], tuple[_Tested, Alone]] = {}
+    for place, aspect in enumerate(aspects):
+        for index, one in enumerate(aspect.tested):
+            luck = 1.0
+            tuned = False
+            if one.p_raw is not None:
+                edge = tuned_edge(aspect.share or 1.0, max(1, size))
+                one, alone = _read_alone(one, edge, SIGNIFICANCE_ALPHA * aspect.share)
+                if aspect.came_late(one):
+                    alone = alone._replace(held_back="late")
+                elif any(aspect.waits_on(one)):
+                    alone = Alone(1.0, "unfinished", alone.paired)
+                read[place, index] = one, alone
+                luck, tuned = alone.luck, alone.paired is None and one.comparison.basis == "bounded"
+            if not aspect.came_late(one):
+                counted.append((place, index))
+                rows.append(Row(luck, aspect.share, tuned=tuned))
+        rows += [Row(1.0, aspect.share)] * aspect.absent
+        counted += [(place, -1)] * aspect.absent
+    calls = dict(zip(counted, call_rows(rows), strict=True))
+    return rows, {at: (*alone, calls.get(at, Call(1.0, False, None))) for at, alone in read.items()}
 
 
 def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> ComparisonFamily:
@@ -2611,6 +2616,41 @@ def _one_check(members: Iterable[ResultView], standard: PassStandard) -> tuple[C
         return None
     (name,) = names
     return "measure", ACCURACY_MEASURE if name == MATCH_MEASURE else name
+
+
+def _read_as_its_kind(
+    one: _Tested,
+    sides: tuple[_CellReads, _CellReads],
+    *,
+    whole_pass: bool,
+    catalog: Mapping[str, MetricDescriptor],
+    measures_judged: Sequence[JudgedMeasure],
+) -> _Tested:
+    """A tested comparison with what its reading is known to be: a rate, a yes or no per trial the paired sign-flip may
+    read, and whether the trials the setup lost could close its gap.
+
+    :param one: The comparison.
+    :param sides: What the control's cell and the arm's read.
+    :param whole_pass: Whether it is the one check a pass is made of, which the pass's own trials then read: it is one
+        hypothesis.
+    """
+    comparison = one.comparison
+    reading: tuple[ComparisonReading, str] = (comparison.reading, comparison.name)
+    ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
+    # A case's share of its claims or its units is a score on 0 to 1, never a share of its trials that passed.
+    scored = any(
+        judged.name == comparison.name and (judged.instrument is not None or judged.unit_dim is not None)
+        for judged in measures_judged
+    )
+    rate = _is_rate(reading, catalog, ranges)
+    yes_no = rate and not (reading[0] == "judged" and scored)
+    held_by: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME) if whole_pass else reading
+    return one._replace(
+        comparison=comparison.model_copy(update={"whole_pass": whole_pass}),
+        rate=rate,
+        yes_no=yes_no and comparison.test == "paired",
+        lost_open=yes_no and _lost_could_close(sides[0].yes_or_no(held_by), sides[1].yes_or_no(held_by)),
+    )
 
 
 def _repeats_a_reading(
@@ -2961,8 +3001,6 @@ def multiple_comparisons(
         + served_model_confounds((result.id for key in pair for result in results_by_cell[key]), served)
         for pair in pairs
     }
-    # A judged dimension's scale bounds the interval on its delta; it declares no margin, so no equivalence reads it.
-    judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
         """The range a family reading's per-case values lie on."""
@@ -2980,13 +3018,6 @@ def multiple_comparisons(
             check, readings, (values[control_key], values[contrast_key]), sides, range_of
         )
         return check if repeats else None
-
-    # A case's share of its claims or its units is a score on 0 to 1, never a share of its trials that passed.
-    shares: set[tuple[ComparisonReading, str]] = {
-        ("judged", judged.name)
-        for judged in measures_judged
-        if judged.instrument is not None or judged.unit_dim is not None
-    }
 
     def tested_on(readings: dict[tuple[ComparisonReading, str], bool]) -> list[_Tested]:
         """Every contrast against the control on ``readings``, each tested and uncorrected."""
@@ -3043,25 +3074,15 @@ def multiple_comparisons(
                 )
                 one = _read_both_ways(one, counts, (control_key, contrast_key), compare)
                 one = _less_what_failed(one, (read[control_key], read[contrast_key]))
-                stated = {
-                    "mechanism_confounds": pair_confounds[(control_key, contrast_key)],
-                    "whole_pass": reading == check,
-                }
-                rate = _is_rate(reading, catalog, judged_ranges)
-                yes_no = rate and reading not in shares
-                # The one check that is the pass is read by the pass's own trials: it is one hypothesis.
-                held_by: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME) if reading == check else reading
-                tested.append(
-                    one._replace(
-                        comparison=one.comparison.model_copy(update=stated),
-                        rate=rate,
-                        yes_no=yes_no and one.comparison.test == "paired",
-                        lost_open=yes_no
-                        and _lost_could_close(
-                            read[control_key].yes_or_no(held_by), read[contrast_key].yes_or_no(held_by)
-                        ),
-                    )
+                one = _read_as_its_kind(
+                    one,
+                    (read[control_key], read[contrast_key]),
+                    whole_pass=reading == check,
+                    catalog=catalog,
+                    measures_judged=measures_judged,
                 )
+                stated = {"mechanism_confounds": pair_confounds[(control_key, contrast_key)]}
+                tested.append(one._replace(comparison=one.comparison.model_copy(update=stated)))
         return tested
 
     readings = _family_readings(axes, catalog, measures_judged)
@@ -3175,17 +3196,40 @@ def multiple_comparisons(
 
 class IdenticalArmsReadings(NamedTuple):
     """One arm's second set-up read against its first on every reading, each tested and not yet corrected: what
-    :func:`identical_arms_family` corrects, with every other pair of the campaign, as one family.
+    :func:`identical_arms_family` corrects with the same pair's readings on every other aspect.
 
     :ivar tested: The readings' tests, in reading order, each uncorrected.
+    :ivar decides: Whether the aspect is decided on each, in the same order.
+    :ivar planned: The looks the plan in force allows; None where none is.
+    :ivar taken: The looks its aspect has had, None where they were never recorded.
+    :ivar waits: Whether a run of the arm has trials to come, so nothing is called yet.
     """
 
     tested: tuple[_Tested, ...]
+    decides: tuple[bool, ...]
+    planned: int | None = None
+    taken: int | None = None
+    waits: bool = False
 
     @property
     def samples(self) -> list[tuple[list[float], list[float]]]:
         """Each reading's per-case values, the first set-up's and the second's, in reading order."""
         return [one.samples for one in self.tested]
+
+    @property
+    def undecided(self) -> Undecided:
+        """The readings its aspect is decided on, as the rule that calls arms takes an aspect's."""
+        tested = tuple(one for one, decides in zip(self.tested, self.decides, strict=True) if decides)
+        return Undecided(
+            tested,
+            "",
+            "",
+            self.planned,
+            self.taken,
+            RedrawnCells(),
+            each=len(tested),
+            unfinished=frozenset(one.comparison.control.variant_key for one in tested) if self.waits else frozenset(),
+        )
 
 
 def identical_arms_readings(
@@ -3199,6 +3243,9 @@ def identical_arms_readings(
     profile: HostProfile,
     run_margins: Mapping[str, float] | None = None,
     standard: PassStandard,
+    deciding: Deciding,
+    looks: tuple[int | None, int | None] = (None, None),
+    waits: bool = False,
 ) -> IdenticalArmsReadings:
     """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
     read, through the functions they are read by, each test uncorrected until :func:`identical_arms_family` corrects
@@ -3218,12 +3265,13 @@ def identical_arms_readings(
     :param profile: The host whose vocabulary this reads.
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param standard: What the aspect holds a trial to.
+    :param deciding: What the aspect is decided on: the readings whose calls the check speaks for.
+    :param looks: The looks the plan in force allows, and those its aspect has had.
+    :param waits: Whether a run of the arm has trials to come.
     :return: The pair's tests, the first set-up as control and the second as contrast.
     """
-    axes = question_axes(declared)
-    readings = _family_readings(axes or [], catalog, measures_judged)
-    if axes is not None:
-        readings[("trial", TRIAL_PASS_NAME)] = True
+    readings = _family_readings(question_axes(declared) or [], catalog, measures_judged)
+    readings[("trial", TRIAL_PASS_NAME)] = True
     # Keyed by position: the two set-ups are one arm's, and may stand under one rig.
     before, after = _cells_read(
         {("first", first[0][1]): list(first[1]), ("again", again[0][1]): list(again[1])},
@@ -3233,25 +3281,23 @@ def identical_arms_readings(
         standard=standard,
         profile=profile,
     ).values()
-    judged_ranges = {judged.name: judged.value_range for judged in measures_judged if judged.value_range is not None}
 
     def range_of(reading: tuple[ComparisonReading, str]) -> tuple[float, float] | None:
         return reading_range(reading, catalog, measures_judged)
 
+    passed: tuple[ComparisonReading, str] = ("trial", TRIAL_PASS_NAME)
+    shares = before.values.get(passed, {}), after.values.get(passed, {})
+    check = _one_check([*first[1], *again[1]], standard)
+    whole = all(shares) and _repeats_a_reading(check, readings, (before.values, after.values), shares, range_of)
     tested: list[_Tested] = []
+    decides: list[bool] = []
     for reading in sorted(readings):
         first_values, again_values = before.values.get(reading, {}), after.values.get(reading, {})
         if not first_values and not again_values:
             continue
         if reading[0] == "trial" and not (first_values and again_values):
             continue
-        if reading[0] == "trial" and _repeats_a_reading(
-            _one_check([*first[1], *again[1]], standard),
-            readings,
-            (before.values, after.values),
-            (first_values, again_values),
-            range_of,
-        ):
+        if reading[0] == "trial" and whole:
             continue
         threshold, margin_source = _margin_of(reading, catalog, run_margins or {})
         compare = partial(
@@ -3269,28 +3315,56 @@ def identical_arms_readings(
         )
         counts = _counts_on(reading, (first[1], again[1]), (before, after), readings, range_of, standard)
         one = _read_both_ways(one, counts, (first[0], again[0]), compare)
-        one = _less_what_failed(one, (before, after))
-        tested.append(one._replace(rate=_is_rate(reading, catalog, judged_ranges)))
-    return IdenticalArmsReadings(tuple(tested))
+        one = _read_as_its_kind(
+            _less_what_failed(one, (before, after)),
+            (before, after),
+            whole_pass=whole and reading == check,
+            catalog=catalog,
+            measures_judged=measures_judged,
+        )
+        tested.append(one)
+        decides.append(deciding.holds(reading, catalog, whole_pass=one.comparison.whole_pass))
+    return IdenticalArmsReadings(tuple(tested), tuple(decides), *looks, waits=waits)
 
 
 def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[FamilyComparison]]:
-    """Correct every A/A pair of a campaign as one family: the one owner of the A/A check's correction.
+    """Read one arm's second set-up against its first over every aspect: the one owner of the A/A check's correction.
 
-    **One Holm family over every aspect** (design-judges C-8; owner ruling 2026-12-15). Whether the arms set up twice
-    separated anywhere is the one question the check answers, so every reading of every pair, on every aspect, is
-    corrected together by :func:`_corrected_family`, the step the contrasts' families are corrected by: Holm's method
-    over every reading, each interval at ``1 − α/m`` over the ``m`` readings tested, no question's primary and no side
-    asked about, so a separation either way is one. No pair is corrected on its own first, and the aspects' contrasts
-    keep their own per-aspect families: only the A/A readings are pooled here.
+    **A gap between the two is called by the rule that calls arms** (:func:`_read_together`): the readings each aspect is
+    decided on, every aspect's together, each read by its own test at the part of the 5% this read of its aspect may
+    spend. Read more strictly, the check would stay quiet on a gap that is called on an arm, and vouch for a call it could
+    never have caught. A reading that decides nothing is called nothing, as it is of an arm, and keeps its own figures.
 
-    :param pairs: Every pair's tests, from :func:`identical_arms_readings`, in the campaign's order.
-    :return: Each pair's comparisons, corrected, in the order given; the first set-up as control and the second as
+    **That the two are level** is a claim about how big the gap could be, read by its own test and corrected by Holm's
+    method over every reading of the pair (:func:`_corrected_family`).
+
+    :param pairs: The pair's tests on each aspect, from :func:`identical_arms_readings`, in the campaign's order.
+    :return: Each aspect's comparisons, corrected, in the order given; the first set-up as control and the second as
         contrast.
     """
-    family = _corrected_family(None, [], [one for pair in pairs for one in pair.tested])
-    corrected = iter(family.comparisons)
-    return [[next(corrected) for _ in pair.tested] for pair in pairs]
+    margins = iter(_corrected_family(None, [], [one for pair in pairs for one in pair.tested]).comparisons)
+    aspects = [pair.undecided for pair in pairs]
+    rows, read = _read_together(aspects)
+    corrected = []
+    for place, (pair, aspect) in enumerate(zip(pairs, aspects, strict=True)):
+        places = iter(range(len(aspect.tested)))
+        step = step_edge(aspect.share, rows) if aspect.share and rows else None
+        comparisons = []
+        for one, decides in zip(pair.tested, pair.decides, strict=True):
+            held = next(margins)
+            if decides:
+                called = read.get((place, next(places)))
+                if called is not None:
+                    held = _called(held, *called, aspect, step=step, margin_alpha=SIGNIFICANCE_ALPHA)
+            elif one.p_raw is not None:
+                within = held.equivalence_p_adjusted
+                held = _lead(one, SIGNIFICANCE_ALPHA)
+                if within is not None and within < SIGNIFICANCE_ALPHA:
+                    shown = {"verdict": "equivalent", "equivalence_p_adjusted": within, "not_separated_reason": None}
+                    held = held.model_copy(update=shown)
+            comparisons.append(held)
+        corrected.append(comparisons)
+    return corrected
 
 
 def _rig(key: CellKey, rigs: Mapping[str, str] | None) -> str:

@@ -55,6 +55,7 @@ from threetears.evals.analysis.agreement import (
 )
 from threetears.evals.analysis.judge_drift import judge_drift
 from threetears.evals.analysis.shown import called_at_most
+from threetears.evals.analysis.significance import looks_alpha
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.style import LATE_COMPARISON
 from threetears.evals.analysis.judge_noise import with_rescore_noise
@@ -123,6 +124,7 @@ from threetears.evals.analysis.bundle.schema import (
     VersionsCounted,
     AnalysisContextBundle,
     ComparisonFamily,
+    FamilyComparison,
     ClaimCheckReading,
     ClaimQuestionCheck,
     host_declarations_digest,
@@ -210,6 +212,7 @@ from threetears.evals.analysis.bundle.counted import (
 )
 from threetears.evals.analysis.bundle.deciding import decides_a_choice, what_decides
 from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.floors import aspect_pass_rate, margin_held
 from threetears.evals.schema.hashing import input_digest
 from threetears.evals.analysis.bundle.trials import (
     bet_places,
@@ -595,6 +598,40 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
     for (bundle, _, _), family in zip(open_, families, strict=True):
         if family is not None:
             _put_families(bundle, [family])
+    for one in aspects:
+        _mark_inside_the_margin(one.bundle)
+
+
+def _mark_inside_the_margin(bundle: AnalysisContextBundle) -> None:
+    """Mark each comparison a campaign is decided on that is called worse and is also shown inside the margin accepted on
+    it (``FamilyComparison.within_margin``), each by its own test: the pass rate against the drop the aspect accepts,
+    where it accepts one, as a change's row reads it (:func:`~threetears.evals.analysis.floors.margin_held`); any other
+    against its measure's margin, by its equivalence. A quick comparison's are left alone: its advice to keep the control
+    stands on the same drop, and a gate that let it through would part from the advice."""
+    accepts = bundle.declared is not None and bundle.declared.margin is not None
+    looks = bundle.reading_scope.looks
+    level = looks_alpha(None if looks is None else looks.planned)
+
+    def inside(comparison: FamilyComparison) -> bool:
+        control, arm = comparison.control.variant_key, comparison.contrast.variant_key
+        if accepts and (comparison.reading == "trial" or comparison.whole_pass):
+            rate = aspect_pass_rate(bundle, control, arm)
+            here = rate is not None and rate.rig in (None, comparison.control.apparatus_class_id)
+            return here and margin_held(bundle, control, arm)
+        return comparison.equivalence_p_adjusted is not None and comparison.equivalence_p_adjusted < level
+
+    def marked(one: FamilyComparison) -> FamilyComparison:
+        return one.model_copy(update={"within_margin": one.verdict == "regressed" and inside(one)})
+
+    _put_families(
+        bundle,
+        [
+            family.model_copy(update={"comparisons": [marked(one) for one in family.comparisons]})
+            if family.decided_by is not None
+            else family
+            for family in bundle.multiple_comparisons.families
+        ],
+    )
 
 
 def _claim_nothing_of(bundle: AnalysisContextBundle, late: Collection[str]) -> None:
@@ -1383,6 +1420,9 @@ def _assembled(
             profile=profile,
             run_margins=bundle.run_margins,
             standard=standard,
+            deciding=deciding,
+            looks=(planned_looks, looks.taken if looks is not None else 1),
+            unfinished=unfinished,
         )
     # The judge checked against itself, in the judge's own table only: each judged arm's re-score noise and each
     # paired judged contrast's share of it, filled last so no other section copies them.

@@ -274,8 +274,11 @@ them as one condition.
 #### A/A check
 The control (or a candidate) run twice: launched again with `replicate=2`, in the same launch group as the arms it
 should speak for, and its second set-up read against its first on every reading the contrasts read, paired by case, as
-one two-sided family. Whatever separates the two is the test setup's, so a reading where they separated sets aside every
-`improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. It is `met` only
+one two-sided family. The two separate by the rule that calls arms, on the readings each aspect is decided on, so a gap
+that would be called between two arms is never one the check stays quiet on; the price is an alarm by luck in at most 1
+campaign in 20. Whatever separates the two is the test setup's, so a reading where they separated sets aside every
+`improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. A reading that decides
+nothing shows its figures and never separates. It is `met` only
 where the two are shown equivalent at the reading's declared margin; at a handful of cases it is `undecided`, which is
 no proof the setup is sound. Readers see "the control run twice" and "A/A check".
 *Example:* the control run twice moved field accuracy by 25 points between its two set-ups, so the candidate's

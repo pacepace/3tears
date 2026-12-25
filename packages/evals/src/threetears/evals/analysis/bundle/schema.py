@@ -2386,6 +2386,17 @@ class FamilyComparison(EvalDocumentModel):
             "otherwise."
         ),
     )
+    # Left out of the document while false.
+    within_margin: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "On a `regressed` comparison, whether the drop is also shown inside the margin accepted on it, by that "
+            "margin's own test: the drop the aspect accepts on its pass rate where it declares one, else the measure's "
+            "own margin (`equivalence_p_adjusted`). Both hold: it is worse, and by less than was accepted, so it fails "
+            "no build. False on every other verdict, and on a quick comparison, whose advice stands on the same drop."
+        ),
+    )
     materiality: Materiality | None = Field(
         default=None,
         description=(

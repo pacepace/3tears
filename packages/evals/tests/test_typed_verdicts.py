@@ -7,11 +7,12 @@ on the outcome, never on the prose (the examples used to parse it with ``startsw
 
 The gate (:func:`~threetears.evals.analysis.gate_verdicts`, :meth:`~threetears.evals.Result.gate`) fails on
 the outcomes a caller names, by default a regression, a breached guardrail and an undecided guardrail, and never
-passes an undecided verdict.
+passes an undecided verdict, nor one read past the looks its design plans.
 
 Mutations that turn this file red: printing a verdict cell not taken from its typed verdict; a verdict whose outcome
 is another kind's; a gate that passes with an undecided verdict, or with no verdict; a default that does not fail on a
-breached or undecided guardrail; a reading filter that drops nothing.
+breached or undecided guardrail; a reading filter that drops nothing; a drop shown inside the margin that fails, or one
+not shown inside it that passes; a pass over a spent plan of looks; a strong-evidence bar that several arms share.
 """
 
 from __future__ import annotations
@@ -35,6 +36,7 @@ from threetears.evals.quick import (
     as_host,
     run_cli,
 )
+from packages.evals.tests.campaign_moment_support import Launch, Moment, campaign_at
 from packages.evals.tests.off_loop import off_loop
 
 CASES = [{"n": index} for index in range(48)]
@@ -192,6 +194,18 @@ class TestTheGate:
         else:
             assert why is None
 
+    async def test_each_arm_compared_raises_the_evidence_a_build_fails_on(self) -> None:
+        """Evidence reaches ten by luck one time in ten, for each arm: over two arms a build that failed at ten would fail
+        on luck one time in five."""
+        for others, exits in (({}, EXIT_GATE_FAILED), ({"v3": 0}, EXIT_OK)):
+            arms = {name: _answers(count) for name, count in {"v1": 0, "v2": 5, **others}.items()}
+            result = await Eval(CASES[:20], arms, [correct], k=1, name="arms", question="Is v2 better than v1?").run(
+                store=":memory:"
+            )
+
+            assert "that v2 is worse is strong (13)" in result.render(), "between ten and twenty, whatever the arms"
+            assert result.exit_code() == exits, others
+
     def test_every_bar_outcome_short_of_a_decision_counts_as_an_undecided_bar(self) -> None:
         for outcome in ("undecided", "no_interval", "no_data"):
             short = [_verdict("bar", outcome)]
@@ -216,6 +230,65 @@ class TestTheGate:
         with pytest.raises(ValueError, match="name at least one outcome"):
             parse_fail_on(" , ")
         assert set(DEFAULT_FAIL_ON) <= set(GATE_TOKENS)
+
+    def test_a_drop_shown_inside_the_margin_the_campaign_accepts_fails_nothing_and_one_not_shown_inside_it_does(
+        self,
+    ) -> None:
+        """Owner ruling, 2026-12-24: shown worse and shown within the accepted margin does not fail a build, and the page
+        says "within the margin". A drop that is not shown inside it still fails."""
+
+        def read(margin: float | None) -> tuple[Moment, Verdict]:
+            moment = campaign_at([Launch("production", [6] * 20, k=6), Launch("v2", [5] * 20, k=6)], margin=margin)
+            (verdict,) = moment.verdicts
+            assert moment.row().reading == "worse", "shown worse, whatever the margin"
+            return moment, verdict
+
+        inside, accepted = read(40.0)
+        assert inside.row().within_margin
+        assert (accepted.outcome, accepted.reason, accepted.shown_worse) == ("equivalent", "inside_margin", True)
+        assert (accepted.margin, accepted.margin_source) == (0.4, "campaign")
+        assert accepted.words == "v2 worse than production, within the margin (margin ±40 pts)"
+        gate = gate_verdicts([accepted])
+        assert gate.outcome == "passed"
+        assert "accepted: Reply total check: v2 worse than production, within the margin" in gate.render()
+
+        for margin in (None, 10.0, 20.0):
+            moment, dropped = read(margin)
+            assert not moment.row().within_margin
+            assert (dropped.outcome, dropped.reason, dropped.shown_worse) == ("regressed", "separated", False)
+            assert "within the margin" not in dropped.words
+            assert gate_verdicts([dropped]).outcome == "failed"
+
+    @pytest.mark.parametrize("passes", [[6] * 20, [5] * 20], ids=["level", "worse"])
+    def test_a_gate_over_a_spent_plan_is_never_passed_and_says_what_to_run(self, passes: list[int]) -> None:
+        """The rule the plan of looks makes: a look past it calls nothing, so a regression cannot show there."""
+        launches = [Launch("production", [6] * 20, k=6), Launch("v2", passes, k=6), Launch("v2", passes, k=6, at=60.0)]
+        verdicts = campaign_at(launches, planned=1, margin=40.0).verdicts
+
+        assert {verdict.past_plan for verdict in verdicts} == {(2, 1)}
+        gate = gate_verdicts(verdicts)
+        assert (gate.outcome, gate.passed, gate.failed) == ("undecided", False, False)
+        assert gate.undecided == tuple(verdicts)
+        assert gate.render().splitlines()[1] == (
+            "  the plan of looks is spent (2 taken, 1 planned): nothing read since can be called better or worse; ask the "
+            "question again of a new campaign"
+        )
+        within = campaign_at(launches, planned=2, margin=40.0)
+        assert {verdict.past_plan for verdict in within.verdicts} == {None}
+        assert "is spent" not in gate_verdicts(within.verdicts).render()
+
+    def test_no_verdict_read_past_its_plan_passes_a_gate_whatever_it_came_to(self) -> None:
+        for decided in (
+            _verdict("contrast", "improved"),
+            _verdict("contrast", "equivalent", reason="inside_margin"),
+            _verdict("guardrail", "held", reason="within_margin"),
+            _verdict("bar", "cleared", reason="interval_clears"),
+        ):
+            assert gate_verdicts([decided]).passed
+            spent = gate_verdicts([decided, decided.model_copy(update={"past_plan": (3, 2)})])
+            assert (spent.outcome, spent.failed) == ("undecided", False)
+        breached = _verdict("guardrail", "breached", reason="beyond_margin", past_plan=(3, 2))
+        assert gate_verdicts([breached]).failed, "what warns still fails"
 
     async def test_a_comparison_gates_its_own_verdicts(self) -> None:
         comparison = await _compare({"current": 0, "worse": 30})

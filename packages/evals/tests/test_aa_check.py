@@ -55,10 +55,11 @@ from packages.evals.tests.factories import (
     minimal_aspect_design,
 )
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
+from packages.evals.tests.campaign_moment_support import CHECK, Launch, Moment, campaign_at, raised
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.host import toyhost_host
 from packages.evals.tests.fixtures.toyhost.profile import TOYHOST_MEASURES, toyhost_profile
-from packages.evals.tests.simulation_support import family_verdicts
+from packages.evals.tests.simulation_support import campaign_verdicts
 from packages.evals.tests.writer_host_support import doc_analysis_over
 
 CONTROL, CANDIDATE = "control-model", "candidate-model"
@@ -231,13 +232,15 @@ class TestTheControlRunTwiceIsAnAACheckBesideTheQuestion:
         for check in bundle.checks:
             assert check.covers_arms == [fixture_variant_key(CANDIDATE)], "the control's covers its launch group"
 
-    def test_the_checks_are_the_family_rule_over_the_two_set_ups_held_at_alpha(self) -> None:
+    def test_the_checks_are_the_rule_that_calls_arms_over_the_two_set_ups(self) -> None:
+        """Owner ruling, 2026-12-24: a gap between two set-ups of one arm is called as a gap between two arms is."""
         bundle, written = seeded_aa_campaign(drift=0.25, seed="rule")
         checks = sorted(bundle.checks, key=lambda check: check.reading or "")
         names = sorted(READINGS)
-        expected = family_verdicts(
+        expected = campaign_verdicts(
             [(written[("first", name)], written[("again", name)], READINGS[name]) for name in names],
             value_ranges=[RANGES.get(name) for name in names],
+            share=0.5,
         )
         for check, name, rule in zip(checks, names, expected, strict=True):
             assert check.reading == f"measure:{name}"
@@ -322,6 +325,64 @@ class TestEachResult:
         assert {cell.n_observations for cell in bundle.cells} == {60, 120}, "two runs of one set-up pool as before"
 
 
+class TestACheckSeparatesWhereACallWouldBeMade:
+    """What a check stays quiet on, it vouches for. So a gap that is called between two arms separates two set-ups of one
+    (owner ruling, 2026-12-24), and one that is not called does not."""
+
+    def _of_the_same_gap(self, up: int, **stands: Any) -> Moment:
+        """The control, the control set up again and v2, both of which pass ``up`` more cases than the first."""
+        again = {name: stands.pop(name) for name in ("status", "landed") if name in stands}
+        return campaign_at(
+            [
+                Launch("production", raised(0), group="g"),
+                Launch("production", raised(up), replicate=2, group="g", **again),
+                Launch("v2", raised(up), group="g"),
+            ],
+            **stands,
+        )
+
+    def _separated(self, moment: Moment) -> bool:
+        return any(check.reason == "identical_arms_separated" for check in moment.bundles["billing"].checks)
+
+    @pytest.mark.parametrize("asked", [{}, {"asks": ["cost"]}, {"two_checks": True}, {"planned": 1}], ids=str)
+    def test_the_same_gap_is_called_on_an_arm_and_on_the_set_up_alike(self, asked: dict[str, Any]) -> None:
+        read = [self._of_the_same_gap(up, **asked) for up in range(4, 11)]
+
+        called = [moment.row().reading == "better" for moment in read]
+        assert [self._separated(moment) for moment in read] == called
+        assert {True, False} == set(called), "the gaps reach both sides of the call"
+
+    def test_a_reading_that_decides_nothing_states_its_figures_and_never_separates(self) -> None:
+        checks = self._of_the_same_gap(12, two_checks=True).bundles["billing"].checks
+
+        lead, decides = (
+            next(check for check in checks if check.reading == name)
+            for name in (f"measure:goal_state:{CHECK}", "trial:passed")
+        )
+        assert (decides.result, decides.reason) == ("not_met", "identical_arms_separated")
+        assert (lead.result, lead.reason, lead.p_adjusted) == ("undecided", None, None)
+        assert (lead.delta, lead.luck) == (decides.delta, decides.luck), "the same trials, read as a lead"
+
+    def test_nothing_separates_past_the_looks_the_design_plans(self) -> None:
+        def read(planned: int) -> Moment:
+            return campaign_at(
+                [
+                    Launch("production", raised(0), group="g"),
+                    Launch("production", raised(12), replicate=2, group="g"),
+                    Launch("v2", raised(12), group="g"),
+                    Launch("v2", raised(12), at=60.0),
+                ],
+                planned=planned,
+            )
+
+        assert self._separated(read(2))
+        assert not self._separated(read(1)), "the plan of one look is spent"
+
+    def test_nothing_separates_while_a_set_up_has_trials_to_come(self) -> None:
+        assert self._separated(self._of_the_same_gap(12))
+        assert not self._separated(self._of_the_same_gap(12, status="running", landed=16))
+
+
 class TestASecondSetUpWithNothingToReadAgainst:
     """A pair with no first set-up under its context is read against nothing, in one ``insufficient`` check whose
     reason says which absence it is (owner ruling 2026-12-15)."""
@@ -367,16 +428,17 @@ class TestOneFamilyOverEveryAspect:
         storage = ToyhostStorage([*runs_a, *runs_b], {**results_a, **results_b})
         return campaign, storage, [written_a, written_b]
 
-    def test_each_aspect_s_checks_are_one_holm_family_over_both(self) -> None:
+    def test_each_aspect_s_checks_are_called_together_over_both(self) -> None:
         campaign, storage, written = self._two_aspects((0.0, 0.25))
 
         bundles = assemble_aspects(campaign, storage=storage, profile=_profile())
 
         names = sorted(READINGS)
         expected = iter(
-            family_verdicts(
+            campaign_verdicts(
                 [(held[("first", name)], held[("again", name)], READINGS[name]) for held in written for name in names],
                 value_ranges=[RANGES.get(name) for _ in written for name in names],
+                share=0.5,
             )
         )
         for bundle in bundles:

@@ -232,7 +232,7 @@ VERDICT_OUTCOMES: dict[str, frozenset[str]] = {
 
 #: Why a verdict came out as it did, as a code a program branches on (``reason_detail`` says it in words where
 #: there is more to say). A contrast: ``separated`` (its Holm-adjusted p is below α and its interval excludes 0),
-#: ``inside_margin`` (the equivalence test shows the difference inside the margin), ``no_margin`` (not separated,
+#: ``inside_margin`` (the difference is shown inside the margin, whether or not it is also shown worse), ``no_margin`` (not separated,
 #: and with no margin it could not be shown equivalent), ``margin_untested`` (not separated, a margin is declared
 #: and no equivalence test could run), ``not_inside_margin`` (not separated, and the equivalence test did not show
 #: it inside the margin), ``untestable`` (no test could run), ``too_few_cases`` (an arm had fewer cases than a rate
@@ -271,7 +271,8 @@ class Verdict(EvalDocumentModel):
     kind: VerdictKind = Field(description="A contrast against the control, a bar on one cell, or a guardrail.")
     outcome: ContrastOutcome | BarOutcome | GuardrailOutcome = Field(
         description=(
-            "What it came to. A contrast: improved, regressed, equivalent, not_separated (says nothing about whether "
+            "What it came to. A contrast: improved, regressed, equivalent (its difference is shown inside the margin, "
+            "one shown worse included, which `words` then says), not_separated (says nothing about whether "
             "the arms differ) or untested. A bar: cleared, missed, undecided, no_interval or no_data. A guardrail: "
             "held, breached or undecided. `undecided`, `no_interval`, `no_data`, `not_separated` and `untested` "
             "are never a pass."
@@ -321,8 +322,9 @@ class Verdict(EvalDocumentModel):
         exclude_if=lambda value: not value,
         description=(
             "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
-            "worse than the control (10 or more), while its advice is to keep the control. "
-            "Never a decision: `outcome` is. An arm identical to the control reads so at most one time in ten."
+            "worse than the control (10 for each arm compared, or more), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. With every arm identical to the control, any reads so at most one time in "
+            "ten."
         ),
     )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
@@ -338,8 +340,9 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "Where the margin came from: `measure` = the measure's declared materiality threshold; `run` = a margin "
-            "every run declared at launch on a core rate measure; `campaign` = a judged guardrail's margin its "
-            "campaign declares (`guardrail_margins`). None when no margin was declared."
+            "every run declared at launch on a core rate measure; `campaign` = one its campaign declares: a judged "
+            "guardrail's (`guardrail_margins`), or the drop its aspect accepts on the pass rate. None when no margin "
+            "was declared."
         ),
     )
     materiality: Literal["material", "immaterial"] | None = Field(
@@ -348,6 +351,22 @@ class Verdict(EvalDocumentModel):
     )
     guardrail: bool = Field(
         default=False, description="Whether the reading is a guardrail — true exactly for a guardrail verdict."
+    )
+    shown_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an `equivalent` contrast is also shown worse than the control: both hold, and the drop is inside the "
+            "margin accepted. A gate passes it, and says so."
+        ),
+    )
+    past_plan: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The looks its aspect has had and the looks its design planned, where it has had more. The plan is then "
+            "spent: nothing is called better or worse, whatever the figures, and no gate passes on it. None otherwise."
+        ),
     )
     words: str = Field(min_length=1, description="The verdict as the report prints it, rendered from these fields.")
 

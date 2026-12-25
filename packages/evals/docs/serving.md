@@ -252,7 +252,7 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
-| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong (10 or more) |
+| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong: 10 or more for each candidate compared, so 20 with two |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
@@ -260,18 +260,20 @@ outcome `--fail-on` names occurred:
 
 The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
 not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
-known to be safe. Advice to keep the control on weaker evidence never fails a build.
+known to be safe. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
+also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 worse than v1, within the
+margin`.
 
 **How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
 once):
 
 | Read | 1 candidate | 2 candidates | 3 candidates |
 |---|---|---|---|
-| once | up to 1.3% | up to 2.5% | up to 3.5% |
-| again after every 4 cases | up to 5.5% | up to 9.6% | up to 13% |
-| again after every case | up to 6.7% | up to 12% | up to 16% |
+| once | up to 1.3% | up to 1.3% | up to 1.0% |
+| again after every 4 cases | up to 5.5% | up to 5.1% | up to 4.4% |
+| again after every case | up to 6.7% | up to 6.5% | up to 5.6% |
 
-It can never do so more than one time in ten for each candidate, however often it is read. To fail on the proof alone,
+It can never do so more than one time in ten over all the candidates together, however often it is read. To fail on the proof alone,
 leave `strong-evidence-worse` out of `--fail-on`.
 
 A verdict left undecided that `--fail-on` does not name exits `0`, and the gate prints it as undecided, never as
@@ -280,6 +282,10 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 (no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same. They read
 verdicts, and a run that did not finish has none to fail, so a build of your own exits by `Result.exit_code()`, which
 fails that too ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)).
+
+**A spent plan of looks never passes.** Read more often than its design plans, an aspect calls nothing better or worse, so a
+gate that failed at the planned look may read undecided after more cases are added. It exits `0` as undecided, says that the
+plan is spent, and says to ask the question again of a new campaign.
 
 **Results about code known to have changed never pass**, whatever the verdicts are and whatever `--fail-on` names: the
 gate exits `4` and leads with what changed. Every door agrees: `Result.gate()`, `Result.exit_code()`, an eval file's exit,

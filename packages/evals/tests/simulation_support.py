@@ -551,9 +551,9 @@ def family_verdicts(
     value_ranges: Sequence[tuple[float, float] | None] | None = None,
     alpha: float = SIGNIFICANCE_ALPHA,
 ) -> list[FamilyVerdict]:
-    """Decide one family of comparisons by its own tests, corrected together by Holm's method: the rule the checks of the
-    control against itself are read by, and the one a campaign's equivalences are corrected by. What a campaign calls
-    better or worse is :func:`campaign_verdicts`.
+    """Decide one family of comparisons by its own tests, corrected together by Holm's method: the rule the
+    equivalences of a campaign, and of the control against itself, are corrected by. What a campaign calls better or
+    worse, and whether the control separates from itself, is :func:`campaign_verdicts`.
 
     Each comparison is ``(control per-case values, contrast per-case values, higher_is_better)``. It is
     tested paired over the cases both sides ran when they share at least two, else unpaired over each
@@ -574,7 +574,7 @@ def family_verdicts(
     read at: α, or α/L where the aspect's design plans ``L`` looks.
 
     This is composed here so a simulation can run it thousands of times without assembling a bundle each
-    time. ``test_aa_check.py`` pins the bundle's checks to it.
+    time.
 
     :return: One verdict per comparison, in order.
     :rtype: list[FamilyVerdict]
@@ -690,7 +690,8 @@ def campaign_verdicts(
     :param yes_no: Whether each row is a yes/no reading, aligned; None where none is.
     :param share: The part of the 5% this read may spend: 1/L under a plan of L looks and 0 past them, 1/2 on a first
         look with none planned.
-    :return: One verdict per row, in order; a row the sign-flip read states no interval here.
+    :return: One verdict per row, in order; a row the sign-flip read states no interval here. ``test_aa_check.py`` pins
+        a bundle's checks of the control against itself to it.
     """
     ranges = list(value_ranges) if value_ranges is not None else [None] * len(comparisons)
     rates = list(yes_no) if yes_no is not None else [False] * len(comparisons)

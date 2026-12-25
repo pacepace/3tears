@@ -169,6 +169,15 @@ class Looks(_Shape):
             "the first comparison, a lower count; None where none were."
         ),
     )
+
+    @property
+    def past_plan(self) -> tuple[int, int] | None:
+        """The looks taken and the looks planned, where more were taken than planned: nothing is then left to call a
+        difference with. None otherwise."""
+        if self.planned is None or self.taken is None or self.taken <= self.planned:
+            return None
+        return self.taken, self.planned
+
     # Left out where true, so the looks of a campaign created once looks were counted read {planned, taken} alone.
     plannable: bool = Field(
         default=True,

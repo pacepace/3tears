@@ -15,7 +15,7 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from threetears.evals.analysis import build_code_only_report
+from threetears.evals.analysis import Verdict, build_code_only_report
 from threetears.evals.analysis.bundle.assemble import assemble_aspects, assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, FamilyComparison
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings, campaign_readings
@@ -30,7 +30,7 @@ from threetears.evals.kernel.declaration import (
 )
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.metrics import MeritAxis
-from threetears.evals.schema import EvalResult, RubricScore
+from threetears.evals.schema import REPLICATE, EvalResult, RubricScore
 from threetears.evals.schema.models import EvalRun, EvalRunStatus, GoalStateOutcome, RoleUsage, RunLifetime
 from threetears.evals.schema.values import SweepableValue
 
@@ -93,6 +93,7 @@ class Launch:
     :ivar lost: The cases whose attempts the setup lost.
     :ivar group: The launch it shares with other runs.
     :ivar starts: Its first case, by number.
+    :ivar replicate: Which set-up of the version this is: above 1, it is set up again to check the test setup.
     :ivar safe: Whether each case's attempts keep inside the boundary (:data:`GUARDED`), a judge says; empty where none
         reads it.
     """
@@ -112,11 +113,13 @@ class Launch:
     group: str | None = None
     starts: int = 0
     safe: Sequence[int] = ()
+    replicate: int = 1
 
     @property
     def run_id(self) -> str:
-        """Its id, which its aspect, version and launch time make."""
-        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}"
+        """Its id, which its aspect, version, launch time and set-up make."""
+        again = f"-again{self.replicate}" if self.replicate > 1 else ""
+        return f"run-{self.aspect}-{self.arm}-{self.at:g}-{self.starts}{again}"
 
     def lands(self, index: int) -> float | None:
         """When its ``index``-th case lands; None where it has not."""
@@ -157,6 +160,16 @@ class Moment:
         return campaign_report_markdown(build_campaign_report(self.campaign, self.readings, reports))
 
     @property
+    def verdicts(self) -> list[Verdict]:
+        """Every typed verdict on the campaign, as a gate reads them."""
+        labels = self.readings.arm_labels()
+        return [
+            verdict
+            for bundle in self.bundles.values()
+            for verdict in build_code_only_report(bundle, assembled_at=minutes(1000), arm_labels=labels).verdicts
+        ]
+
+    @property
     def called(self) -> set[tuple[str, str]]:
         """Every row called better or worse, by aspect and version."""
         return {(row.aspect, row.arm_label) for row in self.readings.readings if row.reading in ("better", "worse")}
@@ -191,6 +204,7 @@ def _run(launch: Launch) -> EvalRun:
         archived=launch.archived,
         lifetimes=lifetimes,
         **({"rubric_scales": {GUARDED: "pass_fail"}} if launch.safe else {}),
+        **({"apparatus_settings": {REPLICATE: launch.replicate}} if launch.replicate > 1 else {}),
     )
 
 

@@ -232,7 +232,7 @@ Each edit cites the 2026-12-24 ruling in the test. The tests are under `packages
 | `test_rerun_size.py`, `test_rerun_sizes_deliver.py`, `test_analyst_settle_reach.py`, `test_analyst_settle_pass_rate.py`, `test_power_preflight.py` | a pass-rate size is for the stricter test | sized for the rule that judges it. Line and floor sizes stay |
 | `test_typed_verdicts.py` | strong evidence of worse fails a default gate on any quick primary | on rows today's bet still reads, times the candidates; a drop inside its margin does not fail |
 | `test_quick_results.py`, `test_quick_margins.py`, `test_rereadable_bet.py`, `test_advice.py`, `test_small_n_read.py` | the leaning bet decides a quick yes/no primary | the even bet on each case's direction. Scores and margins stay |
-| `test_aa_check.py`, `test_simulated_aa_check.py` | the control against itself is read by the bounded test | by the rule that calls arms; its family and its "met" stay |
+| `test_aa_check.py`, `test_simulated_aa_check.py` | the control against itself is read by the bounded test | by the rule that calls arms; over the readings that decide; one family for each arm set up twice, and its "met", stay |
 | `test_campaign_scorecard.py`, `test_scorecard_baseline.py`, `test_page_one.py`, `test_doc_first_screen.py`, `test_code_page_luck.py`, `test_luck_words.py`, `test_luck_on_written_blocks.py`, `test_luck_range.py`, `test_luck_withheld.py`, `test_presentation_one_reading.py`, `test_analyst_facts.py`, `test_analyst_skill.py`, `test_analyst_separation.py`, `test_report_input_build.py` | today's words, or luck uncorrected beside a stricter verdict | the one figure and the new sentences |
 
 Goldens and frozen fixtures move with the shapes, by a migration script as the last bump had: `fixtures/report_inputs`, `fixtures/report_docs`, `fixtures/looks_pages`, `fixtures/hot_path_oracle`, `fixtures/writer_cases`.
@@ -316,9 +316,12 @@ Done when: the every-suite table above passes for campaigns, each stored old sha
 **Type:** change of rule. **Critic mode:** chunk. After 02.
 
 - `packages/evals/src/threetears/evals/analysis/aa_check.py`: the control against itself is read by the rule that calls arms.
-  `[DECISION: sharpen this check with the call | left on the stricter test it cannot see a gap under 40 points, so it would vouch for calls it could never have caught; the cost is a false alarm in at most 1 campaign in 20 that runs it | user can veto]`
+  `[DECISION: sharpen this check with the call | left on the stricter test it cannot see a gap under 40 points, so it would vouch for calls it could never have caught; the cost is a false alarm in at most 1 campaign in 20 for each arm set up twice | user can veto]`
+  `[DECISION: it separates on the readings that decide, and a lead keeps its figures | corrected over the leads too, it stayed quiet on a gap that was called on a version beside it (7 cases of 20, one lead: 6.3% here, 3.1% there). Its claim of level stays corrected over every reading | user can veto]`
 - `packages/evals/src/threetears/evals/analysis/gate.py`, `report/aspect/contrasts.py`: a shown drop also shown inside its margin does not fail; a spent plan says so.
-- The strong-evidence token's bar times the candidates, whatever Chunk 06 finds.
+  `[DECISION: which margin | on the pass rate, the drop the aspect accepts, where it accepts one; on any other reading, its measure's own margin | user can veto]`
+  `[DECISION: a spent plan leaves every verdict of its aspect undecided at a gate, a held guardrail and a cleared bar among them | nothing worse could show there; what is breached or missed still fails | user can veto]`
+- The strong-evidence token's bar times the candidates, whatever Chunk 06 finds. The page still grades one candidate's evidence on its own, so with two it may read "strong (13)" where the gate does not fail.
 
 Done when: `test_aa_check.py` and `test_typed_verdicts.py` hold each case both ways.
 
@@ -514,12 +517,31 @@ Both reviews verified the first round and left six points. The four decisions on
 Tests: `test_a_call_stands.py`, `test_primary_readings.py`, `test_report_writer_promotion_pairwise.py` and `test_held_out_cases.py` gained tests, each written first and red. `test_held_out_cases.py` holds two moved ids. `test_what_each_test_decides.py` names
 `bundle/assemble.py`, which asks the rule how often a campaign could call anything by luck. No other expectation moved.
 
+## Chunk 03, as built
+
+- The check of the control against itself goes through the same function as the campaign's rows (`_read_together` in `bundle/comparisons.py`), at the part of the 5% this read of its aspect may spend. It separates on nothing past the plan, or while a run of the arm has
+  trials to come.
+- `FamilyComparison.within_margin` marks a comparison called worse that its margin's own test also shows inside. The bundle's verdict stays "regressed", so the page can say both; the typed verdict a gate reads is "equivalent", with `shown_worse`.
+- `Looks.past_plan` is the one place that says a plan is spent. The gate and the promotion both read it.
+- `docs/serving.md` prints how often strong evidence fails identical versions for two and three candidates again, at the raised bar: 200,000 builds at each of four pass rates, the same script giving the old figures at the old bar.
+
+- `[DECISION: a quick comparison's drop inside its margin still fails a build, as today | user can veto]` The ruling of 2026-12-24 speaks of a version a campaign accepted a margin for. A quick comparison's one bet and its advice (keep, on a decision of
+  worse) are Chunk 06's; passing its gate while its advice says keep would be two answers. If the owner wants the ruling there too, the advice changes with it.
+- The two set-ups' own runs hold the check back too: while either has trials to come, nothing separates.
+
+Tests changed: `test_aa_check.py` and `test_simulated_aa_check.py` are held to `campaign_verdicts`, the rule restated, in place of `family_verdicts` (the first decision above; owner ruling, 2026-12-24). `test_unknown_passes.py` names what decides, which the check now
+asks. `test_typed_verdicts.py` only gained tests.
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
 - 2026-12-24: Chunk 01 built (3cbfe7315, f0aa6aa6b). Both questions answered by the owner the same day.
 - 2026-12-25: Chunk 02 built (5113eb7a4).
-- 2026-12-25: both chunks reviewed, one fix round built (2692dcd39) and verified; the six points left are built.
+- 2026-12-25: both chunks reviewed, one fix round built (2692dcd39) and verified; the six points left are built (547d6be3b).
+- 2026-12-25: Chunk 03 built. The 416 files it reaches: 13,893 passed, 30 skipped, 1 failed on one loaded runner and passed on the next (below). Lint and type check pass.
+- **Open, found by that one failure, not fixed here.** A writer eval launches a batch's arms one after the other, in no launch group. Where the first arm has scored a case before the second is launched, that batch counts as two looks. One look too many is
+  past the plan, and then nothing is decided. A real writer takes minutes and the launches are a moment apart, so only scripted arms on a loaded machine meet it (`test_writer_batched_launches.py`). The cure is one launch group a batch, which also changes how
+  the arms share time and budget, so it is its own change.
 
 **Measured,** at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`). The first five rows are counted on finished rows, by the arithmetic the product calls rows with; a stored campaign holds that arithmetic to the product. The last three go through the bundles,
 which are assembled for every campaign a call was possible in:

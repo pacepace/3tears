@@ -6,7 +6,7 @@ tokens:
 
 - ``regressed``: a contrast shown worse than the control.
 - ``strong-evidence-worse``: a contrast on the reading the advice is read on, not decided, whose advice is to keep the
-  control and whose evidence that the arm is worse is strong (``Verdict.strong_evidence_worse``).
+  control and whose evidence that the arm is worse is strong over every arm compared (``Verdict.strong_evidence_worse``).
 - ``not-separated`` and ``untested``: a contrast the evidence could not decide.
 - ``breached``: a guardrail shown worse than the control by more than its margin.
 - ``undecided-guardrail``: a guardrail neither shown held nor breached.
@@ -16,8 +16,9 @@ tokens:
 **The default fails on ``regressed``, ``strong-evidence-worse``, ``breached`` and ``undecided-guardrail``**
 (:data:`DEFAULT_FAIL_ON`). A regression and a breach are what a change must not ship with. Strong evidence that the arm
 is worse, short of the proof, fails too: the first screen then says to keep the control and that the evidence is strong,
-and a build that passed under it would say the opposite. Chance alone gives an arm identical to the control evidence
-that strong at most one time in ten, however often it is read. Advice to keep the control on anything weaker fails nothing: a tie keeps
+and a build that passed under it would say the opposite. Chance alone gives any of the arms evidence that strong at most
+one time in ten where all are identical to the control, however often it is read: the more arms, the more evidence each
+needs. Advice to keep the control on anything weaker fails nothing: a tie keeps
 it too. A guardrail is what the candidate must never get
 worse on, and an undecided one is not known to be safe, so it fails too: a gate that passed it would read
 "not shown unsafe" as "safe". Any other contrast that is not separated is not a regression the evidence shows, so it
@@ -28,6 +29,14 @@ equivalent.
 separated or untested, a guardrail or bar undecided — leaves the gate ``undecided``, not ``passed``; it does not
 fail the build, because the caller did not name it, and the gate says how many it is. ``passed`` means every
 verdict gated was decided and none failed. A gate over no verdict at all is ``undecided``: nothing was shown.
+
+**A drop shown, and shown to be inside the margin the campaign accepts, fails nothing** (owner ruling, 2026-12-24). Such a
+contrast's outcome is the margin's, ``equivalent``, and its words say both: ``v2 worse than v1, within the margin``. A drop
+not shown to be inside it fails.
+
+**A spent plan is never a pass.** Where an aspect was looked at more often than its design plans (``Verdict.past_plan``)
+nothing on it can be called better or worse, so no regression could show. Each of its verdicts that fails nothing counts as
+undecided, and the gate says that the plan is spent and what to run instead.
 
 **Results about other code are never a pass.** Where a runner's or a grader's code is known to have changed after cases
 the verdicts read ran (:class:`~threetears.evals.kernel.campaign.CodeSince`, ``changed``), the gate is ``failed``
@@ -133,7 +142,8 @@ class GateResult:
     :ivar fail_on: The tokens it failed on.
     :ivar gated: Every verdict it read, after any filter by reading.
     :ivar failures: The verdicts a token of ``fail_on`` names.
-    :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide.
+    :ivar undecided: The verdicts outside ``fail_on`` that the evidence did not decide, or that were read past the looks
+        their design plans.
     :ivar code_since: What is known of the code the verdicts' cases ran on, where it is known to have changed since, which
         fails the gate, or is not known; ``None`` where there is nothing to say of it.
     """
@@ -169,18 +179,30 @@ class GateResult:
         return self.outcome == "passed"
 
     def render(self) -> str:
-        """The gate as a few lines for a terminal: the outcome, then each failure and each undecided verdict. One that
-        fails on code that changed since its cases ran leads with that and what to do; one where that is not known says
-        so under its outcome.
+        """The gate as a few lines for a terminal: the outcome, then each failure, each undecided verdict and each drop
+        shown that is inside the margin accepted. One that fails on code that changed since its cases ran leads with that
+        and what to do; one where that is not known says so under its outcome, as one over a plan of looks that is spent
+        does.
 
         :return: The text, without a trailing newline.
         """
         lines = [self._outcome_line()]
+        lines.extend(f"  {one_line(said)}" for said in self._spent_plans())
         if self.code_since is not None and not self.code_changed:
             lines.append(f"  {one_line(self.code_since.said)}")
         lines.extend(f"  failed: {_line(verdict)}" for verdict in self.failures)
         lines.extend(f"  undecided: {_line(verdict)}" for verdict in self.undecided)
+        lines.extend(f"  accepted: {_line(verdict)}" for verdict in self.gated if verdict.shown_worse)
         return "\n".join(lines)
+
+    def _spent_plans(self) -> list[str]:
+        """What a plan of looks that is spent leaves a gate unable to say, and what to run instead; none where none is."""
+        spent = dict.fromkeys(verdict.past_plan for verdict in self.gated if verdict.past_plan is not None)
+        return [
+            f"the plan of looks is spent ({taken} taken, {planned} planned): nothing read since can be called better or "
+            "worse; ask the question again of a new campaign"
+            for taken, planned in spent
+        ]
 
     def _outcome_line(self) -> str:
         """The first line :meth:`render` prints."""
@@ -257,7 +279,8 @@ def gate_verdicts(
     undecided = [
         verdict
         for verdict in gated
-        if (held := _verdict_tokens(verdict)) & _UNDECIDED_TOKENS and not held & set(tokens)
+        if not (held := _verdict_tokens(verdict)) & set(tokens)
+        and (held & _UNDECIDED_TOKENS or verdict.past_plan is not None)
     ]
     return GateResult(
         fail_on=tokens, gated=tuple(gated), failures=tuple(failures), undecided=tuple(undecided), code_since=code_since

@@ -453,10 +453,11 @@ def _past_its_plan(bundle: CampaignBundle) -> str | None:
     """Which aspect was read more often than its design plans, and what that leaves unsaid; None where none was."""
     for aspect in bundle.aspects:
         looks = aspect.reading_scope.looks
-        if looks is not None and looks.planned is not None and looks.taken is not None and looks.taken > looks.planned:
-            allowed = "one look" if looks.planned == 1 else f"{looks.planned} looks"
+        if looks is not None and (spent := looks.past_plan) is not None:
+            taken, planned = spent
+            allowed = "one look" if planned == 1 else f"{planned} looks"
             return (
-                f"{aspect.aspect} was read {looks.taken} times, past the {allowed} its design plans, so nothing here can "
+                f"{aspect.aspect} was read {taken} times, past the {allowed} its design plans, so nothing here can "
                 "be called better or worse"
             )
     return None

@@ -161,14 +161,14 @@ def version_runs(
                 archived=run.archived,
                 unfinished=run.status != "completed"
                 and run.id not in paused
-                and not (run.id in reads and _run_elsewhere(run, ran[versions[run.id]])),
+                and not (run.id in reads and run_elsewhere(run, ran[versions[run.id]])),
                 undated=run.archived and measured and not scored and run.status != "pending",
             )
         )
     return found
 
 
-def _run_elsewhere(run: EvalRun, ran: Mapping[str, int]) -> bool:
+def run_elsewhere(run: EvalRun, ran: Mapping[str, int]) -> bool:
     """Whether a run that stopped left nothing to run: ``ran`` holds how often its version ran each case, over every run of
     it the aspect reads."""
     stopped = run.status not in ("pending", "running")

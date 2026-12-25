@@ -66,7 +66,7 @@ from threetears.evals.analysis.report.aspect.question import _contrast_blocks, _
 from threetears.evals.analysis.report.aspect.readings import TOO_FEW_CASES
 from threetears.evals.analysis.report.aspect.scoreboard import _scoreboard_blocks, _short_names
 from threetears.evals.analysis.report.aspect.trials import _case_blocks, _trial_blocks
-from threetears.evals.analysis.report.blocks import bare_columns
+from threetears.evals.analysis.report.blocks import Verdict, bare_columns
 from threetears.evals.analysis.report.campaign.names import AspectNames, aspect_name
 from threetears.evals.analysis.report.campaign.provenance import (
     aspect_provenance_blocks,
@@ -497,9 +497,16 @@ def _page(
         title=name,
         source=source,
         blocks=blocks,
-        verdicts=[*guardrails_read, *bars_read, *contrasts_read],
+        verdicts=_against_the_plan(bundle, [*guardrails_read, *bars_read, *contrasts_read]),
         bundle=bundle,
     )
+
+
+def _against_the_plan(bundle: AnalysisContextBundle, verdicts: list[Verdict]) -> list[Verdict]:
+    """The verdicts, each saying how often its aspect was looked at where that is more than its design planned."""
+    looks = bundle.reading_scope.looks
+    spent = None if looks is None else looks.past_plan
+    return verdicts if spent is None else [one.model_copy(update={"past_plan": spent}) for one in verdicts]
 
 
 def _anchored(blocks: Sequence[ReportBlock]) -> list[ReportBlock]:
