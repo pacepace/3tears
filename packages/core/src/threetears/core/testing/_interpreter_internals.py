@@ -14,7 +14,7 @@ fires as one starts, never as it ends. Every import that loads a module, whether
 ``importlib.import_module``, runs ``importlib._bootstrap._find_and_load_unlocked``; an import of a module already
 loaded never does. :func:`timed_first_imports` wraps it for the block, as
 :func:`~threetears.core.testing._asyncio_internals.timed_handles` wraps asyncio's callback run, and times its
-outermost run on the thread's CPU clock. Not :mod:`sys.monitoring`: its event for a function left by an exception
+runs on the thread's CPU clock. Not :mod:`sys.monitoring`: its event for a function left by an exception
 (``PY_UNWIND``) cannot be set on one function, and an import that fails is common (``try: import x`` for an optional
 dependency).
 
@@ -49,10 +49,12 @@ def thread_frames() -> dict[int, FrameType]:
 def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
     """every import that loads a module inside the block, handed to ``record`` with its thread CPU seconds as it ends,
     on the thread that ran it. An import that a module's own import runs is inside the outer one, and only the outer
-    one is handed over. An import that raised is never handed over: it leaves nothing in ``sys.modules``, so the next
-    attempt at the name searches and runs again, and a hold that recurs is no first import.
+    one is handed over. An import that raised is not: its own name is not left in ``sys.modules``, so the next attempt
+    searches and runs it again, and a hold that recurs is no first import. The modules it had loaded before it raised
+    do stay there and never load again, so their seconds are handed over in its place (#1557: ``import pkg`` that loads
+    a heavy library, then raises for a missing optional extra).
 
-    :param record: takes each outermost first import's CPU seconds, called on the importing thread
+    :param record: takes each outermost import's first-import CPU seconds, called on the importing thread
     :ptype record: Callable[[float], None]
     :return: nothing; the block
     :rtype: Iterator[None]
@@ -63,15 +65,23 @@ def timed_first_imports(record: Callable[[float], None]) -> Iterator[None]:
     local = threading.local()
 
     def timed(name: str, import_: Callable[..., object]) -> object:
-        depth: int = getattr(local, "depth", 0)
-        local.depth = depth + 1
-        began = time.thread_time() if depth == 0 else 0.0
+        # the CPU seconds of the imports that loaded inside each import now running on this thread, outermost first
+        running: list[float] | None = getattr(local, "running", None)
+        if running is None:
+            running = local.running = []
+        running.append(0.0)
+        began = time.thread_time()
+        loaded: float | None = None
         try:
             module = original(name, import_)
+            loaded = time.thread_time() - began
         finally:
-            local.depth = depth
-        if depth == 0:
-            record(time.thread_time() - began)
+            inside = running.pop()
+            seconds = inside if loaded is None else loaded
+            if running:
+                running[-1] += seconds
+            elif seconds:
+                record(seconds)
         return module
 
     # named as one of importlib's own frames, which is what Python skips by: a warning a module raises on its import for

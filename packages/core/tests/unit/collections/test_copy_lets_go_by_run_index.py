@@ -236,7 +236,7 @@ async def test_a_run_held_in_a_range_named_part_and_an_overlapping_arrival_part_
         assert not pc.any(pc.and_(pc.equal(now["state"], "VA"), pc.equal(now["run_id"], _FIRST_RUN + 17))).as_py(), (
             "a row of the let-go run is left"
         )
-        assert now.equals(_sorted(_without_run(held, ("VA",), 17)))
+        assert now.equals(await asyncio.to_thread(lambda: _sorted(_without_run(held, ("VA",), 17))))
         for part in rewritten:
             with pa.memory_map(after[part], "r") as source:
                 listed = run_list_of(pa.ipc.open_file(source).schema.metadata)
@@ -370,7 +370,8 @@ async def test_a_long_scope_at_the_tier_limit_holding_only_range_less_parts_keep
         await backend.apply([ChangePage(ROWS, "lsf", written)])
         files = await asyncio.to_thread(_files, store)
         assert len(files) <= 24, sorted(files)
-        assert (await asyncio.to_thread(_held, store)).equals(_sorted(pa.concat_tables([held, written])))
+        now = await asyncio.to_thread(_held, store)
+        assert now.equals(await asyncio.to_thread(_sorted, pa.concat_tables([held, written])))
     finally:
         await backend.close()
 

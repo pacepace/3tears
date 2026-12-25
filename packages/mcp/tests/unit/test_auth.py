@@ -921,8 +921,12 @@ class TestAGrantCheckCostsAKeyNotTheGrants:
         reader = AsyncMock(side_effect=_read)
         authz, registry = await _build_started_authorizer(loader=AsyncMock(return_value=rows), reader=reader)
         try:
-            for grant_id in changed:
+            for at, grant_id in enumerate(changed):
                 _changed(registry, grant_id)
+                if at % 100 == 99:
+                    # a turn every hundred: the 2,000 broadcasts, each starting its read, were one turn of the loop,
+                    # 1.068 s of CPU on a loaded laptop (2026-12-22); a pod hears each in a turn of its own
+                    await asyncio.sleep(0)
             await _eventually(_awaited(reader, _CHANGED_GRANTS), "every changed grant read by key")
             await asyncio.sleep(0)
             calls: list[str] = []
