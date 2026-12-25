@@ -409,6 +409,16 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
     return f"{arm} is ahead, but {which} needs evidence of {bar} and this is {grade} ({figure})."
 
 
+def advice_lost_words(arm: str) -> str:
+    """The advice line's one caveat where the arm leads by a gap the trials the test setup lost could close: whichever
+    way it advises, that is what could change it.
+
+    :param arm: The arm, as the page names it.
+    :return: The sentence, with its closing stop.
+    """
+    return f"{arm} is ahead, but the trials the setup lost could close that gap."
+
+
 def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | None) -> str:
     """The advice line's one caveat where a standing decision holds it against where the arm stands now: the decision,
     and when it was made. ``It was proven better than v1, decided at 6 cases.`` (advising switch while behind) or ``v2
@@ -1131,6 +1141,7 @@ __all__ = [
     "disclosure_at_each_look",
     "advice_decided_words",
     "advice_held_words",
+    "advice_lost_words",
     "advice_words",
     "advice_worst_words",
     "allowed_words",

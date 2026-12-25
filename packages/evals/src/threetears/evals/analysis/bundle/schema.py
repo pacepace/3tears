@@ -2212,7 +2212,8 @@ class FamilyComparison(EvalDocumentModel):
         description=(
             "Why a row that decides can claim nothing whatever its gap, so its `p_raw` is 1: `repeats` = its two sides "
             "average too different numbers of trials; `unread` = the trials nobody could read turn its gap round, "
-            "counted at one end and at the other; `lost` = the trials the setup lost could close it; `failed` = the "
+            "counted at one end and at the other; `lost` = the trials the setup lost could close it, which a quick "
+            "comparison's yes/no row says too; `failed` = the "
             "side it favours failed trials on a measure that declares no range; `unfinished` = a run it reads has "
             "trials to come. It stays in the family all the same. `late` = its version or its aspect came once the "
             "campaign's first comparison could be read, under a plan of looks: its `p_raw` is its own, and it is not in "

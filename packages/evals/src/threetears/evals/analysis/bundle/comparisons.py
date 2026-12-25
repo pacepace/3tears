@@ -27,6 +27,7 @@ from threetears.evals.analysis.reporting import (
 from threetears.evals.analysis.stats import (
     ADVICE_BARS,
     DECLARED_DIRECTION_SHARE,
+    EVIDENCE_STEPS,
     INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     DirectionBet,
@@ -117,7 +118,12 @@ from threetears.evals.kernel.metrics import (
     summary_population,
 )
 from threetears.evals.kernel.result_reading import ResultView, rejudge_records
-from threetears.evals.kernel.result_condition import ResultOutcome, candidate_failure_cause, classify_result
+from threetears.evals.kernel.result_condition import (
+    ResultOutcome,
+    candidate_failure_cause,
+    classify_result,
+    runs_again,
+)
 from threetears.evals.kernel.scoring import PassStandard, capability_scores
 from threetears.evals.schema.models import RubricScale
 from threetears.evals.kernel.surface import (
@@ -779,7 +785,7 @@ def _lost_could_close(control: ReadingCounts, contrast: ReadingCounts) -> bool:
     Counted over every trial, as a floor's bound over lost trials is
     (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`).
 
-    :param control: The control's trials on the reading.
+    :param control: The control's trials on the reading, those nobody read among the ones it ran.
     :param contrast: The arm's.
     :return: Whether they could; False where neither arm lost one.
     """
@@ -789,10 +795,14 @@ def _lost_could_close(control: ReadingCounts, contrast: ReadingCounts) -> bool:
         lost = counts.ran - sum(read for _, read in counts.graded.values())
         return passed / counts.ran, (passed + lost) / counts.ran
 
-    if not control.ran or not contrast.ran:
+    lost = (
+        side.ran - sum(read for _, read in side.graded.values()) - sum(side.unknown.values())
+        for side in (control, contrast)
+    )
+    if not control.ran or not contrast.ran or not any(lost):
         return False
     (low, high), (least, most) = ends(control), ends(contrast)
-    return (low < high or least < most) and least <= high and low <= most
+    return least <= high and low <= most
 
 
 def _in_every_reading(one: _Tested) -> _Tested:
@@ -1973,6 +1983,46 @@ class _AdviceRule(NamedTuple):
     points: float | None = None
 
 
+def _waiting_on_lost(family: ComparisonFamily, tested: Sequence[_Tested]) -> ComparisonFamily:
+    """``family``, a quick comparison's, with each yes/no row it decides held back where the trials the setup lost could
+    close its gap, by the rule a campaign's row is held back by (:func:`_lost_could_close`): it is called neither better
+    nor worse and draws no interval, whichever bet read it. What a margin reads on it stands, as a campaign's does.
+
+    A row is held once it has something to hold: a call, or evidence at the first step a switch is advised at. Below that
+    it says nothing the trials could undo.
+
+    :param family: The family, corrected.
+    :param tested: Its comparisons as they were tested, in its order.
+    :return: It.
+    """
+    comparisons = []
+    for comparison, one in zip(family.comparisons, tested, strict=True):
+        decides = family.primary is None or _is_primary(one, family.primary)
+        evidence = max(comparison.evidence_better or 0.0, comparison.evidence_worse or 0.0)
+        claims = comparison.verdict in ("improved", "regressed") or evidence >= EVIDENCE_STEPS[0] * family.family_size
+        if not (decides and one.yes_no and one.lost_open and claims and comparison.p_adjusted is not None):
+            comparisons.append(comparison)
+            continue
+        equivalent = comparison.equivalence_p_adjusted is not None and comparison.equivalence_p_adjusted < family.alpha
+        comparisons.append(
+            comparison.model_copy(
+                update={
+                    "p_raw": 1.0,
+                    "p_adjusted": 1.0,
+                    "verdict": "equivalent" if equivalent else "not_separated",
+                    "held_back": "lost",
+                    "not_separated_reason": None if equivalent else f"{_HELD_BACK['lost']}; {_RUN_AGAIN}",
+                    "interval": None,
+                    "interval_basis": None,
+                    "interval_level": None,
+                    "decided_at_cases": None,
+                    "decided_evidence": None,
+                }
+            )
+        )
+    return family.model_copy(update={"comparisons": comparisons})
+
+
 def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
     """``family`` with its advice read beside its verdicts: on each contrast of the advised reading the bet read
     (:func:`_advice_of`), at the family's ``advice_bar``, the bar the switch's ease of undoing names
@@ -1999,9 +2049,10 @@ def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceR
         if one is None or comparison.name != rule.reading or comparison.reading == "trial":
             comparisons.append(comparison)
             continue
-        comparisons.append(
-            comparison.model_copy(update={"advice": _advice_of(one, bar, rule.points, comparison.verdict)})
-        )
+        # A gap its lost trials could close is no reason to switch. "No worse than a margin" is not read off that gap.
+        waits = comparison.held_back is not None and rule.points is None
+        advice = "keep" if waits else _advice_of(one, bar, rule.points, comparison.verdict)
+        comparisons.append(comparison.model_copy(update={"advice": advice}))
     disclosure = family.disclosure
     if rule.ignored:
         # Said before the closing re-read sentence, which says the bet read the family (:func:`read_by_bet`).
@@ -2412,6 +2463,10 @@ _HELD_BACK: dict[HeldBack, str] = {
     "repeats": "the two sides average too different numbers of trials on some cases, so luck cannot be counted",
     "lost": "the trials the setup lost could close this gap",
 }
+
+
+#: How the trials a quick comparison's setup lost are had: continued, it plays none of its recorded trials again.
+_RUN_AGAIN = "run it again under a new name to settle it"
 
 
 def _why_uncalled(
@@ -2848,6 +2903,8 @@ class _CellReads(NamedTuple):
     :ivar failed_left_out: How many of those its candidate failed, on each such reading but a turn's time or spend, which
         a failed trial has or has not and never hides.
     :ivar lost: The trials the setup lost, by each reading their case was read on.
+    :ivar recorded: Its trials that stand as they are recorded: every one, but on a quick comparison those that run again
+        when it is continued, which are still to come.
     """
 
     values: dict[tuple[ComparisonReading, str], dict[str, float]]
@@ -2856,6 +2913,7 @@ class _CellReads(NamedTuple):
     left_out: dict[tuple[ComparisonReading, str], dict[str, int]]
     failed_left_out: dict[tuple[ComparisonReading, str], int]
     lost: Mapping[tuple[Literal["measure", "judged"], str], int]
+    recorded: int
 
     @property
     def passes(self) -> ReadingCounts:
@@ -2866,15 +2924,15 @@ class _CellReads(NamedTuple):
         """Its trials on a yes/no reading: the pass's own, or how many held a check of how many read, with the trials not
         read on it and those the setup lost among the ones it ran."""
         if reading[0] == "trial":
-            return self.passes
+            return self.passes._replace(ran=self.recorded)
         observed = self.observed.get(reading, {})
         graded = {
             case: (value * observed[case], observed[case]) for case, value in self.values.get(reading, {}).items()
         }
         counts = self.counts.get(reading)
-        unread = sum(counts.unknown.values()) if counts is not None else 0
+        unread = counts.unknown if counts is not None else {}
         lost = self.lost.get((reading[0], reading[1]), 0)
-        return ReadingCounts(graded, {}, sum(observed.values()) + unread + lost)
+        return ReadingCounts(graded, unread, sum(observed.values()) + sum(unread.values()) + lost)
 
 
 def _cells_read(
@@ -2885,9 +2943,12 @@ def _cells_read(
     measures_judged: Sequence[JudgedMeasure],
     standard: PassStandard,
     profile: HostProfile,
+    continued: bool = False,
 ) -> dict[CellKey, _CellReads]:
     """Every cell of an aspect read on everything a comparison could hold of it, its unread trials with it: the one
-    reading the contrasts, the guardrails, the A/A check and an uncontrolled aspect's cells are all built from."""
+    reading the contrasts, the guardrails, the A/A check and an uncontrolled aspect's cells are all built from.
+    ``continued`` is whether continuing the comparison runs a trial again that holds no answer
+    (:func:`~threetears.evals.kernel.result_condition.runs_again`), as a quick one does: such a trial is not lost yet."""
     projected = projected_readings(row for rows in judged_rows.values() for row in rows)
     unread = {
         key: unread_by_case(members, judged_rows, standard.case_readings, projected, catalog)
@@ -2922,13 +2983,15 @@ def _cells_read(
         values[passed] = passes.shares()
         observed[passed] = {case: usable for case, (_, usable) in passes.graded.items()}
         failed = failed_by_case(members, judged_rows, standard.case_readings, projected, catalog) if hidden else {}
+        recorded = [one for one in members if not runs_again(one)] if continued else members
         read[key] = _CellReads(
             values,
             observed,
             {**counts, passed: passes},
             {reading: unread[key][reading] for reading in unbounded if reading in unread[key]},
             {reading: sum(failed[reading].values()) for reading in hidden if reading in failed},
-            lost_by_reading(members, standard.case_readings),
+            lost_by_reading(recorded, standard.case_readings),
+            len(recorded),
         )
     return read
 
@@ -3131,6 +3194,7 @@ def multiple_comparisons(
         measures_judged=measures_judged,
         standard=standard,
         profile=profile,
+        continued=reread_order is not None,
     )
     values = {key: cell.values for key, cell in read.items()}
     observed = {key: cell.observed for key, cell in read.items()}
@@ -3277,7 +3341,7 @@ def multiple_comparisons(
             primary=_question_primary(declared),
             lean=_question_lean(declared, first_result_at),
         )
-        family = _advised(family, tested, _question_advice(declared))
+        family = _advised(_waiting_on_lost(family, tested), tested, _question_advice(declared))
     else:
         tested = tested_on({**readings, ("trial", TRIAL_PASS_NAME): True})
         decided: list[_Tested] = []

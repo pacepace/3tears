@@ -580,9 +580,41 @@ It is the coordinating session's decision, not an owner ruling. Every figure bel
 - **A question asked after the results** is read as any other, since the bet leans no way, and the page says it was asked late.
 - `[DECISION: the evidence word on a direction row is scaled by the candidates (3 and 10 times as many) | unscaled, a switch among five could read "needs evidence of 15 and this is strong (13)" | user can veto]`
 
-**Open**
+**Trials the setup lost**
 
-- The rule under "The rule" says lost trials hold back every yes/no row that decides. A quick yes/no row does not wait on a **lost** trial today, before this chunk or after it. `[OPEN: hold it back too | leave a quick row as it is and say so]`
+`[DECISION: quick rows wait on lost trials by the campaign's rule | counting each lost trial against both sides keeps 5% even then, but finds a 24-point drop in 41% instead of 74% at 5% lost | user can veto]`
+
+It is the coordinating session's decision, not an owner ruling.
+
+- **The rule is the campaign's own code** (`_lost_could_close`): a yes/no row waits where its lost trials could close the gap between the two rates. It is called nothing, draws no interval and is not advised as a switch (`held_back` reads `lost`), whichever bet reads it.
+  What a margin reads on it stands, as a campaign's does. The advice then names the gap that could close, and not how far ahead the version is at worst.
+- **A row waits only where it has something to hold:** a call, or evidence at the first step a switch is advised at.
+- **The line says how to settle it:** run it again under a new name. A comparison continued never plays a recorded trial again, a lost one included. A trial cut by a cancel, an account that refused or a model that was not served does run again, so it is not counted as lost.
+- **Trials nobody read are no lost ones.** The rule now says no where nothing was lost, as its text always did. A campaign's row that only unread trials hold back gives that reason.
+- **The page already counted them:** the scoreboard's Lost column for each version beside the control, the print's "excluded" lines, and a note where one cause took more than 10% of a version's trials. Nothing was added.
+
+Counted with the shipped bet, 4,000 comparisons a cell. A true drop from 60% to 36%, trials lost at random on both versions, share called worse:
+
+| Trials lost | 6 runs, 20 cases: as shipped | Against both sides | 1 run, 100 cases: as shipped | Against both sides |
+|---|---|---|---|---|
+| 1% | 77% | 72% | 73% | 67% |
+| 3% | 76% | 58% | 71% | 55% |
+| 5% | 74% | 41% | 69% | 39% |
+| 10% | 70% | 13% | 61% | 13% |
+
+**The limit, on both paths.** Where the setup loses trials because of the answer, such as a deadline that cuts off slow wrong ones, two versions that behave alike are called apart more often than 1 time in 20.
+Two versions alike at 70%, one of which loses a share of its failing trials, 3,000 comparisons a cell. The campaign is one row read once. This is the arithmetic of the calls, not stored comparisons.
+
+| Failing trials lost on one version | Quick bet, read after every case | Campaign's sign-flip, one read |
+|---|---|---|
+| 10% | 1.5% to 3.7% | 3.5% to 5.0% |
+| 30% | 4.4% to 5.3% | 10.5% to 16.1% |
+| 50% | 12.9% to 15.0% | 27.8% to 34.1% |
+
+Each range is over 20 cases of 6 runs, 40 of 3 and 100 of 1. A campaign's limit is the larger one, since its test spends the whole 5% at one read. At 30% of the failing trials, 9% of that version's trials are lost, which is under the 10% the page's note starts at.
+
+**Readings where lower is better.** The first build took the wrong end for an unread trial there. Each such reading now reads as its mirror does: the same answers graded on whether they broke and on whether they held give one verdict, one advice and one evidence, with both intervals turned round, for a drop,
+unread trials on either side, a margin and lost trials (`test_a_reading_where_lower_is_better_reads_as_its_mirror_does`). No measure the package ships is a yes/no one where lower is better, so these are a host's own. A rerun's size depends on how big the gap is, never on its sign.
 
 **Tests changed, each citing the ruling:** `test_small_n_read.py`, `test_advice.py`, `test_rereadable_bet.py`, `test_quick_margins.py`, `test_onramp_reading.py`, `test_invoices_rung.py`, `test_presentation_one_reading.py`,
 `test_typed_verdicts.py`, `test_what_each_test_decides.py`, `test_stats_guards.py`, `null_newcomers.py`, `advice_nulls.py`, `reading_state_vocabularies.py`, and `test_case_count_table.py` with its guide's table, `building-an-inventory.md`.
@@ -590,7 +622,8 @@ The table is drawn on the bet a yes/no question is read by. For two versions tha
 The first commit missed the files that quote a quick line. They moved after it, for the same ruling: `test_campaign_warnings.py`, `test_one_form_per_measure.py`, `test_quick_bool_grader_is_a_check.py`, `test_quick_comparison.py`,
 `test_quick_eval_files.py`, `test_quick_factorial.py` and `test_quick_guardrails.py` (when a row is decided, at what evidence, and its interval), and the lines `ladder.md`, `reading-reports.md` and `README.md` quote from the examples.
 `test_report_svg.py` keeps its assertion and gains one case both versions get right, since a row whose cases all moved alike has no interval to draw.
-A first screen says what is there, never what is not, so an unread trial that holds a quick row back is said as "went unread on it", in words of its own (`style.quick_waits_on_said`). `test_unread_readings.py` pins those words where the reading is a yes/no one.
+A first screen says what is there, never what is not, so an unread trial that holds a quick row back is said as "went unread on it", in words of its own (`style.quick_waits_on_said`). `test_unread_readings.py` and `test_invoices_rung.py` pin those words where the reading is a yes/no one.
+The test of an arm with too different numbers of trials keeps every assertion on a gap its lost trials cannot close, since one they can now waits.
 `test_direction_bet.py` and `test_quick_yes_no_reads.py` are new.
 `test_quick_results.py::test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin[undecided]` fails until Chunk 04 is merged: the scorecard says "unclear" for "No call" on a row that has no interval.
 

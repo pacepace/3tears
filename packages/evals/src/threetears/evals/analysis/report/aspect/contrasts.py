@@ -97,6 +97,7 @@ from threetears.evals.analysis.report.words import (
     DECIDE_BY_PROOF_SENTENCE,
     advice_decided_words,
     advice_held_words,
+    advice_lost_words,
     advice_words,
     advice_worst_words,
     allowed_words,
@@ -219,7 +220,10 @@ def contrast_evidence(
         comparison, family = found
         # A yes/no reading its bet decides is drawn no interval where every case moved alike, and keeps its figures.
         by_direction = comparison.basis == "direction"
-        if verdict.control is None or comparison.delta is None or (comparison.interval is None and not by_direction):
+        # Nor is one a quick comparison's lost trials hold back, whose proof says what it waits for.
+        waits = comparison.held_back is not None and comparison.evidence_better is not None
+        drawless = by_direction or waits
+        if verdict.control is None or comparison.delta is None or (comparison.interval is None and not drawless):
             return None
         if comparison.control.mean is None or comparison.contrast.mean is None:
             return None
@@ -254,6 +258,8 @@ def contrast_evidence(
         if _unvaried_means(surface, comparison) is not None:
             # Neither arm varied, so the table draws no interval, and the sentence claims none either.
             allows = "Neither arm varied over these cases, so no interval is drawn on the change."
+        if waits:
+            allows = ""
         if comparison.evidence_better is not None and comparison.evidence_worse is not None and paired:
             # A reading the bet read leads on where the arm stands: its estimate, the interval, then the evidence for
             # each side it is graded on, and the counts it rests on last.
@@ -267,7 +273,7 @@ def contrast_evidence(
                     ruler, margin_worst, places=places, measure=comparison.name, kind=comparison.reading
                 )
                 counted = "" if ruler.unit != PERCENT else " point" if worst == "1" else " points"
-                allows = f"{allows} {margin_test_words(verdict.arm, f'{worst}{counted}')}"
+                allows = f"{allows} {margin_test_words(verdict.arm, f'{worst}{counted}')}".strip()
             # A decision says when it was made, in its words; the estimate after it is where the arm stands now.
             lead = [
                 estimate_sentence(
@@ -289,7 +295,7 @@ def contrast_evidence(
                     candidates=_candidates_on(family, comparison),
                 ),
             ]
-            return " ".join([*lead, *said])
+            return " ".join(sentence for sentence in [*lead, *said] if sentence)
         if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
             # An undecided contrast's own words say its luck; a decided one's say what called it.
             called = STRICT_AND_LUCK if comparison.verdict == "equivalent" else CALLED_AND_LUCK
@@ -397,6 +403,9 @@ def contrast_advice(
         if not switching and comparison.verdict == "regressed" and lead > 0:
             caveat = advice_decided_words(verdict.arm, verdict.control, better=False, cases=comparison.decided_at_cases)
             return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {caveat}"
+        if comparison.held_back == "lost" and lead > 0:
+            action = advice_words("switch" if switching else "keep", verdict.arm, verdict.control, on=on)
+            return f"{action} {advice_lost_words(verdict.arm)}"
         if switching:
             action = advice_words("switch", verdict.arm, verdict.control, on=on)
             if low is None:
@@ -473,13 +482,15 @@ def _proof_bar(family: ComparisonFamily, comparison: FamilyComparison) -> float 
     printed on: the figure at which the bet's tilted capital (staked :data:`DECLARED_DIRECTION_SHARE` toward the better
     side the question asks about, the even hedge where none leans) reaches one over the level the first arm under Holm
     is read at, with the evidence the other side holds now. On a yes/no reading it is 20 for each candidate, the bar the
-    direction bet decides either side at. None for any other contrast: a decided one, a secondary
+    direction bet decides either side at. None for any other contrast: a decided one, one no evidence would prove as it
+    stands (``held_back``), a secondary
     reading, a question that leans toward worse (a gate, whose proof is of no worse), or one no bet read."""
     if (
         family.primary is None
         or comparison.name != family.primary
         or comparison.reading == "trial"
         or comparison.verdict != "not_separated"
+        or comparison.held_back is not None
         or family.lean == "worse"
         or comparison.evidence_better is None
         or comparison.evidence_worse is None
