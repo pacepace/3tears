@@ -349,7 +349,7 @@ class TestSkillLifecycle:
             skills_collection=skills,
             registry=registry,
         )
-        with pytest.raises(ValidationError, match="at least one of body, tool, tool_additions, or tool_restrictions"):
+        with pytest.raises(ValidationError, match="Give at least one of body, tool_additions and tool_restrictions."):
             await create_tool.ainvoke({"name": "empty", "summary": "nothing"})
         assert await skills.find_by_name_for_user(agent_id=agent_id, user_id=user_id, name="empty") is None
 
