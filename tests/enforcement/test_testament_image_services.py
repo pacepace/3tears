@@ -25,6 +25,7 @@ import tomllib
 from pathlib import Path
 
 _REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+_PACKAGES = _REPO_ROOT / "packages"
 _DOCKERFILE = _REPO_ROOT / "docker" / "testament.Dockerfile"
 _FIXTURES = _REPO_ROOT / "packages" / "core" / "src" / "threetears" / "core" / "testing" / "fixtures.py"
 _CI = _REPO_ROOT / ".github" / "workflows" / "ci.yml"
@@ -53,14 +54,16 @@ def _nats_pins() -> dict[str, set[str]]:
     return pins
 
 
-def _nats_versions_named() -> dict[str, str]:
-    """Every ``nats:<version>-alpine`` named in a Python file under ``packages/``, with one file naming it."""
+def _nats_versions_named(packages: Path = _PACKAGES) -> dict[str, str]:
+    """Every ``nats:<version>-alpine`` named in a Python file under ``packages``, with one file naming it.
+
+    A virtual environment there is not read (the sidecar's, once its suite has run): its files are other projects'."""
     named: dict[str, str] = {}
-    for path in sorted((_REPO_ROOT / "packages").glob("**/*.py")):
-        if "__pycache__" in path.parts:
+    for path in sorted(packages.glob("**/*.py")):
+        if {".venv", "__pycache__"} & set(path.relative_to(packages).parts):
             continue
         for version in re.findall(r"nats:(\d+\.\d+\.\d+)-alpine", path.read_text(encoding="utf-8")):
-            named.setdefault(version, str(path.relative_to(_REPO_ROOT)))
+            named.setdefault(version, str(path.relative_to(packages.parent)))
     return named
 
 
@@ -95,6 +98,19 @@ def test_ci_s_postgres_service_runs_the_fixtures_pinned_image() -> None:
 def test_the_tree_names_nats_versions_the_walk_can_see() -> None:
     """The control: the pins the nats tests are known to carry are found, so an empty walk can't pass."""
     assert {"2.14.2", "2.12.6"} <= set(_nats_versions_named())
+
+
+def test_a_virtual_environment_under_packages_is_not_read(tmp_path: Path) -> None:
+    """The sidecar's own environment sits under ``packages/`` once its suite has run, and a library in it is not UTF-8
+    (nodriver's ``cdp/network.py``), nor are the versions a library names this tree's to install."""
+    library = tmp_path / "packages" / "scrape" / "sidecar" / ".venv" / "lib" / "site-packages" / "library"
+    library.mkdir(parents=True)
+    (library / "network.py").write_bytes(b"# \xb1 not UTF-8\n")
+    (library / "images.py").write_text('IMAGE = "nats:9.9.9-alpine"\n', encoding="utf-8")
+    test_file = tmp_path / "packages" / "nats" / "tests" / "test_server.py"
+    test_file.parent.mkdir(parents=True)
+    test_file.write_text('IMAGE = "nats:1.2.3-alpine"\n', encoding="utf-8")
+    assert _nats_versions_named(tmp_path / "packages") == {"1.2.3": "packages/nats/tests/test_server.py"}
 
 
 def test_every_nats_version_the_tests_name_is_in_the_image_for_both_architectures() -> None:

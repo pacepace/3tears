@@ -4,6 +4,7 @@ type: chore
 scope: floor-and-sidecar-suites-on-the-pool
 date: 2026-12-24
 title: The dependency-floor and sidecar suites run on the testament pool, and so do -x and --lf runs
+closes: [pacepace/3tears#1697]
 ---
 
 `test-mcp-floor.sh`, `test-otel-floor.sh` and `test-sidecar.sh` send their tests to the testament pool wherever `test.sh`
@@ -18,6 +19,9 @@ named files local.
 
 `test-otel-floor.sh` installs observe editable. Installed as a build, uv reused an earlier commit's observe on a pool
 runner whenever only its source had changed, so the suite could answer for code it had not run.
+
+The sidecar suite leaves its own virtual environment under `packages/` on a pool runner, and the check of the image's NATS
+versions read the libraries in it, one of which is not UTF-8. It now skips a `.venv`.
 
 ## Consumer note
 
