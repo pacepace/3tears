@@ -37,8 +37,12 @@ from threetears.evals import Answer, Eval, Judge, grader
 from threetears.evals.quick import ClaimReading, Claims, Document, as_host
 from threetears.evals.analysis import campaign_report
 from threetears.evals.analysis.bundle.schema import FamilyComparison
+from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.depth import case_spread
+from threetears.evals.analysis.report.aspect.contrasts import claim_share_plans
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.report_input_build import report_input
+from threetears.evals.analysis.separation import POWER, reading_cases_to_settle
 from threetears.evals.analysis.stats import bet_decided_at
 from threetears.evals.kernel import ValidationFailedError
 from threetears.evals.kernel.host import ClaimView
@@ -327,6 +331,38 @@ async def test_an_undecided_claim_share_says_about_how_many_cases_would_decide_i
     enough = await _bridges(23)
     assert [one.verdict for one in _claim_shares(enough)] == ["regressed", "regressed"]
     assert "Planning estimate" not in enough.render(), "a decided reading, and one every arm reads alike, plan nothing"
+
+
+async def test_a_campaign_s_estimate_says_which_look_it_is_for() -> None:
+    """The same undecided shares, read as a campaign reads them, once a look: the estimate is for the campaign's next look
+    at every row it is decided on, or, where its looks are spent, for a new campaign's one. It was sized at the level
+    today's interval was read at, whichever look came next. A lead, which decides nothing, gets none."""
+    bundle = (await _bridges(8)).report.bundle
+    (family,) = bundle.multiple_comparisons.families
+
+    def said(looks: Looks, rows: int) -> list[str]:
+        read = [one.model_copy(update={"evidence_better": None, "evidence_worse": None}) for one in family.comparisons]
+        campaign = family.model_copy(update={"comparisons": read, "family_size": rows})
+        families = bundle.multiple_comparisons.model_copy(update={"families": [campaign]})
+        scope = bundle.reading_scope.model_copy(update={"looks": looks})
+        return claim_share_plans(bundle.model_copy(update={"multiple_comparisons": families, "reading_scope": scope}))
+
+    (one,) = [
+        comparison for comparison in _claim_shares(await _bridges(8)) if comparison.name.endswith("grounded_share")
+    ]
+    assert one.case_values is not None and one.delta is not None
+    spread, change = case_spread(one.case_values, None), 100 * one.delta
+
+    def size(level: float) -> int:
+        return reading_cases_to_settle(spread, change, 0.0, level, sided=2, power=POWER)
+
+    (going,) = said(Looks(planned=3, taken=1), 4)
+    assert going.startswith("Planning estimate for ") and ", at this campaign's next look: if new cases" in going
+    assert f"about {size(1 - 0.05 / 3 / 4)} cases in all would decide" in going
+    (spent,) = said(Looks(planned=1, taken=1), 4)
+    assert ", in a new campaign with one look planned, as this one's are spent: if new cases" in spent
+    assert f"about {size(1 - 0.05 / 4)} cases of its own would decide" in spent
+    assert said(Looks(planned=3, taken=1), 0) == []
 
 
 @pytest.mark.parametrize(("cases", "seed"), [(8, 20270101), (12, 20270102)])

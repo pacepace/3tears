@@ -84,9 +84,11 @@ from threetears.evals.analysis.report_margins import (
     aspect_board,
     aspect_of,
     criterion_figures,
+    deciding_rows,
     higher_is_better,
     measures_named,
     on_aspect,
+    rerun_of,
     trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
@@ -99,11 +101,13 @@ from threetears.evals.analysis.separation import (
     reading_cases_to_settle,
     reading_detectable_gap,
     reading_rerun_level,
+    row_level,
+    shown_gap,
     stat_spread,
     wrong_side_share,
 )
-from threetears.evals.analysis.significance import looks_confidence
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, paired_detectable_difference
+from threetears.evals.analysis.significance import looks_confidence, read_share
+from threetears.evals.analysis.stats import INTERVAL_LEVEL
 
 
 # --- settling a candidate's reading against its aspect's margin, or a floor read on it --------------------------------
@@ -129,16 +133,20 @@ def _margined_arms(report_input: ReportInput, prior: tuple[str, ...]) -> list[st
 
 
 #: How a size read on a paired change is found, said once in its basis.
-_STRICT_SIZES = (
-    "a size is the cases each arm runs, each as often as today, for the strict test that reads the rerun (the bounded "
-    "interval at the level) to call a change as large as today's: half of such reruns at cases_needed, four in five "
-    "at cases_needed_80; a plain paired test would need fewer and would not move the verdict. It is the whole of a "
-    "fresh run read once at today's level, in today's family of readings; cases added to this campaign are a further "
-    "read of it, and their total is at least this. The spread is one "
-    "case's change, modelled from the trials (the repeats' noise plus how far the arms disagree about a case), since "
-    "a few dozen case differences pin a spread poorly. Nothing states how a case's tries fall, so where they differ "
-    "among themselves a size can be more than is needed, never less"
+_SHOWN_SIZES = (
+    "a size is the cases each arm runs, each as often as today, for the test that calls better or worse (the paired "
+    "sign-flip) to call a change as large as today's: about half of such reruns at cases_needed, about four in five at "
+    "cases_needed_80. The spread is one case's change, modelled from the trials (the repeats' noise plus how far the "
+    "arms disagree about a case), since a few dozen case differences pin a spread poorly"
 )
+
+#: Which read a size is for, by whether only a new campaign can make it, said once in its basis.
+_SIZED_FOR = {
+    False: "it is sized for this campaign's next look, over every row the campaign is decided on, so today's cases are "
+    "among it: that many cases in all",
+    True: "this campaign has no look left to call anything with, so it is sized for a new campaign decided on as many "
+    "rows, with one look declared: that many new cases",
+}
 
 #: How a size is found where nothing pairs the two arms, said once in its basis.
 _APART_SIZES = (
@@ -163,6 +171,8 @@ class _Change:
     :ivar run: The cases a run holds for each one the rate is read on: above one for a check only some cases carry.
     :ivar unsized: Why it has no spread to read a size or a wrong-side share from; empty where it has one.
     :ivar also: The other changes the same rerun must settle: a floor on every pass rate holds only when each does.
+    :ivar test: The test that reads the rerun where the arms pair: the sign-flip for better or worse, the bounded test
+        against a line.
     """
 
     change: float
@@ -173,6 +183,7 @@ class _Change:
     run: float = 1.0
     unsized: str = ""
     also: tuple[_Change, ...] = ()
+    test: Literal["bounded", "sign_flip"] = "bounded"
 
     def turned(self) -> _Change:
         """The change read the other way round, the second arm minus the first: the same two rates, so one size."""
@@ -190,7 +201,14 @@ class _Change:
             try:
                 read_on, least = (
                     reading_cases_to_settle(
-                        one.per_case, one.change, line, one.level, sided=sided, power=power, rate=one.rate
+                        one.per_case,
+                        one.change,
+                        line,
+                        one.level,
+                        sided=sided,
+                        power=power,
+                        rate=one.rate,
+                        test=one.test,
                     ),
                     False,
                 )
@@ -621,41 +639,33 @@ class _Between:
 
     :ivar held: The reading.
     :ivar arms: The two arms, its change the first minus the second.
-    :ivar level: The level its interval states, as a share.
     :ivar said: What it is, in words: whose reading, or which pair's.
     """
 
     held: Reading | PairRead
     arms: tuple[str, str]
-    level: float
     said: str
 
 
 def _read_between(report_input: ReportInput, aspect_id: str, arm_id: str, other: str) -> _Between | None:
     """The reading that compares the two arms on the aspect: where one of them is the control, the other's reading
     against it; with neither the control, the aspect's pair reading of the two (a campaign with no control states one
-    per two arms), each stating an interval at a level. None where nothing reads one against the other: two candidates
-    beside a control, or a reading that states no interval."""
+    per two arms). None where nothing reads one against the other: two candidates beside a control. One that states no
+    interval counts, since a row called nothing yet, or past its plan, is the one a rerun is asked of."""
     aspect = aspect_of(report_input, aspect_id)
     control = _control(report_input)
     if control is not None and control.id in (arm_id, other):
         candidate = other if arm_id == control.id else arm_id
         read = [
-            _Between(
-                reading, (candidate, control.id), level, f"{candidate}'s reading on {aspect_id} against the control"
-            )
+            _Between(reading, (candidate, control.id), f"{candidate}'s reading on {aspect_id} against the control")
             for reading in aspect.readings
             if reading.arm == candidate
-            and reading.interval is not None
-            and (level := level_share(reading.confidence)) is not None
         ]
     else:
         read = [
-            _Between(pair, pair.arms, level, f"the pair reading of {pair.arms[0]} and {pair.arms[1]} on {aspect_id}")
+            _Between(pair, pair.arms, f"the pair reading of {pair.arms[0]} and {pair.arms[1]} on {aspect_id}")
             for pair in aspect.pairs
             if set(pair.arms) == {arm_id, other}
-            and pair.interval is not None
-            and (level := level_share(pair.confidence)) is not None
         ]
     return read[0] if len(read) == 1 else None
 
@@ -697,21 +707,26 @@ def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other:
     with no control the two arms' pair reading), sized from the spread of the case differences by the one rule either
     way, so the same two arms over the same cases read one size with a control or without; else each arm's binomial
     spread from its own count, read on its distinct cases where its scoreboard states them, combined and sized as two
-    arms that ran different cases."""
+    arms that ran different cases. A rerun of a reading is judged at the level its campaign's next look, or a new campaign,
+    gives the row (:func:`~threetears.evals.analysis.report_margins.rerun_of`); two arms no reading compares have no row,
+    and are read at 95%."""
     between = _read_between(report_input, aspect_id, arm_id, other)
-    level = reading_rerun_level(None if between is None else between.level, change=0.0, line=None)
+    level, sized_for = INTERVAL_LEVEL, ""
+    if between is not None:
+        rerun = rerun_of(report_input, aspect_of(report_input, aspect_id))
+        level, sized_for = rerun.level, f"; {_SIZED_FOR[rerun.fresh]}"
     # A candidate's reading says itself that its arms share too few cases to pair; one that states no spread and does
     # not say so was built before a reading carried one, and is refused its sizes.
     if between is not None and between.held.paired_cases != 0:
         spread = None if between.held.precision is None else between.held.precision.case_spread
         if spread is not None or isinstance(between.held, Reading):
-            read = _case_by_case(between.held, level)
+            read = replace(_case_by_case(between.held, level), test="sign_flip")
             sizes = (
                 f"no size is read, since {read.unsized}"
                 if read.unsized
-                else f"over the cases both arms ran; {_STRICT_SIZES}"
+                else f"over the cases both arms ran; {_SHOWN_SIZES}{sized_for}"
             )
-            basis = f"paired: {between.said}, its own change at its interval's level, {sizes}. {_PAIRED_ESTIMATES}"
+            basis = f"paired: {between.said}, its own change, {sizes}. {_PAIRED_ESTIMATES}"
             return read if between.arms == (arm_id, other) else read.turned(), basis
     arms = (arm_id, other) if between is None else between.arms
     stated = None if between is None else float(between.held.change)
@@ -719,14 +734,14 @@ def _passed_apart(report_input: ReportInput, aspect_id: str, arm_id: str, other:
     whose = (
         ""
         if between is None
-        else f"; the difference and its level are {between.said}'s own, the mean of per-case shares, so it need not "
-        "equal first minus second"
+        else f"; the difference is {between.said}'s own, the mean of per-case shares, so it need not equal first minus "
+        "second"
     )
     basis = (
         f"independent: each arm's trials passed over usable on {aspect_id}'s scoreboard, a pass/fail rate's "
         f"binomial spread {_counted_on(report_input, aspect_id, arm_id, other)}; combined as if the arms ran different "
         f"cases, since nothing here pairs them case by case ({_unpaired_because(report_input, arm_id, other)}){whose}; "
-        f"{_APART_SIZES}"
+        f"{_APART_SIZES}{sized_for}"
     )
     return apart if arms == (arm_id, other) else apart.turned(), basis
 
@@ -778,9 +793,10 @@ def _settle_passed_figure(report_input: ReportInput, values: tuple[str, ...], pa
 def _detectable_gap(
     report_input: ReportInput, aspect_id: str, arms: Sequence[str], apart: _Change, field: str, path: str
 ) -> Figure:
-    """The smallest true gap in pass rate a run of today's size usually shows, in points, on a paired row: by a plain
-    paired test at 95%, four times in five (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`),
-    or (``detectable_gap_strict``) by the strict test a margin or a floor is read by, at the level a margin is read at
+    """The smallest true gap in pass rate a run of today's size usually shows, in points, on a paired row: called better
+    or worse four times in five, at the level this look calls the row at among every row the campaign is decided on
+    (:func:`~threetears.evals.analysis.separation.shown_gap`; past the plan, as a new campaign's one look), or
+    (``detectable_gap_strict``) by the strict test a margin or a floor is read by, at the level a margin is read at
     (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). Smaller gaps could be missed."""
     if apart.unsized:
         raise _unstated(path, f"reads a change with no spread: {apart.unsized}")
@@ -795,11 +811,17 @@ def _detectable_gap(
     per_case = apart.per_case
     if cases < 2 or per_case <= 0:
         raise _unstated(path, "names the gap a run of today's size could show, which needs two cases and a spread")
+    aspect = aspect_of(report_input, aspect_id)
     if field == "detectable_gap":
-        gap = paired_detectable_difference(cases, per_case, alpha=1.0 - INTERVAL_LEVEL, power=POWER)
-        what = "the smallest gap a plain paired test at 95% finds four times in five at today's size"
-        return _number(path, min(gap, 100.0), what, "points")
-    level = looks_confidence(INTERVAL_LEVEL, _planned_looks(aspect_of(report_input, aspect_id)))
+        looks = aspect.looks
+        share = read_share(None, 1) if looks is None else read_share(looks.planned, looks.taken) or read_share(1, 1)
+        gap = shown_gap(per_case, cases, row_level(share, deciding_rows(report_input)), power=POWER)
+        if gap is None:
+            raise _unstated(
+                path, f"names the gap {cases} cases could show, and so few can call none among the campaign's rows"
+            )
+        return _number(path, gap, "the smallest gap a run of today's size calls four times in five", "points")
+    level = looks_confidence(INTERVAL_LEVEL, _planned_looks(aspect))
     strict = reading_detectable_gap(per_case, cases, level, power=POWER)
     if strict is None:
         raise _unstated(
@@ -1088,19 +1110,21 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "reading's own change, which need not equal first minus second; `basis` says so), then what two arms' "
         "settle reads "
         "(`cases_needed`, `cases_needed_80`, `trials_needed`, `trials_needed_80`, `wrong_side`, `level` two-sided), "
-        "every size for the strict test that reads a rerun; "
+        "every size for the test that calls better or worse, at the level it reads the rerun at: this campaign's next "
+        "look, today's cases counted in, or, where its planned looks are spent, a new campaign's one look (`basis` says "
+        "which); "
         "`cases` the cases both arms ran today (the arm with fewer's, where nothing pairs them), and `cost_needed` "
         "and `cost_needed_80` about what each size costs "
         "(the cases, each run as often as today, at each arm's measured spend a case on the aspect, judging "
         "included): a next step that asks for a run states all three; `detectable_gap` the smallest true gap, "
-        "in points, a run of today's size usually shows (a plain paired test at 95% finds it four times in five; "
-        "smaller ones could be missed) and `detectable_gap_strict` the same for the strict test a margin or a "
+        "in points, a run of today's size usually shows (it is called four times in five, among every row the "
+        "campaign is decided on; smaller ones could be missed) and `detectable_gap_strict` the same for the strict test a margin or a "
         "floor is read by, each on a paired row; "
         "`repeats` the trials each case ran today; `basis` the count basis, and it says which: paired where the "
         "two arms ran the same cases and something states the spread of their case differences (a candidate's "
         "reading against the control, or with no control the two arms' pair reading), and then the sizes are the "
-        "cases at which the strict test that reads the rerun calls a change as large as today's (half of reruns, "
-        "and four in five), more than a plain paired test needs, and the same for a candidate against the control "
+        "cases at which the paired sign-flip calls a change as large as today's (about half of reruns, and about four "
+        "in five), and the same for a candidate against the control "
         "and for two arms of a campaign with no control; independent where the arms share too few cases to pair, "
         "and for two candidates beside a control, between which the campaign makes no reading: the sizes then count "
         "the two as if they ran different cases, each arm's rate bounded on its own, which asks for far more, and a "

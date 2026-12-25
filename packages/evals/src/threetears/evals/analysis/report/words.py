@@ -431,27 +431,49 @@ def advice_decided_words(arm: str, control: str, *, better: bool, cases: int | N
 DECIDE_BY_PROOF_SENTENCE = "Decide by what is proven: this comparison is tested at a set number of cases."
 
 
+#: Whose read a planning estimate is for: this campaign's next look, or a new campaign's one.
+SizedFor = Literal["next_look", "new_campaign"]
+
+#: That read, as the estimate opens with it.
+_SIZED_FOR: Final[Mapping[SizedFor, str]] = MappingProxyType(
+    {
+        "next_look": ", at this campaign's next look",
+        "new_campaign": ", in a new campaign with one look planned, as this one's are spent",
+    }
+)
+
+
 def cases_to_decide_sentence(
-    arm: str, control: str, needs: Sequence[tuple[str, bool, str]], *, paired: bool = True
+    arm: str,
+    control: str,
+    needs: Sequence[tuple[str, bool, str]],
+    *,
+    paired: bool = True,
+    sized_for: SizedFor | None = None,
 ) -> str:
     """About how many cases would decide readings a comparison leaves undecided, said as an estimate to plan by and
     with how often a run of them does: ``Planning estimate for v2 against v1: if new cases come out like these, about
-    26 cases in all would decide A and B four times in five; more than 500 cases, C.``
+    26 cases in all would decide A and B four times in five; more than 500 cases, C.`` Where the read is one of a
+    campaign's looks it says which: ``Planning estimate for v2 against v1, at this campaign's next look: ...``
 
     :param arm: The arm, as the page names it.
     :param control: The control, as the page names it.
     :param needs: Each count, fewest first: its figure in the page's form, whether more than it is needed (the count
         an estimate stops at), and the readings it would decide, as a list reads.
     :param paired: Whether both arms ran the same cases; else each count is each arm's.
+    :param sized_for: The look the count is for; None where the comparison is read after every case, so no look is.
     :return: The sentence, with its closing stop.
     """
     counted = "in all" if paired else "on each arm"
+    if sized_for == "new_campaign" and paired:
+        counted = "of its own"
     said = [
         f"{'more than' if beyond else 'about'} {figure} cases"
         + (f" {counted} would decide {readings} four times in five" if index == 0 else f", {readings}")
         for index, (figure, beyond, readings) in enumerate(needs)
     ]
-    return f"Planning estimate for {arm} against {control}: if new cases come out like these, {'; '.join(said)}."
+    which = "" if sized_for is None else _SIZED_FOR[sized_for]
+    return f"Planning estimate for {arm} against {control}{which}: if new cases come out like these, {'; '.join(said)}."
 
 
 def estimate_sentence(side: _StandingSide, arm: str, control: str, *, cases: int, size: str, now: bool = False) -> str:
@@ -1127,6 +1149,7 @@ __all__ = [
     "LOWER_IS_BETTER",
     "arm_tags",
     "campaign_arm_tags",
+    "SizedFor",
     "cases_to_decide_sentence",
     "TOLD_APART",
     "input_arm_tags",

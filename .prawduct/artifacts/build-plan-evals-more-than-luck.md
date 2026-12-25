@@ -157,14 +157,14 @@ leans "better", and 10 to 15% with no lean.
 
 A pass-rate row that is not shown says how many cases would settle it, sized for the rule that will judge the rerun:
 
-`cases = 1.1 x ((z(1 - a/2) + 0.84) x sd / gap)^2`, where `a` is 5% x the read's share / the deciding rows, `sd` is the spread of the per-case gaps and `gap` is today's gap.
+`cases = 1.1 x the paired t test's size`: the fewest cases at which a paired t test at `a` finds `gap` four times in five, where `a` is 5% x the read's share / the deciding rows, `sd` is the spread of the per-case gaps and `gap` is today's gap.
 
-The 1.1 is what the sign-flip loses to a normal test. The plain formula ran 4 to 13% short in all 16 simulated designs.
+The 1.1 is what the sign-flip loses to that test on shares of a few runs. The plan first said 1.1 times the normal test's size, `((z(1 - a/2) + 0.84) x sd / gap)^2`, which is far short where a gap takes few cases ("What building Chunks 05 and 06 settled").
 
 - The line says which read it sized. A campaign that can be read again gets the total for its next read, today's cases included ("N cases in all"). One whose plan is spent gets a fresh campaign's size, with one look declared.
 - `separation.py` owns the arithmetic. The settle keys, the contrasts table and the launch pre-flight read it.
 - Sizes for a margin, a floor or a bar do not change. Rows read by another test keep that test's size.
-- The launch pre-flight states the smallest gap the campaign's own deciding rows could show, so someone about to run 20 cases learns what 20 cases can see.
+- The launch pre-flight states the smallest gap in the pass rate the launch could show, so someone about to run 20 cases learns what 20 cases can see. It knows the arms and not the campaign, so it says what it takes: a first look with none declared, decided on the pass rate alone.
 
 ## Stored analyses and reports
 
@@ -589,6 +589,48 @@ It is the coordinating session's decision, not an owner ruling. Every figure bel
 The table is drawn on the bet a yes/no question is read by. For two versions that fail on unrelated cases, run once, it asks for more cases than before (a true 90% against 80%: 375 to prove for 320), which is B's lead above.
 `test_direction_bet.py` and `test_quick_yes_no_reads.py` are new.
 `test_quick_results.py::test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin[undecided]` fails until Chunk 04 is merged: the scorecard says "unclear" for "No call" on a row that has no interval.
+
+### The rerun size
+
+`[DECISION: 1.1 x the paired t test's size, not 1.1 x the normal test's | the normal size called today's gap in 15% to 86% of reruns, 71% on average, where 80% was asked | user can veto]`
+
+It is the builder's decision, not an owner ruling. The sign-flip judges a gap against how far the cases stray from zero, the gap itself among it. A t test does the same and a normal test does not, so on a large gap the normal size is far short.
+
+**Counted** over 90 settings: 18 pairs of rates at 6, 3 and 1 runs a case, each at five levels from 5% to 5%/60, with 1,500 reruns each (500 past 120 cases), read by the exact sign-flip. Share of reruns that call the true gap, with 80% asked:
+
+| Size | Lowest and highest | Mean | In 75 to 85% |
+|---|---|---|---|
+| 1.1 x the normal test's | 15% to 86% | 71% | 50 of 90 |
+| The paired t test's | 0% to 85% | 70% | 49 of 90 |
+| **1.1 x the paired t test's**, and never fewer than could call it | 62% to 93% | 81% | 74 of 90 |
+| The same, the 70 settings of 20 cases or more | 74% to 93% | 82% | 61 of 70 |
+| The same, the 20 settings of fewer | 62% to 86% | 78% | 13 of 20 |
+
+- **Where it is outside 75 to 85%.** Under 20 cases the cases' gaps move in steps: 60% to 10% at 3 runs is called in 62 to 74% at 7 to 13 cases, and 95% to 45% at 6 runs in 70 to 73% at 10 to 12. From 100% to 80% at one run it is up to 93%.
+- **What the keys print, by the campaign's own rule:** 80 to 84% in the five designs `test_rerun_sizes_deliver.py` holds, spent plans among them. The strict test's sizes, printed before, were called in 90 to 99%, on up to twice the cases.
+- **A next look keeps today's cases,** so if today's gap is the truth it is called more often than a run all afresh: 81 to 90% in four of those designs, given 20 cases today at exactly that gap (800 each).
+- The even-chance size (`cases_needed`) is called in 45 to 55% of reruns there.
+
+**Which read is sized**
+
+- `separation.rerun_read` owns it: the campaign's next look at its share, or, where that share is nothing, a new campaign's one look. The rows are the campaign's deciding rows; in a choice, every pair of arms on every aspect.
+- The key's `basis` says which. A confirmation on fresh cases (a pick, or a question asked late) is sized as a new campaign's one look.
+- **Two candidates beside a control** have no row between them, so their size stays at 95%, counted as arms that ran different cases.
+- **Arms that share too few cases to pair** are read by the bounded test, which keeps its size, at the same look's level.
+- **An undecided claim share** in the contrasts table keeps the bounded test, now at the next look's level over every deciding row, and its sentence names the look. A lead gets no estimate, since it decides nothing.
+- **A caveat's step that adds cases** states no size where the plan is spent, since no added case would be read at anything.
+
+**The smallest gap a run could show** (`detectable_gap`) is now this look's own, over every deciding row. It was a plain paired test at 95%, and with nine rows a gap of the size it named was called in 40% of runs. `detectable_gap_strict` stays: it is the test a margin or a floor is read by.
+
+**The launch pre-flight**
+
+- Its lead line says about how many points would be called better or worse 4 times in 5, at a first look where no number of looks is declared, on the pass rate of each new version alone. Anything else a campaign is decided on makes the gap larger, and the line says so.
+- A yes/no check's own line is planned on the sign-flip (`DetectableEffect.yes_no`), so it loses the note that its bounded interval needs more cases. A share of claims keeps that note.
+
+**Quick rows.** No surface prints a rerun size for a quick yes/no row. The one estimate a quick page gives is for an undecided claim share, which today's bet reads, and where the cases it would plan do not settle it, it says "more than N cases".
+
+**Tests changed, each by the plan's "The rerun size":** `test_rerun_size.py` (a paired row's size, level and gap; the lead line; a rerun against no change is levelled by its look), `test_rerun_sizes_deliver.py` (one gap), `test_analyst_settle_pass_rate.py` (the row's level
+and size), the pinned texts of `test_analyst_report_check.py`, and the `planning` goldens of `test_hot_path_oracle.py`. Every size against a margin, a floor or a bar stands as it was.
 
 ## Status
 

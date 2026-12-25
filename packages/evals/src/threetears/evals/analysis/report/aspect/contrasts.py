@@ -49,6 +49,7 @@ from threetears.evals.analysis.report.aspect.guardrails import guardrail_verdict
 from threetears.evals.analysis.report.figures import ContrastPlaces, MeasureRuler, Rulers, bundle_rulers
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.keys.vocabulary import joint_guarantee, plan_condition, plan_unshown
 from threetears.evals.analysis.report.model import (
     CellValue,
@@ -115,8 +116,9 @@ from threetears.evals.analysis.report.words import (
     standing_side,
     standing_words,
     written_reason,
+    SizedFor,
 )
-from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle
+from threetears.evals.analysis.separation import POWER, NoSpread, PastAnyPlan, reading_cases_to_settle, rerun_read
 from threetears.evals.analysis.stats import (
     DECLARED_DIRECTION_SHARE,
     EQUIVALENCE_NEEDS_RANGE,
@@ -1593,15 +1595,17 @@ def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict
         and claim_reading_is_share(measure.name, measure.instrument)
     }
     typed = iter(verdicts)
-    planned: dict[tuple[str, str, bool], dict[tuple[int, bool], list[str]]] = {}
+    looks = bundle.reading_scope.looks
+    planned: dict[tuple[str, str, bool, SizedFor | None], dict[tuple[int, bool], list[str]]] = {}
     for family in bundle.multiple_comparisons.families:
         for comparison in family.comparisons:
             verdict = next(typed)
             if comparison.reading != "judged" or comparison.name not in shares or verdict.control is None:
                 continue
-            if (needed := _cases_to_decide(family, comparison)) is not None:
-                arms = (verdict.arm, verdict.control, comparison.test == "paired")
-                planned.setdefault(arms, {}).setdefault(needed, []).append(verdict.heading)
+            if (needed := _cases_to_decide(family, comparison, looks)) is not None:
+                cases, beyond, sized_for = needed
+                arms = (verdict.arm, verdict.control, comparison.test == "paired", sized_for)
+                planned.setdefault(arms, {}).setdefault((cases, beyond), []).append(verdict.heading)
     return [
         cases_to_decide_sentence(
             arm,
@@ -1611,40 +1615,53 @@ def _claim_share_plans(bundle: AnalysisContextBundle, verdicts: Sequence[Verdict
                 for (cases, beyond), readings in sorted(by_cases.items())
             ],
             paired=paired,
+            sized_for=sized_for,
         )
-        for (arm, control, paired), by_cases in planned.items()
+        for (arm, control, paired, sized_for), by_cases in planned.items()
     ]
 
 
-def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> tuple[int, bool] | None:
-    """About how many cases would decide an undecided reading on 0 to 1 four times in five
-    (:data:`~threetears.evals.analysis.separation.POWER`), by the test that reads it and at the level its family reads
-    it at, if new cases come out like the ones run: a size to plan by. A reading the running bet decides is these
-    cases carried on until it does (:func:`_cases_to_carry_on`); any other is one fresh run of that many, sized as
-    every reading the engine tests is (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`). Always
-    more than ran, with whether even that many would not: the count then is the most a plan reads
-    (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run).
+def _cases_to_decide(
+    family: ComparisonFamily, comparison: FamilyComparison, looks: Looks | None
+) -> tuple[int, bool, SizedFor | None] | None:
+    """About how many cases would decide an undecided share on 0 to 1 four times in five
+    (:data:`~threetears.evals.analysis.separation.POWER`), by the test that reads it, if new cases come out like the ones
+    run: a size to plan by. A reading the running bet decides is these cases carried on until it does, at the level its
+    family reads it at (:func:`_cases_to_carry_on`). A campaign's is read again by the bounded test at its next look, or,
+    where its plan is spent, at a new campaign's one (:func:`~threetears.evals.analysis.separation.rerun_read`), and is
+    sized as every reading the engine tests is
+    (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`). Always more than ran, but in a new campaign,
+    with whether even that many would not: the count then is the most a plan reads
+    (:data:`~threetears.evals.analysis.stats.UNPAIRED_PROJECTION_CAP`, or four times the cases run); and with which look
+    it is for, None for a bet read after every case.
 
     None where no number of cases would decide it as it stands: a reading already decided or not tested, arms that read
-    alike, or a secondary reading of a question decided on its primary, which decides nothing. None too where every
+    alike, a lead, or a secondary reading of a question decided on its primary, neither of which decides anything. None too where every
     case differs by the same amount, since nothing then says how far new ones will vary.
     """
-    values, level, delta = comparison.case_values, family.interval_level, comparison.delta
+    values, delta = comparison.case_values, comparison.delta
     if (
         comparison.verdict != "not_separated"
         or family.primary is not None
+        or not family.family_size
         or not delta
         or values is None
-        or level is None
         or PageForms.small_n(comparison) is not None
     ):
         return None
     control, contrast = values
     ran, paired = min(len(control), len(contrast)), comparison.test == "paired"
     most = max(UNPAIRED_PROJECTION_CAP, 4 * ran)
+    sized_for: SizedFor | None = None
     if comparison.evidence_better is not None:
+        level = comparison.interval_level if comparison.interval_level is not None else family.interval_level
+        if level is None:
+            return None
         needed = _cases_to_carry_on(tuple(control), tuple(contrast), 1.0 - level, most)
     else:
+        planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+        level, new = rerun_read(planned, taken, family.family_size)
+        sized_for = "new_campaign" if new else "next_look"
         try:
             needed = reading_cases_to_settle(
                 case_spread(values, None) if paired else None,
@@ -1660,7 +1677,9 @@ def _cases_to_decide(family: ComparisonFamily, comparison: FamilyComparison) -> 
         except NoSpread:
             # NOSILENT: every case differs alike, which is no fault: no share of runs can be promised, so none is said.
             return None
-    return (most, True) if needed > most else (max(needed, ran + 1), False)
+    if needed > most:
+        return most, True, sized_for
+    return needed if sized_for == "new_campaign" else max(needed, ran + 1), False, sized_for
 
 
 #: The seeded runs :func:`_cases_to_carry_on` carries on: enough to read four in five to about three points.

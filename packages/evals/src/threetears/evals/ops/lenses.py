@@ -49,11 +49,12 @@ from threetears.evals.analysis.bundle.comparisons import PlanningReading, planni
 from threetears.evals.analysis.bundle.observations import measure_definition_levels
 from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME
 from threetears.evals.analysis.bundle.trials import read_trial
-from threetears.evals.analysis.separation import reading_detectable_gap
+from threetears.evals.analysis.separation import reading_detectable_gap, row_level, shown_gap
 from threetears.evals.kernel.scoring import PassStandard, measure_catalog_of
 
 from threetears.evals.analysis.stats import (
     DETECTABLE_POWER,
+    INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     equivalence_untested_reason,
     paired_case_variance,
@@ -72,7 +73,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
     compute_borrowed_cost,
     compute_estimate_cost,
 )
-from threetears.evals.analysis.significance import format_significance
+from threetears.evals.analysis.significance import format_significance, read_share
 from threetears.evals.analysis.completeness import completeness_disclosure
 
 from threetears.evals.analysis.lenses.cost_estimate import CostEstimate, CostEstimateCell, PlannedCost, PredictedValue
@@ -545,13 +546,15 @@ class ArmEstimate(EvalBaseModel):
 
 
 class DetectableEffect(EvalBaseModel):
-    """The smallest difference one reading's comparison would find, or why none can be stated.
+    """The smallest difference one reading would be called better or worse on, or why none can be stated.
 
     :ivar reading: Whether ``name`` is a measure or a judged dimension.
     :ivar name: The reading.
-    :ivar delta: The smallest true difference between two arms, in the reading's unit, that the paired
-        comparison finds with :attr:`DetectableEffects.power` at the family's first Holm step; ``None``
-        where ``cannot_estimate`` says why.
+    :ivar delta: The smallest true difference between two arms, in the reading's unit, that a campaign decided on the
+        reading calls with :attr:`DetectableEffects.power`: a yes/no reading by the sign-flip that calls it
+        (:func:`~threetears.evals.analysis.separation.shown_gap`), any other by the paired t test, each at
+        :attr:`DetectableEffects.per_comparison_alpha`, and the pass rate at its own level
+        (:attr:`DetectableEffects.pass_rate`); ``None`` where ``cannot_estimate`` says why.
     :ivar cannot_estimate: Why no difference is stated; ``None`` when one is.
     :ivar basis: ``paired_runs`` when two earlier runs launched differently shared cases, so how far two arms
         disagree about one case was measured; ``unrelated_case_effects`` when no such pair exists and the
@@ -565,15 +568,16 @@ class DetectableEffect(EvalBaseModel):
     :ivar n_history_cases: The earlier cases the between-case figure rests on.
     :ivar run_ids: The earlier runs whose values were read.
     :ivar strict_delta: On the trial pass rate alone (:attr:`DetectableEffects.pass_rate`), the smallest difference
-        the strict test that decides it, its bounded interval, calls with the same power where one comparison is read
-        alone, at ``1 - alpha`` with nothing corrected beside it
+        the stricter test a margin or a floor is read by, its bounded interval, calls with the same power, at
+        ``1 - alpha`` with nothing corrected beside it, as a floor is read
         (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`); ``None`` where that test calls no
         difference on so few cases, and on every other reading.
-    :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`). A family
-        separates a rate only where its bounded interval excludes zero as well as its t-test rejecting, and
-        ``delta`` plans the t-test alone, so a rate's ``delta`` is the least the launch could detect: at it, 20 to
-        80 planned cases separated a pass rate 37–62% of the time in simulation against the 80% stated
-        (``tests/test_power_preflight.py`` holds the 20-case row).
+    :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`).
+    :ivar yes_no: Whether it is one whose every earlier trial read yes or no, which the sign-flip calls. A rate that is
+        not (a share of an answer's claims) is called only where its bounded interval excludes zero too, and ``delta`` plans
+        the t test alone, so its ``delta`` is the least the launch could detect: at it, 20 to 80 planned cases separated
+        a rate 37–62% of the time in simulation against the 80% stated (``tests/test_power_preflight.py`` holds the
+        20-case row).
     """
 
     reading: ReadingKind
@@ -581,6 +585,7 @@ class DetectableEffect(EvalBaseModel):
     delta: float | None
     cannot_estimate: str | None
     rate: bool = False
+    yes_no: bool = False
     strict_delta: float | None = None
     basis: Literal["paired_runs", "unrelated_case_effects"] | None = None
     within_case_sd: float | None = None
@@ -593,12 +598,15 @@ class DetectableEffect(EvalBaseModel):
 #: What every detectable difference assumes, stated once on the block and rendered with it.
 DETECTABLE_EFFECT_ASSUMPTIONS = (
     "the planned arms run the same cases and are compared paired, as a family compares them; one case's difference "
-    "of means is near normal (the paired t-test's own assumption — on a coarse pass/fail or 1-5 reading over few "
+    "of means is near normal (the paired t-test's own assumption — on a coarse 1-5 reading over few "
     "cases it is only approximate); the earlier runs' variance holds for the planned arms; only the one comparison "
     "differs, so Holm's correction asks it to clear α/m (more real differences make each easier to find); the "
-    "variance is an estimate from the earlier runs, whose own error is not in the figure; and the test planned is "
-    "the paired t-test alone, where a rate is separated only once its bounded interval excludes zero too, which "
-    "takes more cases, so a rate's Δ is the least the launch could detect, not what it will"
+    "variance is an estimate from the earlier runs, whose own error is not in the figure; a campaign calls a reading "
+    "better or worse only where it is decided on it, so each Δ is for a reading named to decide, at a look that may "
+    "spend the whole of α, where the first look of a campaign that plans none may spend half; and a yes/no reading is "
+    "planned on the test that calls it, a paired sign-flip, while on any other the test planned is the paired t-test "
+    "alone, where a share that is no yes or no is separated only once its bounded interval excludes zero too, which "
+    "takes more cases, so such a share's Δ is the least the launch could detect, not what it will"
 )
 
 #: Added to :data:`DETECTABLE_EFFECT_ASSUMPTIONS` only where the earlier runs read were not all read under one
@@ -611,14 +619,14 @@ _DEFINITIONS_POOLED = (
 
 
 class DetectableEffects(EvalBaseModel):
-    """What a launch could detect: per reading, the smallest difference its paired comparison would find.
+    """What a launch could detect: per reading, the smallest difference a campaign decided on it would call.
 
     A power pre-flight beside the price. Each reading's difference is the smallest true difference between two
-    arms that the paired two-sided t-test on per-case means (the test a comparison family runs on cases both
-    arms ran) rejects with probability :attr:`power`, at the per-comparison level the first step of Holm's
-    correction asks of a family of :attr:`family_size` comparisons. **For a rate that is the less demanding of the
-    two tests that decide it** (:attr:`DetectableEffect.rate`): the family also needs the rate's bounded interval to
-    exclude zero, whose power has no closed form and is not planned here, so the figure is optimistic for a rate
+    arms that the test calling it on cases both arms ran calls with probability :attr:`power`, at the per-comparison
+    level the first step of Holm's correction asks of :attr:`family_size` comparisons: the sign-flip on a yes/no reading,
+    the paired two-sided t-test on any other's per-case means. **For a share that is no yes or no the t test is the less
+    demanding of the two that decide it** (:attr:`DetectableEffect.yes_no`): its bounded interval must also
+    exclude zero, whose power has no closed form and is not planned here, so the figure is optimistic for it
     and each such line says so. The variance it plans from is measured,
     never supplied: the within-case (repeat) and between-case components of earlier runs of the same template
     (:func:`~threetears.evals.analysis.stats.variance_components`). With none to measure, it says so.
@@ -633,11 +641,12 @@ class DetectableEffects(EvalBaseModel):
     :ivar run_ids: The earlier runs of the template that were read.
     :ivar cannot_estimate: Why nothing could be estimated for any reading; ``None`` when the readings say.
     :ivar effects: One per reading the earlier runs carried.
-    :ivar pass_rate: The trial pass rate with every check counted, planned as its own family: a template is read, not
-        a campaign's aspect, so the checks an aspect declares its pass is made of are not known here. One
-        comparison a candidate, at :attr:`alpha` uncorrected, with the strict test's detectable difference beside the
-        paired t-test's (:attr:`DetectableEffect.strict_delta`). A campaign asking several aspects reads each at
-        ``alpha`` over their count, which finds less. ``None`` where the earlier runs graded no trial.
+    :ivar pass_rate: The trial pass rate with every check counted, which decides a campaign that names nothing else: a
+        template is read, not a campaign's aspect, so the checks an aspect declares its pass is made of are not known
+        here. One row a candidate, at the level a campaign of this one aspect calls each at on its first look with none
+        planned (:func:`~threetears.evals.analysis.separation.row_level`), with the stricter test's
+        detectable difference beside it (:attr:`DetectableEffect.strict_delta`). A campaign decided on more rows, over
+        several aspects, finds less. ``None`` where the earlier runs graded no trial.
     :ivar lead: The pass rate's figure as one plain line, which the block's text leads with; ``None`` with none.
     :ivar assumptions: What every difference here assumes.
     """
@@ -885,8 +894,9 @@ def detectable_effects(
     planned difference of means its spread: ``between + 2·within/k``, where ``between`` is how far two arms disagree
     about one case — measured over two earlier runs launched differently on shared cases where there are any
     (:func:`~threetears.evals.analysis.stats.paired_case_variance`), and otherwise twice one arm's
-    between-case variance, the two arms' case levels taken as unrelated. The smallest difference the paired
-    t-test finds at :data:`~threetears.evals.analysis.stats.DETECTABLE_POWER` at ``α/m`` follows
+    between-case variance, the two arms' case levels taken as unrelated. The smallest difference called
+    at :data:`~threetears.evals.analysis.stats.DETECTABLE_POWER` at ``α/m`` follows, on a yes/no reading by the test that
+    calls it (:func:`~threetears.evals.analysis.separation.shown_gap`) and on any other by the paired t test
     (:func:`~threetears.evals.analysis.stats.paired_detectable_difference`). No variance is ever supplied: with
     no earlier run, or too few repeated cases, the reading says it cannot estimate and why.
 
@@ -964,18 +974,24 @@ def detectable_effects(
     }
     effects = [
         _detectable_effect(
-            reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=block.per_comparison_alpha
-        ).model_copy(update={"rate": _planned_as_rate(reading, host)})
+            reading,
+            launched,
+            n_cases=n_cases,
+            k_runs=k_runs,
+            alpha=block.per_comparison_alpha,
+            rate=_planned_as_rate(reading, host),
+        )
         for reading in readings
     ]
-    pass_rate = _pass_rate_effect(passes, launched, n_cases=n_cases, k_runs=k_runs, alpha=block.alpha)
+    rows = max(1, n_arms - 1)
+    pass_rate = _pass_rate_effect(passes, launched, n_cases=n_cases, k_runs=k_runs, rows=rows)
     return block.model_copy(
         update={
             "effects": effects,
             "pass_rate": pass_rate,
             "lead": None
             if pass_rate is None
-            else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs, alpha=block.alpha),
+            else _pass_rate_lead(pass_rate, n_cases=n_cases, k_runs=k_runs, rows=rows),
         }
     )
 
@@ -1017,11 +1033,11 @@ def _pass_rate_effect(
     *,
     n_cases: int,
     k_runs: int,
-    alpha: float,
+    rows: int,
 ) -> DetectableEffect | None:
-    """The trial pass rate's detectable difference, planned as one comparison at ``alpha``: the paired t-test's, as
-    every reading's (:func:`_detectable_effect`), and the strict test's beside it, since a pass rate is separated
-    only where its bounded interval excludes zero. None where no earlier run graded a trial."""
+    """The trial pass rate's detectable difference, as a campaign decided on its ``rows`` comparisons alone calls one at
+    its first look with none planned, and beside it the stricter test's, which reads a margin or a floor. None where no
+    earlier run graded a trial."""
     graded = {
         run_id: {case: values for case, values in by_case.items() if case != _GRADED}
         for run_id, by_case in passes.items()
@@ -1030,38 +1046,38 @@ def _pass_rate_effect(
     if not graded:
         return None
     reading = PlanningReading("measure", TRIAL_PASS_NAME, True, (0.0, 1.0), graded)
-    effect = _detectable_effect(reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=alpha).model_copy(
-        update={"rate": True}
-    )
+    alpha = 1.0 - row_level(read_share(None, 1), rows)
+    effect = _detectable_effect(reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=alpha, rate=True)
     if effect.difference_sd is None or effect.difference_sd <= 0.0:
         return effect
-    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, 1.0 - alpha, power=DETECTABLE_POWER)
+    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, INTERVAL_LEVEL, power=DETECTABLE_POWER)
     return effect.model_copy(update={"strict_delta": None if strict is None else strict / 100.0})
 
 
-def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, alpha: float) -> str | None:
+def _pass_rate_lead(effect: DetectableEffect, *, n_cases: int, k_runs: int, rows: int) -> str | None:
     """The pass rate's detectable difference as the one plain line an estimate leads with; None with no figure.
 
-    Each figure names its test, since a report of the same run states two others: page one's words read a gap at the
-    looser edge of "likely", and a reading there is one of several, each at a tighter level than a lone one."""
+    It names what it is the reach of, since every further row a campaign is decided on takes a larger gap, and the
+    stricter test's reach beside it, since a claim against a margin or a floor is that test's."""
     if effect.delta is None:
         return None
     forms = PageForms.off_page()
     gap = forms.whole_points(100 * effect.delta).digits
     tries = "one try each" if k_runs == 1 else f"{k_runs} tries each"
+    arms = "one new version" if rows == 1 else f"each of {forms.count_alone(rows).text} new versions"
     line = (
-        f"{n_cases} cases, {tries}: a plain paired test at the {forms.share(alpha).text} level would find a gap in the "
-        f"pass rate, every check counted, of about {gap} points about 4 times in 5, and could miss smaller ones"
+        f"{n_cases} cases, {tries}: a gap of about {gap} points in the pass rate, every check counted, would be called "
+        f"better or worse about 4 times in 5, and smaller ones could be missed. That is at the first look where no number of "
+        f"looks is declared, in a campaign decided on the pass rate of {arms} alone; anything else it is decided on "
+        "makes the gap it needs larger"
     )
     if effect.strict_delta is None:
-        return f"{line}; the stricter test a margin or a floor is read by cannot call a gap of any size on so few cases"
+        return f"{line}. The stricter test a margin or a floor is read by cannot call a gap of any size on so few cases"
     strict = forms.whole_points(100 * effect.strict_delta).digits
-    if int(strict) > int(gap):
-        return (
-            f"{line}; the stricter test a margin or a floor is read by would call a gap of about {strict} points about 4 "
-            "times in 5 where one comparison is read alone, and needs a larger one where several are read together"
-        )
-    return line
+    return (
+        f"{line}. The stricter test a margin or a floor is read by would call a gap of about {strict} points about 4 times "
+        "in 5"
+    )
 
 
 def _planned_as_rate(reading: PlanningReading, host: EvalHost) -> bool:
@@ -1117,11 +1133,16 @@ def _counted(
 
 
 def _detectable_effect(
-    reading: PlanningReading, launched: Mapping[str, object], *, n_cases: int, k_runs: int, alpha: float
+    reading: PlanningReading, launched: Mapping[str, object], *, n_cases: int, k_runs: int, alpha: float, rate: bool
 ) -> DetectableEffect:
     """One reading's detectable difference (see :func:`detectable_effects`)."""
     run_ids = sorted(reading.repeats)
-    unestimated = DetectableEffect(reading=reading.reading, name=reading.name, delta=None, cannot_estimate=None)
+    yes_no = rate and all(
+        value in (0.0, 1.0) for by_case in reading.repeats.values() for values in by_case.values() for value in values
+    )
+    unestimated = DetectableEffect(
+        reading=reading.reading, name=reading.name, delta=None, cannot_estimate=None, rate=rate, yes_no=yes_no
+    )
     components = variance_components([list(by_case.values()) for by_case in reading.repeats.values()])
     if components is None:
         return unestimated.model_copy(
@@ -1168,6 +1189,18 @@ def _detectable_effect(
                 )
             }
         )
+    if yes_no:
+        gap = shown_gap(100.0 * difference_sd, n_cases, 1.0 - alpha, power=DETECTABLE_POWER)
+        if gap is None:
+            return measured.model_copy(
+                update={
+                    "cannot_estimate": (
+                        f"on {n_cases} cases no difference, however large, would be called this often at the level a "
+                        "campaign reads it at"
+                    )
+                }
+            )
+        return measured.model_copy(update={"delta": gap / 100.0})
     delta = paired_detectable_difference(n_cases, difference_sd, alpha=alpha)
     forms = PageForms.off_page()
     if reading.value_range is not None and delta > reading.value_range[1] - reading.value_range[0]:
@@ -2037,7 +2070,7 @@ def detectable_effect_lines(block: DetectableEffects) -> list[str]:
             )
             + (
                 "; a rate: its bounded interval must exclude zero too, so a difference this size needs more cases"
-                if effect.rate
+                if effect.rate and not effect.yes_no
                 else ""
             )
         )

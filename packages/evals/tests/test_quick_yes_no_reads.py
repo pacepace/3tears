@@ -101,7 +101,8 @@ async def test_an_arm_that_lost_too_many_trials_is_read_as_a_score_is_and_its_ro
     assert (even.basis, even.interval_basis) == ("direction", "direction")
     assert (uneven.basis, uneven.interval_basis) == ("bounded", "bounded")
     (family,) = result.report.bundle.multiple_comparisons.families
-    assert (even.interval_level, family.interval_level) == (None, pytest.approx(1 - SIGNIFICANCE_ALPHA / 2))
+    assert even.interval_level is None
+    assert family.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA / 2)
     assert uneven.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA)
     assert "1 of the arms has too different numbers of trials on some cases for that bet" in family.disclosure
 

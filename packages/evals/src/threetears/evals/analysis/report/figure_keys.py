@@ -51,10 +51,11 @@ key), or another arm (:mod:`~threetears.evals.analysis.separation`): one-sided a
 size beside it, and two-sided between arms, each ``level`` a text that says which. A size counts cases, each run as
 often as today, with the trials it takes beside it. ``settle.margin.`` and ``settle.floor.`` settle a candidate's
 change from the control against minus an aspect's margin or a floor's. A size read on a reading (those two, and a
-paired ``settle.passed.`` row) is the cases at which the strict test that reads the rerun calls it, from the spread of
+paired ``settle.passed.`` row) is the cases at which the test that reads the rerun calls it, the strict test against a
+line and the sign-flip where two arms' pass rates are read apart, from the spread of
 one case's change the reading states and never from its interval's width, and says about what it costs
 (``cost_needed``, beside today's ``cases``). Derived, read off stated spreads: a normal approximation where the
-figure's interval is one, a model of the strict test where it reads the rerun, never a test the pipeline ran. ``assumed.<cases>.`` (or
+figure's interval is one, a model of the test that reads the rerun elsewhere, never a test the pipeline ran. ``assumed.<cases>.`` (or
 ``assumed.share.``) before a spread, compare or settle key reads it as if each slice whose figure states no count held
 that many cases (or the arm's own distinct cases times the slice's traffic share): a what-if the key names, refused overall and
 where the figures state their count.
