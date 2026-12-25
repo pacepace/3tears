@@ -20,7 +20,7 @@ import pytest
 
 from threetears.core.backends import SqliteL3Backend
 from threetears.core.backends.row_filter import RowFilter
-from threetears.core.backends.sqlite_file import SqliteStoreFormatError
+from threetears.core.backends.sqlite_file import SqliteStoreFormatError, register_decimal_collation
 from threetears.core.collections.schema_backed import (
     BOOL_TYPE,
     DATE_TYPE,
@@ -167,6 +167,73 @@ class TestADecimalComparesAsItsNumber:
             assert [row["id"] for row in newest] == ["b", "a"]
         async with SqliteL3Backend(path) as third:
             third.register_schema("priced", declared)
+
+
+class TestAnotherConnectionComparesADecimalOnceItRegistersTheCollation:
+    """the file needs ``tt3_decimal`` to compare a NUMERIC column; :func:`register_decimal_collation` gives it to a
+    connection the store did not open, as a script that inspects or migrates the file opens one."""
+
+    async def test_a_bare_connection_is_refused_and_a_registered_one_compares_by_value(self, tmp_path: Path) -> None:
+        """Flips if the helper registers nothing, or registers an order other than the store's."""
+        path = tmp_path / "state.sqlite"
+        async with SqliteL3Backend(path) as written:
+            written.register_schema("priced", _priced())
+            for key, amount in (("a", "9.00"), ("b", "100.00"), ("c", "1.50")):
+                await written.upsert("priced", {"id": key, "amount": Decimal(amount)})
+        bare = sqlite3.connect(path)
+        try:
+            with pytest.raises(sqlite3.OperationalError, match="no such collation sequence: tt3_decimal"):
+                bare.execute('SELECT "id" FROM "priced" ORDER BY "amount"').fetchall()
+        finally:
+            bare.close()
+        conn = sqlite3.connect(path)
+        try:
+            register_decimal_collation(conn)
+            ordered = conn.execute('SELECT "id" FROM "priced" ORDER BY "amount"').fetchall()
+            found = conn.execute('SELECT "id" FROM "priced" WHERE "amount" = ?', ("1.5",)).fetchall()
+        finally:
+            conn.close()
+        assert [row[0] for row in ordered] == ["c", "a", "b"]
+        assert found == [("c",)]
+
+    async def test_the_documented_migration_of_a_table_made_before_the_collation_is_taken(self, tmp_path: Path) -> None:
+        """the refusal's instruction is one an operator can carry out: core-sqlite.md's "Migrating a file", step by
+        step, over a table whose NUMERIC key the store made without the collation.
+
+        Flips if the refusal stops naming the helper, or the helper registers nothing (the copy into the rebuilt
+        table's key is then refused).
+        """
+        path = tmp_path / "state.sqlite"
+        async with SqliteL3Backend(path):
+            pass
+        old = sqlite3.connect(path, isolation_level=None)
+        old.execute(
+            'CREATE TABLE "priced" ("id" tt3_decimal TEXT NOT NULL, "amount" tt3_decimal TEXT, PRIMARY KEY ("id"))'
+        )
+        old.executemany('INSERT INTO "priced" VALUES (?, ?)', [("9.00", "1.00"), ("100.00", None), ("-1.00", "2")])
+        old.close()
+        declared = _priced(key=NUMERIC_TYPE)
+        async with SqliteL3Backend(path) as refusing:
+            with pytest.raises(SqliteStoreFormatError, match=r"register_decimal_collation\(conn\)"):
+                refusing.register_schema("priced", declared)
+
+        conn = sqlite3.connect(path, isolation_level=None)
+        register_decimal_collation(conn)
+        (made,) = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'priced'").fetchone()
+        conn.execute("BEGIN")
+        conn.execute('ALTER TABLE "priced" RENAME TO "priced_old"')
+        conn.execute(made.replace("tt3_decimal TEXT", "tt3_decimal TEXT COLLATE tt3_decimal"))
+        conn.execute('INSERT INTO "priced" SELECT * FROM "priced_old"')
+        conn.execute('DROP TABLE "priced_old"')
+        conn.execute("COMMIT")
+        conn.close()
+
+        async with SqliteL3Backend(path) as migrated:
+            migrated.register_schema("priced", declared)
+            scanned = await migrated.scan("priced")
+            assert [row["id"] for row in scanned] == [Decimal("-1.00"), Decimal("9.00"), Decimal("100.00")]
+            one = await migrated.fetch_one("priced", {"id": Decimal("9")})
+            assert one is not None and one["amount"] == Decimal("1.00")
 
 
 async def _added(tmp_path: Path, column: Column) -> dict[str, object]:

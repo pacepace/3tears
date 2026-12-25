@@ -80,8 +80,8 @@ from threetears.core.backends.row_filter import (
     PostgresSpelling,
     RowFilter,
     conditions,
+    delete_named,
     filters_to_delete,
-    keys_named,
     nearest_checked,
     projected,
     read_where,
@@ -112,7 +112,7 @@ from threetears.interfaces.keyed.filters import Fragment, Selected
 from threetears.interfaces.keyed.point import Nearest
 from threetears.core.keyset import read_keyset_pages
 from threetears.core.sql_fragments import as_written, quote_identifier
-from threetears.core.utils._run_again import committing_in_parts
+from threetears.core.utils._run_again import committing_in_parts, committing_in_parts_if_several
 from threetears.core.utils.serialization_retry import retry_serialization_conflicts
 
 try:
@@ -1592,7 +1592,7 @@ def _in_parts(what: str, statements: int, conn: Any) -> AbstractContextManager[N
     :rtype: AbstractContextManager[None]
     """
     alone = conn is None and _request_l3_conn.get() is None
-    return committing_in_parts(what) if alone and statements > 1 else nullcontext()
+    return committing_in_parts_if_several(what, statements) if alone else nullcontext()
 
 
 class SqlL3Backend:
@@ -1764,7 +1764,8 @@ class SqlL3Backend:
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
         """Run ``{query, params}`` dicts atomically in one transaction when ``transaction``; else each commits as it
-        runs, and the batch never raises an error that asks for it to be run again (:func:`committing_in_parts`).
+        runs, and a batch of more than one statement never raises an error that asks for it to be run again
+        (:func:`committing_in_parts`). A batch of one keeps the database's own error: nothing of it landed.
 
         Under a request's bound connection the batch joins that request's transaction whichever ``transaction`` says:
         nothing of it commits by itself, so a refusal is raised as the database's own error.
@@ -1780,7 +1781,7 @@ class SqlL3Backend:
         out: list[Any] = []
         with _unmask_asyncpg_release_race():
             if not transaction:
-                with committing_in_parts("a batch run statement by statement"):
+                with committing_in_parts_if_several("a batch run statement by statement", len(queries)):
                     for q in queries:
                         out.append(await self._pool.execute(q["query"], *q.get("params", [])))
             else:
@@ -3923,10 +3924,10 @@ class SqlL3Backend:
         """delete every row of ``table`` that ``where`` names; the rows deleted
         (:class:`~threetears.core.backends.protocol.FilterDeletingStore`).
 
-        The keys of every row the filters name are read first, a page a statement, so each filter judges the rows
-        as they were before the delete began; then those rows are deleted by key, a page a statement, so every
-        statement is led by the key and bounded by a page. All of it runs in one transaction: the caller's, or one
-        opened here.
+        Each filter judges the rows as they were before the delete began: the keys of every row a filter the delete
+        can change names (a membership in the table itself) are read first, a page a statement, and the other filters
+        are read a page of keys at a time; the rows are deleted by key, a page a statement, so every statement is led
+        by the key and bounded by a page. All of it runs in one transaction: the caller's, or one opened here.
 
         :param table: the table; its schema must be registered (:meth:`register_schema`)
         :ptype table: str
@@ -3952,8 +3953,8 @@ class SqlL3Backend:
             return await self._delete_named(table, schema, filters, own)
 
     async def _delete_named(self, table: str, schema: TableSchema, filters: Sequence[RowFilter], conn: Any) -> int:
-        """delete the rows ``filters`` name on ``conn``: every named row's key read first
-        (:func:`~threetears.core.backends.row_filter.keys_named`), then those rows deleted by key, a page a statement.
+        """delete the rows ``filters`` name on ``conn`` by key, a page a statement
+        (:func:`~threetears.core.backends.row_filter.delete_named`).
 
         :param table: the table
         :ptype table: str
@@ -3968,13 +3969,24 @@ class SqlL3Backend:
         """
         cap = self.rows_per_statement
         page = max((L3_RAIL_ROW_CAP if cap is None else cap) - 1, 1)
-        keys = await keys_named(self, table, schema.pk_columns, filters, conn)
-        deleted = 0
-        for start in range(0, len(keys), page):
-            _, _, statements = await self._planned_delete(table, keys[start : start + page], max_rows=page)
+
+        async def delete_keys(keys: list[tuple[Any, ...]]) -> int:
+            _, _, statements = await self._planned_delete(table, keys, max_rows=page)
+            deleted = 0
             for sql, args in statements:
                 deleted += parse_rowcount(await self._execute(sql, *args, conn=conn))
-        return deleted
+            return deleted
+
+        return await delete_named(
+            self,
+            table,
+            schema.pk_columns,
+            filters,
+            conn,
+            page=page,
+            schema_of=self._schemas.get,
+            delete_keys=delete_keys,
+        )
 
     async def _update_fenced(
         self,

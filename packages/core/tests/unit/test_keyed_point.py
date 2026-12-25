@@ -14,6 +14,7 @@ from typing import Any
 
 import duckdb
 import pytest
+from prometheus_client import REGISTRY
 
 from threetears.core.keyed import (
     AnyOf,
@@ -609,12 +610,40 @@ async def test_a_row_answered_twice_is_answered_once_and_the_read_asks_again_for
     assert [params[-1] for _sql, params in conn.calls] == [3, 6]
 
 
+def _widenings(table: str) -> float:
+    """how many times a ranked read of ``table`` has asked again, as the process's metric counts it."""
+    return REGISTRY.get_sample_value("threetears_nearest_widenings_total", {"table": table}) or 0.0
+
+
+async def test_each_ask_again_is_counted_by_table() -> None:
+    """Flips if a read that widens is not counted, or counted once a read rather than once an ask: how often a
+    store's repeats cost a costlier statement is the rate to watch."""
+    table = _keyed("nearest_counted_probe")
+    before = _widenings(table)
+    once = _Answering(_docs("d1", "d2", "d2"), _docs("d1", "d2", "d2", "d3", "d4", "d5"))
+    await _nearest_docs(once, table, 3)
+    assert _widenings(table) == before + 1
+    # five asked: three distinct of five, then four of ten, then five of twenty
+    twice = _Answering(
+        _docs("d1", "d1", "d1", "d2", "d3"),
+        _docs("d1", "d2", "d3", *["d4"] * 7),
+        _docs(*[f"d{n % 5}" for n in range(20)]),
+    )
+    rows = await _nearest_docs(twice, table, 5)
+    assert len(rows) == 5
+    assert [params[-1] for _sql, params in twice.calls] == [5, 10, 20]
+    assert _widenings(table) == before + 3
+
+
 async def test_a_read_with_no_repeat_is_one_statement_as_before() -> None:
-    """Flips if a read whose rows are each answered once is sent more than once."""
+    """Flips if a read whose rows are each answered once is sent more than once, or counted as asked again."""
+    table = _keyed("nearest_once_probe")
+    before = _widenings(table)
     conn = _Answering(_docs("d1", "d2", "d3"))
-    rows = await _nearest_docs(conn, _keyed("nearest_once_probe"), 3)
+    rows = await _nearest_docs(conn, table, 3)
     assert [row["doc_id"] for row in rows] == ["d1", "d2", "d3"]
     assert len(conn.calls) == 1
+    assert _widenings(table) == before
 
 
 async def test_a_short_page_is_the_store_holding_no_more() -> None:
@@ -639,10 +668,12 @@ async def test_the_widening_is_bounded_and_says_so_when_it_stops(caplog: pytest.
     ERROR naming the table."""
     rounds = [_docs(*[f"d{i % (n + 1)}" for i in range(10 * 2**n)]) for n in range(7)]
     conn = _Answering(*rounds)
+    before = _widenings("nearest_bounded_probe")
     with caplog.at_level(logging.ERROR, logger="threetears.core.keyed.point"):
         rows = await _nearest_docs(conn, _keyed("nearest_bounded_probe"), 10)
     assert len(conn.calls) == 7
     assert len(rows) == 7
+    assert _widenings("nearest_bounded_probe") == before + 6, "one count an ask again, none past the last"
     [record] = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert record.extra_data["table"] == "nearest_bounded_probe"  # type: ignore[attr-defined]
 
