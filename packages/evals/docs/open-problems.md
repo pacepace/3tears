@@ -160,12 +160,14 @@ differing by a ratio) it covers 88% to 93%.
 
 A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and
 nothing is called better or worse until each has finished, so reading them part-way decides nothing. Two choices still
-cost more than is counted:
+cost more than is counted, and the page says so for the first:
 
 - **Versions or aspects added one at a time, with no plan of looks.** Each joins the comparisons the campaign is decided
   on, but those called before it came were called among fewer. Nine added so, and the campaign read after each, call
-  something in 4.2% of campaigns whose versions behave alike at twenty cases run six times, and in 5.2% at sixty cases,
-  where 5% is stated. Under a plan, one nobody named before the first result is called nothing.
+  something in 4.2% of campaigns whose versions behave alike at twenty cases run six times, and in 5.6% [5.4, 5.8] at
+  sixty (39,500 campaigns). The page states the most it can be instead of 5%: 7.1% after nine added one at a time and
+  read once each, 9.0% after twenty, and more with every further one. Under a plan, one nobody named before the first
+  result is called nothing.
 - **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
   control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
   5% was stated.

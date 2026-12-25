@@ -39,6 +39,7 @@ from threetears.evals.analysis.report.build import build_code_only_report
 from threetears.evals.analysis.bundle.confounds import confound_catalog
 from threetears.evals.analysis.campaign_readings import AspectReading, campaign_readings
 from threetears.evals.analysis.bundle.schema import Confound
+from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.actions import ActionOutcome, MountedTool, eval_catalogue, standard_tools
 from threetears.evals.analysis.campaigns import add_runs_to_campaign, create_campaign, set_campaign_control
@@ -460,6 +461,16 @@ class TestThePage:
             if text.startswith("95% is the level each lead's interval") and "extraction d9" in text
         ]
         assert "extraction d9 (judged) and Pass rate had is 3, past the plan" in leads
+
+    def test_with_no_plan_no_lead_is_said_to_hold_over_the_looks_taken(self) -> None:
+        """With no plan a lead is read at 95% at every look, and pays for none of them."""
+        bundle = _bundle(_TEN, primary=[_dim(0)])
+        again = Looks(planned=None, taken=2, lower_bound=True, tests=["bounded", "sign_flip", "t"])
+        bundle = bundle.model_copy(update={"reading_scope": bundle.reading_scope.model_copy(update={"looks": again})})
+        report = build_code_only_report(bundle, assembled_at="2026-12-15T00:00:00Z")
+        notes = [block.text for block in report.blocks if isinstance(block, DisclosureBlock)]
+        assert any("the level the calls of better and worse are held to" in text for text in notes)
+        assert not [text for text in notes if "each lead's interval is read to hold" in text]
 
     def test_the_campaign_code_page_reads_a_lead_at_the_aspect_page_s_places(self) -> None:
         """A lead's change is among the figures the code page sets its places from, as the aspect page's is: the

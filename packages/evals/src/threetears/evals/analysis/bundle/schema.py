@@ -2889,6 +2889,24 @@ class VersionsCounted(EvalDocumentModel):
             "or stopped with trials no run of the version has run since. Nothing is claimed of a comparison that reads one."
         ),
     )
+    called_at_most: float | None = Field(
+        default=None,
+        gt=0,
+        le=1,
+        exclude_if=lambda share: share is None,
+        description=(
+            "The most of campaigns whose versions behave alike that call any difference at all, over every aspect, where "
+            "that is more than 5%: comparisons were added after the first results, with no plan of looks. None otherwise."
+        ),
+    )
+    untimed: bool = Field(
+        default=False,
+        exclude_if=lambda untimed: not untimed,
+        description=(
+            "Whether when some comparison was added is not recorded, on a campaign with no plan of looks, so that share "
+            "is not known."
+        ),
+    )
 
     def waits_on(self, first: str, second: str) -> tuple[bool, bool]:
         """Whether a run of each of two versions has trials to come."""

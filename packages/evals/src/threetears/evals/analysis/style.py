@@ -636,6 +636,13 @@ LATE_COMPARISON = (
 #: whoever set it could see which way each choice would read.
 AFTER_THE_RESULTS = "That does not cover choices made after the results."
 
+#: Why a stated error rate is over 5%: each comparison added counts against those read after it, not those read before.
+ADDED_WITH_NO_PLAN = (
+    "That is more than 5% because comparisons were added after the first results, with no plan of looks."
+)
+#: What a stated error rate closes with where when some comparison was added is not recorded, so nothing bounds it.
+ARRIVALS_UNTIMED = "which is not shown to hold: when each comparison was added is not recorded"
+
 
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
     """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many

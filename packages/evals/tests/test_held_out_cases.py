@@ -23,6 +23,8 @@ from packages.evals.tests.fixtures.writer_cases.export_held_out_cases import (
     reproducible_cases,
 )
 from packages.evals.tests.fixtures.writer_cases.export_writer_cases import CASES_DIR
+from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.harness.writer_cases import read_writer_cases
 from threetears.evals.ops.report_writer.writer_bank import writer_group_side
@@ -106,6 +108,25 @@ def test_every_held_out_group_lands_held_out_and_the_union_holds_enough() -> Non
     assert len(held_out) >= ACCEPTANCE_CASES
 
 
+def test_no_row_a_case_froze_gives_a_reason_its_own_figures_deny() -> None:
+    """A writer is measured on these rows, so what one says of why it reads as it does is what it holds."""
+    denied = []
+    for case in _union():
+        for aspect in ReportInput.model_validate(case.snapshot.report_input).aspects:
+            for row in aspect.readings:
+                why, figure, held = row.why or "", row.p_holm, row.interval
+                if (
+                    ("more than luck read on its own" in why and (figure is None or figure <= SIGNIFICANCE_ALPHA))
+                    or ("is a lead" in why and figure is not None)
+                    or ("reaches zero" in why and held is not None and not held[0] <= 0 <= held[1])
+                    or ("is shown to stay within" in why and not row.within_margin)
+                    or (" is shown: " in why and row.reading not in ("better", "worse"))
+                    or (" is shown: " not in why and why and row.reading in ("better", "worse"))
+                ):
+                    denied.append((case.name, aspect.id, row.arm, figure, held, why))
+    assert denied == []
+
+
 def _figures(case: WriterCaseFile) -> str:
     """The case as the house rule compares it, every float to twelve figures, without the snapshot's id and its
     report input's digest, which hash the input's floats in full."""
@@ -165,7 +186,7 @@ def test_the_second_production_minted_case_is_the_judge_shortlist() -> None:
         "discodon-judge-shortlist",
         "host",
         [],
-        "report-snapshot:d25ff96eab836bc57a4c2aa2ac5446e7",
+        "report-snapshot:a4fa8dd4bdd6875e3967940bfc1ef548",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 2
@@ -230,7 +251,7 @@ def test_the_seventh_production_minted_case_is_kairo_persona_r1() -> None:
         "kairo",
         "host",
         [],
-        "report-snapshot:0b4590cfa0c8cbe58fe6fee73c4f851a",
+        "report-snapshot:b6562b153a7d046c381d25ba42b07b4d",
     )
     assert case.minted is not None
     assert len(case.minted.unmatched) == 12

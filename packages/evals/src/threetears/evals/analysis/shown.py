@@ -29,7 +29,8 @@ end, and reading as each result arrives calls no more by luck than reading once.
 as if nobody had asked it.
 
 **A row that came late is out of it** (``late``): under a plan of looks the 1 in 20 was already spent, so it is called
-nothing, and moves no other row.
+nothing, and moves no other row. With no plan it joins, and the 1 in 20 is no longer the most the campaign could call by
+luck: the rows read before it came were read against fewer. A campaign states :func:`called_at_most` instead.
 
 **What never comes here.** "No worse than a margin", an equivalence, a floor and a guardrail are claims about the mean, each
 read by its own test beside the family (:mod:`~threetears.evals.analysis.luck` says why).
@@ -37,6 +38,7 @@ read by its own test beside the family (:mod:`~threetears.evals.analysis.luck` s
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from typing import Literal, NamedTuple
 
@@ -51,6 +53,7 @@ __all__ = [
     "by_its_own_test",
     "by_sign_flip",
     "call_rows",
+    "called_at_most",
     "flip_interval",
     "step_edge",
     "tuned_edge",
@@ -174,6 +177,26 @@ def call_rows(rows: Sequence[Row]) -> list[Call]:
 def _figures(rows: Sequence[Row]) -> list[float]:
     """Each row's luck over what its read may spend, corrected by Holm over all of them."""
     return holm_adjust([min(1.0, row.luck / row.share) if row.share else 1.0 for row in rows])
+
+
+def called_at_most(over_arrivals: float, reads: Sequence[tuple[int | None, int | None]]) -> float:
+    """The most of campaigns whose versions behave alike that call any row at all, as a page states it: the level, or, where
+    rows joined after the first read with no plan, what that comes to, rounded up to a tenth of a percent and never under
+    the level.
+
+    A row is read against at least as many rows as the campaign held once it came, at every read. So the chance it is ever
+    called is at most the level times what its reads may spend, over that many rows, and the chance any is, at most the
+    sum of those: it holds whatever the rows' tests, however they depend on each other and however they came.
+
+    :param over_arrivals: The sum, over arrivals, of the rows that came over those held once they had
+        (:meth:`~threetears.evals.analysis.bundle.counted.Counting.over_arrivals`).
+    :param reads: Each aspect's looks planned and taken, as :func:`~threetears.evals.analysis.significance.read_share`
+        takes them. With no plan, ``j`` reads may have spent ``j/(j+1)`` of the level between them; under one, all of it.
+    :return: The share of campaigns, 0 to 1.
+    """
+    spent = max((1.0 if planned else (taken or 1) / ((taken or 1) + 1) for planned, taken in reads), default=1.0)
+    tenths = math.ceil(1000 * SIGNIFICANCE_ALPHA * spent * over_arrivals - 1e-9)
+    return min(1.0, max(SIGNIFICANCE_ALPHA, tenths / 1000))
 
 
 def step_edge(share: float, rows: Sequence[Row]) -> float:

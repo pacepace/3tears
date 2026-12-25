@@ -15,9 +15,12 @@ from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
-from threetears.evals.analysis.bundle.assemble import assemble_aspects
+from threetears.evals.analysis import build_code_only_report
+from threetears.evals.analysis.bundle.assemble import assemble_aspects, assemble_context_bundle
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, FamilyComparison
 from threetears.evals.analysis.campaign_readings import AspectReading, CampaignReadings, campaign_readings
+from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.kernel.campaign import EvalCampaign, PlannedArm
 from threetears.evals.kernel.declaration import (
     Aspect,
@@ -26,7 +29,8 @@ from threetears.evals.kernel.declaration import (
     MembershipChange,
 )
 from threetears.evals.kernel.identity import IDENTITY_VERSION
-from threetears.evals.schema import EvalResult
+from threetears.evals.kernel.metrics import MeritAxis
+from threetears.evals.schema import EvalResult, RubricScore
 from threetears.evals.schema.models import EvalRun, EvalRunStatus, GoalStateOutcome, RoleUsage, RunLifetime
 from threetears.evals.schema.values import SweepableValue
 
@@ -41,7 +45,7 @@ from packages.evals.tests.factories import (
 from packages.evals.tests.fixtures.toyhost.corpus import ToyhostStorage
 from packages.evals.tests.fixtures.toyhost.profile import toyhost_profile
 
-__all__ = ["BEFORE", "CHECK", "CONTROL", "Launch", "Moment", "campaign_at", "minutes", "raised"]
+__all__ = ["BEFORE", "CHECK", "CONTROL", "GUARDED", "Launch", "Moment", "campaign_at", "minutes", "raised"]
 
 #: When the first run is launched.
 START = datetime(2026, 10, 1, tzinfo=UTC)
@@ -51,6 +55,9 @@ BEFORE = -60.0
 
 #: The control, by its label and its run's model.
 CONTROL = "production"
+
+#: The guardrail a judge reads where a launch says how safe its attempts are (``Launch.safe``).
+GUARDED = "boundary.correct"
 
 #: The check a trial passes or fails, and one every trial passes where a campaign grades two.
 CHECK = "reply.total == case.total"
@@ -86,6 +93,8 @@ class Launch:
     :ivar lost: The cases whose attempts the setup lost.
     :ivar group: The launch it shares with other runs.
     :ivar starts: Its first case, by number.
+    :ivar safe: Whether each case's attempts keep inside the boundary (:data:`GUARDED`), a judge says; empty where none
+        reads it.
     """
 
     arm: str
@@ -102,6 +111,7 @@ class Launch:
     lost: Collection[int] = ()
     group: str | None = None
     starts: int = 0
+    safe: Sequence[int] = ()
 
     @property
     def run_id(self) -> str:
@@ -137,6 +147,15 @@ class Moment:
             and (one.name == name if name is not None else one.reading == "trial" or one.whole_pass)
         )
 
+    def page(self) -> str:
+        """The campaign's page, as a reader is served it."""
+        labels = self.readings.arm_labels()
+        reports = {
+            label: build_code_only_report(bundle, assembled_at=minutes(1000), arm_labels=labels)
+            for label, bundle in self.bundles.items()
+        }
+        return campaign_report_markdown(build_campaign_report(self.campaign, self.readings, reports))
+
     @property
     def called(self) -> set[tuple[str, str]]:
         """Every row called better or worse, by aspect and version."""
@@ -171,6 +190,7 @@ def _run(launch: Launch) -> EvalRun:
         launch_group_id=launch.group,
         archived=launch.archived,
         lifetimes=lifetimes,
+        **({"rubric_scales": {GUARDED: "pass_fail"}} if launch.safe else {}),
     )
 
 
@@ -178,7 +198,7 @@ def _case(index: int) -> str:
     return f"tc-{index:03d}"
 
 
-def _results(run: EvalRun, launch: Launch, *, two_checks: bool) -> list[EvalResult]:
+def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool) -> list[EvalResult]:
     results = []
     for index, passing in enumerate(launch.passes):
         if (landed := launch.lands(index)) is None:
@@ -198,12 +218,16 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool) -> list[EvalResu
                         *([GoalStateOutcome(expression=ALWAYS, passed=True)] if two_checks else []),
                     ],
                     cost_usd=0.002,
+                    host_measures={"cost_per_document_usd": 0.004} if billed else {},
                     usage=[
                         RoleUsage(
                             role="candidate", model=launch.arm, cost_usd=0.002, call_count=1, served_model=launch.arm
                         )
                     ],
-                    rubric_scores=[],
+                    rubric_scores=[
+                        RubricScore(dim=GUARDED, scale="pass_fail", axis="boundary", score=score, judge_temperature=0.0)
+                        for score in launch.safe[index : index + 1]
+                    ],
                     **({"infra_error": "the service was unreachable"} if index in launch.lost else {}),
                 )
             )
@@ -231,7 +255,7 @@ def _membership(launches: Sequence[Launch]) -> list[MembershipChange]:
 def campaign_at(
     launches: Sequence[Launch],
     *,
-    arms: Mapping[str, float] = {CONTROL: BEFORE, "v2": BEFORE},
+    arms: Mapping[str, float | None] = {CONTROL: BEFORE, "v2": BEFORE},
     ahead: Mapping[str, float] = {},
     aspects: Mapping[str, float] = {"billing": BEFORE},
     planned: int | None = None,
@@ -240,11 +264,14 @@ def campaign_at(
     primary: Sequence[str] = (),
     choice: bool = False,
     two_checks: bool = False,
+    asks: Sequence[MeritAxis] = (),
+    billed: bool = False,
+    apart: bool = False,
 ) -> Moment:
     """The campaign as it stands with these runs launched.
 
     :param launches: Its runs, those since archived or taken out among them.
-    :param arms: Each version a person named, and when; the first is the control unless ``choice``. One a run carries and
+    :param arms: Each version a person named, and when, None where that was not recorded; the first is the control unless ``choice``. One a run carries and
         nobody named is read as a version of its own, as a host reads it.
     :param ahead: Each version declared before any run of it, and when.
     :param aspects: Each aspect, and when it was declared.
@@ -255,6 +282,9 @@ def campaign_at(
     :param choice: Whether it names no control, and asks which version is ahead.
     :param two_checks: Whether every trial is graded on a second check too, which it passes: the pass rate is then no one
         check's, so the two are readings apart.
+    :param asks: The axes each aspect's question names; none by default, so its pass rate alone decides it.
+    :param billed: Whether each trial carries what its document cost too, a second reading on cost.
+    :param apart: Whether each aspect is assembled on its own, as a host that asks for one aspect at a time reads it.
     """
     profile = toyhost_profile()
     named = [
@@ -263,7 +293,7 @@ def campaign_at(
             role="control" if index == 0 and not choice else "candidate",
             variant_key=fixture_variant_key(label),
             identity_version=IDENTITY_VERSION,
-            named_at=minutes(at),
+            named_at=None if at is None else minutes(at),
         )
         for index, (label, at) in enumerate(arms.items())
     ]
@@ -288,7 +318,7 @@ def campaign_at(
             id="campaign-moment",
             label=label,
             run_ids=[launch.run_id for launch in here if launch.left is None],
-            design=minimal_aspect_design(merit_axes=[], planned_looks=planned, primary_readings=list(primary)),
+            design=minimal_aspect_design(merit_axes=list(asks), planned_looks=planned, primary_readings=list(primary)),
             question=QUESTION,
             asked_at=minutes(declared),
             control=None if choice else named[0],
@@ -317,12 +347,15 @@ def campaign_at(
     assert base is not None, "a campaign has an aspect"
     campaign = base.model_copy(update={"aspects": held})
     runs = [_run(launch) for launch in launches]
-    results = {run.id: _results(run, launch, two_checks=two_checks) for run, launch in zip(runs, launches, strict=True)}
-    bundles = dict(
-        zip(
-            aspects,
-            assemble_aspects(campaign, storage=ToyhostStorage(runs, results), profile=profile),
-            strict=True,
-        )
+    results = {
+        run.id: _results(run, launch, two_checks=two_checks, billed=billed)
+        for run, launch in zip(runs, launches, strict=True)
+    }
+    storage = ToyhostStorage(runs, results)
+    assembled = (
+        [assemble_context_bundle(campaign, aspect=label, storage=storage, profile=profile) for label in aspects]
+        if apart
+        else assemble_aspects(campaign, storage=storage, profile=profile)
     )
+    bundles = dict(zip(aspects, assembled, strict=True))
     return Moment(campaign, bundles, campaign_readings(campaign, bundles, arms=read))

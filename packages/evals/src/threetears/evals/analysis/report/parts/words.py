@@ -37,6 +37,7 @@ __all__ = [
     "ONE_LOOK_PAST_CLAUSE",
     "UNPLANNED_LEVEL_TEMPLATE",
     "UNPLANNED_UNCOUNTED_CLAUSE",
+    "UNTIMED_CLAUSE",
     "AT_EACH_LOOK",
     "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
@@ -419,6 +420,9 @@ UNPLANNED_LEVEL_TEMPLATE = "{level} is the level {held} over every look taken{cl
 UNPLANNED_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more may have been taken than were paid for, and it is not shown"
 )
+#: When some comparison was added is not recorded (``VersionsCounted.untimed``), so what those before it were read against
+#: is not known.
+UNTIMED_CLAUSE = "; when each comparison behind {readings} was added is not recorded, so it is not shown"
 #: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
 #: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
 AT_EACH_LOOK = " at each look"

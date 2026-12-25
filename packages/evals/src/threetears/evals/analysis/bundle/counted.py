@@ -17,6 +17,12 @@ no other call. With no plan it joins: each look already leaves the rest for late
   then and was put in afterwards came when it was put in, with its results there to see.
 - **An aspect** came in time where it was asked or declared, or a run of it launched, before then.
 
+**How often a campaign added to with no plan calls anything by luck.** A comparison that joins later was not there to
+count against the ones read before it. A comparison that came when the campaign then held ``n`` is read at one part in
+``n`` at least, at every look, so the chance of any wrong call is at most the 1 in 20, times what its looks may have spent
+of it, times the sum over arrivals of the comparisons that came over those held once they had
+(:meth:`Counting.over_arrivals`). Everything there at the first read adds one; each later arrival adds its own part.
+
 **What this cannot see.** A deleted run's version is not recorded, so a version nobody named whose every run was deleted no
 longer counts. The aspect's looks are then a lower bound (:class:`~threetears.evals.analysis.bundle.schema.Looks`), and no
 page states the 1 in 20 over one.
@@ -25,7 +31,7 @@ page states the 1 in 20 over one.
 from __future__ import annotations
 
 from collections import Counter, defaultdict
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from typing import NamedTuple
 
@@ -68,6 +74,7 @@ class VersionRun(NamedTuple):
     :ivar archived: Whether it was archived since.
     :ivar unfinished: Whether it has trials to come, or had when it went: running, or stopped and never taken up again.
         One the aspect still reads has none where other runs of its version ran what it left.
+    :ivar undated: Whether it may hold results, though when they were scored is not known.
     """
 
     id: str
@@ -81,6 +88,7 @@ class VersionRun(NamedTuple):
     held: bool
     archived: bool
     unfinished: bool
+    undated: bool = False
 
     @property
     def read(self) -> bool:
@@ -154,6 +162,7 @@ def version_runs(
                 unfinished=run.status != "completed"
                 and run.id not in paused
                 and not (run.id in reads and _run_elsewhere(run, ran[versions[run.id]])),
+                undated=run.archived and measured and not scored and run.status != "pending",
             )
         )
     return found
@@ -187,14 +196,37 @@ class Counting(NamedTuple):
     :ivar versions: Every one named or ever launched: its variant key, or for one declared ahead that no run has joined, its
         label.
     :ivar late: By aspect, the versions called nothing there.
+    :ivar came: By aspect, when each version's comparisons came: the later of when the version did and when the aspect did, and
+        no earlier than the campaign's first comparison could be read; None where that is not recorded. Empty where none
+        could be read.
     """
 
     versions: tuple[str, ...]
     late: Mapping[str, frozenset[str]]
+    came: Mapping[str, Mapping[str, datetime | None]] = {}
 
     def on(self, aspect: str) -> tuple[str, ...]:
         """The versions that count on an aspect."""
         return tuple(version for version in self.versions if version not in self.late[aspect])
+
+    def over_arrivals(self, rows: Mapping[str, Callable[[int], int]]) -> float | None:
+        """The sum, over arrivals, of the comparisons that came over those the campaign held once they had (the module's
+        bound); 1 where all were there at the first read.
+
+        :param rows: By aspect, how many comparisons decide it over a number of versions.
+        :return: It; None where when one came is not recorded.
+        """
+        if not self.came:
+            return 1.0
+        came = {aspect: [self.came[aspect][version] for version in self.on(aspect)] for aspect in rows}
+        if any(None in each and rows[aspect](len(each)) for aspect, each in came.items()):
+            return None
+        held, over = 0, 0.0
+        for at in sorted({at for each in came.values() for at in each if at is not None}):
+            now = sum(rows[aspect](sum(1 for one in each if one and one <= at)) for aspect, each in came.items())
+            over += (now - held) / now if now else 0.0
+            held = now
+        return max(1.0, over)
 
 
 def count_versions(campaign: EvalCampaign, aspects: Sequence[AspectVersions]) -> Counting:
@@ -232,22 +264,20 @@ def count_versions(campaign: EvalCampaign, aspects: Sequence[AspectVersions]) ->
         if run.launched is not None:
             began[run.launch] = min(run.launched, began.get(run.launch, run.launched))
 
-    def in_time(run: VersionRun) -> bool:
-        if run.joined is not None and run.joined > first and run.ended is not None and run.ended <= first:
-            return False
-        return run.launch in began and began[run.launch] <= first
+    def came(run: VersionRun) -> datetime | None:
+        """When a run came: with its launch, or, where it had already ended by the first read or was launched since, when it
+        was put in."""
+        at = began.get(run.launch)
+        put_in = run.joined is not None and run.ended is not None and run.ended <= run.joined
+        return run.joined if put_in and (at is None or at > first or (run.ended or at) <= first) else at
 
-    launched = {run.version for run in runs if in_time(run)}
-    late = frozenset(
-        version
+    versions_came = {
+        version: _earliest([named.get(version), *(came(run) for run in runs if run.version == version)])
         for version in versions
-        if version not in launched and ((at := named.get(version)) is None or at > first)
-    )
-    timely = {
-        aspect.label
-        for aspect in aspects
-        if (aspect.asked is not None and aspect.asked <= first) or any(in_time(run) for run in aspect.runs)
     }
+    aspects_came = {aspect.label: _earliest([aspect.asked, *map(came, aspect.runs)]) for aspect in aspects}
+    late = frozenset(version for version, at in versions_came.items() if at is None or at > first)
+    timely = {label for label, at in aspects_came.items() if at is not None and at <= first}
     under_a_plan = any(
         aspect.label in timely and aspect.planned is not None and aspect.planned <= first for aspect in aspects
     )
@@ -261,7 +291,19 @@ def count_versions(campaign: EvalCampaign, aspects: Sequence[AspectVersions]) ->
             else frozenset(versions)
             for aspect in aspects
         },
+        {
+            label: {
+                version: None if at is None or asked is None else max(first, at, asked)
+                for version, at in versions_came.items()
+            }
+            for label, asked in aspects_came.items()
+        },
     )
+
+
+def _earliest(stamps: Iterable[datetime | None]) -> datetime | None:
+    """The first of the times that are recorded; None where none is."""
+    return min((at for at in stamps if at is not None), default=None)
 
 
 def _first_read(runs: Sequence[VersionRun], controls: Collection[str]) -> datetime | None:

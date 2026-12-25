@@ -147,6 +147,7 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import (
+    ADDED_WITH_NO_PLAN,
     AFTER_THE_RESULTS,
     LATE_COMPARISON,
     UNDECIDED_TERM,
@@ -1255,7 +1256,8 @@ def _level_lines(
     sentence each, every one a whole template. Where the looks taken are not shown to hold that rate on some aspect
     (``unkept``, :func:`_unkept`), no rate is stated: the level is, with its condition (:func:`_plan_lines`). Where the
     question, a control or what a pass is made of was set after some aspect's results, the rate says it does not cover
-    that."""
+    that; where comparisons joined after the first read with no plan of looks, it is the higher rate that comes to, and why
+    (``VersionsCounted.called_at_most``)."""
     size, nominal = readings.family_size, _level_text(forms, INTERVAL_LEVEL)
     lines: list[str] = []
     if levels:
@@ -1292,10 +1294,15 @@ def _level_lines(
         )
         lines += _plan_lines(level, unkept, names)
     elif size:
-        after = any(chosen_after_results(report.bundle.reading_scope.late_criteria) for report in reports.values())
+        bundles = [report.bundle for report in reports.values()]
+        after = any(chosen_after_results(bundle.reading_scope.late_criteria) for bundle in bundles)
+        more = next(
+            (held.called_at_most for one in bundles if (held := one.versions_counted) and held.called_at_most), None
+        )
         lines.append(
             "If the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at "
-            f"most {_level_text(forms, readings.alpha)}.{f' {AFTER_THE_RESULTS}' if after else ''}"
+            f"most {_level_text(forms, more or readings.alpha)}.{f' {ADDED_WITH_NO_PLAN}' if more else ''}"
+            f"{f' {AFTER_THE_RESULTS}' if after else ''}"
         )
     return lines
 
@@ -1335,7 +1342,12 @@ def _unkept(readings: CampaignReadings, reports: Mapping[str, Report]) -> list[_
             if one.held_back != "late" and one.basis is not None and one.basis != "identical"
         ]
         # Pairs of arms with no control are in no family; each is a pass rate's.
-        plan = plan_unshown(bundle.reading_scope.looks, {test for _, test in called} or {"sign_flip"})
+        versions = bundle.versions_counted
+        plan = plan_unshown(
+            bundle.reading_scope.looks,
+            {test for _, test in called} or {"sign_flip"},
+            untimed=versions is not None and versions.untimed,
+        )
         if plan is None:
             continue
         behind = dict.fromkeys(name for name, test in called if plan.why != "sized" or test in plan.tests)

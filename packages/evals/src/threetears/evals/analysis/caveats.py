@@ -1106,15 +1106,16 @@ class UnkeptPlan(NamedTuple):
 
     :ivar planned: The looks the plan in force allows; None with none.
     :ivar taken: The looks taken; None where they were not recorded.
-    :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), or within the plan, or with
-        none, a test :func:`~threetears.evals.analysis.significance.plan_kept` does not show (``sized``).
+    :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), when some comparison was added
+        not recorded (``untimed``), or within the plan, or with none, a test
+        :func:`~threetears.evals.analysis.significance.plan_kept` does not show (``sized``).
     :ivar tests: The tests it is not shown on: for ``sized`` those ``plan_kept`` does not show, else every test given.
     :ivar at_least: Whether ``taken`` is a lower count, so a page says at least that many.
     """
 
     planned: int | None
     taken: int | None
-    why: Literal["past", "uncounted", "sized"]
+    why: Literal["past", "uncounted", "untimed", "sized"]
     tests: tuple[SeparationTest, ...]
     at_least: bool = False
 

@@ -50,6 +50,7 @@ from threetears.evals.analysis import AnalysisContextBundle
 from threetears.evals.analysis.bundle.schema import evidence_digest
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.analysis.campaign_readings import AspectReading, reading_reason
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.report_input import ReportInput, report_input_document_digest
 from threetears.evals.kernel.report_snapshot import report_snapshot_id
 
@@ -101,9 +102,25 @@ def _row(row: Document, contrast: Mapping[str, Any], confidence: float | None, *
     return moved
 
 
+def _worded(aspect: Document, contrast: Mapping[str, Any]) -> AnalysisContextBundle:
+    """The aspect's evidence as the row's reason is read from it. The old shape called a check that is the whole pass
+    without marking it so, and its corrected p came from another test than its interval, so one at 5% or less could sit
+    beside an interval that reaches zero: read as marked, and as luck, the reason is what the row's own interval says."""
+    uncalled = contrast["verdict"] not in _CALLED and contrast.get("p_adjusted") is not None
+    luck = 1.0 if uncalled and contrast["p_adjusted"] <= SIGNIFICANCE_ALPHA else contrast.get("p_raw")
+    said = {**contrast, "whole_pass": contrast["reading"] != "trial", "p_raw": luck}
+    families = [
+        {**family, "comparisons": [said if one is contrast else one for one in family["comparisons"]]}
+        for family in aspect["multiple_comparisons"]["families"]
+    ]
+    return AnalysisContextBundle.from_dict(
+        {**aspect, "multiple_comparisons": {**aspect["multiple_comparisons"], "families": families}}
+    )
+
+
 def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Sequence[Document]) -> Document:
     """A campaign's readings at shape 5, each row read off its aspect's contrast on the pass, with why it reads so."""
-    evidence = {aspect["aspect"]: AnalysisContextBundle.from_dict(aspect) for aspect in aspects}
+    evidence = {aspect["aspect"]: aspect for aspect in aspects}
     control = next((arm["label"] for arm in arms if arm["role"] == "control"), "")
     families = {aspect["aspect"]: aspect["multiple_comparisons"]["families"] for aspect in aspects}
     rows = []
@@ -119,7 +136,9 @@ def _campaign_readings(readings: Document, aspects: Sequence[Document], arms: Se
             raise SystemExit(f"row {row['arm']!r} on {row['aspect']!r} has {len(found)} contrasts; freeze it again")
         ((family, one),) = found
         called = _row(row, one, family.get("interval_level"), with_p=True)
-        said = reading_reason(AspectReading.model_validate(called), evidence[row["aspect"]], control_label=control)
+        said = reading_reason(
+            AspectReading.model_validate(called), _worded(evidence[row["aspect"]], one), control_label=control
+        )
         rows.append({**called, "reason": said.stored()})
     moved = {key: value for key, value in readings.items() if key not in ("look_alpha", "planned_looks")}
     moved["readings"] = rows

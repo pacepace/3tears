@@ -82,7 +82,7 @@ from threetears.evals.kernel.scoring import (
     result_composite,
     unread_readings,
 )
-from threetears.evals.analysis.style import unfinished_said, unknown_passes_said
+from threetears.evals.analysis.style import LATE_COMPARISON, unfinished_said, unknown_passes_said
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.analysis.depth import (
     CommonDepth,
@@ -2087,6 +2087,39 @@ def _decide_boundary_pillar(
     return dimensions, f"checked: every contestant held against the control {control_variant_key} on {named}"
 
 
+def hold_no_late(subjects: Iterable[SubjectFrontier], late: Collection[str]) -> None:
+    """Hold no boundary dimension of a contestant that came after the campaign's first comparison could be read, under a
+    plan of looks (:mod:`~threetears.evals.analysis.bundle.counted`), in place. One it breached still disqualifies it, and
+    one that was the pick, which every dimension must be held for, is not: the pillar's sentence says why.
+
+    :param subjects: The frontier's subjects, as :func:`compute_frontier` read them.
+    :param late: The variant keys that came late.
+    """
+    undecided = {"decision": "undecided", "undecided_reason": LATE_COMPARISON}
+    for subject in subjects:
+        for point in subject.points:
+            if point.variant_key in late:
+                point.boundary_checks = [
+                    check.model_copy(update=undecided) if check.decision == "held" else check
+                    for check in point.boundary_checks
+                ]
+        subject.n_boundary_undecided = _boundary_undecided(subject.points)
+        if subject.boundary_dimensions and subject.verdict is not None and subject.verdict.variant_key in late:
+            subject.verdict = None
+            subject.boundary_pillar = (
+                f"{subject.boundary_pillar}; the cheapest to clear the bar is not picked: {LATE_COMPARISON}"
+            )
+
+
+def _boundary_undecided(points: Iterable[FrontierPoint]) -> int:
+    """How many points are neither shown to hold every boundary dimension nor shown to breach one."""
+    return sum(
+        1
+        for point in points
+        if not point.disqualified_by and any(check.decision == "undecided" for check in point.boundary_checks)
+    )
+
+
 def compute_frontier(
     runs: list[EvalRun],
     results: Sequence[ResultView],
@@ -2452,11 +2485,7 @@ def compute_frontier(
                 n_undecided_bar=n_undecided_bar,
                 boundary_dimensions=boundary_dimensions,
                 n_disqualified=sum(1 for p in points if p.disqualified_by),
-                n_boundary_undecided=sum(
-                    1
-                    for p in points
-                    if not p.disqualified_by and any(check.decision == "undecided" for check in p.boundary_checks)
-                ),
+                n_boundary_undecided=_boundary_undecided(points),
                 boundary_pillar=boundary_pillar,
             )
         )
@@ -2530,6 +2559,7 @@ __all__ = [
     "pass_hat_k_cell_lines",
     "FrontierResult",
     "FrontierVerdict",
+    "hold_no_late",
     "normalize_bar",
     "SubjectFrontier",
 ]

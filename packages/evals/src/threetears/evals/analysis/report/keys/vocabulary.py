@@ -22,6 +22,7 @@ from threetears.evals.analysis.report.parts.words import (
     ONE_LOOK_PAST_CLAUSE,
     UNPLANNED_LEVEL_TEMPLATE,
     UNPLANNED_UNCOUNTED_CLAUSE,
+    UNTIMED_CLAUSE,
     PLAN_LEVEL_TEMPLATE,
     PLAN_PAST_CLAUSE,
     PLAN_SIZED_CLAUSE,
@@ -298,7 +299,9 @@ def joint_guarantee(alpha: float | None, size: int, *, corrected: bool = True) -
     return (1.0 - float(alpha), size)
 
 
-def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = None) -> UnkeptPlan | None:
+def plan_unshown(
+    looks: Looks | None, tests: Iterable[SeparationTest] | None = None, *, untimed: bool = False
+) -> UnkeptPlan | None:
     """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
     (:func:`~threetears.evals.analysis.caveats.unkept_plan`); None where it is, as for every comparison read once.
 
@@ -308,11 +311,14 @@ def plan_unshown(looks: Looks | None, tests: Iterable[SeparationTest] | None = N
 
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
+    :param untimed: Whether when some comparison was added is not recorded, on a campaign with no plan of looks
+        (``VersionsCounted.untimed``).
     :return: Why the level is not shown, or None.
     """
-    if looks is None or (looks.taken is None and (looks.planned or 1) < 2):
-        return None
-    return unkept_plan(looks, tests)
+    counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
+    if looks is not None and counted and (unkept := unkept_plan(looks, tests)) is not None:
+        return unkept
+    return UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(tests or ())) if untimed else None
 
 
 def margin_unshown(looks: Looks | None) -> bool:
@@ -347,6 +353,7 @@ def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, h
     clause = {
         "sized": PLAN_SIZED_CLAUSE,
         "past": PLAN_PAST_CLAUSE if several else ONE_LOOK_PAST_CLAUSE,
+        "untimed": UNTIMED_CLAUSE,
         "uncounted": UNPLANNED_UNCOUNTED_CLAUSE if unkept.planned is None else PLAN_UNCOUNTED_CLAUSE,
     }[unkept.why]
     if unkept.planned is None:

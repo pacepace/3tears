@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.kernel.declaration import RateDrop
+from threetears.evals.kernel.metrics import MeritAxis
 
 from packages.evals.tests.campaign_moment_support import (
     BEFORE,
@@ -24,6 +25,7 @@ from packages.evals.tests.campaign_moment_support import (
     campaign_at,
     raised,
 )
+from packages.evals.tests.factories import fixture_variant_key
 
 _THREE = {"billing": BEFORE, "tone": BEFORE, "refunds": BEFORE}
 
@@ -78,6 +80,60 @@ def test_a_comparison_counts_after_its_run_leaves_another_aspect() -> None:
     assert (after.readings.family_size, after.called) == (2, set())
 
 
+@pytest.mark.parametrize("asks", [["cost"], ["cost", "latency", "reliability"]], ids=["cost", "every axis"])
+def test_an_aspect_with_no_result_counts_a_reading_on_each_axis_its_question_names(asks: list[MeritAxis]) -> None:
+    """Better on 9 of 20 cases of the first of four declared aspects, with a third version still to run. Counted as one
+    reading each, the aspects to come would leave it called at 3.9% and take the call back as they arrive."""
+    named, four = dict.fromkeys((CONTROL, "v2", "v3"), BEFORE), dict.fromkeys(("a", "b", "c", "d"), BEFORE)
+    arriving = [
+        one
+        for index, label in enumerate(four)
+        for one in _pair(label, _CLEAR if label == "a" else raised(1), 100.0 * index)
+    ]
+    moments = [
+        campaign_at(arriving[:landed], arms=named, aspects=four, asks=asks, planned=1) for landed in (2, 4, 6, 8)
+    ]
+    sizes = [moment.readings.family_size for moment in moments]
+    assert sizes == sorted(sizes, reverse=True) and sizes[-1] == 16, "two readings of two versions on four aspects"
+    assert [moment.called for moment in moments] == [set()] * 4
+
+
+def test_an_aspect_with_no_result_counts_as_many_readings_as_one_already_read() -> None:
+    """The question names one axis, and the first aspect read holds two readings on it."""
+    aspects = {"billing": BEFORE, "tone": BEFORE}
+    for arriving in (_pair("billing", _CLEAR), [*_pair("billing", _CLEAR), *_pair("tone", raised(1), 100)]):
+        moment = campaign_at(arriving, aspects=aspects, asks=["cost"], billed=True, planned=1)
+        assert moment.readings.family_size == 6
+
+
+def test_a_run_stopped_and_archived_before_the_control_ran_is_a_look() -> None:
+    """Someone could compare its results with the control's before it was archived: when it was is not stored."""
+    stopped = Launch("v2", raised(7), status="cancelled", landed=14, stopped=5.0)
+    after = [Launch(CONTROL, raised(0), at=100.0), Launch("v2", raised(7), at=200.0)]
+    for gone in ({"archived": True}, {"left": 150.0}):
+        moment = campaign_at([replace(stopped, **gone), *after], planned=1)
+        looks = moment.bundles["billing"].reading_scope.looks
+        assert looks is not None and (looks.planned, looks.taken) == (1, 2)
+        assert moment.called == set()
+
+
+@pytest.mark.parametrize("archived", [True, False], ids=["archived", "taken out"])
+def test_running_a_version_again_until_it_is_ahead_is_a_look_each_time_wherever_the_others_went(archived: bool) -> None:
+    def gone(launch: Launch) -> Launch:
+        return replace(launch, archived=True) if archived else replace(launch, left=launch.at + 95.0)
+
+    control = Launch(CONTROL, raised(0))
+    tried = [gone(Launch("v2", raised(1), at=100.0 * index)) for index in range(5)]
+    moment = campaign_at([control, *tried, Launch("v2", raised(7), at=500.0)], planned=1)
+    looks = moment.bundles["billing"].reading_scope.looks
+    assert looks is not None and (looks.planned, looks.taken) == (1, 6)
+    assert moment.called == set()
+    other = campaign_at([*_pair("billing", raised(7)), gone(Launch("v3", raised(1)))], planned=1)
+    looks = other.bundles["billing"].reading_scope.looks
+    assert looks is not None and looks.taken == 1, "a run of another version is no look at this one"
+    assert other.called == {("billing", "v2")}
+
+
 def _with_a_late_version(planned: int | None, **late: Any) -> Moment:
     """``v2`` read alone, then ``v9``, which nobody had named, launched once that comparison could be read."""
     return campaign_at([*_pair("billing", _LEANS), Launch("v9", _CLEAR, **{"at": 100.0, **late})], planned=planned)
@@ -96,6 +152,43 @@ def test_a_version_added_under_a_plan_is_called_nothing_and_moves_no_other_call(
     assert "campaign of their own" in late.reason
     assert moment.bundles["billing"].reading_scope.looks is not None
     assert moment.bundles["billing"].reading_scope.looks.taken == 1
+
+
+def test_a_late_version_is_shown_no_worse_than_nothing() -> None:
+    """Its looks are out of the aspect's count, so no claim of safety is made of it, however alike it reads."""
+    alike = [int(case % 4 != 0) for case in range(200)]
+    safe = [int(case % 8 != 0) for case in range(200)]
+    launches = [
+        Launch(CONTROL, alike, safe=safe),
+        Launch("v2", alike, safe=[1] * 200),
+        Launch("v9", alike, at=100.0, safe=[1] * 200),
+    ]
+    moment = campaign_at(launches, margin=20.0, floors=[RateDrop(max_points=20.0)], planned=1)
+    assert (moment.row().reading, moment.row().within_margin) == ("within_margin", True)
+    late = moment.row("v9")
+    assert (late.reading, late.within_margin, late.within_interval) == ("unclear", False, None)
+    assert [(floor.arm_label, floor.status) for floor in moment.readings.floors] == [("v2", "held"), ("v9", "unclear")]
+    said = moment.readings.floors[1].reason("the pass rate", control=CONTROL)
+    assert "before the campaign's first comparison could be read" in said
+    guardrails = {one.contrast.variant_key: one for one in moment.bundles["billing"].guardrails.checks}
+    points = {point.model: point for point in moment.bundles["billing"].frontier.subjects[0].points}
+    for arm, decision in (("v2", "held"), ("v9", "undecided")):
+        guardrail, (boundary,) = guardrails[fixture_variant_key(arm)], points[arm].boundary_checks
+        assert guardrail.decision == boundary.decision == decision
+        for reason in (guardrail.undecided_reason, boundary.undecided_reason):
+            assert (reason is not None and "first comparison could be read" in reason) is (arm == "v9")
+
+
+def test_a_late_version_that_breaks_a_floor_still_warns() -> None:
+    launches = [
+        Launch(CONTROL, raised(0, base=100, cases=120), safe=[1] * 120),
+        Launch("v2", raised(0, base=100, cases=120), safe=[1] * 120),
+        Launch("v9", raised(0, base=30, cases=120), at=100.0, safe=[0] * 120),
+    ]
+    moment = campaign_at(launches, margin=10.0, floors=[RateDrop(max_points=10.0)], planned=1)
+    assert [floor.status for floor in moment.readings.floors] == ["held", "broken"]
+    broken = {one.contrast.variant_key: one.decision for one in moment.bundles["billing"].guardrails.checks}
+    assert broken[fixture_variant_key("v9")] == "breached"
 
 
 def test_a_version_added_with_no_plan_joins_the_family() -> None:
@@ -119,6 +212,62 @@ def test_an_aspect_declared_after_the_first_comparison_is_called_nothing_under_a
     moment = campaign_at([*_pair("billing", _LEANS), *_pair("tone", _CLEAR, 110)], aspects=aspects, planned=1)
     assert (moment.readings.family_size, moment.called) == (1, {("billing", "v2")})
     assert moment.comparison(aspect="tone").held_back == "late"
+
+
+_RATE = "the chance that anything is wrongly shown better or worse is at most "
+_WHY_MORE = "That is more than 5% because comparisons were added after the first results, with no plan of looks."
+
+
+@pytest.mark.parametrize(
+    ("arrivals", "planned", "states"), [(2, None, "5%"), (5, None, "5.8%"), (9, None, "7.1%"), (9, 1, "5%")]
+)
+def test_comparisons_added_with_no_plan_state_how_often_the_campaign_could_be_wrong(
+    arrivals: int, planned: int | None, states: str
+) -> None:
+    """Each aspect joins once the ones before it were read, so its comparison was read over fewer than the last: half of
+    5% for one look each, times one, a half, a third and so on. The page states what that comes to, never less, in its
+    methods and in every aspect's own."""
+    aspects = {f"a{index}": 100.0 * index - 10 for index in range(arrivals)}
+    arriving = [one for index, label in enumerate(aspects) for one in _pair(label, raised(1), 100.0 * index)]
+    moment = campaign_at(arriving, aspects=aspects, planned=planned)
+    page = moment.page()
+    assert f"{_RATE}{states}." in page
+    said = [bundle.multiple_comparisons.families[0].disclosure for bundle in moment.bundles.values()]
+    called = said if planned is None else said[:1]
+    assert all(f"in at most {states} of campaigns whose versions behave alike." in one for one in called)
+    for text in (page, *said):
+        assert (_WHY_MORE in text) is (states != "5%")
+
+
+def test_versions_added_in_one_launch_are_one_arrival_and_each_look_since_is_paid_for() -> None:
+    """One comparison, then four in one launch: 5% x 1/2 x (1 + 4/5), under 5%. Read at three looks, 5% x 3/4 x 1.8."""
+    four = [Launch(f"v{index}", raised(1), at=100.0, group="more") for index in range(3, 7)]
+    first = _pair("billing", raised(1))
+    assert f"{_RATE}5%." in campaign_at([*first, *four]).page()
+    again = [
+        Launch(arm, raised(1), at=at, starts=start)
+        for at, start in ((200.0, 20), (300.0, 40))
+        for arm in (CONTROL, "v2")
+    ]
+    assert f"{_RATE}6.8%." in campaign_at([*first, *four, *again]).page()
+
+
+def test_a_rate_that_turns_on_an_arrival_nobody_timed_is_not_stated() -> None:
+    named = {CONTROL: BEFORE, "v2": BEFORE, "v3": None}
+    moment = campaign_at(_pair("billing", raised(1)), arms=named)
+    page = moment.page()
+    assert _RATE not in page
+    assert "is the level the calls of better and worse are held to together over every look taken; " in page
+    (family,) = moment.bundles["billing"].multiple_comparisons.families
+    assert "which is not shown to hold" in page and family.family_size == 2
+
+
+def test_an_aspect_read_without_its_campaign_says_so_in_the_reason_a_host_stores() -> None:
+    aspects = {"billing": BEFORE, "tone": BEFORE}
+    arriving = [*_pair("billing", _CLEAR), *_pair("tone", raised(1))]
+    row = campaign_at(arriving, aspects=aspects, planned=1, apart=True).row()
+    assert row.reading == "unclear"
+    assert "this aspect was read on its own" in row.reason and "is a lead" not in row.reason
 
 
 def test_a_comparison_waits_for_every_run_it_reads() -> None:

@@ -50,16 +50,15 @@ from typing import Final, Literal, Self
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
 from threetears.evals.analysis.bundle.comparisons import rate_luck
-from threetears.evals.analysis.bundle.deciding import what_decides
+from threetears.evals.analysis.bundle.deciding import decides_a_choice
 from threetears.evals.analysis.bundle.schema import (
     FLOOR_COST_MEASURE,
-    TRIAL_PASS_NAME,
     AnalysisContextBundle,
     ArmScoreboard,
     ComparisonFamily,
     FamilyComparison,
 )
-from threetears.evals.analysis.bundle.trials import holds_a_check, pass_count, reads_a_rate
+from threetears.evals.analysis.bundle.trials import pass_count, reads_a_rate
 from threetears.evals.analysis.cells import MEASURE_DEFINITIONS_DIMENSION, split_arms, unread_arms
 from threetears.evals.analysis.depth import Depth, Precision, precision
 from threetears.evals.analysis.kinds import CampaignKind, campaign_kind
@@ -699,7 +698,8 @@ class CampaignReadings(EvalDocumentModel):
         description=(
             "The campaign's α: the most often any row is shown better or worse where the versions behave alike, over "
             "every row it is decided on and every look whose size was fixed before its data; over planner-sized "
-            "extends, as far as `significance.plan_kept` shows it."
+            "extends, as far as `significance.plan_kept` shows it. More where rows were added after the first results with "
+            "no plan of looks: each aspect's `versions_counted.called_at_most` then says how often."
         ),
     )
     family_size: int = Field(
@@ -990,22 +990,12 @@ def _decided_on_the_pass(
     return None
 
 
-def _read_alone(found: tuple[ComparisonFamily, FamilyComparison]) -> bool:
-    """Whether a deciding comparison was read without its campaign's other aspects, so nothing was called of it
-    (:func:`~threetears.evals.analysis.bundle.comparisons.called_nothing`): its family counts no comparison, though it
-    holds one."""
-    return found[0].family_size == 0
-
-
-def _choice_is_a_lead(bundle: AnalysisContextBundle) -> bool:
-    """Whether the pass rate a choice's pairs are compared on is no reading the aspect is decided on: with no control the
-    bundle holds no family, so it is read off the declaration the family would be built from. A primary reading naming
-    the one check the design makes a pass of names the pass rate."""
-    deciding = what_decides(bundle.declared, rated=holds_a_check(bundle), first_result_at=bundle.first_result_at)
-    if deciding.holds(("trial", TRIAL_PASS_NAME), bundle.measure_catalog):
-        return False
-    checks = bundle.declared.design.pass_checks if bundle.declared is not None else []
-    return len(checks) != 1 or checks[0] not in deciding.primaries
+def _read_alone(bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None) -> bool:
+    """Whether an arm's pass rate is decided on and was read without its campaign's other aspects, so nothing was called of
+    it (:func:`~threetears.evals.analysis.bundle.comparisons.called_nothing`): its family counts no comparison, though
+    it holds one."""
+    found = _decided_on_the_pass(bundle, control, arm, rig)
+    return found is not None and found[0].family_size == 0
 
 
 def _bundle_control(bundle: AnalysisContextBundle) -> str | None:
@@ -1202,8 +1192,7 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         depths=_depths(bundle),
         called=_call_on(bundle, control_key, reading.arm, rate.rig),
     )
-    found = _decided_on_the_pass(bundle, control_key, reading.arm, rate.rig)
-    return _reason(row, alone=found is not None and _read_alone(found))
+    return _reason(row, alone=_read_alone(bundle, control_key, reading.arm, rate.rig))
 
 
 def margin_open(reading: AspectReading) -> bool:
@@ -1341,12 +1330,15 @@ def _reason(row: _Row, *, alone: bool = False) -> Said:
         shown = "every case fell by the same amount" if uniform else "its whole interval is below zero"
         said = Said.of(f"{arm}'s drop below {control} is shown: {shown}")
         return said if row.margin is None else said + "; " + margin_reason
-    late = row.called is not None and row.called[1].held_back == "late"
     if reading == "within_margin":
-        return margin_reason + f"; its change is called nothing: {LATE_COMPARISON}" if late else margin_reason
-    if any(row.rate.waits_on):
-        waits = Said.of(unfinished_said(control, arm, waits_on=row.rate.waits_on))
-        return waits + "; " + margin_reason if against_margin == "broken" else waits
+        return margin_reason
+    if row.rate.late or any(row.rate.waits_on):
+        nothing = Said.of(
+            f"the gap between {control} and {arm} is called nothing: {LATE_COMPARISON}"
+            if row.rate.late
+            else unfinished_said(control, arm, waits_on=row.rate.waits_on)
+        )
+        return nothing + "; " + margin_reason if against_margin == "broken" else nothing
     fewest = row.fewest()
     if row.rate.interval is None:
         return Said.of(_no_interval(arm, control, row.rigs))
@@ -1533,7 +1525,9 @@ def campaign_readings(
         # cases projected are read at too, so both are the ones the reading rests on.
         within_rate = (
             row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
-            if row.rate.interval is not None and row.margin is not None and not any(row.rate.waits_on)
+            if row.rate.interval is not None
+            and row.margin is not None
+            and not (row.rate.late or any(row.rate.waits_on))
             else None
         )
         read = AspectReading(
@@ -1557,7 +1551,9 @@ def campaign_readings(
             arm_passed=row.rate.candidate_passed,
             arm_trials=row.rate.candidate_n,
             projection=None,
-            reason=_reason(row).stored(),
+            reason=_reason(
+                row, alone=_read_alone(checked[row.aspect], row.control_key, row.arm_key, row.rate.rig)
+            ).stored(),
             confirmatory=row.confirmatory,
             control_depth=row.depths.get(row.control_key),
             arm_depth=row.depths.get(row.arm_key),
@@ -1676,10 +1672,10 @@ def _pair_readings(
     for aspect in campaign.aspects:
         bundle = bundles[aspect.label]
         counted = bundle.versions_counted
+        decides = decides_a_choice(bundle)
         if not bundle.scoreboard:
             # Nothing of it is read yet, and its pairs count all the same, on the one reading a choice is decided on.
-            primaries = bundle.declared.design.primary_readings if bundle.declared is not None else []
-            if counted is not None and (not primaries or not _choice_is_a_lead(bundle)):
+            if counted is not None and decides:
                 size += math.comb(counted.counted or 0, 2)
             continue
         if not reads_a_rate(bundle):
@@ -1687,7 +1683,6 @@ def _pair_readings(
             continue
         ran = {board.variant_key for board in bundle.scoreboard}
         present = [arm for arm in arms if arm.variant_key in ran]
-        decides = not _choice_is_a_lead(bundle)
         late = set() if counted is None else set(counted.late)
         if decides:
             standing = sum(1 for arm in present if arm.variant_key not in late)

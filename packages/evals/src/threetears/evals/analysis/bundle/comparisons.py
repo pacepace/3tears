@@ -61,7 +61,9 @@ from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.analysis.style import (
+    ADDED_WITH_NO_PLAN,
     AFTER_THE_RESULTS,
+    ARRIVALS_UNTIMED,
     LATE_COMPARISON,
     UNDO_LOWERING_IGNORED_SENTENCE,
     unfinished_said,
@@ -2124,6 +2126,8 @@ class Undecided(NamedTuple):
     :ivar late: The arms called nothing here, having come late.
     :ivar after_results: Whether what it reads was chosen after its results
         (:func:`~threetears.evals.analysis.bundle.deciding.chosen_after_results`).
+    :ivar open_ended: Whether a question asks it and its declaration does not name every reading that decides it, so one
+        not read yet may bring more than ``each``.
     """
 
     tested: tuple[_Tested, ...]
@@ -2137,6 +2141,7 @@ class Undecided(NamedTuple):
     versions: tuple[str, ...] = ()
     late: Collection[str] = frozenset()
     after_results: bool = False
+    open_ended: bool = False
 
     @property
     def share(self) -> float:
@@ -2239,7 +2244,7 @@ def _why_uncalled(
 
 
 def called_together(
-    campaign: Sequence[tuple[ComparisonFamily | None, Undecided]],
+    campaign: Sequence[tuple[ComparisonFamily | None, Undecided]], *, at_most: float | None
 ) -> list[ComparisonFamily | None]:
     """Call every row a campaign is decided on, over all its aspects, by the one rule
     (:mod:`~threetears.evals.analysis.shown`): each aspect's family with its rows' luck, their corrected figures, their
@@ -2256,6 +2261,8 @@ def called_together(
     :param campaign: Each aspect's family, with its margins read, None where its control holds no result yet, and its
         deciding comparisons, in the campaign's order. Every one of them: a family of one aspect of several is not the
         campaign's (:func:`called_nothing`).
+    :param at_most: The most of campaigns whose versions behave alike that call anything
+        (:func:`~threetears.evals.analysis.shown.called_at_most`); None where when some comparison came is not recorded.
     :return: The families, in order.
     """
     size = sum(aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one)) for _, aspect in campaign)
@@ -2313,7 +2320,7 @@ def called_together(
                     else None,
                     "bounded_level": family.interval_level,
                     "comparisons": comparisons,
-                    "disclosure": _campaign_disclosure(aspect, comparisons, size=size, step=step),
+                    "disclosure": _campaign_disclosure(aspect, comparisons, size=size, step=step, at_most=at_most),
                 }
             )
         )
@@ -2437,7 +2444,12 @@ def called_nothing(family: ComparisonFamily) -> ComparisonFamily:
 
 
 def _campaign_disclosure(
-    aspect: Undecided, comparisons: Sequence[FamilyComparison], *, size: int, step: float | None
+    aspect: Undecided,
+    comparisons: Sequence[FamilyComparison],
+    *,
+    size: int,
+    step: float | None,
+    at_most: float | None,
 ) -> str:
     """The sentence a writer quotes about one aspect's part of its campaign's family, composed from what it holds.
 
@@ -2445,12 +2457,14 @@ def _campaign_disclosure(
     :param comparisons: The same, called.
     :param size: The rows of the campaign's family.
     :param step: The level the aspect's rows are read at; None past the last look planned.
+    :param at_most: As :func:`called_together` takes it.
     """
     late = sum(1 for comparison in comparisons if comparison.held_back == "late")
     waiting = sum(1 for comparison in comparisons if comparison.held_back == "unfinished")
     untested = sum(1 for comparison in comparisons if comparison.p_raw is None)
     here = aspect.absent + sum(1 for one in aspect.tested if not aspect.came_late(one))
-    percent = format_number(100 * SIGNIFICANCE_ALPHA)
+    percent = format_number(100 * (at_most or SIGNIFICANCE_ALPHA))
+    more = at_most is not None and at_most > SIGNIFICANCE_ALPHA
     if len(comparisons) == untested + late:
         said = "No comparison this aspect is decided on carried a p, so it calls no difference."
     else:
@@ -2458,7 +2472,9 @@ def _campaign_disclosure(
             f"The campaign is decided on {size} comparison{'s' if size != 1 else ''}, corrected together by Holm's "
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
-            f"whose versions behave alike.{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} {_read_said(aspect)}"
+            f"whose versions behave alike{f', {ARRIVALS_UNTIMED}' if at_most is None else ''}."
+            f"{f' {ADDED_WITH_NO_PLAN}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
+            f"{_read_said(aspect, f'{"the" if more else "that"} {format_number(100 * SIGNIFICANCE_ALPHA)}%')}"
         )
         if step is not None:
             said += (
@@ -2494,21 +2510,21 @@ def _campaign_disclosure(
     return f"{aspect.opening} {said}{aspect.closing}"
 
 
-def _read_said(aspect: Undecided) -> str:
-    """How many times an aspect's rows have been read, and what this read may spend."""
-    read, percent = aspect.taken or 1, format_number(100 * SIGNIFICANCE_ALPHA)
+def _read_said(aspect: Undecided, level: str) -> str:
+    """How many times an aspect's rows have been read, and what part of ``level`` this read may spend."""
+    read = aspect.taken or 1
     if aspect.planned:
         if not aspect.share:
-            return f"Its design planned {aspect.planned} looks and this is look {read}, so that {percent}% is spent."
+            return f"Its design planned {aspect.planned} looks and this is look {read}, so {level} is spent."
         if aspect.planned == 1:
-            return f"Its design planned one look, this one, which may spend all of that {percent}%."
+            return f"Its design planned one look, this one, which may spend all of {level}."
         return (
             f"This is look {read} of the {aspect.planned} its design planned, each of which may spend an even share of "
-            f"that {percent}%."
+            f"{level}."
         )
     part = "half" if read == 1 else f"one part in {read * (read + 1)}"
     return (
-        f"Its design plans no number of looks, so this one, look {read}, may spend {part} of that {percent}% and leaves the "
+        f"Its design plans no number of looks, so this one, look {read}, may spend {part} of {level} and leaves the "
         "rest to later ones."
     )
 
@@ -2903,6 +2919,7 @@ def multiple_comparisons(
                 each=deciding.foreseen,
                 unfinished=unfinished,
                 after_results=deciding.after_results,
+                open_ended=deciding.asked and deciding.by != "declared",
             ),
         )
     axes_asked = question_axes(declared)
@@ -3095,6 +3112,7 @@ def multiple_comparisons(
             else deciding.foreseen,
             unfinished=unfinished,
             after_results=deciding.after_results,
+            open_ended=deciding.asked and deciding.by != "declared",
         )
         exploratory = _lead_family(family_aspect, axes, leads, looks=planned_looks, redrawn=redrawn)
     checks = [
@@ -3523,8 +3541,9 @@ def aspect_looks(
       again is one launch: while it stands stopped no comparison it feeds is called (:func:`called_together`).
     - **Each run that left** is counted by what its departure recorded: when its evidence first reached the aspect
       (its first result, or its later joining), under its launch, for the contrasts that read its arm, and for every
-      contrast where its arm is not known. A run that held no result brought no evidence. One archived before it had
-      finished counts as taken out when its last result was scored: when it was archived is not stored.
+      contrast where its arm is not known. A run that held no result brought no evidence. An
+      archived one is among them, at no known time: when it was archived is not stored, so what it held is taken to
+      have been compared.
     - **Each write that removed runs, or put back runs removed before,** is an occasion where it left runs together
       that were not read together before (:func:`_recompositions`): runs taken out and put back are the same evidence.
     - **Each re-measure** that read a value again is one occasion, at when it finished (or began, where it has not),
@@ -3573,8 +3592,9 @@ def aspect_looks(
     joined = {change.run_id for change in membership if change.change == "joined"}
     recorded = all(run_id in joined for run_id in by_id)
     arm_of = {run.id: run.version for run in unread}
-    archived = [run for run in unread if run.archived]
-    membership = [*membership, *(change for run in archived if (change := _archived_unfinished(run)) is not None)]
+    archived = [run for run in unread if run.archived and run.held]
+    membership = [*membership, *(change for run in archived if (change := _archived(run)) is not None)]
+    unknown_leaving = {run.id for run in archived}
     spells = {run_id: _spells(run_id, membership) for run_id in by_id}
     launches = _launches(by_id)
     lower = unresolved or any(ordered(change.at) is None for change in membership)
@@ -3620,6 +3640,7 @@ def aspect_looks(
         if (reached := _first_result(change)) is None:
             undated.append(arm)
             continue
+        left = None if change.run_id in unknown_leaving else ordered(change.at)
         rejoined = [
             at
             for earlier in gone[:index]
@@ -3628,10 +3649,10 @@ def aspect_looks(
             and (at := ordered(earlier.at)) is not None
         ]
         if rejoined and rejoined[-1] > reached:
-            departed.append(_Departed(rejoined[-1], ("membership", rejoined[-1]), arm, reached, ordered(change.at)))
+            departed.append(_Departed(rejoined[-1], ("membership", rejoined[-1]), arm, reached, left))
         else:
             occasion = ("launch", change.launch or change.run_id)
-            departed.append(_Departed(reached, occasion, arm, reached, ordered(change.at)))
+            departed.append(_Departed(reached, occasion, arm, reached, left))
     arms = sorted(held_by_arm)
     pairs = (
         [(control, arm) for arm in arms if arm != control]
@@ -3689,7 +3710,7 @@ def aspect_looks(
                 taken=counted[0],
                 lower=counted[1]
                 or any(arm in reads for arm in undated)
-                or any(run.version in reads for run in archived if not run.unfinished),
+                or any(run.version in reads for run in archived if run.first is not None or run.undated),
                 since=since,
                 sizes=look_sizes(pair_deliveries, arms=pair),
                 # When its evidence could first be compared, whichever campaign held the runs then: both arms holding a
@@ -3817,10 +3838,11 @@ def _once_compared(
     ]
 
 
-def _archived_unfinished(run: VersionRun) -> MembershipChange | None:
-    """A run archived before it had finished, as one taken out when its last result was scored; None for one that had
-    finished, or measured nothing. The page then says it cannot tell when, by reading the count a lower bound."""
-    if not run.unfinished or run.first is None or run.ended is None:
+def _archived(run: VersionRun) -> MembershipChange | None:
+    """An archived run as one taken out: its results were there to read, and are not read here. When it was archived is not
+    stored, so it is dated by its last result, and taken to have been compared; the count is a lower bound, since
+    archiving it later may have left its version's other runs to be read alone. None for one that measured nothing."""
+    if run.first is None or run.ended is None:
         return None
     return MembershipChange(
         run_id=run.id,

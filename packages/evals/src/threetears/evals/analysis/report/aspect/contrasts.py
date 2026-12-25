@@ -780,7 +780,8 @@ def _unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPl
     if family.interval_level is None:
         return None
     tests = {comparison.interval_basis for comparison in family.comparisons if comparison.interval_basis is not None}
-    return plan_unshown(bundle.reading_scope.looks, tests)
+    versions = bundle.versions_counted
+    return plan_unshown(bundle.reading_scope.looks, tests, untimed=versions is not None and versions.untimed)
 
 
 def _disclosed(bundle: AnalysisContextBundle, surface: DecisionSurface, family: ComparisonFamily) -> str:
@@ -834,7 +835,7 @@ def _plan_lines(
             )
             for comparison in family.comparisons
             if comparison.interval_basis is not None
-            # prose-canary: allow — UnkeptPlan.why is a Literal code decides (past, uncounted, sized), not a model's
+            # prose-canary: allow — UnkeptPlan.why is a Literal code decides (sized among them), not a model's
             and (unkept.why != "sized" or comparison.interval_basis in unkept.tests)
         ]
         if not named:
@@ -1463,9 +1464,12 @@ def _comparison_blocks(
         if leads.shown:
             blocks += _contrasts_tables(bundle, [comparisons.exploratory], leads, arm, forms, exploratory=True)
             blocks += _withheld_note(leads)
-            # No lead is called, so what an unkept plan leaves unshown is each one's own interval.
-            plan = _plan_lines(bundle, surface, forms, [comparisons.exploratory], held=LEADS_HELD)
-            blocks.extend(_note(line) for line in plan)
+            looks = bundle.reading_scope.looks
+            if looks is not None and looks.planned is not None:
+                # No lead is called, so what an unkept plan leaves unshown is each one's own interval. With no plan each is
+                # read at one look's level, and pays for no other.
+                plan = _plan_lines(bundle, surface, forms, [comparisons.exploratory], held=LEADS_HELD)
+                blocks.extend(_note(line) for line in plan)
         if leads.under:
             blocks.append(
                 DisclosureBlock(

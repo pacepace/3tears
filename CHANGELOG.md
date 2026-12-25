@@ -27,10 +27,16 @@ packages (bumped in lock-step).
   any reason and was taken up again is one look, where it was two. A new launch, a re-judge, a re-measure and taking an
   unfinished run out are looks.
 - The comparisons counted are fixed from the start. Every aspect and version the campaign has named or ever launched
-  counts from the first read, with or without results, and still counts once its run is archived or taken out. So
-  declare only what you mean to run. Under a plan of looks, an aspect or a version nobody named before the campaign's
+  counts from the first read, with or without results, and still counts once its run is archived or taken out. An archived
+  run is a look too, as one taken out is, so archiving never frees a comparison to be called. Declare only what you mean
+  to run. Under a plan of looks, an aspect or a version nobody named before the campaign's
   first comparison could be read is called nothing and moves no other call: its numbers show, with why. Name it before
-  the first result, or put its runs and the control's in a campaign of their own; nothing has to run again.
+  the first result, or put its runs and the control's in a campaign of their own; nothing has to run again. It is shown
+  no worse than nothing either: it is within no margin, and holds no floor and no guardrail. One it breaks still warns.
+- The one exception to the 1 in 20: with no plan of looks, a version or an aspect added after the first results joins, and
+  what was read before it came was read among fewer. The page then states the most it can be and says why: 5.8% once five
+  have come one at a time, 7.1% once nine have. Name what you mean to compare before the first result, or plan the looks,
+  and it stays at 5%.
 - A comparison is called once every run that feeds it has finished. Until then it shows its numbers and nothing is
   claimed of it, "no worse than the margin" and a held floor or guardrail among them. A broken floor or guardrail still
   warns. A run that stopped holds its comparisons until it is taken up again, another run of its version runs what it
@@ -42,6 +48,8 @@ packages (bumped in lock-step).
 - A comparison whose sides ran too different numbers of repeats on a case, or whose lost trials could close its gap, is
   called nothing and still counts against the others.
 - An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
+- A campaign read past its plan of looks is neither promoted nor kept by the report writer's promotion read: it is undecided,
+  and says to ask again of a new campaign.
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
   `stop_when="separated"`.
 - Not moved: a quick comparison keeps its own sequential bet, and the check of the control against itself its own test.

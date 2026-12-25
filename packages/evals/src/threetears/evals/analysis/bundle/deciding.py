@@ -24,16 +24,19 @@ from typing import Literal, NamedTuple
 
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.analysis.bundle.schema import (
+    TRIAL_PASS_NAME,
+    AnalysisContextBundle,
     ComparisonReading,
     CriterionKind,
     LateCriterion,
     late_criteria,
     question_axes,
 )
+from threetears.evals.analysis.bundle.trials import holds_a_check, reads_a_rate
 from threetears.evals.kernel.declaration import JUDGED_MERIT_AXIS, PASS_RATE_READING, family_measure
 from threetears.evals.kernel.metrics import MeritAxis, MetricDescriptor, goal_check_of
 
-__all__ = ["Deciding", "chosen_after_results", "what_decides"]
+__all__ = ["Deciding", "chosen_after_results", "decides_a_choice", "what_decides"]
 
 #: How a sentence names each axis a question may add to its pass rate.
 _AXIS_WORDS: dict[MeritAxis, str] = {"cost": "cost", "latency": "speed", "reliability": "reliability"}
@@ -50,7 +53,7 @@ class Deciding(NamedTuple):
         reading ``asked`` about, or ``nothing``.
     :ivar asked: Whether a question asks the aspect.
     :ivar primaries: The primary readings its design declares, in declared order.
-    :ivar axes: The axes whose readings decide beside the pass rate, where the pass rate does.
+    :ivar axes: The axes but quality its question names, whose readings decide beside the pass rate where the pass rate does.
     :ivar after_results: Whether what it reads was chosen after its results (:func:`chosen_after_results`).
     """
 
@@ -99,8 +102,9 @@ class Deciding(NamedTuple):
     @property
     def foreseen(self) -> int:
         """How many readings its declaration says decide it, where it holds no comparison to count them by: each declared
-        primary, or the pass rate and one on each axis asked about beside it; one where it says nothing."""
-        return max(1, len(self.primaries) if self.by in ("declared", "late") else 1 + len(self.axes))
+        primary, or the pass rate and one on each axis asked about beside it, whichever is more where they were declared
+        late; one where it says nothing."""
+        return len(self.primaries) if self.by == "declared" else max(len(self.primaries), 1 + len(self.axes))
 
     def uncarried(self, carried: Collection[str]) -> list[str]:
         """The declared primary readings no contrast carried, where they alone decide it."""
@@ -179,12 +183,32 @@ def what_decides(declared: AspectDeclaration | None, *, rated: bool, first_resul
     axes = question_axes(declared)
     late = late_criteria(declared, first_result_at)
     after = chosen_after_results(late)
+    beside = tuple(axis for axis in axes or () if axis != JUDGED_MERIT_AXIS)
     if axes is None or declared is None:
         return Deciding("pass_rate" if rated else "nothing", asked=False, after_results=after)
     if primaries := tuple(declared.design.primary_readings):
         picked_late = any(one.criterion == "primary_reading" for one in late)
-        return Deciding("late" if picked_late else "declared", asked=True, primaries=primaries, after_results=after)
-    if not rated:
-        return Deciding("asked", asked=True, after_results=after)
-    beside = tuple(axis for axis in axes if axis != JUDGED_MERIT_AXIS)
-    return Deciding("pass_rate", asked=True, axes=beside, after_results=after)
+        by: Literal["declared", "late"] = "late" if picked_late else "declared"
+        return Deciding(by, asked=True, primaries=primaries, axes=beside, after_results=after)
+    # Before its first result an aspect may grade nothing yet known to fail a trial, and still count what it asks about.
+    return Deciding("pass_rate" if rated else "asked", asked=True, axes=beside, after_results=after)
+
+
+def decides_a_choice(bundle: AnalysisContextBundle) -> bool:
+    """Whether the pass rate a choice's pairs are compared on decides the aspect, so each pair counts. With no control the
+    bundle holds no family, so it is read off the declaration the family would be built from; a primary reading naming
+    the one check the design makes a pass of names the pass rate. One with no result yet counts, unless its design
+    declares other readings primary; one whose every trial passes whatever it answers tells no arm ahead, and does not.
+
+    :param bundle: The aspect's evidence.
+    :return: Whether it does.
+    """
+    if bundle.scoreboard and not reads_a_rate(bundle):
+        return False
+    deciding = what_decides(bundle.declared, rated=holds_a_check(bundle), first_result_at=bundle.first_result_at)
+    if deciding.holds(("trial", TRIAL_PASS_NAME), bundle.measure_catalog):
+        return True
+    if not bundle.scoreboard and not deciding.primaries:
+        return True
+    checks = bundle.declared.design.pass_checks if bundle.declared is not None else []
+    return len(checks) == 1 and checks[0] in deciding.primaries

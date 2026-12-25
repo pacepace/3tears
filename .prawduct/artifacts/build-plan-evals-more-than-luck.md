@@ -81,7 +81,15 @@ figure, a call and an interval. Nothing else turns a gap into "better" or "worse
 
 `[DECISION: under a plan in force, an aspect or a version nobody declared before the campaign's first readable comparison is called nothing and is not in the family, so it moves no other row. The page shows its numbers, says why and names the free remedy: name it before the first result, or put its runs and the control's in a campaign of their own. One whose launch began before then, or that a stopped launch had still to run, is not late | user can veto]`
 
-`[DECISION: with no plan, one that comes later joins the family as it arrives | see "The reviews' round" for what that costs in larger campaigns | user can veto]`
+`[DECISION: with no plan, one that comes later joins the family as it arrives, and is not a look | counted as a look, a 24-point drop is called in 33% of campaigns instead of 75% at five arrivals | user can veto]`
+
+`[DECISION: such a campaign's page states the most it can call by luck, in place of a flat 5% | 5% x L/(L+1) x the sum, over arrivals, of (rows that arrived / rows held once they had), where L is the most looks any deciding row has had. A union bound, so it holds for any batch sizes and any L when the versions behave alike, which is what the sentence says. The page prints the larger of 5% and that, rounded up, and one clause says why where it passes 5%. Where an arrival has no recorded time, the level is said not to be shown | user can veto]`
+
+`[DECISION: a late row is claimed nothing at all | within no margin, no equivalence, no held floor, no held guardrail, the same as a row that waits; a broken floor or guardrail still warns | user can veto]`
+
+`[DECISION: an archived run, finished or not, counts as one that left at no known time | when it was archived is not stored, so its results are taken to have been compared: archiving never frees a row to be called | user can veto]`
+
+`[DECISION: a campaign past its plan of looks on any aspect is neither promoted nor kept | nothing on it can be called worse, so nothing shown worse says nothing; the promotion read is "undecided", says the plan is spent, and asks for a new campaign | user can veto]`
 
 `[DECISION: a row is called only when every run that feeds it has finished, the version's and the control's on that aspect. Until then it counts at a luck of 1 and shows its numbers, with no word, corrected figure or interval. "Within the margin", an equivalence, a held floor and a held guardrail wait too; a broken one still warns. The headline keeps its own rule | user can veto]`
 
@@ -448,27 +456,29 @@ Two reviews found one blocker and eight warnings. The decisions on them stand un
 **Which rows count**
 
 - `packages/evals/src/threetears/evals/analysis/bundle/counted.py` is new and owns which versions count. A version is counted once, under one key, on every aspect of the campaign.
-- An aspect with no comparison yet counts what its declaration says decides it: each declared primary, or the pass rate and one reading on each axis its question names. Where an axis turns out to hold two readings the family grows by one when results arrive.
+- An aspect with no comparison yet counts what its declaration says decides it: each declared primary, or the pass rate and one reading on each axis its question names. An axis may bring two readings, so once some aspect has been read such an aspect counts as many as the most any of them is decided on, declared primaries aside (those are exact). Too many counted early only withholds a call; too few would lose one later.
 - A declared primary that no run ever carried counts too, and so does a comparison no test could read. So declaring a reading nobody measures makes every other one harder to call.
-- An archive has no stored time. An archived unfinished run is read as taken out when its last result was scored.
+- An archive has no stored time. An archived run is read as taken out at no known time, so its results count as compared, and its count of looks as a lower one.
 - A run that stopped holds its rows until it is taken up again, other runs of its version run what it left, or it is archived or taken out. The second is how a relaunch at a raised cap finishes a stopped one (`test_spend_ceiling_is_no_rig.py`, unchanged).
 - The luck words follow: a row that waits, or came late, has no band word, and says why.
 
-**With no plan, versions added one at a time pass 5% in larger campaigns.** The decision to let them join rests on a measured 3.9% at nine arrivals. That holds at 20 cases. It does not hold everywhere, since each arrival is read among fewer rows than the last:
+**With no plan, versions added one at a time pass 5% in larger campaigns.** Each arrival is read among fewer rows than the last:
 
 | Nothing differs, no plan, read after each arrival, any call at any read | 3 | 5 | 9 arrivals |
 |---|---|---|---|
 | 20 cases x 6 (16,000 campaigns) | 3.0% | 3.6% | 4.2% |
-| 60 cases x 6 (8,000) | 3.4% | 4.4% | 5.2% [4.8, 5.8] |
-| The most it can be, a luck of any size (200,000) | 4.5% | 5.6% | 6.8% |
+| 60 cases x 6 (8,000; at nine arrivals 39,500) | 3.4% | 4.4% | 5.6% [5.4, 5.8] |
+| The most it can be, by the decision's formula, rounded up | 4.6% | 5.8% | 7.1% |
 
-Built as decided, and pinned at 20 cases. `docs/open-problems.md` states the limit. The remedy this plan named, an arrival counts as a look, gives 0.8 to 2.7% in the same settings, and leaves every row of such a campaign a sixth of the 5% at the second arrival instead of a half.
-`[OPEN: leave it, stated | count an arrival as a look when no plan is in force]`
+The most it can be keeps rising: 9.0% at twenty arrivals. Simulated over eight settings of batch sizes and looks, it was never exceeded, and at one look it is tight (nine arrivals: 7.02% against 7.07%). The page states it, `analysis/shown.py` `called_at_most` owns it, and
+`packages/evals/docs/open-problems.md` says what stays open.
+
+**A run that began before the first read and finished after it is not late,** even where it was put in later. The count of looks reads such a run as its launch's on purpose, and lateness reads it the same way, so the two do not part.
 
 **The page**
 
 - The campaign's sentence on the 1 in 20 is said only where the test of every row it calls is shown to keep the plan, the t test's among them. Where a question, a control or a pass rule was set after the results it adds that the 1 in 20 does not cover that choice.
-- "95% is the level the calls of better and worse are held to together" replaces "the intervals are read to hold together". Under a table of leads, none of which is called, it reads "95% is the level each lead's interval is read to hold".
+- "95% is the level the calls of better and worse are held to together" replaces "the intervals are read to hold together". Under a table of leads, none of which is called, it reads "95% is the level each lead's interval is read to hold", and with no plan of looks nothing.
 
 **Frozen files.** `migrate_bundle_shape_67.py` now writes each row's reason in this build's words off the evidence beside it, and an input's row says what its campaign's says. An input with no such campaign beside it says no reason. Six held-out cases, the Kairo bundle, r5 and
 two of rung 5's cases were moved again. One of rung 5's has recordings, so 2 turn files and 16 judge calls were filed under its new id, with nothing sent.
@@ -484,18 +494,32 @@ two of rung 5's cases were moved again. One of rung 5's has recordings, so 2 tur
 | `test_multiple_comparisons.py` | a declared comparison no test could read counts, so two families are larger than they were. A question asked after the runs reads the same family, and its sentence says the 5% does not cover that choice. The fixture declares the pass only where something grades one |
 | `test_primary_readings.py` | the leads' own sentence on the level each one's interval is read to hold |
 | `test_report_docs_accepted.py` | the id of the moved r5 input. The kit's page and schema were rebuilt to match |
-| `test_what_each_test_decides.py` | also walks `bundle/comparisons.py` and `campaign_readings.py` for a floor, a margin or a guardrail read on luck |
+| `test_what_each_test_decides.py` | walks `campaign_readings.py` too for a floor, a margin or a guardrail read on luck |
+| `test_frontier_boundary_pillar.py`, `test_shown_rule_delivers.py` | only gained tests |
 | `test_shown_rule.py` | seven comparisons the type checker could not follow, split. They were committed failing the type check, which had not been told of the new file |
-| `test_held_out_cases.py`, `fixtures/shape_move`, `test_host_surfaces_listing.py` and the other pins | ids and digests of the files moved above |
+| `test_held_out_cases.py`, `fixtures/shape_move` and the other pins | ids and digests of the files moved above |
 
 `test_a_call_stands.py` is new. Its reads were written first and failed on the reviewed build for the reasons the reviews gave.
+
+## The second reviews' round
+
+Both reviews verified the first round and left six points. The four decisions on them stand under "The rule". What building them settled:
+
+- `Counting.came` times each row's arrival: the later of its version's and its aspect's. A version came when it was named or when the first of its launches began, and a run put in after it had ended, when it was put in.
+- The campaign's stated limit is worked out once, where its rows are called together, and held on each aspect's evidence (`versions_counted.called_at_most`), so the scorecard and every aspect's sentence print one figure.
+- Where an arrival has no recorded time the page uses the "not shown" sentence, with its own reason: the existing one says that not every look was counted, which is not what is missing here.
+- With no plan the leads' table says nothing of looks: each lead is read at a plain 95% for the look it is on.
+- Every frozen row's reason is now held against its own figures (`test_held_out_cases.py`), not only the four that were wrong.
+
+Tests: `test_a_call_stands.py`, `test_primary_readings.py`, `test_report_writer_promotion_pairwise.py` and `test_held_out_cases.py` gained tests, each written first and red. `test_held_out_cases.py` holds two moved ids. `test_what_each_test_decides.py` names
+`bundle/assemble.py`, which asks the rule how often a campaign could call anything by luck. No other expectation moved.
 
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
 - 2026-12-24: Chunk 01 built (3cbfe7315, f0aa6aa6b). Both questions answered by the owner the same day.
 - 2026-12-25: Chunk 02 built (5113eb7a4).
-- 2026-12-25: both chunks reviewed, one fix round built. It waits for its verify; Chunk 03 has not started.
+- 2026-12-25: both chunks reviewed, one fix round built (2692dcd39) and verified; the six points left are built.
 
 **Measured,** at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`). The first five rows are counted on finished rows, by the arithmetic the product calls rows with; a stored campaign holds that arithmetic to the product. The last three go through the bundles,
 which are assembled for every campaign a call was possible in:

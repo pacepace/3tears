@@ -36,9 +36,12 @@ so pinning ``created_at`` alone looked complete while the measurement windows' `
 
 from __future__ import annotations
 
-from collections.abc import Collection, Iterable, Mapping, Sequence
+import math
+import operator
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from dataclasses import replace
+from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from threetears.evals.analysis.aa_check import AaPair, aa_checks, aa_pairs
@@ -51,6 +54,9 @@ from threetears.evals.analysis.agreement import (
     unit_judge_agreement,
 )
 from threetears.evals.analysis.judge_drift import judge_drift
+from threetears.evals.analysis.shown import called_at_most
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.analysis.style import LATE_COMPARISON
 from threetears.evals.analysis.judge_noise import with_rescore_noise
 from threetears.evals.analysis.revisions import refuse_pooled_revisions
 from threetears.evals.analysis.judge_profiles import judged_ratings, judged_unit_ratings, judges_tiers
@@ -79,7 +85,7 @@ from threetears.evals.analysis.reporting import (
 )
 from threetears.evals.analysis.measurement_windows import measurement_window
 from threetears.evals.analysis.lenses.comparison_sets import compute_comparison_sets
-from threetears.evals.analysis.lenses.frontier import compute_frontier
+from threetears.evals.analysis.lenses.frontier import compute_frontier, hold_no_late
 from threetears.evals.analysis.lenses.program_budget import compute_program_budget
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.analysis import reads as read_tier
@@ -202,7 +208,7 @@ from threetears.evals.analysis.bundle.counted import (
     ordered,
     version_runs,
 )
-from threetears.evals.analysis.bundle.deciding import what_decides
+from threetears.evals.analysis.bundle.deciding import decides_a_choice, what_decides
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.schema.hashing import input_digest
 from threetears.evals.analysis.bundle.trials import (
@@ -513,6 +519,10 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
     (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A quick comparison's rows are decided
     already.
 
+    An aspect with no comparison to count its readings by counts the larger of what its declaration foresees and the most
+    any aspect with one is decided on: an axis its question names may bring more than one, and too many counted early only
+    withholds a call, where too few would lose one later.
+
     :param campaign: The campaign.
     :param aspects: Every aspect of it, in its order.
     """
@@ -536,41 +546,78 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
             for one in aspects
         ],
     )
-    open_: list[tuple[AnalysisContextBundle, Undecided]] = []
+    open_: list[tuple[AnalysisContextBundle, Undecided, set[str]]] = []
+    most = max(
+        (one.undecided.each for one in aspects if one.undecided and one.undecided.tested and one.undecided.open_ended),
+        default=0,
+    )
+    choice = campaign.control is None and all(arm.role != "control" for arm in campaign.planned_arms)
+    rows: dict[str, Callable[[int], int]] = {}
     for one in aspects:
         if one.undecided is None:
             continue
         bundle, label = one.bundle, one.bundle.aspect
         late = counting.late[label]
         undecided = one.undecided._replace(versions=counting.on(label), late=late)
+        if undecided.open_ended and not undecided.tested:
+            undecided = undecided._replace(each=max(undecided.each, most))
+        rows[label] = (
+            partial(_pairs, decides=decides_a_choice(bundle)) if choice else partial(operator.mul, undecided.each)
+        )
         if late and any(late.isdisjoint(pair.arms) for pair in one.looks.pairs):
             # A late version's looks are its own: they spend nothing of what the others may.
             looks = one.looks.over(late)
             undecided = undecided._replace(taken=1 if looks is None else looks.taken)
             _put_looks(bundle, looks)
+        if late:
+            _claim_nothing_of(bundle, late)
         held = {run.version for run in one.runs if run.read and run.first is not None}
+        open_.append((bundle, undecided, held))
+    over_arrivals = counting.over_arrivals(rows)
+    reads = [(one.planned, one.taken) for _, one, _ in open_]
+    at_most = None if over_arrivals is None else called_at_most(over_arrivals, reads)
+    for bundle, undecided, held in open_:
         _put_versions(
             bundle,
             VersionsCounted(
                 counted=len(undecided.versions),
-                late=sorted(version for version in late if version in held),
+                late=sorted(version for version in undecided.late if version in held),
                 unfinished=sorted(undecided.unfinished),
+                called_at_most=at_most if at_most is not None and at_most > SIGNIFICANCE_ALPHA else None,
+                untimed=at_most is None,
             ),
             shown=len(held & set(undecided.versions)),
         )
-        open_.append((bundle, undecided))
     families = called_together(
-        [(next(iter(bundle.multiple_comparisons.families), None), undecided) for bundle, undecided in open_]
+        [(next(iter(bundle.multiple_comparisons.families), None), undecided) for bundle, undecided, _ in open_],
+        at_most=at_most,
     )
-    for (bundle, _), family in zip(open_, families, strict=True):
+    for (bundle, _, _), family in zip(open_, families, strict=True):
         if family is not None:
             _put_families(bundle, [family])
+
+
+def _claim_nothing_of(bundle: AnalysisContextBundle, late: Collection[str]) -> None:
+    """Hold no guardrail of a version that came late: a claim that it is no worse was in no count of looks. One it breached
+    still warns."""
+    held = {"decision": "undecided", "undecided_reason": LATE_COMPARISON}
+    checks = [
+        check.model_copy(update=held) if check.decision == "held" and check.contrast.variant_key in late else check
+        for check in bundle.guardrails.checks
+    ]
+    bundle.guardrails = bundle.guardrails.model_copy(update={"checks": checks})
+    hold_no_late(bundle.frontier.subjects, late)
+
+
+def _pairs(versions: int, *, decides: bool) -> int:
+    """How many pairs a choice's aspect counts over ``versions``; none where its pass rate decides nothing."""
+    return math.comb(versions, 2) if decides else 0
 
 
 def _put_versions(bundle: AnalysisContextBundle, versions: VersionsCounted, *, shown: int | None = None) -> None:
     """Hold which versions the aspect counts, and in its evidence what no run of it says, where its results do not say it
     all (``shown``, how many of the counted ones hold a result here)."""
-    if versions.counted == shown and not versions.late and not versions.unfinished:
+    if versions == VersionsCounted(counted=shown):
         return
     bundle.versions_counted = versions
     if bundle.evidence is not None and (versions.counted != shown or versions.late):

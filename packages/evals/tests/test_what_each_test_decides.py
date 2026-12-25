@@ -47,6 +47,9 @@ _READ_LUCK = {
 _READ_THE_RULE = {
     "threetears/evals/analysis/bundle/comparisons.py": "has every row a campaign is decided on called together",
     "threetears/evals/analysis/campaign_readings.py": "has every pair of a choice called together, and says why a row was not",
+    "threetears/evals/analysis/bundle/assemble.py": (
+        "asks how often a campaign could call anything by luck, where versions joined it with no plan of looks"
+    ),
     "threetears/evals/analysis/bundle/schema.py": "names why a row was held back, as a stored field's type",
     "threetears/evals/analysis/__init__.py": "exports that type, which a host reads off the stored field",
 }
