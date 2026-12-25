@@ -5,6 +5,13 @@ scope: test-speed
 branch: chore/yugabyte-suite-cost
 base: develop
 partition: "Chunks 01-04 in parallel: 01 by the main session on chore/test-speed; 02, 03 and 04 each by one Opus builder in an isolated worktree reset to chore/test-speed's tip after this plan's commit. The main session integrates their branches, runs the Critic per chunk and the boundary suite. Landing (owner rulings 2026-12-15, one lineage; fold the cacheability PRs; #1461's two parts): built first on chore/test-speed from evals/main, the work moved to chore/test-speed-develop, cut from develop, which also folds #1410 and #1492 (test cacheability) and #1461's develop part, and goes to develop as one PR the owner has reviewed; evals/main takes this branch by merge, with its evals-only pieces, and chore/test-speed is retired unmerged. Chunks 05 and 06 follow in a later session, after 01-02 land (06 per the ruling's order). Chunk 07 (owner ruling 2026-12-15, testament areas) by one Opus builder in an isolated worktree once Chunk 01's review clears, since it changes the same gate script. Chunk 08 (owner rulings 2026-12-15, tier-2 footprints and lazy __dir__) by one Opus builder in an isolated worktree from 884c39f8e; it touches conftest.py, tests/clock_isolation.py and the lazy packages' __init__s, which no other chunk does."
+governed_by:
+  - artifact: owner-rulings
+    dispositions:
+      - "2026-12-15 test speed → conforms: the plan carries out that day's approved recommendations"
+  - artifact: project-preferences
+    dispositions:
+      - "tests are contracts (AGENTS.md) → conforms: no assertion, input or tolerance is dropped; a test is grouped, made cheaper or run apart, never made to prove less"
 last_validated: 2026-12-15
 ---
 
@@ -131,7 +138,7 @@ test-speed PR review).
   0.13 s on PostgreSQL) through `tests/pg_template.py`'s kept-schema path; cut the cost at its cause.
 - Measured 2026-12-22, on `packages/agent/memory`:
   - The cost is repeated setup: 78% of the suite's test time over seven days, and 34,605 s of setup against 76 s of calls
-    in nine ordinary tests. A run of 384 tests went out in 269 batches, 240 of them of one test, and each batch starts a
+    in nine ordinary tests. One run went out in 269 batches, 240 of them of one test, and each batch starts a
     cluster and migrates a schema (about 75 s; about 240 s on monad-1). First lever to try: tests that share the
     session's schema travel in one batch (`xdist_group` under `--dist loadgroup`, or a file's tests kept together).
   - monad-1's reds in this suite are slowness, not a fault in a test: its disk takes about 16 ms a forced write (0.5 ms
@@ -143,7 +150,7 @@ test-speed PR review).
     `--dist loadgroup`, and the per-package group is left off there (`tests/require_services.py`, `conftest.py`,
     `.testament.toml`). The mark is added `tryfirst`: testament reads the groups in the same hook, and a mark added
     after it groups nothing (the first measurement was void for that; its test fails without `tryfirst`).
-    Whole suite, 2,145 tests, against the same day's ungrouped nightly run of develop: 34,062 s of test time against
+    Whole suite, against the same day's ungrouped nightly run of develop: 34,062 s of test time against
     64,891 s, 353 batches against 492, and 33 minutes of wall time with the pool to itself (71 minutes ungrouped and
     alone on 2026-12-17). 244 batches still hold one test: tests that migrate a schema of their own, and the `conn`
     fixtures of `packages/agent/acl` and `packages/agent/wake`, which are the next lever.

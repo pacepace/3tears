@@ -14,7 +14,7 @@ runs under `--dist loadgroup`, so a group shares one batch and one migration. Ch
 - `tests/require_services.py` adds the mark, `tryfirst`, since testament reads the groups in the same hook.
 - `conftest.py` leaves the per-package group off in a run naming YugabyteDB.
 - `.testament.toml`: `integration_yugabyte` runs under `--dist loadgroup`. The timing suite is unchanged.
-- Measured over the whole suite (2,145 tests): 34,062 s of test time against 64,891 s ungrouped the same day, and 353
+- Measured over the whole suite: 34,062 s of test time against 64,891 s ungrouped the same day, and 353
   batches against 492.
 - Tests: `tests/enforcement/test_require_services_backstop.py`, `tests/enforcement/test_integration_suite_selection.py`.
 
