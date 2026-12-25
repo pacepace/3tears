@@ -1172,7 +1172,6 @@ def contrast_verdicts(
     verdicts = []
     leads = bundle.multiple_comparisons.exploratory
     for family in ([leads] if leads is not None else []) if exploratory else bundle.multiple_comparisons.families:
-        advised = sum(1 for one in family.comparisons if one.advice is not None)
         for comparison in family.comparisons:
             heading = reading_heading(
                 surface,
@@ -1240,20 +1239,19 @@ def contrast_verdicts(
                     shown_worse=comparison.within_margin,
                     margin_after_results=accepted is not None
                     and any(late.criterion == "margin" for late in bundle.reading_scope.late_criteria),
-                    strong_evidence_worse=small is None and _strong_evidence_worse(comparison, arms=advised),
+                    strong_evidence_worse=small is None and _strong_evidence_worse(family, comparison),
                     words=words,
                 )
             )
     return verdicts
 
 
-def _strong_evidence_worse(comparison: FamilyComparison, *, arms: int) -> bool:
+def _strong_evidence_worse(family: ComparisonFamily, comparison: FamilyComparison) -> bool:
     """Whether an undecided contrast is advised against on strong evidence: its advice is to keep the control, and its
-    evidence that the arm is worse reaches the step the page calls strong
-    (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`) times the ``arms`` advised on. Evidence reaches a figure by
-    chance at most one time in it, so over every arm together a gate on this fails a build whose arms are all the control
-    at most one time in ten. A reading no advice is on is never one: of a page of readings, some would read strong by
-    chance."""
+    evidence that the arm is worse is what the page calls strong (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`,
+    as many times over as :func:`_read_together` says), so a gate on this fails a build exactly where the print calls it so.
+    Evidence reaches a figure by chance at most one time in it, so over every arm together that is a build whose arms are all
+    the control at most one time in ten. A reading no advice is on is never one."""
     if comparison.basis == "direction" or comparison.held_back is not None:
         # Its verdict already calls the drop this was added to catch, at evidence that luck alone seldom reaches; and one
         # that can claim nothing fails no build on what it would have claimed.
@@ -1262,7 +1260,7 @@ def _strong_evidence_worse(comparison: FamilyComparison, *, arms: int) -> bool:
         comparison.verdict == "not_separated"
         and comparison.advice == "keep"
         and comparison.evidence_worse is not None
-        and comparison.evidence_worse >= EVIDENCE_STEPS[1] * arms
+        and comparison.evidence_worse >= EVIDENCE_STEPS[1] * _read_together(family, comparison)
     )
 
 
