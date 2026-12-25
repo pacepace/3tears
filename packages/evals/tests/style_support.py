@@ -43,14 +43,19 @@ def _unnamed(header: str, names: Collection[str]) -> str:
 
 
 #: Among how many comparisons a page says its luck is read.
-_AMONG = re.compile(r"on at least one of these (\d+) comparisons")
+_AMONG = re.compile(r"on any of the campaign's (\d+) deciding comparisons")
 
 
 def _explains_luck(line: str) -> bool:
     """Whether a line is the one that explains luck, over as many comparisons as it says, with what a lead is or not."""
     among = _AMONG.search(line)
     over = int(among[1]) if among else None
-    return any(line == how_to_read_luck(count, leads=leads) for count in (over, over or 1) for leads in (False, True))
+    return any(
+        line == how_to_read_luck(count, rereads=rereads, leads=leads)
+        for count in (over, over or 1)
+        for rereads in (False, True)
+        for leads in (False, True)
+    )
 
 
 def lint_page(markdown: str, *, question: str | None = None, names: Collection[str] = ()) -> list[StyleViolation]:

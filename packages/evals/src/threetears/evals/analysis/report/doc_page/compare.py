@@ -68,7 +68,6 @@ from threetears.evals.analysis.report.doc_page.words import (
     TOO_FEW_ON,
     ENGINE_VERDICTS,
     LEFT_OUT_ON,
-    LUCK_WITHHELD_ON,
     MISSED_GAP,
     MISSED_ON,
     MISSED_UNSHOWN,
@@ -86,6 +85,8 @@ from threetears.evals.analysis.report.doc_page.words import (
     SIZE_VARIES,
     STANDS_ALONE,
     STANDS_CASES,
+    READ_TIMES,
+    READ_TWICE,
     STANDS_LOOK,
     STANDS_ON,
     SURE_COST,
@@ -96,6 +97,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     TRIED_UP_TO,
     TRIES_SAID,
     TRIES_UNKNOWN,
+    VERSIONS_ON,
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import (
@@ -112,9 +114,11 @@ from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LEAD,
     LUCK_UNKNOWN,
+    LUCK_WITHHELD,
     how_to_read_luck,
     luck_said,
     luck_share,
+    not_judged,
     quick_luck,
     shown_means,
     too_few_cases,
@@ -127,6 +131,7 @@ from threetears.evals.analysis.report.setting_words import arm_is_said, left_alo
 from threetears.evals.analysis.report.words import label_case
 from threetears.evals.analysis.report_input import Contrast, Precision, ReportInput
 from threetears.evals.analysis.report_margins import aspect_board
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.stats import paired_detectable_difference
 from threetears.evals.analysis.style import unread_trials_said
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
@@ -332,6 +337,8 @@ def _row(
         read = contrast_luck(report_input, contrast) if contrast is not None else None
         if read is not None:
             luck, so, strength = read.figure, read.verdict(said_arm), read.band
+        elif contrast is not None and (held := not_judged(contrast.luck_withheld)) is not None:
+            so = held.head
         elif contrast is not None:
             so = _by_the_engine(report_input, contrast, said_arm, forms)
         if contrast is not None:
@@ -531,6 +538,34 @@ def _others_said(
     return OTHERS_SAID.format(measure=name, base=base, others="; ".join(parts))
 
 
+def _withheld_said(
+    compared: Sequence[Contrast],
+    places: Sequence[_Place],
+    arms: Sequence[str],
+    measures: Sequence[str],
+    look: PageLook,
+) -> list[str]:
+    """A line for each reason a comparison the table makes is given no luck figure for: of the aspect, where that holds of
+    every version the campaign compares there, else of the versions it holds of, by name, since the others were judged."""
+    said = []
+    for why, held in LUCK_WITHHELD.items():
+        on: dict[str, list[str]] = {}
+        for place, name in places:
+            its = [one for one in compared if one.aspect == place and one.measure in measures]
+            without = {one.arm for one in its if one.luck_withheld == why}
+            if not without & set(arms):
+                continue
+            whole = all(one.luck_withheld == why for one in its)
+            named = "" if whole else listed([look.arm(arm).name for arm in arms if arm in without])
+            on.setdefault(named, []).append(label_case(name))
+        if on:
+            which = [
+                VERSIONS_ON.format(arms=named, places=listed(on[named])) if named else listed(on[named]) for named in on
+            ]
+            said.append(held.long.format(which=listed(which)))
+    return said
+
+
 def _unknown_said(
     report_input: ReportInput,
     compared: Sequence[Contrast],
@@ -607,7 +642,13 @@ def _stands_on(
     tests, kinds = {name for _, name, _ in read}, {kind for _, _, kind in read}
     row = f"{measured} on {test}" if len(tests) > 1 and len(kinds) > 1 else test if len(tests) > 1 else measured
     template = STANDS_ON if len(tests) > 1 or len(kinds) > 1 else STANDS_ALONE
-    parts = [template.format(test=label_case(row), luck=luck_said(surest.luck, over=surest.over), over=over)]
+    # A figure at half the time or more is no footing: the words before it say that nothing is decided. Nor is one beside
+    # "no worse than the margin", which the margin's own test shows whatever the gap's luck.
+    parts = (
+        []
+        if surest.luck >= HALF_THE_TIME or (surest.within and not surest.shown)
+        else [template.format(test=label_case(row), luck=luck_said(surest.luck, over=surest.over), over=over)]
+    )
     arms = [arm, *(one for one in {contrast.control for contrast in compared} if one is not None)]
     depth = _depth(report_input, arms, [place for place, _ in places], forms)
     if alone and depth is not None:
@@ -617,8 +658,9 @@ def _stands_on(
         key=lambda one: one.taken or 0,
         default=None,
     )
-    if looks is not None and looks.planned is None and (looks.taken or 0) > 1:
-        parts.append(STANDS_LOOK.format(count=forms.count(looks.taken or 0).text))
+    if parts and looks is not None and looks.planned is None and (looks.taken or 0) > 1:
+        read_at = READ_TWICE if looks.taken == 2 else READ_TIMES.format(count=forms.count(looks.taken or 0).text)
+        parts.append(STANDS_LOOK.format(times=read_at))
     return " ".join(parts)
 
 
@@ -1011,24 +1053,24 @@ def compare_table(
         for measure in compare.measures
         if any(place not in silent and (measure, place) not in ended for place in places)
     ]
-    for why, said in LUCK_WITHHELD_ON.items():
-        withheld = [
-            label_case(name)
-            for (place, name), arm in ((place, arm) for place in places for arm in arms)
-            if any(
-                contrast is not None and contrast.luck_withheld == why
-                for contrast in (_contrast(compared, place, arm, measure) for measure in compare.measures)
-            )
-        ]
-        if withheld:
-            unread.append(said.format(places=listed(list(dict.fromkeys(withheld)))))
+    unread += _withheld_said(compared, places, arms, compare.measures, look)
     unread += _unknown_said(report_input, compared, places, arms, compare.measures, control.name, look)
     drawn_rows = [row for group in groups for row in group.rows]
     figured = any(row.strength != "none" for row in drawn_rows)
     over = next((one.luck_over for one in compared if one.luck_over is not None), None)
     # The line speaks of what the rows show: with none of what decides here, of a figure's own luck alone.
     decided = over if any(row.strength not in ("lead", "none") for row in drawn_rows) else None
-    explained = how_to_read_luck(decided, leads=any(row.strength == "lead" for row in drawn_rows)) if figured else ""
+    # With none held on any aspect the campaign planned none, and this is the first.
+    looks = [one.looks for one in report_input.aspects if one.looks is not None]
+    explained = (
+        how_to_read_luck(
+            decided,
+            rereads=not looks or any(read_share(one.planned, one.taken) < 1 for one in looks),
+            leads=any(row.strength == "lead" for row in drawn_rows),
+        )
+        if figured
+        else ""
+    )
     if explained and any(one.luck_at_most for one in compared):
         read_once = {one.aspect for one in compared if one.luck is not None} - {
             one.aspect for one in compared if one.luck_at_most

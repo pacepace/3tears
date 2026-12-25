@@ -28,6 +28,7 @@ from threetears.evals.analysis.bundle.comparisons import (
 )
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.cells import cell_ref, unread_arms
+from threetears.evals.analysis.comparison_luck import decided_family
 from threetears.evals.analysis.completeness import bundle_stopped_short
 from threetears.evals.analysis.depth import case_spread
 from threetears.evals.analysis.errors import UnresolvableReference
@@ -73,11 +74,14 @@ from threetears.evals.analysis.report.luck_words import (
     WITHIN_MARGIN,
     LUCK_HEADER,
     LUCK_UNKNOWN,
-    LUCK_WITHHELD_BY,
+    LUCK_WITHHELD,
     SO_HEADER,
     LUCK_ALONE,
     LUCK_AMONG,
-    STRICT_AND_LUCK,
+    inside_clause,
+    luck_aside,
+    not_judged,
+    MARGIN_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
 )
@@ -85,6 +89,7 @@ from threetears.evals.analysis.report.parts.appendix_words import (
     RANGE_HEADER,
     CALLED_HEADER,
     CALLED_LEAD,
+    CALLED_LEAD_DECIDED,
     CALLED_WORDS,
     listed,
 )
@@ -92,7 +97,6 @@ from threetears.evals.analysis.report.parts.words import (
     CALLS_HELD,
     FAMILY_LEVEL_TEMPLATE,
     LEADS_HELD,
-    LUCK_WITHHELD_NOTES,
     NO_LUCK_FOR_ANY,
 )
 from threetears.evals.analysis.report.verdict import (
@@ -303,11 +307,15 @@ def contrast_evidence(
                 *evidence,
             ]
             return " ".join(sentence for sentence in [*lead, *said] if sentence)
-        if luck is not None and comparison.verdict != "not_separated" and not luck.opposed:
+        if luck is not None and comparison.verdict != "not_separated" and not luck.opposed and comparison.delta:
             # An undecided contrast's own words say its luck; a decided one's say what called it.
             several = luck.over is not None and luck.over > 1
-            called = STRICT_AND_LUCK if comparison.verdict == "equivalent" else LUCK_AMONG if several else LUCK_ALONE
-            said.insert(0, called.format(luck=luck.figure, over=luck.over))
+            said.insert(
+                0,
+                MARGIN_AND_LUCK.format(luck=luck_aside(luck.luck, over=luck.over))
+                if comparison.verdict == "equivalent"
+                else (LUCK_AMONG if several else LUCK_ALONE).format(luck=luck.figure, over=luck.over),
+            )
         if paired and luck is not None and comparison.verdict == "not_separated":
             size = page.ruled_change_size(
                 ruler, comparison.delta, places=places, measure=comparison.name, kind=comparison.reading
@@ -979,8 +987,11 @@ def _plan_lines(
 
 
 def _contrast_margin(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
-    """The margin a contrast's reading has — its equivalence margin, or the margin no equivalence test could read."""
-    if (accepted := _accepted_drop(bundle, comparison)) is not None:
+    """The margin a contrast's reading has: its equivalence margin, or the margin no equivalence test could read. Where the
+    aspect accepts a drop on it (:func:`accepted_drop`) it is that drop, where that is what the contrast came to; on one it
+    did not decide, the campaign's own table draws it."""
+    accepted = accepted_drop(bundle, comparison)
+    if accepted is not None and (comparison.within_margin or comparison.verdict == "equivalent"):
         return accepted
     if comparison.equivalence_margin is not None:
         return comparison.equivalence_margin
@@ -992,17 +1003,25 @@ def _contrast_margin(bundle: AnalysisContextBundle, comparison: FamilyComparison
     return bundle.run_margins.get(comparison.name)
 
 
-def _accepted_drop(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
-    """The drop the aspect accepts on its pass rate, in the rate's units, where a comparison shown worse is shown inside
-    it; None for any other comparison."""
-    declared = bundle.declared
-    if not comparison.within_margin or declared is None or declared.margin is None:
+def accepted_drop(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
+    """The drop the aspect accepts on a comparison, in its reading's units: on the pass rate its campaign is decided on, and
+    on the reading a quick comparison's question is asked of. None for any other comparison, and where the aspect accepts
+    none."""
+    declared, decided = bundle.declared, decided_family(bundle)
+    if declared is None or declared.margin is None:
+        return None
+    if decided is None:
+        scale = reading_range((comparison.reading, comparison.name), bundle.measure_catalog, bundle.judged_measures)
+        asked = bundle.question_declared and comparison.advice is not None and scale is not None
+        return question_margin(declared.margin, scale) if asked and scale is not None else None
+    if comparison not in decided.comparisons:
         return None
     return declared.margin / 100 if comparison.reading == "trial" or comparison.whole_pass else None
 
 
 def _margin_text(margin: float, ruler: MeasureRuler, forms: PageForms, comparison: FamilyComparison) -> str:
-    """A margin as the row's reading is stated: on its measure's one ruler, in the unit a change in it is stated in."""
+    """A margin as the row's reading is stated: on its measure's one ruler, in the unit a change in it is stated in. The
+    drop an aspect accepts (:func:`_accepted_drop`), which no measure or run declares, bounds one side alone."""
     declared = forms.in_unit(
         margin * ruler.factor,
         delta_unit(ruler.unit),
@@ -1010,7 +1029,7 @@ def _margin_text(margin: float, ruler: MeasureRuler, forms: PageForms, compariso
         measure=comparison.name,
         kind=comparison.reading,
     )
-    return f"±{declared.text}"
+    return declared.text if comparison.margin_source is None else f"±{declared.text}"
 
 
 def _immaterial_words(
@@ -1025,9 +1044,10 @@ def _immaterial_words(
     return f"; immaterial: the observed delta is inside {where}, which does not show the true difference is that small"
 
 
-def _contrast_reason(comparison: FamilyComparison) -> tuple[VerdictReason, str | None]:
+def _contrast_reason(comparison: FamilyComparison, *, accepts: bool) -> tuple[VerdictReason, str | None]:
     """Why a contrast's verdict is what it is, as a code and, where there is more to say, in the page's words (a
-    stored reason reworded by :func:`~threetears.evals.analysis.report.words.reason_words`)."""
+    stored reason reworded by :func:`~threetears.evals.analysis.report.words.reason_words`). ``accepts`` is whether its
+    aspect accepts a drop on it (:func:`accepted_drop`), which no test of its own then reads."""
     if comparison.verdict == "untested":
         return "untestable", reason_words(comparison.untested_reason)
     if comparison.within_margin:
@@ -1038,6 +1058,10 @@ def _contrast_reason(comparison: FamilyComparison) -> tuple[VerdictReason, str |
         return "inside_margin", None
     if comparison.failed_left_out:
         return "failed_left_out", reason_words(comparison.not_separated_reason)
+    if accepts:
+        # Nothing is read of one its campaign holds back, against the margin or against zero.
+        code: VerdictReason = "not_inside_margin" if comparison.held_back is None else "margin_untested"
+        return code, reason_words(comparison.not_separated_reason)
     if comparison.margin_source is None:
         return "no_margin", reason_words(comparison.not_separated_reason)
     if comparison.equivalence_p_adjusted is None:
@@ -1103,7 +1127,8 @@ def contrast_verdicts(
             )
             margin = _contrast_margin(bundle, comparison)
             ruler = rulers.of(comparison.name, comparison.reading)
-            reason, detail = _contrast_reason(comparison)
+            accepted = accepted_drop(bundle, comparison)
+            reason, detail = _contrast_reason(comparison, accepts=accepted is not None)
             named = arm(comparison.contrast.variant_key, comparison.contrast.apparatus_class_id)
             control = arm(comparison.control.variant_key, comparison.control.apparatus_class_id)
             # Shown worse and shown inside the margin: the build is judged by the margin, and the words say both.
@@ -1128,6 +1153,7 @@ def contrast_verdicts(
                     forms,
                     on_its_bet=_on_its_bet(family, comparison),
                     provable=primary,
+                    decided=family.decided_by is not None or accepted is not None,
                 )
             luck = comparison_change(bundle, comparison) if nothing is None and small is None else None
             verdicts.append(
@@ -1151,13 +1177,13 @@ def contrast_verdicts(
                     if comparison.interval is not None and not nothing
                     else None,
                     p_adjusted=None if nothing else comparison.p_adjusted,
-                    margin=margin,
-                    margin_source="campaign"
-                    if _accepted_drop(bundle, comparison) is not None
-                    else comparison.margin_source,
+                    margin=margin if accepted is None else accepted,
+                    margin_source="campaign" if accepted is not None else comparison.margin_source,
                     materiality=None if nothing else comparison.materiality,
                     luck=luck.luck if luck is not None else None,
                     shown_worse=comparison.within_margin,
+                    margin_after_results=accepted is not None
+                    and any(late.criterion == "margin" for late in bundle.reading_scope.late_criteria),
                     strong_evidence_worse=small is None and _strong_evidence_worse(comparison, arms=advised),
                     words=words,
                 )
@@ -1192,7 +1218,13 @@ def _on_its_bet(family: ComparisonFamily, comparison: FamilyComparison) -> bool:
 
 
 def _verdict_cell(
-    verdict: Verdict, comparison: FamilyComparison, family: ComparisonFamily, luck: ChangeLuck | None, added: str
+    verdict: Verdict,
+    comparison: FamilyComparison,
+    family: ComparisonFamily,
+    luck: ChangeLuck | None,
+    added: str,
+    *,
+    withheld: str | None,
 ) -> str:
     """What a contrast came to as the contrasts table's cell says it, the arms left to the row's own columns: by its
     luck where it holds one, the luck column beside it holding the figure; else that it is undecided, or what it is
@@ -1203,10 +1235,14 @@ def _verdict_cell(
     :param family: Its family.
     :param luck: What its change comes to by luck; None where it holds none.
     :param added: What its words add to the decision (:func:`_added_words`).
+    :param withheld: Why it is given no luck figure; where that is that nothing is claimed of it, the cell says so and why,
+        and a line under the table says it whole.
     :return: The cell's text.
     """
     if verdict.outcome == "untested" or _on_its_bet(family, comparison):
         return verdict.words
+    if (held := not_judged(withheld)) is not None:
+        return held.aside
     if luck is not None:
         return luck.verdict() + added
     return UNDECIDED_NO_LUCK + added if verdict.outcome == "not_separated" else verdict.words
@@ -1240,12 +1276,14 @@ def _contrast_words(
     *,
     on_its_bet: bool = False,
     provable: bool = False,
+    decided: bool = False,
 ) -> str:
     """A tested contrast's verdict in words: the verdict naming the arm and the control (``arms``) by label, why where
     there is more to say, its margin, materiality. An undecided contrast the bet read, and every secondary reading of a
     family decided on its primary, says where the arm stands (``v2 ahead of v1, undecided``), never that the evidence
     leaves the arms undecided; any other undecided one is said by its luck where it holds one; a question's undecided primary (``provable``), which its bet can still decide, says its
-    proof is pending (``v2 ahead of v1, proof pending``)."""
+    proof is pending (``v2 ahead of v1, proof pending``). One a campaign is ``decided`` on that its margin's test shows
+    inside says what every page of the campaign says of it (``v2 against v1 no worse than the margin``)."""
     luck = comparison_change(bundle, comparison) if comparison.verdict == "not_separated" else None
     if on_its_bet:
         said = standing_words(
@@ -1258,6 +1296,8 @@ def _contrast_words(
     elif luck is not None:
         # What a measure with no range leaves out is counted once, by the words added after it.
         said = luck.clause(*arms, why=not comparison.failed_left_out)
+    elif decided and comparison.verdict == "equivalent":
+        said = inside_clause(*arms, worse=False)
     else:
         said = comparison_words(comparison.verdict, *arms, higher_is_better=comparison.higher_is_better)
         said += f", {WITHIN_MARGIN}" if comparison.within_margin else ""
@@ -1417,7 +1457,7 @@ def _contrast_table_rows(
                 drawn if comparison.delta is not None else None,
                 heading,
                 # Why it draws none, as its own row says it.
-                why=unvaried or (None if why is None else LUCK_WITHHELD_BY[why].partition(": ")[2]),
+                why=unvaried or (None if why is None else LUCK_WITHHELD[why].why),
             )
             control_ok = charts.drawable(
                 comparison.control.variant_key, comparison.control.n_cases, (0.0, 0.0), heading
@@ -1475,6 +1515,7 @@ def _contrast_table_rows(
                             family,
                             luck,
                             _added_words(comparison, margin, verdict.heading, ruler, forms, by_luck=luck is not None),
+                            withheld=why,
                         )
                     ),
                     "cases": TableCell(
@@ -1523,7 +1564,7 @@ def _withheld_note(laid: _ContrastRows) -> list[ReportBlock]:
     notes: list[ReportBlock] = [_note(said) for said in laid.unknown]
     for why, rows in laid.withheld.items():
         which = NO_LUCK_FOR_ANY if len(rows) == len(laid.shown) else "; ".join(rows)
-        notes.append(_note(LUCK_WITHHELD_NOTES[why].format(which=which)))
+        notes.append(_note(LUCK_WITHHELD[why].long.format(which=which)))
     return notes
 
 
@@ -1607,7 +1648,7 @@ def _comparison_blocks(
         ]
         blocks += _withheld_note(laid)
         if laid.lucky:
-            blocks.append(_note(CALLED_LEAD))
+            blocks.append(_note(CALLED_LEAD if decided_family(bundle) is None else CALLED_LEAD_DECIDED))
             if any(
                 _contrast_margin(bundle, one) is not None
                 for family in comparisons.families
@@ -2094,6 +2135,7 @@ def report_cell_labels(bundle: AnalysisContextBundle, *, arm_labels: Mapping[str
 
 
 __all__ = [
+    "accepted_drop",
     "aspect_verdict",
     "claim_share_plans",
     "contrast_advice",

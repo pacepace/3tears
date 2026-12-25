@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, read_against_no_margin, snapshot_of
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
@@ -101,9 +101,10 @@ def _body(page: DocPage) -> str:
 
 
 def _luck(arm: str, luck: float | None, delta: float) -> _Change:
-    """Kairo's pass-rate contrast for one arm, its luck and change replaced."""
+    """Kairo's pass-rate contrast for one arm, its luck and change replaced, and read against no margin."""
 
     def change(held: dict[str, Any]) -> None:
+        read_against_no_margin(held)
         for contrast in held["contrasts"]:
             if (contrast["arm"], contrast["measure"]) == (arm, "passed"):
                 contrast.pop("luck", None)
@@ -167,7 +168,7 @@ def test_luck_withheld_for_unequal_repeats_is_explained_once_under_the_table() -
 
     assert [row.luck for row in _rows(page)] == [LUCK_UNKNOWN] * 2
     assert page.compare is not None
-    said = "Luck is not measured on Character adherence (v2): the two ran different numbers of repeats."
+    said = "No luck figure for Character adherence (v2): the two ran different numbers of repeats."
     assert [note for note in page.compare.notes if "repeats" in note] == [said]
 
 
@@ -186,7 +187,8 @@ def test_under_the_table_one_line_says_what_its_drawn_line_and_luck_are_then_the
 
     once, scaled = _page(_comparing([_OTHER], ["passed"])), _page(_comparing([_OTHER], ["passed"]), twice)
     line = (
-        f"The magenta line is where the true change likely lies; the upright line is no change. {how_to_read_luck(16)}"
+        f"The magenta line is where the true change likely lies; the upright line is no change. "
+        f"{how_to_read_luck(16, rereads=True)}"
     )
     promised = shown_means(0.05, fewest=299)
 
@@ -246,6 +248,7 @@ def test_a_long_table_names_the_rows_luck_gives_at_least_half_the_time_in_one_li
 
     def aspects(count: int, *, first: float = 0.7) -> _Change:
         def change(held: dict[str, Any]) -> None:
+            read_against_no_margin(held)
             passed = [c for c in held["contrasts"] if c["measure"] == "passed"]
             for at in range(1, count):
                 _another_aspect(held, f"place {at}")
@@ -613,7 +616,7 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
     order += [
         "Passed every check",
         "of the time",
-        how_to_read_luck(16),
+        how_to_read_luck(16, rereads=True),
         shown_means(0.05, fewest=299),
         "Another arm was also tested",
     ]

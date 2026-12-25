@@ -541,7 +541,7 @@ def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pair
     """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, nothing separates them:
     the lead and the aspect's fold say so plainly, never each tied pair, which stays in the scorecard."""
     shape = _three_arms((0, 0, 0), control=False, question="")
-    pairs = pairs_words(shape.readings, "grounding", marked=False)
+    pairs = pairs_words(shape.readings, "grounding", None, marked=False)
     assert pairs is not None and "leaves C and R-ground undecided" in pairs, "the control: the pairs say a tie"
 
     page = shape.page()
@@ -593,7 +593,7 @@ def test_a_tie_a_margin_settles_is_no_tie() -> None:
 
 def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead() -> None:
     """Both arms pass all 20 cases under a 20-point margin: the row reads no worse than the margin, which answers the
-    question, while the equivalence test on the pass rate does not separate. One rule decides it for every surface:
+    question, and its comparison is typed so (owner ruling, 2026-12-24). One rule decides it for every surface:
     no tie, so the page leads on the row and the fold says it."""
     shape = shape_of(
         "margin",
@@ -607,7 +607,7 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
         for comparison in family.comparisons
         if comparison.reading == "trial"
     ]
-    assert row.reading == "within_margin" and trial == ["not_separated"], "the control"
+    assert row.reading == "within_margin" and trial == ["equivalent"], "the control"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")

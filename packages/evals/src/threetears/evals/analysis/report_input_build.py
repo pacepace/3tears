@@ -1237,10 +1237,10 @@ class _Builder:
         """What two arms' contrast holds of luck in a campaign with no control. A choice is decided on the pass rate of
         every pair of arms, so such a pair holds the figure and the interval it is called by; everything else is a lead."""
         versions = aspect.versions_counted
-        if versions is not None and any(versions.waits_on(control, arm)):
-            return luck_unread(luck, "unfinished")
         if versions is not None and {control, arm} & set(versions.late):
             return luck_unread(luck, "late")
+        if versions is not None and any(versions.waits_on(control, arm)):
+            return luck_unread(luck, "unfinished")
         looks = aspect.reading_scope.looks
         readings = self.bundle.readings
         pairs = [one for one in readings.pairs if kind == "trial" and one.aspect == aspect.aspect]

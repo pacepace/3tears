@@ -16,6 +16,7 @@ Contracts held here, on one stored bundle read both ways:
 
 from __future__ import annotations
 
+import html
 import re
 
 import pytest
@@ -106,7 +107,7 @@ def test_no_part_of_an_aspect_page_prints_a_retired_wording(held: bool) -> None:
 
 def test_the_line_that_explains_luck_stands_once_on_the_first_screen() -> None:
     page = kairo_page()
-    for said in (campaign_report_markdown(page), re.sub(r"<[^>]+>", "", campaign_report_html(page))):
+    for said in (campaign_report_markdown(page), html.unescape(re.sub(r"<[^>]+>", "", campaign_report_html(page)))):
         for line in (how_to_read_luck(16), shown_means(0.05, fewest=299)):
             assert said.count(line) == 1
             assert said.index(line) < said.index("Scorecard")
@@ -234,7 +235,10 @@ def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> Non
     report = build_code_only_report(aspect, assembled_at="2026-10-31T00:00:00+00:00")
     decided = [one for family in aspect.multiple_comparisons.families for one in family.comparisons]
     typed = [verdict for verdict in report.verdicts if verdict.kind == "contrast"]
-    assert [verdict.outcome for verdict in typed] == [one.verdict for one in decided]
+    # A drop shown worse and shown inside the margin accepted fails no build (owner ruling, 2026-12-24).
+    called = ["equivalent" if one.within_margin else one.verdict for one in decided]
+    assert [verdict.outcome for verdict in typed] == called
+    assert [verdict.shown_worse for verdict in typed].count(True) == 1, "the pass rate's drop, and no cost"
     assert [verdict.p_adjusted for verdict in typed] == [one.p_adjusted for one in decided]
 
 

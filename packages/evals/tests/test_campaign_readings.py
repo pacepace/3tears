@@ -17,7 +17,7 @@ from typing import Literal
 import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, campaign_kind, campaign_readings
-from threetears.evals.analysis.campaign_readings import AspectReading, margin_open, reading_name
+from threetears.evals.analysis.campaign_readings import AspectReading, held_open, margin_open, reading_name
 from threetears.evals.analysis.floors import evaluate_floor, floor_projection, floor_readings, floor_subject, read_floor
 from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
@@ -219,6 +219,7 @@ def _moved(rng: random.Random, control: Sequence[int], shift: int) -> list[int]:
 async def test_a_one_aspect_floor_and_the_row_s_margin_on_the_same_rate_never_disagree() -> None:
     rng = random.Random(846)
     seen: set[tuple[str, bool]] = set()
+    waited = False
     for index in range(14):
         margin = rng.choice([5.0, 10.0, 20.0])
         control, v2 = _shares(rng, (-3, -2, -1, 0, 1, 2, 3)[index % 7])
@@ -243,8 +244,11 @@ async def test_a_one_aspect_floor_and_the_row_s_margin_on_the_same_rate_never_di
                 candidate=row.arm_label,
             )
             pass_rate = next(rate for rate in verdict.rates if rate.rate.measure is None)
-            # Held is the row's drop shown within its margin, whatever the row is called.
-            assert (pass_rate.outcome == "held") == row.within_margin
+            # Held is the row's drop shown within its margin, whatever the row is called. A row that waits for the trials the
+            # setup lost is shown nothing of, and the floor reads the trials that were graded.
+            waits = held_open(row, shape.bundles["billing"]) == "lost"
+            assert (pass_rate.outcome == "held" and not waits) == row.within_margin
+            waited |= waits and pass_rate.outcome == "held"
             assert row.within_interval is not None and pass_rate.rate.interval is not None
             assert row.within_interval == pytest.approx(tuple(100 * end for end in pass_rate.rate.interval))
             if row.reading == "within_margin":
@@ -252,7 +256,7 @@ async def test_a_one_aspect_floor_and_the_row_s_margin_on_the_same_rate_never_di
                 # clause reads holds, so it may stay unclear on a check's rate beside the row.
                 assert row.reason == pass_rate.reason.stored() and status.status in ("held", "unclear")
             seen.add((row.reading, row.within_margin))
-    assert {reading for reading, _ in seen} == {"better", "worse", "within_margin", "unclear"}
+    assert {reading for reading, _ in seen} == {"better", "worse", "within_margin", "unclear"} and waited
 
 
 async def test_two_candidates_are_corrected_together() -> None:

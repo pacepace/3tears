@@ -12,12 +12,14 @@ import pytest
 from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.report.luck_words import (
     HOW_TO_READ_LUCK,
+    how_to_read_luck,
     luck_band,
     luck_beside,
     luck_said,
     luck_share,
     luck_verdict,
 )
+from threetears.evals.analysis.style import lint_prose
 
 
 @pytest.mark.parametrize(
@@ -115,3 +117,22 @@ def test_a_figure_takes_the_place_of_the_tag_a_verdict_carries() -> None:
         "costs 27% more (luck 6%), within the margin"
     )
     assert luck_beside("likely worse", 0.06) == "likely worse (luck 6%)"
+    among = luck_beside("no clear difference", 0.7, over=16)
+    assert among == "no clear difference (luck 50% or more)", "among several it is the most that luck alone would do"
+
+
+@pytest.mark.parametrize(
+    ("over", "rereads", "counts"),
+    [
+        (1, False, ""),
+        (1, True, ", counting every time it may be read"),
+        (16, False, " on any of the campaign's 16 deciding comparisons"),
+        (16, True, " on any of the campaign's 16 deciding comparisons, counting every time it may be read"),
+    ],
+)
+def test_what_luck_is_says_all_that_the_figure_counts(over: int, rereads: bool, counts: str) -> None:
+    said = how_to_read_luck(over, rereads=rereads)
+    assert said.startswith(f"“Luck” is how often two identical versions would differ at least this much{counts}")
+    assert ("counting" in said, "comparisons" in said) == (rereads, over > 1)
+    # The bands' three edges stand in one line on purpose, which the lint would have a table of.
+    assert {found.rule for found in lint_prose(said)} <= {"numerals"}, "short enough to read in one go"

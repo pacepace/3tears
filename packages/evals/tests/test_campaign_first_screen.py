@@ -123,7 +123,7 @@ async def test_the_first_screen_runs_title_question_lead_warning(screen: str, ma
     # not a first-screen line.
     assert opening(page) == [
         ("verdict", _CHANGE_LEAD),
-        ("comparisons", how_to_read_luck(2)),
+        ("comparisons", how_to_read_luck(2, rereads=True)),
         ("comparisons", shown_means(0.05, fewest=20)),
     ]
 

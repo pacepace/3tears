@@ -283,7 +283,7 @@ async def test_a_broken_floor_s_warning_is_one_line_under_the_verdict_never_abov
     header = [block for block in report.blocks if block.section == "header"]
     sources = [block.source for block in header if isinstance(block, DisclosureBlock)]
     said = [block.text for block in header if isinstance(block, DisclosureBlock)]
-    explained = [how_to_read_luck(1), shown_means(0.05, fewest=20)]
+    explained = [how_to_read_luck(1, rereads=True), shown_means(0.05, fewest=20)]
     under = [text for text in said[sources.index("verdict") + 1 :] if text not in explained]
     assert under[0] == warning, "the warning is under the verdict and the lines that explain its luck"
     markdown = report_markdown(report)

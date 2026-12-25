@@ -35,7 +35,7 @@ from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_WITHHELD, QUICK_LUCK
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
@@ -323,6 +323,53 @@ async def test_a_margin_s_switch_waits_only_for_trials_that_could_take_it_past(l
     result = await _compared(arms, 100, k=1, question="Is v2 no worse than v1?", margin=0.05)
     (row,) = _rows(result)
     assert (row.advice, row.held_back) == (advice, None if advice == "switch" else "lost")
+
+
+_INSIDE = ("equivalent", False, "within_margin", True, "switch", False)
+_DROP_INSIDE = ("regressed", True, "worse", True, "switch", False)
+_OPEN = ("not_separated", False, "unclear", False, "keep", False)
+_WORSE = ("regressed", False, "worse", False, "keep", True)
+
+
+@pytest.mark.parametrize(
+    ("v1", "v2", "lost", "margin", "reads", "says"),
+    [
+        ([1] * 100, [1] * 100, ((), ()), 0.05, _INSIDE, "v2 against v1 no worse than the margin (margin 5 pts)"),
+        ([1] * 300, [0] * 9 + [1] * 291, ((), ()), 0.05, _DROP_INSIDE, "v2 worse than v1, within the margin"),
+        ([0] * 10 + [1] * 90, [1] * 88 + [0] * 12, ((), ()), 0.10, _OPEN, "v2 behind v1, proof pending"),
+        # Every answer of v2's that was graded is right, and the grader could not read the twelve that were not.
+        ([1] * 60, [1] * 48 + [0] * 12, ((), range(48, 60)), 0.10, _OPEN, "12 of the arm's 60 trials were not graded"),
+        # As many lost on each side, enough of them to take a drop that is shown past the margin.
+        (
+            [1] * 800,
+            [0] * 48 + [1] * 752,
+            (range(700, 744), range(300, 344)),
+            0.11,
+            _WORSE,
+            "v2 worse than v1, decided at",
+        ),
+    ],
+    ids=["every case alike", "a drop inside", "open", "one side lost its wrong answers", "both lost, past it"],
+)
+async def test_a_question_with_a_margin_is_one_reading_wherever_it_is_said(
+    v1: list[int],
+    v2: list[int],
+    lost: tuple[Collection[int], Collection[int]],
+    margin: float,
+    reads: tuple[Any, ...],
+    says: str,
+) -> None:
+    """Its verdict, its row on the page, its advice and its gate are read off the margin's one test, and never one of them
+    off another: a page that says "no worse than the margin" beside a print that says undecided, or a switch advised by a
+    build that fails, are two answers to one question."""
+    arms = {"v1": _arm("v1", v1, lost=lost[0]), "v2": _arm("v2", v2, lost=lost[1])}
+    result = await _compared(arms, len(v1), k=1, question="Is v2 no worse than v1?", margin=margin)
+    ((row,), (on_page,)) = _rows(result), result.page.readings.readings
+    failed = result.gate().failed
+    assert (row.verdict, row.within_margin, on_page.reading, on_page.within_margin, row.advice, failed) == reads
+    assert says in str(result) and result.exit_code() == (4 if failed else 0)
+    assert (reads is _INSIDE) == ("v2 no worse than the margin." in campaign_report_markdown(result.page))
+    assert "No margin is declared on these" not in campaign_report_markdown(result.page)
 
 
 async def test_a_drop_shown_stays_shown_where_lost_trials_leave_only_its_margin_open() -> None:
@@ -828,15 +875,13 @@ async def test_a_row_held_back_prints_no_luck_and_no_range(tmp_path: Path) -> No
     is no figure, and why."""
     _, disagree = await _continued((10, 0), (0, 40), tmp_path)
     arms = {"v1": _arm("v1", [0] * 6 + [1] * 34, lost=range(34, 40)), "v2": _arm("v2", [1] * 34 + [0] * 6)}
-    for result, why in (
-        (disagree, "the earlier cases and the later ones show different changes"),
-        (await _compared(arms, 40, k=1), "the trials that were not graded leave the gap open"),
-    ):
+    for result, why in ((disagree, LUCK_WITHHELD["disagree"]), (await _compared(arms, 40, k=1), LUCK_WITHHELD["lost"])):
         ((_, luck),) = _luck_of(result)
         assert luck is None
         for page in (campaign_report_markdown(result.page), report_markdown(result.report)):
             assert "of the time" not in page and "clearly" not in page and "likely better" not in page
-        assert f"No luck figure for these changes: {why}" in campaign_report_markdown(result.page)
+        page = campaign_report_markdown(result.page)
+        assert f"({why.short})" in page and why.long.format(which="these changes") in page
 
 
 async def test_a_quick_page_says_its_luck_is_a_ceiling_over_every_read() -> None:

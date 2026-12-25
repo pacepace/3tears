@@ -230,11 +230,11 @@ def luck_called(
 def luck_unread(held: Mapping[str, Any], why: str) -> dict[str, Any]:
     """A contrast's luck where nothing is claimed of it: the control's level it holds, and why no figure is given.
 
-    :param held: What it holds of luck.
+    :param held: What it holds of luck; empty where its cases were never paired, which hides none of this.
     :param why: Why, as ``Contrast.luck_withheld`` says it.
-    :return: The contrast's fields; empty where it holds none.
+    :return: The contrast's fields.
     """
-    return {**_level(held), "luck_withheld": why} if held else {}
+    return {**_level(held), "luck_withheld": why}
 
 
 def _level(held: Mapping[str, Any]) -> dict[str, Any]:

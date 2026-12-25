@@ -214,7 +214,7 @@ async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_
     matrix = _table(page, "scorecard")
     (steady,) = matrix.rows
     assert _by_arm(matrix, steady)[CANDIDATE_LABEL].flag == (
-        "no clear difference (luck almost always); unclear against the margin; floor held"
+        "no clear difference (luck 50% or more); unclear against the margin; floor held"
     )
     assert "The floor held on" not in campaign_report_markdown(page)
     # The held floor has nothing left to show: only the row is to settle.
@@ -503,14 +503,14 @@ def test_a_cell_is_marked_with_its_floor_s_status_only_where_the_floor_reads_oth
         "v2": "no worse than the margin (luck 25%); floor unclear",
         # v3 ran each case twice where production ran it once, so its luck is withheld.
         "v3": "unclear, no luck figure",
-        "v4": "differed on only 2 cases, too few to tell (luck often); unclear against the margin; floor broken",
+        "v4": "differed on only 2 cases, too few to tell (luck 50% or more); unclear against the margin; floor broken",
     }
     assert flags["billing"] == {
         "production": "18 of 20 cases",
         # Worse is against zero (owner ruling, 2026-12-24), so the cell says beside it that the drop breaks the floor.
         "v2": "shown worse (luck 2%); floor broken",
-        "v3": "differed on only 1 case, too few to tell (luck often); unclear against the margin",
-        "v4": "differed on only 1 case, too few to tell (luck often); unclear against the margin",
+        "v3": "differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin",
+        "v4": "differed on only 1 case, too few to tell (luck 50% or more); unclear against the margin",
     }
 
 

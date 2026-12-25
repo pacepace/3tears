@@ -55,7 +55,7 @@ from threetears.evals.analysis.agreement import (
 )
 from threetears.evals.analysis.judge_drift import judge_drift
 from threetears.evals.analysis.shown import called_at_most
-from threetears.evals.analysis.significance import looks_alpha
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.style import LATE_COMPARISON
 from threetears.evals.analysis.judge_noise import with_rescore_noise
@@ -489,8 +489,6 @@ def assemble_context_bundle(
     read = _assembled(campaign, aspect=aspect, storage=storage, insights_as_of=insights_as_of, profile=profile)
     bundle = read.bundle
     if len(campaign.aspects) <= 1:
-        if read.pairs:
-            (bundle.checks,) = aa_checks([read.pairs])
         _call_together(campaign, [read])
     elif read.undecided is not None:
         _put_versions(bundle, VersionsCounted(unfinished=sorted(read.undecided.unfinished)))
@@ -520,8 +518,8 @@ class _Assembled(NamedTuple):
 def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> None:
     """Settle which versions the campaign counts on each aspect, call every row it is decided on together, over all its
     aspects, and write each aspect's back
-    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A quick comparison's rows are decided
-    already.
+    (:func:`~threetears.evals.analysis.bundle.comparisons.called_together`), with its A/A checks, read at the looks its
+    calls are. A quick comparison's rows are decided already.
 
     An aspect with no comparison to count its readings by counts the larger of what its declaration foresees and the most
     any aspect with one is decided on: an axis its question names may bring more than one, and too many counted early only
@@ -602,18 +600,37 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
     for (bundle, *_), family in zip(open_, families, strict=True):
         if family is not None:
             _put_families(bundle, [family])
-    for one in aspects:
+    read_at = {bundle.aspect: (undecided.planned, undecided.taken) for bundle, undecided, *_ in open_}
+    checked = aa_checks(
+        [one.pairs for one in aspects], [read_at.get(one.bundle.aspect, _looks_of(one)) for one in aspects]
+    )
+    for one, checks in zip(aspects, checked, strict=True):
+        if one.pairs:
+            one.bundle.checks = checks
         _mark_inside_the_margin(one.bundle)
 
 
+def _looks_of(one: _Assembled) -> tuple[int | None, int | None]:
+    """The looks a quick comparison's readings are read at: no campaign settles which of its versions came late."""
+    looks = one.bundle.reading_scope.looks
+    return (None, 1) if looks is None else (looks.planned, looks.taken)
+
+
 def _mark_inside_the_margin(bundle: AnalysisContextBundle) -> None:
-    """Mark each comparison a campaign is decided on that is called worse and is also shown inside the margin accepted on
-    it (``FamilyComparison.within_margin``), each by its own test: the pass rate against the drop the aspect accepts,
-    where it accepts one, as a change's row reads it (:func:`~threetears.evals.analysis.floors.margin_held`); any other
-    against its measure's margin, by its equivalence. A quick comparison marks its own, by the test its advice is read by."""
+    """Read each comparison a campaign is decided on against the margin accepted on it, by the margin's own test, and hold
+    what it shows where every page and gate reads it: ``equivalent`` for one called neither better nor worse, and
+    ``FamilyComparison.within_margin`` beside a call that it is worse. So a drop that is inside passes a build whatever
+    its size, and one row has one word.
+
+    The pass rate is read against the drop the aspect accepts, where it accepts one, as a change's row reads it
+    (:func:`~threetears.evals.analysis.floors.margin_held`). Any other is read against its measure's margin, by its
+    equivalence, at the part of the 5% this look may spend, as its call is: read at 5% every time, a drop as big as the
+    margin would be let through far more often than 1 time in 20. A quick comparison marks its own, by the test its
+    advice is read by. A comparison held for the trials the setup lost is left as it is: what they hide could as well be a
+    drop past the margin."""
     accepts = bundle.declared is not None and bundle.declared.margin is not None
     looks = bundle.reading_scope.looks
-    level = looks_alpha(None if looks is None else looks.planned)
+    level = SIGNIFICANCE_ALPHA * (read_share(None, None) if looks is None else read_share(looks.planned, looks.taken))
 
     def inside(comparison: FamilyComparison) -> bool:
         control, arm = comparison.control.variant_key, comparison.contrast.variant_key
@@ -624,7 +641,11 @@ def _mark_inside_the_margin(bundle: AnalysisContextBundle) -> None:
         return comparison.equivalence_p_adjusted is not None and comparison.equivalence_p_adjusted < level
 
     def marked(one: FamilyComparison) -> FamilyComparison:
-        return one.model_copy(update={"within_margin": one.verdict == "regressed" and inside(one)})
+        if one.verdict not in ("regressed", "not_separated") or one.held_back == "lost" or not inside(one):
+            return one
+        if one.verdict == "regressed":
+            return one.model_copy(update={"within_margin": True})
+        return one.model_copy(update={"verdict": "equivalent", "not_separated_reason": None})
 
     _put_families(
         bundle,
@@ -704,9 +725,6 @@ def assemble_aspects(
         _assembled(campaign, aspect=aspect.label, storage=storage, insights_as_of=insights_as_of, profile=profile)
         for aspect in campaign.aspects
     ]
-    if any(one.pairs for one in assembled):
-        for one, checks in zip(assembled, aa_checks([one.pairs for one in assembled]), strict=True):
-            one.bundle.checks = checks
     _call_together(campaign, assembled)
     return [one.bundle for one in assembled]
 
@@ -1424,7 +1442,6 @@ def _assembled(
             run_margins=bundle.run_margins,
             standard=standard,
             deciding=deciding,
-            looks=(planned_looks, looks.taken if looks is not None else 1),
             unfinished=unfinished,
         )
     # The judge checked against itself, in the judge's own table only: each judged arm's re-score noise and each

@@ -21,7 +21,14 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import LATER_DOCS, PROTOTYPE1_DOCS, converted_doc, make_quick, snapshot_of
+from packages.evals.tests.report_doc_support import (
+    LATER_DOCS,
+    PROTOTYPE1_DOCS,
+    converted_doc,
+    make_quick,
+    read_against_no_margin,
+    snapshot_of,
+)
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
@@ -33,7 +40,7 @@ from threetears.evals.analysis.report.keys.resolve import format_figure, resolve
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
 from threetears.evals.analysis.report.parts.words import SHARED_CASES, cases_counted
 from threetears.evals.analysis.report_input import ReportInput
-from threetears.evals.analysis.stats import paired_detectable_difference
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, paired_detectable_difference
 from threetears.evals.kernel.report_doc import ReportDoc
 
 _KAIRO = "prototype3/kairo"
@@ -83,10 +90,13 @@ def _set(**fields: Any) -> _Change:
     return lambda doc: doc.update(fields)
 
 
-def _tests(*lucks: tuple[float, float], measure: str = "passed") -> _Change:
-    """The lead aspect again on as many more as it takes, each test's luck and change on one measure replaced."""
+def _tests(*lucks: tuple[float, float], measure: str = "passed", inside: bool = False) -> _Change:
+    """The lead aspect again on as many more as it takes, each test's luck and change on one measure replaced: read
+    against no margin, or, ``inside``, each shown within the one its campaign accepts."""
 
     def change(held: dict[str, Any]) -> None:
+        if not inside:
+            read_against_no_margin(held)
         lead = copy.deepcopy(held["aspects"][0])
         cost = held["measures"][_COST]
         contrasts = [c for c in held["contrasts"] if c["arm"] == _OTHER and c["measure"] in ("passed", _COST)]
@@ -97,11 +107,15 @@ def _tests(*lucks: tuple[float, float], measure: str = "passed") -> _Change:
         found = [c for c in held["contrasts"] if (c["arm"], c["measure"]) == (_OTHER, measure)]
         for contrast, (luck, delta) in zip(found, lucks, strict=True):
             contrast.update(luck=luck, delta=delta)
+            if inside and luck <= SIGNIFICANCE_ALPHA:
+                contrast.update(verdict="regressed", within_margin=True)
 
     return change
 
 
 def _no_control(held: dict[str, Any]) -> None:
+    """A choice, which reads its options against no margin."""
+    read_against_no_margin(held)
     for arm in held["arms"]:
         if arm.get("role") == "control":
             arm.update(role="challenger", reference=True)
@@ -181,11 +195,23 @@ def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:
     _, text = _strip(_page(arms=(_QWEN, _OTHER)))["sure"]
 
     assert text.split("\n") == [
-        "qwen3.8-flash: **clearly costs more**, **quality clearly worse**. "
+        # Both are inside the 15 points the campaign accepts, and one is shown worse besides (owner ruling, 2026-12-24).
+        "qwen3.8-flash: **clearly costs more**, **quality shown worse, within the margin**. "
         "Pass rate: luck alone would do this under 0.1% of the time, over 16 comparisons.",
-        # Read alone its loss was likely; over the campaign's comparisons it is not (owner ruling, 2026-12-24).
-        "1017: **clearly costs more**, **quality undecided**. "
+        "1017: **clearly costs more**, **quality no worse than the margin**. "
         "Cost: luck alone would do this under 0.1% of the time, over 16 comparisons.",
+    ]
+
+
+def test_a_change_no_worse_than_the_margin_stands_on_no_luck_of_its_gap() -> None:
+    """ "No worse than the margin. Luck alone would do this 28% of the time" reads as doubt of what the margin's own test
+    shows; the table under it holds the gap's figure."""
+    page = _page(_set(compare={"arms": [_QWEN, _OTHER], "measures": ["passed"]}))
+
+    assert _strip(page)["sure"][1].split("\n") == [
+        "qwen3.8-flash: **quality shown worse, within the margin**. "
+        "Luck alone would do this under 0.1% of the time, over 16 comparisons.",
+        "1017: **quality no worse than the margin**.",
     ]
 
 
@@ -196,6 +222,12 @@ def test_a_line_of_several_arms_keeps_what_is_clear_or_likely() -> None:
         "1017: **clearly costs more** in all 3 tests, **quality partly shown** (likely worse on 1 of 3). "
         "Pass rate: luck alone would do this 5% of the time, over 16 comparisons."
     )
+
+
+def test_a_line_of_several_arms_says_on_which_test_a_drop_inside_the_margin_is_shown() -> None:
+    page = _page(arms=(_QWEN, _OTHER), given=(_tests((0.05, -0.1), (0.9, 0.01), (0.2, 0.07), inside=True),))
+
+    assert "**quality partly shown** (shown worse, within the margin on 1 of 3). " in _strip(page)["sure"][1]
 
 
 def test_each_of_several_arms_keeps_its_own_line_in_every_form() -> None:
@@ -580,7 +612,7 @@ def test_a_quality_row_draws_its_likely_range_against_no_change_and_says_it_in_w
 
     assert row.range is not None and row.range.low < row.range.change < row.range.high
     # The interval the campaign's call is made on (owner ruling, 2026-12-24): it reaches past no change, as the words say.
-    assert row.range.text == "-7.4 to +2.6 pts" and row.so == "no clear difference"
+    assert row.range.text == "-7.4 to +2.6 pts" and row.so == "1017 no worse than the margin"
     assert "likely -7.4 to +2.6 pts" in drawn and 'class="viz-zero"' in drawn
     assert f"<title>Change {row.change}, likely -7.4 to +2.6 pts</title>" in drawn, "said to who cannot see it"
     for form in (doc_page_markdown(page), above_appendix_text(page)):

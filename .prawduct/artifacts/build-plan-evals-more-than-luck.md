@@ -414,6 +414,10 @@ Both are answered: the owner said yes to each recommendation (rulings of 2026-12
 1. **When nobody says in advance which readings decide a campaign, what should decide it?** Every extra reading makes each one harder to call. A 24-point drop from 60% is called 93% of the time as the only question, 78% among five, 68% among nine. An undeclared campaign can hold dozens. *Recommended:* each aspect's pass rate decides, plus cost, speed or reliability if the question asks about them. Everything else is reported as a lead. The alternative keeps today's rule, where every reading on the asked axes decides, and at 20 cases such a campaign would seldom call anything.
 2. **You said a drop of up to 10 points is acceptable. The new version is shown to be a little worse, and shown to be within those 10 points. Should the build fail?** *Recommended:* no. The page says "shown worse, within the margin", and the build fails only when the drop is not shown to be inside what you accepted. The alternative fails it, so accepting a margin would not stop a red build.
 
+Open, from the review of Chunks 03 and 04 (P08):
+
+3. **A campaign looked at more often than it planned can no longer call anything. Should a build that gates on it fail?** Today it does not: the gate prints that the plan is spent and exits 0, as it does for every undecided verdict that `--fail-on` does not name, so a job that reads only the exit code goes green. The alternatives are a token of its own for `--fail-on`, or failing by default.
+
 ## What building Chunks 01 and 02 settled
 
 None of these changes what a reader is promised.
@@ -549,9 +553,8 @@ Decisions, each open to the owner's veto:
 - `[DECISION: with several versions compared, "how sure" leaves the cases to the table's head | each version's line repeated them | user can veto]`
 - `[DECISION: a cost on which every case moved alike, on a measure with no declared range, is a lead with no word | no test here can read such a gap, so nothing calls it; it used to say "clearly better" beside "No call" | user can veto]`
 - `[DECISION: on a campaign's deciding comparisons a head gives the interval's own level, "99.69% interval (adjusted for 16 comparisons)" | this departs from the owner's earlier rule that a head states the joint level, "95%" (design.md, number rule 4). That was true when every interval stood at one corrected level. The calls are now made one after another, and the intervals hold no level together, so "95%" there would be false. A quick comparison keeps the old head | user can veto]`
-- `[DECISION: a page of several aspects says a change's size in its first sentence and leaves the control's level to the table under it, as before | user can veto]`
 
-A version named late still reads "unclear" in the first sentence, with its reason under the table.
+A page of several aspects says both rates in its first sentence, and a version named late says it is not judged and why: both decided in the reviews' round on Chunks 03 and 04, below.
 
 **Expectations moved, each by the ruling of 2026-12-24.** The figure printed is the call's, so on a campaign the numbers and words below are read over all its deciding rows:
 
@@ -565,6 +568,89 @@ A version named late still reads "unclear" in the first sentence, with its reaso
 | `test_floors.py` | **on the list that must not change.** Only where its warning's line stands under the verdict: the promise is one line more between them. No assertion on a floor moved |
 | `test_hostneutral_sweepables.py`, `host_vocabulary_register.py` | a row for bundle shape 67, and one for each new module, all owed since Chunk 02 |
 | `test_luck_withheld.py`, `test_what_each_test_decides.py`, `test_report_layer_direction.py`, `test_report_markdown_escapes.py`, `test_report_docs_accepted.py`, `reading_state_vocabularies.py` | names of new modules, fields and frozen inputs |
+
+## The reviews' round on Chunks 03 and 04
+
+A statistics review found six points in the guards (S1 to S6). A review of the pages and the gate found twenty (P01 to P20). One fix round takes them all. What a reader is promised does not change: at most 1 campaign in 20.
+
+**The guards**
+
+- `[DECISION: the check of the control against itself is read at the looks the calls are read at, late versions left out | a late version run twice moved the check to a second look of a plan of one, which left it nothing to spend, so it stayed quiet while the calls beside it stood | user can veto]` (S1)
+- `[DECISION: with no plan, "shown inside the margin" on a score, a cost or a time is read at 5% x the look's share, as a call is | read at a plain 5% every time, a drop of exactly the margin was shown inside it at some look in 7.5% of campaigns over five looks and 13.5% over eight; under a plan it held | user can veto]` (S2) The pass rate's margin
+  is the floor's own reading and stands (0.6%). A quick comparison's stands too. What it costs a version that really is as good, on a 0 to 1 score with both means at 0.9 and a margin of 0.25:
+
+  | Read at | One planned look | First look, no plan | Second | Fifth |
+  |---|---|---|---|---|
+  | Level | 5% | 2.5% | 0.83% | 0.17% |
+  | Cases for 80% shown inside | 48 | 54 | 66 | 86 |
+  | Shown inside at 60 cases | 93% | 85% | 68% | 36% |
+  | Shown inside at 100 cases | 100% | 100% | 99% | 91% |
+
+  Read after every 20 cases, 27% are shown inside at the second look where a plain 5% each time showed 71%, and 91% at the fifth.
+- `[DECISION: the check's promise is said for what it holds | on one aspect, a gap that would be called is never one the check stays quiet on; over several it can be. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again. Read more than once it raises more over a campaign: with nothing differing, 3.3% of campaigns on one aspect at 20 cases, 5.8% over three aspects run one after another | user can veto]` (S3)
+- `[DECISION: a deleted run that held results is a look, and its departure keeps when the first was scored | a deletion used to erase the look it made. The time is known when the run is deleted, so it is kept, which is stricter than counting the look at an unknown time. A run that held none records that it was empty and is no look | user can veto]` (S4) A departure recorded by an earlier build holds neither fact, so its
+  count of looks stays a lower bound, and the gate now says so with the fewest there can have been.
+- An aspect that runs later and brings more deciding readings than were foreseen for it can take the rate a little past 5%: 5.5% at six, 6.3% at ten, with two foreseen. No code; `docs/open-problems.md` states it (S5).
+- A choice with no control carries the promise too, with the higher limit where it passes 5% (S6).
+
+**The margin and the gate**
+
+- `[DECISION: every deciding pass-rate comparison that the margin's own test shows inside is typed "equivalent", shown worse or not | typed so only where a drop was also shown, a 5-point drop inside a 10-point margin read undecided and an 8-point one passed. within_margin stays the mark that a drop inside its margin was also shown worse | user can veto]` (P01) One place marks it (`bundle/assemble.py`), and the first sentence, the scorecard, both tables, "How
+  sure" and the gate read that mark. Over growing drops the gate passes, then fails, and never goes from undecided to passed.
+- `[DECISION: an accepted drop still passes where its margin was set after the results or it breaks a floor, and the gate's line says so | the owner's principle is to disclose rather than force a rerun | user can veto]` (P07) The coordinator is telling the owner, who may decide otherwise.
+- The gate names the aspect where it read more than one (P13).
+
+**The pages**
+
+- `[DECISION: a version nothing can be claimed of reads "not judged" and why, in a few words, in the first sentence, the scorecard and the aspect heads; its rate and gap still show, and the longer reason stays under the table | "unclear" said the data could not tell, when the data was never asked | user can veto]` "Not judged yet: a run has not finished", and not "still running", which is untrue of a run that stopped and
+  can be taken up again.
+- `[DECISION: on several aspects the first sentence gives both rates with each change | a change is never said without the control beside it | user can veto]`
+- `[DECISION: one table holds every reason a figure is withheld, in a short and a long form, and the long form names the version where others on its aspect are read | user can veto]` (P04, P18) `report/luck_words.py` `LUCK_WITHHELD`.
+- `[DECISION: the glossary's likely range "leaves out zero exactly where the gap is shown (luck of 5% or less)" | the old rule, 10%, holds on a quick comparison alone; both figures come from the constants the calls use | user can veto]` (P05)
+- `[DECISION: where a read's share is under 1, what luck is ends "counting every time it may be read" | with no plan the figure is raised for each read, and the line that defines it did not say so | user can veto]` (P06)
+- `[DECISION: the "All aspects" cell is marked a lead, and a lead prints one range | user can veto]` (P09, P10)
+- The full results count every tested comparison before any is folded away, and a choice's deciding pairs stand first, without the leads' lines (P02, P03).
+- The words of P15 are as the review gave them, except the sentences that use clear, likely or shown. Those wait for the owner's answer.
+
+- Found on the way: "How sure" gave the gap's luck after "no worse than the margin", where it read as doubt of the margin. It now gives none there; the table under it holds the figure.
+
+**Limits found**
+
+- A page frozen before this rule holds figures that were never raised for a second look. Its written page's line on what luck is still says they count every look, as a new one's do; the code page of the same evidence does not.
+
+- A version that only a hand-joined run ever carried, named by no arm, stops counting once every run of it is deleted, though its look counts. `docs/open-problems.md` states it.
+
+**Tests that changed or came**
+
+New, each written first and red on the reviewed build: `test_aa_check.py` (S1), `test_typed_verdicts.py` (S2, P01, P07, P13), `test_a_call_stands.py` and `test_curation_seam.py` (S4), and in `test_one_figure_behind_the_words.py` S6, P02 to P05, P10 and P19. That file's one test (P11) now
+reads, for every deciding pass rate of its campaigns and of each stored one, the word, page one with how sure it is, the full results, the matrix and its fold, the first sentence, the aspect's page, the row, the typed verdict and the gate, and holds all of them to one state; and the same of every pair of a choice.
+
+| Test | What moved, and on what ground |
+|---|---|
+| `test_campaign_first_screen.py`, `test_code_page_luck.py`, `test_floors.py`, `test_looks.py`, `test_page_one.py` | the line on what luck is counts the looks (P06), and the full results' line on what the calls decide (P02) |
+| `test_campaign_scorecard.py` | "luck 50% or more" for "luck often" and "luck almost always" (P15) |
+| `test_an_arm_that_answered_nothing.py`, `test_campaign_aggregate.py` | "a lead" in the row across every aspect (P09) |
+| `test_campaign_warnings.py`, `test_code_page_luck.py` | a comparison inside the margin is typed `equivalent` (P01). No verdict of better or worse moved |
+| `test_presentation_one_reading.py` | "The gap itself could be luck", with its figure, for the line on the stricter test (P15) |
+| `test_multiple_comparisons.py` | "no worse than the margin", the one wording of every comparison a campaign is decided on that is shown inside its margin |
+| `test_number_policy_written_page.py`, `test_doc_first_screen.py`, `test_report_docs_accepted.py` | the frozen page's two pass rates are inside its margin and now say so, as its scorecard did (P12) |
+| `test_doc_first_screen.py`, `test_page_one.py`, `test_report_doc_facts.py` | a test that plants a luck and reads its words reads it against no margin (`read_against_no_margin`), since a comparison inside one says the margin's. Their expected words stand |
+| `test_appendix_layout.py` | a lead's second range is gone (P10) |
+| `test_luck_withheld.py`, `test_luck_on_written_blocks.py`, `test_page_one.py` | the one table of reasons, which names the version (P04, P18) |
+| `test_report_forms.py` | over several aspects the first sentence issues two rates with each change |
+| `test_one_figure_behind_the_words.py` | a level row nothing is claimed of reads "not judged" and why, for "unclear" |
+| `test_what_each_test_decides.py` | names two modules that read the edge of "likely" to say it in words |
+| `fixtures/hot_path_oracle`, `fixtures/looks_pages`, `fixtures/writer_cases/held_out` | pages and frozen inputs, by the rows above. No bundle's bytes moved in the first |
+
+The shared helpers this branch changed in Chunks 03 and 04, which the lists above left out (P16):
+
+| Helper | Change |
+|---|---|
+| `campaign_moment_support.py` | reads a campaign at each stage, with a plan, a late version, a run left unfinished, a margin |
+| `report_doc_support.py` | `make_quick` turns a frozen input into a quick comparison's, so the words the owner approved are still held where they still apply |
+| `simulation_support.py` | restates the campaign's rule (`campaign_verdicts`) for the check of the control against itself |
+| `style_support.py` | knows the promise and the luck line, which every page prints, so a lint of the writer's prose skips them |
+| `fixtures/report_inputs/migrate_bundle_shape_67.py` | moves the frozen files; it now types a comparison inside its margin as the product does |
 
 ## What building Chunks 05 and 06 settled
 
@@ -907,6 +993,22 @@ The 65% floor holds, and so does every other floor of `test_shown_rule_delivers.
 - **Recount:** `small-n.gate`, `small-n.interval`, `advice.decided-arms` (a score's arms are now called only where the interval agrees), and the binary and on-ramp newcomers, which hold restated (0.8% and 1.6% once, 3.5% and 2.3% continued).
 - **Add:** the quick bet at most 5% ever, one to three candidates; its interval's misses, and how often the cases disagree, over the table above; what the rule for lost trials leaves; the rerun size with its two cases; the 24-point floors.
 
+### Where the two rounds met
+
+The round on Chunks 03 and 04 (753f28b51) is merged into this one. Both sides' decisions stand; none had to give way.
+
+- **One reading of a quick question with a margin.** The two were two readings before: this round's advice, gate and exit code followed the margin's bet, while the typed verdict came from the older interval test and the page from the floor's reading. Now the margin's bet is asked once, and the
+  verdict, the marks, the advice, the print, the gate, the exit code and the page all follow it. A row shown inside its margin is `equivalent`; a drop shown worse and inside stays `regressed` and is marked, as on a campaign. "No worse than the margin" is the wording of both.
+- **The question's margin is a margin its row states**, so the page no longer says such a row has none.
+- **A row held for lost trials is never `equivalent` or `within_margin`**, on a quick comparison or a campaign, whatever its margin's own test shows of the trials that were graded.
+- **One table of reasons.** "The trials not graded leave it open" and "the cases disagree" are two rows of `LUCK_WITHHELD`, beside the campaign's own, and a quick comparison's scorecard gives its reason from there too.
+- **What luck is** ends with the campaign's clause on how often it may be read, or with the quick comparison's sentence; no page has both.
+- **The glossary's likely range** leaves out zero "where luck is 5% or less (10% on a quick comparison that counts one read)": a score that leans still draws the second.
+- The schema, the generated references, the page goldens and the served text's digest were made again from the merged code.
+
+Tests: `test_quick_yes_no_reads.py` holds the one reading in five states (every case alike, a drop inside, still open, wrong answers lost, as many lost on each side). `test_one_figure_behind_the_words.py` has two campaigns more, a row held for lost trials with and
+without a margin. `test_campaign_readings.py`'s test that a floor and the row's margin agree leaves out a row held for lost trials, by the decision above: the floor reads the graded trials alone and may read held beside it. `test_quick_margins.py` and the page goldens say "no worse than the margin" for "equivalent, within the measure's margin".
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -921,12 +1023,15 @@ The 65% floor holds, and so does every other floor of `test_shown_rule_delivers.
   texts, all mended. The run on the commit itself is in the round's report.
 - 2026-12-25: the statistics verify closed nine of its eleven findings; what it left is built with the settled luck rule: the luck read on the side the change points to, a margin's switch that waits for lost trials, and the limit counted at every read. A switch advised before
   the gap is called says so.
+- 2026-12-25: merged with the round on Chunks 03 and 04 ("Where the two rounds met"). Every evals test and every guard under `tests/enforcement/`, once on the merged tree: four tests and the two page goldens failed of 40,962, each by a decision named there or mended, and pass since.
 - **The runs reported above for Chunks 01 to 03 were not every file those chunks reach.** They were about 390 of evals' 786 test files, and only some of the guards. The rest had never been run on this branch. Run now, eighteen of them failed.
   Ten were page tests pinning the old figures. Eight were faults, in the chunks before and in this one: no row for bundle shape 67, none for the new modules, a host's word ("arrival") in engine names, a glossary entry of two sentences, a range joined by hand, a figure rounded
   by hand, a closed word compared with no waiver, and a note a guard reads as late. All are fixed here, in the code wherever the code was wrong.
 - **Open, found by that one failure, not fixed here.** A writer eval launches a batch's arms one after the other, in no launch group. Where the first arm has scored a case before the second is launched, that batch counts as two looks. One look too many is
   past the plan, and then nothing is decided. A real writer takes minutes and the launches are a moment apart, so only scripted arms on a loaded machine meet it (`test_writer_batched_launches.py`). The cure is one launch group a batch, which also changes how
   the arms share time and budget, so it is its own change.
+- 2026-12-25: both chunks reviewed; the one fix round is built on `evals/more-than-luck-guards`. The new tests were run on the reviewed source first and failed there for the reasons the reviews gave. Four tests that were red before the round stay red on this branch, and
+  `evals/more-than-luck-next` already mends them (`d166eebe7`): a glossary sentence, the length of a help page, a continuation's power, and the digest of the editor's help. That digest has to be counted again once the two branches meet, since each moves its text.
 
 **Measured,** at fixed seeds, 300 campaigns a cell (`test_shown_rule_delivers.py`). The first five rows are counted on finished rows, by the arithmetic the product calls rows with; a stored campaign holds that arithmetic to the product. The last three go through the bundles,
 which are assembled for every campaign a call was possible in:

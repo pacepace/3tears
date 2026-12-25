@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER, UNDECIDED, luck_band
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, NO_WORSE, SO_HEADER, UNDECIDED, luck_band
+from threetears.evals.analysis.style import ADDITIONS_UNTIMED
 
 __all__ = [
     "ZERO_TEMPLATE",
@@ -140,8 +141,6 @@ __all__ = [
     "STRICT_INTERVAL_NOTE",
     "CALLED_INTERVAL_NOTE",
     "SHARED_CHANGES_NOTE",
-    "LUCK_WITHHELD_NOTE",
-    "LUCK_WITHHELD_NOTES",
     "NO_RANGE_NOTE",
     "explains_strict_intervals",
     "cases_counted",
@@ -284,7 +283,7 @@ FULL_RESULTS_HEADERS: dict[str, str] = {
 CONTRAST_VERDICT_WORDS: dict[str, str] = {
     "improved": "Improved",
     "regressed": "Regressed",
-    "equivalent": "Equivalent",
+    "equivalent": NO_WORSE.capitalize(),
     # A comparison that holds a luck figure says its verdict by it; this is one that holds none.
     "not_separated": UNDECIDED.capitalize(),
     "untested": "Untested",
@@ -423,7 +422,7 @@ UNPLANNED_UNCOUNTED_CLAUSE = (
 )
 #: When some comparison was added is not recorded (``VersionsCounted.untimed``), so what those before it were read against
 #: is not known.
-UNTIMED_CLAUSE = "; when each comparison behind {readings} was added is not recorded, so it is not shown"
+UNTIMED_CLAUSE = f"; {ADDITIONS_UNTIMED}, so it is not shown for {{readings}}"
 #: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
 #: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
 AT_EACH_LOOK = " at each look"
@@ -664,32 +663,10 @@ LUCK_REASON = "Luck alone would do this {said}"
 #: The stricter interval a readings cell's margin is decided on, beside the likely range its change is said with.
 MARGIN_READ_ON = "The margin is read on {interval}"
 
-#: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure.
+#: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure. One that was
+#: withheld says why instead (:data:`~threetears.evals.analysis.report.luck_words.LUCK_WITHHELD`).
 NO_LUCK_NOTE = "No luck figure is held for {which}."
 NO_LUCK_FOR_ANY = "these changes"
-
-#: The same where the arms were compared case by case and the figure was withheld (:func:`~threetears.evals.analysis.
-#: luck.luck_misled`): the reader is told why, since it is the run's design and a rerun can mend it.
-LUCK_WITHHELD_NOTE = "No luck figure for {which}: the two ran different numbers of repeats."
-
-#: The same by why it was withheld (``Contrast.luck_withheld``).
-LUCK_WITHHELD_NOTES = {
-    "repeats": LUCK_WITHHELD_NOTE,
-    "unfinished": "No luck figure for {which}: a run it reads has not finished, so nothing is claimed of it yet.",
-    "late": (
-        "No luck figure for {which}: it was not named before the campaign's first comparison could be read, so nothing is "
-        "claimed of it."
-    ),
-    "lost": (
-        "No luck figure for {which}: the trials that were not graded leave the gap open, so nothing is claimed of it."
-    ),
-    "disagree": (
-        "No luck figure for {which}: the earlier cases and the later ones show different changes, so nothing is claimed of "
-        "it."
-    ),
-    "spent": "No luck figure for {which}: it was read past the last look planned, so nothing is claimed of it.",
-    "alone": "No luck figure for {which}: it was read without the campaign's other aspects, so nothing is claimed of it.",
-}
 
 #: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.
 NO_RANGE_NOTE = (

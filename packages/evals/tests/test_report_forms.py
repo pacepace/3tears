@@ -60,7 +60,7 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.keys.reads import cost_measure, pass_rate_measure
 from threetears.evals.analysis.report.forms import ColumnMoney, MeasureForm, PageForms, Printed
-from threetears.evals.analysis.report.model import CampaignReport, Report, ReportBlock
+from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock, Report, ReportBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import PageLook
@@ -981,8 +981,9 @@ def test_a_decision_that_prints_nothing_issues_nothing() -> None:
 def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> None:
     """On a change's matrix each pass rate level issued is one a cell prints: the control's (its pooled rate and its
     candidates' baselines compared, not issued), each candidate's level beside its change, and each baseline a cell
-    names in words; on the row across the aspects, the control's level across them in place of its own figure; and
-    each arm's pass rate the cost and pass rate chart states."""
+    names in words; on the row across the aspects, the control's level across them in place of its own figure; each
+    arm's pass rate the cost and pass rate chart states; and, over several aspects, the two rates the first sentence says
+    with each change."""
     # The page and the one forms it was built with, built once: every check below reads that page.
     page, forms = _page_and_forms(lambda: _scaled_page(two_aspects=two_aspects))
     rows = _named(page.blocks, "scorecard").rows
@@ -998,8 +999,11 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     charted = sum(
         len(block.points) for block in page.blocks if isinstance(block, ChartBlock) and block.chart == "cost_quality"
     )
+    lead = next(one.text for one in page.blocks if isinstance(one, DisclosureBlock) and one.source == "verdict")
+    said = 2 * len(re.findall(r"passed \d[\d.]*% and ", lead))
+    assert said == (2 * len(page.readings.readings) if two_aspects else 0), lead
     levels = forms.issued("passed", kind="trial", role="level")
-    assert len(levels) == len(printed) + named + charted
+    assert len(levels) == len(printed) + named + charted + said
     controls = [cell for cell in printed if cell.level is None]
     assert len(controls) == len(rows) and {cell.figure for cell in controls} <= {entry.text for entry in levels}
 

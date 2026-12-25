@@ -106,9 +106,10 @@ _REPINNED: dict[str, str] = {
     # moved, and the run's recording replays to the same document on it.
     # 2026-12-24: a report input of shape 2 states one interval a contrast, the campaign's call, and beside it what a
     # margin reads (owner ruling, "better or worse" means more than luck). Every evidence figure is the run's own, each
-    # contrast keeps its verdict, a row says its contrast's (and no reason where its campaign is not beside it), and each run's recording replays to the same document on it.
+    # contrast keeps its verdict (one its row shows inside the margin says so), a row says its contrast's (and no reason
+    # where its campaign is not beside it), and each run's recording replays to the same document on it.
     # Its luck is what its campaign calls it by, or it is marked a lead.
-    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:068f3a8444f68fe111f78315f1b8f6be",
+    "report-snapshot:1fccb234cdb30e5f536fb902dd0b5954": "report-snapshot:c81105c078e401401910455257fe20a1",
     "report-snapshot:0d5f1d10bda1a44e6a0a2c413ea25524": "report-snapshot:4d8f596d15851d6eff1dab9823a69ed0",
     "report-snapshot:2a90e345ecfc153d2ff24f1452d4eda0": "report-snapshot:f03955f716b9ef8282132e01ef91b3f3",
     "report-snapshot:2e61d231b0d76ff45bb0bb6140895ce0": "report-snapshot:93dbc5255d150ce61c73b30d181ee472",

@@ -783,11 +783,12 @@ class _Tested(NamedTuple):
         """This comparison, and each reading its unknown trials leave open."""
         return (self, *(self.both_ways or ()))
 
-    @property
-    def lost(self) -> LostTrials | None:
-        """What the trials the setup lost leave open of its gap (:func:`~threetears.evals.analysis.shown.lost_trials`);
-        None where they leave nothing open."""
-        return None if self.sides is None else lost_trials(*self.sides)
+    def lost(self, *, margin: float | None = None) -> LostTrials | None:
+        """What the trials the setup lost leave open of its gap, or, with a ``margin``, of the claim that the arm is no worse
+        than that (:func:`~threetears.evals.analysis.shown.lost_trials`); None where they leave nothing open."""
+        if self.sides is None:
+            return None
+        return lost_trials(*self.sides, margin=margin, higher_is_better=self.comparison.higher_is_better)
 
 
 def _side_trials(counts: ReadingCounts) -> SideTrials:
@@ -1991,10 +1992,9 @@ _INTERVAL_ROUNDING = 1e-6
 def _past_its_margin(one: _Tested, rule: _AdviceRule) -> LostTrials | None:
     """What the trials the setup lost leave open of the claim that the arm is no worse than the question's margin
     (:func:`~threetears.evals.analysis.shown.lost_trials`); None where they leave nothing open, or it has none."""
-    if one.sides is None or one.value_range is None or rule.points is None:
+    if one.value_range is None or rule.points is None:
         return None
-    margin = question_margin(rule.points, one.value_range)
-    return lost_trials(*one.sides, margin=margin, higher_is_better=one.comparison.higher_is_better)
+    return one.lost(margin=question_margin(rule.points, one.value_range))
 
 
 def _parted(one: _Tested, level: float) -> bool:
@@ -2059,8 +2059,8 @@ def _row_held(
             ran=(unknown.control_ran, unknown.contrast_ran),
             whole_pass=comparison.reading == "trial",
         )
-    if decides and (called or switched) and one.lost is not None:
-        return "lost", f"{_lost_said(one.lost)}; {RUN_AGAIN}"
+    if decides and (called or switched) and (lost := one.lost()) is not None:
+        return "lost", f"{_lost_said(lost)}; {RUN_AGAIN}"
     return None
 
 
@@ -2114,12 +2114,7 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
             continue
         why, reason = held
         holds = margin_holds_the_change(comparison) and not could_pass
-        equivalent = (
-            why != "lost"
-            and comparison.equivalence_p_adjusted is not None
-            and comparison.equivalence_p_adjusted < family.alpha
-            and holds
-        )
+        equivalent = why != "lost" and holds and _shown_inside(family, comparison, one, rule)
         update: dict[str, object] = {
             "verdict": "equivalent" if equivalent else "not_separated",
             "within_margin": False,
@@ -2316,10 +2311,10 @@ def _advised_since(one: _Tested, bar: float) -> int | None:
 
 
 def _inside_its_margin(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
-    """``family``, a quick comparison's, with each row called worse and also shown inside the margin accepted on it marked
-    (``FamilyComparison.within_margin``), each claim by its own test, as a campaign's are: on the question's own reading,
-    where the question allows a margin, by the interval that margin is read on, whatever the trials the setup lost had been;
-    on any other row by its measure's margin, where it declares one.
+    """``family``, a quick comparison's, with what each row shows of the margin accepted on it held where every page and gate
+    reads it, as a campaign's is: ``equivalent`` for one called neither better nor worse, and
+    ``FamilyComparison.within_margin`` beside a call that it is worse. So the verdict, the print, the gate and the advice of
+    a question with a margin are one reading of it, the test that margin has (:func:`_shown_inside`).
 
     :param family: The family.
     :param tested: Its comparisons as they were tested, in its order.
@@ -2327,26 +2322,29 @@ def _inside_its_margin(family: ComparisonFamily, tested: Sequence[_Tested], rule
     :return: It.
     """
 
-    def inside(comparison: FamilyComparison, one: _Tested) -> bool:
-        if rule.points is None or comparison.advice is None or one.value_range is None:
-            held = comparison.equivalence_p_adjusted
-            return held is not None and held < family.alpha
-        if comparison.bounded_interval is None:
-            return False
-        low, high = comparison.bounded_interval
-        behind = -low if comparison.higher_is_better else high
-        return behind <= question_margin(rule.points, one.value_range) and _past_its_margin(one, rule) is None
+    def marked(comparison: FamilyComparison, one: _Tested) -> FamilyComparison:
+        if comparison.verdict not in ("regressed", "not_separated") or not _shown_inside(family, comparison, one, rule):
+            return comparison
+        if comparison.verdict == "regressed":
+            return comparison.model_copy(update={"within_margin": True})
+        return comparison.model_copy(update={"verdict": "equivalent", "not_separated_reason": None})
 
-    return family.model_copy(
-        update={
-            "comparisons": [
-                comparison.model_copy(update={"within_margin": True})
-                if comparison.verdict == "regressed" and inside(comparison, one)
-                else comparison
-                for comparison, one in zip(family.comparisons, tested, strict=True)
-            ]
-        }
-    )
+    rows = zip(family.comparisons, tested, strict=True)
+    return family.model_copy(update={"comparisons": [marked(comparison, one) for comparison, one in rows]})
+
+
+def _shown_inside(family: ComparisonFamily, comparison: FamilyComparison, one: _Tested, rule: _AdviceRule) -> bool:
+    """Whether a quick comparison's row is shown no worse than its margin: on the question's own reading, where the question
+    allows a margin, by the interval that margin is read on, and only where no trial the setup lost could take it past
+    (:func:`_past_its_margin`); on any other row by its measure's margin, where it declares one."""
+    if rule.points is None or comparison.advice is None or one.value_range is None:
+        held = comparison.equivalence_p_adjusted
+        return held is not None and held < family.alpha
+    if comparison.bounded_interval is None:
+        return False
+    low, high = comparison.bounded_interval
+    behind = -low if comparison.higher_is_better else high
+    return behind <= question_margin(rule.points, one.value_range) and _past_its_margin(one, rule) is None
 
 
 #: What a quick comparison's family says of a row whose cases disagree.
@@ -2698,13 +2696,13 @@ def _read_alone(one: _Tested, edge: float, most: float) -> tuple[_Tested, Alone]
             one.samples,
             trials=comparison.case_observations if unknown is None else unknown.case_trials,
             both_ways=None if unknown is None else (unknown.at_worst, unknown.at_best),
-            lost_open=one.lost is not None,
+            lost_open=one.lost() is not None,
             most=most,
         )
     one = _in_every_reading(_tuned_to(one, edge) if comparison.basis == "bounded" else one)
     luck = 1.0 if one.p_raw is None else one.p_raw
     return one, by_its_own_test(
-        luck, [reading.samples for reading in one.readings], lost_open=one.lost is not None, most=most
+        luck, [reading.samples for reading in one.readings], lost_open=one.lost() is not None, most=most
     )
 
 
@@ -2742,8 +2740,8 @@ def _why_uncalled(
             f"look {aspect.taken} is past the {aspect.planned} its design planned, which spent all it may on calling a "
             "difference; ask the question again of a new campaign"
         )
-    if alone.held_back == "lost" and one.lost is not None:
-        return _lost_said(one.lost)
+    if alone.held_back == "lost" and (lost := one.lost()) is not None:
+        return _lost_said(lost)
     if alone.held_back in _HELD_BACK:
         return _HELD_BACK[alone.held_back]
     if alone.held_back == "failed":
@@ -2795,7 +2793,8 @@ def called_together(
             families.append(None)
             continue
         step = step_edge(aspect.share, rows) if aspect.share else None
-        margin_alpha = looks_alpha(aspect.planned)
+        # What a margin shows inside it pays for this look as a call does, or every look would have the whole 5% again.
+        margin_alpha = SIGNIFICANCE_ALPHA * aspect.share
         family = _margins_over_the_rows(margins, aspect)
         comparisons = [
             held
@@ -3001,7 +3000,7 @@ def _campaign_disclosure(
             f"The campaign is decided on {size} comparison{'s' if size != 1 else ''}, corrected together by Holm's "
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
-            f"whose versions behave alike{f', {ADDITIONS_UNTIMED}' if at_most is None else ''}."
+            f"whose versions behave alike{f', which is not shown to hold: {ADDITIONS_UNTIMED}' if at_most is None else ''}."
             f"{f' {ADDED_WITH_NO_PLAN}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
             f"{_read_said(aspect, f'{"the" if more else "that"} {format_number(100 * SIGNIFICANCE_ALPHA)}%')}"
         )
@@ -3760,16 +3759,16 @@ class IdenticalArmsReadings(NamedTuple):
 
     :ivar tested: The readings' tests, in reading order, each uncorrected.
     :ivar decides: Whether the aspect is decided on each, in the same order.
-    :ivar planned: The looks the plan in force allows; None where none is.
-    :ivar taken: The looks its aspect has had, None where they were never recorded.
     :ivar waits: Whether a run of the arm has trials to come, so nothing is called yet.
+    :ivar planned: The looks the plan in force allows; None where none is.
+    :ivar taken: The looks its aspect's calls are read at; None where they were never recorded, which reads as the first.
     """
 
     tested: tuple[_Tested, ...]
     decides: tuple[bool, ...]
+    waits: bool = False
     planned: int | None = None
     taken: int | None = None
-    waits: bool = False
 
     @property
     def samples(self) -> list[tuple[list[float], list[float]]]:
@@ -3804,7 +3803,6 @@ def identical_arms_readings(
     run_margins: Mapping[str, float] | None = None,
     standard: PassStandard,
     deciding: Deciding,
-    looks: tuple[int | None, int | None] = (None, None),
     waits: bool = False,
 ) -> IdenticalArmsReadings:
     """Test an arm's second set-up against its first, as the A/A check reads it: on every reading the aspect's contrasts
@@ -3826,7 +3824,6 @@ def identical_arms_readings(
     :param run_margins: The margins every member run declared alike on a core rate measure.
     :param standard: What the aspect holds a trial to.
     :param deciding: What the aspect is decided on: the readings whose calls the check speaks for.
-    :param looks: The looks the plan in force allows, and those its aspect has had.
     :param waits: Whether a run of the arm has trials to come.
     :return: The pair's tests, the first set-up as control and the second as contrast.
     """
@@ -3884,7 +3881,7 @@ def identical_arms_readings(
         )
         tested.append(one)
         decides.append(deciding.holds(reading, catalog, whole_pass=one.comparison.whole_pass))
-    return IdenticalArmsReadings(tuple(tested), tuple(decides), *looks, waits=waits)
+    return IdenticalArmsReadings(tuple(tested), tuple(decides), waits)
 
 
 def identical_arms_family(pairs: Sequence[IdenticalArmsReadings]) -> list[list[FamilyComparison]]:

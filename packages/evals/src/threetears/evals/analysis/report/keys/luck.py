@@ -27,11 +27,12 @@ from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_a
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LUCK_NOT_READ,
-    SHOWN_WORSE_WITHIN,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
     WITHIN_MARGIN,
     LuckBand,
+    inside_clause,
+    inside_verdict,
     lead_clause,
     lead_verdict,
     luck_band,
@@ -164,8 +165,19 @@ class ChangeLuck:
         """Whether the trials not read on it keep it open: they could turn it round (:attr:`opposed`), or they take away
         what the others lean toward, luck doing as much at least half the time with them counted. Never said as no clear
         difference, which would put it down to the cases: they are the reason given. Short of that the change reads by
-        its figure, with them beside it (:meth:`unknown_said`)."""
-        return self.unknown is not None and self.luck >= HALF_THE_TIME and self._changed
+        its figure, with them beside it (:meth:`unknown_said`). Nor is one the campaign's margin decides undecided: its
+        test holds with every one of them at either end."""
+        return self.unknown is not None and self.luck >= HALF_THE_TIME and self._changed and not self._inside
+
+    @property
+    def _inside(self) -> bool:
+        """Whether the campaign is decided on it and its margin's own test shows it inside, which is then what it comes to."""
+        return self.within and self.over is not None
+
+    @property
+    def _worse_inside(self) -> bool:
+        """Whether one its margin accepts is shown worse all the same."""
+        return self._inside and self.shown and self.better is False
 
     @property
     def _changed(self) -> bool:
@@ -204,9 +216,9 @@ class ChangeLuck:
         return self.verdict()
 
     def verdict(self, arm: str = "") -> str:
-        """What the change comes to, naming the arm where one is given: ``1214 clearly worse``, and that it is within the
-        margin wherever the margin's own test showed so, since a clear loss shown too small to matter is another finding than
-        a clear loss. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
+        """What the change comes to, naming the arm where one is given: ``1214 clearly worse``. Where the margin's own test
+        shows it inside the margin that is what it comes to on a change the campaign is decided on, with whether it is shown
+        worse all the same; on any other it is said beside its luck. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
 
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
         :return: The words.
@@ -215,8 +227,8 @@ class ChangeLuck:
             return UNDECIDED
         if self.lead and not self.too_few:
             return lead_verdict(arm, level=self.level, multiple=self.multiple if self.spend else None)
-        if self.within and self.shown and self.better is False:
-            return f"{arm} {SHOWN_WORSE_WITHIN}".lstrip()
+        if self._inside:
+            return inside_verdict(arm, worse=self._worse_inside, multiple=self.multiple if self.spend else None)
         words = luck_verdict(
             self.luck,
             arm,
@@ -227,7 +239,7 @@ class ChangeLuck:
             cases=None if self.within else self.cases,
             needs=None if self.within else self.needs,
             apart=self.apart,
-            over=None if self.within else self.over,
+            over=self.over,
         )
         return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
@@ -251,6 +263,9 @@ class ChangeLuck:
                 up=None if self.level else self.up,
                 multiple=self.multiple if self.spend else None,
             )
+        if self._inside:
+            said = inside_clause(arm, control, worse=self._worse_inside, multiple=self.multiple if self.spend else None)
+            return said if self.opposed else f"{said} (luck alone would do this {self.figure})"
         return luck_clause(
             self.luck,
             arm,
@@ -424,6 +439,50 @@ def _cost_levels(bundle: AnalysisContextBundle, comparison: FamilyComparison) ->
     return base, arm
 
 
+def pass_rate_withheld(bundle: AnalysisContextBundle, control: str, arm: str) -> str | None:
+    """Why nothing is said of an arm's change on the aspect's pass rate by its luck (:func:`pass_rate_change`), as a contrast's
+    ``luck_withheld`` says it.
+
+    :param bundle: The aspect's evidence.
+    :param control: The control's variant key, or with none the first arm's.
+    :param arm: The arm's.
+    :return: The reason; None where its luck is given, or was never measured.
+    """
+    versions = bundle.versions_counted
+    if versions is not None and {control, arm} & set(versions.late):
+        return "late"
+    if versions is not None and any(versions.waits_on(control, arm)):
+        return "unfinished"
+    if decided_family(bundle) is None:
+        carried = _carried_rate(bundle, control, arm)
+        return luck_withheld(bundle, carried[0]) if carried else None
+    called = _called_rate(bundle, control, arm)
+    return luck_withheld(bundle, called[0]) if len(called) == 1 else None
+
+
+def _called_rate(bundle: AnalysisContextBundle, control: str, arm: str) -> list[FamilyComparison]:
+    """The comparisons that carry an arm's pass rate where the aspect is decided on it, one per rig."""
+    decided = decided_family(bundle)
+    return [
+        one
+        for one in (decided.comparisons if decided is not None else ())
+        if (one.reading == "trial" or one.whole_pass)
+        and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
+    ]
+
+
+def _carried_rate(bundle: AnalysisContextBundle, control: str, arm: str) -> list[FamilyComparison]:
+    """The rows of a quick comparison that carry an arm's pass rate where its bet reads them, or that can claim nothing."""
+    return [
+        one
+        for family in bundle.multiple_comparisons.families
+        for one in family.comparisons
+        if (one.reading == "trial" or one.whole_pass)
+        and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
+        and (one.bet_luck is not None or one.held_back is not None)
+    ]
+
+
 def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> ChangeLuck | None:
     """The luck of an arm's change on the aspect's pass rate, in points as a campaign's reading states it
     (:func:`reading_luck`'s, for a page with no report input).
@@ -443,28 +502,14 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     if versions is not None and (any(versions.waits_on(control, arm)) or arm in versions.late):
         return None
     decided = decided_family(bundle)
-    called = [
-        one
-        for one in (decided.comparisons if decided is not None else ())
-        if (one.reading == "trial" or one.whole_pass)
-        and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
-    ]
+    called = _called_rate(bundle, control, arm)
     if called:
         found = comparison_change(bundle, called[0]) if len(called) == 1 else None
         return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
-    if decided is None:
-        carried = [
-            one
-            for family in bundle.multiple_comparisons.families
-            for one in family.comparisons
-            if (one.reading == "trial" or one.whole_pass)
-            and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
-            and (one.bet_luck is not None or one.held_back is not None)
-        ]
-        if carried:
-            # A quick comparison's own row, where its bet reads it: its figure, or none where it can claim nothing.
-            found = comparison_change(bundle, carried[0])
-            return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
+    if decided is None and (carried := _carried_rate(bundle, control, arm)):
+        # A quick comparison's own row, where its bet reads it: its figure, or none where it can claim nothing.
+        found = comparison_change(bundle, carried[0])
+        return None if found is None else replace(found, range=_in_points(found.range), whole_pass=True)
     held = [
         one
         for one in bundle.floor_contrasts

@@ -2377,12 +2377,16 @@ class FamilyComparison(EvalDocumentModel):
     )
     equivalence_p_adjusted: float | None = Field(
         default=None,
-        description="The TOST p adjusted within the family — the one figure an `equivalent` verdict rests on.",
+        description=(
+            "The TOST p adjusted within the family: what an `equivalent` verdict on a measure with a margin rests on."
+        ),
     )
     verdict: ComparisonVerdict = Field(
         description=(
             "improved or regressed when `p_adjusted` is at most the family's alpha and `interval` excludes zero, in the "
-            "direction `delta` moved on this reading, whatever the margin; else equivalent when `equivalence_p_adjusted` is below it; else "
+            "direction `delta` moved on this reading, whatever the margin; else equivalent when the margin accepted on it "
+            "is shown to hold by its own test (the aspect's, on a campaign's pass rate; else the measure's, by "
+            "`equivalence_p_adjusted`, at the part of the alpha this look may spend); else "
             "not_separated, which says nothing about whether the arms differ; untested when no test could run. A lead "
             "(`MultipleComparisons.exploratory`) is not_separated whatever its figures: it is called nothing."
         )

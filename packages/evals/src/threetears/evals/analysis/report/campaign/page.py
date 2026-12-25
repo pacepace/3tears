@@ -66,6 +66,7 @@ from threetears.evals.analysis.report.campaign.scorecard import (
     pair_blocks,
     pairs_words,
     reads_undecided,
+    row_held,
     row_luck,
     row_figures,
     row_sentence,
@@ -481,7 +482,8 @@ def _lead_blocks(
             answered_said = words is ANSWERED_WORDS
             for row in rows:
                 luck = row_luck(row, report.bundle, readings.control)
-                said = row_sentence(row, readings.control_label, luck=luck, size=change_size(row, forms))
+                held = row_held(row, report.bundle, readings.control)
+                said = row_sentence(row, readings.control_label, luck=luck, size=change_size(row, forms), held=held)
                 by_luck = by_luck or luck is not None
                 decision = f"{words.heading}{on}: {said}{'' if row.confirmatory or not asked else ', a lead'}"
                 # The decision is what the page sets in bold; the figure it is read from follows it, regular.
@@ -502,13 +504,13 @@ def _lead_blocks(
                     forms=forms,
                     words=words,
                     luck=luck,
-                    brief=several and luck is not None,
+                    brief=several and (luck is not None or held is not None),
                     bundle=report.bundle,
                     control_key=readings.control,
                 )
                 sentences.append(f"{closed} {figures_said}".rstrip())
                 decisions.append(decision)
-        elif paired := pairs_words(readings, aspect.label, marked=asked):
+        elif paired := pairs_words(readings, aspect.label, report.bundle, marked=asked):
             undecided = undecided or reads_undecided(readings, aspect.label)
             # An arm's label is a name, printed as given, even where it opens the sentence; the undecided reading's
             # own words open with a capital, as a sentence does (:func:`as_sentence`).

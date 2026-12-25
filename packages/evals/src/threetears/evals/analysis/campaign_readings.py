@@ -918,7 +918,16 @@ class _Row:
 
     @property
     def within_margin(self) -> bool:
-        """Whether the drop is shown within the margin, by the floor's own reading at the nominal level."""
+        """Whether the drop is shown within the margin: by the floor's own reading at the nominal level, and on the reading a
+        quick comparison's question is asked of, by the margin's test its verdict and its advice are read by. Never where
+        the trials the setup lost leave the change open: a version whose failing answers are the ones its grader cannot read
+        looks no worse for the same reason it looks better."""
+        if self.called is not None:
+            family, comparison = self.called
+            if comparison.held_back == "lost":
+                return False
+            if family.decided_by is None and comparison.advice is not None and comparison.verdict != "improved":
+                return comparison.verdict == "equivalent" or comparison.within_margin
         return self.drop_verdict(INTERVAL_LEVEL)[0] == "held"
 
     @property

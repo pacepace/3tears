@@ -56,7 +56,8 @@ packages (bumped in lock-step).
 - `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates that are all the
   same as the control it fails at most one build in ten together, where it was one in ten for each.
 - A control run twice to check the setup is read against itself by the rule that calls versions, on the readings that decide,
-  so it no longer stays quiet on a gap that would be called. It raises an alarm by luck in at most 1 campaign in 20.
+  so on one aspect it no longer stays quiet on a gap that would be called; over several it can. Each time it is read, it
+  raises an alarm by luck at most 1 time in 20 for each arm set up again.
 - One figure is behind every word a page says of a gap. On a comparison the campaign is decided on, the luck printed, its
   word, the range drawn, the call and what a gate reads are all the call's own, so no page says "clearly worse" of a gap
   called nothing. A luck between 5% and 10% reads "likely better, not shown". A lead prints its luck as a number, with "a
@@ -111,6 +112,17 @@ packages (bumped in lock-step).
 - `strong-evidence-worse` is raised on a quick question only where the bet before still reads it, a score or an arm with too
   different numbers of trials: the verdict itself now catches such a drop on a yes/no one.
 - Fixed: on a yes/no reading where lower is better, trials nobody read were counted at the wrong end.
+- A drop shown inside the margin the campaign accepts reads `equivalent` whether or not it is also shown worse, so a smaller
+  drop never gates harder than a larger one. A gate that accepts a drop says so where the margin was set after the results,
+  and names a floor the drop breaks.
+- "Shown inside the margin" on a score pays for its looks as a call does. In simulation, a version exactly as good on a 0 to
+  1 score (both mean 0.9) is shown inside a 0.25 margin in 8 campaigns of 10 at 48 cases with one look planned. With none
+  planned that takes 54 cases on the first look, 66 on the second and 86 on the fifth.
+- A version nothing is claimed of says so and why in a few words, "not judged: added after the first results" or "not judged
+  yet: a run has not finished", with its rate and its gap.
+- A deleted run that held results still counts as a look, as an archived one does, and the campaign keeps when its first
+  result was scored. Where not every look could be counted, the gate says how many there were at least.
+- Not moved: the check of the control against itself keeps its own test.
 
 **Regenerate.** Analyses stored before this build, and reports frozen before it, were called by another rule. They are
 refused by name and must be generated and frozen again (evidence bundle shape 67, campaign bundle shape 5, report input

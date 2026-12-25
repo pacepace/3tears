@@ -579,7 +579,7 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     for habit in (
         "Start from what the app must never get wrong, half the cases lookalikes that go the other way.",
         "Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you quote a "
-        "judge, have a person label its answers (labels=) and read how many of the bad ones it caught.",
+        "judge, have a person label its answers (labels=) and read how many bad ones it caught.",
         "Read the misses before the rates. A miss is the app's fault, the case's or the grader's.",
         "In a comparison the first grader is the question: what the change should improve, and nothing the control "
         "passes every time. What must never get worse is a later grader with guard=. Never widen a guard to pass.",

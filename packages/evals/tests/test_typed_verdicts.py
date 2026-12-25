@@ -27,7 +27,7 @@ from threetears.evals.storage import InMemoryDocumentStore
 
 from threetears.evals.analysis import TableBlock, Verdict, create_campaign, gate_verdicts
 from threetears.evals.analysis.gate import DEFAULT_FAIL_ON
-from threetears.evals.analysis.gate import GATE_TOKENS
+from threetears.evals.analysis.gate import GATE_TOKENS, GateToken
 from threetears.evals.analysis.gate import parse_fail_on
 from threetears.evals.quick import (
     EXIT_GATE_FAILED,
@@ -36,7 +36,8 @@ from threetears.evals.quick import (
     as_host,
     run_cli,
 )
-from packages.evals.tests.campaign_moment_support import Launch, Moment, campaign_at
+from threetears.evals.kernel.declaration import RateDrop
+from packages.evals.tests.campaign_moment_support import ACCURACY, BEFORE, Launch, Moment, campaign_at
 from packages.evals.tests.off_loop import off_loop
 
 CASES = [{"n": index} for index in range(48)]
@@ -282,7 +283,7 @@ class TestTheGate:
         assert inside.row().within_margin
         assert (accepted.outcome, accepted.reason, accepted.shown_worse) == ("equivalent", "inside_margin", True)
         assert (accepted.margin, accepted.margin_source) == (0.4, "campaign")
-        assert accepted.words == "v2 worse than production, within the margin (margin ±40 pts)"
+        assert accepted.words == "v2 worse than production, within the margin (margin 40 pts)"
         gate = gate_verdicts([accepted])
         assert gate.outcome == "passed"
         assert "accepted: Reply total check: v2 worse than production, within the margin" in gate.render()
@@ -293,6 +294,83 @@ class TestTheGate:
             assert (dropped.outcome, dropped.reason, dropped.shown_worse) == ("regressed", "separated", False)
             assert "within the margin" not in dropped.words
             assert gate_verdicts([dropped]).outcome == "failed"
+
+    @pytest.mark.parametrize("two_checks", [False, True], ids=["one check", "two checks"])
+    @pytest.mark.parametrize("fail_on", [DEFAULT_FAIL_ON, ("regressed", "not-separated", "untested")], ids=str)
+    def test_a_growing_drop_passes_a_gate_until_it_is_past_the_margin_and_never_again_after(
+        self, fail_on: tuple[GateToken, ...], two_checks: bool
+    ) -> None:
+        """A drop too small to be shown worse, and shown inside the margin accepted, passes as one shown worse inside it
+        does: a gate that left the smaller one undecided would ask more of the version that lost less."""
+        launched = Launch("production", [6] * 20, k=6)
+        drops = [(0, 0), (2, 1), (5, 1), (10, 1), (20, 1), (12, 2), (20, 2), (20, 3), (20, 4)]
+        moments = [
+            campaign_at(
+                [launched, Launch("v2", [6 - by] * cases + [6] * (20 - cases), k=6)],
+                margin=40.0,
+                planned=1,
+                two_checks=two_checks,
+            )
+            for cases, by in drops
+        ]
+        outcomes = [
+            gate_verdicts([one for one in moment.verdicts if one.kind == "contrast"], fail_on=fail_on).outcome
+            for moment in moments
+        ]
+        assert outcomes == ["passed"] * 6 + ["failed"] * 3
+        assert [moment.row().reading for moment in moments[:4]] == ["within_margin"] * 3 + ["worse"]
+
+    def test_with_no_plan_a_drop_on_a_score_is_shown_inside_its_margin_only_at_what_that_look_may_spend(self) -> None:
+        """Each look has its own chance to show a drop inside the margin by luck, so each spends a part of the 5%, as it
+        does for a drop shown worse. Read at the whole 5% each time, the fifth look would accept this one."""
+        drops = [4, 3, 4, 3, 4]
+        looks = [
+            launch
+            for index, missed in enumerate(drops)
+            for launch in (
+                Launch("production", [1] * 20, at=60.0 * index, starts=20 * index),
+                Launch("v2", [0] * missed + [1] * (20 - missed), at=60.0 * index, starts=20 * index),
+            )
+        ]
+        fifth = campaign_at(looks, primary=[ACCURACY], scored=0.25)
+        score = fifth.comparison(name=ACCURACY)
+        assert score.equivalence_p_adjusted is not None and score.equivalence_p_adjusted < 0.05
+        assert (score.verdict, score.within_margin) == ("regressed", False)
+        assert gate_verdicts(fifth.verdicts).outcome == "failed"
+
+        missed = sum(drops)
+        once = [Launch("production", [1] * 100), Launch("v2", [0] * missed + [1] * (100 - missed))]
+        read_once = campaign_at(once, primary=[ACCURACY], scored=0.25, planned=1)
+        score = read_once.comparison(name=ACCURACY)
+        assert (score.verdict, score.within_margin) == ("regressed", True), "one planned look spends the whole 5%"
+        assert gate_verdicts(read_once.verdicts).outcome == "passed"
+
+    def test_an_accepted_drop_says_when_its_margin_came_after_the_results_and_which_floor_it_breaks(self) -> None:
+        """Both are disclosed beside a pass, and neither fails it."""
+
+        def accepted(*floors: RateDrop, declared: float = BEFORE) -> str:
+            launches = [Launch("production", [6] * 20, k=6), Launch("v2", [3] * 20, k=6)]
+            moment = campaign_at(launches, margin=80.0, floors=floors, aspects={"billing": declared})
+            gate = gate_verdicts([one for one in moment.verdicts if one.kind == "contrast"])
+            assert gate.outcome == "passed"
+            return gate.render().splitlines()[-1]
+
+        said = "  accepted: Reply total check: v2 worse than production, within the margin (margin 80 pts)"
+        assert accepted() == accepted(RateDrop(max_points=75)) == said
+        assert accepted(RateDrop(max_points=10)) == f"{said}; it breaks the 10-point floor"
+        late = accepted(RateDrop(max_points=10), declared=30.0)
+        assert late == f"{said}, a margin set after the results; it breaks the 10-point floor"
+
+    def test_a_gate_over_several_aspects_names_the_one_each_line_is_of(self) -> None:
+        launches = [Launch("production", [6] * 20, "billing", k=6), Launch("v2", [4] * 20, "billing", k=6)]
+        one = gate_verdicts(campaign_at(launches).verdicts).render()
+        assert "failed: Reply total check: v2 worse than production" in one, "one aspect needs no name"
+
+        level = [Launch("production", [6] * 20, "tone", k=6), Launch("v2", [6] * 20, "tone", k=6)]
+        both = campaign_at([*launches, *level], aspects={"billing": BEFORE, "tone": BEFORE})
+        gate = gate_verdicts(both.verdicts)
+        assert "failed: Reply total check on billing: v2 worse than production" in gate.render()
+        assert "undecided: Reply total check on tone, v2 vs production:" in gate.render()
 
     @pytest.mark.parametrize("passes", [[6] * 20, [5] * 20], ids=["level", "worse"])
     def test_a_gate_over_a_spent_plan_is_never_passed_and_says_what_to_run(self, passes: list[int]) -> None:

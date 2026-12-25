@@ -130,9 +130,9 @@ def test_the_equal_weight_row_prints_each_arm_s_figure_as_the_matrix_prints_its_
         # levels above, the change's own basis, said once on the control's cell; a candidate's level, then its change
         # signed (visual pass V2).
         "production": "47% (mean of the aspects above, each weighted equally)",
-        "v2": "48% · +2 pts",
-        "v3": "45% · -2 pts",
-        "v4": "48% · +2 pts",
+        "v2": "48% · +2 pts (a lead)",
+        "v3": "45% · -2 pts (a lead)",
+        "v4": "48% · +2 pts (a lead)",
     }
     # Each change's interval is drawn beside it, against zero. The control's level is the mean of its cells above, and
     # the aggregate's interval is on its pooled rate, another basis, so none is drawn beside it (visual pass V2).
@@ -142,8 +142,8 @@ def test_the_equal_weight_row_prints_each_arm_s_figure_as_the_matrix_prints_its_
     assert by_arm["production"].low is None and by_arm["production"].high is None
     assert by_arm["v2"].zero_line and not by_arm["production"].zero_line
     assert (
-        f"| {EQUAL_WEIGHT_ROW} | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts | "
-        "45% · -2 pts | 48% · +2 pts |" in campaign_report_markdown(page)
+        f"| {EQUAL_WEIGHT_ROW} | — | 47% (mean of the aspects above, each weighted equally) | 48% · +2 pts (a lead) | "
+        "45% · -2 pts (a lead) | 48% · +2 pts (a lead) |" in campaign_report_markdown(page)
     )
     # The weighting is said once, in the methods.
     said = [

@@ -4,9 +4,9 @@
 
 | Aspect | Cases | ▸ control · pass rate | candidate · pass rate vs control |
 |---|---|---|---|
-| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck often)) |
-| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck often)) |
-| All aspects (equal weight) | — | 78% (mean of the aspects above, each weighted equally) | 75% · -3 pts (95% interval -15 to +10) |
+| kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
+| not shown kept | 40 | 78% (31 of 40 cases) | 75% · -3 pts (no clear difference (luck 50% or more)) |
+| All aspects (equal weight) | — | 78% (mean of the aspects above, each weighted equally) | 75% · -3 pts (a lead; 95% interval -15 to +10) |
 
 <details><summary>By aspect, arm by arm</summary>
 
@@ -73,7 +73,7 @@ control (control) vs candidate · kept · 1 Nov 2026 · 40 cases × 1 repeat
 </details>
 
 ### Aspect methods
-Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above says how likely.
+Automatic gates read these calls. A gap is called at a luck of 5% or less, which already allows for every comparison the campaign is decided on and every look.
 
 The question is decided on the primary readings its design declared (Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 4 comparisons, corrected together by Holm's method, 1 of them here: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike. This is look 2 of the 2 its design planned, each of which may spend an even share of that 5%. Each interval leaves out zero exactly where its row is called better or worse.
 
@@ -108,7 +108,7 @@ No interval drawn for Fields stripped on candidate: no variation (all 5.0).
 </details>
 
 ### Aspect methods
-Automatic gates read these calls. They have to be right about all the comparisons at once and at every look, so they ask for more evidence than one comparison read alone. What is left uncalled may still be real: the luck figure above says how likely.
+Automatic gates read these calls. A gap is called at a luck of 5% or less, which already allows for every comparison the campaign is decided on and every look.
 
 The question is decided on the primary readings its design declared (Field accuracy, Fields stripped, Ok check, Pass rate) alone; every other reading is a lead, which keeps its own figures and decides nothing. The campaign is decided on 4 comparisons, corrected together by Holm's method, 3 of them here: one is called better or worse only where luck alone would give a gap this big on any of them in at most 5% of campaigns whose versions behave alike, which is not shown to hold over the looks taken. This is look 2 of the 2 its design planned, each of which may spend an even share of that 5%. Each interval leaves out zero exactly where its row is called better or worse.
 

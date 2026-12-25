@@ -144,7 +144,6 @@ from threetears.evals.analysis.report.parts.words import (
     SHARED_CHANGES_NOTE,
     STRICT_INTERVAL_NOTE,
     CALLED_INTERVAL_NOTE,
-    LUCK_WITHHELD_NOTES,
     NO_RANGE_NOTE,
     GRADED_COUNT_TEMPLATE,
     TRIALS_COUNT_TEMPLATE,
@@ -162,6 +161,7 @@ from threetears.evals.analysis.report.luck_words import (
     LIKELY_RANGE,
     LUCK_TAGS,
     LUCK_UNKNOWN,
+    LUCK_WITHHELD,
     likely_range_level,
 )
 from threetears.evals.analysis.report.setting_words import arm_setting_said
@@ -373,7 +373,7 @@ def _luck_captions(
         notes.append(lines_note)
     if any(change.shared for change in changes) and _one_base(changes) is None:
         notes.append(SHARED_CHANGES_NOTE)
-    for withheld, template in (*LUCK_WITHHELD_NOTES.items(), (None, NO_LUCK_NOTE)):
+    for withheld, template in (*((why, held.long) for why, held in LUCK_WITHHELD.items()), (None, NO_LUCK_NOTE)):
         without = [change for change in changes if change.luck is None and change.withheld == withheld]
         if without:
             names = dict.fromkeys(f"{one.label}, {one.group}" if one.group else one.label for one in without)

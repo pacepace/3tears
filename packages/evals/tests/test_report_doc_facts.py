@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.fixtures.report_inputs.misfits import MISFITS
-from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, read_against_no_margin, snapshot_of
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.figure_keys import cost_arms
 from threetears.evals.analysis.report.doc_page.facts import EditorFact, editor_facts
@@ -724,6 +724,7 @@ def _untagged(**fields: str) -> list[EditorFact]:
                 doc[name] = text
 
     def read(data: dict[str, Any]) -> None:
+        read_against_no_margin(data)
         for contrast in data["contrasts"]:
             if contrast["arm"] == "1017" and contrast["measure"] in ("passed", FLOOR_COST_MEASURE):
                 contrast["luck"] = 0.06 if contrast["measure"] == "passed" else 0.3

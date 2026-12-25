@@ -206,6 +206,26 @@ cost more than is counted, and the page says so for the first:
 Name every version and aspect and decide the number of cases before the first run, with the looks declared
 (`planned_looks`), and neither arises.
 
+### An aspect that runs later can bring more comparisons than were counted for it (accepted limit)
+
+Every comparison a campaign is decided on is counted from its first read, so an aspect with no run yet is counted at the
+number its declaration foresees. Where it then brings more, as a question on cost does when its second aspect reads more
+costs than its first, what was called before it ran was called among too few. The page still says at most 5%, and that
+can be a little low. Simulated over two aspects of 40 cases each, with one planned look, versions that behave alike, and
+two deciding readings foreseen for the second aspect:
+
+| Readings the second aspect brings | Campaigns that call anything |
+|---|---|
+| 3 | 4.9% [4.7, 5.1] |
+| 4 | 5.1% [4.9, 5.3] |
+| 6 | 5.5% [5.3, 5.8] |
+| 10 | 6.3% [6.0, 6.5] |
+
+So it passes 5% from about six. Launch every aspect together and nothing is foreseen, so nothing is missed.
+
+A version nobody named is also missed once every run of it is deleted: its look still counts and its comparison does not.
+A launch into a campaign names its version, so this takes a run put in by hand under no arm.
+
 ### Latency read under concurrency is withheld rather than reported with a flag
 
 No issue filed yet. A result whose latency was read while other cells or runs executed beside it

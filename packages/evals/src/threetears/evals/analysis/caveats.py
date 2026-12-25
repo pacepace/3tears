@@ -127,6 +127,7 @@ from threetears.evals.analysis.report_input import (
     Aspect,
     BarRead,
     CallRead,
+    Contrast,
     DispositionRead,
     CaveatEntry,
     Criterion,
@@ -1052,15 +1053,41 @@ def _aa_checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
 #: (:func:`~threetears.evals.analysis.significance.read_share`).
 _CALLS: Final = frozenset({"better", "worse", "improved", "regressed"})
 
-#: The verdicts that claim a change stays within a margin, read at one level at every look a plan does not allow for.
+#: The verdicts that claim a change stays within a margin.
 _WITHIN: Final = frozenset({"within_margin", "equivalent"})
 
 #: Every verdict that claims something of a reading. Not separated, unclear and untested claim nothing.
 _CLAIMS: Final = _CALLS | _WITHIN
 
 
+def _inside_a_margin(report_input: ReportInput, aspect: Aspect, *, paid: bool) -> list[str]:
+    """The aspect's contrasts shown inside a margin, by reading, where each look pays for that (``paid``), as it does for a
+    measure's own margin on what a campaign is decided on, or where none does. The pass rate inside the drop the aspect
+    accepts is its row's claim, so where a campaign decides, that row's contrast is not one."""
+    decides = any(family.decides for family in report_input.contrast_families if family.aspect in (None, aspect.id))
+    if decides is not paid:
+        return []
+    rows = {row.arm: row.change for row in aspect.readings}
+
+    def its_row(contrast: Contrast) -> bool:
+        change = rows.get(contrast.arm)
+        same = (
+            change is not None
+            and contrast.delta is not None
+            and math.isclose(100 * contrast.delta, change, abs_tol=1e-9)
+        )
+        return contrast.kind == "trial" or (contrast.kind == "measure" and same)
+
+    return [
+        f"{aspect.id}/{contrast.measure}"
+        for contrast in report_input.contrasts
+        if contrast.aspect == aspect.id and contrast.verdict in _WITHIN and not (paid and its_row(contrast))
+    ]
+
+
 def _aspect_calls(report_input: ReportInput, aspect: Aspect) -> list[str]:
-    """Every call of better or worse the aspect holds, by reading: a row's, and a contrast's."""
+    """Every claim the aspect holds that pays for its looks, by reading: a row's call of better or worse, a contrast's, and
+    a contrast shown inside its own measure's margin (:func:`_inside_a_margin`)."""
     return list(
         dict.fromkeys(
             [
@@ -1070,22 +1097,20 @@ def _aspect_calls(report_input: ReportInput, aspect: Aspect) -> list[str]:
                     for contrast in report_input.contrasts
                     if contrast.aspect == aspect.id and contrast.verdict in _CALLS
                 ),
+                *_inside_a_margin(report_input, aspect, paid=True),
             ]
         )
     )
 
 
 def _aspect_held(report_input: ReportInput, aspect: Aspect) -> list[str]:
-    """Every claim of no worse or of safety the aspect holds, by reading: a change shown within the margin, an
-    equivalence, a floor or guardrail read held. No look pays for these, so one a plan does not allow for loosens them."""
+    """Every claim of no worse or of safety the aspect holds that no look pays for, by reading: a pass rate shown within the
+    drop the aspect accepts, a quick comparison's change inside its measure's margin, a floor or guardrail read held. A look
+    a plan does not allow for loosens each."""
     found: list[str] = []
     for reading in (
         *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if row.within_margin or row.reading in _WITHIN),
-        *(
-            f"{aspect.id}/{contrast.measure}"
-            for contrast in report_input.contrasts
-            if contrast.aspect == aspect.id and contrast.verdict in _WITHIN
-        ),
+        *_inside_a_margin(report_input, aspect, paid=False),
         *(
             f"{aspect.id}/{_PASSED}"
             for floor in report_input.floors
@@ -1128,8 +1153,8 @@ def unkept_plan(looks: Looks, tests: Iterable[SeparationTest] | None = None) -> 
     Each look pays for the ones before it (:func:`~threetears.evals.analysis.significance.read_share`), planned or not.
     So the level is shown where the looks are exactly counted, at most the plan where there is one, and the test's own
     measured error over them is at most the level (``plan_kept``); with looks not recorded, where the stored evidence
-    changed at most once. It decides what is said, never how a reading was read, and says nothing of a claim of no worse
-    than a margin, which no look pays for (:func:`_aspect_held`).
+    changed at most once. It decides what is said, never how a reading was read, and says nothing of a claim no look pays
+    for (:func:`_aspect_held`).
 
     :param looks: The aspect's looks.
     :param tests: The tests the readings in question use; None for ``Looks.tests``.
@@ -1157,7 +1182,8 @@ def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
 
     **A call of better or worse pays for its looks**, planned or not, so a look nobody planned loosens none: the caveat
     says how strictly this look was judged (``CaveatEntry.call_alpha``) and names a call only where :func:`unkept_plan`
-    does not show the level held. **A claim of no worse, or of safety** (:func:`_aspect_held`) is paid for by a plan alone,
+    does not show the level held; so does a reading shown inside its own measure's margin. **A claim that the pass rate is no
+    worse than its margin, or of safety** (:func:`_aspect_held`) is paid for by a plan alone,
     so every look past it, or past the first with none, loosens it, and it is named. A plan declared after the first look
     is none (``Looks.late_plan``).
 

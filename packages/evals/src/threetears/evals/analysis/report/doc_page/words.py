@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Final
 
-from threetears.evals.analysis.report.luck_words import UNDECIDED, likely_luck
+from threetears.evals.analysis.report.luck_words import LUCK_WITHHELD, NO_WORSE, UNDECIDED, likely_luck
 from threetears.evals.analysis.significance import NOT_TESTED_LABEL
 
 __all__ = [
@@ -75,7 +75,6 @@ __all__ = [
     "LEFT_OUT_ON",
     "LEVEL_WORDS",
     "LINE_COLOURS",
-    "LUCK_WITHHELD_ON",
     "MANY_ARMS",
     "METHOD_TITLE",
     "NEXT_TITLE",
@@ -130,6 +129,8 @@ __all__ = [
     "SURE_HEAD",
     "STANDS_ALONE",
     "STANDS_CASES",
+    "READ_TIMES",
+    "READ_TWICE",
     "STANDS_LOOK",
     "STANDS_ON",
     "STANDS_OVER",
@@ -156,6 +157,7 @@ __all__ = [
     "TRIED_UP_TO",
     "TRIES_SAID",
     "TRIES_UNKNOWN",
+    "VERSIONS_ON",
     "UNRESOLVED",
 ]
 
@@ -228,14 +230,8 @@ OVER_COST: Final = "Cost"
 RANGE_LIKELY: Final = "likely {range}"
 RANGE_TITLE: Final = "Change {change}, likely {range}"
 NO_RANGE: Final[dict[str, str]] = {
-    "repeats": "no range: uneven repeats",
-    "unfinished": "no range: a run has not finished",
-    "late": "no range: named after the first result",
+    **{reason: f"no range: {held.why}" for reason, held in LUCK_WITHHELD.items()},
     "unpaired": "no range: cases not paired",
-    "lost": "no range: trials not graded leave it open",
-    "disagree": "no range: the cases disagree",
-    "spent": "no range: past the last look planned",
-    "alone": "no range: read without the campaign's other aspects",
     "few": "no range: under 5 cases",
     "needs": "no range: too few cases",
     "alike": "no range: no case came out differently",
@@ -255,7 +251,7 @@ NOT_COMPARED: Final = "not compared"
 ENGINE_VERDICTS: Final[dict[str, str]] = {
     "improved": "{arm} better",
     "regressed": "{arm} worse",
-    "equivalent": "within the margin",
+    "equivalent": NO_WORSE,
     "not_separated": UNDECIDED,
     "untested": NOT_TESTED_LABEL,
 }
@@ -314,15 +310,8 @@ ANY_COLOUR: Final = "coloured"
 SCALE_SAID: Final = "{version} run twice differed by {amounts}{on}."
 SCALE_ON: Final = " on {measure}"
 ONE_VERSION: Final = "One version"
-LUCK_WITHHELD_ON: Final[dict[str, str]] = {
-    "repeats": "Luck is not measured on {places}: the two ran different numbers of repeats.",
-    "unfinished": "Nothing is claimed on {places} yet: a run has not finished.",
-    "late": "Nothing is claimed on {places}: it was named after the campaign's first result.",
-    "lost": "Nothing is claimed on {places}: the trials that were not graded leave the gap open.",
-    "disagree": "Nothing is claimed on {places}: the earlier cases and the later ones show different changes.",
-    "spent": "Nothing is claimed on {places}: it was read past the last look planned.",
-    "alone": "Nothing is claimed on {places}: it was read without the campaign's other aspects.",
-}
+#: Which comparisons a line on them is of, where it is of some versions on an aspect and not of every one there.
+VERSIONS_ON: Final = "{arms} on {places}"
 NOT_READ_ON: Final = "{measure} was not read on {places}."
 
 #: Under the table of a campaign with no control, where nothing corrects for how many versions a best is picked from.
@@ -419,7 +408,7 @@ SURE_QUALITY: Final = "Quality"
 SURE_HEAD: Final[dict[str, str]] = {
     "some": "partly {clear}",
     "shown": "partly shown",
-    "within": "within the margin",
+    "within": NO_WORSE,
     "open": UNDECIDED,
     "few": "too few cases to tell",
     "none": "no luck figure",
@@ -431,7 +420,7 @@ SURE_ON_SHORT: Final = "on {count} of {tests}"
 SURE_ON_MORE: Final = "on {count}"
 #: How a test fell that no band speaks for.
 SURE_FELL: Final[dict[str, str]] = {
-    "within": "within the margin",
+    "within": NO_WORSE,
     "few": "too few cases to tell",
     "none": "no luck figure",
 }
@@ -444,7 +433,9 @@ STANDS_ON: Final = "{test}: luck alone would do this {luck}{over}."
 STANDS_ALONE: Final = "Luck alone would do this {luck}{over}."
 STANDS_OVER: Final = ", over {count} comparisons"
 STANDS_CASES: Final = "{cases} cases, each run {tries}."
-STANDS_LOOK: Final = "This is read {count}, and no number of reads was planned."
+STANDS_LOOK: Final = "Read {times} with no plan, which raises the figure."
+READ_TWICE: Final = "twice"
+READ_TIMES: Final = "{count} times"
 #: With no control: page one's one statement of what that leaves open, so no verdict in the table hedges for it.
 SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
 
