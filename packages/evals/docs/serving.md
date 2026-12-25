@@ -262,8 +262,8 @@ The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-gua
 not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
 known to be safe. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
 also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 worse than v1, within the
-margin`, and says so where that margin was set after the results or the drop breaks a floor. A smaller drop, shown inside
-the margin and not shown worse, passes too, whatever `--fail-on` names.
+margin`. A smaller drop, shown inside the margin and not shown worse, passes too, whatever `--fail-on` names. Either way
+the gate says so where that margin was set after the results or the version breaks a floor.
 
 **How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
 once):

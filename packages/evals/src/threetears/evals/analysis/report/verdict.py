@@ -8,9 +8,9 @@ code-only page: a campaign whose analysis has a report document this version rea
 (:func:`~threetears.evals.analysis.service.campaign_report`), its headline first, and this line is not on it.
 
 **The verdict is the first rule that fires**, in this order, and it leads with the result, never a method caveat.
-Before any of them, a reading with a run that did not finish and no failed setup opens on what stopped the run, with
-no verdict (:func:`unfinished_line`, the ``unfinished`` rule): whether there is a verdict to open with is one decision,
-:func:`~threetears.evals.analysis.run_ending.stopped_short`, which every surface asks.
+Before any of them, a reading left with no verdict by a run that did not finish, and no failed setup, opens on what
+stopped the run (:func:`unfinished_line`, the ``unfinished`` rule): whether there is a verdict to open with is one
+decision, :func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`, which every surface asks.
 
 1. **The setup gate.** An arm lost more than a third of its trials to the test setup, or the arms' loss rates differ
    by more than a third of their trials: the run measured its test setup, not the models, so there is no verdict,
@@ -96,6 +96,7 @@ from threetears.evals.analysis.quantities import is_money
 from threetears.evals.analysis.cells import split_arms, unread_arms
 from threetears.evals.analysis.completeness import (
     SETUP_GATE_SHARE,
+    bundle_has_no_verdict,
     bundle_stopped_short,
     lost_share,
     setup_failed,
@@ -319,9 +320,10 @@ def arm_run_statuses(bundle: AnalysisContextBundle) -> dict[str, frozenset[str]]
 
 
 def unfinished_line(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> VerdictLine | None:
-    """The line a page opens with in place of a verdict where a run of ``bundle`` did not finish, or None when every
-    run completed (:func:`~threetears.evals.analysis.completeness.unfinished_opening`). Nothing in it is a decision, so
-    nothing is set in bold.
+    """What a page says of the runs of ``bundle`` that did not finish, or None when every run completed
+    (:func:`~threetears.evals.analysis.completeness.unfinished_opening`): the line it opens with in place of a verdict where
+    they leave none (:func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`). Nothing in it is a decision,
+    so nothing is set in bold.
 
     :param bundle: The campaign's evidence.
     :param arm: Names an arm by its variant key, as every table of the report does.
@@ -876,7 +878,7 @@ def verdict_line(
     # A failed setup is no verdict either, and names what lost the trials and the remedy, so it keeps its own line.
     if boards and (setup := _setup_gate(bundle, arm)) is not None:
         return VerdictLine(rule="setup", text=setup)
-    if unfinished is not None:
+    if unfinished is not None and bundle_has_no_verdict(bundle):
         return unfinished
     if len(boards) == 1:
         (board,) = boards

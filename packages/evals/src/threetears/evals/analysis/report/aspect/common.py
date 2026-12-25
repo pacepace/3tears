@@ -31,6 +31,7 @@ from threetears.evals.analysis.report.model import (
     reading_anchor,
     table_row,
 )
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.unit_once import unit_spaced
 from threetears.evals.analysis.report.verdict import MIN_CASES
 from threetears.evals.analysis.report.words import stratum_name, stratum_names
@@ -146,10 +147,28 @@ class _ChartLedger:
         self._usable = {board.variant_key: board.usable_cases for board in bundle.scoreboard}
         # One entry per arm (a handful), so a frozen map rebuilt whole when an arm's count moves.
         self._small: Mapping[str, int] = MappingProxyType({})
-        self._no_interval: list[str] = []
+        # The versions each reading has no interval for, in order, and the readings another version has one on.
+        self._no_interval: dict[str, list[str]] = {}
+        self._drawn: set[str] = set()
 
-    def drawable(self, variant_key: str, n_cases: int | None, interval: tuple[float, float] | None, what: str) -> bool:
-        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence."""
+    def drawable(
+        self,
+        variant_key: str,
+        n_cases: int | None,
+        interval: tuple[float, float] | None,
+        what: str,
+        *,
+        of: str | None = None,
+    ) -> bool:
+        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence.
+
+        :param variant_key: The arm.
+        :param n_cases: The cases its figure rests on.
+        :param interval: Its interval; None where none was computed.
+        :param what: The reading, as the page heads it.
+        :param of: The version whose change the interval is of, with why it has none where that is known; None for a figure
+            that is no change.
+        """
         usable = min(self._usable.get(variant_key, 0), n_cases if n_cases is not None else 0)
         if usable < MIN_CASES:
             self._small = MappingProxyType(
@@ -157,14 +176,11 @@ class _ChartLedger:
             )
             return False
         if interval is None:
-            self.left_out(what)
+            self._no_interval.setdefault(what, []).extend([] if of is None else [of])
             return False
+        if of is not None:
+            self._drawn.add(what)
         return True
-
-    def left_out(self, what: str) -> None:
-        """Count a reading no row of which could be drawn, for want of an interval."""
-        if what not in self._no_interval:
-            self._no_interval.append(what)
 
     def sentence(self) -> str | None:
         """Every interval not drawn, in one sentence; None when nothing was left out, or no arm could have one drawn
@@ -181,7 +197,12 @@ class _ChartLedger:
                 f"No interval drawn for {named}: an interval is estimated only from {MIN_CASES} independent cases."
             )
         if self._no_interval:
-            parts.append(f"No interval drawn, none computed: {', '.join(self._no_interval)}.")
+            # A reading another version has an interval on names the ones it has none for.
+            readings = [
+                f"{what} for {listed(list(dict.fromkeys(of)))}" if of and what in self._drawn else what
+                for what, of in self._no_interval.items()
+            ]
+            parts.append(f"No interval drawn, none computed: {', '.join(readings)}.")
         return " ".join(parts) or None
 
 

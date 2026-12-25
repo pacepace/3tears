@@ -107,7 +107,7 @@ from threetears.evals.analysis.report.verdict import (
 )
 from threetears.evals.analysis.report.words import heading_case
 from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM, as_sentence
-from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.analysis.completeness import bundle_has_no_verdict, unplaced_runs_said
 from threetears.evals.analysis.report_input import DispositionRead
 
 __all__ = ["build_campaign_report"]
@@ -240,6 +240,7 @@ def build_campaign_report_in_aspect_forms(
             if lead is None
             else lead
         ),
+        *_unplaced_blocks(campaign, reports, names=names),
         *luck_blocks(bundles, section="answer"),
         *unread_analysis_blocks(unread_analysis_id, unread_report_doc_id, line=unread_line),
         *bar_warnings(readings, names=names),
@@ -314,17 +315,17 @@ def build_campaign_report_in_aspect_forms(
 def _stopped_blocks(
     campaign: EvalCampaign, readings: CampaignReadings, reports: Mapping[str, Report], *, names: AspectNames
 ) -> list[ReportBlock]:
-    """What opens the page in place of a verdict where an aspect's runs did not all finish: for each such aspect, the
+    """What opens the page in place of a verdict where an unfinished run leaves an aspect with none: for each such aspect, the
     line its own page opens with (:func:`~threetears.evals.analysis.report.verdict.unfinished_line`, or the failed
     setup's), named by its aspect where the campaign reads several. Whether an aspect has a verdict to lead with is the
-    one decision every surface asks (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`). Empty
-    where every run of every aspect completed."""
+    one decision every surface asks (:func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`). Empty
+    where every run of every aspect completed, or the campaign judges some version on each."""
     several = len(campaign.aspects) > 1
     labels = readings.arm_labels()
     said: list[str] = []
     for aspect in campaign.aspects:
         report = reports[aspect.label]
-        if bundle_stopped_short(report.bundle) is None:
+        if not bundle_has_no_verdict(report.bundle):
             continue
         opened = next(
             (
@@ -342,6 +343,18 @@ def _stopped_blocks(
         return []
     tone = DisclosureBlock.verdict_tone("unfinished")
     return [DisclosureBlock(section="answer", source="verdict", text=" ".join(said), tone=tone)]
+
+
+def _unplaced_blocks(campaign: EvalCampaign, reports: Mapping[str, Report], *, names: AspectNames) -> list[ReportBlock]:
+    """What is said, under the lead, of an unfinished run whose version holds no result yet on an aspect the campaign judges
+    the others on: no reading names it (:func:`~threetears.evals.analysis.completeness.unplaced_runs_said`)."""
+    said = [
+        f"On {names(aspect.label)}: {one}" if len(campaign.aspects) > 1 else one
+        for aspect in campaign.aspects
+        if not bundle_has_no_verdict(reports[aspect.label].bundle)
+        for one in unplaced_runs_said(reports[aspect.label].bundle)
+    ]
+    return [DisclosureBlock(section="answer", source="arms", text=" ".join(said))] if said else []
 
 
 def _lead_blocks(
@@ -400,8 +413,9 @@ def _lead_blocks(
         report = reports[aspect.label]
         # Whether the lead has said how many trials each arm answered where nothing graded can fail one.
         answered_said = False
-        if bundle_stopped_short(report.bundle) is not None:
-            # No verdict over a run that did not finish: the page opened on what stopped it (``_stopped_blocks``).
+        if bundle_has_no_verdict(report.bundle):
+            # No version is judged beside a run that did not finish: the page opened on what stopped it
+            # (``_stopped_blocks``).
             continue
         order = aspect.design.measure_order if aspect.design is not None else []
         # The aspect's own verdict line's sentence, as its page and the quick print say it (verdict.py), in the forms

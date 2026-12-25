@@ -248,11 +248,17 @@ def _told_apart(forms: PageForms, level: float) -> float:
 
 
 def _shown_interval(row: AspectReading) -> tuple[tuple[float, float] | None, float | None]:
-    """The interval a row's reading was read on, and its level: the nominal level's (a floor's own) for no worse than
+    """The interval a row's reading was read on, and its level: the margin's (:func:`_margin_level`) for no worse than
     the margin, else the one it is called better or worse on, which leaves out zero exactly where it is."""
     if row.reading == "within_margin":
-        return row.within_interval, INTERVAL_LEVEL
+        return row.within_interval, _margin_level(row)
     return row.interval, row.confidence
+
+
+def _margin_level(row: AspectReading) -> float:
+    """The level a row is read against its margin at: the one it states, or 95% on a row frozen before that claim paid for
+    its looks."""
+    return INTERVAL_LEVEL if row.within_level is None else row.within_level
 
 
 def _against_zero(row: AspectReading) -> bool:
@@ -1451,13 +1457,15 @@ def _plan_lines(
 
 def _within_lines(readings: CampaignReadings, names: AspectNames, forms: PageForms) -> list[str]:
     """Where a row reads no worse than the margin, or is shown worse and within it, the level that was read at and why it
-    needs no correction; where
+    needs no correction over the rows; where
     such a row's interval sits above zero, that it is still no gain shown, naming each such row."""
-    if not any(row.within_margin and row.reading in ("within_margin", "worse") for row in readings.readings):
+    inside = [row for row in readings.readings if row.within_margin and row.reading in ("within_margin", "worse")]
+    if not inside:
         return []
-    within = [row for row in readings.readings if row.reading == "within_margin"]
+    within = [row for row in inside if row.reading == "within_margin"]
+    levels = dict.fromkeys(_level_text(forms, _margin_level(row)) for row in inside)
     lines = [
-        f"A row no worse than the margin reads {_level_text(forms, INTERVAL_LEVEL)}, uncorrected: an arm is no worse only where "
+        f"A row no worse than the margin reads {_listed(list(levels))}, uncorrected: an arm is no worse only where "
         "it holds on every asked aspect at once."
     ]
     clearing = [

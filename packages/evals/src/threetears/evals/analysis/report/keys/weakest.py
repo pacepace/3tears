@@ -81,7 +81,7 @@ def _weakest_interval(report_input: ReportInput, margin: Margin, path: str) -> F
     what = "the level of the interval the weakest margin is read on"
     if margin.kind == "criterion":
         return _text(path, "the figure as measured, on no interval", "which interval the weakest margin is read on")
-    unshown = margin_unshown(looks_of(report_input, margin.aspect))
+    unshown = margin_unshown(looks_of(report_input, margin.aspect), paid=margin.own_level is not None)
     # What a margin reads apart from the call is corrected over its aspect's rows alone, where a call of better or worse
     # is corrected over every aspect's.
     rows = [one for one in report_input.contrasts if one.aspect == margin.aspect and one.p_adjusted is not None]
@@ -106,7 +106,7 @@ def _weakest_interval(report_input: ReportInput, margin: Margin, path: str) -> F
     if unshown:
         # A plain interval read more than once is each look's own: no level is one it holds at over them.
         return _text(path, f"{UNSHOWN_LOOKS_LEVEL} interval", "which interval the weakest margin is read on")
-    level = level_share(margin.level) if margin.corrected else None
+    level = level_share(margin.level) if margin.corrected else margin.own_level
     return replace(_level(path, level or INTERVAL_LEVEL, what), said_between=("the ", " interval"))
 
 

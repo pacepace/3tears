@@ -56,8 +56,8 @@ packages (bumped in lock-step).
 - `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates that are all the
   same as the control it fails at most one build in ten together, where it was one in ten for each.
 - A control run twice to check the setup is read against itself by the rule that calls versions, on the readings that decide,
-  so on one aspect it no longer stays quiet on a gap that would be called; over several it can. Each time it is read, it
-  raises an alarm by luck at most 1 time in 20 for each arm set up again.
+  so where one reading decides one aspect it no longer stays quiet on a gap that would be called; over several readings or
+  aspects it can. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again.
 - One figure is behind every word a page says of a gap. On a comparison the campaign is decided on, the luck printed, its
   word, the range drawn, the call and what a gate reads are all the call's own, so no page says "clearly worse" of a gap
   called nothing. A luck between 5% and 10% reads "likely better, not shown". A lead prints its luck as a number, with "a
@@ -77,6 +77,20 @@ packages (bumped in lock-step).
 - "Shown inside the margin" on a score pays for its looks as a call does. In simulation, a version exactly as good on a 0 to
   1 score (both mean 0.9) is shown inside a 0.25 margin in 8 campaigns of 10 at 48 cases with one look planned. With none
   planned that takes 54 cases on the first look, 66 on the second and 86 on the fifth.
+- "No worse than the margin" on the pass rate pays for its looks too. With no plan, a version that truly loses exactly the
+  margin was shown inside it in 1.5% of campaigns read once and 11.2% of campaigns read eight times; now in 0.6%. A version
+  exactly as good (both pass 9 cases in 10, a margin of 25 points) is shown inside in 8 campaigns of 10 at 44 cases with one
+  look planned, and with none at 50 on the first look, 62 on the second and 80 on the fifth. A declared floor is read as it
+  was, at 95% at every look with no plan, so one on the same points may hold where the row is still unclear. What a launch
+  could detect gives the gap the stricter test finds at a margin's own level too.
+- Past the last look planned, a drop inside the margin is no longer stored as `equivalent`: its row is unread, as its page
+  said.
+- One version's unfinished run no longer opens the page with "there is no verdict" where another version is judged: each
+  version gets its own sentence, and the unfinished one reads "not judged yet".
+- The gate says that a margin was set after the results, or that a floor is broken, on every pass it gives a drop inside
+  its margin.
+- A comparison the question is decided on that no test here can read, because every case changed by the same amount, reads
+  "not judged" and why, where it read "a lead".
 - A version nothing is claimed of says so and why in a few words, "not judged: added after the first results" or "not judged
   yet: a run has not finished", with its rate and its gap.
 - A deleted run that held results still counts as a look, as an archived one does, and the campaign keeps when its first

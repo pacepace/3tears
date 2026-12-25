@@ -274,9 +274,10 @@ them as one condition.
 #### A/A check
 The control (or a candidate) run twice: launched again with `replicate=2`, in the same launch group as the arms it
 should speak for, and its second set-up read against its first on every reading the contrasts read, paired by case, as
-one two-sided family. The two separate by the rule that calls arms, on the readings each aspect is decided on. On one
-aspect, a gap that would be called between two arms is never one the check stays quiet on; over several it can be. Each
-time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again.
+one two-sided family. The two separate by the rule that calls arms, on the readings each aspect is decided on. Where one
+reading decides one aspect, a gap that would be called between two arms is never one the check stays quiet on; over
+several readings or aspects it can be. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm
+set up again.
 Whatever separates the two is the test setup's, so a reading where they separated sets aside every
 `improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. A reading that decides
 nothing shows its figures and never separates. It is `met` only

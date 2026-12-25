@@ -338,7 +338,7 @@ def test_a_paired_row_states_the_gap_a_run_of_todays_size_finds_four_times_in_fi
     alone = stats.paired_detectable_difference(cases, _SPREAD, alpha=0.05)
     assert isinstance(called, float) and called > alone, "a plain paired test at 95% reads no other row beside it"
     strict = resolve(f"{prefix}.detectable_gap_strict", held).value
-    assert strict == pytest.approx(reading_detectable_gap(_SPREAD, cases, 0.95, power=0.8))
+    assert strict == pytest.approx(reading_detectable_gap(_SPREAD, cases, 0.975, power=0.8)), "a first look's level"
     with pytest.raises(UnstatedFigure, match="build the report input again"):
         resolve(f"{prefix}.detectable_gap", _frozen())
     with pytest.raises(UnstatedFigure, match="paired reading"):

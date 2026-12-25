@@ -266,14 +266,15 @@ def test_recommending_the_control_is_no_adoption() -> None:
 
 
 def test_a_settled_loss_past_the_margin_on_an_unasked_aspect_is_a_fact() -> None:
-    """s1 recommending v2 with billing unasked: v2's billing interval lies wholly past minus the margin."""
+    """s1 recommending v2 with billing unasked: v2's billing interval, at a first look's level, lies wholly past minus the
+    margin."""
     facts = _of(_facts(_S1, recommends=["v2"], input_change=_unasked("billing")), "settled_loss_unasked")
 
     assert [(fact.path, fact.figures) for fact in facts] == [
         ("recommends[0]", ["arm:v2", "aspects.billing.reading.v2.interval", "aspects.billing.reading.v2.margin"])
     ]
     # In the pass rate's whole points, read from its intervals (number rule 2).
-    assert "-83 to -24 points, lies wholly at or below minus the margin of 10 points" in facts[0].fact
+    assert "-86 to -19 points, lies wholly at or below minus the margin of 10 points" in facts[0].fact
 
 
 def test_a_settled_loss_on_an_asked_aspect_is_no_unasked_fact() -> None:

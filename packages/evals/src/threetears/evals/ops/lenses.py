@@ -73,7 +73,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
     compute_borrowed_cost,
     compute_estimate_cost,
 )
-from threetears.evals.analysis.significance import format_significance, read_share
+from threetears.evals.analysis.significance import format_significance, look_parts, looks_confidence, read_share
 from threetears.evals.analysis.completeness import completeness_disclosure
 
 from threetears.evals.analysis.lenses.cost_estimate import CostEstimate, CostEstimateCell, PlannedCost, PredictedValue
@@ -568,10 +568,10 @@ class DetectableEffect(EvalBaseModel):
     :ivar n_history_cases: The earlier cases the between-case figure rests on.
     :ivar run_ids: The earlier runs whose values were read.
     :ivar strict_delta: On the trial pass rate alone (:attr:`DetectableEffects.pass_rate`), the smallest difference
-        the stricter test a margin or a floor is read by, its bounded interval, calls with the same power, at
-        ``1 - alpha`` with nothing corrected beside it, as a floor is read
-        (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`); ``None`` where that test calls no
-        difference on so few cases, and on every other reading.
+        the stricter test a margin or a floor is read by, its bounded interval, calls with the same power, at the level a
+        margin is read at on a first look with none planned and with nothing corrected beside it
+        (:func:`~threetears.evals.analysis.separation.reading_detectable_gap`). A floor is read at 95% there, so it calls
+        a slightly smaller one. ``None`` where that test calls no difference on so few cases, and on every other reading.
     :ivar rate: Whether the reading is a rate (:func:`~threetears.evals.kernel.metrics.reads_as_rate`).
     :ivar yes_no: Whether it is one whose every earlier trial read yes or no, which the sign-flip calls. A rate that is
         not (a share of an answer's claims) is called only where its bounded interval excludes zero too, and ``delta`` plans
@@ -1050,7 +1050,8 @@ def _pass_rate_effect(
     effect = _detectable_effect(reading, launched, n_cases=n_cases, k_runs=k_runs, alpha=alpha, rate=True)
     if effect.difference_sd is None or effect.difference_sd <= 0.0:
         return effect
-    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, INTERVAL_LEVEL, power=DETECTABLE_POWER)
+    level = looks_confidence(INTERVAL_LEVEL, look_parts(None, 1))
+    strict = reading_detectable_gap(100.0 * effect.difference_sd, n_cases, level, power=DETECTABLE_POWER)
     return effect.model_copy(update={"strict_delta": None if strict is None else strict / 100.0})
 
 

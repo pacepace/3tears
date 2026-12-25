@@ -140,6 +140,7 @@ class Launch:
     :ivar replicate: Which set-up of the version this is: above 1, it is set up again to check the test setup.
     :ivar safe: Whether each case's attempts keep inside the boundary (:data:`GUARDED`), a judge says; empty where none
         reads it.
+    :ivar cost: What every attempt costs, in dollars.
     """
 
     arm: str
@@ -159,6 +160,7 @@ class Launch:
     starts: int = 0
     safe: Sequence[int] = ()
     replicate: int = 1
+    cost: float = 0.002
 
     @property
     def run_id(self) -> str:
@@ -298,14 +300,18 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                         GoalStateOutcome(expression=CHECK, passed=attempt <= passing),
                         *([GoalStateOutcome(expression=ALWAYS, passed=True)] if two_checks else []),
                     ],
-                    cost_usd=0.002,
+                    cost_usd=launch.cost,
                     host_measures={
                         **({"cost_per_document_usd": 0.004} if billed else {}),
                         **({ACCURACY: float(attempt <= passing)} if scored else {}),
                     },
                     usage=[
                         RoleUsage(
-                            role="candidate", model=launch.arm, cost_usd=0.002, call_count=1, served_model=launch.arm
+                            role="candidate",
+                            model=launch.arm,
+                            cost_usd=launch.cost,
+                            call_count=1,
+                            served_model=launch.arm,
                         )
                     ],
                     rubric_scores=[

@@ -90,6 +90,7 @@ from threetears.evals.analysis.shown import (
 )
 from threetears.evals.analysis.significance import (
     SeparationTest,
+    look_parts,
     look_sizes,
     looks_alpha,
     looks_confidence,
@@ -2599,6 +2600,13 @@ def _read_together(
     return rows, {at: (*alone, calls.get(at, Call(1.0, False, None))) for at, alone in read.items()}
 
 
+def _margin_parts(planned: int | None, taken: int | None) -> int | None:
+    """How many looks what a campaign's margins read shares its error with: those this one allows for
+    (:func:`~threetears.evals.analysis.significance.look_parts`), so an interval drawn against a margin is at the level its
+    claim is read at. Past the last look planned nothing is claimed, and the interval stays at the plan's."""
+    return look_parts(planned, taken) or planned
+
+
 def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> ComparisonFamily:
     """An aspect's family with what its margins read corrected over every row it counts, as its calls are: a comparison
     that waits for a run, or came late, claims no equivalence, and one with no result counts against the rest.
@@ -2617,7 +2625,7 @@ def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> Compa
         family.aspect,
         family.merit_axes,
         kept,
-        looks=aspect.planned,
+        looks=_margin_parts(aspect.planned, aspect.taken),
         redrawn=aspect.redrawn,
         absent=rows - standing,
     )
@@ -3393,7 +3401,9 @@ def multiple_comparisons(
             carried |= deciding.primary(held, whole_pass=one.comparison.whole_pass)
         # Its margins are read here, by the bounded test over the aspect's own rows; what it calls better or worse is the
         # campaign's to say, over every aspect's (:func:`called_together`).
-        family = _corrected_family(family_aspect, axes, decided, looks=planned_looks, redrawn=redrawn)
+        family = _corrected_family(
+            family_aspect, axes, decided, looks=_margin_parts(planned_looks, taken_looks), redrawn=redrawn
+        )
         family = family.model_copy(update={"primary_readings": list(deciding.primaries), "decided_by": deciding.by})
         undecided = Undecided(
             tuple(decided),

@@ -5,6 +5,9 @@ one of them all, over every read. The word a page prints, the range it draws, th
 reads are taken from that figure, so none can say a gap is clearly worse where another calls it nothing. Any other
 comparison is a lead: a number, and no word. :func:`test_the_word_the_range_the_verdict_and_the_token_agree` holds it over
 campaigns of every state and every fixture page.
+
+What each surface comes to on a comparison is held to one state too: over a campaign built here in every state, and over each
+stored one that is decided on a pass rate.
 """
 
 from __future__ import annotations
@@ -19,12 +22,14 @@ import pytest
 from threetears.evals.analysis.gate import gate_verdicts
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.blocks import TableBlock
+from threetears.evals.analysis.report.call import every_caveat
+from threetears.evals.analysis.report.doc_page.caveats import caveat_label
 from threetears.evals.analysis.report.doc_page.compare import compare_table
 from threetears.evals.analysis.report.doc_page.model import DocCompare
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.grammar import figure_key_grammar
-from threetears.evals.analysis.report.keys.luck import ChangeLuck, contrast_luck
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, contrast_luck, contrast_said
 from threetears.evals.analysis.report.luck_words import LUCK_WITHHELD
 from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.parts.full_results import LaidTable, every_table, laid_out
@@ -32,6 +37,7 @@ from threetears.evals.analysis.report_input import Contrast, Reading, ReportInpu
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, GLOSSARY, lint_prose
 from threetears.evals.harness.writer_cases import WriterCaseFile
+from threetears.evals.schema.models import EvalRunStatus
 from threetears.evals.kernel.report_doc import PageCompare
 
 from packages.evals.tests.campaign_moment_support import BEFORE, CHECK, CONTROL, Launch, Moment, campaign_at, raised
@@ -55,8 +61,17 @@ def _dropped(worse: int, *, base: int = 14) -> list[int]:
     return [int(index < base - worse) for index in range(20)]
 
 
+def _beside(status: EvalRunStatus, worse: int = 9, *, base: int = 14, landed: int = 14) -> list[Launch]:
+    """A version whose run finished, ``worse`` cases down on the control, beside one whose run did not."""
+    return [
+        *_pair("billing", _dropped(worse, base=base), base=base),
+        replace(Launch("v3", _dropped(0, base=base)), status=status, landed=landed),
+    ]
+
+
 #: Campaigns of every state a row can be in: called either way, likely and not shown, level, too few cases apart, a drop
-#: inside the margin, waiting, late, past its plan, read again with no plan, and with a cost it is not decided on.
+#: inside the margin, waiting, beside one that waits, late, past its plan with a margin and without, read again with no
+#: plan, and with a cost it is not decided on.
 _CAMPAIGNS: dict[str, Callable[[], Moment]] = {
     "called and not shown": lambda: _at(
         [*_pair("billing", raised(9)), *_pair("tone", raised(6))], aspects=_THREE, planned=1
@@ -84,6 +99,26 @@ _CAMPAIGNS: dict[str, Callable[[], Moment]] = {
         margin=60.0,
     ),
     "billed": lambda: _at(_pair("billing", raised(9)), billed=True, planned=1),
+    **{
+        f"one judged, one {status}": lambda status=status: _at(_beside(status), planned=1)  # type: ignore[misc]
+        for status in ("running", "failed", "cancelled", "budget_stopped")
+    },
+    "one better, one with no result yet": lambda: _at(_beside("running", -9, base=8, landed=0), planned=1),
+    "one judged on each aspect, one waiting on the first": lambda: _at(
+        [*_beside("running"), *_pair("tone", _dropped(9), base=14), Launch("v3", _dropped(0), "tone")],
+        aspects=_TWO,
+        planned=1,
+    ),
+    "a small drop past its plan": lambda: _at(
+        [*_pair("billing", _dropped(2), base=14), *_pair("billing", _dropped(2), base=14, at=300.0)],
+        planned=1,
+        margin=80.0,
+    ),
+    "a large drop past its plan": lambda: _at(
+        [*_pair("billing", _dropped(9), base=14), *_pair("billing", _dropped(9), base=14, at=300.0)],
+        planned=1,
+        margin=80.0,
+    ),
 }
 
 
@@ -161,8 +196,8 @@ _COMES_TO = (
     ("inside", r"no worse than the margin"),
     ("not judged", r"not judged|there is no verdict"),
     ("open", r"not shown|no clear difference|too few to tell|no separation|undecided|unclear|no call|not measured"),
-    ("better", r"\bbetter\b"),
-    ("worse", r"\bworse\b"),
+    ("better", r"\bbetter\b|\bimproved\b"),
+    ("worse", r"\bworse\b|\bregressed\b"),
 )
 
 #: What the same is typed as, where it is stored: one nobody may judge yet is typed as undecided.
@@ -183,19 +218,26 @@ def _comes_to(text: str) -> str:
     return found
 
 
+def _decides(report_input: ReportInput) -> bool:
+    """Whether the campaign's comparisons are called over all of them together: every one is but those frozen before."""
+    return any(family.decides for family in report_input.contrast_families)
+
+
 def _on_the_pass(report_input: ReportInput) -> list[tuple[Contrast, Reading]]:
-    """Each comparison of the pass rate a campaign is decided on, with its row."""
+    """Each comparison of the pass rate a campaign is decided on, with its row; a lead is none."""
     rows = {(one.id, row.arm): row for one in report_input.aspects for row in one.readings}
     (only,) = (one.id for one in report_input.aspects) if len(report_input.aspects) == 1 else (None,)
-    decides = any(family.decides for family in report_input.contrast_families)
-    held = [one for one in report_input.contrasts if one.kind == "trial" and decides]
+    held = [one for one in report_input.contrasts if one.kind == "trial"]
     return [(one, rows[one.aspect or str(only), one.arm]) for one in held if (one.aspect or str(only), one.arm) in rows]
 
 
 def _written(report_input: ReportInput, contrast: Contrast) -> dict[str, str]:
     """What page one and the full results come to on one comparison."""
-    luck = contrast_luck(report_input, contrast)
-    said = {"its word": luck.verdict() if luck is not None else LUCK_WITHHELD[str(contrast.luck_withheld)].head}
+    luck, withheld = contrast_luck(report_input, contrast), contrast.luck_withheld
+    if luck is not None:
+        said = {"its word": luck.verdict()}
+    else:
+        said = {"its word": contrast_said(report_input, contrast) if withheld is None else LUCK_WITHHELD[withheld].head}
     names = [
         str(name).casefold() for one in report_input.aspects if one.id == contrast.aspect for name in (one.id, one.name)
     ]
@@ -280,16 +322,29 @@ def test_every_page_verdict_and_gate_comes_to_the_same_on_a_comparison(name: str
         assert strict == ("passed" if gate.outcome == "passed" else "failed"), (state, typed.words)
 
 
-@pytest.mark.parametrize("build", [pytest.param(build, id=name) for name, build in _inputs() if name not in _CAMPAIGNS])
+#: The stored campaigns decided on a pass rate against a control. Every other names no control, or has it as a lead alone.
+_ON_A_PASS_RATE = re.compile(r"(prototype\d/)?(s1|s4|kairo)|hot-path-scaled|discodon-.+")
+
+
+@pytest.mark.parametrize(
+    ("name", "build"), [pytest.param(name, build, id=name) for name, build in _inputs() if name not in _CAMPAIGNS]
+)
 def test_page_one_the_full_results_and_the_row_come_to_the_same_on_a_stored_campaign(
-    build: Callable[[], ReportInput],
+    name: str, build: Callable[[], ReportInput]
 ) -> None:
+    """The written page over a campaign as it was frozen: s1, s4, kairo, the scaled hot path and the seven of Discodon's.
+    Discodon's were frozen before a campaign's comparisons were called together, so a drop inside its margin was typed as
+    undecided beside a row that read it inside."""
     report_input = build()
-    for contrast, row in _on_the_pass(report_input):
+    read = _on_the_pass(report_input)
+    assert bool(read) == (_ON_A_PASS_RATE.fullmatch(name) is not None)
+    for contrast, row in read:
         said = _written(report_input, contrast)
         states = {place: _comes_to(text) for place, text in said.items()}
         assert len({*states.values()}) == 1, {place: (states[place], text) for place, text in said.items()}
-        assert (contrast.verdict, row.reading) == _TYPED[states["its word"]][:2], said
+        verdict, reading, _ = _TYPED[states["its word"]]
+        inside = not _decides(report_input) and reading == "unclear" and row.reading == "within_margin"
+        assert contrast.verdict == verdict and (row.reading == reading or inside), said
 
 
 def test_a_choice_says_the_same_of_a_pair_everywhere() -> None:
@@ -332,6 +387,35 @@ def test_a_choice_says_the_same_of_a_pair_everywhere() -> None:
         else:
             assert _comes_to(luck.verdict()) == ("better" if pair.ahead == contrast.arm else "worse")
             assert f"{pair.ahead} ahead of {other}" in lead and f"ahead of {other}" in of[pair.ahead]
+
+
+@pytest.mark.parametrize("status", ["running", "failed", "cancelled"])
+def test_a_choice_says_which_pair_it_calls_beside_the_ones_that_wait(status: EvalRunStatus) -> None:
+    """A run of one version that did not finish holds back the pairs it is in, and no other."""
+    moment = _at(_beside(status), choice=True, arms={CONTROL: BEFORE, "v2": BEFORE, "v3": BEFORE})
+    first, *_ = [line for line in moment.page().splitlines() if line.startswith("**")]
+    assert "no verdict" not in first
+    assert re.search(rf"{CONTROL} ahead of v2\b", first)
+    assert [first.count(f"{one} and v3 not judged yet (a run has not finished)") for one in (CONTROL, "v2")] == [1, 1]
+
+
+def test_where_no_version_is_judged_the_first_sentence_is_what_stopped_it() -> None:
+    """One aspect with nothing judged says so and why, beside another that is judged."""
+    waits = [Launch(CONTROL, _dropped(0)), replace(Launch("v2", _dropped(9)), status="failed", landed=14)]
+    moment = _at([*waits, *_pair("tone", _dropped(9), base=14)], aspects=_TWO, planned=1)
+    page = moment.page()
+    assert "On billing: v2's run failed, so there is no verdict" in page
+    assert "Pass rate on tone: v2 against production shown worse" in page
+    alone = _at([replace(waits[0], status="running", landed=14), replace(waits[1], status="completed", landed=None)])
+    assert "production's run has not finished, so there is no verdict" in alone.page()
+
+
+def test_an_unfinished_run_whose_version_holds_no_result_is_named_under_the_verdict() -> None:
+    """No reading holds that version, so nothing else on the page would say that one was still to come."""
+    lines = _CAMPAIGNS["one better, one with no result yet"]().page().splitlines()
+    lead = next(at for at, line in enumerate(lines) if line.startswith("**"))
+    said = "Run run-billing-v3-0-0 has not finished, so there is no verdict on its version."
+    assert "v2 against production shown better" in lines[lead] and lines[lead + 2] == said
 
 
 def _tables(moment: Moment) -> list[TableBlock]:
@@ -462,6 +546,44 @@ def test_a_cost_shown_higher_and_within_its_margin_says_by_how_much() -> None:
     assert re.match(r"it costs \d+% more than the control, within the margin \(", luck.clause("it", "the control"))
 
 
+def test_a_reading_the_campaign_is_decided_on_that_no_test_can_read_is_no_lead() -> None:
+    """Every case costs half as much on a measure that declares no range, so no test here can set it against luck. It is
+    still one of the two the question is decided on: not judged, and why, with its change beside."""
+    halved = [Launch(CONTROL, raised(0)), Launch("v2", raised(9), cost=0.001)]
+    moment = campaign_at(halved, asks=["cost"], planned=1)
+    held = moment.written_from
+    (cost,) = [one for one in held.contrasts if one.kind != "trial"]
+    assert (cost.luck, cost.luck_withheld, cost.lead) == (None, "constant", False)
+    table = _table(held, cost.measure)
+    (row,) = [row for group in table.groups for row in group.rows]
+    assert (row.strength, row.so) == ("none", "not judged")
+    assert [note.split(". ")[-1] for note in table.notes] == [
+        "Nothing is claimed of Billing: every case changed by the same amount, which no test here can set against luck."
+    ]
+    laid = _laid(held, "contrasts")
+    assert laid.said == "2 comparisons: 1 clear, 1 not measured", "it was once counted as a lead"
+    (cells,) = [
+        cells for part in laid.parts if part.table for cells in part.table.rows if "cost" in cells["measure"].text
+    ]
+    assert cells["verdict"].text == "Not judged (every case changed by the same amount)"
+    assert "| not judged (every case changed by the same amount) |" in moment.page()
+
+
+def test_an_interval_nobody_computed_names_the_version_it_is_of_where_another_has_one() -> None:
+    late = _CAMPAIGNS["late"]().page()
+    assert "No interval drawn, none computed: Pass rate for v9 (added after the first results), " in late
+
+
+def test_the_caveat_on_a_margin_names_the_versions_whose_loss_may_pass_it() -> None:
+    """Page one says beside it that another version is no worse than that margin."""
+    both = [Launch(CONTROL, _dropped(0)), Launch("v2", _dropped(1)), Launch("v3", _dropped(5))]
+    held = _at(both, planned=1, margin=50.0).written_from
+    assert [row.within_margin for one in held.aspects for row in one.readings] == [True, False]
+    (caveat,) = [one for one in every_caveat(held) if one.kind == "unsettled"]
+    said = caveat_label([caveat], held, block_look(held, fact_arms(held)))
+    assert said == "On billing, a loss bigger than the declared margin is not ruled out for v3"
+
+
 # --- the full results ------------------------------------------------------------------------------------------------
 
 
@@ -511,7 +633,16 @@ def test_what_a_choice_is_decided_on_stands_before_its_leads_and_outside_their_l
 
 
 def test_a_lead_prints_one_range() -> None:
-    laid = _laid(_CAMPAIGNS["called and not shown"]().written_from, "exploratory")
+    moment = _CAMPAIGNS["called and not shown"]()
+    folds = {
+        block.name: {column.key for column in block.columns}
+        for page in moment.report.aspects
+        for block in page.report.blocks
+        if isinstance(block, TableBlock)
+    }
+    assert "interval" in folds["comparison_statistics"], "the one a comparison is called on"
+    assert "interval" not in folds["exploratory_comparison_statistics"], "a lead's row gives its range"
+    laid = _laid(moment.written_from, "exploratory")
     ranged = [
         [column.key for column in part.table.columns if column.key in ("range", "interval")]
         for part in laid.parts

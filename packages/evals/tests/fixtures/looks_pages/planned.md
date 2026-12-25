@@ -65,10 +65,10 @@ control (control) vs candidate · kept · 1 Nov 2026 · 40 cases × 1 repeat
 
 <details><summary>Exploratory: statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | Interval | Called | Hedges' g | Pairing r | Adjusted p |
-|---|---|---|---|---|---|---|---|---|---|
-| exploratory | Field accuracy | candidate | 0.582 | 0.667 | +0.060 to +0.109 | No call: a lead, which this aspect is not decided on | 1.25 | 0.64 | — |
-| exploratory | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call: a lead, which this aspect is not decided on | — | — | — |
+| Question | Reading | Arm | Control mean | Arm mean | Called | Hedges' g | Pairing r | Adjusted p |
+|---|---|---|---|---|---|---|---|---|
+| exploratory | Field accuracy | candidate | 0.582 | 0.667 | No call: a lead, which this aspect is not decided on | 1.25 | 0.64 | — |
+| exploratory | Fields stripped | candidate | 5.0 | 5.0 | No call: a lead, which this aspect is not decided on | — | — | — |
 
 </details>
 

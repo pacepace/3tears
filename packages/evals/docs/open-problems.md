@@ -175,6 +175,18 @@ cost more than is counted, and the page says so for the first:
 Name every version and aspect and decide the number of cases before the first run, with the looks declared
 (`planned_looks`), and neither arises.
 
+### A floor does not pay for a look nobody planned (accepted limit)
+
+With no plan of looks, a declared floor is read at 95% at every look. A call of better or worse, and a drop shown inside
+the margin its aspect accepts, are read more strictly the more often they are read. So a floor can come to be held by luck:
+a version that truly loses exactly the floor's points was held at some look in 1.5% of campaigns read once, 8.0% of
+campaigns read five times and 11.2% of campaigns read eight times (20 cases a look, each run once, a 20-point floor). On
+the same points the margin's row can still read unclear beside a floor that reads held.
+
+A guardrail is read the same way. A floor warns and never decides, and a broken one warns at every look. A written report names a held floor in its caveat on
+looks, with the rate measured for it. The page code writes says a floor is read on its own interval, uncorrected. It does
+not say that the interval is at 95% at every look. Declare `planned_looks` and the floor is read at the plan's level too.
+
 ### An aspect that runs later can bring more comparisons than were counted for it (accepted limit)
 
 Every comparison a campaign is decided on is counted from its first read, so an aspect with no run yet is counted at the
@@ -192,8 +204,9 @@ two deciding readings foreseen for the second aspect:
 
 So it passes 5% from about six. Launch every aspect together and nothing is foreseen, so nothing is missed.
 
-A version nobody named is also missed once every run of it is deleted: its look still counts and its comparison does not.
-A launch into a campaign names its version, so this takes a run put in by hand under no arm.
+A version nobody named is also missed once every run of it is deleted: its look still counts and its comparison does not. A
+sweep names none of its versions, and neither does a run put in by hand under no arm. Archive a run rather than delete it,
+and its version still counts.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

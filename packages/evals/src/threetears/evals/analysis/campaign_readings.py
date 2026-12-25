@@ -24,14 +24,14 @@ control and so no contrasts: its pairs are called here, by the same rule, over e
 (:func:`~threetears.evals.analysis.bundle.deciding.what_decides`), its pass rate is called neither better nor worse: it
 keeps its change and an interval of its own, and can still read within the margin, which is a claim of its own.
 
-**No worse than the margin is a second fact, read as a floor is.** Whatever a row is called, ``within_margin`` says whether
-the candidate's drop is shown to stay within the aspect's margin: the floor's own reading
-(:func:`~threetears.evals.analysis.floors.read_floor`) on the pass rate at the nominal level, uncorrected,
-so a row and a ``RateDrop`` floor on the same rate and points never disagree. A row neither better nor worse is read by it
-(``no worse than the margin``); a row shown worse may be shown within it too, and holds both. It needs no correction because of what
-it feeds: a candidate is no worse only where it holds on every asked aspect, and a claim made only when every part
-holds (an intersection-union test) errs at most α however many parts it has. The cases that would settle an unclear
-row are projected at the same level, so a row's count and its floor's are one count.
+**No worse than the margin is a second fact, read by the test a floor is.** Whatever a row is called, ``within_margin`` says
+whether the candidate's drop is shown to stay within the aspect's margin
+(:func:`~threetears.evals.analysis.floors.margin_reading`). A row neither better nor worse is read by it
+(``no worse than the margin``); a row shown worse may be shown within it too, and holds both. It pays for its looks as a
+call does (:func:`~threetears.evals.analysis.significance.look_parts`), where a floor pays only for the ones planned. It
+needs no correction over the rows because of what it feeds: a candidate is no worse only where it holds on every asked
+aspect, and a claim made only when every part holds (an intersection-union test) errs at most α however many parts it has.
+The cases that would settle an unclear row are projected at the level the next look reads it at.
 
 :func:`campaign_readings` reads every aspect's evidence bundle and nothing else: no storage, so a caller resolves the
 arms (named and derived, :func:`~threetears.evals.analysis.campaigns.campaign_arms`) and assembles the bundles first.
@@ -74,6 +74,7 @@ from threetears.evals.analysis.floors import (
     case_cost_usd,
     evaluate_floor,
     floor_readings,
+    margin_parts,
     margin_reading,
     project_rate,
     project_rate_by_repeats,
@@ -90,6 +91,7 @@ from threetears.evals.analysis.shown import (
     flip_interval,
     tuned_edge,
 )
+from threetears.evals.analysis.separation import margin_rerun_parts
 from threetears.evals.analysis.significance import looks_alpha, looks_confidence, read_share
 from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.stats import (
@@ -156,7 +158,7 @@ _LABEL_FIELDS = frozenset({"arm_label", "control_label", "first_label", "second_
 
 #: What one aspect × candidate row shows against the control. ``better`` and ``worse``: a gain or a drop more than luck,
 #: against zero, over every row the campaign is decided on (:mod:`~threetears.evals.analysis.shown`). ``within_margin``:
-#: neither, and the drop is shown to stay within the margin, at the nominal level as a floor reads (the page says "no
+#: neither, and the drop is shown to stay within the margin (the page says "no
 #: worse than the margin"). ``unclear``: none of these. A row ``worse`` may be within the margin too, which
 #: ``AspectReading.within_margin`` says.
 ShownReading = Literal["better", "worse", "within_margin", "unclear"]
@@ -175,7 +177,7 @@ class AspectReading(EvalDocumentModel):
 
     ``better`` and ``worse`` are the campaign's call on the row's contrast, read against zero, and the interval beside it
     leaves out zero exactly where the row is one of them. Whether the drop is shown to stay within the margin is a second
-    fact (``within_margin``), read at the nominal level, the floor's own and uncorrected, on ``within_interval``: it is what a
+    fact (``within_margin``), read at ``within_level`` with no correction over the rows, on ``within_interval``: it is what a
     row neither better nor worse reads, and it stands beside a row shown worse. A lead (a pass rate its aspect is not decided
     on) is called neither better nor worse. ``unclear`` is none of these.
     """
@@ -229,17 +231,25 @@ class AspectReading(EvalDocumentModel):
     within_interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The change's interval in points, low then high, at the nominal level (`stats.INTERVAL_LEVEL`) with no "
-            "correction, as a floor reads it (under a plan of L looks, at 1 − (1 − level)/L, as a floor's held is "
-            "read): what `within_margin` is read on, and what an unclear row's `projection` counts from. None when "
-            "the arms' cases cannot bound it, or the aspect declares no margin."
+            "The change's interval in points, low then high, at `within_level`, by the test a floor is read by and with no "
+            "correction over the rows: what `within_margin` is read on. None when the arms' cases cannot bound it, the "
+            "aspect declares no margin, and past the last look planned."
+        ),
+    )
+    within_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The level `within_interval` is read at: all but what this look may spend of the 1 in 20, under a plan or with "
+            "none. None with no interval, and on a row frozen before the claim paid for its looks, read at 95%, or at "
+            "1 − 5%/L under a plan of L looks."
         ),
     )
     within_margin: bool = Field(
         default=False,
         description=(
-            "Whether the drop is shown to stay within the aspect's margin, read as a floor reads it, whatever `reading` "
-            "says: a row may be shown worse and shown within the margin. False with no margin."
+            "Whether the drop is shown to stay within the aspect's margin, whatever `reading` says: a row may be shown "
+            "worse and shown within the margin. False with no margin, and past the last look planned."
         ),
     )
     reading: ShownReading = Field(
@@ -263,8 +273,8 @@ class AspectReading(EvalDocumentModel):
     projection: SampleProjection | None = Field(
         description=(
             "For a row shown neither inside its margin nor past it, the drop side only: the cases at which four reruns in five would show the "
-            "candidate no worse than the control by more than the aspect's margin (read `within_margin`), at "
-            "`within_interval`'s level, as a floor's are. None for a row settled against its margin, for an aspect with no margin, or "
+            "candidate no worse than the control by more than the aspect's margin (read `within_margin`), at the level the "
+            "next look reads it at. None for a row settled against its margin, for an aspect with no margin, or "
             "where nothing can be projected. No gain is projected. A row frozen by a build that sized a coin toss "
             "keeps that count: `reading_projection` reads today's."
         )
@@ -888,9 +898,10 @@ class _Row:
     confirmatory: bool
     rigs: list[str]
     levels: dict[float, RateReading]
-    drops: dict[float, tuple[FloorOutcome, Said]]
     depths: Mapping[str, Depth | None]
     called: tuple[ComparisonFamily, FamilyComparison] | None
+    margin_parts: int | None
+    drop: tuple[FloorOutcome, Said] | None = None
 
     def at(self, confidence: float) -> RateReading:
         """The pass rate with its bounded interval at ``confidence``, computed again from the same per-case values a
@@ -902,10 +913,14 @@ class _Row:
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
-    def within(self, confidence: float) -> RateReading:
-        """The pass rate as a claim of within the margin reads it: its interval at ``confidence``, the level that claim
-        is read at (under a plan of looks, already the tighter one, so it is not tightened again)."""
-        return replace(self.at(confidence), looks=None) if self.rate.looks else self.at(confidence)
+    @property
+    def within_level(self) -> float | None:
+        """The level the drop is read against the margin at; None with no margin or no interval, while a run it reads has not
+        finished, on a row that came late, and past the last look planned."""
+        if self.margin is None or self.rate.interval is None or self.margin_parts is None:
+            return None
+        waits = self.rate.late or any(self.rate.waits_on)
+        return None if waits else looks_confidence(INTERVAL_LEVEL, self.margin_parts)
 
     def fewest(self) -> int | None:
         """The fewer usable cases of the two arms; None when either was not counted."""
@@ -913,8 +928,8 @@ class _Row:
 
     @property
     def within_margin(self) -> bool:
-        """Whether the drop is shown within the margin, by the floor's own reading at the nominal level."""
-        return self.drop_verdict(INTERVAL_LEVEL)[0] == "held"
+        """Whether the drop is shown within the margin."""
+        return self.drop_verdict()[0] == "held"
 
     @property
     def confidence(self) -> float | None:
@@ -954,27 +969,26 @@ class _Row:
             return "better" if called == "improved" else "worse"
         return "within_margin" if self.within_margin else "unclear"
 
-    def drop_verdict(self, confidence: float) -> tuple[FloorOutcome, Said]:
-        """The drop against the margin at ``confidence``, and the reason: the floor's own reading on the pass rate
-        alone, at that level (:func:`~threetears.evals.analysis.floors.margin_reading`, which a tie on the pass rate
-        reads too).
+    def drop_verdict(self) -> tuple[FloorOutcome, Said]:
+        """The drop against the margin, and the reason (:func:`~threetears.evals.analysis.floors.margin_reading`, which a tie
+        on the pass rate reads too).
         ``broken`` is the drop shown past the margin, ``held`` the drop shown within it, ``unclear`` neither; with no
         margin, ``unclear`` with no reason. The reason's figures are held as numbers
         (:class:`~threetears.evals.analysis.said.Said`)."""
         if self.margin is None or self.rate.interval is None:
             return "unclear", Said()
-        if confidence not in self.drops:
+        if self.drop is None:
             verdict = margin_reading(
                 self.base,
-                self.at(confidence),
+                self.rate,
+                parts=self.margin_parts,
                 aspect=self.aspect,
                 margin=self.margin,
                 control=self.control_label,
                 candidate=self.arm_label,
-                confidence=confidence,
             )
-            self.drops[confidence] = (verdict.outcome, verdict.reason)
-        return self.drops[confidence]
+            self.drop = verdict.outcome, verdict.reason
+        return self.drop
 
 
 def _call_on(
@@ -1205,9 +1219,9 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         confirmatory=reading.confirmatory,
         rigs=_shared_rigs(bundle, control_key, reading.arm),
         levels={},
-        drops={},
         depths=_depths(bundle),
         called=_call_on(bundle, control_key, reading.arm, rate.rig),
+        margin_parts=margin_parts(bundle),
     )
     return _reason(row, alone=_read_alone(bundle, control_key, reading.arm, rate.rig))
 
@@ -1243,8 +1257,23 @@ def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) ->
     rate, run_cases = base.pass_rate(), base.run_cases()
     if rate is None or not run_cases:
         return None
-    per_case = case_cost_usd(bundle, (control, reading.arm))
-    return project_rate(rate, cases=run_cases, margin=reading.margin, per_case_usd=per_case)
+    return _margin_projection(rate, bundle, arms=(control, reading.arm), cases=run_cases, margin=reading.margin)
+
+
+def _margin_projection(
+    rate: RateReading, bundle: AnalysisContextBundle, *, arms: tuple[str, str], cases: int, margin: float
+) -> SampleProjection | None:
+    """The cases that would show a pass rate inside its aspect's margin at the campaign's next look, from what this look
+    left open."""
+    looks = bundle.reading_scope.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    return project_rate(
+        replace(rate, looks=margin_parts(bundle)),
+        cases=cases,
+        margin=margin,
+        per_case_usd=case_cost_usd(bundle, arms),
+        rerun_looks=margin_rerun_parts(planned, taken),
+    )
 
 
 def open_on_unread(
@@ -1337,7 +1366,7 @@ def _reason(row: _Row, *, alone: bool = False) -> Said:
     :param alone: Whether its aspect was read without its campaign's others.
     """
     arm, control, reading = row.arm_label, row.control_label, row.reading()
-    against_margin, margin_reason = row.drop_verdict(INTERVAL_LEVEL)
+    against_margin, margin_reason = row.drop_verdict()
     # Where every case moved by the one amount there is no spread, so no interval says how big the gap could be.
     uniform = row.interval() is None
     if reading == "better":
@@ -1436,10 +1465,10 @@ def campaign_readings(
     (:func:`~threetears.evals.analysis.floors.aspect_pass_rate`): the change in points, shown better, shown
     worse or unclear, as its contrast was called with every other row the campaign is decided on (its bundles hold the
     calls, :func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A row neither shown better nor shown
-    worse reads ``within_margin`` where the floor's own reading of its pass rate against the margin, at the nominal level, is ``held`` (read, as a floor's
-    is, at the level a plan of looks tightens it to), and a row shown worse says so beside it. An unclear row
-    with a margin carries the cases at which four reruns in five would show the candidate within it
-    (:func:`~threetears.evals.analysis.floors.project_rate`, at the nominal level, as a floor's are).
+    worse reads ``within_margin`` where its drop is shown inside the margin
+    (:func:`~threetears.evals.analysis.floors.margin_reading`, at what this look may spend), and a row shown worse says so
+    beside it. An unclear row with a margin carries the cases at which four reruns in five would show the candidate within it
+    at the next look (:func:`~threetears.evals.analysis.floors.project_rate`).
     Per floor and candidate, :func:`~threetears.evals.analysis.floors.evaluate_floor`, at the nominal level
     with no correction. A row is confirmatory where the campaign asks that aspect a question (the bundle's
     ``question_declared``), whenever it was asked: a criterion set after the aspect's readings were visible reads as
@@ -1530,23 +1559,15 @@ def campaign_readings(
                     confirmatory=bundle.question_declared,
                     rigs=_shared_rigs(bundle, control_key, arm.variant_key),
                     levels={},
-                    drops={},
                     depths=_depths(bundle),
                     called=_call_on(bundle, control_key, arm.variant_key, rate.rig),
+                    margin_parts=margin_parts(bundle),
                 )
             )
 
     readings: list[AspectReading] = []
     for row in rows:
-        # Read at the level its held is read at: the nominal one, or under a plan of looks the tighter one, which the
-        # cases projected are read at too, so both are the ones the reading rests on.
-        within_rate = (
-            row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
-            if row.rate.interval is not None
-            and row.margin is not None
-            and not (row.rate.late or any(row.rate.waits_on))
-            else None
-        )
+        within = row.within_level
         read = AspectReading(
             aspect=row.aspect,
             arm=row.arm_key,
@@ -1558,7 +1579,8 @@ def campaign_readings(
             p=row.luck(),
             p_holm=None if row.called is None else row.called[1].p_adjusted,
             alike=row.alike(),
-            within_interval=_points(within_rate),
+            within_interval=None if within is None else _points(row.at(within)),
+            within_level=within,
             within_margin=row.within_margin,
             reading=row.reading(),
             margin=row.margin,
@@ -1580,8 +1602,13 @@ def campaign_readings(
             precision=_precision(row.rate, (row.control_key, row.arm_key)),
         )
         if margin_open(read) and row.margin is not None and (run_cases := row.base.run_cases()):
-            per_case = case_cost_usd(checked[row.aspect], (row.control_key, row.arm_key))
-            projection = project_rate(row.rate, cases=run_cases, margin=row.margin, per_case_usd=per_case)
+            projection = _margin_projection(
+                row.rate,
+                checked[row.aspect],
+                arms=(row.control_key, row.arm_key),
+                cases=run_cases,
+                margin=row.margin,
+            )
             read = read.model_copy(update={"projection": projection})
         readings.append(read)
     floors = [

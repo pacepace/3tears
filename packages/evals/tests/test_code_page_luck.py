@@ -243,7 +243,7 @@ def test_the_engine_s_decisions_are_the_bundle_s_whatever_the_words_say() -> Non
 
 
 async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -> None:
-    page = await page_of("steady")
+    page = await page_of("steady", planned=1)
     (matrix,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "scorecard"]
     (reading,) = page.readings.readings
     (cell,) = [cell for cell in matrix.rows[0].values() if cell.margin is not None]

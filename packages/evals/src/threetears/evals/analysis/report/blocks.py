@@ -385,8 +385,8 @@ class Verdict(EvalDocumentModel):
         default=None,
         exclude_if=lambda value: value is None,
         description=(
-            "On a drop inside the margin accepted, the floor in points its aspect declares that the arm breaks all the same, "
-            "the tightest where it breaks several. None for none."
+            "On a version inside the margin accepted, shown worse or not, the floor in points its aspect declares that the "
+            "arm breaks all the same, the tightest where it breaks several. None for none."
         ),
     )
     words: str = Field(min_length=1, description="The verdict as the report prints it, rendered from these fields.")

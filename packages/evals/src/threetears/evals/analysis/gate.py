@@ -181,8 +181,9 @@ class GateResult:
         return self.outcome == "passed"
 
     def render(self) -> str:
-        """The gate as a few lines for a terminal: the outcome, then each failure, each undecided verdict and each drop
-        shown that is inside the margin accepted, each naming its aspect where the gate read more than one. One that fails
+        """The gate as a few lines for a terminal: the outcome, then each failure, each undecided verdict and each version
+        it passes for being inside the margin accepted that a reader has something to weigh of (it is shown worse, its margin
+        was set after the results, or it breaks a floor), each naming its aspect where the gate read more than one. One that fails
         on code that changed since its cases ran leads with that and what to do; one where that is not known says so under
         its outcome, as one over a plan of looks that is spent does, and one over looks that could not all be counted.
 
@@ -195,9 +196,9 @@ class GateResult:
         lines.extend(f"  failed: {self._line(verdict)}" for verdict in self.failures)
         lines.extend(f"  undecided: {self._line(verdict)}" for verdict in self.undecided)
         lines.extend(
-            f"  accepted: {self._line(verdict)}{_accepted_despite(verdict)}"
+            f"  accepted: {self._line(verdict)}{despite}"
             for verdict in self.gated
-            if verdict.shown_worse
+            if (despite := _accepted_despite(verdict)) or verdict.shown_worse
         )
         return "\n".join(lines)
 
@@ -254,11 +255,13 @@ class GateResult:
 
 
 def _accepted_despite(verdict: Verdict) -> str:
-    """What a reader of an accepted drop has to weigh beside it: that its margin was set once results could be seen, and a
-    floor the arm breaks all the same. Neither fails the gate; the page says both."""
-    late = ", a margin set after the results" if verdict.margin_after_results else ""
+    """What a reader of a version inside the margin accepted has to weigh beside it: that its margin was set once results
+    could be seen, and a floor the arm breaks all the same. Neither fails the gate; the page says both. Empty for any other
+    verdict, and where neither holds."""
+    late = verdict.margin_after_results and verdict.outcome == "equivalent"
+    after = ", a margin set after the results" if late else ""
     floor = verdict.breaks_floor
-    return late + (
+    return after + (
         f"; it breaks the {PageForms.off_page().declared(floor).text}-point floor" if floor is not None else ""
     )
 

@@ -1404,6 +1404,7 @@ def _contrast_table_rows(
                 min(comparison.contrast.n_cases, comparison.control.n_cases),
                 drawn if comparison.delta is not None else None,
                 heading,
+                of=verdict.arm if why is None else f"{verdict.arm} ({LUCK_WITHHELD[why].why})",
             )
             control_ok = charts.drawable(
                 comparison.control.variant_key, comparison.control.n_cases, (0.0, 0.0), heading
@@ -1856,7 +1857,8 @@ def _contrasts_tables(
     exploratory: bool = False,
 ) -> list[ReportBlock]:
     """The contrasts table over ``laid``'s rows and its statistics folded beneath it; ``exploratory`` titles them as
-    an aspect's leads, under names of their own."""
+    an aspect's leads, under names of their own. A lead read by its luck says one range, its row's: the fold gives no
+    second."""
     shown, statistics, levels = laid.shown, laid.statistics, laid.levels
     control = _control_key(bundle)
     guaranteed = [
@@ -1899,14 +1901,16 @@ def _contrasts_tables(
         ),
         TableColumn(key="cases", header="Cases", term="cases"),
     ]
-    called = (
-        [
-            TableColumn(key="interval", header=interval_head, term="interval"),
-            TableColumn(key="called", header=CALLED_HEADER),
-        ]
-        if laid.lucky
-        else []
-    )
+    called = [
+        *(
+            [TableColumn(key="interval", header=interval_head, term="interval")]
+            if laid.lucky and not exploratory
+            else []
+        ),
+        # Why no test could read a change, and what would let one, is said here alone.
+        *([TableColumn(key="called", header=CALLED_HEADER)] if laid.lucky or "constant" in laid.withheld else []),
+    ]
+    held = {column.key for column in called}
     titled = "Calls and statistics" if laid.lucky and not exploratory else "Statistics"
     against = f"against {arm(control)}" if control is not None else "against the control"
     return [
@@ -1941,7 +1945,7 @@ def _contrasts_tables(
                 TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
             ],
             rows=[
-                {key: cell for key, cell in row.items() if laid.lucky or key not in ("interval", "called")}
+                {key: cell for key, cell in row.items() if key in held or key not in ("interval", "called")}
                 for row in statistics
             ],
             order="row for row as the contrasts above",

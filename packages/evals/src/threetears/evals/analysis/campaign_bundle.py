@@ -91,7 +91,7 @@ _ASPECT_NAMED_IN_V3: Final[str] = "v2:"
 
 #: Figures a reading gained since version 4 replaced version 3. A frame frozen before one reads back holding it as null,
 #: so version 3 leaves each out, or the fingerprint stored with that frame would stop matching it.
-_FIGURES_SINCE_V3: Final[frozenset[str]] = frozenset({"case_spread", "paired_cases", "to_settle"})
+_FIGURES_SINCE_V3: Final[frozenset[str]] = frozenset({"case_spread", "paired_cases", "to_settle", "within_level"})
 
 #: What each kind of campaign asks of its report, as the report input says it (``report_input_build``).
 KIND_MEANS: dict[str, str] = {

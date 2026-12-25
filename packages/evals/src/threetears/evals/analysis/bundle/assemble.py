@@ -622,10 +622,10 @@ def _mark_inside_the_margin(bundle: AnalysisContextBundle) -> None:
     ``FamilyComparison.within_margin`` beside a call that it is worse. So a drop that is inside passes a build whatever
     its size, and one row has one word.
 
-    The pass rate is read against the drop the aspect accepts, where it accepts one, as a change's row reads it
-    (:func:`~threetears.evals.analysis.floors.margin_held`). Any other is read against its measure's margin, by its
-    equivalence, at the part of the 5% this look may spend, as its call is: read at 5% every time, a drop as big as the
-    margin would be let through far more often than 1 time in 20. A quick comparison's are left alone: its advice to keep
+    Each is read at the part of the 5% this look may spend, as its call is: read at 5% every time, a drop as big as the
+    margin would be let through far more often than 1 time in 20. The pass rate is read against the drop the aspect accepts,
+    where it accepts one, as a change's row reads it (:func:`~threetears.evals.analysis.floors.margin_held`), and any other
+    against its measure's margin, by its equivalence. A quick comparison's are left alone: its advice to keep
     the control stands on the same drop, and a gate that let it through would part from the advice."""
     accepts = bundle.declared is not None and bundle.declared.margin is not None
     looks = bundle.reading_scope.looks

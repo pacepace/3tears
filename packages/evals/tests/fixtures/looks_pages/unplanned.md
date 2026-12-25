@@ -50,10 +50,10 @@ On every aspect, pass^k is compared at depth 1, the fewest runs any arm gave a s
 
 <details><summary>Exploratory: statistics</summary>
 
-| Question | Reading | Arm | Control mean | Arm mean | 95% interval | Called | Hedges' g | Pairing r | Adjusted p |
-|---|---|---|---|---|---|---|---|---|---|
-| exploratory | Field accuracy | candidate | 0.605 | 0.671 | +0.045 to +0.088 | No call: a lead, which this aspect is not decided on | 0.97 | 0.67 | — |
-| exploratory | Fields stripped | candidate | 5.0 | 5.0 | no variation (all 5.0) | No call: a lead, which this aspect is not decided on | — | — | — |
+| Question | Reading | Arm | Control mean | Arm mean | Called | Hedges' g | Pairing r | Adjusted p |
+|---|---|---|---|---|---|---|---|---|
+| exploratory | Field accuracy | candidate | 0.605 | 0.671 | No call: a lead, which this aspect is not decided on | 0.97 | 0.67 | — |
+| exploratory | Fields stripped | candidate | 5.0 | 5.0 | No call: a lead, which this aspect is not decided on | — | — | — |
 
 </details>
 

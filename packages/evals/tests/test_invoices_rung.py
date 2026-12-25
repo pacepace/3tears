@@ -191,8 +191,8 @@ async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_
     assert "The margin is read by its own test, which allows low to be as much as 15.1 points worse." in printed[1]
     page = campaign_report_markdown(result.page).splitlines()
     assert (
-        "| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its "
-        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 15.5) |"
+        "| low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its "
+        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 17.6) |"
     ) in page
     # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
     assert any(

@@ -530,8 +530,10 @@ def test_a_reading_rests_on_the_cases_both_arms_ran_not_on_the_smaller_arm_s_own
     plain, strict = (resolve(f"{prefix}.detectable_gap{which}", held).value for which in ("", "_strict"))
     # What this look calls the campaign's one row at, with no plan of looks: half the 1 in 20.
     assert plain == pytest.approx(shown_gap(spread, 10, 1 - 0.05 / 2, power=POWER))
-    # The strict test's reach is at the level a margin is read at, the claim it decides (owner ruling, 2026-12-24).
-    level = stats.INTERVAL_LEVEL
+    # The strict test's reach is at the level a margin is read at, the claim it decides (owner ruling, 2026-12-24), which
+    # pays for this look as a call does.
+    level = float(reading.within_level or 0)
+    assert level == pytest.approx(1 - 0.05 / 2)
     supported, overstated = (reading_detectable_gap(spread, cases, level, power=POWER) for cases in (10, 15))
     assert supported is not None and overstated is not None
     assert strict == pytest.approx(supported) and supported > 1.2 * overstated

@@ -24,8 +24,8 @@ of it, times the sum over additions of the comparisons that came over those held
 (:meth:`Counting.over_additions`). Everything there at the first read adds one; each later addition adds its own part.
 
 **What this cannot see.** A deleted run's version is not recorded, so a version nobody named whose every run was deleted no
-longer counts, though its look does. A launch into a campaign names its version, so only a run put in by hand, under no
-arm, can be lost so.
+longer counts, though its look does. A sweep names none of its versions, and neither does a run put in by hand under no arm.
+Archive a run rather than delete it, and its version still counts.
 """
 
 from __future__ import annotations

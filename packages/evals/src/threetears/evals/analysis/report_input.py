@@ -234,8 +234,14 @@ class Reading(_Part):
     change: Number = Field(description="The arm minus the control, in points.")
     within_interval: tuple[Number, Number] | None = Field(
         default=None,
-        description="The interval on the change at the nominal level, low then high, in points: what within_margin is "
-        "read on. None where the aspect declares no margin.",
+        description="The interval on the change at within_level, low then high, in points: what within_margin is "
+        "read on. None where the aspect declares no margin, and past the last look planned.",
+    )
+    within_level: Number | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description="The level within_interval is read at: all but what this look may spend of the 1 in 20. None with no "
+        "interval, and on an input built before a margin's claim paid for its looks, read at 95%, or tighter under a plan.",
     )
     within_margin: bool = Field(
         default=False,
@@ -1103,15 +1109,16 @@ class Contrast(_Part):
         "where luck makes the change likely or clear. On a contrast the question is decided on it is `interval`. None where "
         "luck is, where every case moved alike, and, on a contrast's own luck, under five paired cases.",
     )
-    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "spent", "alone"] | None = Field(
+    luck_withheld: Literal["repeats", "unfinished", "late", "lost", "spent", "alone", "constant"] | None = Field(
         default=None,
         exclude_if=lambda value: value is None,
         description="Why luck is not given for arms compared case by case: repeats, the two arms' values average too "
         "different numbers of repeats of a case, which would make identical arms look different too often; unfinished, a "
         "run it reads has trials to come; late, it was not named before the campaign's first comparison could be read, "
         "under a plan of looks; lost, the trials the setup lost could close the change; spent, it was read past the last look "
-        "planned; alone, it was read without the campaign's other aspects. Nothing is claimed of any of "
-        "them on a comparison the campaign is decided on.",
+        "planned; alone, it was read without the campaign's other aspects; constant, every case changed by the same amount, "
+        "which its test cannot read. Nothing is claimed of any of them on a comparison the campaign is decided on, but that "
+        "one with uneven repeats may still be shown inside its margin.",
     )
     unknown_passes: UnknownTrials | None = Field(
         default=None,
