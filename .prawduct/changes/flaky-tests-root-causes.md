@@ -61,8 +61,10 @@ speed or memory grew. What a test now tolerates that it did not:
   try it again, should also catch `asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` (a pod's
   `start_when_needed(retry_on=...)` among them).
 - A call that commits as it goes raises `DataLayerUnavailableError` for those two, since what committed before the
-  refusal stays. On a direct pool: a load (the delete of the prefixes it replaces included), a batch run statement by
-  statement, and a bulk upsert, delete or gone mark of several statements on no transaction. On BigQuery: a batch run
-  statement by statement. Each raised the asyncpg error there. Read what landed before running one again.
+  refusal stays. On a direct pool: a load (the delete of the prefixes it replaces included), a batch of several
+  statements run statement by statement, and a bulk upsert, delete or gone mark of several statements on no
+  transaction. On BigQuery: a batch of several statements run statement by statement. Each raised the asyncpg error
+  there. Read what landed before running one again. A batch of one statement keeps the database's error on every
+  store, as a bulk write of one statement does: nothing of it landed, so it may be run again.
 - A suite that loads the loop-stall guard and pins its wall clock starts judging stalls again, and may show one that was
   hidden.

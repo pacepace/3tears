@@ -21,7 +21,10 @@ pushed HEAD and tells each tail whose folder the diff touches, if it is a `Pushe
 raises `GitStoreError`, `GitError` or `OpLogError` is logged at WARNING (`git_store.tail.trim_failed`) and the push
 still returns `True`. `OpLogTail.pushed` reads the newest trailer under its folder through the same checked `_read`
 the committed-through sequence uses, and trims to it only when that read names an op of this log: never for a stale
-trailer, one at 0, or none, and never on a log without a `trim(keep_from=)` method.
+trailer, one at 0, or none, and never on a log without a `trim(keep_from=)` method. Each such skip is said at DEBUG
+(`git_store.tail.trim_skipped`, its `why` naming which, and for a stale trailer why it is stale), so a folder whose
+trailer stays stale, its op-log growing as before, can be found in the log
+(`test_tail.py::test_a_log_that_cannot_trim_keeps_every_op_and_says_so`, and the stale and no-trailer tests above).
 
 Shape: optional members checked with runtime-checkable protocols, as `FormatVersioned` does for a layout's, rather
 than new required members of `PendingTail` and `OpLogLike`, so a product's own tail or log keeps working unchanged:
