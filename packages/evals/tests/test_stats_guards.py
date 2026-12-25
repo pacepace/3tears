@@ -22,11 +22,13 @@ import itertools
 import math
 from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
 
 from threetears.evals import Eval, grader
+from threetears.evals.analysis.bundle.counted import Counting, Decided
 from threetears.evals.analysis.report.luck_words import luck_band
 from threetears.evals.analysis.shown import called_at_most
 from threetears.evals.analysis.stats import (
@@ -447,6 +449,22 @@ def test_what_a_page_states_after_aspects_added_one_at_a_time_is_what_the_guide_
         for added in (5, 9, 20)
     }
     assert {added: f"{most:.1%}" for added, most in stated.items()} == {5: "5.8%", 9: "7.1%", 20: "9.0%"}
+
+
+def test_what_a_page_states_after_an_aspect_brings_more_than_was_counted_for_it_covers_what_was_counted() -> None:
+    """``docs/open-problems.md``'s two figures and those between, each at or over the upper end of what 40,000 simulated
+    campaigns of the same design came to (``shown.later-aspect.*``)."""
+    stated = {brought: shown_nulls.foreseen_at_most(brought) for brought in shown_nulls.BROUGHT}
+    assert {brought: f"{most:.1%}" for brought, most in stated.items()} == {3: "6.0%", 4: "6.7%", 6: "7.5%", 10: "8.4%"}
+    counted = {3: 0.056, 4: 0.059, 6: 0.063, 10: 0.068}
+    assert all(stated[brought] > most for brought, most in counted.items())
+
+
+def test_a_rate_that_turns_on_when_an_aspect_was_first_read_is_not_stated_where_that_is_not_recorded() -> None:
+    at = datetime(2026, 1, 1, tzinfo=UTC)
+    counting = Counting(("v2",), {"tone": frozenset()}, {"tone": {"v2": at}}, {"tone": None})
+    assert counting.over_additions({"tone": Decided(int, 3, 2, open_ended=True)}) is None
+    assert counting.over_additions({"tone": Decided(int, 2, 2, open_ended=True)}) == 1.0
 
 
 # --- the luck figure --------------------------------------------------------------------------------------------------

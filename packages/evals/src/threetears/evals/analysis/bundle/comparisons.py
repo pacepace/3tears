@@ -67,9 +67,9 @@ from threetears.evals.kernel.campaign import ReadingKind
 from threetears.evals.schema.reading_states import StateOf
 from threetears.evals.analysis.aspects import AspectDeclaration
 from threetears.evals.analysis.style import (
-    ADDED_WITH_NO_PLAN,
     AFTER_THE_RESULTS,
     ADDITIONS_UNTIMED,
+    COUNTED_SINCE,
     LATE_COMPARISON,
     UNDO_LOWERING_IGNORED_SENTENCE,
     lost_trials_said,
@@ -2645,6 +2645,7 @@ class Undecided(NamedTuple):
         (:func:`~threetears.evals.analysis.bundle.deciding.chosen_after_results`).
     :ivar open_ended: Whether a question asks it and its declaration does not name every reading that decides it, so one
         not read yet may bring more than ``each``.
+    :ivar foreseen: How many readings the declaration says decide each version here, whatever some comparison carried.
     """
 
     tested: tuple[_Tested, ...]
@@ -2659,6 +2660,7 @@ class Undecided(NamedTuple):
     late: Collection[str] = frozenset()
     after_results: bool = False
     open_ended: bool = False
+    foreseen: int = 0
 
     @property
     def share(self) -> float:
@@ -3021,7 +3023,7 @@ def _campaign_disclosure(
             f"method{'' if here == size else f', {here} of them here'}: one is called better or worse only where luck "
             f"alone would give a gap this big{' on any of them' if size > 1 else ''} in at most {percent}% of campaigns "
             f"whose versions behave alike{f', which is not shown to hold: {ADDITIONS_UNTIMED}' if at_most is None else ''}."
-            f"{f' {ADDED_WITH_NO_PLAN}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
+            f"{f' {COUNTED_SINCE}' if more else ''}{f' {AFTER_THE_RESULTS}' if aspect.after_results else ''} "
             f"{_read_said(aspect, f'{"the" if more else "that"} {format_number(100 * SIGNIFICANCE_ALPHA)}%')}"
         )
         if step is not None:
@@ -3715,6 +3717,7 @@ def multiple_comparisons(
             unfinished=unfinished,
             after_results=deciding.after_results,
             open_ended=deciding.asked and deciding.by != "declared",
+            foreseen=deciding.foreseen,
         )
         exploratory = _lead_family(family_aspect, axes, leads, looks=planned_looks, redrawn=redrawn)
     checks = [

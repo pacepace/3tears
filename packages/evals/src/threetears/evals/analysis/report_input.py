@@ -131,8 +131,8 @@ class Meta(_Part):
         default=None,
         exclude_if=lambda value: value is None,
         description="How often a campaign like this one would call any difference at all if its versions behaved alike, at "
-        "most, 0 to 1: 0.05, or more where comparisons were added after the first results with no plan of looks. None where "
-        "nothing decides it, and where that is not known (`called_unknown`).",
+        "most, 0 to 1: 0.05, or more where some comparisons joined after the first results and were not counted until then. "
+        "None where nothing decides it, and where that is not known (`called_unknown`).",
     )
     called_unknown: Literal["uncounted", "untimed", "sized"] | None = Field(
         default=None,

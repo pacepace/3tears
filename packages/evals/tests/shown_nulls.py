@@ -22,10 +22,12 @@ import random
 from bisect import bisect_left
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from functools import cache
 from types import MappingProxyType
 from typing import Final, Literal
 
+from threetears.evals.analysis.bundle.counted import Counting, Decided
 from threetears.evals.analysis.floors import FloorReadings, RateReading, margin_reading, read_floor
 from threetears.evals.analysis.luck import luck_misled
 from threetears.evals.analysis.shown import (
@@ -360,6 +362,21 @@ def _picked(name: str, indices: Sequence[int]) -> dict[str, int]:
 
 #: The readings the second aspect of :func:`_foreseen` brings, where two were foreseen for it.
 BROUGHT: Final = (3, 4, 6, 10)
+
+
+def foreseen_at_most(brought: int) -> float:
+    """The most of :func:`_foreseen`'s campaigns that call something, as their page states it."""
+    first, later = datetime(2026, 1, 1, tzinfo=UTC), datetime(2026, 1, 2, tzinfo=UTC)
+    counting = Counting(
+        ("v2",),
+        {"first": frozenset(), "second": frozenset()},
+        {"first": {"v2": first}, "second": {"v2": first}},
+        {"first": first, "second": later},
+    )
+    held = {"first": Decided(int, 2, 2, open_ended=True), "second": Decided(int, brought, 2, open_ended=True)}
+    over = counting.over_additions(held)
+    assert over is not None, "every time is recorded"
+    return called_at_most(over, [(1, 1)] * 2)
 
 
 def _foreseen(name: str, indices: Sequence[int]) -> dict[str, int]:
@@ -734,4 +751,5 @@ __all__ = [
     "Quick",
     "Rare",
     "count",
+    "foreseen_at_most",
 ]

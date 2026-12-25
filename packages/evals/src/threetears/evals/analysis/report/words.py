@@ -32,7 +32,7 @@ from threetears.evals.analysis.report.parts.words import AT_EACH_LOOK
 from threetears.evals.kernel.analysis_measures import BarDecision
 from threetears.evals.analysis.stats import UNIFORM_MOVE_NEEDS_RANGE
 from threetears.evals.analysis.style import (
-    ADDED_WITH_NO_PLAN,
+    COUNTED_SINCE,
     named_arm_labels,
     printed_arm_labels,
     left_undecided,
@@ -161,7 +161,7 @@ _STORED_JOINT = re.compile(r"(so the family's intervals hold together at \S+%)\.
 
 #: A campaign's stored disclosure saying how often it calls anything wrongly, which its looks may not be shown to hold.
 _STORED_CALLED = re.compile(
-    rf"(in at most \S+% of campaigns whose versions behave alike)\.(?: {re.escape(ADDED_WITH_NO_PLAN)})?"
+    rf"(in at most \S+% of campaigns whose versions behave alike)\.(?: {re.escape(COUNTED_SINCE)})?"
 )
 
 #: Its sentence on each interval's own level.

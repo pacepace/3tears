@@ -248,7 +248,9 @@ def test_an_aspect_declared_after_the_first_comparison_is_called_nothing_under_a
 
 
 _RATE = "the chance that anything is wrongly shown better or worse is at most "
-_WHY_MORE = "That is more than 5% because comparisons were added after the first results, with no plan of looks."
+_WHY_MORE = (
+    "That is more than 5% because some comparisons joined after the first results and were not counted until then."
+)
 
 
 @pytest.mark.parametrize(
@@ -270,6 +272,48 @@ def test_comparisons_added_with_no_plan_state_how_often_the_campaign_could_be_wr
     assert all(f"in at most {states} of campaigns whose versions behave alike." in one for one in called)
     for text in (page, *said):
         assert (_WHY_MORE in text) is (states != "5%")
+
+
+def _billed(aspect: str, at: float) -> list[Launch]:
+    """A pair whose trials are read on two costs, where its question names one axis: a pass rate and a cost are foreseen."""
+    return [replace(one, billed=True) for one in _pair(aspect, raised(1), at)]
+
+
+@pytest.mark.parametrize(
+    ("later", "planned", "states"),
+    [
+        ([_billed("tone", 100)], 1, ["5%", "6%"]),
+        ([_billed("tone", 100), _billed("refunds", 200)], 1, ["5%", "6.3%", "6.3%"]),
+        ([_pair("tone", raised(1), 100)], 1, ["5%", "5%"]),
+        ([_billed("tone", 0)], 1, ["5%", "5%"]),
+        ([_billed("tone", 100)], None, ["5%", "5%"]),
+    ],
+    ids=["one more reading", "a third aspect counted anew", "as foreseen", "in the first launch", "no plan"],
+)
+def test_an_aspect_that_brings_more_readings_than_were_counted_for_it_states_the_higher_rate(
+    later: list[list[Launch]], planned: int | None, states: list[str]
+) -> None:
+    """The first aspect is read on a pass rate and a cost, and each to come is counted at as many. One that then brings a
+    third was missing from what the first was read among: 5% x (1 + 1/5). Once it has, a third aspect is counted at three
+    too: 5% x (1 + 2/8), before it runs and after. With no plan the first look spends half, which leaves room for it."""
+    aspects = {"billing": BEFORE, **{one[0].aspect: BEFORE for one in later}}
+    arriving = [_pair("billing", _CLEAR), *later]
+    for landed, rate in enumerate(states, start=1):
+        launched = [one for each in arriving[:landed] for one in each]
+        moment = campaign_at(launched, aspects=aspects, asks=["cost"], planned=planned)
+        page = moment.page()
+        assert f"{_RATE}{rate}." in page
+        said = [family.disclosure for one in moment.bundles.values() for family in one.multiple_comparisons.families]
+        read = [one for one in said if "is called better or worse only" in one]
+        assert read and all(f"in at most {rate} of campaigns whose versions behave alike." in one for one in read)
+        for text in (page, *read):
+            assert (_WHY_MORE in text) is (rate != "5%")
+
+
+def test_an_aspect_whose_first_one_read_brought_as_many_is_counted_at_that_many() -> None:
+    aspects = {"billing": BEFORE, "tone": BEFORE}
+    arriving = [*_pair("billing", _CLEAR), *_pair("tone", raised(1), 100)]
+    assert f"{_RATE}5%." in campaign_at(arriving, aspects=aspects, asks=["cost"], billed=True, planned=1).page()
 
 
 def test_versions_added_in_one_launch_are_one_arrival_and_each_look_since_is_paid_for() -> None:

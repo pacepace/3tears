@@ -546,6 +546,18 @@ def _campaign_claims() -> list[Claim]:
             Said(_PROBLEMS, "7.1% after nine added one at a time and read once each"),
         )
     )
+    for brought in shown.BROUGHT:
+        claims.append(
+            _promised(
+                f"shown.later-aspect.{brought}",
+                "A campaign of two aspects whose versions behave alike, two deciding readings counted on each until the second "
+                f"brings {brought}, calls something no more often than its page says it may.",
+                "foreseen-foreseen",
+                f"brought{brought}",
+                shown.foreseen_at_most(brought),
+                Said(_PROBLEMS, "The page states the most it can be: 6% where two were counted on each of two aspects"),
+            )
+        )
     return claims
 
 
@@ -598,18 +610,6 @@ def _limit_claims() -> list[Claim]:
             Said(_PROBLEMS, "In simulation that called two identical versions apart 7.7% of the time"),
         )
     )
-    for more, prints in zip(shown.BROUGHT, ("5.4%", "5.7%", "6.1%", "6.6%"), strict=True):
-        claims.append(
-            _stated(
-                f"limit.later-aspect.{more}",
-                "A campaign of two aspects whose versions behave alike calls something this often, where two deciding "
-                f"readings were foreseen for the second aspect and it brings {more}.",
-                "foreseen-foreseen",
-                f"brought{more}",
-                prints,
-                Said(_PROBLEMS, f"| {more} | {prints} ["),
-            )
-        )
     first = "in up to 43% of quick comparisons, where the page promises 5%"
     nineties = "| 90% | all | 12% to 43% | 0% to 5% | 0% to 6% |"
     high_nineties = "| 95% | all | 8% to 27% | 0% to 22% | 0% to 23% |"

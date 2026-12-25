@@ -25,7 +25,7 @@ from threetears.evals.analysis.luck import LUCK_EDGE
 from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
-from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, ADDITIONS_UNTIMED
+from threetears.evals.analysis.style import ADDITIONS_UNTIMED, COUNTED_SINCE
 
 __all__ = [
     "HALF_THE_TIME",
@@ -324,9 +324,7 @@ def shown_means(at_most: float | None, *, fewest: int, unknown: str | None = Non
         said = f"{edge}: if the versions behaved alike, at most 1 campaign in {FixedForms().one_in(SIGNIFICANCE_ALPHA).text} would show any."
     else:
         rate = FixedForms().confidence_share(at_most).text
-        said = (
-            f"{edge}: if the versions behaved alike, at most {rate} of campaigns would show any. {ADDED_WITH_NO_PLAN}"
-        )
+        said = f"{edge}: if the versions behaved alike, at most {rate} of campaigns would show any. {COUNTED_SINCE}"
     rarest = FixedForms().one_in(1.0 - SIGNIFICANCE_ALPHA ** (1.0 / fewest)).text
     said += (
         f" With {fewest} case{'' if fewest == 1 else 's'}, a kind of case rarer than about 1 in {rarest} may be missing, and "

@@ -38,7 +38,7 @@ from threetears.evals.analysis.report.parts.full_results import LaidTable, every
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
-from threetears.evals.analysis.style import ADDED_WITH_NO_PLAN, GLOSSARY, lint_prose
+from threetears.evals.analysis.style import COUNTED_SINCE, GLOSSARY, lint_prose
 from threetears.evals.harness.writer_cases import WriterCaseFile
 from threetears.evals.schema.models import EvalRunStatus
 from threetears.evals.kernel.report_doc import PageCompare
@@ -774,7 +774,7 @@ def test_a_choice_says_how_often_luck_alone_would_put_any_version_ahead(added: i
         "If the versions behave alike on every case, the chance that anything is wrongly shown ahead"
     )
     assert f"is at most {rate}." in said
-    assert (ADDED_WITH_NO_PLAN in said) == (added > 0)
+    assert (COUNTED_SINCE in said) == (added > 0)
 
 
 @pytest.mark.parametrize(
@@ -809,7 +809,7 @@ def test_comparisons_added_with_no_plan_say_the_higher_rate_and_why() -> None:
     assert added.meta.called_at_most is not None and added.meta.called_at_most > 0.05
     promised = _promise(_table(added, "passed"))
     assert re.search(r"if the versions behaved alike, at most [\d.]+% of campaigns would show any\.", promised)
-    assert ADDED_WITH_NO_PLAN in promised
+    assert COUNTED_SINCE in promised
 
 
 def test_no_rate_is_promised_where_when_a_comparison_came_is_not_recorded() -> None:

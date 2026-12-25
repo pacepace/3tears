@@ -33,10 +33,12 @@ packages (bumped in lock-step).
   first comparison could be read is called nothing and moves no other call: its numbers show, with why. Name it before
   the first result, or put its runs and the control's in a campaign of their own; nothing has to run again. It is shown
   no worse than nothing either: it is within no margin, and holds no floor and no guardrail. One it breaks still warns.
-- The one exception to the 1 in 20: with no plan of looks, a version or an aspect added after the first results joins, and
-  what was read before it came was read among fewer. The page then states the most it can be and says why: 5.8% once five
-  have come one at a time, 7.1% once nine have. Name what you mean to compare before the first result, or plan the looks,
-  and it stays at 5%.
+- The exceptions to the 1 in 20 are stated on the page. With no plan of looks, a version or an aspect added after the
+  first results joins, and what was read before it came was read among fewer. The page then states the most it can be and
+  says why: 5.8% once five have come one at a time, 7.1% once nine have. Name what you mean to compare before the first
+  result, or plan the looks, and it stays at 5%. An aspect that runs later and is read on more costs, times or failure rates than were counted for it
+  raises the rate too, under a plan as well: 6% where two were counted on each of two aspects and the second brings three.
+  Launch the aspects together and it stays at 5%.
 - A comparison is called once every run that feeds it has finished. Until then it shows its numbers and nothing is
   claimed of it, "no worse than the margin" and a held floor or guardrail among them. A broken floor or guardrail still
   warns. A run that stopped holds its comparisons until it is taken up again, another run of its version runs what it
@@ -160,7 +162,7 @@ and takes some ten minutes of the pool, where it took 25.
 - **A new kind of claim, `states`:** the count must agree with a printed figure to its digits. What the method cannot do is
   held this way. `above` and `share_below` are gone.
 - **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike; how often a 24-point drop is found
-  on one, five and nine comparisons; the interval; aspects added late. `quick.*`: the same for the running score read after
+  on one, five and nine comparisons; the interval; aspects added late, or read on more than was counted for them. `quick.*`: the same for the running score read after
   every case, with its interval, what it finds and how often it fails a build. `limit.*`: a rare kind of case, a setup that
   drifts, lost trials, a floor read again and again, a control picked for its result.
 - **Merged into `quick.alike.*`,** which reads the bet after every case: `small-n.once.binary`, `small-n.once.onramp`,

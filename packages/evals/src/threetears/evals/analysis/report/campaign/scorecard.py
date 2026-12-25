@@ -153,8 +153,8 @@ from threetears.evals.analysis.report.words import PASS_RATE, label_case, reason
 from threetears.evals.analysis.report.unit_once import interval_beside
 from threetears.evals.analysis.stats import INTERVAL_LEVEL, SMALL_N_BAND_FLOOR
 from threetears.evals.analysis.style import (
-    ADDED_WITH_NO_PLAN,
     AFTER_THE_RESULTS,
+    COUNTED_SINCE,
     LATE_COMPARISON,
     UNDECIDED_TERM,
     all_left_undecided,
@@ -1327,7 +1327,7 @@ def _level_lines(
     sentence each, every one a whole template. Where the looks taken are not shown to hold that rate on some aspect
     (``unkept``, :func:`_unkept`), no rate is stated: the level is, with its condition (:func:`_plan_lines`). Where the
     question, a control or what a pass is made of was set after some aspect's results, the rate says it does not cover
-    that; where comparisons joined after the first read with no plan of looks, it is the higher rate that comes to, and why
+    that; where comparisons joined after the first read, it is the higher rate that comes to, and why
     (``VersionsCounted.called_at_most``)."""
     size, nominal = readings.family_size, _level_text(forms, INTERVAL_LEVEL)
     lines: list[str] = []
@@ -1371,7 +1371,7 @@ def _level_lines(
 
 def _rate_promised(readings: CampaignReadings, reports: Mapping[str, Report], forms: PageForms, called: str) -> str:
     """How often luck alone would have the campaign call anything (``called``), over every comparison it is decided on: its
-    alpha, or, where comparisons joined after the first read with no plan of looks, the higher rate that comes to, and why
+    alpha, or, where comparisons joined after the first read, the higher rate that comes to, and why
     (``VersionsCounted.called_at_most``); and that it does not cover a choice made after the results, where one was."""
     bundles = [report.bundle for report in reports.values()]
     after = any(chosen_after_results(bundle.reading_scope.late_criteria) for bundle in bundles)
@@ -1380,7 +1380,7 @@ def _rate_promised(readings: CampaignReadings, reports: Mapping[str, Report], fo
     )
     return (
         f"If the versions behave alike on every case, the chance that anything is wrongly {called} is at "
-        f"most {_level_text(forms, more or readings.alpha)}.{f' {ADDED_WITH_NO_PLAN}' if more else ''}"
+        f"most {_level_text(forms, more or readings.alpha)}.{f' {COUNTED_SINCE}' if more else ''}"
         f"{f' {AFTER_THE_RESULTS}' if after else ''}"
     )
 

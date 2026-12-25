@@ -319,8 +319,7 @@ def plan_unshown(
 
     :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
     :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
-    :param untimed: Whether when some comparison was added is not recorded, on a campaign with no plan of looks
-        (``VersionsCounted.untimed``).
+    :param untimed: Whether when some comparison was added is not recorded (``VersionsCounted.untimed``).
     :return: Why the level is not shown, or None.
     """
     read_by = None if tests is None else set(tests)

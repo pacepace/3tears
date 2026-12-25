@@ -717,9 +717,9 @@ LATE_COMPARISON = (
 #: whoever set it could see which way each choice would read.
 AFTER_THE_RESULTS = "That does not cover choices made after the results."
 
-#: Why a stated error rate is over 5%: each comparison added counts against those read after it, not those read before.
-ADDED_WITH_NO_PLAN = (
-    "That is more than 5% because comparisons were added after the first results, with no plan of looks."
+#: Why a stated error rate is over 5%: a comparison counts against those read after it joins, not those read before.
+COUNTED_SINCE = (
+    "That is more than 5% because some comparisons joined after the first results and were not counted until then."
 )
 #: What a stated error rate closes with where when some comparison was added is not recorded, so nothing bounds it.
 ADDITIONS_UNTIMED = "when each comparison was added is not recorded"

@@ -277,8 +277,7 @@ def _figures(rows: Sequence[Row]) -> list[float]:
 
 def called_at_most(over_additions: float, reads: Sequence[tuple[int | None, int | None]]) -> float:
     """The most of campaigns whose versions behave alike that call any row at all, as a page states it: the level, or, where
-    rows joined after the first read with no plan, what that comes to, rounded up to a tenth of a percent and never under
-    the level.
+    rows joined after the first read, what that comes to, rounded up to a tenth of a percent and never under the level.
 
     A row is read against at least as many rows as the campaign held once it came, at every read. So the chance it is ever
     called is at most the level times what its reads may spend, over that many rows, and the chance any is, at most the

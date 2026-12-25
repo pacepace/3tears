@@ -37,11 +37,9 @@ so pinning ``created_at`` alone looked complete while the measurement windows' `
 from __future__ import annotations
 
 import math
-import operator
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 from datetime import datetime
 from dataclasses import replace
-from functools import partial
 from typing import TYPE_CHECKING, NamedTuple, Protocol
 
 from threetears.evals.analysis.aa_check import AaPair, aa_checks, aa_pairs
@@ -205,6 +203,7 @@ from threetears.evals.analysis.bundle.comparisons import (
 from threetears.evals.analysis.bundle.judges import judge_change
 from threetears.evals.analysis.bundle.counted import (
     AspectVersions,
+    Decided,
     VersionRun,
     count_versions,
     ordered,
@@ -554,7 +553,7 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
         default=0,
     )
     choice = campaign.control is None and all(arm.role != "control" for arm in campaign.planned_arms)
-    rows: dict[str, Callable[[int], int]] = {}
+    decided: dict[str, Decided] = {}
     for one in aspects:
         if one.undecided is None:
             continue
@@ -563,8 +562,16 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
         undecided = one.undecided._replace(versions=counting.on(label), late=late)
         if undecided.open_ended and not undecided.tested:
             undecided = undecided._replace(each=max(undecided.each, most))
-        rows[label] = (
-            partial(_pairs, decides=decides_a_choice(bundle)) if choice else partial(operator.mul, undecided.each)
+        decided[label] = (
+            Decided(_pairs, int(decides_a_choice(bundle)), 1)
+            if choice
+            else Decided(
+                int,
+                undecided.each,
+                one.undecided.foreseen,
+                open_ended=undecided.open_ended,
+                tested=bool(undecided.tested),
+            )
         )
         if late and any(late.isdisjoint(pair.arms) for pair in one.looks.pairs):
             # A late version's looks are its own: they spend nothing of what the others may.
@@ -575,7 +582,7 @@ def _call_together(campaign: EvalCampaign, aspects: Sequence[_Assembled]) -> Non
             _claim_nothing_of(bundle, late)
         held = {run.version for run in one.runs if run.read and run.first is not None}
         open_.append((bundle, undecided, held, one.runs))
-    over_additions = counting.over_additions(rows)
+    over_additions = counting.over_additions(decided)
     reads = [(one.planned, one.taken) for _, one, *_ in open_]
     at_most = None if over_additions is None else called_at_most(over_additions, reads)
     for bundle, undecided, held, runs in open_:
@@ -670,9 +677,9 @@ def _claim_nothing_of(bundle: AnalysisContextBundle, late: Collection[str]) -> N
     hold_no_late(bundle.frontier.subjects, late)
 
 
-def _pairs(versions: int, *, decides: bool) -> int:
-    """How many pairs a choice's aspect counts over ``versions``; none where its pass rate decides nothing."""
-    return math.comb(versions, 2) if decides else 0
+def _pairs(versions: int) -> int:
+    """How many pairs a choice compares its versions in."""
+    return math.comb(versions, 2)
 
 
 def _put_versions(bundle: AnalysisContextBundle, versions: VersionsCounted, *, shown: int | None = None) -> None:

@@ -17,15 +17,19 @@ no other call. With no plan it joins: each look already leaves the rest for late
   then and was put in afterwards came when it was put in, with its results there to see.
 - **An aspect** came in time where it was asked or declared, or a run of it launched, before then.
 
-**How often a campaign added to with no plan calls anything by luck.** A comparison that joins later was not there to
-count against the ones read before it. A comparison that came when the campaign then held ``n`` is read at one part in
-``n`` at least, at every look, so the chance of any wrong call is at most the 1 in 20, times what its looks may have spent
-of it, times the sum over additions of the comparisons that came over those held once they had
-(:meth:`Counting.over_additions`). Everything there at the first read adds one; each later addition adds its own part.
+**How often a campaign whose comparisons grow calls anything by luck.** A comparison that joins later was not there to
+count against the ones read before it. One joins so in two ways: a version or an aspect is added with no plan; or an aspect
+brings more readings than were counted for it while it held none, as a question on cost does where its trials are read on
+two costs, and that a plan allows too. A comparison that came when the campaign then held ``n`` is read at one part in ``n``
+at least, at every look, so the chance of any wrong call is at most the 1 in 20, times what its looks may have spent of
+it, times the sum over additions of the comparisons that came over those held once they had
+(:meth:`Counting.over_additions`). Everything counted at the first read adds one; each later addition adds its own part.
 
 **What this cannot see.** A deleted run's version is not recorded, so a version nobody named whose every run was deleted no
 longer counts, though its look does. A sweep names none of its versions, and neither does a run put in by hand under no arm.
-Archive a run rather than delete it, and its version still counts.
+Archive a run rather than delete it, and its version still counts. An aspect read before is taken to have held all it
+holds now, since when each of its readings was first measured is not recorded. So one that gains a reading at a later look
+is missed, and only where another aspect's look of the same number came before that one.
 """
 
 from __future__ import annotations
@@ -45,7 +49,16 @@ from threetears.evals.kernel.result_reading import ResultView
 from threetears.evals.schema.campaign_upgrade import aware_instant
 from threetears.evals.schema.models import EvalRun, replicate_of
 
-__all__ = ["AspectVersions", "Counting", "VersionRun", "count_versions", "ordered", "ran_apart", "version_runs"]
+__all__ = [
+    "AspectVersions",
+    "Counting",
+    "Decided",
+    "VersionRun",
+    "count_versions",
+    "ordered",
+    "ran_apart",
+    "version_runs",
+]
 
 
 def ordered(stamp: str | None) -> datetime | None:
@@ -212,6 +225,24 @@ class AspectVersions(NamedTuple):
     runs: Sequence[VersionRun]
 
 
+class Decided(NamedTuple):
+    """How many comparisons an aspect counts, as the ones a campaign holds are added up over time.
+
+    :ivar over: How many one reading makes over a number of versions.
+    :ivar readings: How many readings decide it now.
+    :ivar foreseen: How many its declaration foresees.
+    :ivar open_ended: Whether its declaration does not name them all, so its first results may bring more. Until then it is
+        counted at the larger of what is foreseen and the most any such aspect read by then is decided on.
+    :ivar tested: Whether some comparison of its own gives ``readings``.
+    """
+
+    over: Callable[[int], int]
+    readings: int
+    foreseen: int
+    open_ended: bool = False
+    tested: bool = True
+
+
 class Counting(NamedTuple):
     """The versions a campaign counts, the control aside, and those that came late to an aspect.
 
@@ -221,31 +252,50 @@ class Counting(NamedTuple):
     :ivar came: By aspect, when each version's comparisons came: the later of when the version did and when the aspect did, and
         no earlier than the campaign's first comparison could be read; None where that is not recorded. Empty where none
         could be read.
+    :ivar read: By aspect, when its own first comparison could be read; None where none could, or where that is not recorded.
     """
 
     versions: tuple[str, ...]
     late: Mapping[str, frozenset[str]]
     came: Mapping[str, Mapping[str, datetime | None]] = {}
+    read: Mapping[str, datetime | None] = {}
 
     def on(self, aspect: str) -> tuple[str, ...]:
         """The versions that count on an aspect."""
         return tuple(version for version in self.versions if version not in self.late[aspect])
 
-    def over_additions(self, rows: Mapping[str, Callable[[int], int]]) -> float | None:
+    def over_additions(self, aspects: Mapping[str, Decided]) -> float | None:
         """The sum, over additions, of the comparisons that came over those the campaign held once they had (the module's
-        bound); 1 where all were there at the first read.
+        bound); 1 where all were counted at the first read.
 
-        :param rows: By aspect, how many comparisons decide it over a number of versions.
+        :param aspects: What decides each aspect.
         :return: It; None where when one came is not recorded.
         """
         if not self.came:
             return 1.0
-        came = {aspect: [self.came[aspect][version] for version in self.on(aspect)] for aspect in rows}
-        if any(None in each and rows[aspect](len(each)) for aspect, each in came.items()):
+        came = {aspect: [self.came[aspect][version] for version in self.on(aspect)] for aspect in aspects}
+        if any(
+            None in each and aspects[aspect].over(len(each)) * aspects[aspect].readings for aspect, each in came.items()
+        ):
             return None
+        reads = {aspect: self.read[aspect] for aspect, one in aspects.items() if one.open_ended and one.tested}
+        if any(at is None and aspects[aspect].readings > aspects[aspect].foreseen for aspect, at in reads.items()):
+            return None
+
+        def counted(aspect: str, at: datetime) -> int:
+            """How many readings ``aspect`` was counted at then, of those that decide it now."""
+            one = aspects[aspect]
+            by_then = {name: aspects[name].readings for name, read in reads.items() if read is not None and read <= at}
+            if not one.open_ended or aspect in by_then:
+                return one.readings
+            return min(one.readings, max([one.foreseen, *by_then.values()]))
+
         held, over = 0, 0.0
-        for at in sorted({at for each in came.values() for at in each if at is not None}):
-            now = sum(rows[aspect](sum(1 for one in each if one and one <= at)) for aspect, each in came.items())
+        for at in sorted({at for each in (*came.values(), reads.values()) for at in each if at is not None}):
+            now = sum(
+                aspects[aspect].over(sum(1 for one in each if one and one <= at)) * counted(aspect, at)
+                for aspect, each in came.items()
+            )
             over += (now - held) / now if now else 0.0
             held = now
         return max(1.0, over)
@@ -277,7 +327,8 @@ def count_versions(campaign: EvalCampaign, aspects: Sequence[AspectVersions]) ->
         if planned.role != "control" and planned.replicate == 1 and planned.label not in joined:
             named[planned.label] = ordered(planned.named_at)
     versions = tuple(dict.fromkeys([*named, *(run.version for run in runs if run.version not in controls)]))
-    first = min((at for aspect in aspects if (at := _first_read(aspect.runs, controls)) is not None), default=None)
+    read = {aspect.label: _first_read(aspect.runs, controls) for aspect in aspects}
+    first = _earliest(read.values())
     if first is None:
         return Counting(versions, {aspect.label: frozenset() for aspect in aspects})
 
@@ -320,6 +371,7 @@ def count_versions(campaign: EvalCampaign, aspects: Sequence[AspectVersions]) ->
             }
             for label, asked in aspects_came.items()
         },
+        read,
     )
 
 

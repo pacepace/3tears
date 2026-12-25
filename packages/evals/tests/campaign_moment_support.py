@@ -141,6 +141,7 @@ class Launch:
     :ivar safe: Whether each case's attempts keep inside the boundary (:data:`GUARDED`), a judge says; empty where none
         reads it.
     :ivar cost: What every attempt costs, in dollars.
+    :ivar billed: Whether each trial carries what its document cost too, a second reading on cost.
     """
 
     arm: str
@@ -161,6 +162,7 @@ class Launch:
     safe: Sequence[int] = ()
     replicate: int = 1
     cost: float = 0.002
+    billed: bool = False
 
     @property
     def run_id(self) -> str:
@@ -302,7 +304,7 @@ def _results(run: EvalRun, launch: Launch, *, two_checks: bool, billed: bool, sc
                     ],
                     cost_usd=launch.cost,
                     host_measures={
-                        **({"cost_per_document_usd": 0.004} if billed else {}),
+                        **({"cost_per_document_usd": 0.004} if billed or launch.billed else {}),
                         **({ACCURACY: float(attempt <= passing)} if scored else {}),
                     },
                     usage=[
@@ -410,7 +412,7 @@ def campaign_at(
     :param two_checks: Whether every trial is graded on a second check too, which it passes: the pass rate is then no one
         check's, so the two are readings apart.
     :param asks: The axes each aspect's question names; none by default, so its pass rate alone decides it.
-    :param billed: Whether each trial carries what its document cost too, a second reading on cost.
+    :param billed: Whether every launch is :attr:`~Launch.billed`.
     :param scored: The margin of a score each trial also carries (:data:`ACCURACY`), 1 where it passes and 0 where it does
         not; None carries none.
     :param unrecorded: Whether a run deleted left only that it went, as one deleted before a delete recorded what it held.

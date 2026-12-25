@@ -529,6 +529,7 @@ else is a lead: a number with no verdict, which costs the others nothing. Before
   third a twelfth. Only new results make a new read: more runs, a re-judge, a re-measure.
 - **Name every version and aspect.** Under a plan, one added after the first results is not judged and needs a campaign
   of its own. With no plan it joins, and the page states the higher rate that comes to.
+- **Launch the aspects together.** One that runs later and is read on more costs than the first raises that rate too.
 
 **The test asks whether the cases point one way.** On a pass or fail over the same cases it counts how often changes this
 size would lean this far if each were as likely to go the other way, which is exact at any number of cases

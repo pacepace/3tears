@@ -596,7 +596,7 @@ A statistics review found six points in the guards (S1 to S6). A review of the p
 - `[DECISION: the check's promise is said for what it holds | where one reading decides one aspect, a gap that would be called between two arms is never one the check stays quiet on; over several readings or aspects it can be (G2). Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again. Read more than once it raises more over a campaign: with nothing differing, 3.3% of campaigns on one aspect at 20 cases, 5.8% over three aspects run one after another | user can veto]` (S3)
 - `[DECISION: a deleted run that held results is a look, and its departure keeps when the first was scored | a deletion used to erase the look it made. The time is known when the run is deleted, so it is kept, which is stricter than counting the look at an unknown time. A run that held none records that it was empty and is no look | user can veto]` (S4) A departure recorded by an earlier build holds neither fact, so its
   count of looks stays a lower bound, and the gate now says so with the fewest there can have been.
-- An aspect that runs later and brings more deciding readings than were foreseen for it can take the rate a little past 5%: 5.5% at six, 6.3% at ten, with two foreseen. No code; `docs/open-problems.md` states it (S5).
+- An aspect that runs later and brings more deciding readings than were foreseen for it can take the rate a little past 5%. First left as a stated limit (S5); counted again for Chunk 08 it passes 5% from the first reading too many, so the page now states the higher rate ("A later aspect that brings more").
 - A choice with no control carries the promise too, with the higher limit where it passes 5% (S6).
 
 **The margin and the gate**
@@ -1145,10 +1145,10 @@ The count itself waits until the code is final. What follows is what will be cou
 |---|---|
 | 1 nothing differs | `shown.alike.*`, five designs from 10 cases run once to 100 run ten times, one to nine deciding rows |
 | 2 it can call | `shown.finds.*` for the figures the guides state; the floors in `test_shown_rule_delivers.py` |
-| 3 reads | `shown.no-plan.*`, 24 reads by each test; `shown.added.*`; a rerun sized from the data in `test_simulated_looks.py` |
+| 3 reads | `shown.no-plan.*`, 24 reads by each test; `shown.added.*` and `shown.later-aspect.*`; a rerun sized from the data in `test_simulated_looks.py` |
 | 4 the interval | `shown.interval` |
 | 5 hold-backs | `limit.lost.*` for what the rule for lost trials leaves; uneven repeats and a late primary in the unit tests |
-| 6 the limits | `limit.rare.*`, `limit.drift.*`, `limit.lost.*`, `limit.later-aspect.*`, `limit.floor.*`, `limit.size-from-control` |
+| 6 the limits | `limit.rare.*`, `limit.drift.*`, `limit.lost.*`, `limit.floor.*`, `limit.size-from-control` |
 | 7 the rerun size | `test_rerun_sizes_deliver.py`, on every build; no claim |
 | 8 the quick bet | `quick.alike.*`, `quick.interval.*`, `quick.finds.*`, `quick.small.*`, `quick.gate.*` |
 | 9 the control against itself | `test_simulated_aa_check.py`, on every build; no claim |
@@ -1163,9 +1163,20 @@ The count itself waits until the code is final. What follows is what will be cou
 | A 24-point drop on 1, 5 and 9 comparisons, `measuring-soundly.md`, `design.md` | 93, 78 and 68% | 95, 80 and 73% |
 | Drift, `open-problems.md` | 8 to 12% and 29 to 44% | 8 to 13% and 26 to 44% |
 | A floor's exact points after five and eight reads | 8.0 and 11.2% | 7.3 and 10.5% |
-| Aspects added past the foreseen, 3, 4, 6 and 10 | 4.9, 5.1, 5.5 and 6.3% | 5.4, 5.7, 6.1 and 6.6%, so past 5% from the first one too many |
+| An aspect that brings more readings than were foreseen, 3, 4, 6 and 10 | 4.9, 5.1, 5.5 and 6.3% | 5.4, 5.7, 6.1 and 6.6%, so past 5% from the first one too many: no longer a limit, see below |
 | 5 points on cases run once, `reading-reports.md` | about 1,000 cases | 64% of comparisons at 1,000 cases where v1 passes 90%, 20% where it passes 60% |
 | Strong evidence, two candidates read once, `serving.md` | up to 1.3% | up to 1.2% |
+
+**A later aspect that brings more.** An aspect with no results yet is counted at what its declaration foresees, or at what an aspect already read is decided on if that is more. Where its first results bring more readings than that, what was called before was called among too few.
+
+`[DECISION: the page states the higher rate there, as it does for any addition with no plan | an untrue promise on the page is not a limit to file | user can veto]` This replaces the decision under S5.
+
+- `Counting.over_additions` counts such an aspect at that earlier number until its first comparison could be read, and its extra readings as an addition then. No call changes.
+- With two readings counted on each of two aspects and one look planned, the page states 6.0, 6.7, 7.5 and 8.4% where the second brings 3, 4, 6 and 10. The counts are 5.4, 5.7, 6.1 and 6.6% of 40,000 campaigns, their upper ends at most 6.8%.
+- **It happens under a plan of looks, and mostly there.** The aspect was named in time, so it joins and is called. A planned look may spend the whole 5%, so nothing absorbs the extra. With no plan the first look spends half, and the same campaign read once stays at 5%.
+- The reason said "with no plan of looks", which is false there. It is now one sentence for both cases: "That is more than 5% because some comparisons joined after the first results and were not counted until then."
+- The gate prints no rate, so it has none to correct.
+- **Not caught:** an aspect already read that gains a reading at a later look. When it did is not stored. It adds to the rate only where another aspect took its look of the same number first. `counted.py` and `open-problems.md` say so.
 
 **When the owner's ruling of 2026-12-25 on the word "shown" is built,** the seven `luck.*.clear` claims move with it: they count luck of 1% or less, and hold the sentence "Under 1% is clear, 1 to 10% is likely." That sentence going turns
 `test_stats_certificate.py` red. The edge to count is then 5%. The seven at 10% stay, with the new words.

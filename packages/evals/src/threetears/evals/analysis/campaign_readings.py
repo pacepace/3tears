@@ -725,8 +725,8 @@ class CampaignReadings(EvalDocumentModel):
         description=(
             "The campaign's α: the most often any row is shown better or worse where the versions behave alike, over "
             "every row it is decided on and every look whose size was fixed before its data; over planner-sized "
-            "extends, as far as `significance.plan_kept` shows it. More where rows were added after the first results with "
-            "no plan of looks: each aspect's `versions_counted.called_at_most` then says how often."
+            "extends, as far as `significance.plan_kept` shows it. More where rows joined after the first results and were "
+            "not counted until then: each aspect's `versions_counted.called_at_most` then says how often."
         ),
     )
     family_size: int = Field(

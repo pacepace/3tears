@@ -205,11 +205,11 @@ neither:
   of it are called apart in 8% to 13% of comparisons at 20 cases, and 26% to 44% at 100. Run the control twice: the
   [A/A check](concepts.md#aa-check) shows what the setup alone moves.
 
-### Two choices a count of looks does not pay for
+### Three choices a count of looks does not pay for
 
 A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and
-nothing is called better or worse until each has finished, so reading them part-way decides nothing. Two choices still
-cost more than is counted, and the page says so for the first:
+nothing is called better or worse until each has finished, so reading them part-way decides nothing. Three choices still
+cost more than is counted, and the page says so for the first two:
 
 - **Versions or aspects added one at a time, with no plan of looks.** Each joins the comparisons the campaign is decided
   on, but those called before it came were called among fewer. Nine added so, and the campaign read after each, call
@@ -217,9 +217,19 @@ cost more than is counted, and the page says so for the first:
   sixty (39,500 campaigns). The page states the most it can be instead of 5%: 7.1% after nine added one at a time and
   read once each, 9.0% after twenty, and more with every further one. Under a plan, one nobody named before the first
   result is called nothing.
+- **An aspect that runs later and is read on more than was counted for it.** A question on cost counts a pass rate and a
+  cost on each aspect with no results yet, and one may then be read on two costs. What was called before it ran was called
+  among fewer, under a plan too. The page states the most it can be: 6% where two were counted on each of two aspects and
+  the second brought three, 8.4% where it brought ten. Launch every aspect together and it stays at 5%.
 - **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
   control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
   5% was stated.
+
+Two comparisons are counted too few, and the page does not know it. A version nobody named is missed once every run of it is
+deleted: its look still counts and its comparison does not. A sweep names none of its versions, and neither does a run put
+in by hand under no arm. Archive a run rather than delete it, and its version still counts. And an aspect already read may
+gain a reading at a later look, as a cost its first trials did not record. When it did is not stored, so where another
+aspect was read again before that, the rate can be over what the page says.
 
 Name every version and aspect and decide the number of cases before the first run, with the looks declared
 (`planned_looks`), and neither arises.
@@ -235,28 +245,6 @@ the same points the margin's row can still read unclear beside a floor that read
 A guardrail is read the same way. A floor warns and never decides, and a broken one warns at every look. A written report names a held floor in its caveat on
 looks, with the rate measured for it. The page code writes says a floor is read on its own interval, uncorrected. It does
 not say that the interval is at 95% at every look. Declare `planned_looks` and the floor is read at the plan's level too.
-
-### An aspect that runs later can bring more comparisons than were counted for it (accepted limit)
-
-Every comparison a campaign is decided on is counted from its first read, so an aspect with no run yet is counted at the
-number its declaration foresees. Where it then brings more, as a question on cost does when its second aspect reads more
-costs than its first, what was called before it ran was called among too few. The page still says at most 5%, and that
-can be a little low. Simulated over two aspects of 40 cases each, with one planned look, versions that behave alike, and
-two deciding readings foreseen for the second aspect:
-
-| Readings the second aspect brings | Campaigns that call anything |
-|---|---|
-| 3 | 5.4% [5.1, 5.6] |
-| 4 | 5.7% [5.5, 5.9] |
-| 6 | 6.1% [5.8, 6.3] |
-| 10 | 6.6% [6.3, 6.8] |
-
-So it passes 5% as soon as it brings more than were foreseen. Launch every aspect together and nothing is foreseen, so
-nothing is missed.
-
-A version nobody named is also missed once every run of it is deleted: its look still counts and its comparison does not. A
-sweep names none of its versions, and neither does a run put in by hand under no arm. Archive a run rather than delete it,
-and its version still counts.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

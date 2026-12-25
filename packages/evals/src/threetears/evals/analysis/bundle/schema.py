@@ -2973,16 +2973,14 @@ class VersionsCounted(EvalDocumentModel):
         exclude_if=lambda share: share is None,
         description=(
             "The most of campaigns whose versions behave alike that call any difference at all, over every aspect, where "
-            "that is more than 5%: comparisons were added after the first results, with no plan of looks. None otherwise."
+            "that is more than 5%: some comparisons joined after the first results and were not counted until then. None "
+            "otherwise."
         ),
     )
     untimed: bool = Field(
         default=False,
         exclude_if=lambda untimed: not untimed,
-        description=(
-            "Whether when some comparison was added is not recorded, on a campaign with no plan of looks, so that share "
-            "is not known."
-        ),
+        description=("Whether when some comparison was added is not recorded, so that share is not known."),
     )
     ran_apart: bool = Field(
         default=False,
