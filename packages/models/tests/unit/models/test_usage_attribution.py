@@ -549,6 +549,80 @@ async def test_rates_given_win_over_the_models_prices() -> None:
     assert accumulator.cost_usd == Decimal(12 + 50)
 
 
+_SWITCH_WARNING = "prices no call"
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{"cost_per_request": Decimal("0.01")}, {"cost_per_cache_read_token": Decimal("1")}, {"cost_per_input_token": 1}],
+    ids=["a_request_price", "a_cache_price", "an_input_price_alone"],
+)
+async def test_prices_that_cannot_price_a_call_say_so_once_when_the_accumulator_is_built(
+    given: dict[str, Any], caplog: pytest.LogCaptureFixture
+) -> None:
+    """Flips if a price given switches off pricing by model and leaves cost_usd None with no word of why."""
+    [(model_id, _)] = _priced_chat_models(1)
+    with caplog.at_level("WARNING"):
+        accumulator = UsageAccumulator(**given)
+        fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE), _reply(usage=_USAGE)]))
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("two")
+
+    assert accumulator.cost_usd is None
+    said = [r for r in caplog.records if r.levelname == "WARNING" and _SWITCH_WARNING in r.getMessage()]
+    assert len(said) == 1, [r.getMessage() for r in caplog.records]
+
+
+@pytest.mark.parametrize(
+    "given",
+    [{}, {"cost_per_input_token": Decimal("1"), "cost_per_output_token": Decimal("10")}],
+    ids=["no_price", "both_prices"],
+)
+async def test_prices_that_price_a_call_say_nothing(given: dict[str, Any], caplog: pytest.LogCaptureFixture) -> None:
+    """Flips if the warning is said of an accumulator that prices every call."""
+    [(model_id, _)] = _priced_chat_models(1)
+    with caplog.at_level("WARNING"):
+        accumulator = UsageAccumulator(**given)
+        fake = GenericFakeChatModel(messages=iter([_reply(usage=_USAGE)]))
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("one")
+
+    assert accumulator.cost_usd is not None
+    assert not [r for r in caplog.records if _SWITCH_WARNING in r.getMessage()]
+
+
+async def test_an_accumulator_without_rates_prices_cache_tokens_and_the_request_at_the_models_own_rates() -> None:
+    """Flips if the prices read from the model's capabilities lose a cache or request price, so the accumulator
+    and the factory's tracker would price one call two ways."""
+    [(model_id, _)] = _priced_chat_models(1)
+    override = CapabilityOverride(
+        cost_per_input_token=Decimal("2"),
+        cost_per_output_token=Decimal("3"),
+        cost_per_cache_read_token=Decimal("0.5"),
+        cost_per_cache_write_token=Decimal("7"),
+        cost_per_request=Decimal("100"),
+    )
+    usage = {
+        "input_tokens": 20,
+        "output_tokens": 5,
+        "total_tokens": 25,
+        "input_token_details": {"cache_read": 8, "cache_creation": 4},
+    }
+    accumulator = UsageAccumulator()
+    before = get_capability_override(model_id)
+    try:
+        register_capability_override(model_id, override)
+        fake = GenericFakeChatModel(messages=iter([_reply(usage=usage)]))
+        await attach_callbacks(_stamped(fake, model_id), accumulator).ainvoke("x")
+    finally:
+        if before is None:
+            unregister_capability_override(model_id)
+        else:
+            register_capability_override(model_id, before)
+
+    # 20 input tokens: 8 read from the cache, 4 written to it, 8 uncached
+    assert accumulator.cost_usd == 2 * 8 + Decimal("0.5") * 8 + 7 * 4 + 3 * 5 + 100
+
+
 async def test_an_accumulator_without_rates_reads_a_price_override_registered_after_it_was_built() -> None:
     [(model_id, _)] = _priced_chat_models(1)
     accumulator = UsageAccumulator()

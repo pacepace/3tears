@@ -32,7 +32,7 @@ from threetears.models.capabilities import ModelCapabilities, get_capabilities
 from threetears.models.circuit_breaker import CircuitBreaker, CircuitBreakerRegistry
 from threetears.models.enums import ModelType
 from threetears.models.pooled import PooledChatModel
-from threetears.models.pricing import UnpricedModelError
+from threetears.models.pricing import TokenRates, UnpricedModelError
 from threetears.models.providers.anthropic import create_anthropic_chat
 from threetears.models.providers.openai import create_openai_chat, create_openai_embedding
 from threetears.models.providers.openrouter import OPENROUTER_PROVIDER_NAME, create_openrouter_chat
@@ -187,13 +187,9 @@ def _build_callbacks(
             provider_name=provider_name,
             purpose=purpose,
             tier=tier,
-            cost_per_input_token=capabilities.cost_per_input_token if capabilities is not None else None,
-            cost_per_output_token=capabilities.cost_per_output_token if capabilities is not None else None,
             # every price the capabilities carry, so the tracker's cost_usd prices cache reads and
             # writes at their own rates rather than at the input rate
-            cost_per_cache_read_token=capabilities.cost_per_cache_read_token if capabilities is not None else None,
-            cost_per_cache_write_token=capabilities.cost_per_cache_write_token if capabilities is not None else None,
-            cost_per_request=capabilities.cost_per_request if capabilities is not None else None,
+            **TokenRates.of(capabilities).as_arguments(),
             credential_label=credential_label,
         ),
     )

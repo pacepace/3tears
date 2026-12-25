@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 from decimal import Decimal
 
 import pytest
@@ -42,6 +43,44 @@ def _capabilities(
         cost_per_cache_write_token=cost_per_cache_write_token,
         cost_per_request=cost_per_request,
     )
+
+
+class TestTokenRatesOfCapabilities:
+    """the one copy of a model's prices out of its capabilities, which the factory's tracker and the accumulator
+    priced by model both read."""
+
+    def test_every_price_the_rates_hold_is_read_from_the_capabilities(self) -> None:
+        """Flips if a price is left out of the copy: the scope is TokenRates' own fields, so a price added there
+        is held here with no edit of this test."""
+        distinct = {price.name: Decimal(n + 1) / 10**6 for n, price in enumerate(dataclasses.fields(TokenRates))}
+        caps = ModelCapabilities.model_validate(
+            {"model_name": "m", "model_type": ModelType.CHAT, "model_tier": ModelTier.LARGE, **distinct}
+        )
+        rates = TokenRates.of(caps)
+        assert rates.as_arguments() == distinct
+        assert rates == TokenRates(**distinct)
+
+    def test_no_capabilities_are_no_prices(self) -> None:
+        assert TokenRates.of(None) == TokenRates()
+        assert not TokenRates.of(None).prices_a_call
+
+    @pytest.mark.parametrize(
+        ("given", "prices"),
+        [
+            ({"cost_per_input_token": _IN, "cost_per_output_token": _OUT}, True),
+            ({"cost_per_input_token": _IN}, False),
+            ({"cost_per_output_token": _OUT, "cost_per_request": _IN}, False),
+            ({"cost_per_request": _IN}, False),
+        ],
+    )
+    def test_a_call_is_priced_only_with_an_input_and_an_output_price(
+        self, given: dict[str, Decimal], prices: bool
+    ) -> None:
+        rates = TokenRates(**given)
+        assert rates.prices_a_call is prices
+        if not prices:
+            with pytest.raises(UnpricedModelError):
+                cost_of_usage(rates, input_tokens=1, output_tokens=1)
 
 
 class TestCostOfUsage:
