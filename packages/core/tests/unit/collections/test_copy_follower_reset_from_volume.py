@@ -1880,6 +1880,12 @@ async def test_a_second_reset_heard_while_the_full_stages_raises_the_bar_and_nev
     assert world.l3.statements[_RESET] == 0
 
 
+#: seconds a pass is given while a reload is held staging or preparing: a hang cap, shorter than the 30 s the hold lets
+#: go by itself after, so a pass that waits for the reload fails. How fast the pass is, is the loop_timing test's claim:
+#: one took 2.72 s beside a 44 s test (brooks-5950x, 2026-12-18), too near the 5 s this was
+_HELD_OUT = 20.0
+
+
 class _SlowFull:
     """the backend's staging of ``results``' rows held on a worker thread until released: a big table's full staging.
     The loop is free meanwhile (the hold is on the staging thread), so a pass may run while it stages."""
@@ -1961,7 +1967,7 @@ async def _another_tables_change_while_a_reset_table_stages_its_full(
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
         world.write(_OTHER, [("TX", 0, 4242), ("TX", 7, 77)])
         began = time.monotonic()
-        applied = await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        applied = await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         took = time.monotonic() - began
         assert applied, "the other table's pass did not apply while the reset table's full staged"
         assert not slow.left.is_set(), "the other table's pass waited for the reset table's full to stage"
@@ -2022,7 +2028,7 @@ async def test_a_change_to_the_reset_table_heard_while_its_full_stages_is_applie
         world.write(_RESET, [("VA", 1, 9191), ("IL", 3, 33)])
         world.write(_OTHER, [("VA", 2, 5151)])
         world.write(_RESET, [("VA", 1, 9292)])
-        assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        assert await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         stamp = world.follower.status().stamp
         assert isinstance(stamp, PartialStamp) and "state:VA" in stamp.held
         assert [row for row in world.copy(_OTHER) if row[0] != "VA"] == [
@@ -2077,7 +2083,7 @@ async def test_a_backend_that_prepares_a_reload_does_it_outside_the_pass_lock_on
         assert all(stage is not None and is_reload_stage(stage) and _RESET in stage for stage in prepared[0])
         # TX: a state the reset table held no row of, so not held for its reload (the owner's ruling of 2026-12-14)
         world.write(_OTHER, [("TX", 3, 3131)])
-        assert await asyncio.wait_for(world.follower.catch_up(), timeout=5.0)
+        assert await asyncio.wait_for(world.follower.catch_up(), timeout=_HELD_OUT)
         assert world.same(_OTHER)
         assert world.copy(_RESET) == old
     finally:
@@ -5067,18 +5073,32 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
     fill (a change every few seconds, a pins-only beat, ``CopyBeats(marks=False)``, which puts nothing on a change) a
     busy copy never put, so after the stale time a quieter replica's recovery removed its beat and the pin of the full
     its reload was reading, and the busy copy never ran the recovery itself. Flips too if the beat is put once a change
-    rather than about once an interval, busy or quiet. Scaled: an interval of 0.2 s, a stale time of 1 s, a change
-    every 0.05 s."""
+    rather than about once an interval, busy or quiet. Scaled: an interval of 0.2 s, a stale time of 20 changes, a
+    change every 0.05 s or more.
+
+    Judged by order, never by how many puts fit in a stretch of the clock: a loaded host stretches the clock and not
+    the count (#1491: 7 of 316 runs had failed by 2026-12-13). Changes are made until the beat was renewed
+    eight times, and the copy that never renews while busy runs out of changes; a beat is stale by the changes made
+    since it was put; and a put is never within an interval of the put two before it, however late either ran, so ``n``
+    puts take ``n - 2`` intervals or more: a beat put at twice its rate takes half that."""
+    interval, pinned = 0.2, "full-00000000000000000009-00000000000000000001.json"
+    # the clock beats are stamped and judged stale by: 0.05 s a change, so 1 s stale is 20 changes with no beat
+    changed = 0
     nats = FakeNatsClient()
-    beats = CopyBeats(
-        KVLease(nats, pod_id="reports"), copy_id="copy-a", stale_seconds=1.0, beat_seconds=0.2, marks=False
-    )
-    quiet = CopyBeats(
-        KVLease(nats, pod_id="reports"), copy_id="copy-b", stale_seconds=1.0, beat_seconds=0.2, marks=False
-    )
-    reader = CopyBeats(KVLease(nats, pod_id="reports"), stale_seconds=1.0, beat_seconds=0.2)
+
+    def replica(copy_id: str | None = None) -> CopyBeats:
+        return CopyBeats(
+            KVLease(nats, pod_id="reports"),
+            copy_id=copy_id,
+            stale_seconds=1.0,
+            beat_seconds=interval,
+            clock=lambda: 1_800_000_000 + 0.05 * changed,
+            marks=False,
+        )
+
+    beats, quiet, reader = replica("copy-a"), replica("copy-b"), replica()
     puts: list[float] = []
-    recoveries: list[float] = []
+    recovered = 0
     lease = KVLease(nats, pod_id="reports")
     bucket = await lease.bucket()
     own = lease.stored_key("delta-copies.copy-a")
@@ -5090,55 +5110,62 @@ async def test_a_busy_copys_pins_only_beat_is_renewed_each_interval_so_a_quiet_r
         return await put(key=key, value=value, **kwargs)
 
     async def counted_recover() -> tuple[str, ...]:
-        recoveries.append(time.monotonic())
+        nonlocal recovered
+        recovered += 1
         return await recover()
+
+    async def started() -> bool:
+        return not any(beat.starting for beat in (await reader.positions()).beats)
 
     monkeypatch.setattr(bucket, "put", counted_put)
     monkeypatch.setattr(beats, "recover_pass", counted_recover)
     world = _World(_volume, beats=beats)
     await world.started()
     run = asyncio.create_task(world.follower.run())
-    await quiet.register()
-
-    async def quiet_replica() -> None:
-        # the other replica, idle: its beat renewed and the recovery run each interval
-        while True:
-            await quiet.beat({}, renew=True)
-            await quiet.recover_pass()
-            await asyncio.sleep(0.2)
-
-    other = asyncio.create_task(quiet_replica())
-    await beats.pin_full("full-00000000000000000009-00000000000000000001.json")
-    changes = 0
-    began = time.monotonic()
     try:
-        # a fixed count of changes, 0.05 s apart, never as many as fit in 2.5 s: on a slow host each write and pass
-        # takes longer, and a time-bound loop made 29 changes where 30 were asserted (2 runs in 5 on a busy pool,
-        # 2026-12-03). The busy time is at least 2.5 s and the puts are judged against what it measured.
-        while changes < 50:
-            changes += 1
-            world.write(_OTHER, [("VA", changes % 4, changes)])
+        async with asyncio.timeout(60):
+            # the beat a start's end puts is no renewal: waited for, so every put counted below is one
+            while not await started():
+                await asyncio.sleep(0.01)
+        await quiet.register()
+        await beats.pin_full(pinned)
+        puts.clear()
+        recovered = 0
+        # the changes that renew eight times take 1.6 s and so 32 changes; 400 take 20 s, a hundred intervals
+        while len(puts) < 8 and changed < 400:
+            changed += 1
+            world.write(_OTHER, [("VA", changed % 4, changed)])
             world.follower.poke()
             await asyncio.sleep(0.05)
-        busy_seconds = time.monotonic() - began
-        busy = [at for at in puts if at >= began]
-        assert (await reader.positions()).pinned_fulls() == ("full-00000000000000000009-00000000000000000001.json",), (
-            "a quiet replica's recovery took a busy copy's beat and the pin of the full its reload reads"
-        )
-        assert changes >= 30
-        # about one put an interval (12.5 in 2.5 s), never one a change: at most 18 a 2.5 s of the busy time measured
-        assert 8 <= len(busy) <= 18 * busy_seconds / 2.5, (
-            f"{len(busy)} puts in {busy_seconds:.2f} s busy for {changes} changes"
-        )
-        assert len([at for at in recoveries if at >= began]) >= 8, "the busy copy never ran the recovery"
-        quiet_from = time.monotonic()
-        await asyncio.sleep(1.0)
-        idle = [at for at in puts if at >= quiet_from]
-        assert 3 <= len(idle) <= 7, f"{len(idle)} puts in 1 s quiet"
+            if changed % 4 == 0:
+                # the other replica, idle: its beat renewed and the recovery run each interval
+                await quiet.beat({}, renew=True)
+                assert await quiet.recover_pass() == (), "a quiet replica's recovery took a busy copy's beat"
+                assert (await reader.positions()).pinned_fulls() == (pinned,), (
+                    "a quiet replica's recovery took the pin of the full a busy copy's reload reads"
+                )
+        assert len(puts) >= 8, f"{len(puts)} renewals in {changed} changes: a busy copy never renews its beat"
+        assert recovered >= 7, "the busy copy never ran the recovery"
+        busy = len(puts)
+        async with asyncio.timeout(60):
+            # no change from here on: the interval alone renews it
+            while len(puts) < busy + 4:
+                await asyncio.sleep(0.01)
     finally:
-        other.cancel()
         run.cancel()
-        await asyncio.gather(other, run, return_exceptions=True)
+        await asyncio.gather(run, return_exceptions=True)
+    # a renewal is due an interval after the last one fell due, which was after the put before that: so each put is an
+    # interval or more past the one two before it. One a change would be 0.1 s past it.
+    # Over the whole run: the last put is due (n - 1) intervals after the first fell due, and the first was put
+    # before the second fell due. A late put only lengthens it, so a stalled host cannot fail it; twice the rate gives
+    # about 1.1 s of the 2 s
+    gaps = [later - earlier for earlier, later in zip(puts, puts[2:], strict=False)]
+    assert min(gaps) >= interval - 0.001, (
+        f"the beat is put more than once an interval: {min(gaps):.3f} s for three puts"
+    )
+    assert puts[-1] - puts[0] >= (len(puts) - 2) * interval - 0.001, (
+        f"the beat is put faster than once an interval: {len(puts)} puts in {puts[-1] - puts[0]:.2f} s"
+    )
 
 
 #: ``results``' totals by state, derived by the copy's hooks (``copy_hooks.TotalsOf``) and kept in its checkpoint

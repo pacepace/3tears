@@ -90,7 +90,8 @@ settings.load_profile("workspace")
 
 # ``tests.contain_tripwire`` fails a test whose code under test contained a programming error
 # (see its docstring); ``tests.clock_isolation`` keeps a freeze from importing under the fake
-# clock and fails a test that leaves the clock frozen; ``tests.require_services`` fails an integration
+# clock and fails a test that leaves the clock frozen; ``tests.log_isolation`` puts back the log levels a test's
+# ``configure_logging`` set and takes off the root handler it added, only those; ``tests.require_services`` fails an integration
 # test that skips at runtime under THREETEARS_REQUIRE_SERVICES=1 (the pool's integration suite);
 # ``tests.timing_suite`` fails a test that times against the host's quiet without the ``loop_timing``
 # marker that runs it apart; ``threetears.core.testing.loop_stall`` fails a test whose event loop ran one turn past its
@@ -100,6 +101,7 @@ pytest_plugins = [
     "threetears.core.testing.loop_stall",
     "tests.contain_tripwire",
     "tests.clock_isolation",
+    "tests.log_isolation",
     "tests.require_services",
     "tests.timing_suite",
     "threetears.core.testing.declaration_isolation",

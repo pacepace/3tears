@@ -154,14 +154,13 @@ _BOTH = {"snaps": frozenset({"source_timestamp", "upload_timestamp"})}
 
 
 async def test_a_five_row_change_beside_the_night_spells_its_own_instants_outside_the_key_too(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, night: Any
 ) -> None:
     """an instant outside the key costs the change's rows as the key's does: the five rows' texts spelled, and each
     written row's held text read beside it to keep an unchanged instant's spelling (``arrow_keys.held_spellings``),
     never the part's or the table's"""
     store = SharedArrowStore(tmp_path / "shm", max_bytes=1 << 30)
     backend = SharedCopyBackend(store, {"snaps": _UPLOADED}, {"snaps": _RULE}, pack_below=0, instants=_BOTH)
-    night = _night()
     held = night.append_column("upload_timestamp", night["source_timestamp"])
     try:
         await backend.apply([ChangePage(ROWS, "snaps", held)])

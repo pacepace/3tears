@@ -386,6 +386,91 @@ headroom fills that much sooner; the `L1 sizing failure` line and the budget are
 `database or disk is full` from an L1 write sees it earlier and can now delete its way out. The reserve guards the
 database's own growth: another process filling the same volume can still take it to 0.
 
+### core: a load runs its transaction again when YugabyteDB refuses its touch with a conflict
+
+**Fixed:** two kinds of transaction stopped at the first conflict YugabyteDB asks its client to retry (SQLSTATE 40001):
+a load's on a direct pool (`SqlL3Backend.load_files`), and the delete of the prefixes a load replaces
+(`LoadDelta.replaces`), on a direct pool or through the hub's broker. Every writer of a scope locks that scope's row
+just before its COMMIT, each commit wakes the waiters to a conflict, and a session that loses the database's own 60
+re-runs is refused: 1 to 5 of 600 to 2,400 transactions of 4 to 16 sessions stamping the same four scopes. Each such
+transaction, and one refused as a deadlock (40P01), is now run again whole, five times at most, 0.1 s before the
+second. PostgreSQL refuses none of these for a conflict.
+
+**Changed:** through the hub's broker, a failed reply that names one of those two SQLSTATEs (`sqlstate`) is now raised
+as `asyncpg.SerializationError` or `asyncpg.DeadlockDetectedError`, as on a direct pool, where it was
+`DataLayerUnavailableError`: a read as well as a write, a statement as well as a COMMIT.
+
+**Changed:** a call that commits as it goes raises `DataLayerUnavailableError` for those two refusals, because what
+committed before the refusal stays, and running the call again could write it twice. The refusal is the error's
+`__cause__`. Each such call:
+
+- a load from files (`load_files`, a collection's or a store's), whichever step was refused, the delete of the prefixes
+  it replaces included: on a direct pool it raised the asyncpg error;
+- a batch run statement by statement (`execute_batch(..., transaction=False)`): on a direct pool and on BigQuery it
+  raised the asyncpg error;
+- `SqlL3Backend`'s `upsert_many`, `delete_many`, `delete_many_returning` and a stamped table's `mark_gone`, given no
+  connection and sent as more than one statement: on a direct pool they raised the asyncpg error. Sent as one statement,
+  or on a transaction, they still do, since nothing landed.
+
+**Consumers:** the hub must name `sqlstate` on the failed reply of a statement or a COMMIT refused with 40001 or 40P01
+(`l3.tx.*` and the statement doors), as it does for a constraint violation. Until it does, a pod still sees
+`DataLayerUnavailableError` and the delete of a load's replaced prefixes still stops at the first refusal. Code that
+catches only `DataLayerUnavailableError` around any statement, a read or a write, to try it again, catches
+`asyncpg.SerializationError` and `asyncpg.DeadlockDetectedError` as well: the `retry_on=` a pod gives
+`BackgroundOperation.start_when_needed` or `CoalescedOperation.start_when_needed` among them. Code over a direct pool
+that ran one of the calls above again on one of the two types, or over BigQuery a batch run statement by statement,
+catches `DataLayerUnavailableError`, and first reads what landed. Code that already runs such a call again on
+`DataLayerUnavailableError`, as an outage, now does so for these refusals too, and reads what landed first as well. A
+`CallerTransaction` cannot run its caller's body again, so it still raises the refusal; a caller whose body is safe to
+run again wraps the block in `threetears.core.utils.retry_serialization_conflicts`, as its docstring now says.
+
+### core: work the database refused and that is run again says so
+
+**Added:** `retry_serialization_conflicts` logs a WARNING at a unit's first refusal, with its SQLSTATE, and an INFO with
+the runs and seconds when a later run answers, two lines at most a unit; and counts every refusal run again in
+`threetears_serialization_reruns_total{what}`. It takes `what` (the unit, a fixed phrase: a metric label) and `extra`
+(what else the log names), both optional. A load, a load's replaced prefixes, an index rebuild, a keyed copy's read and
+the ACL ensures name theirs.
+
+**Consumers:** nothing to change. A caller of your own can name its unit with `what=`.
+
+### core: the unusable-index repair runs a statement again on YugabyteDB's schema version mismatch
+
+**Fixed:** `rebuild_unusable_indexes`, which every migrate run calls, raised the serialization conflict YugabyteDB
+answers a statement right after a failed index build ("schema version mismatch for table ...: expected 3, got 2",
+SQLSTATE 40001), so the migrate run failed. Its duplicate check, and each index's drop and build, are run again on a
+serialization conflict or a deadlock, six times at most, with 3.1 s of waits. Any other error is still raised at once.
+
+**Consumers:** nothing to change.
+
+### core: a page of composite keys, and a keep record's rows, no longer hold the event loop
+
+**Fixed:** a keyed read bound in Arrow made a page of 100 to 10,000 keys of several columns distinct on the caller's
+event loop, and `read_spans`, `read_heads` and `read_decisions` decoded every row they read there. Both cost about a
+millisecond on a quiet host and held the loop 0.36-3.1 s and 0.47 s on a busy virtual machine. Both now run on a thread.
+
+**Fixed:** a keyed read driven by `run_inline` does its work where it stands, whatever its size or its answer's form. It
+raised "no running event loop" from 10,000 Arrow keys on, whose distinct keys were found in a worker process, and for
+`read_changed(types=...)` with a changed row, whose table was made on a thread. (`ThreadedDuckDB` and `ThreadedSQLite`
+send each statement to a thread by design; `run_inline` takes `InlineDuckDB` and `InlineSQLite`.)
+
+**Consumers:** nothing to change.
+
+### mcp: the grant cache's cold fill no longer copies every row twice
+
+**Fixed:** `McpToolGrantCollection.load_all_grants` copied each row its backend had already returned as a dict. It
+returns the backend's rows now: 20,000 grants read in about 24 ms, from 27. The rows are the same.
+
+### core: the event-loop stall guard works under a pinned wall clock
+
+**Fixed:** `threetears.core.testing.loop_stall` placed each stall in its test by `time.time()`. A suite whose wall
+clock is pinned (`[suites.<name>.pin]` in `.testament.toml`) read every stall as weeks older than its test and dropped
+it, so the guard failed nothing; stalls are now placed by the monotonic clock. An outermost import that raised is no
+longer charged with the modules it had loaded before it raised, which stay loaded (#1557).
+
+**Consumers:** a suite that loads the guard and pins its clock starts judging stalls again, and may show one that was
+hidden.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`

@@ -14,7 +14,9 @@ What BigQuery does not do, the store does:
   ``asyncpg.SerializationError``.
 * **transactions.** ``transaction()`` and ``acquire()`` hand out a connection; a transaction on it is a BigQuery
   session. Inside one, every statement runs in that session and a concurrent writer's collision is raised to the
-  caller as ``asyncpg.SerializationError``, not retried. A statement that fails leaves the transaction failed, as
+  caller as ``asyncpg.SerializationError``, not retried. ``execute_batch(..., transaction=False)`` commits each
+  statement as it runs, so there a refused one is ``DataLayerUnavailableError``, never an error that asks for the
+  whole batch to be run again. A statement that fails leaves the transaction failed, as
   on Postgres: every later statement is refused and the block's end rolls back. Transactions do not nest.
 * **ending what a dead process left open.** While a transaction is open, every table it wrote is closed to every
   other writer, and BigQuery keeps it so long after its process is gone. So a transaction may live at most
@@ -70,6 +72,7 @@ from threetears.core.backends.bigquery.writes import (
 )
 from threetears.core.backends.row_filter import RowFilter, checked, nearest_checked, newest_checked, projected
 from threetears.core.declared import whole_read
+from threetears.core.utils._run_again import committing_in_parts
 from threetears.observe import contained, get_logger
 
 if TYPE_CHECKING:
@@ -1141,8 +1144,11 @@ class BigQueryL3Backend:
     async def execute_batch(
         self, queries: list[dict[str, Any]], *, namespace: str | None = None, transaction: bool = True
     ) -> list[Any]:
-        """run ``{query, params}`` dicts, in one transaction when ``transaction``; their command tags."""
+        """run ``{query, params}`` dicts, in one transaction when ``transaction``; their command tags. Without one each
+        commits as it runs, and the batch never raises an error that asks for it to be run again
+        (:func:`committing_in_parts`)"""
         if not transaction:
-            return [await self.execute(q["query"], *q.get("params", [])) for q in queries]
+            with committing_in_parts("a batch run statement by statement"):
+                return [await self.execute(q["query"], *q.get("params", [])) for q in queries]
         async with self.transaction() as conn:
             return [await conn.execute(q["query"], *q.get("params", [])) for q in queries]

@@ -188,10 +188,13 @@ async def test_a_new_run_inside_a_held_parts_range_writes_one_new_part_and_rewri
     rewrote the covering part, 50,020 rows (1,502,202 bytes) written, 1 part read and written, 50,000 rows carried.
     Here: 20 rows, 0 parts read, 0 carried. Flips if the new run lands in the held part whose range covers it."""
     part = _name("VA", _HELD_RUNS)
-    held = _seed(
-        store,
-        {part: _listed(pa.concat_tables([_rows("VA", run, range(_HELD_ROWS_A_RUN)) for run in _HELD_RUNS]))},
-    )
+
+    def seeded() -> pa.Table:
+        rows = pa.concat_tables([_rows("VA", run, range(_HELD_ROWS_A_RUN)) for run in _HELD_RUNS])
+        return _seed(store, {part: _listed(rows)})
+
+    # 50,000 rows made, sorted and published on a thread, and the rows expected below: never a turn of the test's loop
+    held = await asyncio.to_thread(seeded)
     backend = _backend(store)
     try:
         written = _rows("VA", 7, range(20), votes=4)
@@ -209,7 +212,8 @@ async def test_a_new_run_inside_a_held_parts_range_writes_one_new_part_and_rewri
             figures,
         )
         assert dict(applied.parts["lsf"]) == {arrival: True}, line
-        assert (await asyncio.to_thread(_held, store)).equals(_upserted(held, written))
+        expected = await asyncio.to_thread(_upserted, held, written)
+        assert (await asyncio.to_thread(_held, store)).equals(expected)
         footers = await asyncio.to_thread(_footers, store)
         assert set(footers) == {part, arrival}
         listed, _ = footers[arrival]
@@ -450,7 +454,8 @@ async def test_a_state_at_the_tier_limit_takes_a_new_run_into_its_newest_part_an
         assert listed is not None
         assert listed.column("run").to_pylist() == [_FIRST_RUN + 13, _FIRST_RUN + 46]
         assert listed.column("rows").to_pylist() == [20, 100]
-        assert (await asyncio.to_thread(_held, store)).equals(_upserted(held, written))
+        expected = await asyncio.to_thread(_upserted, held, written)
+        assert (await asyncio.to_thread(_held, store)).equals(expected)
         await asyncio.to_thread(_assert_every_part_listed_and_each_key_once, store)
     finally:
         await backend.close()

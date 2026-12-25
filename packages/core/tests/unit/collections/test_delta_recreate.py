@@ -1770,7 +1770,7 @@ async def test_a_failed_loads_lost_unconfirmed_file_is_rebuilt_from_its_prefix_a
     world = _world()
     await _warmed(world)
     for index in range(20):
-        _bulk(world.db, _RESULTS, f"S{index:02d}", 50)
+        await asyncio.to_thread(_bulk, world.db, _RESULTS, f"S{index:02d}", 50)
     name, epoch = _failed_load(world, _volume, landed=4, lost=lost)
     writer_l3, folds = _RowsL3(world.db), _ConfirmedFolds()
     recreator = DeltaRecreator(_tables(), writer_l3, world.log, recovery=world.recovery, folds=folds, page_size=50)

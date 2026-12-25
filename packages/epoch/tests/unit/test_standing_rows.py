@@ -16,6 +16,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from packages.core.tests.collector_support import collected_where_built, thawed_where_called
 from threetears.core import frozen_state
 from threetears.core.collections.epoch_change import ChangedRow
 from threetears.core.collections.registry import CacheInvalidationMessage, CollectionRegistry
@@ -461,9 +462,16 @@ async def test_one_followed_change_to_a_large_set_costs_its_key_not_the_set() ->
     both measured 2026-12-03). Under the default loop-stall guard: the cold read of 100,000 rows is built in steps
     that each let the loop run."""
     size = 100_000
-    # the table and its cold rows are made off the loop: 100,000 rows' setup is the test's, not a turn of the set's
-    db = await asyncio.to_thread(lambda: _FakeAgentsDb([_agent() for _ in range(size)]))
-    cold_rows = await asyncio.to_thread(_Cold(db).rows)
+
+    def made() -> tuple[_FakeAgentsDb, list[dict[str, Any]]]:
+        with collected_where_built(frozen=True):
+            db = _FakeAgentsDb([_agent() for _ in range(size)])
+            return db, _Cold(db).rows()
+
+    # the table and its cold rows are made off the loop: 100,000 rows' setup is the test's, not a turn of the set's.
+    # Frozen there too: else a full collection the cold build sets off walks them all in one of its turns (114-191 ms
+    # measured 2026-12-24, where the build's own longest turn is 5-19)
+    db, cold_rows = await asyncio.to_thread(made)
 
     async def cold() -> list[dict[str, Any]]:
         return cold_rows
@@ -490,6 +498,7 @@ async def test_one_followed_change_to_a_large_set_costs_its_key_not_the_set() ->
     assert await rows.count() == size
     assert (joining["customer_id"], joining["id"]) in await rows.keys(lambda row: True)
     assert all(each < 512 * 1024 for each in allocated), f"bytes at peak a change (add, replace, remove): {allocated}"
+    await asyncio.to_thread(thawed_where_called)
 
 
 def _held_from(standing: Standing, rows: list[dict[str, Any]], name: str = "test-cold") -> StandingRows:
@@ -541,12 +550,15 @@ _TOUCHES_A_TURN = 300_000
 def _cold_rows(size: int, touches: _Touches) -> list[dict[str, Any]]:
     """``size`` cold rows of counted key values, in no order, as a table answers: the sort is the build's to do.
     Made in a thread by the async test: making and shuffling 30,000 rows took 0.6 s of the loop thread on a pool
-    runner at load 21 of 18 CPUs (2026-12-17), past the loop-stall limit."""
-    cold_rows = [
-        {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
-        for n in range(size)
-    ]
-    random.Random(size).shuffle(cold_rows)
+    runner at load 21 of 18 CPUs (2026-12-17), past the loop-stall limit. Frozen there too: else a full collection
+    the cold build sets off walks them all in one of its turns (56-364 ms measured 2026-12-24, beside the turn's own
+    counted comparisons, about 60)."""
+    with collected_where_built(frozen=True):
+        cold_rows = [
+            {"a": _counted(f"c{n % 97:03d}", touches), "b": _counted(f"r{n:06d}", touches), "keep": True}
+            for n in range(size)
+        ]
+        random.Random(size).shuffle(cold_rows)
     return cold_rows
 
 
@@ -591,6 +603,7 @@ async def test_no_turn_of_the_cold_build_touches_more_than_a_bounded_slice_of_ro
     per_turn.append(touches.count - sum(per_turn))
     assert max(per_turn) <= _TOUCHES_A_TURN, f"touches in the busiest turn: {max(per_turn)} of {touches.count}"
     assert len(per_turn) >= size // 4_096, f"turns the build let the loop run: {len(per_turn)}"
+    await asyncio.to_thread(thawed_where_called)
 
 
 def _value(kind: str, pick: Any) -> Any:  # noqa: ANN401 -- a key value of any supported type
@@ -1155,10 +1168,14 @@ async def _found_as_walked(rows: StandingRows, standing: Standing, values: Mappi
     held = await rows.held()
     for column in standing.found_by:
         distinct = list(dict.fromkeys(values[column]))
+        found: list[tuple[Any, ...]] = []
         for value in distinct:
-            assert await rows.found_by(column, value) == _walked(held, column, value), f"{column} = {value!r}"
-        found = [key for value in distinct for key in await rows.found_by(column, value)]
-        assert sorted(found) == sorted(key for key, row in held.items() if row[column] is not None), column
+            answered = await rows.found_by(column, value)
+            # the held rows walked and sorted on a thread: a walk a value, all in one turn, held a pool runner's loop
+            assert answered == await asyncio.to_thread(_walked, held, column, value), f"{column} = {value!r}"
+            found += answered
+        with_a_value = [key for key, row in held.items() if row[column] is not None]
+        assert await asyncio.to_thread(sorted, found) == await asyncio.to_thread(sorted, with_a_value), column
 
 
 @pytest.mark.parametrize(

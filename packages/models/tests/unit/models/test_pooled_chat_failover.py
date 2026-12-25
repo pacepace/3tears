@@ -18,6 +18,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
+from typing import Any
 
 import anthropic
 import httpx
@@ -66,6 +67,7 @@ from .pooled_chat_support import (
     partial_then,
     pooled_model,
     refusal,
+    reply,
 )
 from .provider_wire import ChatCompletionsWire, serve_http_handler
 
@@ -151,13 +153,29 @@ class TestKeyMovingFailures:
 
     def test_a_key_whose_breaker_refused_the_call_is_released_and_skipped(self) -> None:
         """Two calls both chose ``a`` while its breaker was due a probe: the second is refused by the
-        breaker, which sent nothing, so it is released and served by ``b``."""
+        breaker, which sent nothing, so it is released and served by ``b``.
+
+        The probe is out for as long as the second call needs: ``a`` answers only once ``b`` was asked. Answered
+        freely, a probe that finished before the second call reached the breaker closed it, and that call was rightly
+        served by ``a`` as well."""
         registry, monotonic = tripping_registry()
         registry.get(PROVIDER, credential=secret_for("a")).record_failure()
         monotonic.now += 31  # past the recovery window: one probe is due
         store = FakeFlakyStore()  # yields on every store call, so both calls reserve before either runs
         pool = make_pool(spec("a"), spec("b"), store=store, breaker_registry=registry)
         wire = KeyedWire("a", "b")
+        moved = threading.Event()
+
+        def probe_answered_after_the_move(body: dict[str, Any]) -> httpx.Response:
+            moved.wait(10)  # a second call let through to a is what the test refuses below, so never wait for ever
+            return reply()(body)
+
+        def asked_for_the_moved_call(body: dict[str, Any]) -> httpx.Response:
+            moved.set()
+            return reply()(body)
+
+        wire.script("a", probe_answered_after_the_move)
+        wire.script("b", asked_for_the_moved_call)
 
         async def both() -> list[str]:
             with wire.serve() as url:
