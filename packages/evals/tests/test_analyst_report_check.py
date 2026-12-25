@@ -569,7 +569,14 @@ def _served(tool: MountedTool) -> list[str]:
 #: The evals tool moved again when an estimate came to carry the launch's spend mode and what its kind disclosed (#1618):
 #: launch_estimate's help page lists ``spend_mode`` and ``notices`` among what it returns. Diffed against the text served
 #: before: nothing else moved.
-_EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334"
+#: The evals tool moved again when an action's parameters came to refuse what its operation refuses of the arguments
+#: alone: the rule sentences written into parameter descriptions (claim_items and per_stratum "Not with" the other,
+#: schedule "Name exactly one of the two", cursor read "with the filters that page was read with",
+#: second_judge_config_ids naming each dim ``<context>.<dim>``), in the input schema and on each help page listing them,
+#: and the two patterns the schema states (bars_overridden's items, built_by). And campaign_create's example declares a
+#: floor and campaign_update's names the control, beside a description, the values a remedy step leaves to its taker.
+#: Diffed against the text served before: nothing else moved.
+_EVALS_BYTES = "a0d795148b7d03f132673df625299a98a0956102724d90d99aab92a797486fa4"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -584,7 +591,10 @@ _EVALS_BYTES = "538f6e57a849d0df313966208d23a451391b5f50a3c1a6a8d5125a13527b9334
 #: The editor's and the analyst's moved again when ``count.failures`` came to count the trials the pass rule failed, the
 #: scoreboard's ``failed``: the counts family's line reads "the examples kept and the trials the pass rule failed", and,
 #: in the editor's, the count and scoreboard keys say the two count the same trials.
-_EDITOR_BYTES = "16e8efd95dafa7510f5bfc8347c236b2c7e0b511aa8a6f4f477f10ac9a4da955"
+#: The editor's and the analyst's moved again when arm_ids came to refuse an arm named twice: its description says
+#: "none named twice" (the editor's input schema, and arms_compare's and settle_cases's help pages in both). Diffed
+#: against the text served before: nothing else moved.
+_EDITOR_BYTES = "5061942049dd80d3deea3749549bdbb272c59fb81cad73ce9a2b26de3b50cd8a"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -612,7 +622,9 @@ _ANALYST_ACTIONS_BEFORE = [
 #: only when a writer asks (``{criteria.p95.fast.v2.gap|signed}`` reads "+520 ms").
 #: Moved again when ``count.failures`` came to count the trials the pass rule failed: the counts family's line reads
 #: "the examples kept and the trials the pass rule failed".
-_ANALYST_BYTES = "11151f9914ade36847c126d994e5f5195196e00b2d490fd82a64b31e2902a39e"
+#: Moved again when arm_ids came to refuse an arm named twice: arms_compare's and settle_cases's help pages say "none
+#: named twice".
+_ANALYST_BYTES = "3d3759ec14e0708d947b51cdaee1e61443d2920e656ff4be616213a1beaed9db"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:
