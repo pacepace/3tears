@@ -3095,6 +3095,9 @@ def _engine_actions() -> tuple[Action, ...]:
                         },
                     }
                 ],
+                # A floor, which a confirmation's campaign declares for the criterion it confirms (its remedy step
+                # leaves floors to the taker).
+                "floors": [{"aspect": "accuracy", "clause": {"kind": "rate_drop", "max_points": 10}}],
                 "campaign_arms": [{"label": "model-a", "role": "control", "from_run_ids": [run_id]}],
             },
             detail=(
@@ -3121,7 +3124,14 @@ def _engine_actions() -> tuple[Action, ...]:
             result=CampaignLine,
             handler=_campaign_update,
             render=render.render_model,
-            example={"campaign_id": campaign_id, "question": "Is model-b as accurate as model-a, and cheaper?"},
+            # Names the control, the change a remedy step leaves to its taker (name_control, and a confirmation's
+            # campaign once its runs join), so the step's call completed from this example is one the action takes.
+            # Beside a description, since a declaration is frozen once the campaign holds the run a control is from.
+            example={
+                "campaign_id": campaign_id,
+                "description": "model-a, the model in production, is the control.",
+                "control_from_run_id": run_id,
+            },
             detail=(
                 "Changes only what it is sent: name, description, question, aspects (replacing them whole, holding "
                 "no runs), floors, short_names (what a page prints for each aspect) and arm_short_names (for each named arm). A declaration it writes is validated and gated as campaign_create's is, and "
