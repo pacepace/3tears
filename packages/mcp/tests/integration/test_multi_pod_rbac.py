@@ -39,10 +39,9 @@ from threetears.core.collections.registry import CollectionRegistry
 from threetears.core.config import DefaultCoreConfig
 from threetears.core.data.migrations import MigrationRunner
 from threetears.core.testing.calibrate import (
-    best_seconds,
     best_seconds_interleaved,
     budget_problem,
-    plain_read_seconds,
+    plain_copies,
 )
 from threetears.epoch import EpochClient, EpochGenerationReader, EpochGenerationSource
 from threetears.epoch.migrations import register as register_epoch
@@ -413,14 +412,24 @@ async def _seed_grants(pool: asyncpg.Pool, count: int) -> list[UUID]:
 @pytest.mark.loop_timing
 @pytest.mark.asyncio
 async def test_load_all_grants_speed_at_real_size(pg_pool: asyncpg.Pool) -> None:
-    """the cold-start fill reads the grants as fast as a bare read of the same rows, within the budget."""
+    """the cold-start fill reads the grants as fast as a bare read of the same rows, within the budget.
+
+    The two are timed turn about, and only while the host is quiet (best_seconds_interleaved): timed one after the
+    other, best of 3 each, with nothing watching the host, the fill read 2.2x the bare once (36.8 ms against 16.9 ms,
+    markpace-mbp, 2026-12-20) while other work on the runner's host held 1.9 of its cores."""
     await _seed_grants(pg_pool, _SPEED_GRANTS)
     registry = CollectionRegistry()
     registry.configure(l3_pool=pg_pool)
     collection = McpToolGrantCollection(registry, DefaultCoreConfig(), None)
-    async with pg_pool.acquire() as conn:
-        baseline = await plain_read_seconds(conn, f"SELECT {_GRANT_COLUMNS} FROM mcp_tool_grants")  # noqa: S608
-    took = await best_seconds(collection.load_all_grants)
+    async with (
+        pg_pool.acquire() as conn,
+        plain_copies(conn, {"grants": (f"SELECT {_GRANT_COLUMNS} FROM mcp_tool_grants", ())}) as plain,  # noqa: S608
+    ):
+        baseline, took = await best_seconds_interleaved(
+            lambda: conn.fetch(f"SELECT * FROM {plain['grants']}"),  # noqa: S608
+            collection.load_all_grants,
+            runs=7,
+        )
     print(f"load_all_grants {took * 1000:.1f} ms, bare {baseline * 1000:.1f} ms, {took / baseline:.2f}x")
     problem = budget_problem(f"load_all_grants of {_SPEED_GRANTS} grants", took, baseline)
     assert problem is None, problem
