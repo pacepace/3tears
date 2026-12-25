@@ -70,6 +70,7 @@ from threetears.search.testing import (
     TransportScript,
 )
 
+from packages.core.tests.copy_workers_support import as_the_pool
 from packages.search.tests.search_instances import PROVENANCE
 from packages.search.tests.tavily_payloads import CONTENT_RESULT, body
 
@@ -412,7 +413,7 @@ def test_a_gzip_member_whose_magic_is_split_across_received_chunks_is_still_deco
     second = gzip.compress(b"world\n")
     chunks = (gzip.compress(b"hello, ") + second[:1], second[1:])
 
-    body, fingerprint, undecodable, past_cap = received_body(chunks, ("gzip",), 1024)
+    body, fingerprint, undecodable, past_cap = as_the_pool(received_body, chunks, ("gzip",), 1024)
 
     assert (body, undecodable, past_cap) == (_HELLO[0], None, None)
     assert fingerprint == sha1_base32(b"".join(chunks))
@@ -422,14 +423,16 @@ def test_once_stray_bytes_follow_a_gzip_body_every_later_chunk_is_past_it_too() 
     """Stray bytes end the body: a later chunk that happens to begin ``1f 8b`` is more of them, not a member."""
     chunks = (_HELLO_GZIP_WIRE + b"junk", b"\x1f\x8b more junk")
 
-    body, _, undecodable, _ = received_body(chunks, ("gzip",), 1024)
+    body, _, undecodable, _ = as_the_pool(received_body, chunks, ("gzip",), 1024)
 
     assert (body, undecodable) == (_HELLO[0], None)
 
 
 def test_a_corrupt_member_after_a_complete_gzip_body_is_still_undecodable() -> None:
     """Bytes that begin ``1f 8b`` are another member, and a member that does not decode is not the page."""
-    body, _, undecodable, _ = received_body((_HELLO_GZIP_WIRE + b"\x1f\x8b\x08\x00broken",), ("gzip",), 1024)
+    body, _, undecodable, _ = as_the_pool(
+        received_body, (_HELLO_GZIP_WIRE + b"\x1f\x8b\x08\x00broken",), ("gzip",), 1024
+    )
 
     assert body == b""
     assert undecodable is not None and undecodable.startswith("the gzip stream")

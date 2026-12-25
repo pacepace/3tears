@@ -7,16 +7,15 @@ from typing import Any
 import pytest
 from threetears.tool_contract import (
     MALFORMED_REQUEST,
-    TOOL_ERROR_PREFIX,
     MCPToolDefinition,
     TearsTool,
     ToolResult,
-    argument_given,
     at_least_one_of,
     needs,
     never_together,
     with_argument_rules,
 )
+from threetears.tool_contract.tool import TOOL_ERROR_PREFIX
 
 _SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -124,4 +123,4 @@ def test_a_rule_is_over_two_distinct_arguments(fields: tuple[str, ...]) -> None:
 )
 def test_what_counts_as_given(value: object, given: bool) -> None:
     """Flips if a blank or empty value counts as given, or a falsy number or flag does not."""
-    assert argument_given(value) is given
+    assert (at_least_one_of("a", "b").refusal({"a": value}) is None) is given

@@ -256,16 +256,16 @@ now declares such rules as `argument_rules` (`TearsTool.argument_rules`, built w
 `never_together` and `needs` from the new `threetears.tool_contract.argument_rules`, re-exported by
 `threetears.agent.tools.base_tool`); `TearsTool.run` refuses a call that breaks one before `execute` runs, as a failed
 `ToolResult` coded `MALFORMED_REQUEST` whose text opens with `TOOL_ERROR_PREFIX` (now the contract's,
-`threetears.tool_contract.TOOL_ERROR_PREFIX`; `threetears.agent.tools.utils.TOOL_ERROR_PREFIX` is the same object) and
+`threetears.tool_contract.tool.TOOL_ERROR_PREFIX`; `threetears.agent.tools.utils.TOOL_ERROR_PREFIX` is the same object) and
 names the arguments to give. `with_argument_rules` writes each rule into the description of each argument it names,
 and each of the five passes its schema through it. An argument counts as given unless it is absent, `None`, a blank
-string or an empty list or object (`argument_given`). The body checks the rules now hold are gone from `date_math`,
+string or an empty list or object. The body checks the rules now hold are gone from `date_math`,
 `timezone_converter` and `workspace_create`. `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py` now
 walks every TearsTool too: each declared rule names arguments its schema declares and is said in their descriptions,
 and a schema that requires nothing with no at-least-one rule is listed with what its tool does with the empty call.
 
-New: `ArgumentRule`, `argument_given`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules`,
-`TOOL_ERROR_PREFIX` in `threetears.tool_contract`.
+New: `ArgumentRule`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules` in
+`threetears.tool_contract`; `TOOL_ERROR_PREFIX` in `threetears.tool_contract.tool`.
 
 **Consumers:** a refused call to these five tools is now coded `MALFORMED_REQUEST` (HTTP 400 on the platform's faces)
 and refused before the tool runs; `WorkspaceCreateTool.execute` called directly, past `run`, no longer refuses both

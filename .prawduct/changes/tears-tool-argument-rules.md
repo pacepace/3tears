@@ -16,4 +16,4 @@ its tool does with the empty call.
 
 ## Consumer note
 A refused call to the five is coded `MALFORMED_REQUEST` and never reaches `execute`. `TOOL_ERROR_PREFIX` now lives in
-`threetears.tool_contract`; the agent-tools name is the same object.
+`threetears.tool_contract.tool`; the agent-tools name is the same object.

@@ -21,7 +21,6 @@ from typing import Any, Literal
 
 __all__ = [
     "ArgumentRule",
-    "argument_given",
     "at_least_one_of",
     "needs",
     "never_together",
@@ -32,7 +31,7 @@ __all__ = [
 RuleKind = Literal["at_least_one", "never_together", "needs"]
 
 
-def argument_given(value: object) -> bool:
+def _argument_given(value: object) -> bool:
     """whether a call gave an argument: present and not ``None``, a blank string, an empty list or an empty object.
 
     :param value: the argument's value, ``None`` when the call left it out
@@ -114,7 +113,7 @@ class ArgumentRule:
         :return: what the call gave and what to give instead, or ``None``
         :rtype: str | None
         """
-        given = [field for field in self.fields if argument_given(arguments.get(field))]
+        given = [field for field in self.fields if _argument_given(arguments.get(field))]
         if self.kind == "at_least_one" and not given:
             return f"none of {_listed(self.fields, 'or')} was given. {self.sentence}"
         if self.kind == "never_together" and len(given) > 1:
