@@ -10,6 +10,7 @@ sizes."""
 
 from __future__ import annotations
 
+import asyncio
 import math
 import os
 from collections.abc import Sequence
@@ -100,6 +101,12 @@ def _version_rows(store: SharedArrowStore, table: str, schema: pa.Schema) -> pa.
     with read_version(store.root, current.name) as mapped:
         rows = mapped.tables.get(table, schema.empty_table())
         return pa.table({name: rows[name].combine_chunks() for name in schema.names}, schema=schema)
+
+
+def _part_rows(path: Path) -> pa.Table:
+    """a part's file read whole: the async tests call it on a thread, never on the loop."""
+    with pa.memory_map(str(path)) as source:
+        return pa.ipc.open_file(source).read_all()
 
 
 def _over(store: SharedArrowStore) -> pa.Table:
@@ -219,7 +226,7 @@ class TestHookCounts:
             before, refused = _every_count(), _refused()
             applied = await backend.apply([ChangePage(ROWS, "items", _held_rows())])
             assert applied.rows == 15
-            assert _version_rows(store, "items", _SCHEMA).num_rows == 15
+            assert (await asyncio.to_thread(_version_rows, store, "items", _SCHEMA)).num_rows == 15
             assert _every_count() == before
             assert _refused() - refused == 1.0
         finally:
@@ -288,9 +295,9 @@ class TestReplacedRows:
         backend = await _backend(store)
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())])
-            assert _over(store).num_rows == 0
+            assert (await asyncio.to_thread(_over, store)).num_rows == 0
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
-            assert _over(store).num_rows == 0
+            assert (await asyncio.to_thread(_over, store)).num_rows == 0
         finally:
             await backend.close()
 
@@ -300,7 +307,7 @@ class TestReplacedRows:
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
             await backend.apply([ChangePage(ROWS, "items", _rows("P00", [50, 51], [-50, -51]))])
-            assert _over(store).num_rows == 0
+            assert (await asyncio.to_thread(_over, store)).num_rows == 0
         finally:
             await backend.close()
 
@@ -312,8 +319,8 @@ class TestReplacedRows:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
             change = pa.concat_tables([_rows("P00", [1, 8, 50], [-1, -8, -50]), _rows("P01", [103], [-103])])
             await backend.apply([ChangePage(ROWS, "items", change)])
-            assert _over(store).equals(_held_of([("P00", 1), ("P00", 8), ("P01", 103)]))
-            assert _gone(store) == set()
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 1), ("P00", 8), ("P01", 103)]))
+            assert await asyncio.to_thread(_gone, store) == set()
         finally:
             await backend.close()
 
@@ -324,8 +331,8 @@ class TestReplacedRows:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
             keys = _rows("P00", [2, 3], [0, 0]).select(["scope", "item"])
             await backend.apply([ChangePage(KEYS, "items", keys)])
-            assert _over(store).num_rows == 0
-            assert _gone(store) == {("P00", 2), ("P00", 3)}
+            assert (await asyncio.to_thread(_over, store)).num_rows == 0
+            assert await asyncio.to_thread(_gone, store) == {("P00", 2), ("P00", 3)}
         finally:
             await backend.close()
 
@@ -343,9 +350,9 @@ class TestReplacedRows:
                 ChangePage(ROWS, "items", _rows("P00", [3], [-3])),
             ]
             await backend.apply(pages)
-            assert _over(store).equals(_held_of([("P00", 1), ("P00", 3)]))
-            assert _gone(store) == {("P00", 2), ("P00", 4)}
-            held = _version_rows(store, "items", _SCHEMA)
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 1), ("P00", 3)]))
+            assert await asyncio.to_thread(_gone, store) == {("P00", 2), ("P00", 4)}
+            held = await asyncio.to_thread(_version_rows, store, "items", _SCHEMA)
             p00 = held.filter(pc.equal(held["scope"], "P00"))
             assert sorted(zip(p00["item"].to_pylist(), p00["n"].to_pylist(), strict=True))[:4] == [
                 (0, 0),
@@ -367,7 +374,7 @@ class TestReplacedRows:
             await backend.apply(
                 [ChangePage(ROWS, "items", pa.concat_tables([_rows("P01", [2], [-2]), _rows("P00", [5], [-5])]))]
             )
-            assert _over(store).equals(_held_of([("P00", 2), ("P00", 5)]))
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 2), ("P00", 5)]))
         finally:
             await backend.close()
 
@@ -385,8 +392,8 @@ class TestReplacedRows:
             if path == "join":
                 current = store.current
                 assert current is not None
-                with pa.memory_map(str(held_parts(store.root, current.name, "items")["P00"])) as source:
-                    part = pa.ipc.open_file(source).read_all()
+                part_file = (await asyncio.to_thread(held_parts, store.root, current.name, "items"))["P00"]
+                part = await asyncio.to_thread(_part_rows, part_file)
                 order = np.random.default_rng(3).permutation(part.num_rows)
                 unordered = part.replace_schema_metadata(None).take(pa.array(order)).combine_chunks()
                 store.publish("old-1", {"items": Parts(_SCHEMA, {"P00": unordered})}, base=current.name)
@@ -399,7 +406,9 @@ class TestReplacedRows:
                 assert applied.matched == 10, "the change did not take the join"
             if path == "afresh":
                 assert applied.parts["items"].get(WHOLE_PART) is True, applied.parts
-            assert _over(store).equals(_held_of([("P00", 2), ("P00", 3), ("P00", 4), ("P00", 8)]))
+            assert (await asyncio.to_thread(_over, store)).equals(
+                _held_of([("P00", 2), ("P00", 3), ("P00", 4), ("P00", 8)])
+            )
         finally:
             await backend.close()
 
@@ -411,9 +420,9 @@ class TestReplacedRows:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
             applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-1, -2]))])
             # item 2's held row goes as its write and let-go would leave it: never written, so never written over
-            held = _version_rows(store, "items", _SCHEMA)
+            held = await asyncio.to_thread(_version_rows, store, "items", _SCHEMA)
             assert held.filter(pc.equal(held["item"], 2)).num_rows == 0
-            assert _over(store).equals(_held_of([("P00", 1)]))
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 1)]))
             assert applied.replaced == 1
         finally:
             await backend.close()
@@ -438,7 +447,7 @@ class TestReplacedRows:
                 await backend.publish_reload(staged, pages)
             finally:
                 await staged.close()
-            assert _over(store).equals(_held_of([("P01", 101)]))
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P01", 101)]))
         finally:
             await pool.close()
             await backend.close()
@@ -453,7 +462,7 @@ class TestReplacedRows:
             change = _rows("P01", [2, 3], [-2, -3], [25, 12])
             applied = await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=True)
             assert applied.turned_away == 1
-            assert _over(store).equals(_held_of([("P00", 2)]))
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 2)]))
         finally:
             await backend.close()
 
@@ -468,14 +477,14 @@ class TestReplacedRows:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
             current = store.current
             assert current is not None
-            with pa.memory_map(str(held_parts(store.root, current.name, "items")["P00"])) as source:
-                part = pa.ipc.open_file(source).read_all()
+            part_file = (await asyncio.to_thread(held_parts, store.root, current.name, "items"))["P00"]
+            part = await asyncio.to_thread(_part_rows, part_file)
             order = np.random.default_rng(4).permutation(part.num_rows)
             unordered = part.replace_schema_metadata(None).take(pa.array(order)).combine_chunks()
             store.publish("old-1", {"items": Parts(_SCHEMA, {"P00": unordered})}, base=current.name)
             change = _rows("P01", [2], [-2], [25])
             await backend.apply([ChangePage(ROWS, "items", change)], keep_newer=flagged)
-            assert _over(store).equals(_held_of([("P00", 2)]))
+            assert (await asyncio.to_thread(_over, store)).equals(_held_of([("P00", 2)]))
         finally:
             await backend.close()
 
@@ -503,7 +512,7 @@ class TestTakenOnlyWhenRead:
             await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-1, -2]))])
             applied = await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1, 2], [-11, -12]))])
             # every change's rows echoed by key: this one's two over the two echo rows held for them
-            echo = _version_rows(store, copy_hooks.ECHO, _SCHEMA)
+            echo = await asyncio.to_thread(_version_rows, store, copy_hooks.ECHO, _SCHEMA)
             assert echo.num_rows == 15
             assert sorted(echo.filter(pc.less(echo["n"], 0))["n"].to_pylist()) == [-12, -11]
             assert applied.replaced == 2
@@ -515,7 +524,7 @@ class TestTakenOnlyWhenRead:
         backend = await _backend(store, hooks=copy_hooks.HeardAndEchoed())
         try:
             await backend.apply([ChangePage(ROWS, "items", _held_rows())], whole={"items"})
-            assert _version_rows(store, copy_hooks.ECHO, _SCHEMA).num_rows == 15
+            assert (await asyncio.to_thread(_version_rows, store, copy_hooks.ECHO, _SCHEMA)).num_rows == 15
             backend.defer_hooks_until_whole()
             await backend.apply([ChangePage(ROWS, "items", _rows("P00", [1], [-1]))])
             settled = await backend.settle_whole()
@@ -561,7 +570,7 @@ async def test_five_keys_written_over_hand_back_their_five_rows_at_the_changes_c
         change = previous.set_column(2, "n", pa.array(-previous["n"].to_numpy(), pa.int64()))
         before = _count("heard_over_rows")
         applied = await backend.apply([ChangePage(ROWS, "items", change)])
-        over = _over(store)
+        over = await asyncio.to_thread(_over, store)
         expected = previous.append_column("epoch", pa.nulls(5, pa.int64())).cast(_SCHEMA)
         assert over.equals(expected), (over, expected)
         assert _count("heard_over_rows") - before == 5.0

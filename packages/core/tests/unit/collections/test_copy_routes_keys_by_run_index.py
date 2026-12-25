@@ -14,6 +14,7 @@ log line (``parts_read``), the apply's front door.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 from collections.abc import Iterator
 from pathlib import Path
@@ -173,10 +174,10 @@ async def test_a_change_reads_only_the_parts_whose_run_lists_name_its_runs(
         line = lines.said("copy applied a change")[-1]
         assert line["parts_read"] == 2, line
         assert dict(applied.parts["lsf"]) == {_name("VA", 3): True, _name("VA", 7): True}
-        assert _held(store).equals(_expected(held, written, deleted))
+        assert (await asyncio.to_thread(_held, store)).equals(_expected(held, written, deleted))
         current = store.current
         assert current is not None
-        assert set(held_parts(store.root, current.name, "lsf")) == {
+        assert set(await asyncio.to_thread(held_parts, store.root, current.name, "lsf")) == {
             _name(state, place) for state in _STATES for place in range(_PARTS)
         }
     finally:
@@ -202,7 +203,7 @@ async def test_a_part_carrying_no_run_list_is_refused_never_routed_by_range(
         assert not lines.said("copy applied a change"), "nothing is applied"
         current = store.current
         assert current is not None and current.name == before.name, "nothing is published"
-        assert _held(store).equals(held)
+        assert (await asyncio.to_thread(_held, store)).equals(held)
         # a state whose parts all carry their lists is applied as before, beside it
         other = _run_rows("NC", 1, votes=7)
         applied = await backend.apply([ChangePage(ROWS, "lsf", other)])
@@ -231,6 +232,8 @@ async def test_a_key_its_state_does_not_hold_and_a_run_it_never_held_land_in_one
         assert line["parts_read"] == 1, line
         arrival = tier_part("VA", 0, _FIRST_RUN + 17, _FIRST_RUN + 60, origin="c", seq=1, ordinal=0)
         assert dict(applied.parts["lsf"]) == {arrival: True}
-        assert _held(store).equals(_expected(held, written, written.select(_KEY).slice(0, 0)))
+        assert (await asyncio.to_thread(_held, store)).equals(
+            _expected(held, written, written.select(_KEY).slice(0, 0))
+        )
     finally:
         await backend.close()

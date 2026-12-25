@@ -129,8 +129,8 @@ async def test_lent_rows_write_the_handed_paths_bytes_and_are_never_copied(
         segment.close()
 
     assert store.status()["handoffs_made"] == made
-    written = _files(file_set_dir(lent_root, _SPEC.set_name, _SPEC.cut))
-    assert written == _files(file_set_dir(handed_root, _SPEC.set_name, _SPEC.cut))
+    written = await asyncio.to_thread(_files, file_set_dir(lent_root, _SPEC.set_name, _SPEC.cut))
+    assert written == await asyncio.to_thread(_files, file_set_dir(handed_root, _SPEC.set_name, _SPEC.cut))
     assert any(name.startswith("d/") for name in written)
     assert store.segments() == ()
 

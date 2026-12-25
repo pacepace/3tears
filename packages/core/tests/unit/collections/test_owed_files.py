@@ -207,7 +207,7 @@ async def test_a_range_waits_on_an_owed_file_and_is_known_once_the_owner_confirm
         epoch_change_body(_TABLE, None, reason="reset", owed_delta_file=_OWED, owed_kind="cleared"), _TABLE, "inc:2"
     )
     # listed by the writer's fold and read back by position from the list as stored
-    list_alone(tmp_path, record)
+    await asyncio.to_thread(list_alone, tmp_path, record)
     listed = await read_back(tmp_path, record, workers)
     assert listed.owed == "cleared" and not listed.confirmed and listed.reset
     span = DeltaFileRange(table=_TABLE, after="inc:1", upto="inc:2", outcome="complete", records=(listed,))

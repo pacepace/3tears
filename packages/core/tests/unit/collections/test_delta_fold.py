@@ -3315,7 +3315,7 @@ async def test_a_lost_log_s_recovery_reads_only_the_files_its_kept_full_does_not
     history = [file for file in covered if file not in current.files()]
     assert len(history) >= 5
     damaged = tmp_path / history[0]
-    raw = bytearray(damaged.read_bytes())
+    raw = bytearray(await asyncio.to_thread(damaged.read_bytes))
     raw[len(raw) // 2] ^= 0x5A
     damaged.write_bytes(bytes(raw))
     await writer.folds.close()
@@ -3483,7 +3483,7 @@ async def _damage_shared_out(folds: DeltaFolds, root: Path, file: str) -> None:
     waited for here. A round that reads a damaged file hands it over itself
     (test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_table_folds_in_the_same_round)."""
     await folds.wait()
-    _damage(root, file)
+    await asyncio.to_thread(_damage, root, file)
 
 
 async def test_a_lost_file_handed_over_by_decision_29_is_recovered_once_with_every_part_current_past_its_epoch(
@@ -3631,7 +3631,7 @@ async def test_a_lost_file_asked_after_a_reset_is_told_is_recovered_once_the_res
     log.records[("votes", "inc:4")] = EpochChange(
         table="votes", token="inc:4", keys_unknown=True, delta_file=lost, scopes=[EVERY_STATE_NAMED, "state:OH"]
     )
-    _damage(tmp_path, lost)
+    await asyncio.to_thread(_damage, tmp_path, lost)
     generations.tokens["votes"] = "inc:4"
     before, failed = _recovered("votes", "file_lost"), _failed_recoveries()
 
@@ -4778,7 +4778,7 @@ async def test_a_round_s_unreadable_file_is_recovered_by_key_and_every_other_tab
         table="votes", token="inc:2", keys_unknown=True, delta_file=damaged, scopes=[EVERY_STATE_NAMED, "state:TX"]
     )
     log.append("runs", "inc:1", other)
-    body = bytearray((tmp_path / damaged).read_bytes())
+    body = bytearray(await asyncio.to_thread((tmp_path / damaged).read_bytes))
     body[len(body) // 2] ^= 0xFF  # one flipped byte: its checksum no longer holds
     (tmp_path / damaged).write_bytes(bytes(body))
     generations.tokens.update({"votes": "inc:2", "runs": "inc:1"})

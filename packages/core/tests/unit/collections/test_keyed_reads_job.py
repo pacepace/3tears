@@ -9,9 +9,10 @@ row. Every contract here is counted (jobs, hand-offs, bytes handed, result slots
 
 from __future__ import annotations
 
+import asyncio
 import math
 import pickle
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -553,6 +554,17 @@ def night() -> pa.Table:
     )
 
 
+def _search_bound(paths: Iterable[Path]) -> int:
+    """the values a key's search of every locator part in ``paths`` compares at most: ``log2`` of each part's values
+    and one probe more. Every part read whole, so the async tests call it on a thread, never on the loop."""
+    bound = 0
+    for path in paths:
+        with pa.memory_map(str(path)) as source:
+            held = pa.ipc.open_file(source).read_all().num_rows
+        bound += math.ceil(math.log2(held + 1)) + 1
+    return bound
+
+
 def _races(*races: int | None) -> pa.Table:
     return pa.table({"race": pa.array(list(races), pa.int64())})
 
@@ -574,13 +586,9 @@ class TestALocatorReadAnswersEachValuesPart:
             await backend.apply([ChangePage(ROWS, "results", night)], whole={"results"})
             current = store.current
             assert current is not None
-            located = held_parts(store.root, current.name, "__located__results")
+            located = await asyncio.to_thread(held_parts, store.root, current.name, "__located__results")
             assert len(located) == len(_RACE_STATES)
-            bound = 0
-            for path in located.values():
-                with pa.memory_map(str(path)) as source:
-                    held = pa.ipc.open_file(source).read_all().num_rows
-                bound += math.ceil(math.log2(held + 1)) + 1
+            bound = await asyncio.to_thread(_search_bound, located.values())
             with store.lease(current.name):
                 done = await pool.run(
                     keyed_reads_job,
@@ -756,7 +764,7 @@ async def test_a_states_races_read_its_own_locator_part_alone_and_take_its_races
         # rows read against rows asked: the state's 100 races' 20 items each, nothing of the other 50 states
         assert rows.rows.num_rows == 100 * _SCOPE_ITEMS
         assert pc.all(pc.equal(rows.rows.column("state"), "S07")).as_py()
-        assert len(held_parts(store.root, version, "__located__results")) == len(_SCOPE_STATES)
+        assert len(await asyncio.to_thread(held_parts, store.root, version, "__located__results")) == len(_SCOPE_STATES)
     finally:
         await backend.close()
 
@@ -958,7 +966,9 @@ async def test_a_capped_read_of_a_table_the_version_lacks_raises_as_the_keyed_re
             with pytest.raises(LookupError, match="holds no table 'absent' in parts"):
                 capped_version_rows(store.root, version, "absent", 10)
             with pytest.raises(LookupError, match="holds no table 'absent' in parts"):
-                keyed_version_rows(store.root, version, PartRule("absent", _KEY), _TURNOUT_KEYS)
+                await asyncio.to_thread(
+                    keyed_version_rows, store.root, version, PartRule("absent", _KEY), _TURNOUT_KEYS
+                )
             with pytest.raises(ValueError, match="positive row count"):
                 capped_version_rows(store.root, version, "turnout", 0)
     finally:

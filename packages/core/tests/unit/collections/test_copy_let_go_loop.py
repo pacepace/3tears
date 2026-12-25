@@ -249,7 +249,7 @@ async def test_answers_and_leases_let_go_without_holding_the_loop(
     ticks, host = await trusted(measure, lambda measured: measured, host_may_be_late=LOOP_MAY_BE_LATE)
     current = store.current
     assert current is not None
-    parts = held_parts(store.root, current.name, "results")
+    parts = await asyncio.to_thread(held_parts, store.root, current.name, "results")
     packs = sum(1 for part in parts if is_pack(part))
     assert packs >= 1 and len(parts) >= BIG_SCOPES + packs, sorted(parts)
     added, late = added_lateness(ticks, host, every=TICK), latest(ticks, every=TICK)

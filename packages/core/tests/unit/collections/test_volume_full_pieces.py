@@ -291,18 +291,29 @@ async def test_a_start_serves_the_newest_pieces_then_back_fills_each_as_the_writ
     shared = await SharedCopy([_FOLLOWED], rules=_RULES).started()
     try:
         first, plan, applied = await _start(shared, tmp_path, manifest)
-        newest = {piece.part: _body(tmp_path, piece.file) for part in (tx, ga) for piece in part.pieces if piece.newest}
+        newest = {
+            piece.part: await asyncio.to_thread(_body, tmp_path, piece.file)
+            for part in (tx, ga)
+            for piece in part.pieces
+            if piece.newest
+        }
         assert first.keys() == newest.keys(), "the start serves exactly the newest pieces"
-        assert all(_as_written(first[name], body) for name, body in newest.items()), "each as the writer wrote it"
+        assert all([await asyncio.to_thread(_as_written, first[name], body) for name, body in newest.items()]), (
+            "each as the writer wrote it"
+        )
         assert plan.column("run").to_pylist() == sorted(plan.column("run").to_pylist(), reverse=True), "newest first"
         steps = await _back_fill(shared, tmp_path, plan, applied)
         served = await asyncio.to_thread(_served, shared)
         rows = await asyncio.to_thread(shared.rows, _TABLE, ["state"])
     finally:
         await shared.close()
-    every = {piece.part: _body(tmp_path, piece.file) for part in (tx, ga) for piece in part.pieces}
+    every = {
+        piece.part: await asyncio.to_thread(_body, tmp_path, piece.file) for part in (tx, ga) for piece in part.pieces
+    }
     assert served.keys() == every.keys(), "every piece is served as the writer cut it"
-    assert all(_as_written(served[name], body) for name, body in every.items()), "each as the writer wrote it"
+    assert all([await asyncio.to_thread(_as_written, served[name], body) for name, body in every.items()]), (
+        "each as the writer wrote it"
+    )
     assert sum(applied.adopted) == len(every), applied.adopted
     assert sum(applied.listed_from_rows) == len(every), "an older writer's pieces carry no list: made from their runs"
     assert steps >= 2 and len(rows) == tx.rows + ga.rows
@@ -339,9 +350,15 @@ async def test_a_change_after_the_start_lands_in_its_runs_piece(tmp_path: Path) 
         await shared.close()
     kept = {piece.part for piece in tx.pieces if piece is not middle}
     assert all(
-        _as_written(served[name], _body(tmp_path, piece.file)) for piece in tx.pieces if (name := piece.part) in kept
+        [
+            await asyncio.to_thread(_as_written, served[name], await asyncio.to_thread(_body, tmp_path, piece.file))
+            for piece in tx.pieces
+            if (name := piece.part) in kept
+        ]
     )
-    assert not _as_written(served[middle.part], _body(tmp_path, middle.file)), "the change's run's piece is rewritten"
+    assert not await asyncio.to_thread(
+        _as_written, served[middle.part], await asyncio.to_thread(_body, tmp_path, middle.file)
+    ), "the change's run's piece is rewritten"
     (arrival,) = set(served) - {piece.part for piece in tx.pieces}
     assert tier_of(arrival) is not None and tier_of(arrival)[2:] == (61, 61) and "-c" in arrival, arrival  # type: ignore[index]
     assert len(rows) == tx.rows + 1
@@ -365,7 +382,14 @@ async def test_old_and_pieced_states_load_side_by_side(tmp_path: Path) -> None:
         rows = await asyncio.to_thread(shared.rows, _TABLE, ["state", "run", "race"])
     finally:
         await shared.close()
-    assert all(_as_written(served[piece.part], _body(tmp_path, piece.file)) for piece in tx.pieces)
+    assert all(
+        [
+            await asyncio.to_thread(
+                _as_written, served[piece.part], await asyncio.to_thread(_body, tmp_path, piece.file)
+            )
+            for piece in tx.pieces
+        ]
+    )
     assert len(rows) == len(set(rows)) == tx.rows + ga.rows
     assert sum(applied.adopted) == len(tx.pieces), applied.adopted
 

@@ -447,7 +447,9 @@ async def test_a_start_from_the_volume_derives_nothing_until_the_one_whole_settl
     async with _World(_volume, shared=shared) as world:
         backend = shared.copy.backend
         assert world.steps.rows, "the start staged no step"
-        assert runs() == [], f"the start's applies ran the settle hooks: {runs()}"
+        assert await asyncio.to_thread(runs) == [], (
+            f"the start's applies ran the settle hooks: {await asyncio.to_thread(runs)}"
+        )
         assert shared.rows(copy_hooks.TABLE_ROWS) == []
         assert backend.whole_settle_due
         settles: list[str] = []
@@ -464,7 +466,9 @@ async def test_a_start_from_the_volume_derives_nothing_until_the_one_whole_settl
                 break
         assert world.caught_up(caught)
         assert settles == ["asked"]
-        assert runs() == ["whole"], f"settle hooks run other than the one whole settle: {runs()}"
+        assert await asyncio.to_thread(runs) == ["whole"], (
+            f"settle hooks run other than the one whole settle: {await asyncio.to_thread(runs)}"
+        )
         assert not backend.whole_settle_due
         hows = {how for *_rest, how in shared.rows(copy_hooks.TABLE_ROWS)}
         assert hows == {"whole"}
