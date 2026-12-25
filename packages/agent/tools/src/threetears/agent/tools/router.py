@@ -9,7 +9,7 @@ from typing import Any
 
 from langchain_core.messages import HumanMessage, SystemMessage
 
-from threetears.langgraph import message_text
+from threetears.interfaces.message_text import message_text
 from threetears.observe.text_block import under
 from threetears.observe import get_logger, traced
 

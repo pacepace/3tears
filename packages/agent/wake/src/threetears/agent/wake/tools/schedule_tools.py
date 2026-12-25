@@ -39,11 +39,11 @@ from __future__ import annotations
 import json
 from collections.abc import Callable, Iterable
 from datetime import UTC, datetime, tzinfo
-from typing import Any, Literal, Protocol
+from typing import Any, ClassVar, Literal, Protocol
 from uuid import UUID
 
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from uuid_utils import uuid7
 
 from threetears.observe.text_block import one_line
@@ -75,6 +75,12 @@ from threetears.agent.wake.tools.validators import (
     validate_schedule_config,
 )
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import (
+    ArgumentRule,
+    HoldsArgumentRules,
+    at_least_one_of,
+    never_together,
+)
 
 __all__ = [
     "DEFAULT_MAX_ACTIVE_SCHEDULES_PER_AGENT",
@@ -101,7 +107,6 @@ __all__ = [
     "load_wake_yield_tool",
     "next_fires",
     "no_change",
-    "refuse_set_and_clear",
     "skill_label",
     "standing_same_wake",
     "tool_error",
@@ -276,32 +281,7 @@ class ScheduleCreateInput(BaseModel):
     )
 
 
-def refuse_set_and_clear(model: BaseModel, pairs: tuple[tuple[str, str, str], ...]) -> None:
-    """Refuse a call that sets a value and also asks to clear it: ``(value field, clear flag, what is left)``.
-
-    The schema's rule, so the call is refused before the tool runs, naming both fields: a value and its clear
-    flag together say two things, and neither may win silently.
-
-    :param model: the validated arguments
-    :ptype model: BaseModel
-    :param pairs: each value field, the flag that clears it, and what passing neither leaves unchanged
-    :ptype pairs: tuple[tuple[str, str, str], ...]
-    :raises ValueError: when a value field and its clear flag are both given
-    """
-    for value, flag, unchanged in pairs:
-        if getattr(model, value) is not None and getattr(model, flag):
-            raise ValueError(f"{value} and {flag}=true cannot be combined; pass exactly one (or neither{unchanged}).")
-
-
-#: wake_schedule_update's values and the flags that clear them
-_SCHEDULE_SET_AND_CLEAR = (
-    ("skill_id", "detach_skill", ", to leave the attachment unchanged"),
-    ("name", "clear_name", ", to leave the name unchanged"),
-    ("context_from_schedule_id", "detach_context_from", ""),
-)
-
-
-class ScheduleUpdateInput(BaseModel):
+class ScheduleUpdateInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``wake_schedule_update``.
 
     Every non-``schedule_id`` field is optional; only fields the LLM
@@ -315,6 +295,13 @@ class ScheduleUpdateInput(BaseModel):
     - ``clear_name=true`` clears the optional human-readable name.
     """
 
+    # a value and the flag that clears it say two things, and neither may win silently
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        never_together("skill_id", "detach_skill"),
+        never_together("name", "clear_name"),
+        never_together("context_from_schedule_id", "detach_context_from"),
+    )
+
     schedule_id: str = Field(description="The [schedule:<id>] to change.")
     schedule_type: _ScheduleTypeLiteral | None = None
     schedule_config: dict[str, Any] | None = None
@@ -324,14 +311,14 @@ class ScheduleUpdateInput(BaseModel):
     )
     detach_skill: bool = Field(
         default=False,
-        description="True removes the attached skill. Do not also pass skill_id.",
+        description="True removes the attached skill.",
     )
     missed_fire_policy: Literal["coalesce", "catch_up"] | None = None
     task_prompt: str | None = None
     name: str | None = Field(default=None, description="A new name. To remove the name, use clear_name instead.")
     clear_name: bool = Field(
         default=False,
-        description="True removes the name. Do not also pass name.",
+        description="True removes the name.",
     )
     context_from_schedule_id: str | None = Field(
         default=None,
@@ -339,17 +326,12 @@ class ScheduleUpdateInput(BaseModel):
     )
     detach_context_from: bool = Field(
         default=False,
-        description="True removes context_from_schedule_id. Do not also pass context_from_schedule_id.",
+        description="True removes context_from_schedule_id.",
     )
     include_conversation_history: bool | None = Field(
         default=None,
         description="Change whether it wakes with its wake conversation's recent messages (true) or without them (false).",
     )
-
-    @model_validator(mode="after")
-    def _set_or_clear(self) -> ScheduleUpdateInput:
-        refuse_set_and_clear(self, _SCHEDULE_SET_AND_CLEAR)
-        return self
 
 
 class ScheduleListInput(BaseModel):
@@ -1477,28 +1459,21 @@ def load_wake_schedule_get_tool(
 # ---------------------------------------------------------------------------
 
 
-class WakeFiresInput(BaseModel):
+class WakeFiresInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``wake_fires``: a schedule or a webhook subscription, exactly one of the two.
 
-    The rule is the schema's, so a call giving neither or both is refused before the tool runs, with the fields
-    to give; each field's description says it too, since that is what the model reads.
+    The rule is the schema's (``argument_rules``), so a call giving neither or both is refused before the tool runs,
+    with the fields to give, and each field's description says it, since that is what the model reads.
     """
 
-    schedule_id: str | None = Field(
-        default=None,
-        description="The [schedule:<id>] whose fires to read. Give this or subscription_id, not both.",
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        at_least_one_of("schedule_id", "subscription_id"),
+        never_together("schedule_id", "subscription_id"),
     )
-    subscription_id: str | None = Field(
-        default=None,
-        description="Or the [webhook:<id>] whose deliveries to read. Give this or schedule_id, not both.",
-    )
-    limit: int = Field(default=10, ge=1, le=50, description="How many of the newest to show, 1 to 50.")
 
-    @model_validator(mode="after")
-    def _one_of_the_two(self) -> WakeFiresInput:
-        if bool(self.schedule_id) == bool(self.subscription_id):
-            raise ValueError("give a schedule_id or a subscription_id, one of the two")
-        return self
+    schedule_id: str | None = Field(default=None, description="The [schedule:<id>] whose fires to read.")
+    subscription_id: str | None = Field(default=None, description="Or the [webhook:<id>] whose deliveries to read.")
+    limit: int = Field(default=10, ge=1, le=50, description="How many of the newest to show, 1 to 50.")
 
 
 #: How much of a fire's error its line shows.

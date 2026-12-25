@@ -6,6 +6,10 @@ provider that keeps the blocks) replies with ``content`` as a list of blocks: a 
 no JSON parse or prose reader can use, and the thinking is not the answer. :func:`message_text` reads
 only the text, the same way ``BaseMessage.text`` does, and also reads a stand-in that is not a
 ``BaseMessage`` but carries ``content``.
+
+It reads no LangChain type, only ``content``, so it lives here, where every package that reads a reply's text
+(``3tears-models`` finding the tool calls a reply wrote, ``3tears-langgraph`` summarising, the agent packages
+parsing an answer) reads it the one way.
 """
 
 from __future__ import annotations

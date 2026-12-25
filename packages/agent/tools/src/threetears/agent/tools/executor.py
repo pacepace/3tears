@@ -7,8 +7,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from langchain_core.messages import ToolMessage
+from pydantic import ValidationError
 
-from threetears.langgraph import message_text
+from threetears.interfaces.message_text import message_text
 from threetears.observe import contain, get_logger, traced
 
 __all__ = [
@@ -17,6 +18,24 @@ __all__ = [
 ]
 
 log = get_logger(__name__)
+
+
+def _refused_by_its_input_schema(tool: Any, exc: ValidationError) -> bool:
+    """whether ``exc`` is the tool's input model refusing the call's arguments, before the tool's body ran.
+
+    LangChain validates a call against the tool's ``args_schema`` before the body runs and raises the
+    ``ValidationError`` as it is; one the body raises comes through the same ``except``. The input model's refusal
+    is titled with the model's name, so a ``ValidationError`` of the tool's own ``args_schema`` is the refusal.
+
+    :param tool: the LangChain tool that was called
+    :ptype tool: Any
+    :param exc: what the call raised
+    :ptype exc: ValidationError
+    :return: whether the call was refused by the tool's input model
+    :rtype: bool
+    """
+    schema = getattr(tool, "args_schema", None)
+    return isinstance(schema, type) and exc.title == schema.__name__
 
 
 @dataclass
@@ -107,6 +126,24 @@ class ToolExecutor:
                 # this way; this matches it.
                 try:
                     invoked = await tool.ainvoke({"name": tc_name, "args": tc_args, "id": tc_id, "type": "tool_call"})
+                except ValidationError as exc:
+                    if not _refused_by_its_input_schema(tool, exc):
+                        contain(
+                            exc,
+                            log=log,
+                            what="Tool execution failed",
+                            extra={"tool_name": tc_name, "error": str(exc)},
+                            level="error",
+                        )
+                    else:
+                        # a model's call its tool's schema refuses is the model's mistake, answered to the model;
+                        # nothing failed for an operator to act on, so it stays off the error level
+                        log.info(
+                            "Tool call refused by its input schema",
+                            extra={"extra_data": {"tool_name": tc_name, "error": str(exc)}},
+                        )
+                    messages.append(ToolMessage(content=f"Error executing {tc_name}: {exc}", tool_call_id=tc_id))
+                    continue
                 except Exception as exc:
                     contain(
                         exc,

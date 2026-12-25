@@ -1017,7 +1017,7 @@ async def test_wake_fires_shows_each_fire_how_it_started_and_how_it_ended(applie
             "- Oct 10, 2026 at 2:52 AM PDT · on schedule · due Oct 10, 2026 at 2:00 AM PDT, 52 min late · "
             f"failed: the model timed out · 41s · in [conversation:{started}]"
         )
-        with pytest.raises(ValidationError, match="give a schedule_id or a subscription_id, one of the two"):
+        with pytest.raises(ValidationError, match="none of schedule_id or subscription_id was given"):
             await tool.ainvoke({})
         other = load_wake_fires_tool(agent_id=_new_uuid(), schedules_collection=schedules, fires_collection=fires)[0]
         assert (await other.ainvoke({"schedule_id": str(sid)})).startswith(
@@ -1100,7 +1100,7 @@ async def test_a_webhook_is_read_in_full_its_changes_are_said_and_its_refusals_a
         assert changed.endswith("Changed: name: pushes -> all pushes; rate limit per minute: 5 -> the default"), changed
         same = await update.ainvoke({"subscription_id": str(sub_id), "name": "all pushes"})
         assert same.startswith("[NO CHANGE] webhook_subscription_update: every value given is the one"), same
-        with pytest.raises(ValidationError, match="rate_limit_per_minute and clear_rate_limit_per_minute=true"):
+        with pytest.raises(ValidationError, match="rate_limit_per_minute and clear_rate_limit_per_minute were given together"):
             await update.ainvoke(
                 {"subscription_id": str(sub_id), "rate_limit_per_minute": 3, "clear_rate_limit_per_minute": True}
             )

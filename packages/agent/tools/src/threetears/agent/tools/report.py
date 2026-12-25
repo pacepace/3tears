@@ -42,7 +42,6 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
     at_least_one_of,
-    with_argument_rules,
 )
 from threetears.agent.tools.call_scope import current_scope
 from threetears.agent.tools.config import get_report_timeout
@@ -515,7 +514,7 @@ class ReportTool(TearsTool):
                 "the pod's PDF toolchain) or 'markdown' (always available). Returns a stored "
                 "object handle plus a presigned download link; the report bytes are not returned inline."
             ),
-            input_schema=with_argument_rules(_INPUT_SCHEMA, self.argument_rules),
+            input_schema=_INPUT_SCHEMA,
             timeout_seconds=get_report_timeout(),
         )
 

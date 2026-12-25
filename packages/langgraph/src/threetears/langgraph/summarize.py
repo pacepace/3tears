@@ -37,7 +37,7 @@ from langchain_core.runnables import RunnableConfig
 
 from threetears.observe import get_logger
 from threetears.interfaces.errors import PicklesWhole
-from threetears.langgraph.message_text import message_text
+from threetears.interfaces.message_text import message_text
 
 __all__ = ["DEFAULT_SUMMARIZATION_PROMPT", "SummarizationFailedError", "summarize_older_messages"]
 

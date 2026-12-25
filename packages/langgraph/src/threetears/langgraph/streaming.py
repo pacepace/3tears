@@ -41,7 +41,7 @@ from uuid import UUID
 from langgraph.types import Command
 from pydantic import BaseModel, Field, TypeAdapter
 from threetears.observe.text_block import under
-from threetears.langgraph.message_text import message_text
+from threetears.interfaces.message_text import message_text
 from threetears.langgraph.tool_structure import (
     DEFAULT_STRUCTURED_INLINE_MAX_CHARS,
     StructuredToolResultFields,

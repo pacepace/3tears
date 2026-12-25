@@ -271,39 +271,53 @@ now declares such rules as `argument_rules` (`TearsTool.argument_rules`, built w
 `ToolResult` coded `MALFORMED_REQUEST` whose text opens with `TOOL_ERROR_PREFIX` (now the contract's,
 `threetears.tool_contract.tool.TOOL_ERROR_PREFIX`; `threetears.agent.tools.utils.TOOL_ERROR_PREFIX` is the same object) and
 names the arguments to give. `with_argument_rules` writes each rule into the description of each argument it names,
-and each of the five passes its schema through it. An argument counts as given unless it is absent, `None`, a blank
-string or an empty list or object. The body checks the rules now hold are gone from `date_math`,
+and the base applies it to whatever a subclass's `mcp_schema` returns (`TearsTool.__init_subclass__` wraps each
+class's own `mcp_schema`), so every reader of the schema (`run`'s coercion, `ToolServer`'s registration manifest,
+`threetears.tool_contract.mcp_face.mcp_tool`, `threetears.agent.tools.langchain_adapter.to_langchain_tool`, a
+consumer's own call) is told the rules a tool declares, and no tool applies them itself; an `mcp_schema` that is a
+property, classmethod or staticmethod is refused when the class is made. An argument counts as given unless it is absent, `None`,
+a blank string, an empty list or object, or the value its schema declares as its `default` (`given_arguments`). The
+body checks the rules now hold are gone from `date_math`,
 `timezone_converter` and `workspace_create`. `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py` now
 walks every TearsTool too: each declared rule names arguments its schema declares and is said in their descriptions,
 and a schema that requires nothing with no at-least-one rule is listed with what its tool does with the empty call.
 
-New: `ArgumentRule`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules` in
-`threetears.tool_contract`; `TOOL_ERROR_PREFIX` in `threetears.tool_contract.tool`.
+New: `ArgumentRule`, `at_least_one_of`, `needs`, `never_together`, `with_argument_rules`, `given_arguments`,
+`HoldsArgumentRules` in `threetears.tool_contract`; `TOOL_ERROR_PREFIX` in `threetears.tool_contract.tool`.
 
 **Consumers:** a refused call to these five tools is now coded `MALFORMED_REQUEST` (HTTP 400 on the platform's faces)
 and refused before the tool runs; `WorkspaceCreateTool.execute` called directly, past `run`, no longer refuses both
-sources. A consumer TearsTool may declare its own rules the same way.
+sources. A consumer TearsTool may declare its own rules the same way, and its schema says them without its
+`mcp_schema` doing anything.
 
 ### agent-tools, agent-wake, agent-skills, agent-memory: a tool's argument schema refuses the calls its tool refused
 
 **Fixed:** a tool input model admitted an argument combination its tool's body then refused, so the model sent a call
-the schema called valid and learned the rule from an error. Each rule is now the model's, a `model_validator` that
-refuses the call before the tool runs with the fields to give, and each field's description says it, since that is
-what the model reads. A validator adds no JSON-schema keyword, so the schema a provider is sent is the one it took before; the rule is in the field descriptions because the claude-cli path drops a schema's root description (`self_contained_input_schema`).
+the schema called valid and learned the rule from an error. Each rule is now the model's, declared with the TearsTools'
+rule type: the model mixes in `HoldsArgumentRules` (`threetears.tool_contract.argument_rules`) and declares
+`argument_rules`, so validation refuses the call before the tool runs in the words `ArgumentRule.refusal` writes for a
+TearsTool, naming the fields to give, and each field the rule is on ends its description with the rule's sentence,
+since that is what the model reads. "Given" means what it means for a TearsTool: present, not blank or empty, and not
+the field's default (a clear flag left `false` is not given). A rule adds no JSON-schema keyword, so the schema a provider is sent is the one it took before; the rule is in the field descriptions because the claude-cli path drops a schema's root description (`self_contained_input_schema`).
 `CompleteTodoInput`, `UpdateTodoInput`, `RemoveTodoInput`: a todo_id or a title. `UpdateTodoInput`: new_title,
 is_completed or new_list_name. `WakeFiresInput`: a schedule_id or a subscription_id, one of the two.
-`ScheduleUpdateInput`, `WebhookSubscriptionUpdateInput`: a value and the flag that clears it never together
-(`refuse_set_and_clear`, new in `threetears.agent.wake.tools.schedule_tools`). `SkillCreateInput`,
-`ToolSkillCreateInput` (and so `CreateSkillRequest`): at least one of body, tool, tool_additions and
-tool_restrictions; a body and a tool never both; arguments only with a tool. `ToolSkillUpdateInput`: a new body and a
-new tool never both, and no arguments with tool `""`. `MemoryUpdateInput`: an empty memory_type or alias is no change,
-as the tool reads it. A refused call raises `ValidationError` from the tool, as a refused `MemoryRecallInput` did;
-LangGraph's `ToolNode` and `ToolExecutor` hand its message to the model. Held by
+`ScheduleUpdateInput`, `WebhookSubscriptionUpdateInput`: a value and the flag that clears it never together.
+`SkillCreateInput`, `ToolSkillCreateInput` (and so `CreateSkillRequest`): at least one of body, tool_additions and
+tool_restrictions (and tool, where tool skills are offered); a body and a tool never both; arguments only with a tool.
+`ToolSkillUpdateInput`: a new body and a new tool never both (now said in both descriptions), and no arguments with
+tool `""`. `MemoryUpdateInput`: at least one of content, memory_type and alias (now said in their descriptions); a
+blank one is no change. `MemorySearchInput` (query, ids or alias) and `MemoryRecallInput` (memory_id or alias; at most
+one chunk mode) hold theirs the same way and say them. A refused call raises `ValidationError` from the tool, as a
+refused `MemoryRecallInput` did; LangGraph's `ToolNode` and `ToolExecutor` hand its message to the model, and
+`ToolExecutor.invoke_with_tools` logs it at INFO ("Tool call refused by its input schema"), keeping ERROR ("Tool
+execution failed") for a failure inside the tool. Held by
 `tests/enforcement/test_tool_inputs_hold_their_argument_rules.py`: every tool input model the sources name as
-`args_schema=` refuses the empty call unless its tool answers it.
+`args_schema=` refuses the empty call unless its tool answers it, says each rule it declares in its fields'
+descriptions, and holds a hand-written model validator only to judge one value (listed with what it checks).
 
 **Consumers:** a `POST /skills` body carrying no body, tool or tool list, or a body and a tool, now fails
-`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. The TearsTools whose
+`CreateSkillRequest` validation (FastAPI's 422) where it reached the router, which refused it. agent-wake, agent-skills
+and agent-memory now depend on 3tears-tool-contract, and agent-memory on 3tears-interfaces. The TearsTools whose
 hand-written JSON schemas no validator reads hold their rules through `TearsTool.argument_rules` (the entry above). Not
 changed: the evals actions' params models.
 
@@ -314,26 +328,29 @@ changed: the evals actions' params models.
 that repr, so the model lost its blocks even when nothing was offloaded. It now leaves a result it does not offload as
 it was, and measures and stores text blocks as their text and any other list as its JSON, every block's weight counted
 and every block recoverable. `create_context_save_node` saves a result of blocks as its text blocks
-(`threetears.langgraph.message_text`), not the repr with an image's data in it. The streaming token reader reads
+(`threetears.interfaces.message_text.message_text`), not the repr with an image's data in it. The streaming token reader reads
 content blocks through `message_text` too, where it held a copy of it.
 
 **Consumers:** nothing to change.
 
-### agent-memory, agent-tools, langgraph: a thinking model's reply is read by its text blocks
+### agent-memory, agent-tools, langgraph, interfaces, models: a thinking model's reply is read by its text blocks
 
 **Fixed:** a model that thinks before it answers replies with `content` as a list of blocks (a `thinking` block,
 then `text`). Memory extraction's worthiness, extraction and resolution calls and Dream consolidation called `str()`
 on that list and parsed the repr as JSON, so the parse failed and the turn's memories, or the cluster's gist, were
 lost (pacepace/3tears#1637). `ToolRouter.route` raised `AttributeError` on such a reply, and `ToolExecutor`'s output
-was the list's repr. Every one now reads the reply through one function, `threetears.langgraph.message_text`, which
-joins a message's `text` blocks and drops every other block, the way `BaseMessage.text` does. A plain string reply
+was the list's repr. Every one now reads the reply through one function, `threetears.interfaces.message_text.message_text`,
+which joins a message's `text` blocks and bare strings and drops every other block, the way `BaseMessage.text` does. It
+lives in 3tears-interfaces, needing only the stdlib, so 3tears-models reads a reply through it too:
+`promote_written_tool_calls` (`threetears.models.written_tool_calls`) finds and cuts a written tool call in a content
+list's bare-string item, where its own reader dropped those items. A plain string reply
 reads as before. A reply with no text block is a failed model call: `MemoryExtractor.check_worthiness`,
 `extract_candidates` and `resolve_actions` raise `ExtractionModelFailedError` ("the worthiness model's reply held no
 text"), so the turn answers `FAILED`, never "not worth remembering", and Dream logs and skips the cluster.
 `create_context_enrichment_node` searches a message of parts by its text. `ToolExecutor`'s output joins several text
 blocks with nothing between them, as `BaseMessage.text` does, where it put a newline between them.
 
-New: `threetears.langgraph.message_text`.
+New: `threetears.interfaces.message_text.message_text`.
 
 **Consumers:** nothing to change.
 

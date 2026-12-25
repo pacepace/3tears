@@ -169,9 +169,11 @@ class TestInputSchemas:
     def test_the_schema_the_model_reads_says_each_rule(self) -> None:
         properties = UpdateTodoInput.model_json_schema()["properties"]
         for field in ("todo_id", "title"):
-            assert "Give this or" in properties[field]["description"]
+            assert properties[field]["description"].endswith(" Give at least one of todo_id and title.")
         for field in ("new_title", "is_completed", "new_list_name"):
-            assert "Give at least one of new_title, is_completed and new_list_name" in properties[field]["description"]
+            assert properties[field]["description"].endswith(
+                " Give at least one of new_title, is_completed and new_list_name."
+            )
 
 
 # -- Tool factory -------------------------------------------------------------
@@ -347,7 +349,9 @@ class TestLoadTodoTools:
     async def test_an_update_that_names_no_change_is_refused_by_its_schema(self, tools: list[BaseTool]) -> None:
         await _add(tools, "Old name")
         with pytest.raises(
-            ValidationError, match="nothing to change was given: give new_title, is_completed or new_list_name"
+            ValidationError,
+            match="none of new_title, is_completed or new_list_name was given. "
+            "Give at least one of new_title, is_completed and new_list_name.",
         ):
             await _find_tool(tools, "update_todo").ainvoke({"title": "Old name"})
 
@@ -355,7 +359,12 @@ class TestLoadTodoTools:
         self, tools: list[BaseTool], storage: InMemoryTodoStorage
     ) -> None:
         await _add(tools, "Old name")
-        result = await _find_tool(tools, "update_todo").ainvoke({"title": "Old name", "new_title": "   "})
+        # a blank title alone is no change, which the schema refuses; beside a change, the tool refuses it
+        with pytest.raises(ValidationError, match="none of new_title, is_completed or new_list_name was given"):
+            await _find_tool(tools, "update_todo").ainvoke({"title": "Old name", "new_title": "   "})
+        result = await _find_tool(tools, "update_todo").ainvoke(
+            {"title": "Old name", "new_title": "   ", "is_completed": True}
+        )
         assert result.startswith("[TOOL ERROR] update_todo: new_title is blank")
         assert _titles(storage) == ["Old name"]
 
@@ -549,7 +558,9 @@ class TestATodoIsNamedOnce:
         self, tools: list[BaseTool], storage: InMemoryTodoStorage, name: str, call: dict[str, str]
     ) -> None:
         await _add(tools, "Keep me")
-        with pytest.raises(ValidationError, match="say which todo: give todo_id or title"):
+        with pytest.raises(
+            ValidationError, match="none of todo_id or title was given. Give at least one of todo_id and title."
+        ):
             await _find_tool(tools, name).ainvoke({**call, "new_title": "x"} if name == "update_todo" else call)
         assert _titles(storage) == ["Keep me"]
 

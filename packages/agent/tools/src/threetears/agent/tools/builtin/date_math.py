@@ -20,7 +20,6 @@ from threetears.agent.tools.base_tool import (
     TearsTool,
     ToolResult,
     never_together,
-    with_argument_rules,
 )
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.builtin.time_words import Clock, ReadError, parse_date, read_zone, system_clock
@@ -283,7 +282,7 @@ class DateMathTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="weekday of a date, a date plus or minus days, weeks, months or years, and days between dates",
-            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
+            input_schema=self._INPUT_SCHEMA,
         )
 
     def mcp_name(self) -> str:

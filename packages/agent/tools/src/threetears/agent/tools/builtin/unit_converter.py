@@ -22,7 +22,6 @@ from threetears.agent.tools.base_tool import (
     ToolResult,
     at_least_one_of,
     needs,
-    with_argument_rules,
 )
 from threetears.agent.tools.langchain_adapter import to_langchain_tool
 from threetears.agent.tools.utils import tool_error, tool_no_change
@@ -323,7 +322,7 @@ class UnitConverterTool(TearsTool):
             name=self.mcp_name(),
             version=self.mcp_version(),
             description="convert numeric values between physical units",
-            input_schema=with_argument_rules(self._INPUT_SCHEMA, self.argument_rules),
+            input_schema=self._INPUT_SCHEMA,
         )
         return result
 

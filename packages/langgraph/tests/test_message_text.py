@@ -7,7 +7,7 @@ from typing import Any
 import pytest
 from langchain_core.messages import AIMessage, HumanMessage
 
-from threetears.langgraph import message_text
+from threetears.interfaces.message_text import message_text
 
 _THINKING = {"type": "thinking", "thinking": "the user named a city", "signature": "abc"}
 _REASONING = {"type": "reasoning", "reasoning": "weighing it"}

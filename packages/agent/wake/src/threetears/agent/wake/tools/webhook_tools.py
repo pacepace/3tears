@@ -23,13 +23,13 @@ import re
 import secrets
 from datetime import UTC, datetime, tzinfo
 from collections.abc import Iterable
-from typing import Any, Final
+from typing import Any, ClassVar, Final
 from uuid import UUID
 
 from jinja2.exceptions import TemplateError
 from jinja2.sandbox import SandboxedEnvironment
 from langchain_core.tools import BaseTool, tool
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, Field
 from uuid_utils import uuid7
 
 from threetears.agent.wake.collections import WebhookSubscriptionCollection
@@ -44,19 +44,11 @@ from threetears.agent.wake.tools.schedule_tools import (
     WakeRegistryClient,
     skill_label,
     no_change,
-    refuse_set_and_clear,
     tool_error,
     validate_name,
 )
-
-#: webhook_subscription_update's values and the flags that clear them
-_SUBSCRIPTION_SET_AND_CLEAR = (
-    ("rate_limit_per_minute", "clear_rate_limit_per_minute", ""),
-    ("default_skill_id", "detach_default_skill", ", to leave the attachment unchanged"),
-    ("name", "clear_name", ""),
-    ("allowed_source_pattern", "clear_allowed_source_pattern", ""),
-)
 from threetears.observe import contain, get_logger
+from threetears.tool_contract.argument_rules import ArgumentRule, HoldsArgumentRules, never_together
 
 __all__ = [
     "PAYLOAD_TEMPLATE_MAX_BYTES",
@@ -158,7 +150,7 @@ class WebhookSubscriptionCreateInput(BaseModel):
     )
 
 
-class WebhookSubscriptionUpdateInput(BaseModel):
+class WebhookSubscriptionUpdateInput(HoldsArgumentRules, BaseModel):
     """Input schema for ``webhook_subscription_update``.
 
     Because LangChain ``@tool`` cannot distinguish "field absent" from
@@ -172,11 +164,19 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     Passing the attach value AND its detach flag together is rejected.
     """
 
+    # a value and the flag that clears it say two things, and neither may win silently
+    argument_rules: ClassVar[tuple[ArgumentRule, ...]] = (
+        never_together("name", "clear_name"),
+        never_together("default_skill_id", "detach_default_skill"),
+        never_together("allowed_source_pattern", "clear_allowed_source_pattern"),
+        never_together("rate_limit_per_minute", "clear_rate_limit_per_minute"),
+    )
+
     subscription_id: str = Field(description="The [webhook:<id>] to change.")
     name: str | None = Field(default=None, description="A new name. To remove the name, use clear_name instead.")
     clear_name: bool = Field(
         default=False,
-        description="True removes the name. Do not also pass name.",
+        description="True removes the name.",
     )
     task_prompt_template: str | None = None
     default_skill_id: str | None = Field(
@@ -185,7 +185,7 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     )
     detach_default_skill: bool = Field(
         default=False,
-        description="True removes the attached skill. Do not also pass default_skill_id.",
+        description="True removes the attached skill.",
     )
     allowed_source_pattern: str | None = Field(
         default=None,
@@ -193,7 +193,7 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     )
     clear_allowed_source_pattern: bool = Field(
         default=False,
-        description="True removes allowed_source_pattern. Do not also pass allowed_source_pattern.",
+        description="True removes allowed_source_pattern.",
     )
     rate_limit_per_minute: int | None = Field(
         default=None,
@@ -201,13 +201,8 @@ class WebhookSubscriptionUpdateInput(BaseModel):
     )
     clear_rate_limit_per_minute: bool = Field(
         default=False,
-        description="True puts the fires-per-minute limit back to the default. Do not also pass rate_limit_per_minute.",
+        description="True puts the fires-per-minute limit back to the default.",
     )
-
-    @model_validator(mode="after")
-    def _set_or_clear(self) -> WebhookSubscriptionUpdateInput:
-        refuse_set_and_clear(self, _SUBSCRIPTION_SET_AND_CLEAR)
-        return self
 
 
 class WebhookSubscriptionIdInput(BaseModel):

@@ -19,11 +19,18 @@ _SCHEDULE = "11111111-1111-1111-1111-111111111111"
 
 
 @pytest.mark.parametrize(
-    "call",
-    [{}, {"schedule_id": "", "subscription_id": ""}, {"schedule_id": _SCHEDULE, "subscription_id": _SCHEDULE}],
+    ("call", "says"),
+    [
+        ({}, "none of schedule_id or subscription_id was given. Give at least one of schedule_id and subscription_id."),
+        ({"schedule_id": "", "subscription_id": "  "}, "none of schedule_id or subscription_id was given."),
+        (
+            {"schedule_id": _SCHEDULE, "subscription_id": _SCHEDULE},
+            "schedule_id and subscription_id were given together. Give schedule_id or subscription_id, never both.",
+        ),
+    ],
 )
-def test_wake_fires_refuses_neither_id_and_both(call: dict[str, str]) -> None:
-    with pytest.raises(ValidationError, match="give a schedule_id or a subscription_id, one of the two"):
+def test_wake_fires_refuses_neither_id_and_both(call: dict[str, str], says: str) -> None:
+    with pytest.raises(ValidationError, match=says):
         WakeFiresInput.model_validate(call)
 
 
@@ -65,7 +72,9 @@ _SET_AND_CLEAR: list[tuple[type[BaseModel], dict[str, Any], str, Any, str]] = [
 def test_a_value_and_the_flag_that_clears_it_are_refused_together(
     model: type[BaseModel], base: dict[str, Any], value: str, given: Any, flag: str
 ) -> None:
-    with pytest.raises(ValidationError, match=f"{value} and {flag}=true cannot be combined; pass exactly one"):
+    with pytest.raises(
+        ValidationError, match=f"{value} and {flag} were given together. Give {value} or {flag}, never both."
+    ):
         model.model_validate({**base, value: given, flag: True})
 
 
@@ -75,6 +84,8 @@ def test_a_value_or_its_flag_alone_is_taken(
 ) -> None:
     assert getattr(model.model_validate({**base, value: given}), value) == given
     assert getattr(model.model_validate({**base, flag: True}), flag) is True
+    # the flag sent at its default, false, says what leaving it out says
+    assert getattr(model.model_validate({**base, value: given, flag: False}), value) == given
 
 
 @pytest.mark.parametrize(("model", "base", "value", "given", "flag"), _SET_AND_CLEAR)
@@ -83,11 +94,15 @@ def test_the_schema_the_model_reads_says_each_rule(
 ) -> None:
     _ = base, given
     properties = model.model_json_schema()["properties"]
+    rule = f" Give {value} or {flag}, never both."
     assert f"use {flag} instead" in properties[value]["description"]
-    assert f"Do not also pass {value}" in properties[flag]["description"]
+    assert properties[value]["description"].endswith(rule)
+    assert properties[flag]["description"].endswith(rule)
 
 
 def test_the_schema_the_model_reads_says_wake_fires_takes_one_id() -> None:
     properties = WakeFiresInput.model_json_schema()["properties"]
-    assert "Give this or subscription_id, not both" in properties["schedule_id"]["description"]
-    assert "Give this or schedule_id, not both" in properties["subscription_id"]["description"]
+    for field in ("schedule_id", "subscription_id"):
+        assert properties[field]["description"].endswith(
+            " Give at least one of schedule_id and subscription_id. Give schedule_id or subscription_id, never both."
+        )

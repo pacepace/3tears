@@ -233,7 +233,10 @@ class TestValidateToolList:
         assert "tool_restrictions entries must all be non-empty strings" in _refusal(out)
 
 
-_NO_PAYLOAD = "at least one of body, tool, tool_additions, or tool_restrictions must be non-empty"
+_NO_PAYLOAD = (
+    "none of body, tool, tool_additions or tool_restrictions was given. "
+    "Give at least one of body, tool, tool_additions and tool_restrictions."
+)
 
 
 class TestAtLeastOnePayload:
@@ -266,10 +269,15 @@ class TestAtLeastOnePayload:
         with pytest.raises(ValidationError, match=_NO_PAYLOAD):
             await _create(body=_OMIT, tool="")
 
-    @pytest.mark.parametrize("field", ["body", "tool_additions", "tool_restrictions"])
+    @pytest.mark.parametrize("field", ["body", "tool", "tool_additions", "tool_restrictions"])
     def test_the_schema_the_model_reads_says_the_rule(self, field: str) -> None:
         description = ToolSkillCreateInput.model_json_schema()["properties"][field]["description"]
-        assert "Give at least one of body, tool_additions and tool_restrictions" in description
+        assert "Give at least one of body, tool, tool_additions and tool_restrictions." in description
+
+    @pytest.mark.parametrize("field", ["body", "tool_additions", "tool_restrictions"])
+    def test_without_tool_skills_the_rule_names_no_tool(self, field: str) -> None:
+        description = SkillCreateInput.model_json_schema()["properties"][field]["description"]
+        assert description.endswith(" Give at least one of body, tool_additions and tool_restrictions.")
 
 
 class _RecordingSkills(FakeSkillsCollection):
@@ -384,8 +392,13 @@ class TestToolSkillUpdateInputSchema:
     """``ToolSkillUpdateInput`` refuses what no stored skill can make right; the merged skill is the tool's to judge."""
 
     def test_a_new_body_and_a_new_tool_at_once_are_refused(self) -> None:
-        with pytest.raises(ValidationError, match="a skill has a body or a tool, not both"):
+        with pytest.raises(ValidationError, match="body and tool were given together. Give body or tool, never both."):
             ToolSkillUpdateInput(skill_id="s", body="steps", tool="loki.query")
+
+    @pytest.mark.parametrize("field", ["body", "tool"])
+    def test_the_schema_the_model_reads_says_a_body_and_a_tool_never_go_together(self, field: str) -> None:
+        description = ToolSkillUpdateInput.model_json_schema()["properties"][field]["description"]
+        assert description.endswith(" Give body or tool, never both.")
 
     def test_arguments_for_a_tool_removed_are_refused(self) -> None:
         with pytest.raises(ValidationError, match="arguments need a tool"):

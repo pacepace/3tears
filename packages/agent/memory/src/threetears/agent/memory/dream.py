@@ -46,7 +46,7 @@ from langchain_core.embeddings import Embeddings
 from langchain_core.messages import HumanMessage, SystemMessage
 from threetears.observe.text_block import under
 from threetears.langgraph.fence import mint_nonce, untrusted_fence, with_fence_rules
-from threetears.langgraph.message_text import message_text
+from threetears.interfaces.message_text import message_text
 
 from threetears.agent.memory.origin import UNATTENDED_TAG, origin_of
 from threetears.agent.memory.revisions import host_labels, supersede

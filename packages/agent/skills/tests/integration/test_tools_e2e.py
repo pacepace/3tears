@@ -775,7 +775,7 @@ class TestToolCallSkillPersistence:
             {"name": "errors", "summary": "s", "tool": "loki.query", "arguments": {"q": "error"}}
         )
         assert made.startswith("[skill:"), made
-        with pytest.raises(ValidationError, match="not both"):
+        with pytest.raises(ValidationError, match="never both"):
             await create_tool.ainvoke({"name": "both", "summary": "s", "body": "x", "tool": "loki.query"})
 
         body_skill = await create_tool.ainvoke({"name": "steps", "summary": "s", "body": "do it"})
