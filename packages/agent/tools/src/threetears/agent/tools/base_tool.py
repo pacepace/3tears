@@ -9,7 +9,9 @@ from __future__ import annotations
 
 from threetears.tool_contract.argument_rules import (
     ArgumentRule,
+    HoldsArgumentRules,
     at_least_one_of,
+    given_arguments,
     needs,
     never_together,
     with_argument_rules,
@@ -34,10 +36,12 @@ __all__ = [
     "TOOL_NOT_READY",
     "TOOL_RESULT_ERROR_CODES",
     "ArgumentRule",
+    "HoldsArgumentRules",
     "MCPToolDefinition",
     "TearsTool",
     "ToolResult",
     "at_least_one_of",
+    "given_arguments",
     "needs",
     "never_together",
     "with_argument_rules",
