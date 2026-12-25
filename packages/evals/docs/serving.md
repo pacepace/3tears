@@ -96,8 +96,8 @@ Run a comparison again under its name, into the same store, and it continues: th
 only what is missing runs. So when a reading is undecided, add cases to the end of the file and run it again, as often as
 you like, with nothing declared first. Each comparison of the arms on a pass rate, or on a score within its declared
 range, keeps its error rate however often you look: the order the cases are read in is fixed before any answer, and the
-bet that reads them needs no count declared ahead. The price is somewhat wider intervals than a test planned for one
-look. Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
+bet that reads them needs no count declared ahead. More cases find a gain of ten points or so, seldom one of two or three
+([what a few cases can do](reading-reports.md#a-small-comparison-on-the-quick-path)). Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
 again is not covered.
 
 **After an edit, give the arm or the eval a new name** (`v2` becomes `v3`), and every case runs again. Two kinds of change
@@ -254,21 +254,24 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
-| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong: 10 or more for each candidate compared, so 20 with two |
+| `strong-evidence-worse` | a question about a score, not decided, where the advice is to keep the control and the evidence that the arm is worse is strong: 10 or more for each candidate compared, so 20 with two |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
 The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
-not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
-known to be safe. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
+not ship, and a guardrail not shown held is not known to be safe. A pass or fail question needs no
+`strong-evidence-worse`, since the test that reads it finds a drop as readily as a gain. A score's leans toward the gain
+([why](reading-reports.md#a-small-comparison-on-the-quick-path)), so strong evidence of a drop fails the build before the
+drop is shown. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
 also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 worse than v1, within the
 margin`. A smaller drop, shown inside the margin and not shown worse, passes too, whatever `--fail-on` names. Either way
 the gate says so where that margin was set after the results or the version breaks a floor.
 
-**How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
-once):
+**How often a build of two identical versions fails.** On a pass or fail question, at most 2.5% of the time over all the
+candidates, however often it is read. On a score, whose worst case is a value at one end of its range or the other (8 to 100
+cases, each run once):
 
 | Read | 1 candidate | 2 candidates | 3 candidates |
 |---|---|---|---|
@@ -276,8 +279,8 @@ once):
 | again after every 4 cases | up to 5.5% | up to 5.1% | up to 4.4% |
 | again after every case | up to 6.7% | up to 6.5% | up to 5.6% |
 
-It can never do so more than one time in ten over all the candidates together, however often it is read. To fail on the proof alone,
-leave `strong-evidence-worse` out of `--fail-on`.
+However often it is read, that stays under one time in ten. To fail on the proof alone, leave `strong-evidence-worse` out of
+`--fail-on`.
 
 A verdict left undecided that `--fail-on` does not name exits `0`, and the gate prints it as undecided, never as
 passed. To require every arm be shown improved or equivalent,

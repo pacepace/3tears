@@ -1058,8 +1058,8 @@ sat in B, `(5 - score) / 4` when it sat in A. 0.5 is no preference. A case's sha
 shares, so a lean to one slot cancels. "Can't tell" is counted and left out of the share.
 
 **The verdict.** Each case's candidate share is read against the control's, one minus it, paired on the range 0 to 1,
-by the bounded test and interval every rate contrast reads, at α 0.05 and an interval level of 0.95. Its family is
-this one reading. It reads `improved`, `regressed` or `not_separated`, and on fewer than 5 cases it is marked too few.
+by the bounded test and interval a floor reads, at α 0.05 and an interval level of 0.95. Its family is this one
+reading. It reads `improved`, `regressed` or `not_separated`, and on fewer than 5 cases it is marked too few.
 
 **The reliability readings**, reported beside the verdict:
 
@@ -1138,7 +1138,7 @@ in the recorded no-editor run) + 7 pairs × $0.016 = $5.39. The recorded live no
 rule stopped at case 7 for $4.31, against about $13.53 for all 25.
 
 **A rule declared late.** A rule declared after the arms' first result, or with no time, is not refused and its
-verdict is not demoted. The record and the page say when it was declared, the same standing a late criterion has.
+verdict stands. The record and the page say when it was declared.
 
 **What is recorded.** The pass's report carries the rule, the cases it stopped at, the first case that separated,
 and the preference after each case (its p and interval), for a running chart. The page says what happened in one

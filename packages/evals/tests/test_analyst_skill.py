@@ -14,9 +14,9 @@ Contracts held here (``threetears.evals.analysis.analyst.skill``):
   instruction, which ``README.md`` beside the skill holds, and no system text holds that README;
 - **refusals**: a skill missing a module, a note the index does not name or names without a file, a withheld note
   that does not exist, and a single name passed where a collection is expected are each refused by name;
-- **how sure, said once** (owner, 2026-12-22): both roles read a comparison's luck in the page's three bands, as a
-  figure that is per comparison, uncorrected and never the engine's verdict, and sort a finding from a lead by one
-  rule; the analyst reads both sides, never omits a clear loss as "exploratory", and explains a cost by what carries
+- **how sure, said once** (owner, 2026-12-22 and 2026-12-24): both roles read a comparison's luck in the page's three
+  bands, as the figure the campaign's own call is made by where it is decided on that comparison and as a lead's
+  everywhere else, and tell which leads earn a place on the page by one rule; the analyst reads both sides, never omits a clear loss as "exploratory", and explains a cost by what carries
   it before naming a host; page one's parts are capped at the document's own caps, its entries can be looked up, and a
   caveat's clause names a consequence; the editor raises an overclaim, an underclaim and a one-sided page one alike
   and never asks for a hedge; every exemplar shows a page one whose headline fits.
@@ -37,7 +37,8 @@ import pytest
 
 from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from threetears.evals.analysis.analyst.skill import AnalystSkill, load_skill
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, luck_band
+from threetears.evals.analysis.report.luck_words import LEAD, LUCK_TAGS, luck_band
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.report_doc import (
     ALSO_TESTED_CHARS,
     CLAIM_HEADING_CHARS,
@@ -276,18 +277,22 @@ def test_the_analyst_and_the_editor_carry_that_a_cost_is_the_provider_routings()
 # How sure a finding is, said once, and a short page one (owner, 2026-12-22)
 
 
-def test_both_roles_read_a_luck_in_the_pages_three_bands_and_never_as_the_engines_verdict() -> None:
-    """The analyst's statistics and the editor's own text state the bands with the tags the page prints, that the
-    figure is per comparison and uncorrected, that a gate keeps the strict test, and what to do where the two seem to
-    disagree; the analyst's table gives each band the tag code gives a luck inside it."""
+def test_both_roles_read_a_luck_in_the_pages_three_bands_and_call_every_other_difference_a_lead() -> None:
+    """The analyst's statistics and the editor's own text state the bands with the tags the page prints; that on what the
+    campaign is decided on the figure is the one its call is made by, shown at 5% or less; that every other difference is
+    a lead, by the tag code prints; and that a gate keeps its own stricter test (the owner's ruling of 2026-12-24). The
+    analyst's table gives each band the tag code gives a luck inside it."""
     skill = load_skill()
     for name in ("statistics.md", "editor.md"):
         text = skill.files[name]
         for tag in LUCK_TAGS.values():
             assert tag in text, f"{name} does not name the tag {tag!r}"
-        assert "per comparison and uncorrected" in text, name
-        assert "not the engine's verdict" in text, name
-        # One rule sorts a finding from a lead, in the same words for both roles.
+        assert f"at {SIGNIFICANCE_ALPHA:.0%} or less the gap is shown" in text, name
+        assert "the campaign's own call is made by" in text and "every time it was read" in text, name
+        assert f'"{LEAD}"' in text or f"({LEAD})" in text, f"{name} does not give the tag a lead prints"
+        assert "never shown or clear" in text, name
+        assert "own stricter test, whatever the luck" in text, name
+        # One rule says which leads earn a place on the page, in the same words for both roles.
         assert "stays under 10%" in text and 'as a luck that prints "under 0.1%" does with up to a hundred' in text, (
             name
         )
@@ -301,7 +306,7 @@ def test_both_roles_read_a_luck_in_the_pages_three_bands_and_never_as_the_engine
     assert 'without one, write "no clear difference"' in statistics
     assert '| "No clear difference", naming no direction. |' in statistics
     assert "this run can't show one, not that there is none" in statistics, "never read as the same"
-    assert "Otherwise it is a **lead**: kept off page one" in statistics
+    assert "**Everything else is a lead,**" in statistics
     assert "never dropped and never written as a fact" in statistics
 
 
@@ -414,19 +419,20 @@ def test_every_headline_the_story_forms_show_fits_page_one() -> None:
 
 
 def test_the_round_b_note_reasons_to_the_shape_of_page_one_the_owner_approved() -> None:
-    """The note for a control, one real candidate and an arm nobody would pick carries the approved page one's shape:
-    the headline the owner approved for this report on 2026-12-23 (what happened to quality beside the cost, where
-    the earlier one gave the cost alone), its multiple as the key prints it, the cost's cause and not its symptom, a
-    point on each side that can be looked up, and the traps of reading only the intervals and of a table of the one
-    score it won."""
+    """The note for a control, one real candidate and an arm nobody would pick carries the approved page one's shape: a
+    headline that says what happened to quality beside the cost (the owner, 2026-12-23), its multiple as the key prints
+    it, the cost's cause and not its symptom, a point on each side that can be looked up, and the traps of reading only
+    the intervals and of a table of the one score it won. Read over every comparison the campaign is decided on, its pass
+    rates show no clear difference and the rest are leads (the owner, 2026-12-24), so its headline says no clear gain where
+    it once said mixed."""
     note = load_skill().files["exemplars/kairo-round-b.md"]
-    assert '- Headline: "Keep 1017: 1214\'s quality is mixed and it costs 2.6 to 3.9 times as much."' in note
+    assert '- Headline: "Keep 1017: 1214 shows no clear gain in quality and costs 2.6 to 3.9 times as much."' in note
     assert "*Why it costs more:* paid searches and fact-checks:" in note and "is its symptom" in note
     for entry in ("*Why it costs more:*", "*In its favour:*", "*Against it:*", "- Also tested:"):
         assert entry in note, entry
     assert "Reading only the pass rates' intervals" in note
     assert 'left in `omitted` as "exploratory"' in note
-    assert "(clear)" in note and "likely worse" in note
+    assert "(a lead)" in note and "(clear)" not in note, "off the pass rate, no difference is called clear"
 
 
 # The digest

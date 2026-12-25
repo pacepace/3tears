@@ -8,7 +8,7 @@ Each claim carries one block. Choose the one that answers the claim's question m
 
 | Kind | The question it answers | Needs from the data | Misleads when |
 |---|---|---|---|
-| `forest` | How much did each option change against the control, and does the interval clear the margin? | A change and interval per option, one unit, one level; the margin if one was declared | Confirmatory readings and corrected contrasts share one chart; the margin band is read as the verdict and the size is left out |
+| `forest` | How much did each option change against the control, and does the interval clear the margin? | A change and interval per option, one unit, one level; the margin if one was declared | Intervals at different levels share one chart; the margin band is read as the verdict and the size is left out |
 | `bars` | How big is each option on one magnitude (cost, error rate, tasks passed)? | One value per row in one unit; a declared budget for a reference line | The axis doesn't start at zero; a rate near its ceiling is drawn as a pass rate instead of a failure rate from zero |
 | `diverging_bars` | Where, across strata or levers, is a difference positive or negative, and how large? | A signed difference per row; intervals if any row is read as excluding zero | Uncorrected stratum deltas are read as confirmed; rows that could be chance are drawn as strongly as clear ones |
 | `dot_interval` | Where does each option's rate sit against a floor, with its uncertainty? | A rate and interval per row; the floor's criterion | The gap is a few points and bars from zero would hide it (use this, not bars), or it shows no interval and the reader assumes certainty |
@@ -43,11 +43,11 @@ An interval marked **computed** was computed here from a rate's count, not state
 
 ## Mechanics that keep a chart honest
 
-- **One unit and one interval system per chart, with the level printed.** A 95% reading and a family-corrected contrast belong in separate charts.
+- **One unit and one interval system per chart, with the level printed.** A 95% reading and a corrected contrast belong in separate charts.
 - **Log axes when a measure spans more than about ten times,** and the caption says so.
 - **A reference line sits only at a declared threshold,** read where the chart reads. A line at a convenient value looks like a rule nobody set.
 - **Small multiples only where the kind draws panels,** sharing axes so the eye compares like with like.
-- **Bold only the rows that are findings** (`statistics.md`).
+- **Bold only the rows that are findings,** never a lead's (`statistics.md`).
 
 ## Fitting the block to the claim
 

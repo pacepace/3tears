@@ -550,12 +550,12 @@ never stored. One that declares a design but asks no question asks nothing, so i
 
 #### Aspect
 One place a campaign's question is measured (`Aspect`): a template, the runs gathered on it, its **margin** (how
-far, in points of the pass rate, a candidate may fall below the control there before it is shown worse) and its
+far, in points of the pass rate, a candidate may fall below the control there and still be accepted) and its
 **design** (the axes it varies, what it held fixed, the merit axes its readings are tested on, its bars). Each
 aspect is read on its own, against the same control, and keeps its own pre-registration time (`asked_at`), which
 also dates its bars and a margin or floor declared with it. A criterion set after the aspect's first stored result
-reads as one set before it, and every page names it once with its time (`reading_scope.late_criteria`); when the
-runs ran never counts. A campaign adopting another's aspect (`aspects_from`) keeps those times, so it reads as the
+reads as one set before it, primary readings aside, and every page names it once with its time
+(`reading_scope.late_criteria`); when the runs ran never counts. A campaign adopting another's aspect (`aspects_from`) keeps those times, so it reads as the
 campaign declared before the runs did; whatever it adds is dated when it is added. (Known gap: an aspect adopted from
 a campaign that asked no question keeps that time when the adopting campaign first asks it one, so being put to the
 question after its readings is not named.) A campaign stored before aspects
@@ -569,7 +569,7 @@ broken floor is the first line of the page. It never removes an option, blocks o
 the writer recommends, and a person decides. Read `broken` on an asked aspect, it caps the candidate's standing in
 code's dominance read (`options_dominance`): a candidate shown better there is read not shown no worse, and the
 reason names the floor. An `unclear` floor caps nothing. Held on every floor of every asked aspect, each declaring one, a candidate is shown no worse,
-which licenses the writer to recommend it as a separated gain does: a floor is how a campaign asks "no worse?".
+which licenses the writer to recommend it as a shown gain does: a floor is how a campaign asks "no worse?".
 
 #### Campaign kind
 What a campaign can decide, read off its arms and never declared (`campaign_kind`):
@@ -616,15 +616,15 @@ identity version it is **stale**: the bundle says it cannot be resolved (`contro
 address it again from a run. A candidate arm nobody named is read off the runs: each other variant among them is
 one. *Example:* the v1 arm.
 
-#### Delta, interval and adjusted p
+#### Delta, luck and interval
 What a comparison reports for each arm against the control, per reading. The **delta** (the report's **Change**
 column) is the arm's mean minus the control's, over the cases the test read: in points for a rate, in the reading's
-own unit otherwise. Its **interval** is where the true difference plausibly lies, widened so that every interval
-tested together holds at once, 95% of the time. The **adjusted p** (Holm's, in the folded Statistics table) is the
-p-value corrected for every comparison in its family. A separation needs that p below 0.05 and an interval that
-excludes zero. A design that declares its **primary readings** (`AspectDesign.primary_readings`) makes its family those
-readings alone; every other reading is read in an exploratory family, corrected on its own, shown in a table of its own
-and never part of the decision. See [reading a comparison](reading-reports.md#reading-a-comparison).
+own unit otherwise. Its **luck** is how often two versions that behave alike would differ this much on any comparison the
+campaign is decided on. At 5% or less the gap is **shown**. Its **interval** is how big the difference could be, and leaves
+out zero exactly where the gap is shown. A campaign is decided on each aspect's pass rate, or on the **primary readings** its
+design names (`AspectDesign.primary_readings`); every other reading is a **lead**, with its own figures and no verdict. See
+[what "shown" promises](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises).
+*Example:* v2 passes 24 points fewer at a luck of 2%: shown worse.
 
 #### Advice
 What to do on a comparison, said above its verdict on the first grader's reading: `switch` to the candidate once the
@@ -633,16 +633,17 @@ while it is still ahead, and whenever the verdict has decided it better; `keep` 
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
 margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads
-it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and fails too on advice to
-keep the control that rests on strong evidence the candidate is worse. See
+it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and on a question about a score fails too on advice to
+keep the control that rests on strong evidence the candidate is worse. With several candidates every bar is multiplied by
+their number. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
-What a comparison's evidence supports, per arm and reading: **separated** (printed `v2 better than v1` or `v2 worse
-than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval` runs, `v2 ahead
-of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse than v1`, or
-with no luck figure as undecided, which never means "no difference"), **equivalent** (shown inside a margin the measure declares, and the only verdict that says "good
-enough"), or **untested** (no test could decide). A report names, under Not tested, each measure that declares no
+What a comparison's evidence supports, per arm and reading: **shown** better or worse (printed `v2 better than v1` or `v2
+worse than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval` runs, `v2 ahead
+of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse than v1, not
+shown`; none of them means "no difference"), **no worse than the margin** (typed `equivalent`: shown inside a declared
+margin, and the only verdict that says "good enough"), or **untested** (no test could decide). A report names, under Not tested, each measure that declares no
 margin and so can never read equivalent. A guardrail is decided apart, as `held`, `breached` or `undecided`, and a bar as `cleared`, `missed` or
 `undecided`. Each is also a typed value a program reads (`Result.verdicts()`), which the printed words are
 rendered from. See [reading a comparison](reading-reports.md#reading-a-comparison).
