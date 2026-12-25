@@ -8,205 +8,170 @@ packages (bumped in lock-step).
 
 ### evals: better or worse means more than luck, over the whole campaign
 
-**Changed.** Owner rulings, 2026-12-24.
+**Changed.** Owner rulings, 2026-12-24 and 2026-12-25. What a host does first:
 
-- One rule calls a campaign's versions better or worse, on every page: of campaigns whose versions behave alike, at most 1 in
-  20 calls anything at all, over every aspect, every candidate and every look. A comparison's figure is how often luck
-  alone would give a gap that big somewhere among the comparisons the campaign is decided on, and it is called at 5% or
-  less. The interval beside a call is that test turned around, so it leaves out zero exactly where the call is made.
+- **Expect verdicts to move on stored evidence, with no new run.** The default gate reads the verdict, so a build may
+  exit 4 on a drop it used to miss.
+- **Declare `primary_readings` and `planned_looks` before the first run:** each reading a gate must fail on, and how
+  often you will read the results.
+- **Generate stored analyses and freeze reports again.** An older one is refused by name (evidence bundle shape 67,
+  campaign bundle shape 5, report input schema `report-input/2`). A build before this one refuses the new shapes in
+  turn, so after a rollback it cannot read what this one stored.
+- **Change the text you match or pin.** Pages, prints, `Verdict.words` and the `verdict` of a row of
+  `Result.contrasts()` say "shown better" and "likely better, not shown", and the range of a change is headed "Likely
+  range". Match the typed outcome, never the words: gate tokens, verdict names and exit codes are as they were.
+
+`packages/evals/MIGRATIONS.toml` names each field that moved and what to do about it.
+
+**What calls a gap**
+
+- One rule, on every page: of campaigns whose versions behave alike, at most 1 in 20 calls anything at all, over every
+  aspect, candidate and look. A comparison's luck is how often luck alone would give a gap that big somewhere among the
+  comparisons the campaign is decided on, and the gap is called at 5% or less. The word, the range drawn (which leaves
+  out zero exactly where the gap is called) and what a gate reads all follow that one figure. Each page states the
+  promise once, with how rare a kind of case so few cases may have missed.
+- What decides is what the campaign named. Primary readings declared before the first result decide alone; declared
+  after, every reading they could have been picked from is counted. With none declared, or no question asked, each
+  aspect's pass rate decides, and cost, speed or reliability where a question asks about it. Every other reading is a
+  lead: it keeps its own figure and range, is called neither better nor worse, and trips no gate. With no control, the
+  pairs of pass rates decide, and `contrasts_list` lists them as `corrected`.
+- Every look is paid for. Under a plan each look may spend an equal part of the 5%, and a look past the plan calls
+  nothing. With no plan the first may spend half, the second a sixth, the third a twelfth. A new launch, a re-judge, a
+  re-measure and taking a run out are looks, and so is archiving or deleting one that held results. A launch that
+  stopped and was taken up again is one look, where it was two.
+- The comparisons counted are fixed from the start. Every aspect and version the campaign has named or launched counts
+  from the first read, with or without results, and still counts once its run is archived or taken out. So declare only
+  what you mean to run. Under a plan, one nobody named before the first comparison could be read is called nothing, is
+  within no margin and holds no floor or guardrail, though one it breaks still warns. Name it before the first result,
+  or put its runs and the control's in a campaign of their own; nothing has to run again.
+- Two things raise the 1 in 20, and the page then states the rate and why. With no plan, versions or aspects that join
+  after the first results: 5.8% once five have come one at a time, 7.1% once nine have. Under a plan too, an aspect run
+  later that is read on more costs, times or failure rates than were counted for it: 6% where two were counted on each
+  of two aspects and the second brings three. Name what you mean to compare before the first result, and launch the
+  aspects together.
 - A yes/no reading over the same cases is read by the paired sign-flip, which counts luck exactly. A cost, a time and a
-  score keep the t test, and two arms with no case in common keep the bounded one. At twenty cases run six times, a
-  24-point drop among nine comparisons is found in about 7 campaigns of 10 with one look planned; the test it
-  replaces, corrected over the same nine, found it in fewer than 1 of 100.
-- What decides is what the campaign named. Declared before the first result, its primary readings decide alone. Declared
-  after, every reading they could have been picked from is counted. With none declared, each aspect's pass rate decides,
-  and cost, speed or reliability where the question asks about it. Every other reading is a lead: it keeps its own
-  figure and interval, is called neither better nor worse, and trips no gate.
-- Every look is paid for. Under a plan of looks each may spend an equal part of the 5%, and a look past the plan calls
-  nothing. With no plan the first look may spend half, the second a sixth, the third a twelfth. A launch that stopped for
-  any reason and was taken up again is one look, where it was two. A new launch, a re-judge, a re-measure and taking an
-  unfinished run out are looks.
-- The comparisons counted are fixed from the start. Every aspect and version the campaign has named or ever launched
-  counts from the first read, with or without results, and still counts once its run is archived or taken out. An archived
-  run is a look too, as one taken out is, so archiving never frees a comparison to be called. Declare only what you mean
-  to run. Under a plan of looks, an aspect or a version nobody named before the campaign's
-  first comparison could be read is called nothing and moves no other call: its numbers show, with why. Name it before
-  the first result, or put its runs and the control's in a campaign of their own; nothing has to run again. It is shown
-  no worse than nothing either: it is within no margin, and holds no floor and no guardrail. One it breaks still warns.
-- The exceptions to the 1 in 20 are stated on the page. With no plan of looks, a version or an aspect added after the
-  first results joins, and what was read before it came was read among fewer. The page then states the most it can be and
-  says why: 5.8% once five have come one at a time, 7.1% once nine have. Name what you mean to compare before the first
-  result, or plan the looks, and it stays at 5%. An aspect that runs later and is read on more costs, times or failure rates than were counted for it
-  raises the rate too, under a plan as well: 6% where two were counted on each of two aspects and the second brings three.
-  Launch the aspects together and it stays at 5%.
-- A comparison is called once every run that feeds it has finished. Until then it shows its numbers and nothing is
-  claimed of it, "no worse than the margin" and a held floor or guardrail among them. A broken floor or guardrail still
-  warns. A run that stopped holds its comparisons until it is taken up again, another run of its version runs what it
-  left, or it is archived or taken out.
-- Worse is read against zero, whatever margin was declared. Staying within the margin is read beside it by the margin's
-  own test, so a version can be shown worse and shown within the margin, and both are said. A drop shown worse and
-  neither inside nor past its margin still gets a row in To settle, with the cases that would place it. Floors, guardrails,
-  equivalence and margins are read as they were.
-- A comparison whose sides ran too different numbers of repeats on a case, or whose lost trials could close its gap, is
-  called nothing and still counts against the others.
-- An aspect of several assembled alone calls nothing and says why: its campaign's comparisons are called together.
-- A drop that is shown, and is also shown to be inside the margin the campaign accepts, no longer fails a build: its typed
-  verdict is `equivalent`, the margin's, and its words say both, `v2 shown worse than v1, within the margin`. A drop not shown to
-  be inside the margin still fails.
-- A plan of looks that is spent never passes a gate. The gate reads undecided, says the plan is spent and says to ask the
-  question again of a new campaign. The report writer's promotion read then neither promotes nor keeps.
-- `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates that are all the
-  same as the control it fails at most one build in ten together, where it was one in ten for each.
-- A control run twice to check the setup is read against itself by the rule that calls versions, on the readings that decide,
-  so where one reading decides one aspect it no longer stays quiet on a gap that would be called; over several readings or
-  aspects it can. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm set up again.
-- One figure is behind every word a page says of a gap. On a comparison the campaign is decided on, the luck printed, its
-  word, the range drawn, the call and what a gate reads are all the call's own.
-- **One word for a gap that is called** (owner ruling, 2026-12-25): "shown better" or "shown worse", at a luck of 5% or less,
-  on every page, chart, table, print and exit line. "Clearly", and "likely" at 1% to 5%, are gone: a page once said "likely worse"
-  of a row it called worse. Over 5% to 10% a gap reads "likely worse, not shown", and over 10% "no clear difference". The word
-  follows the call and never the printed figure, so a row that rounds to 5% and was not called is not shown. The luck
-  stays beside the word, and only a gap that is shown is coloured. A finding's tag reads "(shown)", "(likely, not shown)",
-  "(could be chance)" or "(a lead)". A lead keeps its number and "a lead", whatever its luck. A page says when a gap is
-  shown in one sentence, where it had two. The two columns headed "Called" say it alike: the fold "Calls and statistics",
-  and a written report's "What is called better or worse", say "Shown better", where they said "Better". Gate tokens,
-  verdict names and stored fields are unchanged, and a report stored before is read by the same words.
-- **A quick comparison still open is said one way.** The first line said "v3 ahead of v1, proof pending" over a table that
-  said "no clear difference" of the same gap. The print, the page's first line, both tables and the head of the fold now say
-  "v3 ahead of v1, but that could be chance", or over 5% to 10% "v3 likely better than v1, not shown", with "; proof
-  pending" where a question is asked. Two versions that read alike have "no clear difference". A line that leads on no
-  reading names the closest to shown. `Verdict.words` and the `verdict` of a row of `Result.contrasts()` say the same;
-  outcomes, gate tokens and exit codes stand.
+  score keep the t test, and two arms with no case in common the bounded one. At twenty cases run six times, a 24-point
+  drop among nine comparisons is found in about 7 campaigns of 10 with one look planned, where it was fewer than 1 in
+  100.
+- A control run twice to check the setup is read against itself by the same rule, on the readings that decide. It raises
+  an alarm by luck at most 1 time in 20 for each arm set up again, each time it is read.
+
+**What holds a call back**
+
+The row shows its numbers, says why nothing is claimed ("not judged: added after the first results", "not judged yet: a
+run has not finished"), and still counts against the others:
+
+- a run that feeds it has not finished. Until then nothing is within a margin and no floor or guardrail is held
+  (`FloorDecision.case` reads `unfinished`), though a broken one still warns. A run that stopped is taken up again, replaced by another run of its version, archived or
+  taken out. Another version whose runs are done is judged all the same;
+- lost trials could close the gap, or one version lost clearly more of them, on campaign and quick rows alike. An answer
+  the grader could not read counts as lost, so have a grader return a fail for one and never raise. A few lost trials
+  can still get past both checks (`packages/evals/docs/open-problems.md`), so a call that favours the version that lost
+  more says what they could hide;
+- the two sides ran too different numbers of repeats on a case, or every case changed by the same amount and no test
+  here can read that;
+- its aspect is one of several and was assembled alone.
+
+**Margins and gates**
+
+- Worse is read against zero, whatever margin was declared, and the margin beside it by its own test. So a version can
+  be shown worse and shown within the margin, on a campaign or a quick comparison, and the words say both: `v2 shown
+  worse than v1, within the margin`. Its typed verdict is then `equivalent` and it fails no build, so a smaller drop
+  never gates harder than a larger one. A drop not shown to be inside the margin still fails, and has a row in To
+  settle.
+- A gate that passes a drop inside its margin says where the margin was set after the results, and names a floor the
+  drop breaks. Past the last look planned, nothing is stored as `equivalent`.
+- Being within a margin pays for its looks too. With no plan, a version that truly loses exactly the margin was shown
+  inside it in 1.5% of campaigns read once and 10.5% read eight times; now in 0.6%. So it takes more cases: for a
+  version exactly as good to be shown inside in 8 campaigns of 10,
+
+  | | one look planned | no plan: first look | second | fifth |
+  |---|---|---|---|---|
+  | a pass rate (both 90%, margin 25 points) | 44 cases | 50 | 62 | 80 |
+  | a 0 to 1 score (both mean 0.9, margin 0.25) | 48 cases | 54 | 66 | 86 |
+
+  A declared floor is read as it was, at 95% at every look with no plan, so one on the same points may hold where the
+  row is still unclear. What a launch could detect allows for the margin's stricter test too.
+- A plan of looks that is spent never passes a gate: it reads undecided and says to ask the question again in a new
+  campaign. The report writer's promotion read then neither promotes nor keeps. Where not every look could be counted,
+  the gate says how many there were at least.
+- `strong-evidence-worse` asks for evidence of 10 for each candidate compared, so over several candidates it fails at
+  most one build in ten together, where it was one in ten for each. On a quick question it is raised only for a score,
+  or an arm with too different numbers of trials: the verdict itself catches such a drop on a yes/no one.
+
+**A quick comparison**
+
+- Its yes/no question is decided by a new bet, on which way each case falls. It leans no way, and calls a version at
+  evidence of 20 for each candidate, where a question that leaned to "better" needed 22 to say better and 200 to say
+  worse. Read after every case, it calls versions that behave alike apart in 1.7% to 3.7% of comparisons. On 20 cases
+  run six times it finds a 24-point drop from 60% in 73%, where the bet before it found almost none on a question
+  leaning to "better". A small difference on cases run once may never be called: a 5-point drop from 60% is called in
+  22% of comparisons by 1,000 cases and in 35% by 6,000, a 3-point one in 7% by 6,000. A score, a margin's test, and an
+  arm whose cases ran too different numbers of trials keep the bet they had.
+- With no question asked, every reading is decided, a cost too, all corrected together. With one, the question's own is,
+  and a pass rate that parts from it on any trial is a lead.
+- Each row has one luck and one range. Its luck is a ceiling over every read: 1 over the strongest evidence it has
+  reached for the side its change points to, times the comparisons tested together. A ceiling of 95% or more prints no
+  figure. A question about a score keeps the luck of one read, and its page says so. The range is at 95%, where a
+  question's was at 90%, and holds every gap no read so far has ruled out, so it is wider; it is drawn where every case
+  moved alike too.
+- Where the earlier cases and the later ones disagree, it calls nothing, draws no range and keeps the control. Run it
+  again as a new comparison: more cases cannot settle it. With one true gap throughout, at most 1.5% of comparisons came
+  to this.
+- A switch advised before the gap is called says so: "Advice: switch to v2, though the gap could still be luck." The
+  advice takes evidence of 3, a call 20.
+- A question with a margin is advised by its margin, unless the version is called better. A drop shown worse and not
+  shown inside it keeps the control, as its build fails; and so does one that waits for lost trials that could take it
+  past.
+- An open comparison says which way it runs and how sure that is, the same on the print and all over the page: "v3 ahead
+  of v1, but that could be chance", or over 5% to 10% "v3 likely better than v1, not shown", with "; proof pending"
+  where a question is asked. Two that read alike have "no clear difference". It said "v3 ahead of v1, proof pending".
 - **A question asked of a check of the world's state is decided.** An eval whose first check was an expression such as
-  `state.lit == "yes"` never called its question: 17 of 20 against 8 of 20 read "undecided", with no advice and no word
-  on why, and a drop never failed the gate. The check is now read as any first check is: called, advised on, and led on
-  by the print and the page. `Result.contrasts()`, `Result.verdicts()` and `Result.gate(readings=...)` take the check as
-  the eval lists it, where they found nothing or refused it. Nothing stored moves: a comparison stored before is decided
-  when it is read again, and running it again plays only its new cases.
-- No bracket holds another: "85% · +45 pts (shown better, luck 1%)" in a scorecard's cell, and "v2 costs 33% more than v1:
-  shown, and within the margin (luck alone would do this 2% of the time)" in a sentence.
-- "How sure" counts the tests that are shown and says how the rest lean: "Quality: shown worse on 1 of 3 tests, no clear
-  difference on 2", or "undecided. 1 of 3 tests leans worse but is not shown". It said "partly shown" and "partly clear".
-  Over several versions each line says what it is of: "Candidate 1214: cost shown higher; quality no worse than the
-  margin." What no test holds is "in either test" or "in any of 3 tests".
-- Over a list of comparisons that are none of them corrected, the page says "If nothing differed, we would expect fewer than
-  1 of these 18 to reach a luck of 5% or less. 3 did." Ten comparisons read "about 1", which was half of one. Over one
-  comparison it says nothing.
-- Pages say what "shown" promises, once: if the versions behaved alike, at most 1 campaign in 20 would show any gap; and
-  how rare a kind of case so few cases may have missed. "How sure" names the
-  figure the call stands on, how many comparisons it was read among, and which read this is where none were planned.
-- **A range of a change is headed `Likely range (adjusted for 16 comparisons)`** (owner ruling, 2026-12-25), or `Likely range`
-  where nothing was adjusted, on every table, chart and print. The head once gave a percentage, 95% or 99.69%. A chart that
-  draws a margin is headed `Range the margin is read on`, since those lines are the margin's own and not the likely range,
-  and its caption says so. The Methods state each range's level, once. A chart of each version's own pass rate, cost or
-  latency keeps its "95% intervals".
-- A margin's label no longer runs into a chart's head: where the two would share a row with little room between them, the
-  label takes a row of its own.
-- On a quick comparison a pass rate that comes out as the question's own check does on every trial has that check's call
-  and word. The page's first line said "shown better" and its table "a lead" of the same figures. Where the two part, the
-  row says what decides: "a lead (luck 5%); the question is decided on Right score".
-- A yes/no comparison whose cases mostly came out the same says so, "differed on only 8 cases, too few to tell", where it
-  said "no clear difference". A row on which no case came out differently was read, and says "No call".
+  `state.lit == "yes"` never called its question, never advised and never failed the gate. It is now read as any first
+  check is, a stored comparison too, and running it again plays only its new cases. `Result.contrasts()`,
+  `Result.verdicts()` and `Result.gate(readings=...)` take the check as the eval lists it.
+- Read while a case is still to run, a row reads every figure over the same cases, and says how many wait.
+
+**Words, pages and sizes**
+
+- **One word for a gap that is called:** "shown better" or "shown worse" on every page, chart, table, print and exit
+  line, the columns headed "Called" among them. Over 5% to 10% a gap reads "likely worse, not shown", and over 10% "no
+  clear difference". "Clearly", and "likely" at 1% to 5%, are gone. The word follows the call, never the rounded figure;
+  the luck stays beside it, and only a gap that is shown is coloured. A finding's tag reads "(shown)", "(likely, not
+  shown)", "(could be chance)" or "(a lead)". A report stored before is read by the same words.
+- **One head for the range of a change:** "Likely range (adjusted for 16 comparisons)", or "Likely range" where nothing
+  was adjusted, where it gave a percentage. A chart that draws a margin is headed "Range the margin is read on". The
+  Methods state each level, once. What one version did by itself keeps "95% intervals".
+- In a cell a figure follows its word after a comma, "85% · +45 pts (shown better, luck 1%)", and no bracket holds
+  another.
+- "How sure" counts the tests that are shown and says how the rest lean, "Quality: shown worse on 1 of 3 tests, no clear
+  difference on 2", where it said "partly shown" and "partly clear". It opens each line on what it is of where there are
+  several versions, and says which figure the call stands on, among how many comparisons, and at which read.
+- Over a list of comparisons nothing corrects, the page says how many luck alone would make look rare: "If nothing
+  differed, we would expect fewer than 1 of these 18 to reach a luck of 5% or less. 3 did."
+- A comparison whose cases mostly came out the same says how few differed. One on which none did says "No call".
+- A rerun's size is for the test that will read the rerun, at the level of the look that will: 1.1 times the paired t
+  test's, two cases more under 20, given as cases in all. A row held for lost trials, or whose cases disagree, gets no
+  size and says what to do. Two arms apart get no even-chance size (`cases_needed`) under 30 cases. The launch estimate
+  says about how big a gap in the pass rate would be called 4 times in 5.
 - A report writer's eval files the looks it takes: one where every case is launched at once, one a batch under
   `stop_when="separated"`.
-- **A quick comparison's yes/no question is decided by a new bet,** on which way each case falls. It leans no way, whatever
-  the question asks, and calls a version at evidence of 20 for each candidate compared, where a question that leaned to
-  "better" needed 22 to say better and 200 to say worse. Read after every case, it calls versions that behave alike apart
-  in 1.7% to 3.7% of comparisons, against the 5% promised. On 20 cases run six times it finds a 24-point drop from 60% in
-  73% of comparisons, where the bet before it found almost none on a question leaning to "better". So a build can now exit
-  4 on a drop that used to read undecided. A score, "no worse than the margin", and an arm whose cases ran too different
-  numbers of trials keep the bet they had. Reading often is safe, but a small difference on cases run once may never be
-  called, however many are added: a 5-point drop from 60% is called in 22% of comparisons by 1,000 cases and in 35% by
-  6,000, a 3-point one in 7% by 6,000.
-- **Its interval is wider, and holds what it says.** It is at 95%, where a question's was at 90%, and holds every gap that no
-  read so far has ruled out, by this bet and by the one before it both. It leaves zero out exactly where the version is
-  called. Read after every case, it misses the true gap in at most 3.6% of comparisons in every setting counted. An
-  interval is drawn where every case moved by the same amount too, and its sentence gives whole points.
-- **Cases that disagree are called nothing.** Where the change over all the cases is one an earlier read ruled out, the page
-  says that the cases disagree, calls the version neither better nor worse, draws no interval and advises keeping the
-  control. The print and the page say to run it again as a new comparison, where they used to invite more cases, and To
-  settle gives it no size. While one true gap holds throughout this came up in at most 1.5% of
-  comparisons.
-- **A quick row has one luck and one range.** Its luck is a ceiling over every arm and every read: 1 over the strongest
-  evidence it has reached that the version is on the side its change now points to, times the candidates. So it is 5% or
-  less exactly where the version is called, and its likely range is its interval. A row reads weaker than it did at a single read. A comparison
-  whose question is about a score keeps the luck of one read, since its bet leans toward the side asked about, and a page
-  that holds one beside others says so.
-- **A switch advised before the gap is called says so,** in the same sentence: "Advice: switch to v2, though the gap could
-  still be luck." The advice takes evidence of 3, a call 20. On a question with a margin the advice rests on the margin.
-- **A quick row whose luck is up to always prints no figure for it.** The figure is a ceiling, and "no clear difference (luck
-  100%)" read as an estimate that luck did it. The words stand alone, and the luck column holds a dash.
-- **A campaign with no control says which pairs decide it.** Two arms' pass rates were called while the reason beside them said
-  "a lead, never a finding". `contrasts_list` lists such a pair as `corrected`, and only the other comparisons as leads.
-- **A pass rate a quick question is not asked of is a lead,** a number and no word, as a campaign's is. The page said "clearly
-  worse" of it beside "it is not called better or worse". It is one where the question is asked of a check and a pass takes
-  more than that check, or some trials got no answer.
-- **A gap that lost trials leave open is called nothing and advised no switch,** on campaign and quick rows alike: where they
-  could close it, as before, and now where one version lost clearly more of them than the other. The page says how many
-  each lost. On a question with a margin a quick comparison waits for the trials that could take the version past it, or
-  that one version lost clearly more of, and keeps the control meanwhile. An answer the grader could not read counts as
-  lost, so have a grader return a fail for one and never raise. A few lost trials can still get past both
-  (`packages/evals/docs/open-problems.md`).
-- **A call that favours the version that lost more trials says what they could hide.** Too few to hold the row, they may
-  still be the ones it got wrong: "4 of v2's 40 trials were not graded, and none of v1's. If they failed, v2 passes 90%, not
-  100%." It stands beside a call or an advised switch, on the quick print, the campaign page and under a written report's
-  table, and changes no call.
-- **A quick question with a margin is advised by its margin,** unless the version is called better. A drop shown worse and
-  shown inside the margin fails no build there either, and the page says both. One shown worse and not shown inside it keeps
-  the control, as its build fails, however near the margin's own evidence is. How far behind the version could be is one
-  figure, the bet's own, in the print, the page's interval and the reason a row is still open.
-- **A rerun's size is for the test that will read the rerun,** at the level of the look that will: 1.1 times the paired t
-  test's, two cases more under 20. The line says "N cases in all". A row held for lost trials, or whose cases disagree,
-  gets no size and says what to do. Two arms apart get no even-chance size (`cases_needed`) under 30 cases, where runs of
-  such a size called the gap in anywhere from 2% to all of them. The launch estimate says about how big a gap in the pass rate would be called better or
-  worse 4 times in 5.
-- A quick comparison read while a case is still to run reads every figure of a row over the same cases, up to that one in
-  its order, and says how many wait on it. It could show a change over cases its evidence and interval had not read.
-- `strong-evidence-worse` is raised on a quick question only where the bet before still reads it, a score or an arm with too
-  different numbers of trials: the verdict itself now catches such a drop on a yes/no one.
-- Fixed: on a yes/no reading where lower is better, trials nobody read were counted at the wrong end.
-- A drop shown inside the margin the campaign accepts reads `equivalent` whether or not it is also shown worse, so a smaller
-  drop never gates harder than a larger one. A gate that accepts a drop says so where the margin was set after the results,
-  and names a floor the drop breaks.
-- "Shown inside the margin" on a score pays for its looks as a call does. In simulation, a version exactly as good on a 0 to
-  1 score (both mean 0.9) is shown inside a 0.25 margin in 8 campaigns of 10 at 48 cases with one look planned. With none
-  planned that takes 54 cases on the first look, 66 on the second and 86 on the fifth.
-- "No worse than the margin" on the pass rate pays for its looks too. With no plan, a version that truly loses exactly the
-  margin was shown inside it in 1.5% of campaigns read once and 10.5% of campaigns read eight times; now in 0.6%. A version
-  exactly as good (both pass 9 cases in 10, a margin of 25 points) is shown inside in 8 campaigns of 10 at 44 cases with one
-  look planned, and with none at 50 on the first look, 62 on the second and 80 on the fifth. A declared floor is read as it
-  was, at 95% at every look with no plan, so one on the same points may hold where the row is still unclear. What a launch
-  could detect gives the gap the stricter test finds at a margin's own level too.
-- Past the last look planned, a drop inside the margin is no longer stored as `equivalent`: its row is unread, as its page
-  said.
-- One version's unfinished run no longer opens the page with "there is no verdict" where another version is judged: each
-  version gets its own sentence, and the unfinished one reads "not judged yet".
-- The gate says that a margin was set after the results, or that a floor is broken, on every pass it gives a drop inside
-  its margin.
-- A comparison the question is decided on that no test here can read, because every case changed by the same amount, reads
-  "not judged" and why, where it read "a lead".
-- A version nothing is claimed of says so and why in a few words, "not judged: added after the first results" or "not judged
-  yet: a run has not finished", with its rate and its gap.
-- A deleted run that held results still counts as a look, as an archived one does, and the campaign keeps when its first
-  result was scored. Where not every look could be counted, the gate says how many there were at least.
-- Not moved: the check of the control against itself keeps its own test.
+- Fixed: on a yes/no reading where lower is better, trials nobody read were counted at the wrong end. A margin's label
+  no longer runs into a chart's head.
 
-**Regenerate.** Analyses stored before this build, and reports frozen before it, were called by another rule. They are
-refused by name and must be generated and frozen again (evidence bundle shape 67, campaign bundle shape 5, report input
-schema `report-input/2`). A build before this one refuses the new shapes in turn, so after a rollback what this one stored
-cannot be read. A person's recorded call made against a campaign's `v3:` fingerprint reads as made on other evidence,
-though none moved: that fingerprint covers what the readings called.
+A person's recorded call made against a campaign's `v3:` fingerprint reads as made on other evidence, though none moved:
+that fingerprint covers what the readings called. Record it again where it matters.
 
 ### evals: the statistics certification holds only what a page or a guide tells a reader
 
-**Changed, for maintainers only.** The certification counts 161 claims in 552 shards, where it counted 260 in about 2,300,
+**Changed, for maintainers only.** The certification counts 163 claims in 555 shards, where it counted 260 in about 2,300,
 and takes some ten minutes of the pool, where it took 25.
 
 - **Every claim names the sentence it holds,** and `test_stats_certificate.py` fails when those words are gone or give
   another figure. A claim that held nothing a reader sees is dropped.
 - **A new kind of claim, `states`:** the count must agree with a printed figure to its digits. What the method cannot do is
   held this way. `above` and `share_below` are gone.
-- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike; how often a 24-point drop is found
+- **Added.** `shown.*`: at most 1 campaign in 20 calls a gap where versions behave alike, with a control or without; how often a 24-point drop is found
   on one, five and nine comparisons; the interval; aspects added late, or read on more than was counted for them. `quick.*`: the same for the running score read after
   every case, with its interval, what it finds and how often it fails a build. `limit.*`: a rare kind of case, a setup that
   drifts, lost trials, a floor read again and again, a control picked for its result.

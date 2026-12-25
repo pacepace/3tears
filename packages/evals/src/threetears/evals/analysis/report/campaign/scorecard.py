@@ -2184,7 +2184,7 @@ def _pair_words(pair: PairReading, readings: CampaignReadings, bundle: AnalysisC
 #: What a choice's notes say once: the one family, and that shown better is a reading.
 CHOICE_NOTE = (
     "A pair is read both ways at once, so every pair on every aspect is one family, corrected together. An arm is "
-    "shown better only where the whole interval is one side of zero, which is a reading, not a pick."
+    "shown better only where the gap is shown to be more than luck, which is a reading, not a pick."
 )
 
 

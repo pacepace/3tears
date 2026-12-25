@@ -41,6 +41,7 @@ from threetears.evals.analysis.stats import (
 )
 
 from packages.evals.tests import luck_nulls, shown_nulls
+from packages.evals.tests.campaign_moment_support import BEFORE, Launch, campaign_at
 from packages.evals.tests.null_newcomers import (
     PLANNED_ADD,
     PLANNED_READS,
@@ -388,6 +389,8 @@ _FIRST_DRAWS: dict[tuple[str, str], dict[str, int]] = {
     ("campaign", "alike.40x3"): {"n": 400, "called": 4, "found": 0},
     ("campaign", "alike.mixed"): {"n": 200, "called": 3, "found": 0},
     ("campaign", "alike.100x10"): {"n": 70, "called": 5, "found": 0},
+    ("campaign", "choice.20x6"): {"n": 100, "called": 3, "found": 0},
+    ("campaign", "choice.7x1"): {"n": 1000, "called": 23, "found": 10},
     ("campaign", "read.pass"): {"n": 10, "called": 0, "found": 0},
     ("campaign", "read.score"): {"n": 40, "called": 0, "found": 0},
     ("campaign", "read.cost"): {"n": 100, "called": 0, "found": 0},
@@ -441,6 +444,31 @@ def test_the_first_draws_of_each_design_count_as_pinned(kind: str, name: str) ->
 def test_a_score_interval_that_has_ruled_every_gap_out_counts_as_missed_at_both_ends() -> None:
     """Draw 1163 leaves the true gap out at sixteen cases, and by a hundred no gap is left to draw an interval round."""
     assert shown_nulls.count("score-interval", "score-interval", [1163]) == {"n": 1, "low": 1, "high": 1}
+
+
+@pytest.mark.parametrize(("name", "draws"), [("choice.20x6", (0, 15, 31)), ("choice.7x1", (0, 82, 116, 156))])
+def test_a_choice_the_certification_counts_is_called_as_the_product_calls_it(name: str, draws: Sequence[int]) -> None:
+    """Each draw but the first calls a pair. Launched as a campaign that names no control and read, the product puts the
+    same version ahead: on seven cases, one that every case moved for by the same amount."""
+    repeats = shown_nulls.CAMPAIGNS[name].repeats
+    arms = ("v1", "v2", "v3")
+    for index in draws:
+        sides, ways = shown_nulls.pairs_ahead(name, index)
+        assert any(ways) is (index > 0)
+        launches = [
+            Launch(arm, [round(share * repeats) for share in shares], f"aspect-{at}", k=repeats)
+            for at in range(len(sides) // 3)
+            for arm, shares in zip(arms, (*sides[3 * at], sides[3 * at + 1][1]), strict=True)
+        ]
+        moment = campaign_at(
+            launches,
+            arms=dict.fromkeys(arms, BEFORE),
+            aspects={launch.aspect: BEFORE for launch in launches},
+            choice=True,
+            planned=1,
+        )
+        pairs = moment.readings.pairs
+        assert [0 if pair.ahead is None else 1 if pair.ahead == pair.second else -1 for pair in pairs] == ways, index
 
 
 def test_every_design_the_certification_counts_has_its_first_draws_pinned() -> None:

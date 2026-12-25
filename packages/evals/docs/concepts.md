@@ -51,12 +51,13 @@ too, so it is checked against people's labels before its scores are leaned on, a
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
 the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
-run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 shown better
-than v1`, `v2 shown worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or not
-settled yet (`v2 ahead of v1, but that could be chance; proof pending`), which never means "no difference". Only the
-question's own reading, its first grader's, is decided; every other reading is shown and decides nothing. A
-guardrail is decided apart, `held`, `breached` or `undecided`, so a gain elsewhere cannot pay for it. Kept in a store, a comparison continues when you add cases, and reading it after every one is
-safe, because a case once read never changes. Judge its answers again, or change what a case asks, and it is a new
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 shown better than
+v1`, `v2 shown worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or not settled yet (`v2
+ahead of v1, but that could be chance; proof pending`), which never means "no difference". Only the question's own
+reading, its first grader's, is decided; every other is shown and decides nothing. (Ask none and every reading is
+decided together, so each is harder to show.) A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
+elsewhere cannot pay for it. Kept in a store, a comparison continues when you add cases, and reading it after every one
+is safe, because a case once read never changes. Judge its answers again, or change what a case asks, and it is a new
 comparison: give it a new name.
 
 ### Report
@@ -540,13 +541,13 @@ agreement, never its point estimate, and an undecided one says how many more res
 #### Campaign
 What a person set out to learn, and the runs gathered to learn it (`EvalCampaign`): **one question** asked of its
 **arms**, measured on one or more **aspects**, with the **floors** a candidate is warned for crossing, in one scope.
-Membership is chosen, not queried: a run joins one aspect of a campaign, and may sit in several campaigns. The
-hierarchy is campaign → aspect → run → cell. A campaign is authored, so it is durable: no core baseline reset
-deletes it ([Stored data](adopting-a-host.md#stored-data-what-is-kept)). A campaign none of whose aspects declares
-a design is **exploratory**, and its creator says so (`exploratory=True`); that is read off the missing designs,
-never stored. One that declares a design but asks no question asks nothing, so its readings are exploratory too.
-*Example:* "Should v2 replace v1?", control v1, measured on two aspects, routing and replies. Declaring one:
-[Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects).
+Membership is chosen, not queried: a run joins one aspect of a campaign, and may sit in several campaigns. The hierarchy
+is campaign → aspect → run → cell. A campaign is authored, so it is durable: no core baseline reset deletes it ([Stored
+data](adopting-a-host.md#stored-data-what-is-kept)). A campaign none of whose aspects declares a design is
+**exploratory**, and its creator says so (`exploratory=True`); that is read off the missing designs, never stored.
+Whether it declares a design or not, a campaign that asks no question is decided on each aspect's pass rate, and every
+other reading is a lead. *Example:* "Should v2 replace v1?", control v1, measured on two aspects, routing and replies.
+Declaring one: [Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects).
 
 #### Aspect
 One place a campaign's question is measured (`Aspect`): a template, the runs gathered on it, its **margin** (how

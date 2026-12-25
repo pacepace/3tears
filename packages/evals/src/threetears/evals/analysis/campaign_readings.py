@@ -384,8 +384,8 @@ class PairReading(EvalDocumentModel):
     interval: tuple[float, float] | None = Field(
         description=(
             "The difference's two-sided interval in points at `confidence`, by the pair's own test: it leaves out zero "
-            "exactly where an arm is ahead. None when unbounded, where something could take a call back, and past the "
-            "last look planned."
+            "exactly where an arm is ahead. None when unbounded, where every case moved by the same amount (which can "
+            "put an arm ahead), where something could take a call back, and past the last look planned."
         )
     )
     confidence: float | None = Field(
@@ -402,7 +402,7 @@ class PairReading(EvalDocumentModel):
     )
     ahead: str | None = Field(
         description=(
-            "The variant key of the arm shown ahead (`first` or `second`): the interval excludes zero, whatever the "
+            "The variant key of the arm shown ahead (`first` or `second`): `p_holm` is at most α, whatever the "
             "trials lost or not read came to. None = no separation. A reading, never a pick."
         )
     )
@@ -1908,8 +1908,9 @@ def _pair_readings(
         level = None if held is None or edge is None else 1.0 - edge
         # The rate reads the arm second in key order minus the first.
         later, earlier = (pair.first, pair.second) if pair.flipped else (pair.second, pair.first)
-        shown = call is not None and call.shown and held is not None and interval_permits_separation(held)
-        leader = None if not shown or held is None else later if held[0] > 0 else earlier
+        # A gap where every case moved alike has no interval, and none is needed: its own test calls it.
+        shown = call is not None and call.shown and interval_permits_separation(held)
+        leader = None if not shown else later if rate.change() > 0 else earlier
         sign = -1.0 if pair.flipped else 1.0
         # The rate reads the arm second in key order minus the first; the pair reads its first arm minus its second.
         interval = None if held is None else tuple(sorted((-sign * 100 * held[0], -sign * 100 * held[1])))
@@ -1933,7 +1934,7 @@ def _pair_readings(
                 p_holm=None if call is None or waits else call.figure,
                 ahead=leader.variant_key if leader is not None else None,
                 ahead_label=leader.label if leader is not None else None,
-                reason=_pair_reason(pair, leader, luck, call),
+                reason=_pair_reason(pair, leader, luck, call, uniform=held is None),
                 confirmatory=pair.confirmatory,
                 first_cases=first_cases,
                 second_cases=second_cases,
@@ -1952,12 +1953,20 @@ def _pair_readings(
     return read, size
 
 
-def _pair_reason(pair: _Pair, leader: CampaignArm | None, luck: Alone | None, call: Call | None) -> str:
-    """Why a pair reads as it does, in one sentence naming both arms."""
+def _pair_reason(
+    pair: _Pair, leader: CampaignArm | None, luck: Alone | None, call: Call | None, *, uniform: bool
+) -> str:
+    """Why a pair reads as it does, in one sentence naming both arms. ``uniform`` is whether it was read and has no
+    interval, as where every case moved by the one amount."""
     first, second = pair.first.label, pair.second.label
     if leader is not None:
         behind = second if leader is pair.first else first
-        return f"{leader.label} is ahead of {behind}: the whole interval on the difference is one side of zero"
+        why = (
+            "it did better on every case, by the same amount"
+            if uniform
+            else "the whole interval on the difference is one side of zero"
+        )
+        return f"{leader.label} is ahead of {behind}: {why}"
     fewest = pair.base.fewest_cases()
     if pair.rate.interval is None:
         return _no_interval(first, second, pair.rigs)
@@ -1975,6 +1984,9 @@ def _pair_reason(pair: _Pair, leader: CampaignArm | None, luck: Alone | None, ca
         return "this look is past the last its design planned, which spent all it may on calling a difference"
     if (held := _held_back(luck.held_back, pair.rate, call.edge, *named)) is not None:
         return held
+    if uniform:
+        alike = f"every case read the same on {first} and {second}"
+        return f"no separation: {alike if pair.rate.change() == 0 else _MOVED_ALIKE}"
     return f"no separation: the interval between {first} and {second} reaches zero"
 
 

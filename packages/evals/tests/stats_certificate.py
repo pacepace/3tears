@@ -112,6 +112,8 @@ class Counted(NamedTuple):
 COUNTED: Final[tuple[Counted, ...]] = (
     *(Counted("campaign", "campaign", f"alike.{size}", 20_000, 10_000) for size in ("10x1", "20x6", "40x3", "mixed")),
     Counted("campaign", "campaign", "alike.100x10", 20_000, 5_000),
+    Counted("campaign", "campaign", "choice.20x6", 20_000, 10_000),
+    Counted("campaign", "campaign", "choice.7x1", 20_000, 20_000),
     Counted("campaign", "campaign", "read.pass", 4_000, 2_000),
     Counted("campaign", "campaign", "read.score", 10_000, 10_000),
     Counted("campaign", "campaign", "read.cost", 20_000, 20_000),
@@ -480,6 +482,19 @@ def _campaign_claims() -> list[Claim]:
     ]
     claims += [
         _promised(
+            f"shown.choice.{size}",
+            "Of campaigns that name no control and whose three versions behave alike "
+            f"({shown.CAMPAIGNS[f'choice.{size}'].says}), read once under a plan of one look, at most 5% put any version "
+            "ahead.",
+            f"campaign-choice.{size}",
+            "called",
+            SIGNIFICANCE_ALPHA,
+            _PROMISE,
+        )
+        for size in ("20x6", "7x1")
+    ]
+    claims += [
+        _promised(
             f"shown.no-plan.{value}",
             f"Of campaigns whose versions behave alike, decided on {shown.CAMPAIGNS[f'read.{value}'].says}, with no plan and "
             "read after every five cases to a hundred and twenty, at most 5% call anything at any of the 24 reads.",
@@ -522,8 +537,8 @@ def _campaign_claims() -> list[Claim]:
         )
     )
     for size, prints, words in (
-        ("20", "4.2%", "in 4.2% of campaigns whose versions behave alike at twenty cases run six times"),
-        ("60", "5.6%", "in 5.6%"),
+        ("20", "4.3%", "in 4.3% of campaigns whose versions behave alike at twenty cases run six times"),
+        ("60", "5.5%", "in 5.5%"),
     ):
         claims.append(
             _stated(

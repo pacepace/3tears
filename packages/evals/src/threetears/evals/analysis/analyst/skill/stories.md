@@ -52,11 +52,11 @@ The form does not write the headline; the takeaway does (`principles.md`). The h
 
 **When:** no question was declared, or the campaign measured things without a decision in view.
 
-**A headline that served:** "Longer system prompts came with fewer refusals; nothing was declared, so test it first." The most useful thing learned, as the lead it is, with what to do about it.
+**A headline that served:** "Longer system prompts came with fewer refusals; nothing was declared, so test it first." The most useful thing learned, as strongly as the run shows it (here a lead), with what to do about it.
 
 **Entries:** known_despite_it, what_settles_it, next. The next steps matter most, and are usually declarations: the question, the margin, the control.
 
-**Usual failure:** dressing a pattern found after the fact as a confirmed result. Say once that everything here is a lead.
+**Usual failure:** dressing a pattern found after the fact as a confirmed result. With no question each aspect's pass rate still decides it, so a gap there is shown or not, as on any page; everything else is a lead. Say once that no question was set before the runs.
 
 ## Mixing forms, and no story
 

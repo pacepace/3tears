@@ -192,8 +192,8 @@ column of the scoreboard before leaning on a gap of a few points.
 
 ### What more cases cannot rule out (accepted limit)
 
-"Shown better" says the gap is more than luck on the cases tested. Two things can still make it wrong, and more cases cure
-neither:
+"Shown better" says the gap is more than luck on the cases tested. Three things can still make it wrong, and more cases
+cure none of them:
 
 - **A kind of case too rare to be in the set.** Where one version collapses on such a kind, "better" can be false, and
   more runs of each case make that likelier, not less. Take 20 cases, two versions that pass 95% over all, and a kind that
@@ -204,6 +204,10 @@ neither:
 - **Something else that changed between the runs.** If a version scores 3 points apart from one run to the next, two copies
   of it are called apart in 8% to 13% of comparisons at 20 cases, and 26% to 44% at 100. Run the control twice: the
   [A/A check](concepts.md#aa-check) shows what the setup alone moves.
+- **On a quick comparison, small gains on many cases and a few cases broken.** Such a version can be shown better though it
+  is no better on average. Take one that lifts five cases in six from 60% to 80% and drops the rest from 100% to 0, each
+  case run five times. Read after every case, it is shown better in 7.1% of comparisons by 40 cases and in 7.8% by 100
+  (20,000 simulated each), where the page promises at most 5%. Read the cases that got worse.
 
 ### Three choices a count of looks does not pay for
 
@@ -213,8 +217,8 @@ cost more than is counted, and the page says so for the first two:
 
 - **Versions or aspects added one at a time, with no plan of looks.** Each joins the comparisons the campaign is decided
   on, but those called before it came were called among fewer. Nine added so, and the campaign read after each, call
-  something in 4.2% of campaigns whose versions behave alike at twenty cases run six times, and in 5.6% [5.4, 5.8] at
-  sixty (39,500 campaigns). The page states the most it can be instead of 5%: 7.1% after nine added one at a time and
+  something in 4.3% of campaigns whose versions behave alike at twenty cases run six times, and in 5.5% [5.3, 5.7] at
+  sixty (40,000 campaigns each). The page states the most it can be instead of 5%: 7.1% after nine added one at a time and
   read once each, 9.0% after twenty, and more with every further one. Under a plan, one nobody named before the first
   result is called nothing.
 - **An aspect that runs later and is read on more than was counted for it.** A question on cost counts a pass rate and a
@@ -232,7 +236,7 @@ gain a reading at a later look, as a cost its first trials did not record. When 
 aspect was read again before that, the rate can be over what the page says.
 
 Name every version and aspect and decide the number of cases before the first run, with the looks declared
-(`planned_looks`), and neither arises.
+(`planned_looks`), and launch the aspects together: none of these arises.
 
 ### A floor does not pay for a look nobody planned (accepted limit)
 

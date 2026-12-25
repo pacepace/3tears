@@ -514,7 +514,7 @@ argument (below). By default they are interleaved: every arm is prepared, then a
 launches one arm after another and `concurrent` launches them all at once, each its own launch. To compare latency,
 also declare `measure_latency`, which every arm's launch takes and which runs the arms sequential. Launched one after
 another or all at once, each run joins the named campaign as it is created; interleaved, every run joins once all
-the arms are prepared and started. That campaign is created exploratory, since a sweep takes no design, and its readings are leads: to ask a
+the arms are prepared and started. That campaign is created exploratory, since a sweep takes no design, so its pass rates decide it and every other reading is a lead: to ask a
 question of what it found, `campaign_create` an aspect over the sweep's runs (`run_ids` from `job_poll`) with its arms
 named by `from_run_ids`; its readings read as any others do, and the page names each criterion it sets after the runs' results were stored. Its one job's progress counts the arms launched and finished, and a `job_cancel` stops
 the arms in flight and launches none after them ([the first drains, a second cuts](#a-cancel-drains-then-cuts)). An arm refused at its launch, or whose run ends `failed`, ends
