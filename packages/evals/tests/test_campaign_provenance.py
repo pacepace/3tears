@@ -348,6 +348,15 @@ def test_latency_and_settings_are_one_caveat_line_each_their_detail_exact_once_a
         _SETTINGS,
         COST_ROUTING_CAVEAT,
         latency,
+        # What a campaign's page says once for every aspect, in its own methods, so no fold repeats it (above).
+        *(
+            [
+                "The 18 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read "
+                "at 99.84%. A lead's likely range is read on its own, at 95%."
+            ]
+            if name != "s3"  # which compares nothing, so holds no range of a change
+            else []
+        ),
     ]
     markdown = report_markdown(own)
     assert markdown.count("20 of 40 results in 1 of 2 cells") == 1 and markdown.count(_SETTINGS) == 1

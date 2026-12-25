@@ -212,8 +212,8 @@ def _primary(result: Result) -> Any:
             [0] * 8,
             [1] * 8,
             "smalln: Advice: switch to v2. At worst it is 13 points ahead of v1.",
-            "smalln: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Over 8 paired "
-            "cases, v2 is 100 points ahead of v1. The interval puts v2 between 13 and 100 points better. Of 8 trials each, "
+            "smalln: Passed score: v2 shown better than v1, decided at 6 cases when the evidence reached 21. Over 8 paired "
+            "cases, v2 is 100 points ahead of v1. The likely range puts v2 between 13 and 100 points better. Of 8 trials each, "
             "Passed score was met on 0 for v1 and 8 for v2.",
         ),
         (
@@ -222,7 +222,7 @@ def _primary(result: Result) -> Any:
             [3, 1, 2, 2, 1, 3, 1, 2],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.8).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 29 points ahead of v1. "
-            "The interval allows v2 to be as much as 31 points worse or 68 better. The evidence that v2 is better is "
+            "The likely range allows v2 to be as much as 31 points worse or 68 better. The evidence that v2 is better is "
             "weak (1.8); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 15 for v2.",
         ),
         (
@@ -231,7 +231,7 @@ def _primary(result: Result) -> Any:
             [2, 1, 1, 1, 2, 0, 2, 0],
             "smalln: Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (0.29).",
             "smalln: Passed score: v2 ahead of v1, proof pending. Over 8 paired cases, v2 is 4 points ahead of v1. The "
-            "interval allows v2 to be as much as 45 points worse or 49 better. The evidence that v2 is better is weak "
+            "likely range allows v2 to be as much as 45 points worse or 49 better. The evidence that v2 is better is weak "
             "(0.29); proving it needs evidence of 20. Of 24 trials each, Passed score was met on 8 for v1 and 9 for v2.",
         ),
     ],
@@ -267,7 +267,7 @@ async def test_an_interval_is_drawn_whether_or_not_every_case_moved_alike() -> N
     for result in (alike, differs):
         first, proof = str(result).splitlines()[:2]
         assert first == "smalln: Advice: switch to v2. At worst it is 13 points ahead of v1."
-        assert "The interval puts v2 between 13 and 100 points better." in proof
+        assert "The likely range puts v2 between 13 and 100 points better." in proof
 
 
 async def test_with_no_question_the_read_stays_two_sided_and_still_leads_on_the_estimate() -> None:
@@ -392,7 +392,7 @@ async def test_a_regression_is_decided_as_soon_whichever_way_the_question_asks(
         str(result)
         .splitlines()[1]
         .startswith(
-            "gate: Passed score: v2 worse than v1, decided at 13 cases when the evidence reached 21. Over 30 paired "
+            "gate: Passed score: v2 shown worse than v1, decided at 13 cases when the evidence reached 21. Over 30 paired "
             "cases, v2 is 30 points behind v1."
         )
     )
@@ -539,7 +539,7 @@ async def test_a_decision_says_when_it_was_made_beside_one_interval() -> None:
     assert (primary.evidence_better or 0.0) < 3
     printed = str(result).splitlines()[1]
     assert printed.startswith(
-        "fade: Passed score: v2 better than v1, decided at 6 cases when the evidence reached 21. Over 68 paired cases"
+        "fade: Passed score: v2 shown better than v1, decided at 6 cases when the evidence reached 21. Over 68 paired cases"
     )
-    assert "The interval puts v2 between 13 and 43 points better." in printed
+    assert "The likely range puts v2 between 13 and 43 points better." in printed
     assert "enough to decide" not in printed and "is weak" not in printed

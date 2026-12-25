@@ -1229,11 +1229,9 @@ class Aspect(EvalDocumentModel, CoreShapeModel):
         lt=100.0,
         allow_inf_nan=False,
         description=(
-            "How far, in points of a 0-100 pass rate, a candidate may fall below the control here before it is "
-            "shown worse: the author's own, which a non-inferiority question declares. None = no margin declared: "
-            "under a question a superiority one, its drop read against zero (shown better, shown worse or not "
-            "separated); asked nothing, its readings are shown better or unclear, never shown worse, and the page "
-            "says no margin was declared."
+            "The drop below the control you accept here, in points of a 0-100 pass rate: a version shown within it is "
+            "no worse than the margin. The author's own, which a non-inferiority question declares. None = no margin "
+            "declared: a question is then a superiority one, and the page says no margin was declared."
         ),
     )
     design: AspectDesign | None = Field(

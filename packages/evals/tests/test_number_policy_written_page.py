@@ -151,21 +151,39 @@ def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() ->
     assert any("| Failed-reply notices | -0.0069 to +0.0025 notices |" in line for line in _strict_lines())
 
 
-@pytest.mark.parametrize(("quick", "level", "likely"), [(True, "95%", "90%"), (False, "99.69%", "99.69%")])
-def test_every_heading_says_what_its_level_was_adjusted_for_and_method_names_the_per_interval_level(
-    quick: bool, level: str, likely: str
+@pytest.mark.parametrize(
+    ("quick", "head", "stated"),
+    [
+        (True, "Likely range", "Each likely range is read on its own, at 90%."),
+        (
+            False,
+            "Likely range (adjusted for 16 comparisons)",
+            "The 16 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
+            "99.69%.",
+        ),
+    ],
+)
+def test_every_heading_says_what_its_range_was_adjusted_for_and_method_names_the_per_interval_level(
+    quick: bool, head: str, stated: str
 ) -> None:
-    """Interval level: a chart of a quick comparison's corrected contrasts heads its strict intervals ``95% interval
-    (adjusted for 16 comparisons)`` where it draws those, the level they hold at together. A campaign's calls are held to
-    95% together and no interval of theirs is at it, so its heads state each one's own, ``99.69%`` (owner ruling,
-    2026-12-24). Never ``99.7%``; a likely range is headed by its name and level, and Method names the per-interval level
-    at its stored precision."""
+    """A range of changes is headed by what it is and how many comparisons it is adjusted for, a likely range and the
+    interval a stored input's changes are called on alike, and Method names each one's level once, at its stored precision:
+    ``99.69%``, never ``99.7%`` (owner ruling, 2026-12-25)."""
     doc = converted_doc(_KAIRO)
     lines = _markdown(doc, quick=quick).splitlines()
     strict = _markdown(doc, quick=quick, strict=True).splitlines()
-    heads = [line for line in strict if "interval (" in line and line.startswith("| ")]
-    assert heads and all(f"| {level} interval (adjusted for 16 comparisons) |" in line for line in heads), heads
-    assert any(f"| Likely range, {likely} |" in line for line in lines)
+    heads = [line for line in strict if " (adjusted for" in line and line.startswith("| Row |")]
+    assert heads and all("| Interval it is called on (adjusted for 16 comparisons) |" in line for line in heads), heads
+    assert not any("% interval (adjusted" in line for line in [*lines, *strict])
+    beside = "The range the margin is read on is at 95%. A range marked unpaired is read on its own, at 95%."
+    assert any(f"| {head} |" in line for line in lines)
+    assert [line for line in lines if line.startswith("- **Likely ranges**")] == [
+        f"- **Likely ranges** {stated} {beside}"
+    ]
+    assert [line for line in strict if line.startswith("- **Likely ranges**")] == [
+        "- **Likely ranges** The interval a gap is called on, where that is not its likely range, is read at 99.69%. "
+        f"{beside}"
+    ]
     assert not any("99.7% (" in line or "99.7% interval" in line for line in lines)
     assert any(line.startswith("- **Intervals**") and "each interval at 99.69%" in line for line in lines)
 
@@ -188,17 +206,17 @@ def test_a_corrected_comparison_s_interval_writes_its_unit_once() -> None:
 
 
 @pytest.mark.parametrize("quick", [True, False], ids=["quick", "campaign"])
-def test_only_the_family_level_key_and_a_campaign_s_heads_print_the_per_interval_level(quick: bool) -> None:
+def test_only_the_family_level_key_and_a_campaign_s_method_print_the_per_interval_level(quick: bool) -> None:
     """The per-interval 99.69% is the ``{family.level}`` key's, and Method's and the glossary's where they cite it:
     Kairo's page prints it once for each time its document cites the key. With every such citation written out in words
     a quick comparison's page prints it nowhere at all: no heading, scale line or phrase the package builds states it. A
-    campaign's prints it in the heads of the ranges its calls are made on, and nowhere else."""
+    campaign's prints it once, in the method line that says how its likely ranges are read, and nowhere else."""
     doc = converted_doc(_KAIRO)
     cited = json.dumps(doc).count(_FAMILY_LEVEL)
     assert cited, "Kairo's document cites the family's level, so this tests something"
     worded = _markdown(json.loads(json.dumps(doc).replace(_FAMILY_LEVEL, "the corrected level")), quick=quick)
     stated = [line for line in worded.splitlines() if "99.69" in line]
-    assert all("| Likely range, 99.69% |" in line for line in stated) and bool(stated) is not quick, stated
+    assert [line.startswith("- **Likely ranges** ") for line in stated] == [True] * (not quick), stated
     assert _markdown(doc, quick=quick).count("99.69%") == cited + len(stated)
 
 

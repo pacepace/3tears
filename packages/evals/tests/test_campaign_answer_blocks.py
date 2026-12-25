@@ -36,9 +36,9 @@ from packages.evals.tests.campaign_page_support import (
 #: The lead on billing and tone: each aspect's decision, what Accuracy was on each arm, what the interval allows, at
 #: the whole points its intervals of about 35 points set (number policy, rule 2).
 _LEAD = (
-    "Accuracy on billing: v2 worse than production. Luck alone would do this under 0.1% of the time, on at least one of 2 "
+    "Accuracy on billing: v2 shown worse than production. Luck alone would do this under 0.1% of the time, on at least one of 2 "
     "comparisons. Of 60 trials each, Accuracy was right on 54 for production and 18 for v2. Over 20 paired cases, the likely "
-    "range puts v2 between 33 and 88 points worse. Accuracy on tone: v2 better than production. Luck alone would do this "
+    "range puts v2 between 33 and 88 points worse. Accuracy on tone: v2 shown better than production. Luck alone would do this "
     "under 0.1% of the time, on at least one of 2 comparisons. Of 60 trials each, Accuracy was right on 18 for production "
     "and 57 for v2. Over 20 paired cases, the likely range puts v2 between 38 and 90 points better."
 )

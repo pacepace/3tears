@@ -592,7 +592,9 @@ def _served(tool: MountedTool) -> list[str]:
 #: none. Diffed against the text served before: that action's detail alone.
 #: It moved again when a campaign came to be decided on what it named (owner ruling, 2026-12-24). Diffed against the text
 #: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
-_EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199"
+#: Moved again when a margin came to be said as the drop you accept. Diffed against the text served before: the sentence on
+#: what a margin is, in ``campaign_create``'s detail and in its and ``campaign_update``'s ``aspects``.
+_EVALS_BYTES = "62069baf49db61bd0607c3a05e96fe94ddac4e53f9a118a6b1bdfd5c512f8fa1"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -664,7 +666,10 @@ _EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199
 #: a range holds zero exactly where luck is over 10%.
 #: The editor's moved again when a claim that a drop stays inside its margin came to pay for its looks. Diffed against the
 #: text served before: the grammar's ``settle.margin.`` line, on the level a rerun is judged at.
-_EDITOR_BYTES = "9335818dffc5b12630fdf8dbaae8429460beeb131440d606ae73f5d220afccdf"
+#: The editor's and the analyst's moved again when a called gap came to be said in one word (owner ruling, 2026-12-25).
+#: Diffed against the text served before: the grammar's ``tag`` line, whose tags are "shown", "likely, not shown", "could be
+#: chance" and "a lead", and, in the editor's cut alone, the ``contrast.`` line, whose example verdict reads "shown worse".
+_EDITOR_BYTES = "4e41a874465ce4392a375efeba3f7195ac86deb647181997adc4ae17a012b88b"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -701,7 +706,8 @@ _ANALYST_ACTIONS_BEFORE = [
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
 #: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
 #: Moved again for ``contrasts_list``'s interval (see _EDITOR_BYTES).
-_ANALYST_BYTES = "a55672b0f70231a1a195607a0a9a341423cca123de440a6b471e49c0b2e07b00"
+#: Moved again for the ``tag`` line (see _EDITOR_BYTES).
+_ANALYST_BYTES = "7c13f3c2396296bf363919c77939e8d303a6dc315c6911f6bdbd8c0356adc221"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

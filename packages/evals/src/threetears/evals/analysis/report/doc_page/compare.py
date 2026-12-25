@@ -14,7 +14,7 @@ the measure was not read on has no row and is named under the table. What a gap 
 words (:mod:`~threetears.evals.analysis.report.keys.luck`), so the table, a chart and the appendix never say one gap two
 ways.
 
-**How big, beside how sure.** A row holds the range its change likely lies in (``ChangeLuck.range``), which the page draws
+**How big, beside how sure.** A row holds its change's likely range (``ChangeLuck.range``), which the page draws
 against no change and prints in words, so "no clear difference" is never read as "the same": a gap of eleven points
 could still be there. A row with none says why. Money holds the two amounts, which the page draws as bars. How sure the
 call is, all told, is counted from these same rows (:func:`~threetears.evals.analysis.report.doc_page.strip.how_sure`).
@@ -104,6 +104,7 @@ from threetears.evals.analysis.report.keys.luck import (
     ChangeLuck,
     contrast_levels,
     contrast_luck,
+    luck_explained,
     printed_change,
     read_from,
 )
@@ -115,11 +116,10 @@ from threetears.evals.analysis.report.luck_words import (
     LEAD,
     LUCK_UNKNOWN,
     LUCK_WITHHELD,
-    how_to_read_luck,
+    likely_range_head,
     luck_said,
     luck_share,
     not_judged,
-    quick_luck,
     shown_means,
     too_few_cases,
 )
@@ -250,7 +250,14 @@ def _range(
         return None
     low, high = read.range
     text = forms.interval(contrast.measure, low, high, kind=_kind(contrast), change=True).text
-    return DocRange(low=low, high=high, change=change, text=text, title=RANGE_TITLE.format(change=said, range=text))
+    return DocRange(
+        low=low,
+        high=high,
+        change=change,
+        text=text,
+        adjusted=read.adjusted,
+        title=RANGE_TITLE.format(change=said, range=text),
+    )
 
 
 #: The fewest paired cases a range is read over (:func:`~threetears.evals.analysis.luck.luck_range`).
@@ -277,8 +284,8 @@ def _way(read: ChangeLuck) -> Literal["better", "worse", "higher", "lower"]:
 
 
 def _by_the_engine(report_input: ReportInput, contrast: Contrast, arm: str, forms: PageForms) -> str:
-    """What the engine's own test came to on a gap no luck figure is held for, with its range: ``1017 worse (-13 to -2
-    pts)``, ``undecided (-7 to +3 pts)``; of a gap the campaign is not decided on, that it is a lead."""
+    """What the engine's own test came to on a gap no luck figure is held for, with its range: ``1017 shown worse (-13
+    to -2 pts)``, ``undecided (-7 to +3 pts)``; of a gap the campaign is not decided on, that it is a lead."""
     words = LEAD if contrast.lead else ENGINE_VERDICTS.get(contrast.verdict, ENGINE_VERDICTS["untested"])
     said = words.format(arm=arm).lstrip()
     if contrast.interval is None:
@@ -329,7 +336,7 @@ def _row(
     # Where each row names its own arm, its verdict does not name it again; nor does one repeat a long name its column has.
     said_arm = "" if several or len(name) > NAME_CHARS else name
     luck, so = "", NOT_COMPARED
-    strength: Literal["clear", "likely", "chance", "lead", "none"] = "none"
+    strength: Literal["shown", "likely", "chance", "lead", "none"] = "none"
     read, drawn, change, no_range = None, None, "", ""
     spend = _is_spend(report_input, measure)
     if None not in values.values():
@@ -514,7 +521,7 @@ def _others_said(
     forms: PageForms,
 ) -> str:
     """What the arms the table leaves out came to on its first measure, those that came to one thing together: ``Pass
-    rate of the others against C: S, no clear difference; K, likely worse.`` Counted, past a few of them."""
+    rate of the others against C: S, no clear difference; K, likely worse, not shown.`` Counted, past a few of them."""
     came: dict[str, list[str]] = {}
     for arm in look.ordered(arms):
         said: dict[str, list[str]] = {}
@@ -635,13 +642,13 @@ def _lost_leads_said(
     return list(said.values())
 
 
-def _clearly_behind(
+def _shown_behind(
     report_input: ReportInput, compared: Sequence[Contrast], places: Sequence[_Place], arm: str, measure: str
 ) -> bool:
-    """Whether an arm is clearly worse on a test and likely or clearly better on none."""
+    """Whether an arm is shown worse on a test, and shown or likely better on none."""
     held = [_contrast(compared, place, arm, measure) for place, _ in places]
     read = [luck for one in held if one is not None and (luck := contrast_luck(report_input, one)) is not None]
-    worse = any(one.better is False and one.band == "clear" for one in read)
+    worse = any(one.better is False and one.shown for one in read)
     return worse and not any(one.better and one.told for one in read)
 
 
@@ -714,7 +721,7 @@ def _lead_lucks(
     look: PageLook,
 ) -> dict[tuple[str, str], str]:
     """How often luck alone would give an arm's gap on a measure the campaign is not decided on, the least to the most over
-    its tests, by the arm's name and the measure."""
+    its tests, by the arm's name and the measure; none where no test has a figure to print."""
     found = {}
     for arm in arms:
         for measure in measures:
@@ -724,6 +731,7 @@ def _lead_lucks(
                 if (one := _contrast(compared, place, arm, measure)) is not None
                 and (luck := contrast_luck(report_input, one)) is not None
                 and luck.lead
+                and not luck.silent
             ]
             if read:
                 low, high = luck_share(min(read)), luck_share(max(read))
@@ -733,7 +741,7 @@ def _lead_lucks(
 
 def _quiet_everywhere(groups: Sequence[DocCompareGroup]) -> set[tuple[str, str]]:
     """The aspects and arms on which luck alone would give every measure's gap at least half the time: a page sets one
-    row of them side by side, so a gap clear on one measure keeps its row on the others."""
+    row of them side by side, so an arm luck would seldom give one measure's gap of keeps its row on the others."""
     rows = [((row.aspect, row.arm), row.quiet) for group in groups for row in group.rows]
     return {key for key, _ in rows} - {key for key, quiet in rows if not quiet}
 
@@ -797,7 +805,8 @@ def _missed_said(
 ) -> str:
     """How big a real gap in pass rate the page's own words can miss on this many cases, so that "no clear
     difference" is not read as "the same". It is the size of a plain paired test at the luck a gap is shown at among the
-    comparisons the campaign is decided on, or, on a page of none, at the edge of "likely"; so it says nothing of the
+    comparisons the campaign is decided on, or, on a page of none, at the most luck a gap reads as
+    likely at; so it says nothing of the
     test a margin or a floor is read by (:func:`_strict_reach_said`). A quick comparison's words read the bet that calls it,
     so its size is that bet's."""
     compared = read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base)
@@ -1101,32 +1110,34 @@ def compare_table(
     unread += _unknown_said(report_input, compared, places, arms, compare.measures, control.name, look)
     drawn_rows = [row for group in groups for row in group.rows]
     figured = any(row.strength != "none" for row in drawn_rows)
-    over = next((one.luck_over for one in compared if one.luck_over is not None), None)
-    # The line speaks of what the rows show: with none of what decides here, of a figure's own luck alone.
-    decided = over if any(row.strength not in ("lead", "none") for row in drawn_rows) else None
+    # The lines on luck speak of what the rows show: with none of what decides here, of a figure's own luck alone.
+    lucks = {
+        label_case(place[1]): [
+            luck
+            for measure in drawn
+            for arm in arms
+            if place not in silent and (measure, place) not in ended and read[measure, place, arm] is not None
+            if (one := _contrast(compared, place[0], arm, measure)) is not None
+            if (luck := contrast_luck(report_input, one)) is not None
+        ]
+        for place in places
+    }
+    decided = any(luck.over is not None for held in lucks.values() for luck in held)
     # With none held on any aspect the campaign planned none, and this is the first.
     looks = [one.looks for one in report_input.aspects if one.looks is not None]
     explained = (
-        how_to_read_luck(
-            decided,
-            rereads=not looks or any(read_share(one.planned, one.taken) < 1 for one in looks),
-            leads=any(row.strength == "lead" for row in drawn_rows),
+        luck_explained(
+            lucks, rereads=not looks or any(read_share(one.planned, one.taken) < 1 for one in looks), leads=True
         )
         if figured
         else ""
     )
-    if explained and any(one.luck_at_most for one in compared):
-        read_once = {one.aspect for one in compared if one.luck is not None} - {
-            one.aspect for one in compared if one.luck_at_most
-        }
-        once_on = [label_case(name) for place, name in places if place in read_once]
-        explained = f"{explained} {quick_luck(listed(once_on) if once_on else '')}"
     first = drawn[0]
     shown = [place for place in places if place not in silent and (first, place) not in ended]
     aspects = [place for place, _ in shown]
     others = {contrast.arm for contrast in compared if contrast.arm != control.id}
     # A best is picked only among versions still in the running, and of two there is nothing to pick from.
-    running = [arm for arm in others if not _clearly_behind(report_input, compared, shown, arm, first)]
+    running = [arm for arm in others if not _shown_behind(report_input, compared, shown, arm, first)]
     tried = BEST_OF if figured and look.control is None and len(running) > 1 else ""
     left = ""
     if look.control is None:
@@ -1134,14 +1145,16 @@ def compare_table(
     # A reader takes the points of a line that also says what a pass is for the pass rate's; any other measure is named.
     scale = _scale_said(report_input, compared, aspects, arms, base, first, look, forms, named=first != TRIAL_PASS_NAME)
     line = ""
-    if any(row.range is not None for group in groups if not group.spend for row in group.rows):
+    drawn_ranges = [row.range for group in groups if not group.spend for row in group.rows if row.range is not None]
+    if drawn_ranges:
         colour = LINE_COLOURS.get(look.arm(arms[0]).token, ANY_COLOUR) if not arms_said else ANY_COLOUR
-        line = RANGE_SAID.format(colour=colour)
+        head = likely_range_head([one.adjusted for one in drawn_ranges])
+        line = RANGE_SAID.format(colour=colour, head=f"{head[0].lower()}{head[1:]}")
     # Page one says what its figures stand on: over the pass rate's columns, else in a line.
     depth = _depth(report_input, [control.id, *arms], aspects, forms)
     cases = CASES_SAID.format(**depth) if depth is not None and not any(group.passes for group in groups) else ""
     # Under what luck is, and above any line that may be folded: what "shown" promises is said on every page that shows.
-    promise = _promise_said(report_input, [control.id, *arms], read_on, forms) if decided is not None else ""
+    promise = _promise_said(report_input, [control.id, *arms], read_on, forms) if decided else ""
     notes = [
         " ".join(said for said in (line, explained, scale) if said),
         promise,

@@ -26,6 +26,7 @@ from typing import Any
 
 import pytest
 
+from packages.evals.tests.report_doc_support import snapshot_of, strict_only
 from packages.evals.tests.retired_wording_support import RETIRED_UNDECIDED
 from packages.evals.tests.fixtures.report_inputs.dataset import report_input_of
 from threetears.evals.analysis.errors import UnresolvableReference
@@ -54,6 +55,7 @@ from threetears.evals.analysis.report.parts.resolve import resolve_chart
 from threetears.evals.analysis.report.parts.words import explains_strict_intervals
 from threetears.evals.analysis.report.words import written_reason
 from threetears.evals.analysis.report_input import ReportInput
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.chart_query import PlannedChart
 
 _QWEN, _OTHER, _CONTROL = "qwen3.8-flash", "1017", "September"
@@ -61,10 +63,21 @@ _CHARACTER, _COST = "persona.holds_character", "production_replicating_cost"
 
 
 def _held(lucks: Mapping[tuple[str, str], float | None], **changed: Any) -> ReportInput:
-    """The stored Kairo input, each named contrast given its luck and any other field in ``changed``."""
+    """The stored Kairo input, each named contrast given its luck, called worse where that is 5% or less, as the campaign's
+    test would, and any other field in ``changed``."""
     stored = report_input_of("r5")
+
+    def called(luck: float | None) -> str:
+        return "regressed" if luck is not None and luck <= SIGNIFICANCE_ALPHA else "not_separated"
+
     contrasts = [
-        contrast.model_copy(update={"luck": lucks[contrast.arm, contrast.measure], **changed})
+        contrast.model_copy(
+            update={
+                "luck": lucks[contrast.arm, contrast.measure],
+                "verdict": called(lucks[contrast.arm, contrast.measure]),
+                **changed,
+            }
+        )
         if (contrast.arm, contrast.measure) in lucks
         else contrast
         for contrast in stored.contrasts
@@ -89,6 +102,28 @@ def _drawn(held: ReportInput, kind: str, **query: Any) -> PageChart:
     return resolve_chart(spec, block_look(held, fact_arms(held)), title="", fallback_title="", forms=forms)
 
 
+@pytest.mark.parametrize("kind", ["forest", "table"])
+@pytest.mark.parametrize(
+    ("source", "strict", "head"),
+    [
+        ("contrasts", False, "Likely range (adjusted for 16 comparisons)"),
+        ("contrasts", True, "Interval it is called on (adjusted for 16 comparisons)"),
+        ("readings", False, "Likely range (adjusted for 16 comparisons)"),
+        ("readings", True, "Range the margin is read on"),
+    ],
+)
+def test_a_chart_and_a_table_of_changes_head_their_ranges_alike(
+    source: str, strict: bool, head: str, kind: str
+) -> None:
+    """By what they are and no level: a stored input holds no likely range, so its changes are shown by the intervals its
+    calls and its margins are read on."""
+    held = ReportInput.model_validate(snapshot_of("prototype3/kairo").report_input)
+    asked = {"measures": [_COST]} if source == "contrasts" else {}
+    drawn = _drawn(strict_only(held) if strict else held, kind, source=source, **asked).chart
+    heads = [column.header for column in drawn.columns] if isinstance(drawn, TableBlock) else drawn.values_table()[0]
+    assert head in heads and not any("%" in one for one in heads), heads
+
+
 def _rows(drawn: PageChart) -> dict[str, Any]:
     """A change chart's rows, by arm."""
     assert isinstance(drawn.chart, ChartBlock)
@@ -109,8 +144,8 @@ def _said(text: str, held: ReportInput) -> str:
 @pytest.mark.parametrize(
     ("luck", "share", "said", "tag", "verdict"),
     [
-        (0.00000145, "under 0.1%", "under 0.1% of the time", "clear", "clearly worse"),
-        (0.055, "6%", "6% of the time", "likely", "likely worse"),
+        (0.00000145, "under 0.1%", "under 0.1% of the time", "shown", "shown worse"),
+        (0.055, "6%", "6% of the time", "likely, not shown", "likely worse, not shown"),
         (0.17, "17%", "17% of the time", "could be chance", "no clear difference"),
         (1.0, "100%", "almost always", "could be chance", "no clear difference"),
     ],
@@ -137,13 +172,13 @@ def test_a_luck_key_refuses_every_other_filter_and_no_other_figure_takes_its_own
 
 def test_a_verdict_reads_its_measures_better_direction() -> None:
     held = _held({(_QWEN, _COST): 0.0001})
-    assert _said(f"{{contrast.{_QWEN}.{_COST}.verdict}}", held) == "costs 28% more (clear)", "a cost says what it did"
+    assert _said(f"{{contrast.{_QWEN}.{_COST}.verdict}}", held) == "costs 28% more (shown)", "a cost says what it did"
 
 
 def test_an_equivalent_contrast_keeps_that_it_is_within_the_margin() -> None:
     held = _held({(_QWEN, _CHARACTER): 0.6}, verdict="equivalent")
     said = _said(f"{{contrast.{_QWEN}.{_CHARACTER}.verdict}}", held)
-    assert said == "no clear difference, within the margin"
+    assert said == "no worse than the margin", "what its margin's own test shows, whatever luck would do"
 
 
 def test_an_undecided_contrast_with_no_luck_says_no_figure_is_held() -> None:
@@ -155,7 +190,8 @@ def test_a_reading_s_verdict_reads_the_luck_of_the_pass_rates_contrast() -> None
     aspect = report_input_of("r5").aspects[0].id
     key = f"{{aspects.{aspect}.reading.{_QWEN}.verdict}}"
 
-    assert _said(key, _held({(_QWEN, "passed"): 0.055})) == "likely worse, within the margin"
+    assert _said(key, _held({(_QWEN, "passed"): 0.03})) == "shown worse, within the margin"
+    assert _said(key, _held({(_QWEN, "passed"): 0.055})) == "no worse than the margin"
     assert _said(key, _held({})) == "worse", "the pipeline's reading where no luck is held (owner ruling, 2026-12-24)"
 
 
@@ -172,7 +208,9 @@ def test_a_change_running_against_its_contrast_reads_no_luck() -> None:
     theirs = change_luck(held, _CONTROL, _QWEN, _CHARACTER, 0.05)
 
     assert ours is not None and theirs is not None
-    assert (ours.said, theirs.said) == ("likely worse", "likely better"), "one luck, read from each arm's side"
+    assert (ours.said, theirs.said) == ("likely worse, not shown", "likely better, not shown"), (
+        "one luck, read from each arm's side"
+    )
     assert change_luck(held, _QWEN, _CONTROL, _CHARACTER, 0.05) is None
     assert change_luck(held, _QWEN, _OTHER, _CHARACTER, -0.05) is None, "no contrast is between two candidates"
 
@@ -198,8 +236,8 @@ def _ranged(lucks: Mapping[tuple[str, str], float], **changed: Any) -> ReportInp
 @pytest.mark.parametrize("kind", ["forest", "diverging_bars", "dot_interval"])
 def test_a_change_charts_rows_say_their_luck_and_none_is_picked_out(kind: str) -> None:
     for other, verdict, tag in (
-        (0.0001, "clearly worse (luck under 0.1%)", "clear"),
-        (0.055, "likely worse (luck 6%)", "likely"),
+        (0.0001, "shown worse (luck under 0.1%)", "shown"),
+        (0.055, "likely worse, not shown (luck 6%)", "likely, not shown"),
         (0.4, "no clear difference (luck 40%)", "could be chance"),
     ):
         held = _held({**_LUCKS, (_OTHER, _CHARACTER): other})
@@ -218,8 +256,8 @@ def test_a_change_charts_values_table_prints_luck_and_verdict_in_columns_of_thei
 
     assert heads[-2:] == [LUCK_HEADER, SO_HEADER], heads
     assert [row[-2:] for row in body] == [
-        ["under 0.1% of the time", "clearly worse"],
-        ["6% of the time", "likely worse"],
+        ["under 0.1% of the time", "shown worse"],
+        ["6% of the time", "likely worse, not shown"],
     ]
 
 
@@ -233,19 +271,19 @@ def test_every_source_drawing_one_gap_says_its_one_luck() -> None:
     )
 
     assert {arm: row.read.so for arm, row in contrasts.items()} == {arm: row.read.so for arm, row in figures.items()}
-    assert next(iter(_rows(compared).values())).read.so == contrasts[_QWEN].read.so == "clearly worse"
-    assert readings[_QWEN].read.so == "likely worse, within the margin"
+    assert next(iter(_rows(compared).values())).read.so == contrasts[_QWEN].read.so == "shown worse"
+    assert readings[_QWEN].read.so == "no worse than the margin"
     assert readings[_OTHER].read.said == LUCK_UNKNOWN, "a row with none beside one that has it"
 
 
-def test_a_table_of_contrasts_says_each_luck_and_colours_the_verdict_by_it() -> None:
+def test_a_table_of_contrasts_says_each_luck_and_colours_the_verdict_that_is_shown() -> None:
     drawn = _drawn(_held(_LUCKS), "table", source="contrasts", measures=[_CHARACTER])
     assert isinstance(drawn.chart, TableBlock)
 
     assert [column.header for column in drawn.chart.columns][-2:] == [LUCK_HEADER, SO_HEADER]
     assert [(row["luck"].value, row["so"].value, row["so"].status) for row in drawn.chart.rows] == [
-        ("under 0.1% of the time", "clearly worse", "bad"),
-        ("6% of the time", "likely worse", "warn"),
+        ("under 0.1% of the time", "shown worse", "bad"),
+        ("6% of the time", "likely worse, not shown", "neutral"),
     ]
 
 
@@ -262,7 +300,7 @@ def test_a_gate_matrix_of_readings_says_the_luck_in_its_pill_and_its_reasons() -
     assert isinstance(drawn.chart, ChartBlock) and isinstance(drawn.chart.data, GateMatrixChart)
     cell = drawn.chart.data.rows[0].cells[0]
 
-    assert cell.status == "warn" and cell.label.startswith("Likely worse"), cell
+    assert cell.status == "neutral" and cell.label.startswith("Likely worse, not shown"), cell
     assert "Luck alone would do this 6% of the time" in (cell.reasons or [])
 
 
@@ -277,8 +315,8 @@ def test_a_change_chart_draws_the_range_its_luck_agrees_with(kind: str) -> None:
 
     assert (rows[_QWEN].lo, rows[_QWEN].hi) == pytest.approx((-10.0, -2.0))
     assert (rows[_OTHER].lo, rows[_OTHER].hi) == pytest.approx((-9.0, 2.0))
-    assert isinstance(drawn.chart, ChartBlock) and drawn_head(drawn.chart.data) == "likely range, 90%"
-    assert "Likely range, 90%" in drawn.chart.values_table()[0]
+    assert isinstance(drawn.chart, ChartBlock) and drawn_head(drawn.chart.data) == "Likely range"
+    assert "Likely range" in drawn.chart.values_table()[0]
     assert not [note for note in drawn.notes if explains_strict_intervals(note)]
 
 
@@ -286,7 +324,7 @@ def test_a_table_prints_the_likely_range_and_never_the_strict_interval_under_its
     held = _ranged({(_QWEN, _CHARACTER): 0.055, (_OTHER, _CHARACTER): 0.2}, interval=(-0.12, 0.05))
     drawn = _drawn(held, "table", source="contrasts", measures=[_CHARACTER])
     assert isinstance(drawn.chart, TableBlock)
-    (at,) = [column.key for column in drawn.chart.columns if column.header == "Likely range, 90%"]
+    (at,) = [column.key for column in drawn.chart.columns if column.header == "Likely range"]
     first, second = [row[at].value for row in drawn.chart.rows]
 
     assert first == "-9 to -0.5 pts", "the range"
@@ -316,7 +354,7 @@ def test_a_chart_with_its_margin_drawn_keeps_the_strict_interval_and_says_what_i
     assert (row.lo, row.hi) == pytest.approx(tuple(float(end) for end in reading.within_interval))
     (note,) = [note for note in drawn.notes if explains_strict_intervals(note)]
     # A margin is read at its own level, beside what is called (owner ruling, 2026-12-24), so it allows for no others.
-    assert "which the margin is read on" in note and "allows for" not in note
+    assert "because the margin is read by a test of its own" in note and "allows for" not in note
 
 
 def test_two_arms_compared_draw_the_range_from_the_first_arms_side() -> None:
@@ -325,7 +363,7 @@ def test_two_arms_compared_draw_the_range_from_the_first_arms_side() -> None:
         held, "diverging_bars", source="compare", measures=[_CHARACTER], arms=[_CONTROL, _QWEN], strata=["overall"]
     )
     (row,) = _rows(drawn).values()
-    assert (row.lo, row.hi) == pytest.approx((2.0, 10.0)) and row.read.so == "clearly better"
+    assert (row.lo, row.hi) == pytest.approx((2.0, 10.0)) and row.read.so == "shown better"
 
 
 def test_a_delta_over_shared_cases_is_drawn_from_their_own_level() -> None:
@@ -364,9 +402,9 @@ def test_a_judged_reading_better_down_is_said_so_everywhere() -> None:
     def with_judged(one: Any) -> ReportInput:
         return held.model_copy(update={"judged": {**held.judged, _CHARACTER: one}})
 
-    assert _said(key, with_judged(judged)) == "clearly better", "fewer false claims"
-    assert _said(key, with_judged(unknown)) == "clearly lower", "a claim reading whose direction is not held"
-    assert _said(key, held) == "clearly worse", "a rubric's score"
+    assert _said(key, with_judged(judged)) == "shown better", "fewer false claims"
+    assert _said(key, with_judged(unknown)) == "shown lower", "a claim reading whose direction is not held"
+    assert _said(key, held) == "shown worse", "a rubric's score"
 
 
 # --- the chart's own furniture -------------------------------------------------------------------------------------
@@ -416,7 +454,7 @@ def test_a_phone_s_chart_prints_the_short_note_and_a_wide_one_the_whole() -> Non
     assert {float(width) < 480 for width, _ in pictures} == {True, False}, "the page draws both"
     for width, picture in pictures:
         printed = re.sub(r"<title>.*?</title>", "", picture)
-        assert ("(clear)" in printed) is (float(width) < 480), width
+        assert ("(shown)" in printed) is (float(width) < 480), width
 
 
 # --- the arm's name ------------------------------------------------------------------------------------------------

@@ -284,7 +284,7 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
     # on: six cases one way and none the other is what the bet on each case's direction decides on.
     assert lead == (
         f"**{_ADVICE}{right.heading}: {right.words}. Over 30 paired cases, same is 20 points ahead of current. The "
-        "interval puts same up to 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
+        "likely range puts same up to 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
     )
     assert "Exploratory comparison." in campaign_report_markdown(page).splitlines()
     assert "same" in right.words and "current" in right.words
@@ -295,8 +295,9 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
 
 async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_on_the_pass_rate() -> None:
     """A campaign stored with no graders' order, as every campaign filed before the order was, asking no question and
-    reading no classifier, leads as it did: on the pass rate, every grader's reading together, which the page's one
-    exploratory line marks a lead. The same campaign stating its order leads on its first grader."""
+    reading no classifier, leads as it did: on the pass rate, every grader's reading together, which is its first
+    grader's on every trial here and takes that one's call. The same campaign stating its order leads on its first
+    grader."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=4, leaks=0)},
@@ -319,8 +320,8 @@ async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_o
     (row,) = result.page.readings.readings
     lead, _ = _bold(build_campaign_report(unstated, result.page.readings, reports))
     assert lead == (
-        "**Pass rate: same is 20 points higher than current, likely better: luck alone would do this 3% of the time. Of 30 "
-        "cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 points better.**"
+        "**Pass rate: same is 20 points higher than current, shown better: luck alone would do this 5% of the time. Of 30 "
+        "cases each, current passed 20 and same 26. The likely range puts same between 0.1 and 48 points better.**"
     )
     led, _ = _bold(build_campaign_report(stated, result.page.readings, reports))
     assert led.startswith(f"**{_ADVICE}Right score: ") and led.endswith(".**") and ", a lead" not in led
@@ -357,7 +358,7 @@ async def test_with_no_question_the_lead_is_the_classifier_s_accuracy_in_the_asp
     assert accuracy.heading == "Accuracy"
     assert lead == (
         f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Over 30 paired cases, same is 20 points ahead of current. "
-        "The interval puts same up to 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
+        "The likely range puts same up to 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
     )
     assert "same" in accuracy.words and "current" in accuracy.words
     assert warning.startswith("**same may do worse than current on the No secret score guardrail")
@@ -392,9 +393,9 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     assert row.confirmatory
     lead, warning = _bold(page)
     assert lead == (
-        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. Luck alone would do "
+        f"**Pass rate: v2 is 65 points higher than production, {READING_WORDS[row.reading]}: luck alone would do "
         "this under 0.1% of the time. Of 20 cases each, production passed 6 and "
-        "v2 19. The interval puts v2 between 38 and 90 points better.**"
+        "v2 19. The likely range puts v2 between 38 and 90 points better.**"
     )
     assert warning == "**v2 may do worse than production on the reply polite (judged) guardrail on billing.**"
     html = header_html(page)
@@ -406,12 +407,12 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     [
         (
             19,
-            "v2 against production shown better. Luck alone would do this 0.2% of the time",
+            "v2 is 55 points higher than production, shown better: luck alone would do this 0.2% of the time",
             "The likely range puts v2 between 27 and 83 points better.",
         ),
         (
             0,
-            "v2 against production shown worse. Luck alone would do this 2% of the time",
+            "v2 is 40 points lower than production, shown worse: luck alone would do this 2% of the time",
             "The likely range puts v2 between 12 and 67 points worse.",
         ),
         (
@@ -491,7 +492,7 @@ def _aspect_line_lead(shape: Any) -> str:
     ("question", "lead_said"),
     [
         ("", "no clear difference from C for Bad or R-ground on the pass rate."),
-        (QUESTION, "Reply cites policy check: Bad worse than C."),
+        (QUESTION, "Reply cites policy check: Bad shown worse than C."),
     ],
     ids=["exploratory", "declared"],
 )
@@ -533,7 +534,7 @@ def test_a_listing_of_several_aspects_reads_a_tied_aspect_by_what_separates_its_
     verdict = analysis_lead(stored, bundle=bundle).verdict
 
     grounding, tone = verdict.split("; tone: ")
-    assert grounding == "grounding: Reply cites policy check: Bad worse than C"
+    assert grounding == "grounding: Reply cites policy check: Bad shown worse than C"
     assert "Reply cites" not in tone, "an aspect whose rate differs reads its rows"
 
 
@@ -614,7 +615,7 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
     (lead,) = _warned(page.blocks, "verdict")
 
     assert not arms_tie_on_pass_rate(shape.bundles["billing"])
-    assert lead.startswith("Pass rate: v2 against production no worse than the margin.")
+    assert lead.startswith("Pass rate: v2 is level with production, no worse than the margin.")
     assert page.aspects[0].shows == "v2 no worse than the margin"
 
 

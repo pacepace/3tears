@@ -62,6 +62,7 @@ from threetears.evals.analysis.report.campaign.scorecard import (
     change_size,
     frontier_blocks,
     measure_blocks,
+    marked_lead,
     measured_figure,
     pair_blocks,
     pairs_words,
@@ -383,7 +384,7 @@ def _lead_blocks(
     grader's measure or check they tie on (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on`) is passed over
     for the next one listed. Where they tie on the pass rate
     (:func:`~threetears.evals.analysis.report.verdict.arms_tie_on_pass_rate`), the aspect's own verdict line leads, on
-    the first reading that does separate the arms (``Reply cites policy check: Bad worse than C.``), or where none does
+    the first reading that does separate the arms (``Reply cites policy check: Bad shown worse than C.``), or where none does
     on the plain conclusion that the evidence leaves them undecided, never listing what was compared; a choice,
     which reads its arms on the pass rate alone, leads on that plain conclusion (``The evidence leaves C,
     R-ground and Bad undecided.``). The tied rows and pairs stay in the scorecard as data. Each aspect's advice
@@ -499,19 +500,20 @@ def _lead_blocks(
                 held = row_held(row, report.bundle, readings.control)
                 said = row_sentence(row, readings.control_label, luck=luck, size=change_size(row, forms), held=held)
                 by_luck = by_luck or luck is not None
-                decision = f"{words.heading}{on}: {said}{'' if row.confirmatory or not asked else ', a lead'}"
+                decision = f"{words.heading}{on}: {said}{marked_lead(row, luck) if asked else ''}"
                 # The decision is what the page sets in bold; the figure it is read from follows it, regular.
-                by_figure = luck is not None and row.reading == "unclear"
-                against = f"; {MARGIN_UNCLEAR}" if by_figure and row.margin is not None else ""
-                held_open = luck.unknown_said(row.arm_label, readings.control_label) if luck is not None else None
-                if by_figure and luck is not None and luck.undecided:
-                    closed = f"{decision}: {held_open}{against}."
-                elif by_figure and luck is not None:
-                    chance = "" if luck.opposed else f": luck alone would do this {luck.figure}"
-                    closed = f"{decision}{chance}{against}."
-                    closed += f" {held_open}." if held_open else ""
+                against = f"; {MARGIN_UNCLEAR}" if row.reading == "unclear" and row.margin is not None else ""
+                # One the margin decides says its luck in a sentence of its own.
+                if luck is None or row.reading == "within_margin":
+                    closed = f"{decision}{against if luck is not None else ''}."
                 else:
-                    closed = f"{decision}."
+                    held_open = luck.unknown_said(row.arm_label, readings.control_label)
+                    if luck.undecided and row.reading == "unclear":
+                        closed = f"{decision}: {held_open}{against}."
+                    else:
+                        chance = "" if luck.silent else f": {luck.alone[0].lower()}{luck.alone[1:].removesuffix('.')}"
+                        closed = f"{decision}{chance}{against}."
+                        closed += f" {held_open}." if held_open else ""
                 figures_said = row_figures(
                     row,
                     readings.control_label,

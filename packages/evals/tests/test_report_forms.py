@@ -307,11 +307,11 @@ def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> N
         assert (change.digits, change.unit) == (change.text.removesuffix(" pts"), "pts")
         assert interval.digits == f"{interval.low_digits} to {interval.high_digits}"
         assert interval.text == f"{interval.digits} pts"
-        assert (line["change"].text, line["interval"].text) == (change.text, interval.digits)
+        assert (line["change"].text, line["interval"].text) == (change.text, interval.text)
         assert "range" not in line
     drawn = (changes[0].figure, aspects.rows[0]["interval"].text)
     # Its narrowest interval, the campaign's own call's (owner ruling, 2026-12-24), is under ten points wide.
-    assert drawn == ("23.0% · +2.5 pts", "-2.9 to +7.9")
+    assert drawn == ("23.0% · +2.5 pts", "-2.9 to +7.9 pts")
 
 
 def test_a_measurement_s_scorecard_reads_as_its_forms() -> None:

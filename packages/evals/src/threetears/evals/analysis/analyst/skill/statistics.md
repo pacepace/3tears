@@ -10,8 +10,8 @@ A comparison carries a **luck figure** (`….luck`): if both arms behaved alike,
 
 | Luck | Tag | What you write |
 |---|---|---|
-| under 1% | clear | The difference, flatly. |
-| 1% to 10% | likely | The direction, as likely: "likely worse on arrival". |
+| 5% or less | shown | The difference, flatly. |
+| over 5%, to 10% | likely, not shown | The direction, as likely: "likely worse on arrival, not shown". |
 | over 10% | could be chance | "No clear difference", naming no direction. |
 
 **Everything else is a lead,** and its tag says so: "10 points lower (a lead)". Its luck is its own, and among many comparisons a few look unlikely by luck alone. Give a lead by its numbers and call it one, never shown or clear. The call does not rest on one, cost aside: a cost gap luck can't explain may settle a call whose quality shows no clear difference.

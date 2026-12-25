@@ -54,7 +54,10 @@ async def test_a_campaign_of_one_aspect_has_one_row_and_its_fold_holds_the_aspec
     table = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects")
     assert len(table.rows) == 1
     # A first look with none planned may spend half of the 5% (owner ruling, 2026-12-24).
-    assert "The interval is read at 97.5%, not 95%: a look may spend only its part" in campaign_report_markdown(page)
+    assert (
+        "Each likely range is read on its own, at 97.5%. The 97.5% is above 95% because a look may spend only its part of the "
+        "5% chance of a false call."
+    ) in campaign_report_markdown(page)
     (fold,) = page.aspects
     html = campaign_report_html(page)
     own = report_html(fold.report)

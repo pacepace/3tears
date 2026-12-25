@@ -72,7 +72,7 @@ _ADVICE = "Advice: switch to v2, though the gap could still be luck. At worst it
 #: prints them.
 _LEAD = (
     "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or "
     "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
     "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
@@ -299,12 +299,13 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert "not adopted" not in "\n".join(lines)
     # The question asks whether v2 does better and writes no margin (a superiority question): the pass rate is read
     # against zero both ways, so no line says it is never shown worse, no margin is filed, and the row reads not
-    # separated, its interval reaching below zero.
+    # separated, its interval reaching below zero. The question is asked of the whole invoice, so the rate over every
+    # check is a lead: its luck, and no word for it.
     assert not [line for line in lines if line.startswith("On classify, the evidence cannot tell a drop")]
     assert module.invoices.margin is None and result.margin is None
     assert (
-        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 12% of the time | no clear difference | -4 to "
-        "+37 | — | No call |"
+        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 12% of the time | a lead | -4 to +37 pts | — | "
+        "No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)
 

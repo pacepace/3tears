@@ -1157,7 +1157,8 @@ class _Builder:
 
     def side_by_side(self, aspect: AnalysisContextBundle) -> list[Contrast]:
         """In a campaign with no control, an aspect's arms compared over the cases they share, the least likely by luck
-        first: what a reader is told of two arms no test compared, so each reads untested and its reason says so.
+        first: a pair of pass rates the campaign is decided on holds the luck it is called by, any other comparison is a
+        lead, and each one's reason says which.
 
         Each arm against the campaign's reference on everything the bundle holds case by case. With no arm marked, every
         pair of arms on what page one's table opens on (the pass rate, cost per reply and the primary judged dimension),
@@ -1222,7 +1223,7 @@ class _Builder:
             aspect=aspect.aspect,
             verdict="untested",
             delta=delta,
-            reason=_NO_CONTROL,
+            reason=_PAIR_DECIDES if "luck_over" in luck else _PAIR_LEADS if luck.get("lead") else _PAIR_HELD,
             n_cases=len(after),
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
@@ -1704,8 +1705,13 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
 #: Why a contrast on a measure with no better direction carries no verdict.
 _NO_BETTER_END = "Neither direction is better on this measure, so it is described and never tested."
 
-#: Why a contrast in a campaign with no control carries no verdict.
-_NO_CONTROL = "The campaign names no control, so no test compared these arms: a lead, never a finding."
+#: What a contrast in a campaign with no control is to it: a pair of arms' pass rates it is decided on, any other
+#: comparison, or one a run or a late version holds back.
+_PAIR_DECIDES = (
+    "The campaign names no control: it is decided on the pass rate of every two arms, and this is one of those."
+)
+_PAIR_LEADS = "The campaign names no control and is not decided on this comparison: a lead."
+_PAIR_HELD = "The campaign names no control, and nothing is claimed of this comparison."
 
 #: The most arms every pair of which is compared where no arm is the reference: 28 pairs.
 _EVERY_PAIR = 8

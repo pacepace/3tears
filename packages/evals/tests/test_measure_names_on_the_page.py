@@ -184,9 +184,9 @@ def test_every_table_names_each_check_by_its_name(page: str) -> None:
         (
             "campaign",
             "Decide by what is proven: this comparison is tested at a set number of cases. "
-            f"{LONG_NAME}: v2 worse than production.",
+            f"{LONG_NAME}: v2 shown worse than production.",
         ),
-        ("aspect", f"{LONG_NAME}: v2 worse than production; Pass rate: v2 worse than production."),
+        ("aspect", f"{LONG_NAME}: v2 shown worse than production; Pass rate: v2 shown worse than production."),
     ],
 )
 def test_the_lead_names_the_check_it_reads_by_its_name(page: str, lead: str) -> None:
@@ -213,7 +213,7 @@ def test_the_glossary_defines_each_check_s_name_by_its_expression_the_one_place_
 
 def test_a_lead_s_name_links_its_glossary_entry_and_no_attribute_carries_the_expression() -> None:
     said = _rendered("campaign", "html")
-    link = re.search(rf'<a href="#[^"]+" title="([^"]*)">{LONG_NAME}</a>: v2 worse than production', said)
+    link = re.search(rf'<a href="#[^"]+" title="([^"]*)">{LONG_NAME}</a>: v2 shown worse than production', said)
     assert link is not None
     # The expression is a host's text: the hover says where it is, and no attribute anywhere carries it.
     assert link.group(1) == escape(CHECK_LINK_TITLE)

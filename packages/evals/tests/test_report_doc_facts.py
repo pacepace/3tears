@@ -710,8 +710,9 @@ def _wordless(doc: dict[str, Any]) -> None:
             evidence["caption"] = "A block."
 
 
-def _untagged(**fields: str) -> list[EditorFact]:
-    """The fact over a page comparing 1017's pass rate with September's, luck 6%, and its cost, luck 30%."""
+def _untagged(*, luck: float = 0.06, ceiling: bool = False, **fields: str) -> list[EditorFact]:
+    """The fact over a page comparing 1017's pass rate with September's, ``luck`` or, a ``ceiling``, at most that, and its
+    cost, luck 30%."""
 
     def write(doc: dict[str, Any]) -> None:
         _wordless(doc)
@@ -728,9 +729,19 @@ def _untagged(**fields: str) -> list[EditorFact]:
         read_against_no_margin(data)
         for contrast in data["contrasts"]:
             if contrast["arm"] == "1017" and contrast["measure"] in ("passed", FLOOR_COST_MEASURE):
-                contrast["luck"] = 0.06 if contrast["measure"] == "passed" else 0.3
+                contrast["luck"] = luck if contrast["measure"] == "passed" else 0.3
+                contrast["luck_at_most"] = ceiling and contrast["measure"] == "passed"
 
     return _of(_facts(_STORED_KAIRO, doc_change=write, input_change=read), _UNTAGGED)
+
+
+def test_a_ceiling_that_rules_nothing_out_is_said_to_the_editor_by_its_words_alone() -> None:
+    """A quick comparison's luck of up to all of it is printed nowhere, so the editor is told what the row says and no way
+    it runs."""
+    (held,) = _untagged(headline="Switch.", luck=0.6, ceiling=True)
+    (capped,) = _untagged(headline="Switch.", luck=1.0, ceiling=True)
+    assert ": no clear difference, luck 60%. " in f"{held.fact} "
+    assert ": no clear difference. " in f"{capped.fact} "
 
 
 def test_the_headline_is_read_beside_the_luck_of_every_row_page_one_compares() -> None:
@@ -847,7 +858,7 @@ def test_a_clear_difference_on_a_recommended_arm_the_document_never_mentions_is_
     (fact,) = _unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), _apart("1017", "greeting_warmth", 0.1, 0.05))
 
     assert fact.figures[0] == "arm:1017"
-    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% is likely, not clear"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% comes up on any campaign"
 
 
 @pytest.mark.parametrize("said", ["key", "block"])
@@ -947,7 +958,8 @@ def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_an
     assert not _unsaid(
         _apart("1017", "calls_three_times", -0.53, 0.0001),
         _apart("1017", "never_topped_up", 0.53, 0.0001),
-        _apart("1017", "production_replicating_cost", 0.001, 0.0001),
+        # Shown, as its stored verdict says, so the fields that cite it untagged claim no more than its luck does.
+        {**_apart("1017", "production_replicating_cost", 0.001, 0.0001), "verdict": "regressed"},
         doc_change=says,
     )
 

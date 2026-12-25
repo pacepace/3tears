@@ -13,7 +13,7 @@ run. Each is a claim about the mean over cases like these, whatever pattern they
 a test of that: it is exact for arms that behave alike on each case, and too eager on a skewed difference whose mean is
 zero. They read :mod:`~threetears.evals.analysis.stats` (``tests/test_what_each_test_decides.py`` holds both halves).
 
-How often the figure reads 10% or less, and 1% or less, between identical arms, and that the range agrees with it, is
+How often the figure reads 10% or less, and 5% or less, between identical arms, and that the range agrees with it, is
 counted by ``tests/stats_certificate.py`` (the ``luck.*`` claims).
 """
 
@@ -52,7 +52,7 @@ _LUCK_STEPS = 1_000
 _LUCK_SUMS = 200_000
 
 
-#: Luck past this could easily give the gap: the edge of a reader's "likely", and the share a reader's own
+#: Luck past this could easily give the gap: the most a gap that is not shown reads as likely at, and the share a reader's own
 #: :func:`luck_range` leaves out, so it holds zero exactly where the figure beside it reads as chance.
 LUCK_EDGE: Final[float] = 0.10
 
@@ -153,11 +153,11 @@ def luck_p(control: Sequence[float], contrast: Sequence[float], *, paired: bool)
 
 #: How many times noisier one arm's per-case values are than the other's, for being averaged over fewer trials, at which
 #: :func:`luck_p` is withheld: at this many and past it. By simulation, 20 cases and identical arms on a skewed cost (log-normal, sigma 1.5), 12,000
-#: to 20,000 runs a row, "clear" (due 1%) and "likely" or clearer (due 10%) came up: 6 trials against 6, 1.1% and 10.3%;
+#: to 20,000 runs a row, a luck of 1% or less (due 1%) and one of 10% or less (due 10%) came up: 6 trials against 6, 1.1% and 10.3%;
 #: 6 against 4 (1.5), 1.2% and 10.8%; 3 against 2 (1.5), 1.3% and 10.7%; two cases of 20 cut to one trial (1.5), 1.0% and
 #: 10.3%; 6 against 3 (2), 1.7% and 11.4%; 6 against 2 (3), 2.7% and 13.8%; 6 against 1 (6), 5.7% and 18.3%. A stray
 #: missing trial, or a tenth of one arm's trials missing at random (1.14), moves nothing that shows. The rows at 1.5 are
-#: withheld with those past it (owner ruling, 2026-12-23): two of the three read "likely" more often than they are due.
+#: withheld with those past it (owner ruling, 2026-12-23): two of the three read 10% or less more often than they are due.
 _LUCK_UNEVEN: Final = 1.5
 
 

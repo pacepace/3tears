@@ -180,18 +180,14 @@ def _doc_page(name: str) -> DocPage:
 
 
 def test_a_written_report_states_its_main_level_once_across_its_claims() -> None:
-    """s2's written report draws three charts at 95%: the first states it, the others are drawn without a head. s1's
-    draws the level its calls are made at four times, a margin's level once and 95% twice: that level heads its first
-    chart alone, and each other chart keeps a head of its own, the mark of a level other than the main one (owner ruling,
-    2026-12-24: 99.84% is each interval's own, and the 95% the calls are held to together is none's). A margin read at a
-    first look with none planned is read at 97.5%."""
+    """s2's written report draws three charts of its arms' own figures at 95%: the first states it, the others are drawn
+    without a head. s1's draws two of them beside five of changes, which are headed by what their ranges are and no level
+    (owner ruling, 2026-12-25): both of its own figures then state their 95%, since a head left empty would read as the range
+    of the chart before it."""
     plain = _drawn_heads(doc_page_html(_doc_page("prototype2/s2"), static=True))
     assert plain == ["$ per 1,000 replies · 95% intervals"] * 3, plain
     mixed = _drawn_heads(doc_page_html(_doc_page("prototype2/s1"), static=True))
-    adjusted = "99.84% intervals (adjusted for 18 comparisons)"
-    margin = ["97.5% intervals, not 99.84%"] * 3
-    own = ["95% intervals, not 99.84%"] * 3
-    assert mixed == [adjusted] * 3 + margin + ["$ per 1,000 replies · 95% intervals, not 99.84%"] * 3 + own, mixed
+    assert mixed == ["$ per 1,000 replies · 95% intervals"] * 3 + ["95% intervals"] * 3, mixed
 
 
 def _own_heads(page: DocPage) -> list[str]:
@@ -209,7 +205,8 @@ def test_the_written_reports_draw_the_levels_the_test_reads() -> None:
     ]
     s1 = [head for head in _own_heads(_doc_page("prototype2/s1")) if head]
     assert (
-        s1.count("99.84% intervals (adjusted for 18 comparisons)") == 4
+        s1.count("Range the margin is read on (adjusted for 18 comparisons)") == 3
+        and s1.count("Range the margin is read on") == 1
+        and s1.count("Interval it is called on (adjusted for 18 comparisons)") == 1
         and sum(head.endswith("95% intervals") for head in s1) == 2
-        and s1.count("97.5% intervals") == 1
-    )
+    ), s1

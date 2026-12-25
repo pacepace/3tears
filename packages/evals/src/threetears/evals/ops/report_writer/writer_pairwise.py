@@ -22,8 +22,8 @@ arm's page of the same case, it shows. This pass asks that question
 - **Priced before it is paid for.** Every call, parse retries included, is admitted against the host's out-of-run cap
   under purpose ``judge`` before the first is sent; a pass the cap cannot cover is refused with nothing spent.
 - **The verdict.** Each case's candidate share (:func:`~threetears.evals.ops.report_writer.preference.case_preference`)
-  is read against the control's, one minus it, paired on the range 0 to 1, by the bounded test and interval every rate
-  contrast reads (:func:`~threetears.evals.analysis.stats.bounded_separation_p`,
+  is read against the control's, one minus it, paired on the range 0 to 1, by the bounded test and interval a score
+  with a declared range reads (:func:`~threetears.evals.analysis.stats.bounded_separation_p`,
   :func:`~threetears.evals.analysis.stats.bounded_difference_interval`). Its family is this one reading, so its
   adjusted p is its p. The same reading over the pairs whose two pages were both stored finished is reported beside
   it, since a draft's page carries its open editor findings and a judge may simply prefer the page without them.

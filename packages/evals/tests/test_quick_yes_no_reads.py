@@ -12,6 +12,7 @@ costs such a reading nothing.
 from __future__ import annotations
 
 import asyncio
+import re
 import threading
 from collections import Counter
 from collections.abc import Callable, Collection, Mapping, Sequence
@@ -36,6 +37,10 @@ from threetears.evals.analysis.caveats import UnkeptPlan, plan_of
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.errors import UnstatedFigure
 from threetears.evals.analysis.report.figure_keys import resolve
+from threetears.evals.analysis.report.block_spec import block_look
+from threetears.evals.analysis.report.fact_arms import fact_arms
+from threetears.evals.analysis.report.forms import PageForms
+from threetears.evals.analysis.report.parts.full_results import every_table, laid_out
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_WITHHELD, QUICK_LUCK
@@ -330,8 +335,8 @@ async def test_a_call_stands_while_the_change_over_all_the_cases_is_one_every_re
         assert row.delta is not None and row.interval[0] <= row.delta <= row.interval[1]
         advice, proof = str(late).splitlines()[:2]
         assert advice == "yes no: Advice: switch to v2. At worst it is 13 points ahead of v1."
-        assert "v2 better than v1, decided at 6 cases when the evidence reached 21. " in proof
-        assert "Over 14 paired cases, v2 is 14 points ahead of v1. The interval puts v2 between " in proof
+        assert "v2 shown better than v1, decided at 6 cases when the evidence reached 21. " in proof
+        assert "Over 14 paired cases, v2 is 14 points ahead of v1. The likely range puts v2 between " in proof
         assert "Now," not in proof and "The evidence that" not in proof
 
 
@@ -358,7 +363,7 @@ async def test_a_margin_is_read_by_its_own_test_and_both_lines_name_that_figure(
     advice, proof = str(result).splitlines()[:2]
     assert advice == "yes no: Advice: keep v1. v2 could be up to 28 points behind v1, past the 5 points you allow."
     assert (
-        "The interval allows v2 to be as much as 34 points worse or 49 better. The margin is read by its own test, which "
+        "The likely range allows v2 to be as much as 34 points worse or 49 better. The margin is read by its own test, which "
         "allows v2 to be as much as 28 points worse. The evidence that v2 is better is strong (17); proving it needs evidence "
         "of 20."
     ) in proof
@@ -428,7 +433,7 @@ _WORSE = ("regressed", False, "worse", False, "keep", True)
     ("v1", "v2", "lost", "margin", "reads", "says"),
     [
         ([1] * 100, [1] * 100, ((), ()), 0.05, _INSIDE, "v2 against v1 no worse than the margin (margin 5 pts)"),
-        ([1] * 300, [0] * 9 + [1] * 291, ((), ()), 0.05, _DROP_INSIDE, "v2 worse than v1, within the margin"),
+        ([1] * 300, [0] * 9 + [1] * 291, ((), ()), 0.05, _DROP_INSIDE, "v2 shown worse than v1, within the margin"),
         ([0] * 10 + [1] * 90, [1] * 88 + [0] * 12, ((), ()), 0.10, _OPEN, "v2 behind v1, proof pending"),
         # Every answer of v2's that was graded is right, and the grader could not read the twelve that were not.
         ([1] * 60, [1] * 48 + [0] * 12, ((), range(48, 60)), 0.10, _OPEN, "12 of the arm's 60 trials were not graded"),
@@ -439,7 +444,7 @@ _WORSE = ("regressed", False, "worse", False, "keep", True)
             (range(700, 744), range(300, 344)),
             0.11,
             _WORSE,
-            "v2 worse than v1, decided at",
+            "v2 shown worse than v1, decided at",
         ),
     ],
     ids=["every case alike", "a drop inside", "open", "one side lost its wrong answers", "both lost, past it"],
@@ -863,11 +868,14 @@ async def test_malformed_answers_do_not_make_an_arm_the_better_one() -> None:
     ) in str(row.not_separated_reason)
 
 
-@pytest.mark.parametrize(("margin", "within"), [(0.25, True), (0.05, False)], ids=["inside", "past"])
+@pytest.mark.parametrize(
+    ("margin", "within"), [(0.25, True), (0.09, False), (0.05, False)], ids=["inside", "nearly inside", "past"]
+)
 async def test_a_margin_question_s_drop_is_judged_by_the_margin_everywhere(margin: float, within: bool) -> None:
     """Sixty cases six times each, 360 of 360 against 346: v2 is shown worse, and by 4 points. Allowed 25, it is within the
     margin, and the advice, the page and the build all go by that while the page still says it is worse. Allowed 5, its own
-    test leaves it up to 10, so the control is kept and the build fails."""
+    test leaves it up to 10, so the control is kept and the build fails. Allowed 9, that test holds evidence enough to advise
+    a switch and too little to show the drop inside: the build fails, so the advice keeps the control there too."""
     arms = {"v1": _arm("v1", [6] * 60), "v2": _arm("v2", [5] * 14 + [6] * 46)}
     result = await _compared(arms, 60, k=6, question="Is v2 no worse than v1?", margin=margin)
     (row,) = _rows(result)
@@ -875,11 +883,103 @@ async def test_a_margin_question_s_drop_is_judged_by_the_margin_everywhere(margi
     advice, proof = str(result).splitlines()[:2]
     if within:
         assert advice == "yes no: Advice: switch to v2. At worst it is 10 points behind v1."
-        assert "v2 worse than v1, within the margin, decided at " in proof
+        assert "v2 shown worse than v1, within the margin, decided at " in proof
     else:
-        assert advice == "yes no: Advice: keep v1. v2 could be up to 10 points behind v1, past the 5 points you allow."
-        assert "v2 worse than v1, decided at " in proof and "within the margin" not in proof
+        allowed = f"past the {100 * margin:.0f} points you allow"
+        assert advice == f"yes no: Advice: keep v1. v2 could be up to 10 points behind v1, {allowed}."
+        assert "v2 shown worse than v1, decided at " in proof and "within the margin" not in proof
     assert row.advice == ("switch" if within else "keep") and result.exit_code() == (0 if within else 4)
+
+
+def _held_too(case: Mapping[str, Any], answer: Any) -> bool:
+    """A second check, which passes two wrong answers of every three, and a right one on every case but the last two."""
+    return bool(case["n"] < 38 if answer else case["n"] % 3 != 0)
+
+
+@pytest.mark.parametrize("margin", [None, 0.1], ids=["no margin", "a margin"])
+@pytest.mark.parametrize("parted", ["no answer", "two checks"])
+async def test_a_pass_rate_the_question_is_not_asked_of_is_a_lead(parted: str, margin: float | None) -> None:
+    """A question asked of a check is not asked of a pass rate that is more than that check: v2 has no answer on 14 cases,
+    which the check leaves unread and the pass rate counts as failed, or a pass takes a second check too, which some right
+    answers fail. However rare the rate's drop is by luck, it is a number and no word on the page and to a writer, and the
+    page says beside it what the question is decided on."""
+    broke = _raising("v2", [1] * 40, at=range(14)) if parted == "no answer" else _arm("v2", [0] * 14 + [1] * 26)
+    graders = (_passed,) if parted == "no answer" else (_passed, _held_too)
+    arms = {"v1": _arm("v1", [1] * 40), "v2": broke}
+    result = await _compared(arms, 40, graders, k=1, question="Is v2 no worse than v1?", margin=margin)
+    (rate,) = [
+        row for row in result.report.bundle.multiple_comparisons.families[0].comparisons if row.reading == "trial"
+    ]
+    assert rate.verdict == "not_separated" and rate.bet_luck is not None and rate.bet_luck < 0.001
+    luck = comparison_change(result.report.bundle, rate)
+    assert luck is not None and (luck.lead, luck.at_most, luck.said) == (True, True, "a lead")
+    # Its range is the interval its bet leaves, at that interval's level, as a decided row's is.
+    assert luck.range == rate.interval and luck.range_level == pytest.approx(0.95)
+
+    page = campaign_report_markdown(result.page)
+    against = "; unclear against the margin" if margin is not None else ""
+    level = "65%" if parted == "no answer" else "60%"
+    decides = "; the question is decided on Passed score"
+    assert f"{level} · -35 pts (a lead (luck under 0.1%){against}{decides})" in page
+    assert "| -35 pts | under 0.1% of the time | a lead | -61 to -9 pts |" in page
+    assert (
+        f"v2 reads lower than v1, a lead (luck alone would do this under 0.1% of the time){against}{decides}." in page
+    )
+    # What the question is asked of keeps its word, where it is called.
+    shown = [line for line in page.splitlines() if line.startswith("| ") and "shown worse" in line]
+    assert all(line.startswith("| Passed score |") for line in shown)
+    assert bool(shown) == (parted == "two checks")
+
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    (read,) = [one for one in held.contrasts if one.kind == "trial"]
+    assert read.lead and read.luck == rate.bet_luck
+
+
+async def test_a_lead_beside_a_quick_question_keeps_its_interval_s_level_and_out_of_what_luck_would_give() -> None:
+    """With two versions compared every interval is at 97.5%, the lead's too. And the line on how many of the comparisons
+    luck alone would give a luck a gap is shown at counts none that is given no such word."""
+    broke = [0] * 14 + [1] * 26
+    arms = {"v1": _arm("v1", [1] * 40), "v2": _arm("v2", broke), "v3": _arm("v3", broke)}
+    result = await _compared(arms, 40, (_passed, _held_too), k=1, question="Is any version better than v1?")
+    bundle = result.report.bundle
+    (family,) = bundle.multiple_comparisons.families
+    rates = [comparison_change(bundle, row) for row in family.comparisons if row.reading == "trial"]
+    assert family.interval_level == pytest.approx(0.975) and len(rates) == 2
+    assert [None if luck is None else luck.range_level for luck in rates] == [family.interval_level] * 2
+
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    look = block_look(held, fact_arms(held))
+    (table,) = [one for one in every_table(held, look, forms=PageForms.of(held)) if one.name == "contrasts"]
+    laid = laid_out(table)
+    assert (
+        laid.said == "6 comparisons: 2 shown; 4 leads"
+        and "fewer than one of these 2 a luck of 5% or less" in " ".join(laid.lead)
+    )
+
+
+@pytest.mark.parametrize(
+    ("graded", "question"),
+    [(_passed, "Does v2 pass more often than v1?"), (grader(_scored, range=(0.0, 1.0)), None)],
+    ids=["yes/no", "a score"],
+)
+async def test_a_ceiling_that_rules_nothing_out_is_printed_as_no_figure(graded: Any, question: str | None) -> None:
+    """Two versions that pass as often leave no evidence either way, so the most luck could do is all of it: "luck 100%"
+    beside "no clear difference", or "almost always", would be said of a figure that measured nothing."""
+    arms = {"v1": _arm("v1", [1, 0] * 10), "v2": _arm("v2", [1, 0] * 10)}
+    result = await _compared(arms, 20, (graded,), k=1, question=question)
+    ((row,),) = [family.comparisons for family in result.report.bundle.multiple_comparisons.families]
+    assert row.verdict == "not_separated" and row.bet_luck == 1.0
+    page = campaign_report_markdown(result.page)
+    assert "| 0 pts | — | v2 level with v1, " in page
+    # The pass rate's own row says it in the scorecard's words, with no bracket after them.
+    assert ("50% · 0 pts (no clear difference) |" in page) == (question is not None)
+    for figure in ("luck 100%", "100% of the time", "almost always"):
+        assert figure not in page, figure
+    held = analyst_input(off_loop(assemble_campaign_bundle, result.host, result.campaign_id, result.scope_id))
+    (read,) = [one for one in held.contrasts if one.luck_at_most]
+    assert read.luck == 1.0
+    with pytest.raises(UnstatedFigure, match="rules nothing out"):
+        resolve(f"contrast.{read.arm}.{read.measure}.luck", held)
 
 
 async def test_a_margin_a_tie_could_still_be_past_says_how_far() -> None:
@@ -954,19 +1054,19 @@ async def test_a_called_row_s_page_says_its_luck_once(tmp_path: Path) -> None:
     looked before."""
     _, late = await _continued((8, 0), (0, 6), tmp_path)
     for page in (campaign_report_markdown(late.page), report_markdown(late.report)):
-        assert "shown better" in page or "likely better" in page or "clearly better" in page
+        assert "shown better" in page
         assert "no clear difference" not in page and "79%" not in page and "Interval it is called on" not in page
 
 
-async def test_a_difference_on_every_case_reads_clearly_whatever_it_was_called_at() -> None:
+async def test_a_difference_on_every_case_prints_the_luck_of_all_of_them() -> None:
     """One of two candidates loses all thirty cases. It was called at a handful of them, and every case since made luck less
-    likely, so the page says clearly worse and never keeps to the weaker word its call began at."""
+    likely, so the page prints that luck beside "shown worse", never the one its call began at."""
     arms = {"v1": _arm("v1", [1] * 30), "v2": _arm("v2", [0] * 30), "v3": _arm("v3", [1] * 30)}
     result = await _compared(arms, 30, k=1)
     row, luck = _luck_of(result)[0]
     assert row.decided_at_cases is not None and row.decided_at_cases < 30
     assert luck is not None and luck.luck < 0.001
-    assert "clearly worse" in campaign_report_markdown(result.page)
+    assert "| under 0.1% of the time | shown worse" in campaign_report_markdown(result.page)
 
 
 @pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
@@ -1015,7 +1115,8 @@ async def test_a_row_held_back_prints_no_luck_and_no_range(tmp_path: Path) -> No
         ((_, luck),) = _luck_of(result)
         assert luck is None
         for page in (campaign_report_markdown(result.page), report_markdown(result.report)):
-            assert "of the time" not in page and "clearly" not in page and "likely better" not in page
+            assert "of the time" not in page and "likely better" not in page
+            assert not [line for line in page.splitlines() if "| shown " in line or "v2 shown " in line]
         page = campaign_report_markdown(result.page)
         assert f"({why.short})" in page and why.long.format(which="these changes") in page
 
@@ -1025,6 +1126,57 @@ async def test_a_quick_page_says_its_luck_is_a_ceiling_over_every_read() -> None
     read."""
     result = await _compared({"v1": _arm("v1", [1] * 20), "v2": _arm("v2", [0] * 5 + [1] * 15)}, 20, k=1)
     assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in campaign_report_markdown(result.page)
+
+
+@pytest.mark.parametrize(
+    ("passes", "said", "print_says"),
+    [
+        ([1] * 15 + [0] * 5, "likely worse, not shown (luck 9%)", "v2 behind v1, proof pending"),
+        ([1] * 10 + [0] * 10, "shown worse (luck 0.3%)", "v2 shown worse than v1, decided at"),
+    ],
+    ids=["short of its bar", "called"],
+)
+async def test_a_quick_gap_is_shown_exactly_where_it_is_called_and_the_page_says_when_once(
+    passes: list[int], said: str, print_says: str
+) -> None:
+    """One word for a gap that is called, on the print and the page (owner ruling, 2026-12-25): "shown", and nowhere
+    "clear", "clearly" or "likely" on its own. What makes a gap shown is said once."""
+    result = await _compared({"v1": _arm("v1", [1] * 20), "v2": _arm("v2", passes)}, 20, k=1)
+    page = campaign_report_markdown(result.page)
+    assert f" pts ({said}) |" in page and print_says in str(result).splitlines()[1]
+    assert page.count("A gap is shown when") == 1
+    for text in (str(result), page):
+        assert not re.search(r"\bclearly\b|\bis clear\b|\blikely (?:better|worse)\b(?!(?: than v1)?, not shown)", text)
+
+
+@pytest.mark.parametrize("arms", [1, 2])
+async def test_a_quick_range_s_head_says_what_it_is_adjusted_for_and_the_methods_its_level(arms: int) -> None:
+    """The bar rises with the candidates compared, so with two each range is read at 97.5%: a head says that two
+    comparisons share it, and the Methods the level, once (owner ruling, 2026-12-25)."""
+    broke = {f"v{n + 2}": _arm(f"v{n + 2}", [1] * 10 + [0] * 10) for n in range(arms)}
+    page = campaign_report_markdown((await _compared({"v1": _arm("v1", [1] * 20), **broke}, 20, k=1)).page)
+    head, stated = (
+        ("Likely range", "Each likely range is read on its own, at 95%.")
+        if arms == 1
+        else (
+            "Likely range (adjusted for 2 comparisons)",
+            "Where 2 comparisons are adjusted together, each likely range is read at 97.5%.",
+        )
+    )
+    heads = [line for line in page.splitlines() if line.startswith("| ") and "Likely range" in line]
+    assert heads and all(f"| {head} |" in line for line in heads), heads
+    assert page.count(stated) == 1 and page.count("each likely range is read") + page.count("Each likely range is") == 1
+
+
+async def test_a_pass_rate_that_is_no_one_reading_is_a_lead_where_nothing_is_asked() -> None:
+    """With no question asked each check is called by its bet and the pass rate by nothing: where it is no check's own rate, a
+    second check failing some answers the first passes, it is a number with "a lead", its luck counting one read."""
+    arms = {"v1": _arm("v1", [1] * 40), "v2": _arm("v2", [1] * 20 + [0] * 20)}
+    result = await _compared(arms, 40, (_passed, _held_too), k=1, question=None)
+    page = campaign_report_markdown(result.page)
+    (rate,) = [line for line in page.splitlines() if line.startswith("| yes no | 40 |")]
+    assert re.search(r"-4\d pts \(a lead \(luck [^()]+\)\) \|$", rate) and "shown" not in rate, rate
+    assert "| shown worse, decided at" in page
 
 
 async def test_a_page_names_the_aspect_whose_luck_is_no_ceiling() -> None:
@@ -1039,7 +1191,10 @@ async def test_a_page_names_the_aspect_whose_luck_is_no_ceiling() -> None:
     }
     page = off_loop(_joined, asked)
     ceiling = QUICK_LUCK.removesuffix(".")
-    assert f"{HOW_TO_READ_LUCK} {ceiling}, except on tone, where it counts one read." in campaign_report_markdown(page)
+    assert (
+        f"{HOW_TO_READ_LUCK} {ceiling}, except on tone, where it counts one read and the evidence is what shows a gap."
+        in campaign_report_markdown(page)
+    )
 
 
 async def test_an_arm_with_too_uneven_trials_prints_no_luck_figure() -> None:

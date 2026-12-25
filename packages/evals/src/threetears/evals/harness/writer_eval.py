@@ -898,9 +898,9 @@ class WriterEval:
         :param pairwise_share: The part of ``max_cost_usd`` reserved for the pairwise passes, strictly between 0 and 1.
         :param turns: Each report's turn cap, which bounds how long a cell can run (the module docstring's table).
         :param request_s: The ceiling for one request on the writer's client, in seconds.
-        :param margin: How far, in points of a 0-100 rate, a candidate may fall below the control before it is shown
-            worse: the author's own, a non-inferiority question's. ``None`` declares none, and the question is a
-            superiority one, a candidate's drop read against zero.
+        :param margin: The drop below the control you accept, in points of a 0-100 rate: a version shown within it is
+            no worse than the margin. The author's own, a non-inferiority question's; ``None`` declares none, and the
+            question is a superiority one.
         :param writer_provider: The provider every writer (and editor) is built on to record, whose key a recording run
             reads, and which tells a writer's family to the judge's check.
         :param store: Where the cases and runs are kept: ``None`` for ``.evals/evals.sqlite``, ``":memory:"``, a file

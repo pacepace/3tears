@@ -101,11 +101,11 @@ class TestTheReportCarriesTypedVerdicts:
         # undecided one the bet read says where the arm stands, in the cell too.
         assert [(verdict.arm, verdict.words) for verdict in typed] == [
             ("same", "same level with current, undecided"),
-            ("worse", "worse worse than current, decided at 11 cases when the evidence reached 41"),
+            ("worse", "worse shown worse than current, decided at 11 cases when the evidence reached 41"),
         ]
         assert [row["verdict"] for row in table.values()] == [
             "same level with current, undecided",
-            "clearly worse, decided at 11 cases when the evidence reached 41",
+            "shown worse, decided at 11 cases when the evidence reached 41",
         ]
         by_arm = {verdict.arm: verdict for verdict in typed}
         assert (by_arm["worse"].outcome, by_arm["worse"].reason) == ("regressed", "separated")
@@ -117,7 +117,7 @@ class TestTheReportCarriesTypedVerdicts:
         comparison = await _compare({"current": 0, "worse": 30})
         (row,) = comparison.contrasts("correct")
         assert row["outcome"] == "regressed" and row["verdict"] == (
-            "worse worse than current, decided at 9 cases when the evidence reached 21"
+            "worse shown worse than current, decided at 9 cases when the evidence reached 21"
         )
         assert comparison.verdicts("Correct score") == comparison.verdicts("correct")
         assert comparison.verdicts("correct", kind="guardrail") == []
@@ -284,10 +284,10 @@ class TestTheGate:
         assert inside.row().within_margin
         assert (accepted.outcome, accepted.reason, accepted.shown_worse) == ("equivalent", "inside_margin", True)
         assert (accepted.margin, accepted.margin_source) == (0.4, "campaign")
-        assert accepted.words == "v2 worse than production, within the margin (margin 40 pts)"
+        assert accepted.words == "v2 shown worse than production, within the margin (margin 40 pts)"
         gate = gate_verdicts([accepted])
         assert gate.outcome == "passed"
-        assert "accepted: Reply total check: v2 worse than production, within the margin" in gate.render()
+        assert "accepted: Reply total check: v2 shown worse than production, within the margin" in gate.render()
 
         for margin in (None, 10.0, 20.0):
             moment, dropped = read(margin)
@@ -386,7 +386,7 @@ class TestTheGate:
             assert gate.outcome == "passed"
             return gate.render().splitlines()[-1]
 
-        said = "  accepted: Reply total check: v2 worse than production, within the margin (margin 80 pts)"
+        said = "  accepted: Reply total check: v2 shown worse than production, within the margin (margin 80 pts)"
         assert accepted() == accepted(RateDrop(max_points=75)) == said
         assert accepted(RateDrop(max_points=10)) == f"{said}; it breaks the 10-point floor"
         late = accepted(RateDrop(max_points=10), declared=30.0)
@@ -421,12 +421,12 @@ class TestTheGate:
     def test_a_gate_over_several_aspects_names_the_one_each_line_is_of(self) -> None:
         launches = [Launch("production", [6] * 20, "billing", k=6), Launch("v2", [4] * 20, "billing", k=6)]
         one = gate_verdicts(campaign_at(launches).verdicts).render()
-        assert "failed: Reply total check: v2 worse than production" in one, "one aspect needs no name"
+        assert "failed: Reply total check: v2 shown worse than production" in one, "one aspect needs no name"
 
         level = [Launch("production", [6] * 20, "tone", k=6), Launch("v2", [6] * 20, "tone", k=6)]
         both = campaign_at([*launches, *level], aspects={"billing": BEFORE, "tone": BEFORE})
         gate = gate_verdicts(both.verdicts)
-        assert "failed: Reply total check on billing: v2 worse than production" in gate.render()
+        assert "failed: Reply total check on billing: v2 shown worse than production" in gate.render()
         assert "undecided: Reply total check on tone, v2 vs production:" in gate.render()
 
     @pytest.mark.parametrize("passes", [[6] * 20, [5] * 20], ids=["level", "worse"])
@@ -464,7 +464,7 @@ class TestTheGate:
         comparison = await _compare({"current": 0, "worse": 30})
         result = comparison.gate()
         assert result.outcome == "failed" and [verdict.arm for verdict in result.failures] == ["worse"]
-        assert "gate FAILED" in result.render() and "worse worse than current" in result.render()
+        assert "gate FAILED" in result.render() and "worse shown worse than current" in result.render()
         better = await _compare({"current": 30, "better": 0}, scope="typed-better")
         assert better.gate().outcome == "passed"
 
@@ -529,7 +529,7 @@ class TestTheCommandLineGate:
         assert out.startswith("gate FAILED: 1 of 1 verdict(s)")
         # The gate reads the campaign's verdicts, which name each arm as the eval does: never `candidate=worse`, and
         # the control by its own name, never `control`.
-        assert "failed: Correct score: worse worse than current" in out
+        assert "failed: Correct score: worse shown worse than current" in out
 
     async def test_a_breached_guardrail_exits_4(self, capsys: pytest.CaptureFixture[str]) -> None:
         comparison = await _guarded(CASES[:40], {"current": _leaks(0), "leaky": _leaks(12)}, "cli-breached")

@@ -48,13 +48,14 @@ from threetears.evals.analysis.report.campaign.aa_words import (
 )
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
+from threetears.evals.analysis.report.aspect.contrasts import RANGE_LEVEL_ANCHOR
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.comparison_luck import decided_family
-from threetears.evals.analysis.report.keys.luck import comparison_change
-from threetears.evals.analysis.report.luck_words import how_to_read_luck, quick_luck, shown_means
+from threetears.evals.analysis.report.keys.luck import comparison_change, luck_explained
+from threetears.evals.analysis.report.luck_words import shown_means
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -181,10 +182,10 @@ def luck_blocks(
         return []
     over = next((change.over for change in held if change.over is not None), None)
     decided = [family for bundle in bundles if (family := decided_family(bundle)) is not None]
-    said = how_to_read_luck(over, rereads=any(family.look_alpha is not None for family in decided))
-    if any(change.at_most for change in held):
-        once = [names(aspect) for aspect, changes in on.items() if changes and not any(one.at_most for one in changes)]
-        said = f"{said} {quick_luck(listed(once) if once else '')}"
+    said = luck_explained(
+        {names(aspect): changes for aspect, changes in on.items()},
+        rereads=any(family.look_alpha is not None for family in decided),
+    )
     means = _shown_said(bundles) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),
@@ -833,7 +834,7 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     :param alone: Whether the fold is laid out without the campaign's own blocks.
     :return: The page without them.
     """
-    marks = {LUCK_ANCHOR, _SHOWN_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
+    marks = {LUCK_ANCHOR, _SHOWN_ANCHOR, RANGE_LEVEL_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
         {_SETUP_ANCHORS["judge"]} if alone else set()
     )
     kept = [

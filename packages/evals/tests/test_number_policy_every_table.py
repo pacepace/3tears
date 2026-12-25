@@ -121,12 +121,10 @@ async def test_a_measure_reads_at_one_precision_in_the_matrix_and_its_fold() -> 
 _KAIRO = "prototype3/kairo"
 
 
-def test_two_arms_compared_on_a_decided_contrast_head_their_interval_with_its_level_and_what_it_was_adjusted_for() -> (
-    None
-):
+def test_two_arms_compared_on_a_decided_contrast_head_their_interval_with_what_it_is_and_was_adjusted_for() -> None:
     """A chart of two arms compared overall reads its row on the paired contrast's interval, the one the campaign's call is
-    made on: its head and its values table state the level it is read at and what that was adjusted for (owner ruling,
-    2026-12-24: the calls are held to 95% together, and no interval of theirs is at it)."""
+    made on: its head and its values table say what it is and what it was adjusted for, and the page's method alone the
+    level it is read at (owner ruling, 2026-12-25)."""
     doc = copy.deepcopy(converted_doc(_KAIRO))
     evidence = doc["claims"][3]["evidence"][1]
     evidence["query"].update(
@@ -143,10 +141,11 @@ def test_two_arms_compared_on_a_decided_contrast_head_their_interval_with_its_le
     at = next(index for index, line in enumerate(lines) if "Two arms' cost, compared." in line)
     head = next(line for line in lines[at:] if line.startswith("| Row |"))
     assert head == (
-        "| Row | Value, $ per 1,000 replies | 99.69% interval (adjusted for 16 comparisons) | Luck alone would do this "
-        "| So |"
+        "| Row | Value, $ per 1,000 replies | Interval it is called on (adjusted for 16 comparisons) | Luck alone would do "
+        "this | So |"
     )
-    assert not any(" 95% interval (adjusted" in line for line in lines)
+    assert not any("% interval (adjusted" in line for line in lines)
+    assert len([line for line in lines if "is not its likely range, is read at 99.69%" in line]) == 1
 
 
 async def test_rule_3_on_a_page_table_an_interval_alone_ends_on_its_unit_and_beside_its_figure_carries_none() -> None:

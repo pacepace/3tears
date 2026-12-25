@@ -6,53 +6,78 @@ the one the campaign calls it by where it is decided on it, and its own where it
 reading's change, each arm less the control, two arms compared, one setting's effect) reads the figure of that contrast,
 so one gap never carries a luck in one block and none in the next.
 
-What a gap comes to is its direction, as strongly as its luck supports (:func:`~threetears.evals.analysis.report.
-luck_words.luck_verdict`). The figure is the one the campaign's call is made by, so the two agree; a lead has a number and no
-word (:func:`~threetears.evals.analysis.report.luck_words.lead_verdict`). Two facts are taken from the comparison itself:
-that an arm is within its margin, and, where no luck figure is held, which way it was called.
+What a gap comes to is its direction, said to be shown where it is called (:func:`~threetears.evals.analysis.report.
+luck_words.luck_verdict`). The figure is the one the call is made by, so the two agree, on every comparison but one stored
+before a campaign's were read together and a quick score's, whose own test calls it: the word is then that test's
+(:attr:`ChangeLuck.called`). A lead has a number and no word (:func:`~threetears.evals.analysis.report.luck_words.
+lead_verdict`). That an arm is within its margin is taken from the comparison itself.
 """
 
 from __future__ import annotations
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
-from threetears.evals.analysis.bundle.schema import TRIAL_PASS_NAME, AnalysisContextBundle, FamilyComparison
+from threetears.evals.analysis.bundle.schema import (
+    TRIAL_PASS_NAME,
+    AnalysisContextBundle,
+    ComparisonFamily,
+    FamilyComparison,
+)
+from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.comparison_luck import comparison_luck, decided_family, luck_read
 from threetears.evals.analysis.costs import cost_source
 from threetears.evals.analysis.luck import LUCK_EDGE
-from threetears.evals.analysis.report.keys.vocabulary import _control, on_lead_aspect
+from threetears.evals.analysis.report.keys.vocabulary import _control, joint_guarantee, on_lead_aspect, plan_unshown
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
+    LEAD,
+    LUCK_ALONE,
+    LUCK_AMONG,
     LUCK_NOT_READ,
+    LUCK_TAGS,
+    LUCK_UNBOUNDED,
+    MARGIN_AND_LUCK,
     UNDECIDED,
     UNDECIDED_NO_LUCK,
-    WITHIN_MARGIN,
     LuckBand,
+    RangeKind,
+    could_be_chance,
+    how_to_read_luck,
     inside_clause,
     inside_verdict,
     lead_clause,
     lead_verdict,
+    luck_aside,
     luck_band,
     luck_beside,
     luck_clause,
     luck_said,
     luck_verdict,
+    quick_luck,
+    rules_nothing_out,
     too_few_cases,
 )
+from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report_input import Contrast, Reading, ReportInput, UnknownTrials
 from threetears.evals.analysis.report_margins import aspect_board, higher_is_better, lead_aspect, on_aspect
 from threetears.evals.analysis.separation import level_share
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.analysis.style import unknown_passes_said
 
+if TYPE_CHECKING:
+    from threetears.evals.analysis.report.forms import PageForms
+
 __all__ = [
     "ChangeLuck",
+    "adjusted_over",
     "arms_contrast",
     "change_luck",
     "comparison_change",
+    "family_unkept",
+    "luck_explained",
     "luck_withheld",
     "contrast_levels",
     "contrast_luck",
@@ -62,6 +87,7 @@ __all__ = [
     "gap_contrast",
     "pass_rate_change",
     "printed_change",
+    "ranges_read",
     "read_against",
     "read_from",
     "reading_luck",
@@ -90,7 +116,11 @@ class ChangeLuck:
     :ivar whole_pass: Whether the change is the pass rate's, whose trials are read on some checks and not on others.
     :ivar over: How many comparisons its luck is read among, where the campaign is decided on it; None where the luck is its
         own.
-    :ivar lead: Whether the campaign is not decided on it, so it is called neither better nor worse.
+    :ivar called: Whether its test calls it better or worse: the figure's own where that decides it (:attr:`by_figure`),
+        else the comparison's verdict.
+    :ivar adjusted: How many comparisons ``range`` is adjusted for; None where it is read alone.
+    :ivar lead: Whether the campaign is not decided on it, or a quick comparison's question is not asked of it, so it is
+        called neither better nor worse.
     :ivar needs: The fewest cases that must come out differently on the two before any change can be shown among so many.
     :ivar apart: How many did.
     :ivar level: Whether the two read the same.
@@ -110,6 +140,8 @@ class ChangeLuck:
     unknown: UnknownTrials | None = None
     whole_pass: bool = False
     over: int | None = None
+    called: bool = False
+    adjusted: int | None = None
     lead: bool = False
     needs: int | None = None
     apart: int | None = None
@@ -123,40 +155,83 @@ class ChangeLuck:
         return self.unknown is not None and self.unknown.opposed
 
     @property
+    def silent(self) -> bool:
+        """Whether there is no figure to print beside its words: none (:attr:`opposed`), or a ceiling so high that it rules
+        nothing out (:func:`~threetears.evals.analysis.report.luck_words.rules_nothing_out`)."""
+        return self.opposed or (self.at_most and rules_nothing_out(self.luck))
+
+    @property
     def figure(self) -> str:
         """How often luck alone would do this, as a cell prints it (:func:`~threetears.evals.analysis.report.luck_words.
-        luck_said`), or that it was not read."""
-        return LUCK_NOT_READ if self.opposed else luck_said(self.luck, over=self.over)
+        luck_said`); a dash where there is no figure to print, saying so where it was not read."""
+        if self.silent:
+            return LUCK_NOT_READ if self.opposed else LUCK_UNBOUNDED
+        return luck_said(self.luck, over=self.over)
 
     def beside(self, said: str) -> str:
         """A verdict with its figure after it (:func:`~threetears.evals.analysis.report.luck_words.luck_beside`); alone
         where there is none."""
-        return said if self.opposed else luck_beside(said, self.luck, over=self.over)
+        return said if self.silent else luck_beside(said, self.luck, over=self.over)
+
+    @property
+    def alone(self) -> str:
+        """The sentence that says how often luck alone would do this, on at least one of the comparisons it is read among."""
+        return (LUCK_AMONG if self.over is not None and self.over > 1 else LUCK_ALONE).format(
+            luck=self.figure, over=self.over
+        )
+
+    @property
+    def inside_margin(self) -> str:
+        """What a sentence says of its luck where its margin's test shows it inside the margin, after that."""
+        return MARGIN_AND_LUCK.format(aside="" if self.silent else f" ({luck_aside(self.luck, over=self.over)})")
+
+    @property
+    def by_figure(self) -> bool:
+        """Whether its figure is what calls it: one the campaign is decided on, or a quick comparison's that its bet reads
+        after every case. Any other is called by a test whose figure is not the one printed."""
+        return self.over is not None or self.at_most
+
+    @property
+    def kind(self) -> RangeKind:
+        """How its likely range is read (:func:`~threetears.evals.analysis.report.luck_words.range_levels`)."""
+        if (self.adjusted or 1) > 1:
+            return "decided" if self.over is not None else "quick"
+        return "lead" if self.lead else "alone"
 
     @property
     def band(self) -> LuckBand | Literal["lead"]:
-        """How strongly a page sets its words: its luck's band, or that it is a lead."""
-        return "lead" if self.lead and not self.too_few else luck_band(self.luck)
+        """How strongly a page sets its words: that it is shown, likely or neither, or that it is a lead."""
+        return "lead" if self.lead and not self.too_few else self._band
+
+    @property
+    def _band(self) -> LuckBand:
+        return luck_band(self.luck, called=self.shown)
+
+    @property
+    def tag(self) -> str:
+        """What a finding says of it in parentheses (:data:`~threetears.evals.analysis.report.luck_words.LUCK_TAGS`)."""
+        return LEAD if self.lead else LUCK_TAGS[self._band]
 
     @property
     def told(self) -> bool:
-        """Whether a page says a direction of it: clear or likely, on what the campaign is decided on."""
-        return self.band in ("clear", "likely")
+        """Whether a page says a direction of it: shown or likely, on what the campaign is decided on."""
+        return self.band in ("shown", "likely")
 
     @property
     def coloured(self) -> bool:
-        """Whether a page may colour its words: never a lead, a gap not shown, or one the campaign accepts."""
-        return not self.lead and (self.over is None or (self.shown and not self.within))
+        """Whether a page may colour its words: only a gap that is shown, and not one the campaign accepts."""
+        return self.shown and not self.within
 
     @property
     def shown(self) -> bool:
-        """Whether the campaign is decided on it and it is more than luck: called better or worse."""
-        return self.over is not None and not self.opposed and self.luck <= SIGNIFICANCE_ALPHA
+        """Whether the campaign, or a quick comparison's question, is decided on it and it is more than luck: called better or
+        worse."""
+        return self.called and not self.lead and not self.opposed
 
     @property
     def too_few(self) -> bool:
         """Whether its cases are too few for a gap luck could easily give to say anything, one way or the other."""
-        if self.cases is None or luck_band(self.luck) != "chance":
+        if self.cases is None or self.shown or not could_be_chance(self.luck):
             return False
         return self.cases < self.needs if self.needs is not None else too_few_cases(self.cases)
 
@@ -171,8 +246,8 @@ class ChangeLuck:
 
     @property
     def _inside(self) -> bool:
-        """Whether the campaign is decided on it and its margin's own test shows it inside, which is then what it comes to."""
-        return self.within and self.over is not None
+        """Whether it is decided on and its margin's own test shows it inside, which is then what it comes to."""
+        return self.within and not self.lead
 
     @property
     def _worse_inside(self) -> bool:
@@ -189,7 +264,8 @@ class ChangeLuck:
             return False
         without = float(self.unknown.luck_without)
         leaned, leans = without < HALF_THE_TIME, self.luck < HALF_THE_TIME
-        return luck_band(without) != luck_band(self.luck) or leaned != leans
+        called = without <= SIGNIFICANCE_ALPHA if self.by_figure else self.called
+        return luck_band(without, called=called) != luck_band(self.luck, called=self.called) or leaned != leans
 
     def unknown_said(self, arm: str, control: str) -> str | None:
         """Why the change is said no more strongly, where trials not read on it are the reason
@@ -212,13 +288,12 @@ class ChangeLuck:
 
     @property
     def said(self) -> str:
-        """What the change comes to, the arm left to the row or the sentence: ``likely worse``."""
+        """What the change comes to, the arm left to the row or the sentence: ``shown worse``."""
         return self.verdict()
 
     def verdict(self, arm: str = "") -> str:
-        """What the change comes to, naming the arm where one is given: ``1214 clearly worse``. Where the margin's own test
-        shows it inside the margin that is what it comes to on a change the campaign is decided on, with whether it is shown
-        worse all the same; on any other it is said beside its luck. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
+        """What the change comes to, naming the arm where one is given: ``1214 shown worse``. Where the margin's own test
+        shows it inside the margin that is what it comes to, with whether it is shown worse all the same. Every cell and sentence that says a change by its luck reads it here, so one gap has one wording.
 
         :param arm: The arm, as the reader knows it; empty where the row or the sentence names it.
         :return: The words.
@@ -229,19 +304,18 @@ class ChangeLuck:
             return lead_verdict(arm, level=self.level, multiple=self.multiple if self.spend else None)
         if self._inside:
             return inside_verdict(arm, worse=self._worse_inside, multiple=self.multiple if self.spend else None)
-        words = luck_verdict(
+        return luck_verdict(
             self.luck,
             arm,
+            called=self.shown,
             better=self.better,
             up=self.up,
             spend=self.spend,
             multiple=self.multiple,
-            cases=None if self.within else self.cases,
-            needs=None if self.within else self.needs,
+            cases=self.cases,
+            needs=self.needs,
             apart=self.apart,
-            over=self.over,
         )
-        return f"{words}, {WITHIN_MARGIN}" if self.within else words
 
     def clause(self, arm: str, control: str, *, why: bool = True) -> str:
         """What the change comes to, said of its two arms with the figure after it
@@ -262,6 +336,7 @@ class ChangeLuck:
                 control,
                 up=None if self.level else self.up,
                 multiple=self.multiple if self.spend else None,
+                figure=not self.silent,
             )
         if self._inside:
             said = inside_clause(arm, control, worse=self._worse_inside, multiple=self.multiple if self.spend else None)
@@ -270,16 +345,40 @@ class ChangeLuck:
             self.luck,
             arm,
             control,
+            called=self.shown,
             better=self.better,
             up=self.up,
             spend=self.spend,
             multiple=self.multiple,
-            cases=None if self.within else self.cases,
-            needs=None if self.within else self.needs,
+            cases=self.cases,
+            needs=self.needs,
             apart=self.apart,
             over=self.over,
-            figure=not self.opposed,
+            figure=not self.silent,
         )
+
+
+def luck_explained(on: Mapping[str, Sequence[ChangeLuck]], *, rereads: bool, leads: bool = False) -> str:
+    """What luck is and when a gap is shown, once on a page, true of every change whose figure it prints.
+
+    :param on: The changes, by the name the page gives their aspect; at least one.
+    :param rereads: Whether the figures are raised for the other times the campaign may be read.
+    :param leads: Whether to say what a lead is, where the page prints one; False where each says so in its own row.
+    :return: The sentences (:func:`~threetears.evals.analysis.report.luck_words.how_to_read_luck`).
+    """
+    held = [change for changes in on.values() for change in changes]
+    decided = {name: [change for change in changes if not change.lead] for name, changes in on.items()}
+    calls = [change for changes in decided.values() for change in changes]
+    said = how_to_read_luck(
+        next((change.over for change in calls if change.over is not None), None),
+        rereads=rereads,
+        leads=leads and len(calls) < len(held),
+        called=None if not calls else "figure" if any(change.by_figure for change in calls) else "test",
+    )
+    if not any(change.at_most for change in held):
+        return said
+    once = [name for name, changes in decided.items() if changes and not any(change.at_most for change in changes)]
+    return f"{said} {quick_luck(listed(once) if once else '')}"
 
 
 #: The units a measure of money states its figures in.
@@ -328,6 +427,8 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
         unknown=unknown.turned() if turned and unknown is not None else unknown,
         whole_pass=contrast.kind == "trial",
         over=contrast.luck_over,
+        called=_called(luck, contrast.verdict, by_figure=contrast.luck_over is not None or contrast.luck_at_most),
+        adjusted=_adjusted_for(report_input, contrast),
         lead=contrast.lead,
         needs=contrast.needs_cases,
         apart=contrast.apart_on,
@@ -341,17 +442,37 @@ def _read(report_input: ReportInput, contrast: Contrast, change: float) -> Chang
     )
 
 
+def _called(luck: float, verdict: str, *, by_figure: bool) -> bool:
+    """Whether a change's test calls it: at a luck of 5% or less where the figure is that test's own, else as the
+    comparison was called."""
+    return luck <= SIGNIFICANCE_ALPHA if by_figure else verdict in ("improved", "regressed")
+
+
+def _adjusted_for(report_input: ReportInput, contrast: Contrast) -> int | None:
+    """How many comparisons a contrast's likely range is adjusted for: every one the campaign is decided on, or, on a quick
+    comparison, those its aspect's bet is held over; None where it is read alone."""
+    if not contrast.luck_at_most:
+        return contrast.luck_over
+    return next((one.family_size for one in report_input.contrast_families if one.aspect == contrast.aspect), None)
+
+
 def _range_level(called: bool, lead: bool, own: float | None) -> float:
-    """The level a change's range is read at: its interval's where it is the one it is ``called`` on, 95% on a lead, and
-    elsewhere the one the words turn at."""
-    if lead:
-        return 1.0 - SIGNIFICANCE_ALPHA
-    return own if called and own is not None else 1.0 - LUCK_EDGE
+    """The level a change's range is read at: its interval's where that is its range (one it is ``called`` on, or a quick
+    comparison's), 95% on a campaign's lead, and elsewhere the one the words turn at."""
+    if called and own is not None:
+        return own
+    return 1.0 - (SIGNIFICANCE_ALPHA if lead else LUCK_EDGE)
 
 
 def _family_level(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:
     return next(
         (one.interval_level for one in bundle.multiple_comparisons.families if comparison in one.comparisons), None
+    )
+
+
+def _family_size(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> int | None:
+    return next(
+        (one.family_size for one in bundle.multiple_comparisons.families if comparison in one.comparisons), None
     )
 
 
@@ -361,6 +482,69 @@ def _luck_held(luck: float | None, unknown: UnknownTrials | None) -> float | Non
     if unknown is not None and unknown.opposed:
         return 1.0
     return None if luck is None else float(luck)
+
+
+def adjusted_over(family: ComparisonFamily) -> int | None:
+    """How many comparisons a family's intervals are adjusted for together.
+
+    :param family: The family.
+    :return: How many; None where each is read alone.
+    """
+    if family.decided_by is not None:
+        return family.family_size
+    guarantee = joint_guarantee(family.alpha, family.family_size, corrected=family.interval_level is not None)
+    return None if guarantee is None else guarantee[1]
+
+
+def family_unkept(bundle: AnalysisContextBundle, family: ComparisonFamily) -> UnkeptPlan | None:
+    """Whether a family is not shown to hold the level it is for over the aspect's looks, planned or not, on the tests its
+    own comparisons are read by (:func:`~threetears.evals.analysis.report.keys.vocabulary.plan_unshown`).
+
+    :param bundle: The aspect's evidence.
+    :param family: The family.
+    :return: Why; None where it is shown, or the family states no level.
+    """
+    if family.interval_level is None:
+        return None
+    tests = {comparison.interval_basis for comparison in family.comparisons if comparison.interval_basis is not None}
+    versions = bundle.versions_counted
+    return plan_unshown(bundle.reading_scope.looks, tests, untimed=versions is not None and versions.untimed)
+
+
+def ranges_read(bundle: AnalysisContextBundle, *, forms: PageForms) -> list[tuple[RangeKind, int | None, float]]:
+    """How each range of an aspect's changes is read, for the method that states their levels
+    (:func:`~threetears.evals.analysis.report.luck_words.range_levels`).
+
+    :param bundle: The aspect's evidence.
+    :param forms: The aspect page's forms, which say what is under the case floor and so draws none.
+    :return: Each likely range's, and each interval a change is called on that is not its likely range; none of a family's
+        whose level is not shown to hold (:func:`family_unkept`), which the page states with its condition instead.
+    """
+    read: list[tuple[RangeKind, int | None, float]] = []
+    comparisons = bundle.multiple_comparisons
+    for family in comparisons.stated_families():
+        if family_unkept(bundle, family) is not None:
+            continue
+        for comparison in family.comparisons:
+            if forms.small_n(comparison) is not None:
+                continue
+            change = comparison_change(bundle, comparison)
+            if change is not None and change.range is not None:
+                read.append((change.kind, change.adjusted, change.range_level))
+                if change.lead or change.range == comparison.interval:
+                    continue
+            level = comparison.interval_level or family.interval_level
+            if comparison.interval is None or level is None:
+                continue
+            if change is not None and change.range is not None:
+                read.append(("called", None, level))
+            elif change is not None:
+                read.append((change.kind, change.adjusted, level))
+            elif (size := adjusted_over(family)) is not None and size > 1:
+                read.append(("decided" if family.decided_by is not None else "quick", size, level))
+            else:
+                read.append(("lead" if family is comparisons.exploratory else "alone", None, level))
+    return read
 
 
 def luck_withheld(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> str | None:
@@ -404,6 +588,12 @@ def comparison_change(bundle: AnalysisContextBundle, comparison: FamilyCompariso
         unknown=unknown,
         whole_pass=comparison.reading == "trial",
         over=held.get("luck_over"),
+        called=_called(
+            luck,
+            comparison.verdict,
+            by_figure=held.get("luck_over") is not None or held.get("luck_at_most", False),
+        ),
+        adjusted=_family_size(bundle, comparison) if held.get("luck_at_most") else held.get("luck_over"),
         lead=held.get("lead", False),
         needs=held.get("needs_cases"),
         apart=held.get("apart_on"),
@@ -472,14 +662,14 @@ def _called_rate(bundle: AnalysisContextBundle, control: str, arm: str) -> list[
 
 
 def _carried_rate(bundle: AnalysisContextBundle, control: str, arm: str) -> list[FamilyComparison]:
-    """The rows of a quick comparison that carry an arm's pass rate where its bet reads them, or that can claim nothing."""
+    """The rows that carry an arm's pass rate where no campaign's figure decides them: a quick comparison's, or those of a
+    bundle stored before a campaign's were read together, each called by its own test."""
     return [
         one
         for family in bundle.multiple_comparisons.families
         for one in family.comparisons
         if (one.reading == "trial" or one.whole_pass)
         and (one.control.variant_key, one.contrast.variant_key) == (control, arm)
-        and (one.bet_luck is not None or one.held_back is not None)
     ]
 
 
@@ -490,7 +680,8 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
     It is the figure the campaign calls the rate by, where the aspect is decided on it, off the comparison that carries it:
     the pass rate's own, or, where an eval is graded on one check, that check's, which is the rate case for case. Where the
     aspect is decided on something else the rate is a lead, and holds its own, read off the values the row's reading is
-    computed from (``floor_contrasts``). A quick comparison's is its row's, where a bet reads it.
+    computed from (``floor_contrasts``). A quick comparison's is its row's, where a bet reads it, or a test that calls it;
+    where none does, nothing calls the rate, so it is a lead too.
 
     :param bundle: The aspect's evidence.
     :param control: The control's variant key.
@@ -532,7 +723,7 @@ def pass_rate_change(bundle: AnalysisContextBundle, control: str, arm: str) -> C
         cases=read["baseline_n_cases"],
         unknown=unknown,
         whole_pass=True,
-        lead=decided is not None,
+        lead=True,
         level=after == before,
         range_level=1.0 - edge,
     )
@@ -582,7 +773,7 @@ def read_from(report_input: ReportInput, held: Iterable[Contrast], base: str) ->
 def small_aspects(report_input: ReportInput, base: str) -> set[str]:
     """The aspects read over too few cases to say anything against one arm
     (:func:`~threetears.evals.analysis.report.luck_words.too_few_cases`, on every comparison of theirs that holds a luck
-    figure). A clear gap on one of them does not lift its aspect: among many measures of a few cases one always looks it.
+    figure). A rare gap on one of them does not lift its aspect: among many measures of a few cases one always looks it.
     None where every aspect compared is that small, since the evidence is then all of one size.
 
     :param report_input: The report input.
@@ -784,7 +975,7 @@ def contrast_said(report_input: ReportInput, contrast: Contrast) -> str:
 
     :param report_input: The report input.
     :param contrast: One of its contrasts, corrected or exploratory.
-    :return: ``likely worse``, ``no clear difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
+    :return: ``shown worse``, ``no clear difference``, ``undecided, no luck figure``; ``improved``, ``regressed``,
         ``equivalent`` or ``untested`` where it holds no luck.
     """
     luck = contrast_luck(report_input, contrast)
@@ -820,7 +1011,7 @@ def reading_said(report_input: ReportInput, aspect: str, reading: Reading) -> st
     :param report_input: The report input.
     :param aspect: The aspect the reading is on, by id.
     :param reading: One of its readings.
-    :return: ``likely worse``, or ``within_margin``.
+    :return: ``shown worse``, or ``within_margin``.
     """
     luck = reading_luck(report_input, aspect, reading)
     return luck.said if luck is not None else reading.reading

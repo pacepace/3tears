@@ -584,9 +584,12 @@ def _texture(name: str, x: float, y: float, w: float, h: float, color: str, opac
     return _el("g", {"style": f"opacity:{opacity:g}" if opacity != 1 else None}, "".join(marks))
 
 
-#: How far a reference label too wide for the room a chart's head leaves it sits above the head (``kit.js``'s
-#: ``K_RAISED``): a row and its leading, so the two never touch.
+#: How far a reference label with too little room beside a chart's head sits above it (``kit.js``'s ``K_RAISED``): a row
+#: and its leading, so the two never touch.
 _RAISED = 17
+
+#: The least room between a chart's head and a reference label on its row: with less the two read as one line.
+_HEAD_GAP = 24
 
 
 @dataclass(frozen=True)
@@ -605,9 +608,9 @@ class _RefLabel:
 
 def _ref_label(rx: float, text: str, x0: float, x1: float, full: float | None = None) -> _RefLabel:
     """A reference line's label beside its line at ``rx`` and inside ``[x0, x1]``, as the kit's ``kRefLabel`` places
-    it: on one line to the right where it fits, else to the left, else wrapped at its spaces to the wider side. Where
-    ``x1`` is what a chart's head leaves it and even its words are too wide for that, it is laid out in the chart's
-    ``full`` width instead, a row above the head's (``raised``), never past the chart's left edge."""
+    it: on one line to the right where it fits, else to the left, else, where ``x1`` is what a chart's head leaves it, in
+    the chart's ``full`` width a row above the head's (``raised``), never past the chart's left edge; else wrapped at its
+    spaces to the wider side."""
 
     def width(t: str) -> float:
         return _text_width(t, 12)
@@ -618,6 +621,8 @@ def _ref_label(rx: float, text: str, x0: float, x1: float, full: float | None = 
         return _RefLabel(rx + 4, "start", [text], tw)
     if tw <= left:
         return _RefLabel(lx, "end", [text], tw)
+    if full is not None and full > x1:
+        return replace(_ref_label(rx, text, x0, full), raised=1)
     room, lines, current = max(right, left), [], ""
     for word in text.split(" "):
         joined = f"{current} {word}" if current else word
@@ -628,8 +633,6 @@ def _ref_label(rx: float, text: str, x0: float, x1: float, full: float | None = 
             current = joined
     lines.append(current)
     widest = max(width(line) for line in lines)
-    if widest > room and full is not None and full > x1:
-        return replace(_ref_label(rx, text, x0, full), raised=1)
     if widest > room:
         return _RefLabel(x1, "end", lines, widest)
     return _RefLabel(rx + 4, "start", lines, widest) if right >= left else _RefLabel(lx, "end", lines, widest)
@@ -654,6 +657,12 @@ def _ref_box(label: _RefLabel, y: float) -> tuple[float, float, float, float, fl
 #: How much wider than :func:`_text_width`'s estimate a strong label is drawn in the fallback face a host's frame
 #: resolves (DejaVu Sans measures ``Meets both gates`` at 118.3 px, bold at 12 px, against an estimate of 111.4).
 _FALLBACK_MARGIN = 1.08
+
+
+def _head_room(ends: float, head: str) -> float:
+    """Where a reference label on a chart's head's row has to stop (``kit.js``'s ``kHeadRoom``): a gap short of the head,
+    which ends at ``ends``, as wide as a fallback face draws it."""
+    return ends - _text_width(head, 12) * _FALLBACK_MARGIN - _HEAD_GAP
 
 
 def _region_label(
@@ -765,7 +774,7 @@ def _bars(d: _BarsLike, w: float) -> _Drawn:
     words = _better_words(d.better)
     better_h = _better_height(words, ml, w - mr)
     mb += better_h
-    level_room = w - _text_width(head, 12) - 8 if head else w
+    level_room = _head_room(w, head) if head else w
     label = _ref_label(x(line_ref.value), line_ref.label, 0, level_room, w) if line_ref and line_ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED
@@ -1249,7 +1258,7 @@ def _forest(d: ForestChart, w: float) -> _Drawn:
     ref = d.reference
     head = drawn_head(d)
     head_x = _level_x(w, mr, head, x(0) if has_zero else None)
-    level_room = head_x - _text_width(head, 12) - 8 if head else w
+    level_room = _head_room(head_x, head) if head else w
     label = _ref_label(x(max(d0, ref.value)), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED
@@ -1698,7 +1707,7 @@ def _dot_interval(d: _DotLike, w: float) -> _Drawn:
     ref = d.reference
     head = drawn_head(d)
     head_x = _level_x(w, mr, head, x(0) if d.zero_label and d0 <= 0 <= d1 else None)
-    level_room = head_x - _text_width(head, 12) - 8 if head else w
+    level_room = _head_room(head_x, head) if head else w
     label = _ref_label(x(ref.value), ref.label, 0, level_room, w) if ref is not None and ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED
@@ -1766,7 +1775,7 @@ def _range_bars(d: RangeBarsChart, w: float) -> _Drawn:
 
     x = _Scale(d0, d1, ml, w - mr)
     ref = d.reference
-    room = w - _text_width(_RANGE_HEAD, 12) - 8
+    room = _head_room(w, _RANGE_HEAD)
     label = _ref_label(x(ref.value), ref.label, 0, room, w) if ref is not None and ref.label else None
     if label is not None:
         mt += (len(label.lines) - 1) * 13 + label.raised * _RAISED

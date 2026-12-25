@@ -567,7 +567,8 @@ def test_an_unreported_observation_is_labelled_whole_its_name_in_words_and_its_r
     landed = last.model_copy(update={"caveats": [*last.caveats, *(f"unreported:{each}" for each in dropped)]})
     page = build(doc.model_copy(update={"method": [*doc.method[:-1], landed]}), reading, strict=True)
 
-    labels = page.method[-1].caveats
+    # Code's own terms follow the document's.
+    labels = page.method[len(doc.method) - 1].caveats
     grounded = f"Recorded but not reported: grounded share {_JUDGED_DROP}"
     cited = f"Recorded but not reported: cited share {_JUDGED_DROP}"
     assert grounded in labels and cited in labels

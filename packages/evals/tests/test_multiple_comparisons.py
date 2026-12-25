@@ -570,7 +570,7 @@ def test_the_report_and_the_bundle_hold_an_immaterial_verdict_labelled() -> None
 
     # A margin on a share is stated in points, as the change it bounds is.
     assert (
-        _text(row["verdict"]).startswith("clearly better")
+        _text(row["verdict"]).startswith("shown better")
         and "immaterial: the observed delta is inside the margin of ±30 pts on Field accuracy, which does not show"
         in _text(row["verdict"])
     )
@@ -705,7 +705,7 @@ def test_the_report_states_each_contrast_s_means_cases_interval_and_effect_size(
     # A share's mean is on the percent ruler, its interval in points; the level sits once in the column's header.
     assert stats["control_mean"] == pytest.approx(50.0)
     assert isinstance(stats["interval"], str) and stats["interval"].endswith(" pts")
-    assert next(column.header for column in folded.columns if column.key == "interval") == "95% interval"
+    assert next(column.header for column in folded.columns if column.key == "interval") == "Likely range"
     hedges_g = stats["hedges_g"]
     assert isinstance(hedges_g, float) and hedges_g > 0
 

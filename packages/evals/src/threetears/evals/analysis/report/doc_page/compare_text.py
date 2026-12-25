@@ -9,12 +9,22 @@ from threetears.evals.analysis.report.doc_page.words import (
     COMPARE_CANDIDATE,
     COMPARE_OPTION,
     COMPARE_PLACE,
-    RANGE_HEADER,
 )
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER, likely_range_head
 from threetears.evals.analysis.report.md_parts import one_line
 
-__all__ = ["compare_rows", "strip_lines"]
+__all__ = ["compare_rows", "range_head", "strip_lines"]
+
+
+def range_head(compare: DocCompare) -> str:
+    """What the ranges the table draws are, and how many comparisons they are adjusted for where that is the same for each.
+
+    :param compare: The table.
+    :return: ``Likely range (adjusted for 16 comparisons)``, or ``Likely range``.
+    """
+    return likely_range_head(
+        [row.range.adjusted for group in compare.groups for row in group.rows if row.range is not None]
+    )
 
 
 def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
@@ -28,7 +38,7 @@ def compare_rows(compare: DocCompare) -> tuple[list[str], list[list[str]]]:
         compare.groups[0].head if one else COMPARE_PLACE,
         compare.control,
         compare.arm if not compare.several else COMPARE_CANDIDATE if compare.controlled else COMPARE_OPTION,
-        RANGE_HEADER,
+        range_head(compare),
         LUCK_HEADER,
         SO_HEADER,
     ]

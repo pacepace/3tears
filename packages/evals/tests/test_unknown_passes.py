@@ -163,7 +163,7 @@ def test_a_draw_of_two_like_arms_is_not_called_for_the_one_read_more(short: str,
 def test_a_check_recorded_only_where_the_arm_acts_makes_no_worse_arm_better(declared: tuple[str, ...]) -> None:
     """``brisk`` files on four cases in ten and cites whenever it does; ``steady`` files on all and cites on three in
     four. Whether it cited is recorded only on a reply that filed. Losing each trial without it left ``brisk`` its passes
-    alone, "clearly better" at 40% against 75%."""
+    alone, called better at 40% against 75%."""
     _, _, held, contrast = _asked(cited_where_filed(160, brisk=0.4, steady=0.75, seed=7), *declared)
 
     assert held.scoreboard[STEADY].passed == 120 and held.scoreboard[BRISK].passed == 64

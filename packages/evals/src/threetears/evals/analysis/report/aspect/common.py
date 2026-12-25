@@ -304,7 +304,6 @@ def _interval_on_delta(
     level: float | None = None,
     *,
     places: ContrastPlaces | None = None,
-    said_level: str | None = None,
     measure: str,
     kind: str,
 ) -> str | None:
@@ -319,8 +318,6 @@ def _interval_on_delta(
     if interval is None:
         return None
     text = forms.ruled_change_interval(ruler, interval[0], interval[1], places=places, measure=measure, kind=kind).text
-    if said_level is not None:
-        return f"{text} at {said_level}"
     return text if level is None else f"{text} at {_level_text(level, forms)}"
 
 

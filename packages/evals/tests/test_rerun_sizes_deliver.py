@@ -10,7 +10,8 @@ Contracts held here (``test_rerun_size.py`` holds the paired reading's size and 
 
 - **better or worse over the same cases** is sized for the rule that calls it, the campaign's: at its next look's part
   of the 1 in 20 over every row it is decided on, or, where its plan is spent, a new campaign's one look, and the row
-  says which. A rerun of the size calls today's gap in 75% to 85% of simulated reruns;
+  says which. A rerun of the size calls today's gap in 75% to 85% of simulated reruns. A size said to call it half the
+  time does, and none is given under thirty cases, where none would;
 - **two arms nothing pairs** are sized for the strict test as it reads them, each arm's rate bounded on its own cases:
   about four reruns in five are called at the size that says so, at one try a case and never fewer at several;
 - **a floor on another rate** than the aspect's is sized from the change in that rate, case by case, at the level a
@@ -216,17 +217,18 @@ def _number_at(held: ReportInput, key: str) -> float:
 
 
 @pytest.mark.parametrize(
-    ("rates", "tries", "rows", "looks"),
+    ("rates", "tries", "rows", "looks", "halved"),
     [
-        ((0.60, 0.36), 6, 9, None),  # no plan: the next look may spend a sixth of the 1 in 20
-        ((0.26, 0.16), 6, 3, Looks(planned=3, taken=1)),  # the second look of three
-        ((0.90, 0.80), 3, 1, Looks(planned=2, taken=1)),
-        ((0.60, 0.40), 3, 18, Looks(planned=1, taken=1)),  # the plan is spent: a new campaign, one look declared
-        ((0.70, 0.45), 1, 2, Looks(planned=2, taken=5)),
+        # No plan: the next look may spend a sixth of the 1 in 20. Its even-chance size is under 30 cases, so none is given.
+        ((0.60, 0.36), 6, 9, None, False),
+        ((0.26, 0.16), 6, 3, Looks(planned=3, taken=1), True),  # the second look of three
+        ((0.90, 0.80), 3, 1, Looks(planned=2, taken=1), True),
+        ((0.60, 0.40), 3, 18, Looks(planned=1, taken=1), True),  # the plan is spent: a new campaign, one look declared
+        ((0.70, 0.45), 1, 2, Looks(planned=2, taken=5), True),
     ],
 )
 def test_a_rerun_of_the_printed_size_calls_todays_gap_four_times_in_five_by_the_rule_that_judges_it(
-    rates: tuple[float, float], tries: int, rows: int, looks: Looks | None
+    rates: tuple[float, float], tries: int, rows: int, looks: Looks | None, halved: bool
 ) -> None:
     """The printed size is the total its next look reads, or a new campaign's where no look is left, and the campaign's
     rule on that many cases, at that look's part of the 1 in 20 over every row, calls today's gap. Sized for the strict
@@ -235,8 +237,13 @@ def test_a_rerun_of_the_printed_size_calls_todays_gap_four_times_in_five_by_the_
     planned, taken = (None, 1) if looks is None else (looks.planned, looks.taken or 1)
     share = read_share(planned, taken + 1) or read_share(1, 1)
     low, high = _CALLED
-    four_in_five, even = (int(_number_at(held, f"{prefix}.{size}")) for size in ("cases_needed_80", "cases_needed"))
+    four_in_five = int(_number_at(held, f"{prefix}.cases_needed_80"))
     assert low <= _shown(20261230, four_in_five, rates, tries, rows=rows, share=share) <= high
+    if not halved:
+        with pytest.raises(UnstatedFigure, match="under 30 cases"):
+            resolve(f"{prefix}.cases_needed", held)
+        return
+    even = int(_number_at(held, f"{prefix}.cases_needed"))
     assert _EVEN[0] <= _shown(20261231, even, rates, tries, rows=rows, share=share) <= _EVEN[1]
 
 
@@ -256,16 +263,31 @@ def test_a_size_under_twenty_cases_is_not_an_even_chance_in_disguise(
 
 
 @pytest.mark.parametrize(
-    ("rates", "tries", "rows"), [((0.95, 0.55), 6, 18), ((0.90, 0.30), 3, 6), ((0.80, 0.40), 6, 3)]
+    ("rates", "tries", "rows"),
+    [((0.90, 0.20), 1, 6), ((1.00, 0.80), 1, 1), ((0.90, 0.30), 3, 6), ((0.80, 0.40), 6, 3), ((0.70, 0.30), 2, 1)],
 )
-def test_an_even_chance_s_size_under_twenty_cases_takes_no_more_of_them(
+def test_no_even_chance_s_size_is_given_where_few_cases_would_make_it_false(
     rates: tuple[float, float], tries: int, rows: int
 ) -> None:
-    """The cases a four-in-five size adds under twenty would call the gap in four of five here too, under a line that says
-    half."""
+    """90% against 20% over six rows, each case run once: the 8 cases a t test calls an even chance called it in 7% of
+    reruns, and a control that never fails 20 cases later in 20%. Over so few cases the test's luck moves in steps no
+    size lands between, so the row states the four-in-five size alone and says why."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    assert _number_at(held, f"{prefix}.cases_needed_80") >= 5
+    with pytest.raises(UnstatedFigure, match="under 30 cases .* four times in five"):
+        resolve(f"{prefix}.cases_needed", held)
+
+
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"),
+    [((0.90, 0.65), 1, 3), ((1.00, 0.80), 1, 6), ((0.80, 0.50), 1, 9), ((0.70, 0.48), 2, 3), ((0.90, 0.75), 3, 9)],
+)
+def test_an_even_chance_s_size_is_about_that_wherever_it_is_given(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
     held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
     size = int(_number_at(held, f"{prefix}.cases_needed"))
-    assert size < 20
+    assert 30 <= size <= 70
     assert _EVEN[0] <= _shown(20270215, size, rates, tries, rows=rows, share=1.0) <= _EVEN[1]
 
 

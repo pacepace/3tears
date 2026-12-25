@@ -818,12 +818,12 @@ def _advice_claims() -> list[Claim]:
     return claims
 
 
-#: How far above the level it states (10%, then 1%) the luck figure's 95% upper bound may sit where the values never tie:
+#: How far above the level it states (10%, then 5%) the luck figure's 95% upper bound may sit where the values never tie:
 #: a sign-flip's size is its level by construction and is reached where nothing ties, so no draw count could put the bound
-#: under it. At 40,000 draws a true 10% clears 11% and a true 1% clears 1.5% almost surely; a true 12%, or 2%, almost never.
+#: under it. At 40,000 draws a true 10% clears 11% and a true 5% clears 5.5% almost surely; a true 12%, or 6%, almost never.
 #: Where the values tie (a share, a score) the rate falls short of the level, and is held to the level itself.
 LUCK_TOLERANCE = 0.01
-LUCK_CLEAR_TOLERANCE = 0.005
+LUCK_SHOWN_TOLERANCE = 0.005
 
 
 def _luck_claims() -> list[Claim]:
@@ -831,9 +831,11 @@ def _luck_claims() -> list[Claim]:
     claims: list[Claim] = []
     for row, cases in LUCK_ROWS:
         untied, lost = row in luck.UNTIED, row in luck.LOST
-        for field_name, edge, tolerance, told in (
-            ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point"),
-            ("clear", luck.CLEAR_EDGE, LUCK_CLEAR_TOLERANCE, "half a point"),
+        shown_at = "A pass/fail gap is shown better or worse at 5% or less."
+        likely_at = "From 5 to 10% it is `likely better, not shown`, over 10% `no clear difference`."
+        for field_name, edge, tolerance, told, words in (
+            ("shown", luck.SHOWN_EDGE, LUCK_SHOWN_TOLERANCE, "half a point", shown_at),
+            ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point", likely_at),
         ):
             claims.append(
                 Claim(
@@ -850,7 +852,7 @@ def _luck_claims() -> list[Claim]:
                     + (", those luck.luck_misled withholds left out" if lost else ""),
                     (
                         Said(_READING, "Two identical versions would differ this much 2% of the time."),
-                        Said(_READING, "Under 1% is clear, 1 to 10% is likely."),
+                        Said(_READING, words),
                     ),
                 )
             )

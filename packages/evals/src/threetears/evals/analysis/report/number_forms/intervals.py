@@ -25,14 +25,14 @@ from threetears.evals.kernel.numbers import spell_count
 
 
 def interval_level(level: str, family: ContrastFamily | None, looks: Looks | None = None) -> str:
-    """An interval's level as every heading prints it, a chart's head and a table's column alike: where ``family``
-    corrects its comparisons together at this level, the joint guarantee they hold at, in plain words (``95% (adjusted
-    for 16 comparisons)``, which a chart's head prints ``95% intervals (adjusted for 16 comparisons)``), so a reader
-    meets the guarantee they act on. Where the campaign is decided on the family (``ContrastFamily.decides``) no interval
+    """An interval's level as a table's cell prints it and a chart's data holds it: where ``family`` corrects its
+    comparisons together at this level, the joint guarantee they hold at, in plain words (``95% (adjusted for 16
+    comparisons)``), so a reader meets the guarantee they act on. The head over a range of changes says what it is and no
+    level (owner ruling, 2026-12-25). Where the campaign is decided on the family (``ContrastFamily.decides``) no interval
     is at that level, so it is the level each is read at that stands before what it was adjusted for (``99.69% (adjusted
     for 16 comparisons)``). Any other level reads as the one rule prints a level as text
     (:func:`~threetears.evals.analysis.report.number_forms.policy.policy_level`: ``95%``, an uncorrected 98.33% as
-    ``98.3%``), so a level reads alike in a head, a cell and the prose (owner ruling, 2026-11-14). A level the input
+    ``98.3%``), so a level reads alike in a cell and the prose (owner ruling, 2026-11-14). A level the input
     states in no percent's digits reads as stated. The per-interval level is Method's and the glossary's. Where the
     family's level is not shown to hold over the looks taken (:func:`plan_unshown`), no level, whatever the family's
     size: :data:`UNSHOWN_PLAN_LEVEL` where its comparisons or a plan's looks were corrected for, else

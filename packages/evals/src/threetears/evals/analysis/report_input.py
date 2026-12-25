@@ -988,7 +988,7 @@ class UnknownTrials(_Part):
 
 class Contrast(_Part):
     """One contrast of an arm against the control on one measure, multiple-comparison-corrected where a test ran; in a
-    campaign with no control, against the arm it names, and untested."""
+    campaign with no control, against the arm it names, its verdict untested and its luck what says how it is read."""
 
     arm: str = Field(description="The arm's id.")
     control: str | None = Field(
@@ -1103,7 +1103,8 @@ class Contrast(_Part):
         default=False,
         exclude_if=lambda value: not value,
         description="Whether the contrast is a lead: a number, called neither better nor worse whatever its luck, since the "
-        "question is not decided on it, or its test can read no gap like it.",
+        "question is not decided on it, or its test can read no gap like it. On a quick comparison, the pass rate beside "
+        "the check its question is asked of.",
     )
     needs_cases: int | None = Field(
         default=None,
@@ -1121,7 +1122,7 @@ class Contrast(_Part):
         exclude_if=lambda value: value is None,
         description="How big the change could be by the same reading luck takes, low then high, in the measure's units. It "
         f"leaves out zero exactly where luck is {spell_share(SIGNIFICANCE_ALPHA)} or less, and on a quick comparison's luck of "
-        "one read (no `luck_at_most`) exactly where luck makes the change likely or clear. On a contrast the question is "
+        "one read (no `luck_at_most`) exactly where luck makes the change likely or shown. On a contrast the question is "
         "decided on, or whose luck is a ceiling (`luck_at_most`), it is `interval`. None where luck is, where every case moved "
         "alike, and, on a contrast's own luck, under five paired cases.",
     )
@@ -2158,8 +2159,9 @@ class ReportInput(_Part):
         exclude_if=lambda value: not value,
         description="Every other measure and judged dimension of each arm against the control, aspect by aspect, the "
         "least likely by luck first: leads for the analyst, never what the question is decided on. In a campaign with no "
-        "control, each arm against the reference arm, untested; with no reference either, every pair of up to eight arms "
-        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension.",
+        "control, each arm against the reference arm; with no reference either, every pair of up to eight arms "
+        "(of more, each against the first listed) on the pass rate, cost per reply and the primary judged dimension. Such a "
+        "campaign is decided on those pass rates, and the rest are leads (`lead`).",
     )
     descriptive: list[Contrast] = Field(
         default_factory=list,

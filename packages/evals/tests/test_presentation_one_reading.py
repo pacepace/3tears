@@ -135,7 +135,7 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 #: met on for each arm.
 _RUNG_3_LEAD = (
     "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
-    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or "
+    "this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or "
     "38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
     "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
 )
@@ -199,7 +199,7 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
             "enough to change this)"
         ], (name, line)
         regular = re.sub(r"<strong>.*?</strong>", "", line, flags=re.S)
-        assert "73 of 90 trials" in regular and "interval allows v2" in regular, (name, line)
+        assert "73 of 90 trials" in regular and "likely range allows v2" in regular, (name, line)
         links = re.findall(r"<a\b[^>]*>(.*?)</a>", line)
         assert links == ["evidence"], (name, links)
 
@@ -248,21 +248,23 @@ def test_a_lead_opens_on_its_cell_s_reading_for_a_drop_shown_within_the_margin_a
     # the one owner of a pass count, with the two cases the bundle holds and whose failure the bundle records (the
     # judge's call). Its count names its trials as the graded ones (#1211); the control's, all graded, does not.
     assert lead.text == (
-        "Pass rate: qwen3.8-flash against September shown worse, within the margin. Luck alone would do this under "
-        "0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
-        "passed 765. Of 895 graded, qwen3.8-flash passed 695. The interval puts qwen3.8-flash between 1.8 and 12.9 "
-        "points worse. Pass rate: 1017 against September no worse than the margin. "
+        "Pass rate: qwen3.8-flash is 7.6 points lower than September, shown worse, within the margin: luck alone would do "
+        "this under 0.1% of the time, on at least one of 16 comparisons. Of 897 trials, September "
+        "passed 765. Of 895 graded, qwen3.8-flash passed 695. The likely range puts qwen3.8-flash between 1.8 and "
+        "12.9 points worse. Pass rate: 1017 is 3.0 points lower than September, no worse than the margin. "
         "The gap itself could be luck (28%). Of 897 trials each, September "
         "passed 765 and 1017 738. The interval allows 1017 to be as much as 5.8 points worse or 1.1 better. "
         "qwen3.8-flash's figures are over its graded trials: 2 of 897 were not graded. Not graded on qwen3.8-flash: "
         "sup-most-overrated-dj, sup-festival-closer (the judge's call failed)."
     )
-    # Each arm's first clause carries its scorecard cell's reading term, word for word.
+    # Each arm's first clause carries its scorecard cell's reading term, word for word, after its change.
     (rows,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects"]
     for row in rows.rows:
         term = row["reading"].text
-        decision = f"Pass rate: {row['arm'].text} against September {term}"
-        assert decision in lead.text, (decision, lead.text)
+        decision = (
+            rf"Pass rate: {re.escape(row['arm'].text)} is [\d.]+ points lower than September, {re.escape(term)}[:.]"
+        )
+        assert re.search(decision, lead.text), (decision, lead.text)
 
 
 def test_a_measure_s_figure_takes_its_own_verb_and_only_the_pass_rate_passes(rungs: dict[str, _Surfaces]) -> None:

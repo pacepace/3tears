@@ -986,19 +986,19 @@ who stopped at one. The case that matters is every failing trial lost, since a g
 
 **A question with a margin**
 
-- `[DECISION: its advice follows the margin alone, and a drop shown worse and shown inside the margin fails no build on a quick comparison either | the owner's ruling of 2026-12-24 on campaigns, applied here | user can veto]` The print, the gate and the exit
+- `[DECISION: its advice follows the margin alone (but for a drop called worse, "Five small fixes"), and a drop shown worse and shown inside the margin fails no build on a quick comparison either | the owner's ruling of 2026-12-24 on campaigns, applied here | user can veto]` The print, the gate and the exit
   code follow it, and the page says both.
 - `[DECISION, the builder's: an arm called better is advised as a switch whatever the margin's bet has reached | better is no worse | user can veto]`
 - `[DECISION: a quick row its margin advises as a switch, or would show no worse, waits for the lost trials too: where they could take the version past the margin, or one version lost clearly more | a grader that raises on wrong answers hid a drop of 27 points behind "switch to v2" and a passing build | user can veto]`
   It keeps the control, is never `equivalent` or `within_margin`, and the advice says what is open: "The trials that were not graded leave open whether v2 is within the 10 points you allow." A lead those trials leave open is still not a lead, and the advice to switch on the
   margin then says what it rests on: "The trials that were not graded could not take v2 past the 10 points you allow.", never "switch to v2. v2 is ahead, but ... leave that open".
   Counted at a margin of 10 points, on cases run once: 98% against 72% with every failing trial lost, the switch falls from 60 of 60 to 0; 95% against 80% with half lost, from 58% to 5%. Two versions that both pass 90% and lose 3% at random on 60 cases are advised it in 68%, as before (68.5%).
-- **What is left:** a drop called worse whose margin evidence stands between 3 and 20 advises the switch while the build fails, since it is not yet shown inside the margin.
+- A drop called worse whose margin evidence stands between 3 and 20 advised the switch while the build failed. It keeps the control now ("Five small fixes").
 
 **The rerun size, again**
 
 - `[DECISION: two cases more under 20, on the four-in-five size | sizes under 20 were called in 68% of reruns on average, one more gives 81%, two 88% | user can veto]` Over 221 designs it is now 52% to 100%, 89% on average, and under 70% in 13, each a big gap on
-  cases run once. The even-chance size is unchanged: two more would call it in 73%.
+  cases run once. The even-chance size gets no added cases: two more would call it in 73%. Under 30 cases it is not given at all now ("Five small fixes").
 - `[DECISION: a row held for lost trials gets no size | adding cases that lose as many settles nothing | user can veto]`
 - The launch estimate names the stricter test's reach only where it prints as the larger.
 
@@ -1097,10 +1097,110 @@ The verify of the tests and wording (T1 to T6, and what was left of N1, N5, N6 a
 |---|---|
 | `test_quick_yes_no_reads.py` | new: a disagreement on a question with a margin gets no size on the page, in the plan or from the settle figures; one version of three disagreeing leaves the others theirs to add; unread trials that could make the cases disagree hold a call; what a call says of the lost trials, in six states. Moved: the advice's words where the cases disagree, "as a new comparison" for "under a new name" (the page now says what the print does), and the disclosure's dropped clause |
 | `test_shown_rule.py` | new: a loss is uneven by what each side ran, counted on both sides (5 to none, 6 to none, 9 of 100 against 9 of 300) |
-| `test_rerun_sizes_deliver.py` | new: an even chance's size under twenty gets no added cases |
+| `test_rerun_sizes_deliver.py` | new: an even chance's size under twenty gets no added cases (gone since: "Five small fixes") |
 | `test_page_one.py`, `test_one_figure_behind_the_words.py` | new: the same sentence under a written report's table, and on a campaign's change and a choice |
 | `test_advice.py` | the advice's words where the cases disagree |
 | `test_campaign_warnings.py` | an interval's sentence in whole points: "up to 47 points better" for "between 0.03 and 47", and "up to 48" for "between 0.1 and 48" |
+
+### Five small fixes
+
+- `[DECISION: advice, gate and exit code agree on it | a page that says "switch" while the build fails contradicts itself | user can veto]` On a question with a margin, a drop called worse and not shown inside the margin advises keeping the control, whatever the margin's evidence has reached. It
+  amends "its advice follows the margin alone". 360 of 360 trials against 346 over 60 cases, with 7 to 10 points allowed, read "Advice: switch to v2" over an exit of 4.
+- `[DECISION, the builder's: two arms apart get no even-chance size under 30 cases, and the refusal names the four-in-five size | no size there can be called an even chance, and pages print only the four-in-five one | user can veto]` Measured as the size a t test gives, 5% spread over 1 to 24 rows:
+
+  | Size | Designs | Reruns that call the gap |
+  |---|---|---|
+  | under 20 cases, each run once | 698 | 2% to 74%, 25% on average |
+  | 20 to 29 cases, each run once | 167 | 20% to 47%, 40% on average (20 cases for 100% against 80% call it in 20%) |
+  | under 30 cases, each run 2, 3 or 6 times | 401 | 5% to 100%, 56% on average |
+  | 30 to 70 cases, each run once | 226 | 29% to 52%, 46% on average; under 38% on 5, each a control that never fails |
+  | 30 to 70 cases, each run 2, 3 or 6 times | 40 | 45% to 57%, 50% on average |
+
+  An exact count would bring cases run once to 49% on average at any size. It says nothing of cases run several times, which the sizing is not told of, so it would leave the second row of trouble as it is.
+- `[DECISION: a quick pass rate the question is not asked of is a lead, a number and no word | "clearly worse" stood beside "it is not called better or worse" | user can veto]` The mark is on the comparison, so the campaign's page and a written report say one thing. Its range stays the interval its bet leaves.
+- "What is left uncalled may still be real: the luck figure above says how likely" loses its last clause: luck does not say how likely a gap is to be real. The sentence before it was not true of every quick page, since a reading with no range is read once. It now says what each asks for.
+- `[DECISION, the builder's: a ceiling prints no figure from 95% up, where it would read "almost always" | up to 97% of the time rules out as little as up to 100% | user can veto]` The words stand alone, a luck column holds a dash, and a report writer's `luck` key is refused there. The band words are as they were.
+- A quick comparison that asks no question said "clearly worse, a lead" of its pass rate, on a luck of one read. It says "a lead" since "One word for a gap that is called".
+
+| Test | What moved, and on what ground |
+|---|---|
+| `test_quick_yes_no_reads.py` | new: a drop shown worse, 1 point short of being shown inside its margin, keeps the control and fails; a pass rate the question is not asked of is a lead, four ways; a ceiling that rules nothing out prints no figure, on a yes/no check and a score; beside two versions the lead's interval keeps the level of the others, and the line on what luck alone would give leaves leads out |
+| `test_doc_first_screen.py`, `test_report_doc_facts.py` | new: the same ceiling on a written report's table, its "How sure" line and what the editor is told |
+| `test_rerun_sizes_deliver.py` | `test_an_even_chance_s_size_under_twenty_cases_takes_no_more_of_them` is gone with the size it pinned (by the 30-case decision). New: none is given on five designs that would have had one, and five sizes that are given deliver 38% to 66%. The first of the five designs a rerun's size is counted on had an even-chance size under 30, so it is refused one (same decision) |
+| `test_invoices_rung.py`, and two printed rows of `ladder.md` that `test_doc_blocks.py` replays | the pass rate over every check reads "a lead" where it read "no clear difference": the question is asked of the whole invoice |
+
+### Four leftovers the guides' writer found
+
+- A margin is said one way wherever the code describes it: the drop below the control you accept, and a version shown within it is no worse than the margin. "Before it is shown worse" stood in eight places, the five named and `analysis/aspects.py`, `analysis/campaigns.py` and
+  `kernel/declaration.py`, and as an error in `quick/result.py`. Two of them also said that with no question asked a drop is never shown worse, which is gone too.
+  The check on retired rules now reads `reference.md` and `surface.md` as well, which amends Chunk 07's decision to leave them out.
+- `[DECISION, the builder's: in a campaign with no control, a pair of arms' pass rates is listed as "corrected", its reason says the campaign is decided on it, and one held back says nothing is claimed of it | the pair was called and tagged beside "a lead, never a finding" | user can veto]`
+  `contrasts_list` gives such pairs first. The stored field `verdict` stays "untested", since no test against a control ran.
+- Four comments and docstrings that described the old rule are corrected, and rung 3b of the ladder says its two sizes are on the safe side for a quick comparison.
+
+| Test | What moved, and on what ground |
+|---|---|
+| `test_no_control_comparisons.py` | new: a deciding pair says so and is listed "corrected", its cost is a lead, and a pair held back claims nothing. The listing's standings gain "corrected" (the decision above) |
+| `test_skill_retired_wording.py` | the scan reads the generated guides too |
+| `test_analyst_report_check.py` | the digest of the served help: the sentence on a margin, diffed against the text served before |
+| `test_held_out_cases.py`'s files `s2` and `toyhost` | built again: the reasons of their pairs, and nothing else, by the decision above |
+| `test_appendix_layout.py` | one phrase of the line over the called table, which the five small fixes reworded and this file was not run for: the old line was untrue of a reading that declares no range |
+
+### One word for a gap that is called
+
+The owner's ruling of 2026-12-25 (`.prawduct/owner-rulings.md`): at a luck of 5% or less a gap the campaign is decided on reads "shown better" or "shown worse", over 5% to 10% "likely better, not shown", over 10% "no clear difference"; a lead gets none of these words;
+and the head over a range of changes is "Likely range (adjusted for N comparisons)", its level stated once in the Methods.
+
+- The word follows the call. Where the figure decides (a campaign's row, a quick row whose luck is a ceiling) a gap is shown at 5% or less. Where it does not (a report stored before, a quick score whose luck counts one read) the word follows what the comparison's own test called, whatever the figure says.
+- When a gap is shown is said once a page: "A gap is shown when its luck is 5% or less, likely up to 10%, and could be chance above that." On a page where the figure decides nothing it is "A gap is shown where its test calls it; any other is likely up to a luck of 10%, and could be chance above that."
+- `[DECISION, the builder's: colour follows the word, so only a gap that is shown is coloured or set strongly | a likely loss was in the warning colour, which reads as a finding | user can veto]`
+- `[DECISION, the builder's: a verdict of tests that part is counted, "shown worse on 1 of 3 tests, no clear difference on 2", and with none shown says how they lean, "undecided. 1 of 3 tests leans worse but is not shown" | "partly shown" names no test | user can veto]`
+- `[DECISION, the builder's: a gap with no luck figure that was called, a tool never called or a count, reads "shown" too | it is the same call, and "better" alone reads as a weaker word | user can veto]`
+- `[DECISION, the builder's: "In its favour" and "Against it" list what is shown only | they listed a gap at 5% to 10% as a point for or against, which "not shown" contradicts | user can veto]`
+- **A range that is not the likely range says what is read on it, and no level** ("Range the margin is read on (adjusted for 18 comparisons)"), since the ruling takes the level out of every head over a range of changes. On a stored report that holds a luck and no likely range it is "Interval it is called on"; where the arms were never paired, "Likely range (unpaired)". The Methods state each one's level once. A guardrail's note keeps its own 95%. A sentence under a margin says "the likely range puts" of the one and "the interval allows" of the other.
+- **Heads that keep a percentage** are of what each version did by itself: its cost, its latency, its pass rate, a share of raters. So are the "Level" column of a table that compares two arms or two settings, where no luck is held, and an exact rate from a blind read.
+- A margin's label and the chart's head ran together where both were long. The label now goes on a row of its own above the head, on one line, wherever less than a word's room is left between them, in the kit and in the pages drawn by code. The page check fails two labels of words closer than 6 px on one row.
+- `[DECISION, the builder's: the caption says the margin's lines "differ from" the likely range since the margin "is read by a test of its own", not that they are wider because its test is stricter | on the billing chart one end is wider and the other narrower, and on Kairo's page both are narrower, since a margin's range is not adjusted for the campaign's other comparisons | user can veto]`
+- `[DECISION, the builder's: on a quick comparison, a pass rate that comes out as the asked reading does on every trial is that one comparison, and takes its call and its word | the page said "shown better" at its top and "a lead" in its table, of the same 17 of 20 against 8 of 20 | user can veto]`
+- `[DECISION, the builder's: a campaign the engine ran keeps that rule to a pass made of one check | reading it off how the trials fell would count one comparison fewer, or let the drop accepted on the pass rate stand for the reading's, by what came out | user can veto]`
+- A pass rate that parts from the reading asked about stays a lead and says what decides: "a lead (luck 5%); the question is decided on Right score". It names up to two readings and counts more. The line on what the aspect shows says it once.
+- `[DECISION, the builder's: on an aspect whose plan of looks was not kept, the Methods give the condition its ranges hold under and no level | a level stated beside "more looks were taken than planned" is one the ranges do not hold | user can veto]`
+- Seen on the page: "likely range -12.9 to -1.8 pts" is wider than the mark over it and ran into the next column, so the column is now as wide as its caption.
+- A note on unread trials stands beside a lead where they could move its luck across 10% or turn its direction. It stood at 1% too, where a word turned, and no word turns there now.
+- The skill files changed only in the table that turns luck into words and in the tagged example a test compares with the code, so the skill has a new entry in `PROMOTIONS.toml`, not measured. The guides changed only in examples a test compares.
+- Eight breaks of the code, one at a time, each turned named tests red: the word on the rounded figure, the figure deciding where another test does, a lead shown, a lead tagged by its luck, a head with no count, nothing likely, and each of two levels left out of the Methods. Thirteen more did the same for the pass rate that is the asked reading, the words that say what decides, the heads of the ranges that are no likely range, their levels, the caption and the room between two labels.
+- **Left.** The statistics certificate's claims and `luck_nulls.py` still count how often luck alone gives 1% or less, which no page names any more. The figure is as true as it was.
+
+Tests whose meaning moved, each by this ruling unless said otherwise:
+
+| Test | What moved |
+|---|---|
+| `test_one_word_for_a_call.py` | new: the word on either side of 5% on the figure and not its rounding; a gap called by a test of its own; a lead at any luck; one shape in the first sentence; one explanation; one head, on every chart of changes and its table, a margin's too, on a report as it is stored now and as it was before; each version's own figures keep their 95%; the caption under a margin |
+| `test_one_figure_behind_the_words.py` | widened: a pass rate that is the asked reading on every trial has its call and its word, and one that parts from it, on a second check or on one run the check never read, is a lead that says what decides |
+| `test_presentation_chart_clearance.py` | new: a margin's label and the head stand apart at six widths, with the margin to the left, in the middle and to the right |
+| `test_luck_on_written_blocks.py` | new: a chart and a table of changes head their ranges alike |
+| `test_chart_levels_once.py` | s1's written report: its five charts of changes are headed by name, and only its two charts of each version's own figures state a level |
+| `test_presentation_axes.py`, `test_presentation_change_charts.py` | a chart of changes says its level nowhere on the picture, where it said it once in the head; the data still holds it |
+| `test_quick_yes_no_reads.py` | new: the same on a quick page and print; two versions' head and the level in the Methods. A pass rate is a lead beside its reading only where the two part on some trial, so the fixture of two checks now has cases they part on; with nothing asked, a pass rate that is one reading takes its call. `test_a_difference_on_every_case_prints_the_luck_of_all_of_them` takes that name, since the figure it holds no longer has a word of its own |
+| `test_stats_guards.py` | the edge at 1% is gone, with the band it parted; the one at 10% is held, and 5% is the call's (`test_luck_words.py`) |
+| `test_no_control_comparisons.py` | "best of several candidates" is not said once an arm is shown worse, at 5%, where it took "clearly", at 1% |
+| `test_looks.py` | a level is read in the Methods, where it was in a head or a cell. One test of a page whose families differ is two halves: the family that kept its plan has its level stated, the other its condition |
+| `test_doc_first_screen.py` | a planted luck of 5% or less is planted as called, since the word follows the call. "How sure" counts what is shown and says how the rest lean; what a cost gap adds is said "not shown" from over 5%, where it was from over 10%; the key to the marks names the range and prints no level |
+| `test_page_one.py` | 5% reads "shown worse", where it read "likely worse"; a row at 5.01% joins it, "likely worse, not shown" |
+| `test_campaign_scorecard.py` | a choice's pairs have their level, 98.8%, in the Methods, once, where the page left it out (renamed for it); a pass rate on an aspect asked nothing, which the campaign is decided on, reads "shown worse", where its cell added ", a lead" and the page's first line did not (renamed for it) |
+| `test_block_levels_and_labels.py` | what `block_render` says of a chart of readings' intervals is what they are, where it was their level; the chart's data still holds the level |
+| `test_number_policy_written_page.py` | a campaign's ranges have their level, 99.69%, in the method line and nowhere else, where each head printed it (renamed for it); the same of the interval a stored report's changes are called on, and of a margin's |
+| `test_number_policy_every_table.py` | two arms compared head their interval with what it is, where the head gave its level, and the Methods state that once (renamed for it) |
+| `test_report_doc_facts.py` | one comparison's stored verdict is planted to agree with its luck, since the word follows the verdict there |
+| `test_appendix_layout.py` | "In its favour" and "Against it" list what is shown, and what is not is folded, where only what could be chance was; the line on what luck alone would give counts a luck of 5% or less, where it counted "likely or better" and "clear" |
+| `test_luck_on_written_blocks.py` | a gap not shown carries no warning colour; a drop inside its margin and not shown reads "no worse than the margin", where the word for its luck stood first |
+| `test_campaign_warnings.py` | the pass rate of a quick campaign whose question is asked of another reading leads its line as "a lead", where it said "likely better"; with no question asked, a pass rate that is one reading is "shown better" as the reading is |
+| `test_luck_words.py` | the band takes whether the gap was called; the edge at 1% is gone and one at 5% is held; a figure stands beside a tag and no longer takes its place |
+
+Tests whose words moved and nothing else: `test_block_render_formatting`, `test_code_page_luck`, `test_analyst_skill`, `test_advice`, `test_analyst_report_check` (two digests of the served help, diffed: the line on the tag form, and in the editor's
+the line on the contrast's keys), `test_campaign_answer_blocks`, `test_campaign_first_screen`, `test_campaign_page`, `test_campaign_provenance`, `test_doc_page`, `test_invoices_rung`, `test_measure_names_on_the_page`, `test_multiple_comparisons`, `test_one_figure_behind_the_words`, `test_one_form_per_measure`, `test_pass_checks_pages`, `test_presentation_one_reading`, `test_presentation_quiet_look`,
+`test_quick_answer`, `test_quick_bool_grader_is_a_check`, `test_quick_claims`, `test_quick_comparison`, `test_quick_eval_files`, `test_quick_factorial`, `test_quick_guardrails`, `test_quick_results`, `test_report`, `test_report_forms`, `test_report_presentation`, `test_report_vocabulary`, `test_scorecard_baseline`, `test_small_n_read`, `test_typed_verdicts`, `test_unread_readings`. Goldens: `looks_pages/planned.md` and `unplanned.md`,
+and five of `hot_path_oracle/`, read line by line against the pages before: words, heads and levels moved, first sentences say "on at least one of N comparisons" beside every luck that counts several, and five notes on unread trials are gone, which stood only for the edge at 1%.
 
 ## Chunk 07, as built
 
@@ -1126,7 +1226,7 @@ The ledger entry says it is not measured.
 
 **Tests changed, by the ruling of 2026-12-24:** two of `test_analyst_skill.py`, which held "per comparison and uncorrected", "not the engine's verdict" and a lead "kept off page one", and the round-b headline and tags.
 
-**Not built here:** the words for the bands and the interval heads are with the owner, so the guides describe what is printed today.
+**Not built here:** the words for the bands and the interval heads were with the owner. Ruled since ("One word for a gap that is called"), and the guides' prose is still to follow it.
 
 ## Chunk 08, first half, as built: the claims
 
@@ -1178,8 +1278,7 @@ The count itself waits until the code is final. What follows is what will be cou
 - The gate prints no rate, so it has none to correct.
 - **Not caught:** an aspect already read that gains a reading at a later look. When it did is not stored. It adds to the rate only where another aspect took its look of the same number first. `counted.py` and `open-problems.md` say so.
 
-**When the owner's ruling of 2026-12-25 on the word "shown" is built,** the seven `luck.*.clear` claims move with it: they count luck of 1% or less, and hold the sentence "Under 1% is clear, 1 to 10% is likely." That sentence going turns
-`test_stats_certificate.py` red. The edge to count is then 5%. The seven at 10% stay, with the new words.
+**With the owner's ruling of 2026-12-25 on the word "shown" built,** no page names a 1% edge. The seven `luck.*.clear` claims are now `luck.*.shown`: luck of 5% or less, at most 5% of the time, and 5.5% on a cost, whose values never tie. The seven at 10% stay, with the new words.
 
 **Not held by a claim or a test:** `design.md`'s "up to 13%" for the rule it rejected, and the lost-trials rows other than the two whose every failing trial is lost at 90% and 95%. They are records of what was measured.
 
@@ -1210,6 +1309,11 @@ The count itself waits until the code is final. What follows is what will be cou
   `evals/more-than-luck-next` already mends them (`d166eebe7`): a glossary sentence, the length of a help page, a continuation's power, and the digest of the editor's help. That digest has to be counted again once the two branches meet, since each moves its text.
 - 2026-12-25: what the two verifies left (G1 to G3, V01 to V11) is built on `evals/more-than-luck-margin`. The new tests were run on the source before it and failed there. The 697 files the change reaches and every guard were run once. What failed beyond the same four was
   expectations and goldens the decisions move, each in the table of that round, and one reader missed: the launch estimate's stricter gap was still counted at 95%. The files those touched were then run again with every guard: 19,193 passed, 1 skipped, and only the four stay red. Lint and type check pass.
+- 2026-12-25: five small fixes built ("Five small fixes"). The 284 test files they reach and every guard under `tests/enforcement/`: 25,785 passed, 22 skipped. Lint and type check pass.
+- 2026-12-25: Chunk 07 merged, and four leftovers built ("Four leftovers the guides' writer found"). The files they reach and every guard under `tests/enforcement/`, 26,728 tests: two failed, the held-out files to build again and one phrase the round before had moved.
+  Both are mended and pass. Two tests on the server images failed on one runner and passed on another.
+- 2026-12-25: the owner's wording ruling built ("One word for a gap that is called"), with what looking at its pages asked for: a pass rate that is the asked reading takes its call, no level in the head over any range of changes, and room for a margin's label. Eight pages were drawn again and read, the billing chart at full size.
+  The 317 files the ruling reaches were run three times as it was built; the run of every evals test and every guard under `tests/enforcement/` on the commit itself is in the round's report.
 - 2026-12-25: Chunk 07 built ("Chunk 07, as built"): the guides, the analyst's instructions and the check on retired rules. The tests that read a guide or the instructions and every guard under `tests/enforcement/`:
   16,753 passed, 19 skipped, 2 failed, both the server-image tests on runners that held a stray package under `packages/`; they pass in a clean container. Lint passes, and the type check of evals.
 

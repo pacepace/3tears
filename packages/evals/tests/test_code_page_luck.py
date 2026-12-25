@@ -187,7 +187,7 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
             13,
             0.001,
             "No clear difference between fast and base on every reading but cost; Production cost: fast costs 44% more "
-            "than base, not shown (luck alone would do this 7% of the time).",
+            "than base (likely, not shown: luck alone would do this 7% of the time).",
         ),
         (_COST_TOO, 5, 4, 0.0, "Only 5 cases, too few to tell fast from base on any reading the question asks."),
         (
@@ -196,7 +196,7 @@ def test_a_comparison_with_no_figure_says_so_and_keeps_the_engine_s_range() -> N
             6,
             0.003,
             "Only 6 cases, too few to tell fast from base on every reading but cost; Production cost: fast costs 2.9× as "
-            "much as base, not shown (luck alone would do this 6% of the time).",
+            "much as base (likely, not shown: luck alone would do this 6% of the time).",
         ),
         ((), 20, 14, 0.0, "No clear difference between fast and base on the pass rate."),
         ((), 5, 5, 0.0, "Only 5 cases, too few to tell fast from base on the pass rate."),
@@ -255,16 +255,17 @@ async def test_a_row_under_a_margin_keeps_the_interval_the_margin_is_read_on() -
 @pytest.mark.parametrize(
     ("luck", "spend", "multiple", "said"),
     [
-        (0.055, False, None, "v2 likely worse than v1 (luck alone would do this 6% of the time)"),
+        (0.055, False, None, "v2 likely worse than v1, not shown (luck alone would do this 6% of the time)"),
         (0.46, False, None, "no clear difference between v2 and v1 (luck alone would do this 46% of the time)"),
         (0.72, False, None, "no clear difference between v2 and v1 (luck alone would do this 72% of the time)"),
-        (0.0004, True, 2.6, "v2 costs 2.6× as much as v1 (luck alone would do this under 0.1% of the time)"),
-        (0.06, True, 1.27, "v2 costs 27% more than v1 (luck alone would do this 6% of the time)"),
+        (0.0004, True, 2.6, "v2 costs 2.6× as much as v1 (shown: luck alone would do this under 0.1% of the time)"),
+        (0.06, True, 1.27, "v2 costs 27% more than v1 (likely, not shown: luck alone would do this 6% of the time)"),
         (0.3, True, 1.27, "no clear difference between v2 and v1 (luck alone would do this 30% of the time)"),
     ],
 )
 def test_a_sentence_names_both_arms_and_the_figure(luck: float, spend: bool, multiple: float | None, said: str) -> None:
-    assert luck_clause(luck, "v2", "v1", better=False, up=True, spend=spend, multiple=multiple) == said
+    called = luck <= 0.05
+    assert luck_clause(luck, "v2", "v1", called=called, better=False, up=True, spend=spend, multiple=multiple) == said
 
 
 def test_a_range_reaching_one_point_worse_says_one_point() -> None:

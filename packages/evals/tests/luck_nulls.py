@@ -2,8 +2,8 @@
 statistics certification counts its luck claims on (``stats_certificate.py``).
 
 The figure says how often two identical arms would differ by at least what was observed, so between identical arms it
-must read 10% or less (a page's "likely", or clearer) in at most 10% of comparisons, and 1% or less ("clear") in at
-most 1%. It is read here on the package's own functions over paired per-case values, as
+must read 5% or less (where a page shows a gap) in at most 5% of comparisons, and 10% or less (up to where it says
+"likely, not shown") in at most 10%. It is read here on the package's own functions over paired per-case values, as
 :func:`~threetears.evals.analysis.comparison_luck.luck_read` reads them, and only where a page would show it: a
 comparison whose arms average too different numbers of trials (:func:`~threetears.evals.analysis.luck.luck_misled`) is
 drawn and not counted. The arms are identical on every case, on six families of data:
@@ -57,9 +57,9 @@ RANGED: Final[tuple[Family, ...]] = ("passfail", "shares", "scores", "costs")
 #: How many cases a comparison has: few, where every pattern is counted, and many, where costs are not.
 CASES: Final[tuple[int, ...]] = (12, 40)
 
-#: The edges of a page's "likely" and of its "clear".
+#: The edges of a page's "shown" and of its "likely, not shown".
+SHOWN_EDGE: Final = SIGNIFICANCE_ALPHA
 LIKELY_EDGE: Final = LUCK_EDGE
-CLEAR_EDGE: Final = 0.01
 
 #: What is added to every one of the compared arm's values where the range is held to a known difference, by family.
 SHIFTS: Final[dict[Family, float]] = {"scores": 1.0 / 3.0, "costs": 0.05}
@@ -111,9 +111,9 @@ def comparison(family: Family, cases: int, index: int) -> Drawn:
 
 
 def count(family: Family, cases: int, indices: Sequence[int]) -> dict[str, int]:
-    """Of the comparisons ``indices``: ``n`` shown a figure, ``likely`` those reading :data:`LIKELY_EDGE` or less, and
-    ``clear`` those reading :data:`CLEAR_EDGE` or less."""
-    counts = {"n": 0, "likely": 0, "clear": 0}
+    """Of the comparisons ``indices``: ``n`` shown a figure, ``shown`` those reading :data:`SHOWN_EDGE` or less, and
+    ``likely`` those reading :data:`LIKELY_EDGE` or less."""
+    counts = {"n": 0, "shown": 0, "likely": 0}
     for index in indices:
         drawn = comparison(family, cases, index)
         if luck_misled(*drawn.trials):
@@ -121,8 +121,8 @@ def count(family: Family, cases: int, indices: Sequence[int]) -> dict[str, int]:
         luck = luck_p(*drawn.values, paired=True)
         assert luck is not None, f"luck-{family}-{cases}-{index} is paired and has no figure"
         counts["n"] += 1
+        counts["shown"] += luck <= SHOWN_EDGE
         counts["likely"] += luck <= LIKELY_EDGE
-        counts["clear"] += luck <= CLEAR_EDGE
     return counts
 
 
@@ -133,7 +133,7 @@ def range_agrees(control: Sequence[float], arm: Sequence[float]) -> bool:
     assert luck is not None
     moves = [after - before for before, after in zip(control, arm, strict=True)]
     alike = max(moves) - min(moves) <= 1e-9 * max(abs(move) for move in moves)
-    ranges = [(edge, luck_range(control, arm, paired=True, edge=edge)) for edge in (SIGNIFICANCE_ALPHA, LIKELY_EDGE)]
+    ranges = [(edge, luck_range(control, arm, paired=True, edge=edge)) for edge in (SHOWN_EDGE, LIKELY_EDGE)]
     return all(alike if held is None else (held[0] <= 0.0 <= held[1]) is (luck > edge) for edge, held in ranges)
 
 
@@ -161,12 +161,12 @@ def count_shifted(family: Family, cases: int, indices: Sequence[int]) -> dict[st
 
 __all__ = [
     "CASES",
-    "CLEAR_EDGE",
     "FAMILIES",
     "LIKELY_EDGE",
     "LOST",
     "RANGED",
     "SHIFTS",
+    "SHOWN_EDGE",
     "UNTIED",
     "Drawn",
     "Family",

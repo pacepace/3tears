@@ -41,14 +41,14 @@ bars'.
 
 **What a change comes to is said by its luck** (:mod:`~threetears.evals.analysis.report.keys.luck`) wherever the input
 holds the figure for the gap a row draws, whatever source drew it: the row's note is its value, its verdict and its luck
-(``-10 pts, likely worse (luck 6%)``), and the row's weight follows the band, bold where clear, plain where likely, its
+(``-10 pts, shown worse (luck 3%)``), and the row's weight follows the word, bold where shown, plain where likely, its
 mark faded where luck could easily give it. The row's values table prints the figure and the verdict in columns of their
 own. A row that holds none keeps the strict test's direction, or the rule its source names above, and a caption says no
 luck figure is held for it.
 
 **The intervals stay the strict ones.** At an eval's case counts a corrected interval often reaches zero beside a luck
-that reads likely or clear, which looks like a mistake. Both are right: they answer whether there is a difference and how
-big it could be. So the chart keeps the interval the engine decided on, the one its table and its keys print, and a
+that reads shown or likely, which looks like a mistake. Both are right: they answer whether there is a difference and
+how big it could be. So the chart keeps the interval the engine decided on, the one its table and its keys print, and a
 caption says, only where the two sit side by side, which is read for what (:func:`luck_notes`).
 
 Every change chart names its zero: no change against the control as a chart row names it, against the second of two
@@ -68,10 +68,11 @@ one decimal, as the rows' keys read (:func:`~threetears.evals.analysis.report.pa
 from __future__ import annotations
 
 import dataclasses
+import math
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import NamedTuple, Protocol, get_args
 
 from threetears.evals.analysis.analyst.cited import CitedFigure
 from threetears.evals.analysis.analyst.compare import ComparisonRow
@@ -157,12 +158,15 @@ from threetears.evals.analysis.report.parts.words import (
 )
 from threetears.evals.analysis.quantities import MONEY, PERCENT, POINTS
 from threetears.evals.analysis.report.luck_words import (
-    LEAD,
-    LIKELY_RANGE,
-    LUCK_TAGS,
     LUCK_UNKNOWN,
     LUCK_WITHHELD,
+    RangeKind,
+    RangeLine,
+    RangeMark,
+    RangeRead,
+    likely_range_head,
     likely_range_level,
+    strict_range_head,
 )
 from threetears.evals.analysis.report.setting_words import arm_setting_said
 from threetears.evals.analysis.report.words import label_case
@@ -178,7 +182,7 @@ from threetears.evals.analysis.report.keys.luck import (
 )
 from threetears.evals.analysis.report.keys.resolve import figure_unit
 from threetears.evals.analysis.report.keys.separation import correction_words, pairing_contrast
-from threetears.evals.analysis.report.keys.vocabulary import looks_of
+from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of, plan_unshown
 from threetears.evals.analysis.report_input import (
     Contrast,
     ContrastFamily,
@@ -221,7 +225,8 @@ class _Change:
     What it comes to (``so``) is said after its ``note``, which is its value alone: by its ``luck`` where the input
     holds one, else in the strict test's direction. A row read by its luck carries no weight of its own (``strong``
     None): its words and its range say how sure it is, and bold would pick out the arm with the largest gap, which is
-    often the one set aside. ``likely`` marks an ``interval`` that is the likely range, ``shared`` a ``base``
+    often the one set aside. ``likely`` marks an ``interval`` that is the likely range the chart draws, ``agrees`` a
+    strict one that is the same range, ``shared`` a ``base``
     over the cases both arms ran in place of the control's own figure, and ``withheld`` why a luck
     is not given (``Contrast.luck_withheld``)."""
 
@@ -244,6 +249,7 @@ class _Change:
     so: str = ""
     luck: ChangeLuck | None = None
     likely: bool = False
+    agrees: bool = False
     shared: bool = False
     withheld: str | None = None
 
@@ -283,10 +289,8 @@ def _read_by_luck(
         two kinds of line on one chart would read as one.
     :param factor: What the luck's range is multiplied by to be drawn; None for ``drawn``'s own.
     """
-    likely = None
-    if ranged and luck is not None and luck.range is not None:
-        by = drawn.factor if factor is None else factor
-        likely = (luck.range[0] * by, luck.range[1] * by)
+    by = drawn.factor if factor is None else factor
+    likely = (luck.range[0] * by, luck.range[1] * by) if luck is not None and luck.range is not None else None
     change = _with_interval(context, change, likely if ranged else strict, drawn)
     if luck is None:
         return dataclasses.replace(change, withheld=None if contrast is None else contrast.luck_withheld)
@@ -295,8 +299,11 @@ def _read_by_luck(
         luck=luck,
         so=luck.said,
         strong=None,
-        likely=likely is not None,
-        tip=[*change.tip, luck.said if luck.opposed else LUCK_TIP.format(said=luck.figure, so=luck.said)],
+        likely=ranged and likely is not None,
+        agrees=likely is not None
+        and strict is not None
+        and all(math.isclose(ours, theirs, abs_tol=1e-9) for ours, theirs in zip(likely, strict, strict=True)),
+        tip=[*change.tip, luck.said if luck.silent else LUCK_TIP.format(said=luck.figure, so=luck.said)],
     )
 
 
@@ -311,7 +318,7 @@ def _draws_ranges(context: ChartContext, lucks: Iterable[ChangeLuck | None], *, 
 
 def _row_note(change: _Change) -> str:
     """A change's note as the picture prints it at the row's end: its value, then what it comes to, with its luck
-    (``-10 pts, likely worse (luck 6%)``)."""
+    (``-10 pts, shown worse (luck 3%)``)."""
     so = change.luck.beside(change.so) if change.luck is not None else change.so
     return ", ".join(part for part in (change.note, so) if part)
 
@@ -321,14 +328,18 @@ def _range_levels(changes: Sequence[_Change]) -> list[float]:
     return [change.luck.range_level for change in changes if change.likely and change.luck is not None]
 
 
+def _range_name(changes: Sequence[_Change]) -> str:
+    """What a chart of some changes' likely ranges calls them, with how many comparisons they are adjusted for."""
+    return likely_range_head([change.luck.adjusted for change in changes if change.likely and change.luck is not None])
+
+
 def _short_note(change: _Change) -> str | None:
-    """A change's note on a phone, where the whole one would leave its plot no width: its value and its band's tag
-    (``-10 pts (likely)``), the direction its sign's and the axis's to say; None for a change with no luck, whose note
+    """A change's note on a phone, where the whole one would leave its plot no width: its value and its luck's tag
+    (``-10 pts (shown)``), the direction its sign's and the axis's to say; None for a change with no luck, whose note
     is short already."""
     if change.luck is None:
         return None
-    band = change.luck.band
-    tag = change.luck.said if change.luck.opposed else LEAD if band == "lead" else LUCK_TAGS[band]
+    tag = change.luck.said if change.luck.opposed else change.luck.tag
     return LUCK_TAGGED.format(change=change.note, tag=tag)
 
 
@@ -345,9 +356,9 @@ def _luck_captions(
     context: ChartContext, changes: Sequence[_Change], reference: ChartReference | None, *, drawn_level: bool
 ) -> tuple[str, ...]:
     """What a change chart says under it of its changes' luck: which rows hold no luck figure, and why where it was
-    withheld; and, on a chart that draws no likely ranges beside it, what its lines are: always where they are drawn for a
-    line a decision is read on (:data:`STRICT_INTERVAL_NOTE`), else only where one reaches zero beside a change luck
-    would rarely give (:data:`CALLED_INTERVAL_NOTE`).
+    withheld; and, on a chart that draws no likely ranges beside it, what its lines are: wherever one drawn for a line a
+    decision is read on is another range than the likely one (:data:`STRICT_INTERVAL_NOTE`), else only where one reaches
+    zero beside a change luck would rarely give (:data:`CALLED_INTERVAL_NOTE`).
 
     :param reference: The chart's reference line, if any.
     :param drawn_level: Whether the chart draws its intervals.
@@ -357,11 +368,11 @@ def _luck_captions(
     strict = [change for change in changes if drawn_level and change.interval is not None and not change.likely]
     beside = [change for change in strict if change.luck is not None]
     crossing = any(
-        change.luck is not None and change.luck.over is None and change.luck.told and low <= 0 <= high
+        change.luck is not None and not change.luck.by_figure and change.luck.told and low <= 0 <= high
         for change in beside
         for low, high in [change.interval or (0.0, 0.0)]
     )
-    if beside and (reference is not None or crossing):
+    if any(not change.agrees for change in beside) and (reference is not None or crossing):
         several = compared_together(_drawn_families(context))
         lines_note = (
             STRICT_INTERVAL_NOTE.format(line=reference.kind)
@@ -1510,13 +1521,76 @@ def compared_together(families: Sequence[ContrastFamily]) -> int:
     return max(sizes, default=0)
 
 
+class StrictRanges(NamedTuple):
+    """What a chart or table of changes heads the intervals it prints with where they are no likely ranges, and how they
+    are read, for the page's method to state."""
+
+    name: str
+    read: tuple[RangeRead, ...]
+
+
+#: A level a chart of changes states: a share in percent, then what its intervals were read without.
+_CHANGES_LEVEL = re.compile(r"(\d+(?:\.\d+)?)%(?: (unpaired|uncorrected))?")
+
+
+def strict_ranges(context: ChartContext, reference: ChartReference | None, *, called: bool) -> StrictRanges:
+    """The intervals a chart or table prints of its changes where it prints none of their likely ranges: what heads
+    them, and the level its page's method then says they are read at, which no head over a range of changes states.
+
+    :param context: The chart being resolved, which states its intervals' level.
+    :param reference: Its reference line, which they are read against; None for none. A chart of readings draws each
+        one's interval against its margin, line or no line.
+    :param called: Whether some change holds its luck beside them.
+    :return: The head, and how they are read; that is empty where their level is not shown to hold over the looks taken,
+        or is no share.
+    """
+    families = _drawn_families(context) if context.query.source in ("contrasts", "compare") else []
+    family = families[0] if len(families) == 1 and families[0].level == context.level else None
+    looks = looks_of(context.report_input, family.aspect) if family is not None else None
+    joint = joint_level(family, looks)
+    size = joint[1] if joint is not None else None
+    drawn = reference.kind if reference is not None else "margin" if context.query.source == "readings" else None
+    line = next((one for one in get_args(RangeLine) if one == drawn), None)
+    stated = _CHANGES_LEVEL.fullmatch(context.level)
+    mark = next((one for one in get_args(RangeMark) if stated is not None and one == stated[2]), None)
+    kind: RangeKind
+    if line is not None:
+        kind = line
+    elif called:
+        kind, size = "called", None
+    elif mark is not None:
+        kind = mark
+    elif size is not None and family is not None:
+        kind = "decided" if family.decides else "quick"
+    else:
+        kind = "alone"
+    held = stated is not None and plan_unshown(looks) is None
+    return StrictRanges(
+        strict_range_head(line, called=called, adjusted=joint[1] if joint is not None else None, mark=mark),
+        ((kind, size, float(stated[1]) / 100),) if held and stated is not None else (),
+    )
+
+
+def _drawn_ranges(
+    context: ChartContext, changes: Sequence[_Change], reference: ChartReference | None
+) -> tuple[str | None, tuple[RangeRead, ...]]:
+    """What a change chart's head calls its lines, with how they are read where they are no likely ranges; none for a
+    share of raters, which is no change, and for a chart that draws no line."""
+    if any(change.likely for change in changes):
+        return _range_name(changes), ()
+    if context.query.source == "human_pref" or all(change.interval is None for change in changes):
+        return None, ()
+    return strict_ranges(context, reference, called=any(change.luck is not None for change in changes))
+
+
 def _family_level(context: ChartContext) -> str:
-    """A forest's level as its head prints it (:meth:`~threetears.evals.analysis.report.forms.PageForms.confidence`,
-    which reads :func:`~threetears.evals.analysis.report.number_forms.intervals.interval_level`, the form a table's
-    cell prints it in): where its contrasts are one family's, corrected together at the chart's level, the joint guarantee the family
-    holds at, ``95% (adjusted for 16 comparisons)`` (the kit prints ``95% intervals (adjusted for 16 comparisons)``)."""
-    # Two arms compared read a paired row on its contrast's own interval, corrected within its family: the head states
-    # that family's joint guarantee, as a forest of the contrast does, never its per-interval level.
+    """A change chart's level as its data states it
+    (:meth:`~threetears.evals.analysis.report.forms.PageForms.confidence`, which reads
+    :func:`~threetears.evals.analysis.report.number_forms.intervals.interval_level`, the form a table's cell prints it
+    in): where its contrasts are one family's, corrected together at the chart's level, with what it was
+    adjusted for, ``99.69% (adjusted for 16 comparisons)``. Its head prints :func:`strict_ranges` in its place."""
+    # Two arms compared read a paired row on its contrast's own interval, corrected within its family: the level is that
+    # family's, as a forest of the contrast has it.
     families = _drawn_families(context)
     family = families[0] if len(families) == 1 else None
     looks = looks_of(context.report_input, family.aspect) if family is not None else None
@@ -1581,6 +1655,7 @@ def _forest(context: ChartContext) -> Drawn:
     if any(change.interval is None for change in changes):
         notes = (*notes, NO_RANGE_NOTE)
     notes = (*notes, *_luck_captions(context, changes, reference, drawn_level=True))
+    name, read = _drawn_ranges(context, changes, reference)
     data = ForestChart(
         rows=[_forest_row(change, context, lucky) for change in changes],
         domain=(domain[0], domain[1]),
@@ -1590,7 +1665,7 @@ def _forest(context: ChartContext) -> Drawn:
         else _family_level(context)
         if source == "contrasts"
         else context.level,
-        range_name=LIKELY_RANGE if ranged else None,
+        range_name=name,
         reference=reference,
         zero_label=zero,
         better=_better(context),
@@ -1598,7 +1673,8 @@ def _forest(context: ChartContext) -> Drawn:
     )
     # Its values table reads each value and interval end at the unit's precision (a point to one decimal), as its
     # end labels and the keys citing the rows read them: one precision, never the float's four figures.
-    return money_drawn(context, data, notes, money=_drawn_money(context, drawn), read_at=drawn.unit)
+    made = money_drawn(context, data, notes, money=_drawn_money(context, drawn), read_at=drawn.unit)
+    return dataclasses.replace(made, read=read)
 
 
 def _bar_row(change: _Change, level: str, lucky: bool, *, dots: bool = False) -> BarRow:
@@ -1717,6 +1793,7 @@ def _diverging(context: ChartContext) -> Drawn:
     else:
         reference = reference_line(context, drawn)
     lucky = any(change.luck is not None for change in changes)
+    name, read = _drawn_ranges(context, changes, reference) if level else (None, ())
     if source != "human_pref":
         # A preference is a share of raters about even, no change two identical arms would show.
         notes = (*notes, *_luck_captions(context, changes, reference, drawn_level=bool(level)))
@@ -1729,7 +1806,7 @@ def _diverging(context: ChartContext) -> Drawn:
             domain=(domain[0], domain[1]),
             fmt=drawn.fmt,
             level=level or None,
-            range_name=LIKELY_RANGE if ranged else None,
+            range_name=name,
             reference=reference,
             zero_label=zero,
             better=better,
@@ -1750,7 +1827,7 @@ def _diverging(context: ChartContext) -> Drawn:
             domain=(domain[0], domain[1]),
             fmt=drawn.fmt,
             level=level or None,
-            range_name=LIKELY_RANGE if ranged else None,
+            range_name=name,
             reference=reference,
             zero_label=zero,
             better=better,
@@ -1758,7 +1835,10 @@ def _diverging(context: ChartContext) -> Drawn:
             emphasis=context.emphasis,
         )
     # Its values table names the unit every change is in (``-23 pts``), whatever source the changes come from.
-    return money_drawn(context, data, notes, money=_drawn_money(context, drawn), read_at=read_at, table_unit=drawn.unit)
+    made = money_drawn(
+        context, data, notes, money=_drawn_money(context, drawn), read_at=read_at, table_unit=drawn.unit
+    )
+    return dataclasses.replace(made, read=read)
 
 
 #: The kinds this module resolves.

@@ -473,17 +473,17 @@ def test_a_rate_that_turns_on_when_an_aspect_was_first_read_is_not_stated_where_
 @pytest.mark.parametrize(
     ("family", "cases", "pinned"),
     [
-        ("passfail", 12, (400, 12, 1)),
-        ("passfail", 40, (60, 4, 0)),
-        ("shares", 12, (400, 13, 0)),
-        ("shares", 40, (60, 4, 0)),
-        ("scores", 12, (400, 27, 3)),
-        ("scores", 40, (60, 4, 0)),
-        ("costs", 12, (400, 43, 2)),
-        ("costs", 40, (60, 5, 1)),
-        ("shares-lost", 12, (231, 18, 1)),
-        ("shares-lost", 40, (39, 5, 0)),
-        ("costs-lost", 12, (220, 22, 3)),
+        ("passfail", 12, (400, 12, 5)),
+        ("passfail", 40, (60, 4, 1)),
+        ("shares", 12, (400, 13, 6)),
+        ("shares", 40, (60, 4, 2)),
+        ("scores", 12, (400, 27, 14)),
+        ("scores", 40, (60, 4, 2)),
+        ("costs", 12, (400, 43, 18)),
+        ("costs", 40, (60, 5, 2)),
+        ("shares-lost", 12, (231, 18, 5)),
+        ("shares-lost", 40, (39, 5, 2)),
+        ("costs-lost", 12, (220, 22, 12)),
         ("costs-lost", 40, (35, 0, 0)),
     ],
 )
@@ -491,9 +491,9 @@ def test_the_first_comparisons_of_each_luck_claim_count_as_pinned(
     family: luck_nulls.Family, cases: int, pinned: tuple[int, int, int]
 ) -> None:
     """The first comparisons of each luck row (400 over twelve cases, 60 over forty), identical arms: how many are shown
-    a figure, read 10% or less, and read 1% or less."""
+    a figure, read 10% or less, and read 5% or less."""
     counted = luck_nulls.count(family, cases, range(400 if cases == 12 else 60))
-    assert (counted["n"], counted["likely"], counted["clear"]) == pinned
+    assert (counted["n"], counted["likely"], counted["shown"]) == pinned
 
 
 def test_the_first_ranges_of_the_luck_claims_agree_with_the_luck_beside_them_and_hold_a_shift() -> None:
@@ -517,6 +517,6 @@ def test_a_range_that_parts_from_its_luck_is_seen(monkeypatch: pytest.MonkeyPatc
     assert luck_nulls.range_agrees([0.0] * 8, [0.5] * 8)
 
 
-def test_the_luck_claims_edges_are_a_pages_own() -> None:
-    assert luck_band(luck_nulls.CLEAR_EDGE) == "likely" and luck_band(luck_nulls.CLEAR_EDGE * 0.999) == "clear"
-    assert luck_band(luck_nulls.LIKELY_EDGE) == "likely" and luck_band(luck_nulls.LIKELY_EDGE * 1.001) == "chance"
+def test_the_luck_claims_wide_edge_is_where_a_page_stops_saying_which_way_a_gap_runs() -> None:
+    edge = luck_nulls.LIKELY_EDGE
+    assert [luck_band(luck, called=False) for luck in (edge, edge * 1.001)] == ["likely", "chance"]

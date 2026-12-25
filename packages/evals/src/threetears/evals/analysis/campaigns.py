@@ -217,8 +217,8 @@ _DECLARATION_FIELDS = frozenset({"question", "aspects", "floors"})
 
 #: A margin, as an aspect declares one: points of a 0-100 pass rate, strictly between the ends.
 _MARGIN_DESCRIPTION = (
-    "How far, in points of a 0-100 pass rate, a candidate may fall below the control on this aspect before it is "
-    "shown worse: more than 0 and less than 100."
+    "The drop below the control you accept on this aspect, in points of a 0-100 pass rate, more than 0 and less than "
+    "100: a version shown within it is no worse than the margin."
 )
 
 

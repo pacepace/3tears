@@ -623,11 +623,14 @@ def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float
 # --- the interval level -----------------------------------------------------------------------------------------------
 
 
+#: What heads the intervals of a chart whose rows hold their luck and no likely range, on Kairo's 16 comparisons.
+_CALLED_ON = "Interval it is called on (adjusted for 16 comparisons)"
+
+
 @pytest.mark.parametrize("kind", ["diverging_bars", "dot_interval"])
 def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind: str) -> None:
-    """Kairo's contrasts drawn as diverging bars or a dot strip printed "99.69% intervals" in the head, as the forest did: a
-    level a reader cannot read. Every chart of them says beside it what it was adjusted for. The campaign's calls are held
-    to 95% together, and no interval of theirs is at it (owner ruling, 2026-12-24), so no head says 95%."""
+    """Kairo's contrasts drawn as diverging bars or a dot strip are headed by what their ranges are and what they were
+    adjusted for, as a forest of them is, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     report_input = _input("prototype5/kairo")
     spec = ChartSpec.model_validate(
         {
@@ -658,13 +661,13 @@ def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind
     assert block.data.level == "99.69% (adjusted for 16 comparisons)"  # type: ignore[union-attr]
     for width, svg in _svgs(block):
         texts = _texts(svg)
-        assert "99.69% intervals (adjusted for 16 comparisons)" in texts, (width, texts)
-        assert len([text for text in texts if "99.69" in text]) == 1, "said once"
+        assert len([text for text in texts if text == _CALLED_ON]) == 1, (width, texts)
+        assert not [text for text in texts if "99.69" in text], "the method's to say"
 
 
 def test_a_family_corrected_level_reads_plainly_in_the_chart_head() -> None:
-    """Kairo's forest printed "99.69% intervals" in its head, a level a reader cannot read. Its head reads "99.69% intervals
-    (adjusted for 16 comparisons)", on the chart and in its values table, once (owner ruling, 2026-12-24)."""
+    """Kairo's forest is headed by what its ranges are and what they were adjusted for, on the chart and in its values table,
+    once, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     for name in ("prototype5/kairo",):
         forests = [block for asked, source, block, _ in _charts(name) if (asked, source) == ("forest", "contrasts")]
         assert forests
@@ -672,8 +675,8 @@ def test_a_family_corrected_level_reads_plainly_in_the_chart_head() -> None:
             assert isinstance(block.data, ForestChart)
             assert block.data.level == "99.69% (adjusted for 16 comparisons)"
             headers, _ = block.values_table()
-            assert "99.69% interval (adjusted for 16 comparisons)" in headers
+            assert _CALLED_ON in headers
             for width, svg in _svgs(block):
                 texts = _texts(svg)
-                assert any(text.endswith("99.69% intervals (adjusted for 16 comparisons)") for text in texts), width
-                assert len([text for text in texts if "99.69" in text]) == 1, "said once"
+                assert len([text for text in texts if text.endswith(_CALLED_ON)]) == 1, (width, texts)
+                assert not [text for text in texts if "99.69" in text], "the method's to say"

@@ -87,10 +87,8 @@ class AspectDeclaration(EvalDocumentModel):
     )
     margin: float | None = Field(
         description=(
-            "How far, in points of a 0-100 pass rate, a candidate may fall below the control on this aspect before it "
-            "is shown worse. None = no margin declared: under a question, shown better, shown worse or unclear "
-            "against zero (a superiority question); asked none, shown better or unclear, never shown worse or no "
-            "worse than the margin."
+            "The drop below the control you accept on this aspect, in points of a 0-100 pass rate: a version shown "
+            "within it is no worse than the margin. None = no margin declared, and nothing reads no worse than one."
         )
     )
     floors: list[Floor] = Field(
