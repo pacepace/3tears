@@ -241,8 +241,8 @@ compare = Eval(
   nothing. (What must never get worse is a [guardrail](#rung-3c-a-guardrail-decided-on-its-own).) A grader the control
   already passes every time cannot show an improvement: v1 reads the currency right 90 times in 90, so a question about
   currency could never favour v2.
-- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page calls
-  what it finds `Exploratory`.
+- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page is an
+  `Exploratory comparison`: every reading is tested together, and each is harder to show.
 - **One `Model` for each eval.** A replay serves each recorded answer once.
 
 What it printed, first lines and errors:

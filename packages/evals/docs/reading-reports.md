@@ -16,7 +16,7 @@ Read a comparison's page from the top and stop when you can decide:
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | A pass/fail gap is shown better or worse at 5% or less. From 5 to 10% it is `likely better, not shown`, over 10% it could be chance. |
 | `ahead, could be chance` or `no clear difference` | Luck alone could do this. It never means the two are the same. | Run more cases to find out. To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
-| `Exploratory` | You asked no `question=`, so what it found is a lead. | Write the question down, then run fresh cases. |
+| `Exploratory` | You asked no question, so code picked what to test: every reading of a quick comparison together, or each aspect's pass rate. | A gap that is shown still holds. Before the next run write the question down: it spends the whole test on what you name. |
 | `proof pending` | Your question is not settled yet, and more cases may settle it. | Wait for it only where switching back is hard. |
 | `By stratum`, under Evidence | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
 | `To settle`, where you set a margin | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
@@ -77,14 +77,14 @@ the title:
 Then, each under its heading: code's readings, under **Scorecard** ([below](#the-campaigns-scorecard));
 **Design & provenance**; then one fold per aspect.
 
-A comparison that asks no question says what it is in the question's place, once: `Exploratory comparison.`, the
-word linked to the glossary; its lead then reads without ", a lead". A measurement that asks none goes straight to
-its lead, its pass rate as a count: `reply passed 40 of 40 trials on 20 cases.` An eval that declares its question
-(`Eval(question=...)`) has it quoted there instead, and its readings read as answers; a reading it does not ask
-about is marked ", a lead". The report the page stands in for takes one line, where it stands in for one: an
-analysis this version no longer reads or a retired writer wrote, or a report document read by its id that no longer
-reads. A rate on the first screen
-carries the count it is computed over, here and in the scorecard's matrix (`100 (40 of 40 trials, 20 cases)`).
+A comparison that asks no question says what it is in the question's place, once: `Exploratory comparison.`, the word
+linked to the glossary; its first line calls a gap as any other page's does. A measurement that asks none goes straight
+to its lead, its pass rate as a count: `reply passed 40 of 40 trials on 20 cases.` An eval that declares its question
+(`Eval(question=...)`) has it quoted there instead, and its readings read as answers; a reading it does not ask about is
+marked ", a lead". The report the page stands in for takes one line, where it stands in for one: an analysis this
+version no longer reads or a retired writer wrote, or a report document read by its id that no longer reads. A rate on
+the first screen carries the count it is computed over, here and in the scorecard's matrix (`100 (40 of 40 trials, 20
+cases)`).
 
 What warns is one bold line per arm and kind, under the answer and never above the title (in HTML each a
 `<p class="flag warning">`, never announced with `role="alert"`), saying what it means for the arm (`Adopting v2
@@ -187,14 +187,15 @@ never beside the cases as if they were cases. Where the page gives a figure acro
 matrix's last row, `All aspects (equal weight)`.
 
 **The readings.** A change reads each candidate on each aspect as **shown better** or **shown worse** when luck alone
-would give the gap 5% of the time or less. That luck counts every comparison the campaign is decided on and every time it
-may be read, so if the versions behave alike, at most 1 campaign in 20 shows any gap
+would give the gap 5% of the time or less. That luck counts every comparison the campaign is decided on and every time
+it may be read, so if the versions behave alike, at most 1 campaign in 20 shows any gap
 ([why](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises)). Both are read against zero. A row that is
-neither reads **no worse than the margin** where the drop is shown to stay inside the aspect's margin (`within_margin` in
-the JSON), else **unclear**, or **no call** where the aspect declares none. A row can be shown worse and inside its margin: it
-reads `shown worse, within the margin`, a real drop of a size you said you accept. A row that has to wait says `not judged`
-and why. A reading on an aspect the question does not ask about is marked `a lead`: worth chasing, not yet shown. A
-choice reads each pair the same way: one arm **ahead**, else `no separation`; ahead is a reading, not a pick. A
+neither reads **no worse than the margin** where the drop is shown to stay inside the aspect's margin (`within_margin`
+in the JSON), else **unclear**, or **no call** where the aspect declares none. A row can be shown worse and inside its
+margin: it reads `shown worse, within the margin`, a real drop of a size you said you accept. A row that has to wait
+says `not judged` and why. An aspect no question asks about is [decided on its pass
+rate](#readings-no-question-asked-about-exploratory); every other reading there is `a lead`: worth chasing, not yet
+shown. A choice reads each pair the same way: one arm **ahead**, else `no separation`; ahead is a reading, not a pick. A
 measurement reads each measure with its interval, the pass rate as a count (`45 of 60`).
 
 **What it comes to by luck.** Beside each change is a word, then how often two identical versions would differ this much on
@@ -537,27 +538,30 @@ reading, asked or not, fixed before anything runs:
 **The proof comes second.** It says where the candidate stands, how far its likely range lets it be either way, and
 how strong the evidence is:
 
-- **Shown at 20**, times the number of candidates; until then the line says what luck makes of the gap so far, that the
-  proof is pending, and what it needs (`v2 ahead of v1, but that could be chance; proof pending.` … `The evidence
-  that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate from 3 and
-  strong from 10, each times the candidates too. Once shown it stays shown as cases are added, unless they come to
-  disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence reached 32.`
-- **The interval holds every gap no read so far has ruled out**, at 95% over all the candidates. The page calls it the
-  likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero exactly where
-  the gap was shown.
+- **Shown at 20**, times the number of comparisons tested together: one for each candidate where you asked a question,
+  one for each candidate on every reading where you did not. Until then the line says what luck makes of the gap so far,
+  that the proof is pending, and what it needs (`v2 ahead of v1, but that could be chance; proof pending.` … `The
+  evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate
+  from 3 and strong from 10, each times the same number. Once shown it stays shown as cases are added, unless they come
+  to disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence reached
+  32.`
+- **The interval holds every gap no read so far has ruled out**, at 95% over all of those comparisons. The page calls it
+  the likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero
+  exactly where the gap was shown.
 - **Luck is the same evidence said another way:** 1 over the strongest it reached for the side v2 is on now, times the
-  candidates. It is a ceiling over every look. With one candidate, evidence of 10 is a luck of 10%, where `could be chance`
-  becomes `likely better than v1, not shown`; 20 is 5%, where the gap is shown.
+  comparisons. It is a ceiling over every look. With one comparison, evidence of 10 is a luck of 10%, where `could be
+  chance` becomes `likely better than v1, not shown`; 20 is 5%, where the gap is shown.
 - **One reading is decided.** The question's own, its first grader's. Every other is secondary: its change, interval and
-  evidence are shown, it decides nothing and cannot fail a gate. With no question asked, every reading is tested,
-  corrected together, and each is a lead.
+  evidence are shown, it decides nothing and cannot fail a gate. With no question asked, every reading is decided, each
+  grader's and a cost where the runner reports one, all corrected together: any of them can be shown better or worse and
+  fail a gate, and each takes more evidence. A pass rate that needs several graders at once is then a lead.
 - **A call can wait,** with the control kept and the line saying why: where trials that were not graded could change it (run
   them again), and where the earlier cases and the later ones disagree (run it again as a new comparison, since more cases
   cannot settle it).
-- **What a few cases can do.** With one candidate, six cases that all go its way outright show the gap. A fall from 60% to 36% is shown at 20
-  cases 73% of the time when each ran six times, 38% at three and 18% at one. A small gap may never show: on cases
-  run once, a fall of 5 points is shown by 1,000 cases in 64% of comparisons where v1 passes 90%, and in 20% where it
-  passes 60%.
+- **What a few cases can do.** With one comparison, six cases that all go its way outright show the gap. A fall from 60%
+  to 36% is shown at 20 cases 73% of the time when each ran six times, 38% at three and 18% at one. A small gap may
+  never show: on cases run once, a fall of 5 points is shown by 1,000 cases in 64% of comparisons where v1 passes 90%,
+  and in 20% where it passes 60%.
 
 **A question about a score is read by another bet,** which leans nine tenths toward the side the question asks about: better,
 or worse where it declares a margin. That side is shown at evidence of about 22 and the other only at about 200. Its interval
@@ -749,17 +753,25 @@ dimensions it was not checked on (`boundary_unchecked`).
 A campaign's question says what it set out to learn, and each aspect's merit axes say what it asks about there. A
 reading the campaign is not [decided on](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises) is
 **exploratory**: worth reporting as a lead for the next campaign, never as a confirmed answer. Where a question was asked,
-the bundle lists those readings (`reading_scope`), the code-only report tables them apart, and a report that recommends a candidate shown better only on them is flagged
-to its editor. Where none was, every reading is exploratory: the verdict line says so, and a report that recommends
-a candidate anyway is flagged to its editor. A campaign that declared no design at all is an exploratory campaign,
-and that sentence says so: its readings confirm nothing, and the design its comparisons read was inferred from the runs, not declared
-([when to declare one](measuring-soundly.md#start-from-the-question)). A guardrail is never exploratory.
+the bundle lists those readings (`reading_scope`), the code-only report tables them apart, and a report that recommends a
+candidate shown better only on them is flagged to its editor. A guardrail is never exploratory.
+
+**With no question, each aspect's pass rate decides it.** It can be `shown better` or `shown worse`, by the same promise
+as anywhere, and a drop shown there fails a build. Every other reading is a lead, cost and speed among them, and an
+aspect on which nothing can fail has no pass rate and decides nothing. The page says `Exploratory comparison.` once, in
+the question's place, and a report that recommends a candidate is flagged to its editor. A campaign that declared no
+design at all is read this way too, on a design inferred from its runs. A quick comparison is not: with no question it
+decides [every reading it has](#a-small-comparison-on-the-quick-path), a cost too.
+
+**Declare the question before the run all the same** ([when to](measuring-soundly.md#start-from-the-question)). A pass
+rate is what code picks for you. Only a question can rest the call on cost, speed or one check, or show that a cheaper
+version is no worse within a margin. It also tells a reader that you chose what to look at before you saw the results.
 
 **A criterion set after its readings is named; data age is never said.** What pre-registration
 guards against is a criterion chosen once the readings it judges could be seen: the aspect itself and its control
 (where a question asks it), its margin, a bar, a judged guardrail's margin or a floor. Where no question is asked,
-every reading is a lead and the control is kept, so when the aspect and its control were chosen decides nothing and is
-not said; a margin, a bar, a guardrail's margin and a floor read or warn either way, so each is timed always. Under a
+the page does not say when the aspect and its control were chosen, so name both before the first run; a margin, a bar, a
+guardrail's margin and a floor are timed always. Under a
 question a guardrail's margin carries the aspect's own time, which the aspect's line names. Each is read on its own time, where it is stored: the aspect's
 `asked_at` (which also dates its bars, its guardrails' margins, and a margin or floor declared with it), `margin_declared_at`,
 `Floor.declared_at` and the control's `named_at`, against the first stored result of the aspect's runs
@@ -929,7 +941,7 @@ heading says otherwise. The case is the unit of analysis: a case's repeats are a
 | Mean composite | The mean of each result's capability dimensions put on 0–1, per case first. Every pooled composite (run summary, compare, pivot cell, frontier point, history point, a lever's dispersion) names the dimension sets it was meaned over, and a pool whose results carried different sets is marked *ragged*: its mean averages different questions. |
 | pass^k | An attempt passes when every goal-state check passed, its label matched, every check the host declares held, and every capability criterion reached the behavior's pass threshold (3 of 5 unless declared; recorded as `rubric_threshold`, printed as `pass^k (k=3, criterion >= 4 of 5)`). An attempt with no goal-state check, no label, no declared check and no judge has nothing to pass: it is left out and counted (`n_no_criterion_excluded`), and an arm with none measurable has no pass^k (`pass_hat_k_unmeasured_reason`), never 0. Unbiased C(c, k) / C(n, k) per case, averaged over the cases with n ≥ k, pooled across the runs of one cell; its interval is Clopper–Pearson on an effective size. |
 | A contrast against the control | A pass or fail over the same cases: the paired sign-flip on per-case shares, counted exactly. Its null is that the two behave alike on each case, never that the means are equal. Arms not paired, and shares that are not pass or fail: the bounded test by betting on the range 0 to 1, which holds α at every count by Ville's inequality; on pass/fail values every paired sequence of up to twelve pairs, and every unpaired pair of sequences of up to ten cases a side, is enumerated exactly, and from 10 to 100 pairs (6 to 96 a side unpaired) the rate is certified by seeded simulation, not computed exactly. Otherwise a paired t-test over the shared cases (two or more), else Welch's t on Hsu's `min(n_a, n_b) − 1` df; a gap with no spread is read by the bounded test on the measure's declared range, and with no range is not called and says why. The luck is that p over the look's share of α (1/L of L planned looks; ½, 1/6, 1/12 … with none), then Holm over every deciding row of the campaign; called at 5% or less. The interval inverts the row's own test at the level it was called at. Effect size Hedges' g (g_z when paired). |
-| A quick question on a pass/fail reading | A bet on which way each case falls, staked evenly on both sides and averaged over seven sizes of stake; each side's evidence reaches `c` at most `1/2c` of the time however often it is read (Ville's inequality). Called at 20 times the candidates. The interval holds every gap no read has ruled out. |
+| A quick question on a pass/fail reading | A bet on which way each case falls, staked evenly on both sides and averaged over seven sizes of stake; each side's evidence reaches `c` at most `1/2c` of the time however often it is read (Ville's inequality). Called at 20 times the comparisons tested together. The interval holds every gap no read has ruled out. |
 | `equivalent` | Paired TOST against the measure's `materiality_threshold`, corrected over its aspect's rows and read at the look's share of α; each one-sided test is the bounded test by betting (Waudby-Smith & Ramdas) on the measure's declared range, which holds α for any distribution on the range at any n; a measure with no declared range is not tested for equivalence. |
 | A bar | Three-valued: the cell's interval against the threshold less the margin (cleared, missed, undecided). A seeded threshold is the incumbent's mean moved √2 − 1 of its half-width toward the permissive end. A spend's or a time's seed uses the clustered t interval's half-width. |
 | A guardrail | Non-inferiority: the 95% interval on arm − control against zero change less the margin. On a declared range the interval is the bounded test by betting (each end a one-sided 2.5% bound; paired on the differences, unpaired each arm's mean at 1.25% and the gap between them); with no declared range it is the comparison's t interval, which can read `breached` but never `held`. |

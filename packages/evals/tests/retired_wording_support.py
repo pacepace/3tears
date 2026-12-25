@@ -53,4 +53,6 @@ RETIRED_RULES: Final[tuple[str, ...]] = (
     r"`(?:\w+: )?v2 (?:better|worse) than v1\b",
     # What a heading stated of its intervals.
     r"\bheading states the level (?:its intervals are|each interval is) read at\b",
+    # What decides where no question is asked: each aspect's pass rate, and not nothing.
+    r"\b(?:every (?:reading|finding)|everything here) is (?:a lead|\[?exploratory)\b",
 )

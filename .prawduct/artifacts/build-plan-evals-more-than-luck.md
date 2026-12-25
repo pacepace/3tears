@@ -133,7 +133,7 @@ stricter one, so the words stay true there. A campaign that decides on a report 
   rate is decided on the readings its question asks about, as today, and one that asks nothing either decides nothing. Owner ruling, 2026-12-24 (question 1).
 - **A primary named after the results:** the aspect's family becomes every reading it could have been picked from. The page names it. Read alone, a late pick from 14 is
   falsely called 32% of the time; corrected, 1.8%. The rule "said, not demoted" was affordable only while the test spent nothing.
-- **An aspect that asks no question** is in the family and keeps its "a lead" mark. It is read both ways: with one two-sided figure, hiding a drop would hide what was found.
+- **An aspect that asks no question** is in the family on its pass rate, which can be "shown better" or "shown worse" as any other; every other reading there is a lead. (This said that it keeps its "a lead" mark. By the ruling of 2026-12-24 a campaign that declares nothing is decided by each aspect's pass rate.) It is read both ways: with one two-sided figure, hiding a drop would hide what was found.
 - **Everything else is a lead.** It keeps its gap, its own luck as a number, its own range and the line that counts how many would look unlikely by chance. It has no band word,
   no corrected p and no verdict, exactly as a quick comparison's secondary readings are today. The gate never reads it.
 
@@ -1280,7 +1280,7 @@ The ledger entry says it is not measured.
 
 `[DECISION: open-problems.md gains one entry, "What more cases cannot rule out" | it held two of the four limits. A kind of case too rare to be in the set, and something else changing between the runs, were only in this plan's Risks | user can veto]`
 
-**The check** is `test_skill_retired_wording.py`: nineteen retired rules, five of them the words and heads the ruling of 2026-12-25 replaced, each by the words its sentence cannot do without (`retired_wording_support.RETIRED_RULES`), looked for in every guide, the report kit's and every skill file, over line ends. Each is held to find the sentence as it was once said.
+**The check** is `test_skill_retired_wording.py`: twenty retired rules, five of them the words and heads the ruling of 2026-12-25 replaced, each by the words its sentence cannot do without (`retired_wording_support.RETIRED_RULES`), looked for in every guide, the report kit's and every skill file, over line ends. Each is held to find the sentence as it was once said.
 
 `[DECISION: the check leaves out reference.md and surface.md | they repeat the code's own descriptions. Five of those still say a margin is how far a candidate may fall "before it is shown worse", which is false since a drop is read against zero, and are the code's to mend: actions/engine.py, harness/writer_eval.py, ops/analysis.py, quick/contract.py and quick/result.py | user can veto]`
 
@@ -1290,7 +1290,7 @@ The ledger entry says it is not measured.
 
 - Each guide says what to do with a word, beside what it means: act on "shown"; take "likely, not shown" as a reason to run more cases; read "no clear difference" as "this run cannot show one". `reading-reports.md`'s table of verdicts had one row for the last two and "not judged", and has three.
 - `design.md` says why a range is headed by its name: `99.69%` is exact and nobody can use it, and "95%" is true of the calls together and of no one range.
-- The analyst's table of luck says what each band can carry: the call, a call of low confidence, nothing. An exploratory headline no longer says "likely", since with nothing declared every finding is a lead.
+- The analyst's table of luck says what each band can carry: the call, a call of low confidence, nothing. The exploratory headline no longer says "likely": it tells of refusals, not of the pass rate, so it is a lead.
 - The editor is told what `clear_difference_unsaid` holds: leads that luck alone would give 1% of the time or less. The instructions called them "clear differences".
 - `open-problems.md` prints 19% for lost trials at 30 cases, where the count was 18.75%.
 
@@ -1301,6 +1301,15 @@ The ledger entry says it is not measured.
 **Read beside the pages, once each comparison was said one way.** Five quick pages (open, likely, shown, two alike, no question) and two campaign pages were drawn and the guides read against them. The guides now say what a quick comparison prints past 10%, "ahead, could be chance", and that more cases can settle it, where they said "undecided" or "no clear difference". Evidence and luck are tied by one line: with one candidate evidence of 10 is a luck of 10%, and 20 is 5%. `no difference is shown` goes on to "The closest to shown is", as the page does. The claim cited in "In a hurry" says "over 10% it could be chance", true of both kinds of page.
 
 `[DECISION: the analyst's and the editor's instructions are left as they are | past 10% they have the analyst write "no clear difference" and rest nothing on it, which stays right of a quick row that also says which way it leans; an edit would be one more change nobody has measured | user can veto]`
+
+**What the final page review found in the guides** (FP3, FP4, FP13, FP15, FP16):
+
+- The guides and the exploratory story said that with no question every reading is a lead. A campaign with no question is decided on each aspect's pass rate (the ruling of 2026-12-24), and they now say so, with why a question is still better: only one can rest on cost, speed or one check, take a margin, or show what was chosen before the results. The check on retired rules holds it.
+- A quick comparison follows another rule, and the guide says which: with no question every reading it has is decided, a cost too, all corrected together, and any of them can fail a gate.
+- The evidence a quick comparison needs is 20 times the comparisons tested together, not times the candidates.
+- The CHANGELOG entry opens with what a host does first, and went from about 3,700 words to 2,450. It drops "Not moved: the check of the control against itself keeps its own test", which contradicted the entry's own line on it and the code.
+
+`[DECISION: the guide says that with no question the page does not say when the aspect and its control were chosen, and to name both before the first run | it is so, and the reason the guide and the code gave, that with no question nothing is decided, no longer holds. If the code comes to say it, the sentence goes | user can veto]`
 
 ## Chunk 08, first half, as built: the claims
 
@@ -1429,3 +1438,5 @@ which are assembled for every campaign a call was possible in:
 - **Nearest their limits,** as the count's 95% upper end against the limit: on a quick question read once between two identical versions, called worse 2.49% against 2.5%, and any gap 4.81% against 5%; a claim check's lower end over four arms, 5.85% against 6%.
 - 2026-12-25: the guides, the report kit's guides and the analyst's instructions moved to the owner's words ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,839 passed, 19 skipped. Lint and type check pass. The skill edit is not measured.
 - 2026-12-25: the guides say what a quick comparison now prints, read beside five quick pages and two campaign pages ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,840 passed, 19 skipped. Lint and the evals type check pass. No skill file changed.
+- 2026-12-25: the guides, the exploratory story, the migration note and the CHANGELOG entry mended after the final page review ("What the final page review found in the guides"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,841 passed, 19 skipped. Two more,
+  on the server images, failed on one runner and passed on the next, as before. Three lines went back into the CHANGELOG entry after that run, and the tests that read it were run again. Lint and type check pass. Not done: the size a page gives for a rerun, and the excerpts of sentences still changing.

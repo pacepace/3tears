@@ -84,6 +84,7 @@ ONCE_SAID: Final = (
     "True, and it is clearly worse, by an amount the margin happens to allow",
     "the line says when it was: `v2 better than v1, decided at 7 cases",
     "A heading states the level each interval is read at",
+    "Where no question is asked, every reading is a lead and the control is kept",
 )
 
 
