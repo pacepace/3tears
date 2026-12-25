@@ -915,13 +915,14 @@ def _by_direction(one: _Tested) -> _Tested:
     trials = comparison.case_observations if unknown is None else unknown.case_trials
     if trials is not None and luck_misled(*trials):
         return one
-    at_worst, at_best = one.bet_samples, None
+    lowest, highest = one.bet_samples, None
     if one.both_ways is not None:
         worst, best = (reading.bet_samples for reading in one.both_ways)
         if worst is None or best is None:
             return one
-        at_worst, at_best = worst, best
-    bet = direction_bet(*at_worst, at_best=at_best)
+        # The bet takes the ends by their gaps, the lower first, which is the arm's worst only where higher is better.
+        lowest, highest = (worst, best) if comparison.higher_is_better else (best, worst)
+    bet = direction_bet(*lowest, highest=highest)
     above, below = bet.evidence
     better, worse = (above, below) if comparison.higher_is_better else (below, above)
     update = {"basis": "direction", "p_raw": bet.p, "evidence_better": better, "evidence_worse": worse}

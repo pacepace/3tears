@@ -128,7 +128,7 @@ def test_a_trial_nobody_read_counts_against_either_side() -> None:
     """Each side's evidence is over the cases with the trials of unknown pass counted against it, and the interval
     reaches as far as either way of counting them allows."""
     against, for_it = ([0.0] * 8, [1.0] * 7 + [0.0]), ([0.0] * 8, [1.0] * 8)
-    bet = direction_bet(*against, at_best=for_it)
+    bet = direction_bet(*against, highest=for_it)
     assert bet.evidence == (direction_bet(*against).evidence[0], direction_bet(*for_it).evidence[1])
     alone, whole = direction_bet(*against).interval(_BAR), bet.interval(_BAR)
     assert alone is not None and whole is not None
@@ -136,7 +136,7 @@ def test_a_trial_nobody_read_counts_against_either_side() -> None:
     # Counted against it, the arm never reached the bar, whatever the trials that were read would have said alone.
     read = ([0.0] * 6, [1.0] * 6)
     assert direction_bet(*read).decided_at(_BAR) is not None
-    assert direction_bet([0.0] * 6, [1.0] * 5 + [0.0], at_best=read).decided_at(_BAR) is None
+    assert direction_bet([0.0] * 6, [1.0] * 5 + [0.0], highest=read).decided_at(_BAR) is None
 
 
 def test_the_advice_stands_once_reached_and_withdraws_while_the_arm_is_no_longer_ahead() -> None:

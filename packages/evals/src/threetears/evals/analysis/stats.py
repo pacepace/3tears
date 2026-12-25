@@ -2942,7 +2942,7 @@ def direction_bet(
     control: Sequence[float],
     arm: Sequence[float],
     *,
-    at_best: tuple[Sequence[float], Sequence[float]] | None = None,
+    highest: tuple[Sequence[float], Sequence[float]] | None = None,
 ) -> DirectionBet:
     """Bet on which way each case of a yes/no reading falls, staking more where its gap is bigger (:class:`DirectionBet`).
 
@@ -2951,16 +2951,16 @@ def direction_bet(
     them, times the half it starts with.
 
     :param control: The control's share of trials passed on each case, in the order the cases were added. A trial nobody
-        could read counts against the arm: passed here, and failed on the arm's side.
+        could read is counted so the gap is lowest: held here, and not on the arm's side.
     :param arm: The arm's, aligned with it.
-    :param at_best: Both sides again with those trials counted for the arm; None where every trial was read. Each side's
+    :param highest: Both sides again with those trials counted the other way; None where every trial was read. Each side's
         evidence is then the one that holds whichever way they went.
     :return: The bet, read after every case.
     :raises ValueError: No case, or sides of different lengths.
     """
     lows, highs = (
         tuple(float(b) - float(a) for a, b in zip(*sides, strict=True))
-        for sides in ((control, arm), at_best or (control, arm))
+        for sides in ((control, arm), highest or (control, arm))
     )
     if not lows or len(lows) != len(highs):
         raise ValueError(f"a bet reads the same cases both ways, at least one: {len(lows)} and {len(highs)}")

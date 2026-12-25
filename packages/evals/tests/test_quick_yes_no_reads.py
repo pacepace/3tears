@@ -23,6 +23,7 @@ from threetears.evals.analysis.caveats import UnkeptPlan
 from threetears.evals.analysis.checks import Looks
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+from threetears.evals.quick import measure
 
 _QUESTION = "Does v2 pass more often than v1?"
 
@@ -105,6 +106,33 @@ async def test_an_arm_that_lost_too_many_trials_is_read_as_a_score_is_and_its_ro
     assert family.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA / 2)
     assert uneven.interval_level == pytest.approx(1 - SIGNIFICANCE_ALPHA)
     assert "1 of the arms has too different numbers of trials on some cases for that bet" in family.disclosure
+
+
+async def test_a_trial_nobody_read_counts_against_a_call_on_a_reading_where_lower_is_better_too() -> None:
+    """v2 raises on ten of sixteen cases, so whether it would have been flagged there is unknown, and neither version was
+    flagged on the rest. Counted as flagged those ten alone would call v2 worse, and counted as clean they say nothing:
+    a call needs both, so there is none, and no evidence either way. The same where v1 is the one that raised. Read as if
+    higher were better, each side's evidence took the end that favoured it, and the interval ran backwards."""
+
+    @measure(pass_fail=True, value_range=(0.0, 1.0), higher_is_better=False, merit_axis="quality")
+    def flagged(case: Mapping[str, Any], answer: Any) -> bool:
+        """Whether the answer was flagged."""
+        return bool(answer)
+
+    def clean(case: Mapping[str, Any]) -> bool:
+        return False
+
+    def raising(case: Mapping[str, Any]) -> bool:
+        if int(case["n"]) < 10:
+            raise ValueError("no answer")
+        return False
+
+    for arms in ({"v1": clean, "v2": raising}, {"v1": raising, "v2": clean}):
+        (row,) = _rows(await _compared(arms, 16, [flagged], k=1, question="Is v2 flagged less often than v1?"))
+        assert row.higher_is_better is False and row.basis == "direction" and row.unknown_passes is not None
+        assert row.verdict == "not_separated"
+        assert row.evidence_better is not None and row.evidence_better <= 1
+        assert row.evidence_worse is not None and row.evidence_worse <= 1
 
 
 async def test_a_check_and_a_score_in_one_comparison_are_each_read_by_their_own_bet() -> None:
