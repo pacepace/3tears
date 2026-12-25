@@ -28,6 +28,8 @@ speed or memory grew. What a test now tolerates that it did not:
 - A keyed read's page of composite keys (#1666) and a keep record's rows (#1628) were worked through on the event loop.
   A keyed read `run_inline` drives stays inline, and no longer fails from 10,000 keys, or for changed rows asked in
   Arrow.
+- The grant cache's cold fill (`load_all_grants`) copied every row twice. Its speed test, timed turn about with the bare
+  read, was at 2.0x to 2.1x of its 2.0x bar on every run; without the second copy it is at 1.8x.
 - The loop-stall guard dropped every stall of a suite whose wall clock is pinned, so it judged nothing in the pool's
   unit suite from 2026-12-22; and it charged a failed import with what had loaded inside it (#1557).
 

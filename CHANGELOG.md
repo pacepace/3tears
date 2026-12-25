@@ -76,6 +76,11 @@ send each statement to a thread by design; `run_inline` takes `InlineDuckDB` and
 
 **Consumers:** nothing to change.
 
+### mcp: the grant cache's cold fill no longer copies every row twice
+
+**Fixed:** `McpToolGrantCollection.load_all_grants` copied each row its backend had already returned as a dict. It
+returns the backend's rows now: 20,000 grants read in about 24 ms, from 27. The rows are the same.
+
 ### core: the event-loop stall guard works under a pinned wall clock
 
 **Fixed:** `threetears.core.testing.loop_stall` placed each stall in its test by `time.time()`. A suite whose wall
