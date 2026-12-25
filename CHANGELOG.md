@@ -355,6 +355,37 @@ that `OpLog.replay` raises for a `from_seq` below the stream's first op, with `f
 Code that catches `OpLogError` from a replay still catches the refusal. A caller of `GitRepo.open()` without NATS
 may catch `TakeoverDeferredError` (a `GitStoreError`) and open again later.
 
+### core: an L1 on a full volume can delete again
+
+**Fixed:** a `SQLiteBackend` whose volume reached 0 bytes free could never free any. The file is a WAL database: a
+delete appends to the WAL and a checkpoint grows the database by what the WAL holds, so at 0 free every delete,
+every eviction and every `wal_checkpoint` raised `database or disk is full`, as writes did, until the process ended.
+A consumer's cull loop and the ledger's own eviction of `EVICTABLE` rows were both stuck. Reads kept working.
+
+The database now stops growing while a reserve of the volume is still free: `THREETEARS_L1_RESERVE_BYTES`, 8 MiB
+(twice the WAL's kept size) unless set, `0` to hold nothing back. It is SQLite's own page limit
+(`PRAGMA max_page_count`), set from the volume's free bytes as the file is opened, at every ledger measure (30 s) and
+when a write is refused. A write that needs a page past it raises the same `sqlite3.OperationalError`
+(`database or disk is full`) it raised at 0 free; a write that fits pages a delete freed is taken; a delete is never
+refused. The first refusal is logged at ERROR (`L1 volume reserve reached`), once until there is room again.
+
+Measured on a 32 MB tmpfs `/dev/shm` (Linux, `python:3.14-slim`), 64 KiB rows written until refused, then a rewrite,
+a delete of 20 rows and a write:
+
+| | refused at | free then | rewrite a row | delete 20 rows | write after the delete |
+|---|---|---|---|---|---|
+| 0.101.0 | row 449 | 0 bytes | refused | refused | refused |
+| this change | row 347 | 7.1 MB | taken | taken | taken |
+
+The reading of the volume is the ledger's (`L1Ledger.volume_free`): once a directory for a process that opens one L1
+after another, as its budget is read once, and again whenever another store has a file there. No write and no read
+touches the file system for it.
+
+**Consumers:** nothing to change. An L1 volume gives 8 MiB less to rows than it did, so a volume sized with no
+headroom fills that much sooner; the `L1 sizing failure` line and the budget are unchanged. A consumer that catches
+`database or disk is full` from an L1 write sees it earlier and can now delete its way out. The reserve guards the
+database's own growth: another process filling the same volume can still take it to 0.
+
 ### models: a VoyageAI embedding's async calls go through the proxy the environment names
 
 **Fixed:** `create_voyageai_embedding`'s `aembed_documents` and `aembed_query` ignored `HTTPS_PROXY`, `HTTP_PROXY`
