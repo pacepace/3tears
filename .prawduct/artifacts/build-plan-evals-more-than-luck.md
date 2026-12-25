@@ -1269,7 +1269,9 @@ The ledger entry says it is not measured.
 
 `[DECISION: "clearly better" stays where a person's rating is meant ("people would rate the newer model's replies clearly better") | it is no gap a test calls | user can veto]`
 
-Waiting on the page: the two excerpts in `reading-reports.md` that tests hold to the page, which move with it.
+**Read beside the pages, once each comparison was said one way.** Five quick pages (open, likely, shown, two alike, no question) and two campaign pages were drawn and the guides read against them. The guides now say what a quick comparison prints past 10%, "ahead, could be chance", and that more cases can settle it, where they said "undecided" or "no clear difference". Evidence and luck are tied by one line: with one candidate evidence of 10 is a luck of 10%, and 20 is 5%. `no difference is shown` goes on to "The closest to shown is", as the page does. The claim cited in "In a hurry" says "over 10% it could be chance", true of both kinds of page.
+
+`[DECISION: the analyst's and the editor's instructions are left as they are | past 10% they have the analyst write "no clear difference" and rest nothing on it, which stays right of a quick row that also says which way it leans; an edit would be one more change nobody has measured | user can veto]`
 
 ## Chunk 08, first half, as built: the claims
 
@@ -1395,3 +1397,4 @@ which are assembled for every campaign a call was possible in:
   took that for impossible. It now counts as a miss at both ends, and that job was counted again (29 claims, 2 minutes). Groundedness at four arms was then dropped, which leaves 161 in 552. No certificate is committed.
 - **Nearest their limits,** as the count's 95% upper end against the limit: on a quick question read once between two identical versions, called worse 2.49% against 2.5%, and any gap 4.81% against 5%; a claim check's lower end over four arms, 5.85% against 6%.
 - 2026-12-25: the guides, the report kit's guides and the analyst's instructions moved to the owner's words ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,839 passed, 19 skipped. Lint and type check pass. The skill edit is not measured.
+- 2026-12-25: the guides say what a quick comparison now prints, read beside five quick pages and two campaign pages ("Chunk 07, as built"). The guide, skill and claims tests and every guard under `tests/enforcement/`: 16,840 passed, 19 skipped. Lint and the evals type check pass. No skill file changed.

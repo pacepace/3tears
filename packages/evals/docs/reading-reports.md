@@ -14,10 +14,10 @@ Read a comparison's page from the top and stop when you can decide:
 | `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. `though the gap could still be luck` after it says you would act before the gap is proven. | Read the guardrails next, then switch if you could switch back. |
 | `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
-| `luck 2%` | Two identical versions would differ this much 2% of the time. | A pass/fail gap is shown better or worse at 5% or less. From 5 to 10% it is `likely better, not shown`, over 10% `no clear difference`. |
-| `no clear difference` | Luck alone could do this. It never means the two are the same. | To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
+| `luck 2%` | Two identical versions would differ this much 2% of the time. | A pass/fail gap is shown better or worse at 5% or less. From 5 to 10% it is `likely better, not shown`, over 10% it could be chance. |
+| `ahead, could be chance` or `no clear difference` | Luck alone could do this. It never means the two are the same. | Run more cases to find out. To show "no worse", ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin). |
 | `Exploratory` | You asked no `question=`, so what it found is a lead. | Write the question down, then run fresh cases. |
-| `proof pending` | The gap is not shown yet: it could still be luck. | Wait for it only where switching back is hard. |
+| `proof pending` | Your question is not settled yet, and more cases may settle it. | Wait for it only where switching back is hard. |
 | `By stratum`, under Evidence | The same readings, split by kind of case. | Look at where a gain came from before you pay for it. |
 | `To settle`, where you set a margin | How many cases would decide it, and their price. | Compare that with what the decision is worth. |
 | `Not tested`, under Evidence | What this run cannot speak to. | Say it when you pass the result on. |
@@ -197,10 +197,11 @@ and why. A reading on an aspect the question does not ask about is marked `a lea
 choice reads each pair the same way: one arm **ahead**, else `no separation`; ahead is a reading, not a pick. A
 measurement reads each measure with its interval, the pass rate as a count (`45 of 60`).
 
-**What it comes to by luck.** Beside each change is how often two identical versions would differ this much on any of the
-campaign's comparisons, and a word for it. Act on `shown worse (luck 3%)`. Take `likely worse, not shown (luck 7%)`, over
+**What it comes to by luck.** Beside each change is a word, then how often two identical versions would differ this much on
+any of the campaign's comparisons. Act on `shown worse, luck 3%`. Take `likely worse, not shown, luck 7%`, over
 5% and up to 10%, as a reason to run more cases, not as a result. Over 10%, `no clear difference` says this run cannot
-show one, never that the two are the same. A lead has its figure and no word, since nothing is decided on it. The
+show one, never that the two are the same. A quick comparison, which more cases can still settle, says there which way it
+leans: `ahead, could be chance, luck 18%`. A lead has its figure, `a lead, luck 12%`, and nothing is decided on it. The
 **likely range** beside it is how big the change could be, and leaves out zero exactly where the change is shown. Where a
 margin is declared the matrix draws the interval the margin is read on instead; `By aspect, arm by arm` holds both. A
 written report reads the same figures. A lead whose arms were not paired case by case, or a change whose two sides ran too
@@ -293,8 +294,9 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   call, so every trial was lost.` when every arm's run failed having measured nothing); one arm (`triage passed 70 of
   90 trials on 30 cases. Cases that failed a trial: double-charge, …`, each case by the name its author gave it, else
   `case N`, N its place in the list of cases from 1); which arm passed more, when an arm is under the case floor; a comparison's contrasts on the measure its
-  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm stands (`Whole invoice score: v2 ahead of v1, proof pending` on the question's own
-  reading), its change over the paired cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the likely range
+  first grader reads (the next one listed where every arm reads it alike, which is never named): on the quick path, where the arm
+  stands (`Whole invoice score: v2 ahead of v1, but that could be chance; proof pending`), its change over the paired
+  cases (`Over 30 paired cases, v2 is 18 points ahead of v1.`), what the likely range
   allows it to be (`The likely range allows v2 to be as much as 4 points worse or 38 better.`), how strong the
   evidence is (`The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`) and what
   the measure was on each arm, in its own verb (`Whole invoice score was met on 73 of 90 trials for v1.`; only the pass
@@ -302,7 +304,7 @@ The first screen carries the minimum a reader needs to grasp the result; every c
   comparison no bet read says what luck makes of it (`v2 likely worse than v1, not shown (luck alone would do this 7%
   of the time)`), its size and its likely range; then what else the
   evidence tells apart; with no question, `Exploratory:` (linked to the glossary) and the same, or `no difference is
-  shown on any reading. The least likely to be luck is …`, never "the same". A guardrail an
+  shown on any reading. The closest to shown is …`, never "the same". A guardrail an
   arm is not shown safe on is the last sentence, what it means for the decision: `v2 may do worse than v1 on the No
   invented total score guardrail.` No floor writes this line.
 - **A broken floor**, where one is: one bold line per candidate under the verdict, never above the title (in HTML a
@@ -394,8 +396,8 @@ document's appendix lists its Checks after Method, each name defined by its expr
 - **Contrasts**: one table headed by its control (`Against v1`), a row per reading: each arm's value with its interval, the
   change, how often luck alone would do this, what that comes to (`So`), its likely range drawn in the row
   ([the marks](#the-marks)) and its cases; one line instead when no contrast can resolve under the case floor. Then the
-  call, its interval, the effect size, pairing and adjusted p in a closed `Calls and statistics` fold, the leads in a table
-  of their own, the `Guardrails` table, and the `By stratum` and
+  call (`Better`, `Worse` or `No call`), its interval, the effect size, pairing and adjusted p in a closed `Calls and
+  statistics` fold, the leads in a table of their own (`Exploratory readings`), the `Guardrails` table, and the `By stratum` and
   `Per label` tables, folded. A one-arm page contrasts nothing, so the section is headed **Readings** and lists
   each reading over all cases (its id stays `contrasts`).
 - **Cases** and **Trials**: one row per case with each arm's marks (`✓ ✓ ✗`), its trial ids last and muted, the
@@ -535,15 +537,17 @@ reading, asked or not, fixed before anything runs:
 **The proof comes second.** It says where the candidate stands, how far its likely range lets it be either way, and
 how strong the evidence is:
 
-- **Shown at 20**, times the number of candidates; until then the line says `proof pending` and what it needs (`The
-  evidence that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate from
-  3 and strong from 10, each times the candidates too. Once shown it stays shown as cases are added, unless they come to
+- **Shown at 20**, times the number of candidates; until then the line says what luck makes of the gap so far, that the
+  proof is pending, and what it needs (`v2 ahead of v1, but that could be chance; proof pending.` … `The evidence
+  that v2 is better is moderate (7.5); proving it needs evidence of 20.`). Evidence is weak below 3, moderate from 3 and
+  strong from 10, each times the candidates too. Once shown it stays shown as cases are added, unless they come to
   disagree, and the line says when it was: `v2 shown better than v1, decided at 7 cases when the evidence reached 32.`
 - **The interval holds every gap no read so far has ruled out**, at 95% over all the candidates. The page calls it the
   likely range: `The likely range allows v2 to be as much as 4 points worse or 38 better.` It leaves out zero exactly where
   the gap was shown.
 - **Luck is the same evidence said another way:** 1 over the strongest it reached for the side v2 is on now, times the
-  candidates. It is a ceiling over every look, and 5% or less exactly where the gap is shown.
+  candidates. It is a ceiling over every look. With one candidate, evidence of 10 is a luck of 10%, where `could be chance`
+  becomes `likely better than v1, not shown`; 20 is 5%, where the gap is shown.
 - **One reading is decided.** The question's own, its first grader's. Every other is secondary: its change, interval and
   evidence are shown, it decides nothing and cannot fail a gate. With no question asked, every reading is tested,
   corrected together, and each is a lead.
@@ -568,7 +572,10 @@ under one rig. How its columns, and the `Calls and statistics` fold under it, ar
 
 - **What is tested** is what the campaign is decided on ([what that is](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises)).
   Every other reading on a merit axis is a lead, in a table of its own: its change, its own luck and its own 95% range, and
-  no verdict. A measure on no axis is never compared this way, which keeps the rig's own readings out: the judge's time
+  no verdict. `reads the same` there, or `costs the same`, means that the two came out equal in this run and no more.
+  Among many leads a few have a low luck by chance, so a written report counts them: `If nothing differed, we would expect
+  fewer than 1 of these 18 to reach a luck of 5% or less. 3 did.` More than expected is a reason to ask about them next.
+  A measure on no axis is never compared this way, which keeps the rig's own readings out: the judge's time
   (`judge_ms`), the drain wait, and `cost_usd` and `program_cost`, which include what the judge spent. The candidate's spend
   is `production_replicating_cost`. An eval whose every trial is graded on one check holds that check once: its pass rate is
   the check case for case.
@@ -596,18 +603,20 @@ under one rig. How its columns, and the `Calls and statistics` fold under it, ar
 
 Each verdict is printed naming both arms by label, never "the control", with a reading's better end in brackets
 where it is the lower one: `v2 shown better than v1`, `v2 shown worse than v1 (lower is better)`, `v2 against v1 no
-worse than the margin`, and, undecided, `v2 ahead of v1, undecided` (or `behind`, or `level with`; on a question's own
-reading, which its bet can still decide, `v2 ahead of v1, proof pending`) where the quick path's bet read it; else what luck makes of it, `v2 likely worse than v1, not shown (luck alone would do this 7% of the time)` (in a table cell, `likely worse, not shown`, the figure in its own column), or with no luck figure `the evidence leaves v2 and v1 undecided` (`undecided, no luck figure`). The
-verdict line names the reading first (`Accuracy: v2 shown better than v1`).
+worse than the margin`. A gap that is not shown is said by its luck: `v2 likely worse than v1, not shown`, then past 10%
+`no clear difference between v2 and v1`, or on a quick comparison `v2 ahead of v1, but that could be chance`. A table cell
+says the same without the names (`likely worse, not shown`; `ahead, could be chance`). `proof pending` follows where more
+cases can still settle the question you asked. With no luck figure it is `undecided, no luck figure`, in a sentence `the
+evidence leaves v2 and v1 undecided`. The verdict line names the reading first (`Accuracy: v2 shown better than v1`).
 
 | Verdict | Means | Do |
 |---|---|---|
 | shown better / shown worse (typed `improved` / `regressed`) | luck alone would give the gap 5% of the time or less | act on it, unless the row says *immaterial* or `within the margin` |
 | no worse than the margin (typed `equivalent`) | the change is shown to stay inside the margin | treat the arms as interchangeable on this reading |
-| ahead of, behind or level with, undecided (typed `not_separated`, the quick path's bet) | the change so far, with its interval and graded evidence; the evidence has not cleared the bar, or the reading is secondary and decides nothing (the row says so) | read the interval and the evidence; you may add cases and read it again; never read it as a tie |
 | likely better / likely worse, not shown (typed `not_separated`) | the gap leans that way, and luck would give it over 5% and up to 10% of the time | do not decide on it alone; to settle it, plan a campaign of the size the page gives, on fewer comparisons |
+| ahead or behind, could be chance (typed `not_separated`, a quick comparison) | luck would give the gap over 10% of the time, and more cases may still settle it | take the advice if you could switch back; else add cases and read it again |
 | no clear difference (typed `not_separated`) | luck would give the gap over 10% of the time; never that the arms are the same | nothing on its strength; to learn whether v2 is no worse, ask with a [margin](ladder.md#rung-3b-good-enough-within-a-margin) |
-| not judged, and why (typed `not_separated`) | something in the run leaves the gap open, so nothing is claimed | what the reason asks: finish the run, run the lost trials again, or start a new comparison |
+| not judged; on a quick comparison `v2 ahead of v1, undecided` or `, proof pending`, with nothing said of luck (typed `not_separated`) | something in the run leaves the gap open, or the question is decided on another reading, so nothing is claimed; the row says why | what the reason asks: finish the run, run the lost trials again, or start a new comparison |
 | untested | no test could decide: fewer than two cases on a side; the row says why | fix what it names (usually too few cases) |
 
 Latency read while other cells or runs executed beside it is never in this table: the bundle withholds it
