@@ -150,7 +150,9 @@ def test_moderate_evidence_switches_where_easy_and_keeps_where_hard_to_undo() ->
     ahead = [1, 1, 1, 1, 1, 1, 0, 1, 1, 1]
     easy = asyncio.run(_eval(_HALF, ahead, "moderate", question=_QUESTION).run(store=":memory:"))
     hard = asyncio.run(_eval(_HALF, ahead, "moderate-hard", question=_QUESTION, undo="hard").run(store=":memory:"))
-    assert easy.render().splitlines()[0] == "moderate: Advice: switch to v2. At worst it is 18 points behind v1."
+    assert easy.render().splitlines()[0] == (
+        "moderate: Advice: switch to v2, though the gap could still be luck. At worst it is 18 points behind v1."
+    )
     assert hard.render().splitlines()[0] == (
         "moderate-hard: Advice: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this "
         "is moderate (5.7)."
@@ -283,7 +285,9 @@ def test_a_bar_raised_after_the_results_is_honoured_and_says_nothing() -> None:
         return first.render(), again.render(), bars
 
     before, after, bars = asyncio.run(read())
-    assert before.splitlines()[0] == "raised: Advice: switch to v2. At worst it is 18 points behind v1."
+    assert before.splitlines()[0] == (
+        "raised: Advice: switch to v2, though the gap could still be luck. At worst it is 18 points behind v1."
+    )
     assert after.splitlines()[0].startswith(
         "raised, against v1: Advice: keep v1. v2 is ahead, but a switch that is hard"
     )
@@ -321,7 +325,9 @@ def test_an_easy_declared_after_results_that_declared_nothing_lowers_nothing_and
         return (await first.against("v1", undo="easy")).render()
 
     after = asyncio.run(read())
-    assert after.splitlines()[0] == "plain, against v1: Advice: switch to v2. At worst it is 18 points behind v1."
+    assert after.splitlines()[0] == (
+        "plain, against v1: Advice: switch to v2, though the gap could still be luck. At worst it is 18 points behind v1."
+    )
     assert UNDO_LOWERING_IGNORED_SENTENCE not in after
 
 
@@ -560,7 +566,8 @@ def test_a_page_of_several_aspects_opens_each_aspect_s_sentence_on_its_advice() 
         read.append(lead)
     advised, engine = read
     billing = advised.index(
-        "Advice on billing: switch to v2. At worst it is 18 points behind v1. Passed score on billing: "
+        "Advice on billing: switch to v2, though the gap could still be luck. At worst it is 18 points behind v1. "
+        "Passed score on billing: "
     )
     refunds = advised.index(
         "Advice on refunds: keep v1. v2 is ahead, but a switch that is hard to undo needs evidence of 10 and this is "

@@ -248,14 +248,14 @@ def _small_read(result: Result, cases: int) -> Read:
 
 def _read_of(bet: DirectionBet, cases: int, *, small: bool = False) -> Read:
     """The bet's reading over its cases in their committed order, whatever the question asks: decided at the count where
-    either side's evidence first reached 20, its p one over that evidence, or, undecided, over the larger side's now. Where
-    the change over all the cases is one an earlier read ruled out, the cases disagree and it claims nothing. ``small`` adds
+    either side's evidence first reached 20, its p one over the most the side its change points to ever held, decided or not,
+    and 1 where it points neither way. Where the change over all the cases is one an earlier read ruled out, the cases disagree and it claims nothing. ``small`` adds
     the evidence each side holds now, the interval no read has narrowed further, and the count it was decided at."""
     point, drawn = bet.decided_at(BAR), bet.interval(BAR)
     change = math.fsum(bet.lows) / len(bet.lows)
     if drawn is None or not drawn[0] - 1e-9 <= change <= drawn[1] + 1e-9:
         return Read(cases, 1.0, False, *(bet.evidence if small else ()))
-    p = min(1.0, 1.0 / (max(bet.evidence) if point is None else point[2]))
+    p = 1.0 if abs(change) <= 1e-9 else min(1.0, 1.0 / max(bet.up if change > 0 else bet.down))
     if not small:
         return Read(cases, p, point is not None)
     return Read(cases, p, point is not None, *bet.evidence, drawn, None if point is None else point[0])

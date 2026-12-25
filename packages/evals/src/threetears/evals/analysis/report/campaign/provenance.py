@@ -53,7 +53,7 @@ from threetears.evals.analysis.floors import floor_statement
 from threetears.evals.analysis.promise import promise
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import comparison_change
-from threetears.evals.analysis.report.luck_words import QUICK_LUCK, how_to_read_luck, shown_means
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, quick_luck, shown_means
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -154,28 +154,35 @@ LUCK_ANCHOR = "how-to-read-luck"
 _SHOWN_ANCHOR = "what-shown-means"
 
 
-def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
+def luck_blocks(
+    bundles: Sequence[AnalysisContextBundle], *, names: AspectNames, section: Literal["header", "answer"]
+) -> list[ReportBlock]:
     """The line that explains the luck figure and its bands, near the top of the page, then what "shown" promises where a
     campaign is decided on what it lays out; nothing where no comparison there holds a figure (one under the case floor
     states no change). A lead says what it is in its own row, so neither line speaks of one.
 
     :param bundles: The evidence the page reads.
+    :param names: What the page calls each aspect.
     :param section: Where the page's lead is, which the lines follow.
     :return: The lines, or nothing.
     """
-    held = [
-        change
+    on = {
+        bundle.aspect: [
+            change
+            for family in bundle.multiple_comparisons.stated_families()
+            for comparison in family.comparisons
+            if PageForms.small_n(comparison) is None and (change := comparison_change(bundle, comparison)) is not None
+        ]
         for bundle in bundles
-        for family in bundle.multiple_comparisons.stated_families()
-        for comparison in family.comparisons
-        if PageForms.small_n(comparison) is None and (change := comparison_change(bundle, comparison)) is not None
-    ]
+    }
+    held = [change for changes in on.values() for change in changes]
     if not held:
         return []
     over = next((change.over for change in held if change.over is not None), None)
     said = how_to_read_luck(over)
     if any(change.at_most for change in held):
-        said = f"{said} {QUICK_LUCK}"
+        once = [names(aspect) for aspect, changes in on.items() if changes and not any(one.at_most for one in changes)]
+        said = f"{said} {quick_luck(listed(once) if once else '')}"
     means = _shown_said(bundles) if over is not None else ""
     return [
         DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),

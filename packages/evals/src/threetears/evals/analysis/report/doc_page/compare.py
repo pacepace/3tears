@@ -112,10 +112,10 @@ from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
     LEAD,
     LUCK_UNKNOWN,
-    QUICK_LUCK,
     how_to_read_luck,
     luck_said,
     luck_share,
+    quick_luck,
     shown_means,
     too_few_cases,
 )
@@ -1030,7 +1030,11 @@ def compare_table(
     decided = over if any(row.strength not in ("lead", "none") for row in drawn_rows) else None
     explained = how_to_read_luck(decided, leads=any(row.strength == "lead" for row in drawn_rows)) if figured else ""
     if explained and any(one.luck_at_most for one in compared):
-        explained = f"{explained} {QUICK_LUCK}"
+        read_once = {one.aspect for one in compared if one.luck is not None} - {
+            one.aspect for one in compared if one.luck_at_most
+        }
+        once_on = [label_case(name) for place, name in places if place in read_once]
+        explained = f"{explained} {quick_luck(listed(once_on) if once_on else '')}"
     first = drawn[0]
     shown = [place for place in places if place not in silent and (first, place) not in ended]
     aspects = [place for place, _ in shown]

@@ -35,6 +35,7 @@ from threetears.evals.analysis.stats import (
     advice_path,
     bet_decided_at,
     bet_evidence,
+    bet_reached,
     bounded_difference_interval,
     bounded_mean_p,
     bounded_separation_p,
@@ -1987,6 +1988,15 @@ class _AdviceRule(NamedTuple):
 _INTERVAL_ROUNDING = 1e-6
 
 
+def _past_its_margin(one: _Tested, rule: _AdviceRule) -> LostTrials | None:
+    """What the trials the setup lost leave open of the claim that the arm is no worse than the question's margin
+    (:func:`~threetears.evals.analysis.shown.lost_trials`); None where they leave nothing open, or it has none."""
+    if one.sides is None or one.value_range is None or rule.points is None:
+        return None
+    margin = question_margin(rule.points, one.value_range)
+    return lost_trials(*one.sides, margin=margin, higher_is_better=one.comparison.higher_is_better)
+
+
 def _parted(one: _Tested, level: float) -> bool:
     """Whether the change over all of a comparison's cases lies outside the interval its bet draws at ``level`` from every
     read of them so far, or no gap is left in it: the earlier cases and the later ones then show different changes, and
@@ -2004,7 +2014,7 @@ def _parted(one: _Tested, level: float) -> bool:
 
 
 def _row_held(
-    comparison: FamilyComparison, one: _Tested, *, level: float, decides: bool, switched: bool
+    comparison: FamilyComparison, one: _Tested, *, level: float, decides: bool, rule: _AdviceRule
 ) -> tuple[HeldBack, str] | None:
     """Why a quick comparison's row can claim nothing, whatever its evidence, and how its reason says it; None where nothing
     holds it. Whatever holds it, a call it makes with no interval to stand on, or one its trials could undo, is no call.
@@ -2013,15 +2023,26 @@ def _row_held(
       earlier read ruled out.
     - **Trials nobody read could make them disagree**: counted at one end or the other.
     - **The trials the setup lost leave its gap open** (:func:`~threetears.evals.analysis.shown.lost_trials`), on a row that
-      is called or whose evidence advises a switch: one that claims nothing holds nothing they could undo.
+      is called or whose evidence advises a switch: one that claims nothing holds nothing they could undo. On a question
+      with a margin, one advised as a switch, or shown no worse, waits for the trials that could take it past the margin
+      (:func:`_past_its_margin`), and that is read first: it is what the question asks.
 
     :param comparison: The row, corrected and advised.
     :param one: Its comparison as it was tested.
     :param level: The level its interval is drawn at.
     :param decides: Whether its family is decided on it.
-    :param switched: Whether its advice is to switch, on the evidence that the arm is better.
+    :param rule: How its advice is read.
     :return: Why, and the reason.
     """
+    switched, margined = comparison.advice == "switch", rule.points is not None and comparison.advice is not None
+    if (
+        margined
+        and comparison.verdict not in ("improved", "regressed")
+        and (switched or comparison.verdict == "equivalent")
+    ):
+        if (lost := _past_its_margin(one, rule)) is not None:
+            return "lost", f"{_lost_said(lost)}; {RUN_AGAIN}"
+        switched = False
     if _parted(one, level):
         return "disagree", _HELD_BACK["disagree"]
     unknown = comparison.unknown_passes
@@ -2059,8 +2080,10 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
     called neither better nor worse, given no interval and advised to keep the control, whichever bet read it.
 
     What a margin reads on it stands, as a campaign's does: "no worse than a margin" is read by its own test, and its
-    advice with it. Where the cases disagree on that test too (:func:`margin_holds_the_change`), it is not equivalent
-    either, and is advised to keep the control.
+    advice with it. Two things end that. Where the cases disagree on that test too (:func:`margin_holds_the_change`), it is
+    not equivalent either, and is advised to keep the control; and so is one the lost trials could take past its margin. A
+    row held for its lost trials is never equivalent: a version whose failing answers are the ones its grader cannot read
+    looks no worse for the same reason it looks better.
 
     :param family: The family.
     :param tested: Its comparisons as they were tested, in its order.
@@ -2079,18 +2102,27 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
             one,
             level=level,
             decides=comparison.p_adjusted is not None,
-            switched=comparison.advice == "switch" and not margined,
+            rule=rule,
         )
+        could_pass = margined and _past_its_margin(one, rule) is not None
         if held is None:
-            comparisons.append(comparison)
+            # A drop its lost trials cannot close is called worse, and what they leave open is only that it is within the
+            # margin.
+            shown_worse = could_pass and comparison.verdict == "regressed"
+            kept = {"advice": "keep", "advised_at_cases": None} if shown_worse else {}
+            comparisons.append(comparison.model_copy(update=kept))
             continue
         why, reason = held
-        holds = margin_holds_the_change(comparison)
+        holds = margin_holds_the_change(comparison) and not could_pass
         equivalent = (
-            comparison.equivalence_p_adjusted is not None and comparison.equivalence_p_adjusted < family.alpha and holds
+            why != "lost"
+            and comparison.equivalence_p_adjusted is not None
+            and comparison.equivalence_p_adjusted < family.alpha
+            and holds
         )
         update: dict[str, object] = {
             "verdict": "equivalent" if equivalent else "not_separated",
+            "within_margin": False,
             "held_back": why,
             "not_separated_reason": None if equivalent else reason,
             "interval": None,
@@ -2101,8 +2133,12 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
         }
         if comparison.p_adjusted is not None:
             update |= {"p_raw": 1.0, "p_adjusted": 1.0}
-        if comparison.advice is not None and not (margined and holds):
-            update |= {"advice": "keep", "advised_at_cases": None}
+        if comparison.advice is not None:
+            # On the margin's own evidence alone, now that no call of better leads it.
+            advice = "keep"
+            if margined and holds and family.advice_bar is not None:
+                advice = _advice_of(one, family.advice_bar, rule.points, "not_separated") or "keep"
+            update |= {"advice": advice, "advised_at_cases": None}
         comparisons.append(comparison.model_copy(update=update))
     return family.model_copy(update={"comparisons": comparisons})
 
@@ -2113,9 +2149,11 @@ def _with_luck(family: ComparisonFamily, tested: Sequence[_Tested]) -> Compariso
     exactly where the row is called and its interval leaves zero out. A row the family decides holds it as its corrected p
     too.
 
-    It is one over the evidence, times the comparisons read together: the evidence at which the row's interval first left
-    zero out, which is where a row is called, and the evidence now on any other. Versions that behave alike ever reach a
-    figure ``c`` at most ``1/c`` of the time, so it is a ceiling over every read.
+    It is one over the strongest evidence the row has reached at any read for the way its change now points, times the
+    comparisons read together (:func:`_reached`). Versions that behave alike ever reach a figure ``c`` at most ``1/c`` of the
+    time, so it is a ceiling over every read. A call stands however the evidence moves after it, and so does its luck.
+    Evidence for the other side is none for the change the page names: a version that lost its first cases and now leads by
+    one has shown nothing of its lead.
 
     A row that can claim nothing has none, and so does every row of a question that leans toward one side on a score: that
     bet is called on the side the question asks about at another bar than its interval leaves zero out at, so no one
@@ -2126,7 +2164,6 @@ def _with_luck(family: ComparisonFamily, tested: Sequence[_Tested]) -> Compariso
     if family.lean is not None and not by_direction:
         return family
     size = max(1, family.family_size)
-    bar = size / family.alpha
     comparisons = []
     for comparison, one in zip(family.comparisons, tested, strict=True):
         # An arm of that question its own bet cannot read is read by the one that leans.
@@ -2134,38 +2171,34 @@ def _with_luck(family: ComparisonFamily, tested: Sequence[_Tested]) -> Compariso
         if one.bet_samples is None or comparison.p_raw is None or comparison.held_back is not None or leaning:
             comparisons.append(comparison)
             continue
-        read = None
+        reached = _reached(one)
+        luck = min(1.0, size / reached)
+        update: dict[str, object] = {"bet_luck": luck}
         if one.both_ways is not None:
-            alone = one._replace(
-                both_ways=None, direction=None if one.direction is None else direction_bet(*one.bet_samples)
-            )
-            read = min(1.0, size / _evidence_read(alone, bar))
-        evidence = _evidence_read(one, bar)
-        luck = min(1.0, size / evidence)
-        update: dict[str, object] = {"bet_luck": luck, "bet_luck_read": read}
+            alone = None if one.direction is None else direction_bet(*one.bet_samples)
+            update["bet_luck_read"] = min(1.0, size / _reached(one._replace(both_ways=None, direction=alone)))
         if comparison.p_adjusted is not None:
             # The one figure its call rests on, whichever name a surface reads it by.
-            update |= {"p_raw": min(1.0, 1.0 / evidence), "p_adjusted": luck}
+            update |= {"p_raw": min(1.0, 1.0 / reached), "p_adjusted": luck}
         comparisons.append(comparison.model_copy(update=update))
     return family.model_copy(update={"comparisons": comparisons})
 
 
-def _evidence_read(one: _Tested, bar: float) -> float:
-    """How far a comparison's evidence has got, on the side it favours: what it was when it first reached ``bar``, and what
-    it is now where it never has. The mixture bet's is its even hedge's, and each is the least its unread trials leave."""
+def _reached(one: _Tested) -> float:
+    """The strongest evidence a comparison's bet has held at any read that the arm is on the side of the control its change
+    now points to, as its decision weighs it: at least 1, which is what a row that points neither way comes to. Where some
+    trial's pass is unknown, the least its readings leave."""
+    delta = one.comparison.delta
+    if delta is None or abs(delta) <= _INTERVAL_ROUNDING:
+        return 1.0
     if one.direction is not None:
-        point = one.direction.decided_at(bar)
-        return max(one.direction.evidence) if point is None else point[2]
-    reached = _decision_point(one, 0.5, 1.0 / bar)
-    if reached is not None:
-        return max(bar, reached[2] / 2.0)
-    assert one.bet_samples is not None and one.value_range is not None
+        return max(1.0, one.direction.reached(upward=delta > 0))
     held = [
-        bet_evidence(*reading.bet_samples, value_range=one.value_range)
+        bet_reached(*reading.bet_samples, value_range=reading.value_range, upward=delta > 0)
         for reading in one.readings
-        if reading.bet_samples is not None
+        if reading.bet_samples is not None and reading.value_range is not None
     ]
-    return min((sum(each) / 2.0 for each in held if each is not None), default=1.0)
+    return max(1.0, min((most for most in held if most is not None), default=1.0))
 
 
 def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
@@ -2301,12 +2334,8 @@ def _inside_its_margin(family: ComparisonFamily, tested: Sequence[_Tested], rule
         if comparison.bounded_interval is None:
             return False
         low, high = comparison.bounded_interval
-        margin = question_margin(rule.points, one.value_range)
-        behind = [-low if comparison.higher_is_better else high]
-        if one.sides is not None and all(side.ran for side in one.sides):
-            (least, most), (lowest, highest) = (side.ends for side in one.sides)
-            behind.append(most - lowest if comparison.higher_is_better else highest - least)
-        return max(behind) <= margin
+        behind = -low if comparison.higher_is_better else high
+        return behind <= question_margin(rule.points, one.value_range) and _past_its_margin(one, rule) is None
 
     return family.model_copy(
         update={
@@ -2694,7 +2723,9 @@ RUN_AGAIN_UNKEPT = "fix why, and run it again to settle it"
 
 def _lost_said(lost: LostTrials) -> str:
     """Why a row is held for the trials the setup lost, its sides named as a stored reason names them."""
-    return lost_trials_said("the control", "the arm", lost=(lost.control, lost.arm), uneven=lost.uneven)
+    return lost_trials_said(
+        "the control", "the arm", lost=(lost.control, lost.arm), uneven=lost.uneven, margined=lost.margined
+    )
 
 
 def _why_uncalled(

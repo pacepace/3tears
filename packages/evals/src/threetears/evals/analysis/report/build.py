@@ -417,6 +417,7 @@ def _page(
     name = source.campaign_name or f"Campaign {source.campaign_id}"
     # The aspect as every line of the page names it: an engine-given label gives way to the campaign's name.
     printed = aspect_name(bundle, campaign=source.campaign_name or None)
+    on_page = AspectNames.of([bundle], campaign=source.campaign_name or None)
     verdict = verdict_line(
         bundle,
         arm,
@@ -452,11 +453,9 @@ def _page(
                 else None
             ),
         ),
-        *luck_blocks([bundle], section="header"),
+        *luck_blocks([bundle], names=on_page, section="header"),
         *_floor_warning_blocks(bundle, arm, printed, forms),
-        *caveat_blocks(
-            [bundle], section="header", names=AspectNames.of([bundle], campaign=source.campaign_name or None)
-        ),
+        *caveat_blocks([bundle], section="header", names=on_page),
         *_scoreboard_blocks(
             bundle, arm, _short_names(bundle, names, arm_labels or {}, arm_short_names or {}), forms, tags
         ),

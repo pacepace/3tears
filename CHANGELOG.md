@@ -87,15 +87,18 @@ packages (bumped in lock-step).
   says that the cases disagree, calls the version neither better nor worse, draws no interval and advises keeping the
   control. Run it again as a new comparison. While one true gap holds throughout this came up in at most 1.5% of
   comparisons.
-- **A quick row has one luck and one range.** Its luck is a ceiling over every arm and every read, 1 over its evidence times
-  the candidates, so it is 5% or less exactly where the version is called, and its likely range is its interval. A row not
-  called reads weaker than it did, and "clearly better" is rare on a quick page: a version is called as soon as its luck
-  reaches 5%, and its luck stays what it was then. A comparison whose question is about a score keeps the luck of one
-  read, since its bet leans toward the side asked about.
+- **A quick row has one luck and one range.** Its luck is a ceiling over every arm and every read: 1 over the strongest
+  evidence it has reached that the version is on the side its change now points to, times the candidates. So it is 5% or
+  less exactly where the version is called, and its likely range is its interval. A row reads weaker than it did at a single read. A comparison
+  whose question is about a score keeps the luck of one read, since its bet leans toward the side asked about, and a page
+  that holds one beside others says so.
+- **A switch advised before the gap is called says so,** in the same sentence: "Advice: switch to v2, though the gap could
+  still be luck." The advice takes evidence of 3, a call 20. On a question with a margin the advice rests on the margin.
 - **A gap that lost trials leave open is called nothing and advised no switch,** on campaign and quick rows alike: where they
   could close it, as before, and now where one version lost clearly more of them than the other. The page says how many
-  each lost. An answer the grader could not read counts as lost, so have a grader return a fail for one and never raise. A
-  version that passes nearly everything and loses most of its few failures can still get past both
+  each lost. On a question with a margin a quick comparison waits for the trials that could take the version past it, or
+  that one version lost clearly more of, and keeps the control meanwhile. An answer the grader could not read counts as
+  lost, so have a grader return a fail for one and never raise. A few lost trials can still get past both
   (`packages/evals/docs/open-problems.md`).
 - **A quick question with a margin is advised by its margin,** unless the version is called better. A drop shown worse and
   shown inside the margin fails no build there either, and the page says both.

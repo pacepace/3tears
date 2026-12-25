@@ -66,7 +66,7 @@ CASES = [json.loads(line) for line in (RUNG / "invoices.jsonl").read_text(encodi
 
 
 #: What to do, said above the result on the print, the aspect's page and the campaign's.
-_ADVICE = "Advice: switch to v2. At worst it is 4 points behind v1."
+_ADVICE = "Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1."
 
 #: The result's sentences on every surface: the decision, then the figures it rests on, as the contrasts table
 #: prints them.
@@ -303,7 +303,7 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert not [line for line in lines if line.startswith("On classify, the evidence cannot tell a drop")]
     assert module.invoices.margin is None and result.margin is None
     assert (
-        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 13% of the time | no clear difference | -4 to "
+        "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 12% of the time | no clear difference | -4 to "
         "+37 | -1 to +26 | — | No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)

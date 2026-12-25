@@ -53,6 +53,7 @@ __all__ = [
     "WITHIN_MARGIN",
     "LuckBand",
     "how_to_read_luck",
+    "quick_luck",
     "lead_clause",
     "lead_verdict",
     "likely_luck",
@@ -185,11 +186,22 @@ _BANDS: Final = (
 HOW_TO_READ_LUCK: Final = f"“Luck” is how often two identical versions would differ at least this much: {_BANDS}"
 
 
-#: What a quick comparison's figure is besides, right after that line: its bet may be read whenever the reader likes, so it
-#: holds over every read together. A reading no bet can take (one that declares no range) keeps a figure of one read.
+#: What a quick comparison's figure is besides, right after that line (:func:`quick_luck`): its bet may be read whenever the
+#: reader likes, so it holds over every read together. A reading no bet can take (one that declares no range) keeps a figure
+#: of one read.
 QUICK_LUCK: Final = (
     "On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read."
 )
+
+
+def quick_luck(once_on: str = "") -> str:
+    """The sentence that calls a quick comparison's figures a ceiling (:data:`QUICK_LUCK`), true of every one on the page.
+
+    :param once_on: The aspects whose figures are each one read's, as a sentence lists them: a question about a score, whose
+        bet leans toward the side it asks about. Empty where there is none.
+    :return: The sentence.
+    """
+    return f"{QUICK_LUCK.removesuffix('.')}, except on {once_on}, where it counts one read." if once_on else QUICK_LUCK
 
 
 def how_to_read_luck(over: int | None, *, leads: bool = False) -> str:

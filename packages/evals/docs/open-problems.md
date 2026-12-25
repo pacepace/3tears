@@ -158,21 +158,31 @@ differing by a ratio) it covers 88% to 93%.
 
 ### A version that loses its own failing trials can look better
 
-No issue filed yet. A trial the setup lost counts for neither version. Where the answer is what lost it (a deadline that
-cuts slow wrong ones, a grader that raises on malformed ones), the version that answered badly looks better than it is.
-Nothing is called of a gap where the lost trials could close it, or where one version lost clearly more of them than the
-other. What gets past both is a version that passes nearly everything and loses most of the few trials it fails.
+No issue filed yet. **A grader that raises on an answer it cannot read loses every trial that answer failed.** A trial the
+setup lost counts for neither version, so the version that answered badly looks better than it is. Read after every case,
+two versions that both pass 90% are then called apart in up to 42% of quick comparisons, where the page promises 5%.
 
-Two versions that behave alike were simulated at 20 to 100 cases, one of them losing part of its failing trials. The page
-promises to call them apart at most 5% of the time:
+A gap waits where the lost trials could close it, and where one version lost clearly more of them than the other. A few
+trials do neither, and a quick comparison is read while they are still few: once more of them are lost the call is
+withdrawn, and by then it may have been acted on. Two versions that behave alike were simulated at 20 to 100 cases of 1 to
+6 runs, one of them losing part of the trials it fails, 4,000 quick comparisons and 1,500 campaigns a design. The share
+called apart, lowest and highest design:
 
-| Both pass | One loses, of its failing trials | Quick comparison, read after every case | Campaign's row, read once |
-|---|---|---|---|
-| 40% to 80% | 5% to 75% | 0% to 3.2% | 0% to 5.1% |
-| 90% | 30% | 0.7% to 4.3% | 2.2% to 6.9% |
-| 90% | 50% to 75% | 0% to 6.7% | 0% to 10.3% |
-| 95% | 50% | 1.5% to 5.6% | 5.2% to 7.1% |
-| 95% | 75% | 1.5% to 11.4% | 2.4% to 15.6% |
+| Both pass | One loses, of the trials it fails | Quick, called at any read | Quick, at its last read | Campaign, read once |
+|---|---|---|---|---|
+| 40% | all | 0% to 6% | 0% | 0% |
+| 70% | all | 0% to 27% | 0% | 0% |
+| 80% | all | 3% to 35% | 0% | 0% |
+| 90% | all | 12% to 42% | 0% to 5% | 0% to 6% |
+| 95% | all | 8% to 26% | 0% to 20% | 0% to 25% |
+| 98% | all | 0% to 12% | 0% to 9% | 1% to 24% |
+| 80% | three quarters | 4% to 21% | 0% | 0% |
+| 90% | three quarters | 9% to 21% | 0% to 7% | 0% to 10% |
+| 95% | three quarters | 4% to 13% | 1% to 12% | 2% to 15% |
+| 70% | half | 2% to 9% | 0% | 0% |
+| 90% | half | 5% to 9% | 0% to 6% | 0% to 10% |
+| 40% to 90% | 30% | 0% to 6% | 0% to 4% | 0% to 7% |
+| 40% to 95% | 10%, or none | 1% to 4% | 0% to 3% | 0% to 5% |
 
 The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
 column of the scoreboard before leaning on a gap of a few points.

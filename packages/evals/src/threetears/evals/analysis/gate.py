@@ -7,7 +7,8 @@ tokens:
 - ``regressed``: a contrast shown worse than the control.
 - ``strong-evidence-worse``: a contrast on a score the advice is read on, not decided, whose advice is to keep the
   control and whose evidence that the arm is worse is strong over every arm compared (``Verdict.strong_evidence_worse``).
-  A yes/no reading never gives it: its bet leans neither way, so a drop its evidence shows is a verdict of worse.
+  A yes/no reading gives it only for an arm whose trials a case are too uneven to count luck in, which the bet for scores
+  reads. The bet on a yes/no question leans neither way, so a drop its evidence shows is a verdict of worse.
 - ``not-separated`` and ``untested``: a contrast the evidence could not decide.
 - ``breached``: a guardrail shown worse than the control by more than its margin.
 - ``undecided-guardrail``: a guardrail neither shown held nor breached.

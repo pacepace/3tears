@@ -30,6 +30,7 @@ from threetears.evals.analysis.report.doc_page.model import DocPage
 from threetears.evals.analysis.report.doc_page.text import above_appendix_text
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.resolve import format_figure, resolve
+from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
 from threetears.evals.analysis.report.parts.words import SHARED_CASES, cases_counted
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.stats import paired_detectable_difference
@@ -148,6 +149,32 @@ def test_how_sure_counts_the_tests_in_the_words_their_rows_print(
     assert page.compare is not None
     for row in page.compare.groups[0].rows:
         assert row.so.removeprefix("1017 ") in said.lower(), "one result has one wording on the page"
+
+
+def test_a_quick_page_says_where_its_luck_is_a_ceiling_and_where_it_counts_one_read() -> None:
+    """Of two aspects, one is decided by a bet that may be read after every case; the other asks about a score, whose
+    figures are each read once. The line that says what luck is says which is which, and names neither where all are one."""
+
+    def ceilings(on: Callable[[str], bool]) -> _Change:
+        def change(held: dict[str, Any]) -> None:
+            held["aspects"][1]["name"] = "tone"
+            for contrast in held["contrasts"]:
+                if on(contrast["aspect"]):
+                    contrast["luck_at_most"] = True
+
+        return change
+
+    def said(on: Callable[[str], bool]) -> str:
+        page = _page(given=(_tests((0.05, -0.1), (0.04, -0.2)), make_quick, ceilings(on)))
+        assert page.compare is not None
+        return " ".join(page.compare.notes)
+
+    ceiling = QUICK_LUCK.removesuffix(".")
+    assert ceiling not in said(lambda aspect: False)
+    assert f"{HOW_TO_READ_LUCK} {ceiling}, except on Tone, where it counts one read." in said(
+        lambda aspect: aspect != "place 1"
+    )
+    assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in said(lambda aspect: True)
 
 
 def test_how_sure_says_each_of_several_arms_on_a_line_of_its_own() -> None:

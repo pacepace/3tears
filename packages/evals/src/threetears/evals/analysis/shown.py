@@ -73,6 +73,10 @@ __all__ = [
 HeldBack = Literal["repeats", "unread", "lost", "failed", "unfinished", "late", "disagree"]
 
 
+#: The most a share of trials sits past a margin and still counts as at it: a share off by a float's last digits is that share.
+_SAME_SHARE = 1e-9
+
+
 class SideTrials(NamedTuple):
     """One side's trials on a yes/no reading.
 
@@ -104,15 +108,20 @@ class LostTrials(NamedTuple):
 
     :ivar control: How many of the control's trials, and how many it ran.
     :ivar arm: How many of the arm's, and how many it ran.
-    :ivar uneven: Whether one side lost clearly more than the other; else the trials lost could close the gap.
+    :ivar uneven: Whether one side lost clearly more than the other; else the trials lost could close the gap, or, where a
+        margin was asked about, take the arm past it.
+    :ivar margined: Whether a margin was.
     """
 
     control: tuple[int, int]
     arm: tuple[int, int]
     uneven: bool
+    margined: bool = False
 
 
-def lost_trials(control: SideTrials, arm: SideTrials) -> LostTrials | None:
+def lost_trials(
+    control: SideTrials, arm: SideTrials, *, margin: float | None = None, higher_is_better: bool = True
+) -> LostTrials | None:
     """What the trials the setup lost leave open of the gap between two sides on a yes/no reading: the one rule every row
     that would be called, or switched to, is held by. A lost trial is in no case's share, so no test sees it.
 
@@ -120,19 +129,26 @@ def lost_trials(control: SideTrials, arm: SideTrials) -> LostTrials | None:
     out so uneven at most 1 time in 20 (:func:`_split_p`). A version whose failing answers are the ones its grader cannot
     read loses them where the other keeps its own, and then looks better for it. **Or the lost trials could close it**,
     each counted as whatever would, over every trial, as a floor's bound over lost trials is
-    (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`).
+    (:meth:`~threetears.evals.analysis.floors.RateReading.drop_bounds`). A claim that the arm is no worse than a margin
+    rests on no gap, so there it is the margin they could take the arm past.
 
     :param control: The control's trials on the reading.
     :param arm: The arm's.
-    :return: What was lost; None where neither lost a trial, or the gap stands whatever the lost ones had been.
+    :param margin: How far on the worse side of the control the arm may be, as a share, where that is what is claimed.
+    :param higher_is_better: Which side is the worse one, on a claim against a margin.
+    :return: What was lost; None where neither lost a trial, or the claim stands whatever the lost ones had been.
     """
     if not (control.lost or arm.lost) or not control.ran or not arm.ran:
         return None
-    lost = LostTrials((control.lost, control.ran), (arm.lost, arm.ran), uneven=True)
+    lost = LostTrials((control.lost, control.ran), (arm.lost, arm.ran), uneven=True, margined=margin is not None)
     if _split_p(control.lost, arm.lost, control.ran / (control.ran + arm.ran)) <= SIGNIFICANCE_ALPHA:
         return lost
     (low, high), (least, most) = control.ends, arm.ends
-    return lost._replace(uneven=False) if least <= high and low <= most else None
+    if margin is None:
+        open_ = least <= high and low <= most
+    else:
+        open_ = (high - least if higher_is_better else most - low) > margin + _SAME_SHARE
+    return lost._replace(uneven=False) if open_ else None
 
 
 def _split_p(first: int, second: int, share: float) -> float:

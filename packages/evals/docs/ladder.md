@@ -247,7 +247,7 @@ compare = Eval(
 What it printed, first lines and errors:
 
 ```text
-compare: Advice: switch to v2. At worst it is 4 points behind v1.
+compare: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
 compare: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 ...
 v1 (control): 90 result(s): 90 scored
@@ -264,17 +264,17 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
 and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
-| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (no clear difference (luck 13%)) |
+| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (no clear difference (luck 12%)) |
 | ▸ v1 | Whole invoice score | 81% ± 7 (n=90 over 30 cases) | 100% ± 0 (n=30 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 43% ± 13 (n=30 over 10 cases) |
 | v2 | Whole invoice score | 99% ± 1 (n=89 over 30 cases) | 100% ± 0 (n=29 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 97% ± 3 (n=30 over 10 cases) |
 ```
 
 **How to read it.** Three things, together:
 
-1. **The advice** is what to do. It says switch once the evidence is moderate. If v2 were really no better, it would say
-   so at most one time in three; where a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it
-   is one time in ten.
-2. **Luck** is how often two identical versions would differ this much: at most 13% here, however often you read it.
+1. **The advice** is what to do. It says switch once the evidence is moderate, and where that is before the gap is more
+   than luck, the same sentence says so. If v2 were really no better, it would say switch at most one time in three; where
+   a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it is one time in ten.
+2. **Luck** is how often two identical versions would differ this much: at most 12% here, however often you read it.
    Under 1% is clear, 1 to 10% is likely, and over 10% the page says `no clear difference`. That never means the two are
    the same. It means this run cannot tell yet.
 3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
@@ -361,7 +361,7 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
 What it printed, first lines and last:
 
 ```text
-invoices: Advice: switch to v2. At worst it is 4 points behind v1.
+invoices: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
 invoices: Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
 ...
   No invented total score: 99%, 88 of 89 trials; guardrail undecided against v1

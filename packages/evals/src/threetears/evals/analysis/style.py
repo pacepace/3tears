@@ -631,7 +631,9 @@ def quick_waits_on_said(
     return f"{counted} went unread on {'some check' if whole_pass else 'it'}, enough to change this"
 
 
-def lost_trials_said(control: str, arm: str, *, lost: tuple[tuple[int, int], tuple[int, int]], uneven: bool) -> str:
+def lost_trials_said(
+    control: str, arm: str, *, lost: tuple[tuple[int, int], tuple[int, int]], uneven: bool, margined: bool = False
+) -> str:
     """Why nothing is called of a gap the trials the setup lost leave open
     (:func:`~threetears.evals.analysis.shown.lost_trials`): which side lost how many, what that leaves open, and that an
     answer nobody could read is one of them, since a version whose own answers its grader cannot read is the one to look at.
@@ -639,7 +641,9 @@ def lost_trials_said(control: str, arm: str, *, lost: tuple[tuple[int, int], tup
     :param control: What the sentence calls the control, or the first arm.
     :param arm: What it calls the arm.
     :param lost: The control's trials that were not graded and those it ran, and the arm's; at least one was not.
-    :param uneven: Whether one side lost clearly more than the other; else those could close the gap.
+    :param uneven: Whether one side lost clearly more than the other; else those could close the gap, or take the arm past
+        its margin.
+    :param margined: Whether what they leave open is that the arm is within its margin.
     :return: The clause, with no closing stop.
     """
     sides = sorted(((arm, *lost[1]), (control, *lost[0])), key=lambda side: -side[1])
@@ -647,7 +651,8 @@ def lost_trials_said(control: str, arm: str, *, lost: tuple[tuple[int, int], tup
     counted = f"{count} of {most}'s {ran} trials {'was' if count + fewer == 1 else 'were'} not graded"
     if fewer or uneven:
         counted += f" and {fewer or 'none'} of {other}'s{'' if of == ran else f' {of}'}"
-    leaves = "too uneven a loss to compare the two" if uneven else "enough to close this gap"
+    could = f"take {arm} past its margin" if margined else "close this gap"
+    leaves = "too uneven a loss to compare the two" if uneven else f"enough to {could}"
     return f"{counted}, {leaves}; an answer its grader could not read counts as not graded"
 
 

@@ -11,7 +11,7 @@ Read a comparison's page from the top and stop when you can decide:
 
 | You see | It means | So |
 |---|---|---|
-| `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. | Read the guardrails next, then switch if you could switch back. |
+| `Advice: switch to v2` | On the question you asked, the evidence for v2 is good enough to act on. It reads the question alone. `though the gap could still be luck` after it says you would act before the gap is proven. | Read the guardrails next, then switch if you could switch back. |
 | `Advice: keep v1` | v2 has not shown enough. It does not say v1 is better. | Keep v1, or add cases. |
 | a guardrail `breached` or `undecided` | v2 is worse there than you allow, or might be. No gain pays for it. | Do not ship on it. `undecided` needs more cases that could fail it. |
 | `luck 2%` | Two identical versions would differ this much 2% of the time. | Under 1% is clear, 1 to 10% is likely. |
@@ -261,7 +261,7 @@ the render's):
 
 v1 (control) vs v2 · 24 Dec 2026 · 30 cases × 3 repeats
 
-**Advice: switch to v2. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
+**Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1. Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2. v2 may do worse than v1 on the No invented total score guardrail.**
 
 “Luck” is how often two identical versions would differ at least this much: under 1% is clear, 1–10% is likely, and over 10% could be chance. On a pass rate, or a score with a declared range, it is a ceiling, counted over every arm and every read.
 
@@ -519,8 +519,8 @@ holds every verdict typed — each guardrail, each bar on each arm, each contras
 A comparison run by `Eval` reads fairly at any size, a handful of cases included. Its first screen answers two
 questions, each on its own line: what to do (the advice), then what is proven (the proof).
 
-**The advice comes first.** `Advice: switch to v2. At worst it is 25 points behind v1.` or `Advice: keep v1. v2 is
-ahead, but a switch needs evidence of 3 and this is weak (1.4).` It reads the first grader's reading, asked or not,
+**The advice comes first.** `Advice: switch to v2, though the gap could still be luck. At worst it is 25 points behind v1.` or
+`Advice: keep v1. v2 is ahead, but a switch needs evidence of 3 and this is weak (1.4).` It reads the first grader's reading, asked or not,
 fixed before anything runs: where every arm reads it alike, the advice still reads it and says its action alone
 (`Advice: keep v1.`), while the proof below moves on to the next reading:
 
@@ -530,6 +530,9 @@ fixed before anything runs: where every arm reads it alike, the advice still rea
   v1 is meant to be advised switch there. Where the switch would be hard to undo, declare it before anything runs
   (`Eval(..., undo="hard")`) and the bar is strong (10). With several arms the bar is that times their count, and the
   advice names the advised arm with the best estimate.
+- **A switch can come before the proof**, since it takes less evidence, and then the same sentence says so: `though the gap
+  could still be luck`. On a question with a margin the advice rests on the margin and not on the gap, so its caveat says
+  how far past the margin v2 could be instead.
 - **A decision leads.** Once the proof has decided, the advice follows it, for every arm: decided better reads
   switch, decided worse reads keep, whatever the lead or the evidence has done since, so the advice never points
   against the proof or the gate. With one arm this cannot make the advice say switch more often (a decision of better
@@ -861,7 +864,8 @@ by arm (a challenger whose long answers run its judge out of room, say). It is a
 best and its worst outcome, and a reading that depends on which is `undecided`. A campaign's rows, a choice's pairs and a
 quick comparison's yes/no reading are called nothing, and advise no switch, where the lost trials could close the gap or
 where one arm lost clearly more of them than the other (a two-sided binomial on the two counts at 5% or less): the row
-says how many each arm lost. A bar on a measure and any other contrast read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
+says how many each arm lost. On a quick question with a margin the advice waits for the trials that could take the version
+past the margin instead. A bar on a measure and any other contrast read the trials left. A trial the setup kept, but that was not read on one check, is another matter: the next
 paragraph. A cell a budget stop never started has no result, so it is not a lost trial anywhere: not in `exclusions`,
 not in this flag, not in a bound.
 

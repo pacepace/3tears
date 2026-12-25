@@ -299,13 +299,13 @@ async def test_a_score_the_question_is_decided_on_is_read_staked_toward_the_aske
 @pytest.mark.parametrize("better", [True, False])
 async def test_a_yes_no_reading_the_question_is_decided_on_leans_no_way(better: bool) -> None:
     """The same eight cases as passes and failures: the move the question asks about and the move against it read one p,
-    one over the direction bet's evidence where it was decided, and either decides."""
+    one over the most the direction bet's evidence reached, and either decides."""
     cases = [{"id": f"c{n:03d}", "n": n} for n in range(8)]
     arms = {"v1": _scripted("v1", [not better] * 8), "v2": _scripted("v2", [better] * 8)}
     result = await Eval(cases, arms, [_passed], k=1, name="level", question=QUESTION).run(store=":memory:")
     (family,) = result.report.bundle.multiple_comparisons.families
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
-    assert primary.basis == "direction" and primary.p_adjusted == pytest.approx(1 / 20.90315124199366, rel=1e-9)
+    assert primary.basis == "direction" and primary.p_adjusted == pytest.approx(1 / 79.15046268815543, rel=1e-9)
     assert primary.verdict == ("improved" if better else "regressed") and primary.decided_at_cases == 6
 
 
@@ -320,7 +320,7 @@ def test_the_first_shard_of_each_small_n_claim_counts_as_the_product_did() -> No
     separate continued, and 9 and 3 read once at sixteen cases.
 
     The skewed newcomers' versions differ case by case and are alike only on average, which "better" does not cover (owner
-    ruling, 2026-12-24: more than luck on the cases tested): 28 of 150 separate continued, where the third the arm gains
+    ruling, 2026-12-24: more than luck on the cases tested): 29 of 150 separate continued, where the third the arm gains
     three times in four outweighs the whole it loses the fourth. Of those read once at twelve cases 6 of 200 do: in most of
     the rest the change over all the cases is one the bet's reads had ruled out, so the cases disagree."""
     once = [
@@ -328,7 +328,7 @@ def test_the_first_shard_of_each_small_n_claim_counts_as_the_product_did() -> No
         for null in ("binary", "onramp", "skewed")
     ]
     assert once == [4, 1, 6]
-    for null, pinned in (("binary", (3, 3, 2)), ("onramp", (2, 3, 2)), ("skewed", (28, 22, 0))):
+    for null, pinned in (("binary", (3, 3, 2)), ("onramp", (3, 3, 2)), ("skewed", (29, 21, 0))):
         came = [came_to(small_continued(null, f"continued-{null}-0-{i}")) for i in range(150)]  # type: ignore[arg-type]
         counted = (
             sum(c.separated for c in came),
@@ -350,12 +350,12 @@ def test_the_first_shard_of_each_small_n_claim_counts_as_the_product_did() -> No
 
 
 def test_the_first_shards_of_the_no_question_claims_count_as_the_product_did() -> None:
-    """Continued with no question, the first two shards of fifty separate twice and once; re-run whole, the first separates
-    eight times; and the drained watcher's horizon, 300 paths of 120 pass/fail pairs and 100 of 420 pairs of three trials,
+    """Continued with no question, the first two shards of fifty separate twice each; re-run whole, the first separates nine
+    times; and the drained watcher's horizon, 300 paths of 120 pass/fail pairs and 100 of 420 pairs of three trials,
     crosses 12 and 2 times."""
     continued = [sum(rereadable(f"continued-{s}-{i}", continued=True)[-1].decided for i in range(50)) for s in (0, 1)]
-    assert continued == [2, 1]
-    assert sum(rereadable(f"rerun-0-{i}", continued=False)[-1].decided for i in range(50)) == 8
+    assert continued == [2, 2]
+    assert sum(rereadable(f"rerun-0-{i}", continued=False)[-1].decided for i in range(50)) == 9
     assert sum(horizon_crossed(f"horizon-k1-{i}", 1, 120) for i in range(300)) == 12
     assert sum(horizon_crossed(f"horizon-k3-{i}", 3, 420) for i in range(100)) == 2
 

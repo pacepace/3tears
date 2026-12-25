@@ -239,7 +239,7 @@ def build_campaign_report_in_aspect_forms(
             if lead is None
             else lead
         ),
-        *luck_blocks(bundles, section="answer"),
+        *luck_blocks(bundles, names=names, section="answer"),
         *unread_analysis_blocks(unread_analysis_id, unread_report_doc_id, line=unread_line),
         *bar_warnings(readings, names=names),
         *floor_warnings(readings, names=names, forms=forms),

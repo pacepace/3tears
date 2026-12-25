@@ -336,7 +336,9 @@ def contrast_advice(
     (:func:`~threetears.evals.analysis.report.words.advice_words`) with at most one caveat, the one that matters most:
 
     - **switch**, to the arm advised whose estimate is best: how far behind the control it could be at worst (the
-      interval's low end), past the margin where a question declares one, or the gain the low end still holds;
+      interval's low end), past the margin where a question declares one, or the gain the low end still holds. A switch takes
+      less evidence than a call, so one advised on a gap not called better says in the same sentence that it could still be
+      luck; on a question with a margin the advice rests on the margin and not on the gap, and says nothing of it;
     - **keep**, where no arm is advised: on a question with a margin, how far past it the leading arm could be at worst;
       otherwise where the leading arm stands, and, where it is ahead, the bar a switch needs beside its evidence.
 
@@ -410,7 +412,7 @@ def contrast_advice(
         margin = None if points is None or scale is None else question_margin(points, scale)
         past = margin is not None and low is not None and low < -margin
         allowed = None
-        if past and points is not None and margin is not None and scale is not None:
+        if points is not None and margin is not None and scale is not None:
             rate = rulers.of(comparison.name, comparison.reading).unit == PERCENT
             allowed = allowed_words(
                 # The margin as it was declared: a whole one keeps no decimal the changes beside it take.
@@ -420,22 +422,27 @@ def contrast_advice(
             )
         lead = gain((verdict, comparison, family))
         # What holds a row back is the caveat that matters most.
-        if comparison.held_back == "lost" and lead > 0:
-            action = advice_words("switch" if switching else "keep", verdict.arm, verdict.control, on=on)
-            return f"{action} {advice_lost_words(verdict.arm)}"
+        if comparison.held_back == "lost" and not switching and (margin is not None or lead > 0):
+            action = advice_words("keep", verdict.arm, verdict.control, on=on)
+            return f"{action} {advice_lost_words(verdict.arm, allowed=allowed)}"
         if comparison.held_back == "disagree" and (margin is None or not margin_holds_the_change(comparison)):
             return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {ADVICE_CASES_DISAGREE}"
         if switching:
-            action = advice_words("switch", verdict.arm, verdict.control, on=on)
+            # A question with a margin is answered by the margin's own reading, and its caveat says how far that reaches.
+            uncalled = margin is None and comparison.verdict != "improved"
+            action = advice_words("switch", verdict.arm, verdict.control, on=on, uncalled=uncalled)
             if (fallen := _fallen_since(comparison, family, page)) is not None:
                 return f"{action} {fallen}"
+            if comparison.held_back == "lost" and allowed is not None and not past:
+                # Its graded trials alone may put it ahead at worst, which the others leave open.
+                return f"{action} {advice_lost_words(verdict.arm, allowed=allowed, switching=True)}"
             if low is None:
                 return action
             at_worst = worst_case(comparison, low, past=margin if past else None)
             worst = size(comparison, abs(at_worst), whole=True)
             # A low end that prints as no change at all reads level, never "0 points behind".
             side = "level" if worst.split(" ")[0] in ("0", "$0") else standing_side(at_worst, higher_is_better=True)
-            caveat = advice_worst_words(side, verdict.arm, verdict.control, worst, allowed=allowed)
+            caveat = advice_worst_words(side, verdict.arm, verdict.control, worst, allowed=allowed if past else None)
             return f"{action} {caveat}"
         action = advice_words("keep", verdict.arm, verdict.control, on=on)
         if arms_tie_on(bundle, comparison.name) and not past:

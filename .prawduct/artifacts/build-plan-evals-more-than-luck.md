@@ -655,7 +655,7 @@ passes nearly everything.
 It is the coordinating session's decision, not an owner ruling.
 
 - **The rule is the campaign's own code** (now `shown.lost_trials`): a yes/no row waits where its lost trials could close the gap between the two rates. It is called nothing, draws no interval and is not advised as a switch (`held_back` reads `lost`), whichever bet reads it.
-  What a margin reads on it stands, as a campaign's does. The advice then names the gap that could close, and not how far ahead the version is at worst.
+  What a margin reads on it stood whatever was lost; "A question with a margin" below says where it waits now.
 - **A row waits only where it has something to hold:** a call, or evidence at the first step a switch is advised at.
 - **The line says how to settle it:** run it again under a new name. A comparison continued never plays a recorded trial again, a lost one included. A trial cut by a cancel, an account that refused or a model that was not served does run again, so it is not counted as lost.
 - **Trials nobody read are no lost ones.** The rule now says no where nothing was lost, as its text always did. A campaign's row that only unread trials hold back gives that reason.
@@ -783,29 +783,36 @@ The interval as first built missed 5.1% on the first row, 14.3% at 90% and 80%, 
 
 **One luck and one range**
 
-- `[DECISION: a quick row's luck is 1 over its evidence, times the candidates, at most 100%: the evidence it was called at where it was called, and the evidence now where it was not | one luck read once could say 3% beside "not shown" | user can veto]` Its likely
-  range is its interval. A row held for lost trials, or whose cases disagree, has neither, and says why.
-- `[DECISION, the builder's: the p a program reads on a deciding row is the same figure | two figures for one row is the clash this removes | user can veto]`
-- "Clearly better" is now rare on a quick page. A version is called as soon as its evidence reaches 20, and its luck stays what it was then, 2% to 5% as a rule. The band and its words are the owner's and are unchanged.
-- **Left out: a score whose question leans,** every row of its comparison with it, and an arm of a yes/no question whose trials are too uneven for the bet. That bet calls at a different bar from the one its 90% range leaves zero out at, so the two figures are not one, and it
-  keeps the luck read once.
+- `[DECISION: a quick row's luck is 1 over the strongest evidence it has reached for the side its change now points to, times the candidates, at most 100%, called or not | it is a true ceiling however often the comparison is read, it is what the running interval and the advice already stand on, and it keeps "clearly" alive | user can veto]`
+  It is 5% or less exactly where the row is called. The side matters: by the strongest evidence for either side, a version that lost its first five cases and leads by one after eleven read "likely better (luck 9%)", on evidence that it is worse. That was so of 17 to
+  20% of the rows alike versions read at 5 to 10%. A change of nothing points neither way and reads 100%. While the change keeps its side the figure only falls as cases are added. The evidence printed beside it is what the row holds now, so once that has faded the two differ. Its likely range is its interval. A row held for lost trials, or whose cases
+  disagree, has neither, and says why. As first built the luck of a called row was the evidence it was called at, which left nearly every one at 2% to 5% and "clearly" out of reach.
+- `[DECISION, the builder's: the corrected p a program reads on a deciding row is the same figure | two figures for one row is the clash this removes | user can veto]`
+- **Left out: a score whose question leans,** every row of its comparison with it. That bet calls at a different bar from the one its 90% range leaves zero out at, so the two figures are not one, and it keeps the luck read once. A page that calls the other figures a
+  ceiling names the aspect where they are not. An arm of a yes/no question whose trials are too uneven for the bet has no luck figure at all, as before: identical arms run that unevenly look different too often.
 - `[DECISION, the builder's: a score with no lean, a late question among them, has its interval at 95% and not 90% | that is the bar it is called at | user can veto]`
 - `[DECISION, the builder's: over several arms a score is called only where its own interval leaves zero out too | Holm alone could call a row whose range holds zero | user can veto]` In effect each arm needs the bar times the arms, as a yes/no row does.
 
 What it costs a reader, 1,500 comparisons a cell. Luck is the middle one, with the middle half of them in brackets. "Before" is the luck of one read, which the page printed however often it had been read:
 
-| Versions, runs a case | Cases | Luck before | Luck now | Its word moves |
-|---|---|---|---|---|
-| 60% and 36%, 6 | 10 | 3.1% [1.0, 9.4] | 19% [4.5, 68] | 61% |
-| | 20 | 0.1% [0.0, 0.6] | 4.4% [3.8, 5.8] | 95% |
-| | 40 | under 0.01% | 4.0% [3.6, 4.5] | 100% |
-| 60% and 36%, 1 | 10 | 50% [22, 100] | 100% [50, 100] | 2% |
-| | 20 | 22% [6.5, 51] | 100% [39, 100] | 25% |
-| | 40 | 4.9% [0.8, 19] | 54% [4.8, 100] | 59% |
-| Alike at 60%, 6 | 10, 20, 40 | 64%, 60%, 55% | 100% | 5%, 7%, 8% |
-| Alike at 60%, 1 | 10, 20, 40 | 100%, 73%, 65% | 100% | 0%, 4%, 8% |
+| Versions, runs a case | Cases | Luck before | Luck now | Its word moves | Reads "clearly", before and now |
+|---|---|---|---|---|---|
+| 60% and 36%, 6 | 10 | 3.1% [1.0, 9.4] | 13% [3.7, 42] | 53% | 25%, 5% |
+| | 20 | 0.1% [0.0, 0.6] | 1.1% [0.2, 5.5] | 45% | 81%, 49% |
+| | 40 | under 0.01% | under 0.01% [0.0, 0.1] | 5% | 99%, 94% |
+| 60% and 36%, 1 | 10 | 50% [22, 100] | 62% [31, 100] | 3% | 0%, 0% |
+| | 20 | 22% [6.5, 51] | 61% [18, 100] | 23% | 6%, 4% |
+| | 40 | 4.9% [0.8, 19] | 18% [3.5, 62] | 48% | 27%, 12% |
+| Alike at 60%, 6 | 10, 20, 40 | 64%, 60%, 55% | 100% each | 6%, 8%, 9% | under 1% |
+| Alike at 60%, 1 | 10, 20, 40 | 100%, 73%, 65% | 100% each | 1%, 7%, 10% | under 1% |
 
-On the drop at 20 cases of 6 runs the word goes from clearly to likely in 77% of comparisons, and to "no clear difference" in 18%. Versions alike at 6 runs read "likely" or stronger in about 2%, where they did in about 7%.
+On the drop at 20 cases of 6 runs, 30% go from clearly to likely and 14% to "no clear difference". Versions alike read "likely" or stronger in 3% to 7%, where one read gave 2% to 7%.
+
+**A switch advised before the gap is called**
+
+- `[DECISION: the switch is still advised at evidence of 3, and where the gap is not called the same sentence says so: "Advice: switch to v2, though the gap could still be luck." | the advice takes less evidence than a call, and beside "no clear difference (luck 33%)" it read as a second verdict | user can veto]` The words
+  are the builder's: a page's first screen says what holds and never what does not, so "not shown yet" is out.
+- `[DECISION, the builder's: on a question with a margin it says nothing of the gap | that advice rests on the margin, and its caveat says how far past it the version could be | user can veto]`
 
 **The score left out, counted.** "Does v2 score higher?" needs evidence of 200 to call v2 worse, and its 90% range leaves zero out at 20. With v2 a fifth of the scale worse, a range that leaves zero out stood beside "proof pending" in 17% of comparisons at 20 cases and
 65% at 40; a tenth worse, 0% and 23% (400 each, five-step scores). The other way, a tenth better, 3% at 40. One case: 12 cases, v2 at 0 on seven of them where v1 is at 1, reads "v2 behind v1, proof pending. The interval puts v2 between 8 and 81 points worse".
@@ -817,29 +824,41 @@ On the drop at 20 cases of 6 runs the word goes from clearly to likely in 77% of
 - `[DECISION: a row waits wherever it would be called or advised as a switch, on the evidence that call or advice stands on | the wait and the advice each had a bar of their own | user can veto]`
 - **It counts trials, not cases.** One case whose six runs are all lost on one version alone holds its row (6 against 0, 3%), as do two cases run three times.
 
-Two versions alike, one of which loses a share of its failing trials, 3,000 to 5,000 comparisons a cell at 40%, 70% and 90%, and 1,500 at 80% and 95%, on 20 cases of 6 runs, 40 of 3 and 100 of 1, and 50 of 6 where marked. Each cell is the share called apart: with no rule for lost trials, then with it. The
-campaign is one row read once.
+Two versions alike, one of which loses a share of the trials it fails: 4,000 quick comparisons and 1,500 campaigns a cell, on 20 cases of 6 runs, 40 of 3, 50 of 6 and 100 of 1, lowest and highest design. The quick bet is read after every case and counted if it is
+called at **any** read, the wait judged at that read; the last read alone is beside it. The campaign is one row read once.
 
-| Both pass | Failing trials lost | Quick bet: no rule, then with it | Campaign's sign-flip: no rule, then with it |
-|---|---|---|---|
-| 70%, cases alike | 10% | 1.9 to 3.2%, 1.6 to 2.8% | 4.4 to 5.5%, 3.9 to 4.7% |
-| | 30% | 6.0 to 6.9%, 0.2 to 0.7% | 14 to 19%, 0.5 to 1.6% |
-| | 50% | 19 to 23%, 0% | 40 to 53%, 0% |
-| 70%, cases spread by 15 points | 10% | 1.8 to 3.7%, 1.5 to 3.1% | 4.3 to 5.1%, 3.8 to 4.2% |
-| | 30% | 5.5 to 6.2%, 0.2 to 0.7% | 12 to 19%, 0.7 to 1.2% |
-| | 50% | 18 to 21%, 0% | 35 to 50%, 0% to 0.1% |
-| 80% | 50% | 15 to 46%, 0 to 0.7% (50 of 6 too) | 29 to 81%, 0 to 1.5% |
-| 90% | 50% | 6.2 to 23%, **0 to 6.7%** (50 of 6 too) | 16 to 55%, **0 to 10%** |
-| 90% | all | 82 to 94%, 1.3 to 1.4% (20 of 6 and 40 of 3) | 96 to 98%, 1.3 to 1.7% |
-| 95% | 75% | 6.4 to 38%, **1.5 to 11%** (50 of 6 too) | 15 to 69%, **2.4 to 16%** |
+| Both pass | Failing trials lost | Quick, called at any read | Quick, at its last read | Campaign's sign-flip |
+|---|---|---|---|---|
+| 40% | 10%, 50%, all | 1.6 to 3.6%, 0.1 to 6.2%, 0 to 6.0% | 0 to 1.3%, 0%, 0% | 0 to 2.1%, 0%, 0% |
+| 70% | 10% | 1.7 to 3.4% | 0.3 to 2.5% | 1.0 to 5.1% |
+| | 30% | 2.6 to 6.0% | 0 to 0.7% | 0 to 1.5% |
+| | 50% | **1.7 to 9.4%** | 0 to 0.1% | 0 to 0.1% |
+| | 75%, all | **0.9 to 17%, 0.3 to 27%** | 0% | 0% |
+| 80% | 30% | 3.4 to 5.7% | 0 to 2.4% | 0 to 4.6% |
+| | 50% | **4.0 to 10%** | 0 to 0.6% | 0 to 1.1% |
+| | 75%, all | **3.9 to 21%, 3.0 to 35%** | 0% | 0 to 0.1%, 0% |
+| 90% | 30% | 2.0 to 4.7% | 0.7 to 4.0% | 1.8 to 6.9% |
+| | 50% | **5.0 to 9.4%** | 0.1 to 5.9% | **0.1 to 9.7%** |
+| | 75% | **8.5 to 21%** | 0 to 6.6% | **0 to 9.9%** |
+| | all | **12 to 42%** | 0 to 5.3% | 0 to 5.5% |
+| 95% | 50% | 1.6 to 6.8% | 1.6 to 6.5% | 6.4 to 7.7% |
+| | 75% | **3.9 to 13%** | **1.2 to 12%** | **1.9 to 15%** |
+| | all | **7.9 to 26%** | **0.1 to 20%** | **0.1 to 25%** |
+| 98% | 75%, all | 0.1 to 5.7%, **0.1 to 12%** | 0.1 to 4.8%, 0.1 to 8.8% | **0.6 to 14%, 0.9 to 24%** |
 
-**The limit left** is in bold, and in `open-problems.md`: a version that passes nearly everything loses too few trials for the counts to look uneven, and its rate is near enough to 100% that they could not close the gap.
+**The limit left** is in bold, and leads its entry in `open-problems.md`. A few lost trials are neither clearly uneven nor enough to close a gap, and a quick comparison is read while they are few. The hold then withdraws most of those calls, which is no help to a reader
+who stopped at one. The case that matters is every failing trial lost, since a grader that raises on an answer it cannot read does just that.
+`[DECISION: the limit is written down, not closed | counting each lost trial against both sides keeps 5% and finds a 24-point drop in 41% instead of 74% at 5% lost | user can veto]`
 
 **A question with a margin**
 
 - `[DECISION: its advice follows the margin alone, and a drop shown worse and shown inside the margin fails no build on a quick comparison either | the owner's ruling of 2026-12-24 on campaigns, applied here | user can veto]` The print, the gate and the exit
   code follow it, and the page says both.
 - `[DECISION, the builder's: an arm called better is advised as a switch whatever the margin's bet has reached | better is no worse | user can veto]`
+- `[DECISION: a quick row its margin advises as a switch, or would show no worse, waits for the lost trials too: where they could take the version past the margin, or one version lost clearly more | a grader that raises on wrong answers hid a drop of 27 points behind "switch to v2" and a passing build | user can veto]`
+  It keeps the control, is never `equivalent` or `within_margin`, and the advice says what is open: "The trials that were not graded leave open whether v2 is within the 10 points you allow." A lead those trials leave open is still not a lead, and the advice to switch on the
+  margin then says what it rests on: "The trials that were not graded could not take v2 past the 10 points you allow.", never "switch to v2. v2 is ahead, but ... leave that open".
+  Counted at a margin of 10 points, on cases run once: 98% against 72% with every failing trial lost, the switch falls from 60 of 60 to 0; 95% against 80% with half lost, from 58% to 5%. Two versions that both pass 90% and lose 3% at random on 60 cases are advised it in 68%, as before (68.5%).
 - **What is left:** a drop called worse whose margin evidence stands between 3 and 20 advises the switch while the build fails, since it is not yet shown inside the margin.
 
 **The rerun size, again**
@@ -871,6 +890,9 @@ The 65% floor holds, and so does every other floor of `test_shown_rule_delivers.
 
 - By the interval and the disagreeing cases: `test_stats_guards.py`, `null_newcomers.py` (which restates the product's rule), `test_small_n_read.py`, `test_advice.py`, `test_rereadable_bet.py`, `test_campaign_warnings.py`, `test_typed_verdicts.py`, `test_onramp_reading.py`,
   `test_one_form_per_measure.py`, `test_presentation_one_reading.py`, `test_invoices_rung.py`, `test_quick_eval_files.py`, and what `ladder.md` and `reading-reports.md` quote.
+- By the margin's wait for lost trials: `test_quick_yes_no_reads.py`'s test of a margin on a lead that waits. Six trials lost against none are clearly more, so it now keeps the control; six against one are not, and the switch stands.
+- By the strongest evidence as the luck: `test_typed_verdicts.py` (a row reads "clearly worse" again), the two first shards in `test_stats_guards.py` whose newcomers choose how many cases to add by the figure they read, and what `ladder.md` quotes (12%, where it was 13%).
+- By the switch that says the gap could be luck: `test_advice.py`, `test_onramp_reading.py`, `test_invoices_rung.py`, `test_presentation_one_reading.py`, `test_quick_yes_no_reads.py`, and what the guides quote. README's line was also two rounds old, and says 4 points now.
 - By one luck and one range: `test_presentation_first_screen.py` and `style_support.py` (the line that explains luck ends with the quick comparison's own sentence, which is held to the style rules), and `test_analyst_report_check.py`'s digest of the served text.
 - By lost trials: `test_campaign_readings.py` (two cases lost whole on one side now hold the row, so the called half loses one) and `test_what_each_test_decides.py`.
 - By the launch estimate and the glossary: the `scaled` and `scaled_two_aspects` goldens of `test_hot_path_oracle.py`, one line of each page and one sentence of the estimate. By the reason printed for a missing interval: `fixtures/looks_pages`.
@@ -897,6 +919,8 @@ The 65% floor holds, and so does every other floor of `test_shown_rule_delivers.
 - 2026-12-25: Chunks 05 and 06 built on their own branch (23a5bba82 to 9b9e05f80), merged (9ddbd3aa5), and the four tests that branch had missed fixed (d166eebe7).
 - 2026-12-25: both reviewed, and the one fix round built ("The review round on Chunks 05 and 06"). Every evals test and every guard under `tests/enforcement/`, once on the round's tree before its last wording: 6 of 40,876 failed, a list of closed words, a generated file and four pinned
   texts, all mended. The run on the commit itself is in the round's report.
+- 2026-12-25: the statistics verify closed nine of its eleven findings; what it left is built with the settled luck rule: the luck read on the side the change points to, a margin's switch that waits for lost trials, and the limit counted at every read. A switch advised before
+  the gap is called says so.
 - **The runs reported above for Chunks 01 to 03 were not every file those chunks reach.** They were about 390 of evals' 786 test files, and only some of the guards. The rest had never been run on this branch. Run now, eighteen of them failed.
   Ten were page tests pinning the old figures. Eight were faults, in the chunks before and in this one: no row for bundle shape 67, none for the new modules, a host's word ("arrival") in engine names, a glossary entry of two sentences, a range joined by hand, a figure rounded
   by hand, a closed word compared with no waiver, and a note a guard reads as late. All are fixed here, in the code wherever the code was wrong.

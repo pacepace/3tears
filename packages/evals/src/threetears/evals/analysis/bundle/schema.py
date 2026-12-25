@@ -2538,10 +2538,10 @@ class FamilyComparison(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "Where a bet read the contrast: at most how often luck alone would bring its evidence as far, over every arm "
-            "it is read with and every read it may have. One over the evidence, times the comparisons the family decides: "
-            "the evidence it was called at (`decided_evidence`) where it was, and the evidence now where it was not. It is "
-            "5% or less exactly where `interval` leaves zero out, which on what the family decides is where `verdict` calls "
-            "it. None on a row that can claim nothing (`held_back`), and on a score whose question leans toward one side, "
+            "it is read with and every read it may have. One over the strongest evidence it has reached at any read, called "
+            "or not, for the way `delta` now points, times the comparisons the family decides; 1 where it points neither "
+            "way. `evidence_better` and `evidence_worse` are what it holds now. It is 5% or less exactly where `interval` "
+            "leaves zero out, which on what the family decides is where `verdict` calls it. None on a row that can claim nothing (`held_back`), and on a score whose question leans toward one side, "
             "which a page reads by its cases as they stand."
         ),
     )

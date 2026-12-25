@@ -2726,18 +2726,8 @@ def bet_evidence(
     :return: ``(upward, downward)``, each at least 0; None with fewer than two pairs, samples of different lengths, or
         a value outside the declared range.
     """
-    a = [exact_decimal(v) for v in sample_a]
-    b = [exact_decimal(v) for v in sample_b]
-    if len(a) < 2 or len(a) != len(b):
-        return None
-    low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
-    if high <= low or any(not low <= v <= high for v in (*a, *b)):
-        return None
-    width = float(high - low)
-    scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)[-1]
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)[-1]
-    return math.exp(up), math.exp(down)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    return None if paths is None else (math.exp(paths[0][-1]), math.exp(paths[1][-1]))
 
 
 def advice_path(
@@ -2830,6 +2820,53 @@ def bet_decided_at(
         read (as :func:`bet_evidence`).
     """
     _check_toward(toward, mixture=True)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    threshold = math.log(1.0 / alpha)
+    log_up, log_down = math.log(toward), math.log1p(-toward)
+    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
+        if hedged >= threshold:
+            upward = up[index] + log_up >= down[index] + log_down
+            return index + 1, upward, math.exp(up[index] if upward else down[index])
+    return None
+
+
+def bet_reached(
+    sample_a: Sequence[float | Fraction],
+    sample_b: Sequence[float | Fraction],
+    *,
+    value_range: tuple[float, float],
+    upward: bool,
+) -> float | None:
+    """The most the even hedge of the mixture bet ever held over paired samples read in the order given, at a read where one
+    side carried it: that ``mean(b) > mean(a)`` (``upward``), or that it is below. It reaches ``1/alpha`` exactly where
+    :func:`bet_decided_at` first decides for a side, or later, at a read that side led; and it is never more than the most the
+    hedge held at all, so versions alike in the mean ever bring it to ``c`` at most ``1/c`` of the time.
+
+    :param sample_a: The control's per-case values, in the order bet on.
+    :param sample_b: The arm's, aligned with ``sample_a``.
+    :param value_range: The reading's declared inclusive bounds.
+    :param upward: The side.
+    :return: The capital, 1 where that side never led; None where the samples cannot be read (as :func:`bet_evidence`).
+    """
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    log_half = math.log(0.5)
+    hedged = _log_add_exps([u + log_half for u in up], down, log_half)
+    led = [held for held, above, below in zip(hedged, up, down, strict=True) if (above >= below) == upward]
+    return math.exp(min(max(led, default=0.0), _MOST_LOG_EVIDENCE))
+
+
+def _mixture_paths(
+    sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction], *, value_range: tuple[float, float]
+) -> tuple[list[float], list[float]] | None:
+    """The log capital of the mixture bet's two sides after each pair, against no difference in the means: that ``b`` is
+    above, and that it is below. None with fewer than two pairs, samples of different lengths, or a value outside the
+    declared range."""
     a = [exact_decimal(v) for v in sample_a]
     b = [exact_decimal(v) for v in sample_b]
     if len(a) < 2 or len(a) != len(b):
@@ -2839,15 +2876,7 @@ def bet_decided_at(
         return None
     width = float(high - low)
     scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)
-    threshold = math.log(1.0 / alpha)
-    log_up, log_down = math.log(toward), math.log1p(-toward)
-    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
-        if hedged >= threshold:
-            upward = up[index] + log_up >= down[index] + log_down
-            return index + 1, upward, math.exp(up[index] if upward else down[index])
-    return None
+    return _mixture_log_path(scaled, 0.5), _mixture_log_path([1.0 - z for z in scaled], 0.5)
 
 
 #: How hard the direction bet stakes on a case, as the multiples of its gap :func:`direction_bet` averages over: the least
@@ -2904,6 +2933,10 @@ class DirectionBet(NamedTuple):
         """One over the most either side's evidence ever reached, a two-sided p valid however often it is read."""
         return min(1.0, 1.0 / max(*self.up, *self.down))
 
+    def reached(self, *, upward: bool) -> float:
+        """The most one side's evidence ever was, after any case: that the arm is above (``upward``), or that it is below."""
+        return max(self.up if upward else self.down)
+
     def decided_at(self, bar: float) -> tuple[int, bool, float] | None:
         """When a side's evidence first reached ``bar``: after how many cases, whether it was the arm's being above, and
         the evidence then. It stands once made, however the evidence moves after. None where neither ever did."""
@@ -2916,7 +2949,7 @@ class DirectionBet(NamedTuple):
         """Whether to switch to the arm now: its evidence on its better side (``upward`` where higher is better) reached
         ``bar`` after some case, and it is still ahead there."""
         ahead = math.fsum(self.lows) > _SAME_GAP if upward else math.fsum(self.highs) < -_SAME_GAP
-        return ahead and max(self.up if upward else self.down) >= bar
+        return ahead and self.reached(upward=upward) >= bar
 
     def interval(self, bar: float) -> tuple[float, float] | None:
         """How big the gap could be: every gap that no read so far has ruled out, one read after each case.
@@ -4443,6 +4476,7 @@ __all__ = [
     "advice_path",
     "bet_decided_at",
     "bet_evidence",
+    "bet_reached",
     "bounded_mean_p",
     "case_means",
     "case_rate_interval",

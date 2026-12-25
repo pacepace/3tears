@@ -40,7 +40,7 @@ tell. With enough, it says whether to switch. This one is from
 [an example that compares two prompts](docs/ladder.md#rung-3a-two-prompts-compared), over 30 cases:
 
 ```text
-compare: Advice: switch to v2. At worst it is 2 points behind v1.
+compare: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
 ```
 
 It answers that one question. What must never get worse, whatever else improves, is a

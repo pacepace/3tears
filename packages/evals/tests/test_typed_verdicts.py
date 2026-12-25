@@ -103,7 +103,7 @@ class TestTheReportCarriesTypedVerdicts:
         ]
         assert [row["verdict"] for row in table.values()] == [
             "same level with current, undecided",
-            "likely worse, decided at 11 cases when the evidence reached 41",
+            "clearly worse, decided at 11 cases when the evidence reached 41",
         ]
         by_arm = {verdict.arm: verdict for verdict in typed}
         assert (by_arm["worse"].outcome, by_arm["worse"].reason) == ("regressed", "separated")

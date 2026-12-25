@@ -141,7 +141,7 @@ _RUNG_3_LEAD = (
 )
 
 #: What to do on rung 3's result, said above it on the print, the aspect's page and the campaign's.
-_RUNG_3_ADVICE = "Advice: switch to v2. At worst it is 4 points behind v1."
+_RUNG_3_ADVICE = "Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1."
 
 #: What rung 3's undecided guardrail means for the decision, as its verdict line says it.
 _RUNG_3_GUARDRAIL = "v2 may do worse than v1 on the No invented total score guardrail."

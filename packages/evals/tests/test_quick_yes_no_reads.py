@@ -21,7 +21,14 @@ from typing import Any
 import pytest
 
 from threetears.evals import Eval, Result, grader
-from threetears.evals.analysis import AnalysisContextBundle, FamilyComparison, TableBlock
+from threetears.evals.analysis import (
+    AnalysisContextBundle,
+    CampaignReport,
+    FamilyComparison,
+    TableBlock,
+    campaign_report,
+    create_campaign,
+)
 from threetears.evals.analysis.bundle.trials import committed_order
 from threetears.evals.analysis.campaign_readings import held_open
 from threetears.evals.analysis.caveats import UnkeptPlan
@@ -31,9 +38,11 @@ from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, QUICK_LUCK
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
+from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.kernel.seeded_draw import SeededDraw
 from threetears.evals.providers import ProviderError
 from threetears.evals.quick import measure
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.null_newcomers import stored
 from packages.evals.tests.off_loop import off_loop
@@ -82,12 +91,37 @@ def _arm(
 
 
 async def _compared(
-    arms: Mapping[str, Callable[[Mapping[str, Any]], Any]], cases: int, graders: Sequence[Any] = (_passed,), **said: Any
+    arms: Mapping[str, Callable[[Mapping[str, Any]], Any]],
+    cases: int,
+    graders: Sequence[Any] = (_passed,),
+    *,
+    store: Any = ":memory:",
+    **said: Any,
 ) -> Result:
     bank = [{"id": f"c{index:03d}", "n": index} for index in range(cases)]
-    return await Eval(bank, dict(arms), list(graders), **{"name": "yes no", "question": _QUESTION, **said}).run(
-        store=":memory:"
+    compared = Eval(bank, dict(arms), list(graders), **{"name": "yes no", "question": _QUESTION, **said})
+    return await compared.run(store=store)
+
+
+def _joined(results: Mapping[str, Result]) -> CampaignReport:
+    """One page of several quick comparisons of ``v1`` and ``v2`` kept in one store, each an aspect of it under its name,
+    with what each asked and when."""
+    held = list(results.values())
+    host, scope_id = held[0].host, held[0].scope_id
+    arms = [
+        {"label": arm, "role": role, "from_run_ids": [result.arms[arm].run_id for result in held]}
+        for arm, role in (("v1", "control"), ("v2", "candidate"))
+    ]
+    adopted = [{"campaign_id": result.campaign_id, "label": name} for name, result in results.items()]
+    campaign = create_campaign(
+        host.storage,
+        {"name": "both", "subject_id": "both", "behavior": "both", "arms": arms},
+        aspects_from=adopted,
+        scope_id=scope_id,
+        created_by=QUICK_PATH_FILER,
+        profile=host.profile,
     )
+    return campaign_report(host, campaign.id, scope_id)
 
 
 def _rows(result: Result) -> list[FamilyComparison]:
@@ -254,6 +288,61 @@ async def test_an_arm_that_lost_too_many_trials_is_read_as_a_score_is_and_its_ro
     assert "1 of the arms has too different numbers of trials on some cases for that bet" in family.disclosure
 
 
+async def test_a_margin_advises_no_switch_its_lost_trials_could_take_past_it() -> None:
+    """v1 is right on 59 of 60 cases and v2 on 43, whose 17 wrong answers the grader raises on, so every answer left of v2's
+    is right. A question with a margin is no way round what they leave open: the control is kept, the version is never
+    typed no worse, and the page says why. The same answers graded as wrong are a drop, shown."""
+    asked: dict[str, Any] = {"question": "Is v2 no worse than v1?", "margin": 0.10}
+    right = [1] * 43 + [0] * 17
+    v1 = [0] + [1] * 59
+    raising = await _compared({"v1": _arm("v1", v1), "v2": _arm("v2", right, lost=range(43, 60))}, 60, k=1, **asked)
+    wrong = await _compared({"v1": _arm("v1", v1), "v2": _arm("v2", right)}, 60, k=1, **asked)
+    ((row,), (shown,)) = _rows(raising), _rows(wrong)
+    assert (row.advice, row.verdict, row.held_back) == ("keep", "not_separated", "lost") and not row.within_margin
+    advice, proof = str(raising).splitlines()[:2]
+    assert advice == (
+        "yes no: Advice: keep v1. The trials that were not graded leave open whether v2 is within the 10 points you allow."
+    )
+    assert "17 of the arm's 60 trials were not graded and none of the control's" in proof
+    assert (shown.advice, shown.verdict) == ("keep", "regressed")
+
+
+@pytest.mark.parametrize(
+    ("lost", "advice"),
+    # v2 fails one of a hundred. Had it failed every lost trial too it would be 4 points behind, or 6.
+    [(3, "switch"), (5, "keep")],
+)
+async def test_a_margin_s_switch_waits_only_for_trials_that_could_take_it_past(lost: int, advice: str) -> None:
+    """What the lost trials of a question with a margin have to leave open is the margin. v2 trails a control that lost none,
+    so its lost trials could never give the lead away, and the advice waits for them only where they could make it more than
+    5 points behind."""
+    arms = {
+        "v1": _arm("v1", [1] * 100),
+        "v2": _arm("v2", [1] * (99 - lost) + [0] * (1 + lost), lost=range(100 - lost, 100)),
+    }
+    result = await _compared(arms, 100, k=1, question="Is v2 no worse than v1?", margin=0.05)
+    (row,) = _rows(result)
+    assert (row.advice, row.held_back) == (advice, None if advice == "switch" else "lost")
+
+
+async def test_a_drop_shown_stays_shown_where_lost_trials_leave_only_its_margin_open() -> None:
+    """v2 breaks 9 cases v1 gets right, and its 4 lost trials could only make that worse: too few to look uneven, enough to
+    take it past a margin of 4.2 points. It is called worse and fails its build, as it does with no margin, and the control
+    is kept. With none lost the same drop is inside the margin."""
+    drop = [0] * 9 + [1] * 291
+    read = []
+    for lost, margin in ((range(296, 300), None), (range(296, 300), 0.042), (range(0), 0.042)):
+        arms = {"v1": _arm("v1", [1] * 300), "v2": _arm("v2", drop, lost=lost)}
+        result = await _compared(arms, 300, k=1, question="Is v2 no worse than v1?", margin=margin)
+        (row,) = _rows(result)
+        read.append((row.verdict, row.advice, row.within_margin, result.gate().failed))
+    assert read == [
+        ("regressed", "keep", False, True),
+        ("regressed", "keep", False, True),
+        ("regressed", "switch", True, False),
+    ]
+
+
 async def test_a_lead_only_the_control_s_lost_trials_give_waits_for_them() -> None:
     """v2 passes the six cases v1 fails, and fails six more whose trial on v1 the setup lost: had v1 passed those, the two
     would be level. The row makes no call and advises no switch, says what it waits for and how to have it, and the page
@@ -303,16 +392,36 @@ async def test_a_drop_the_arm_s_lost_trials_could_close_waits_where_lower_is_bet
     )
 
 
-async def test_a_margin_stands_on_a_row_that_waits_and_its_advice_says_what_could_change() -> None:
-    """No worse than a margin is a claim of its own, which a campaign's lost trials do not hold back either. The advice it
-    gives names what they leave open, never how far ahead v2 is at worst."""
-    arms = {"v1": _arm("v1", [0] * 6 + [1] * 34, lost=range(34, 40)), "v2": _arm("v2", [1] * 34 + [0] * 6)}
+@pytest.mark.parametrize(
+    ("v2_lost", "advice", "line"),
+    [
+        # Six of forty against one is no clearer than chance, and had all six passed v1 would lead by a case: v2's lead is
+        # open, and its place within the margin is not. Its graded trials alone would put it a point ahead at worst.
+        (
+            [33],
+            "switch",
+            "switch to v2. The trials that were not graded could not take v2 past the 10 points you allow.",
+        ),
+        # Six against none is clearly more, and no figure read past them says how the two compare.
+        (
+            [],
+            "keep",
+            "keep v1. The trials that were not graded leave open whether v2 is within the 10 points you allow.",
+        ),
+    ],
+    ids=["six against one", "six against none"],
+)
+async def test_a_margin_stands_on_a_lead_that_waits_where_no_lost_trial_could_pass_it(
+    v2_lost: list[int], advice: str, line: str
+) -> None:
+    """No worse than a margin is a claim of its own. v2 is called better, and the control's lost trials could close that gap:
+    its lead waits for them either way, and the margin's advice only where they leave the margin open too."""
+    v2 = _arm("v2", [1] * 34 + [0] * 6, lost=v2_lost)
+    arms = {"v1": _arm("v1", [0] * 6 + [1] * 34, lost=range(34, 40)), "v2": v2}
     result = await _compared(arms, 40, k=1, question="Is v2 no worse than v1?", margin=0.10)
     (row,) = _rows(result)
-    assert (row.held_back, row.advice) == ("lost", "switch")
-    assert str(result).splitlines()[0] == (
-        "yes no: Advice: switch to v2. v2 is ahead, but the trials that were not graded leave that open."
-    )
+    assert (row.verdict, row.held_back, row.advice) == ("not_separated", "lost", advice)
+    assert str(result).splitlines()[0] == f"yes no: Advice: {line}"
 
 
 async def test_an_arm_read_as_a_score_is_waits_for_its_lost_trials_too() -> None:
@@ -510,7 +619,8 @@ async def test_a_switch_the_evidence_has_fallen_back_from_says_when_it_was_reach
     assert (row.verdict, row.advice, row.advised_at_cases) == ("not_separated", "switch", 3)
     assert row.evidence_better is not None and row.evidence_better < 1
     assert str(late).splitlines()[0] == (
-        "yes no: Advice: switch to v2. Its evidence reached the 3 a switch needs at 3 cases, and has fallen since."
+        "yes no: Advice: switch to v2, though the gap could still be luck. Its evidence reached the 3 a switch needs at 3 "
+        "cases, and has fallen since."
     )
 
 
@@ -625,18 +735,55 @@ def _luck_of(result: Result) -> list[tuple[FamilyComparison, ChangeLuck | None]]
     return [(row, comparison_change(bundle, row)) for row in _rows(result)]
 
 
-async def test_a_called_row_s_luck_is_the_evidence_it_was_called_on_and_its_range_the_interval(tmp_path: Path) -> None:
-    """v2 wins eight cases and then loses six. The call stands, and so does its luck: one in the 21 its evidence had reached,
-    beside the range that leaves zero out, on every surface. No second figure reads the fourteen cases as if nobody had
+@pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
+@pytest.mark.parametrize(("wins", "called"), [(10, True), (3, False)], ids=["called", "not called"])
+async def test_a_row_s_luck_is_that_of_the_strongest_evidence_it_has_reached(
+    tmp_path: Path, wins: int, called: bool, graded: Any
+) -> None:
+    """v2 wins its first cases and then loses some, so its evidence rises and fades. Its luck stays where the evidence was
+    strongest, called or not, while the evidence printed beside it is what it holds now; and its range is the interval that
+    leaves zero out exactly where it is called. No second figure reads the cases as if nobody had looked before."""
+    early, late = await _continued((wins, 0), (0, wins // 2), tmp_path, graded, question=None)
+    ((strongest, first),), ((row, luck),) = _luck_of_all(early), _luck_of_all(late)
+    assert _evidence_now(row) < _evidence_now(strongest)
+    assert first is not None and luck is not None
+    assert luck.luck == first.luck == pytest.approx(1 / _evidence_now(strongest))
+    assert (row.verdict == "improved") == called == (luck.luck <= SIGNIFICANCE_ALPHA)
+    assert luck.range == row.interval and luck.range_level == pytest.approx(0.95)
+
+
+@pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
+@pytest.mark.parametrize("wins", [5, 6], ids=["level", "ahead"])
+async def test_a_row_s_luck_is_read_on_the_side_its_change_points_to(tmp_path: Path, wins: int, graded: Any) -> None:
+    """v2 loses its first five cases and then wins as many or one more. The strongest evidence the row ever held was that v2
+    is worse, which is no reason to say that v2 is ahead by more than luck: its luck counts the evidence for the way it now
+    points, and a row that points no way has none."""
+    early, late = await _continued((0, 5), (wins, 0), tmp_path, graded, question=None)
+    ((worse, before),), ((row, luck),) = _luck_of_all(early), _luck_of_all(late)
+    assert before is not None and before.luck == pytest.approx(1 / _evidence_now(worse)) and before.luck < 0.15
+    assert row.delta == pytest.approx((wins - 5) / (wins + 5)) and row.held_back is None
+    assert luck is not None and luck.luck == 1.0
+    assert "likely better" not in campaign_report_markdown(late.page)
+
+
+async def test_a_called_row_s_page_says_its_luck_once(tmp_path: Path) -> None:
+    """The luck a call stands on is the one luck every surface gives: none reads the same cases once more, as if nobody had
     looked before."""
     _, late = await _continued((8, 0), (0, 6), tmp_path)
-    ((row, luck),) = _luck_of(late)
-    assert row.verdict == "improved" and row.decided_evidence is not None and luck is not None
-    assert luck.luck == pytest.approx(1 / row.decided_evidence) and luck.luck <= SIGNIFICANCE_ALPHA
-    assert luck.range == row.interval and luck.range_level == pytest.approx(0.95)
     for page in (campaign_report_markdown(late.page), report_markdown(late.report)):
-        assert "shown better" in page or "likely better" in page
+        assert "shown better" in page or "likely better" in page or "clearly better" in page
         assert "no clear difference" not in page and "79%" not in page and "Interval it is called on" not in page
+
+
+async def test_a_difference_on_every_case_reads_clearly_whatever_it_was_called_at() -> None:
+    """One of two candidates loses all thirty cases. It was called at a handful of them, and every case since made luck less
+    likely, so the page says clearly worse and never keeps to the weaker word its call began at."""
+    arms = {"v1": _arm("v1", [1] * 30), "v2": _arm("v2", [0] * 30), "v3": _arm("v3", [1] * 30)}
+    result = await _compared(arms, 30, k=1)
+    row, luck = _luck_of(result)[0]
+    assert row.decided_at_cases is not None and row.decided_at_cases < 30
+    assert luck is not None and luck.luck < 0.001
+    assert "clearly worse" in campaign_report_markdown(result.page)
 
 
 @pytest.mark.parametrize("graded", [_passed, grader(_scored, range=(0.0, 1.0))], ids=["yes/no", "a score"])
@@ -645,8 +792,8 @@ async def test_a_row_has_one_luck_and_it_is_five_in_a_hundred_or_less_exactly_wh
     arms: int, graded: Any
 ) -> None:
     """However the cases fall, a row's luck, its range and its call say one thing: called, its luck is 5% or less and its
-    range leaves zero out; not called, its luck is over 5% and its range holds zero. A row not called reads the evidence
-    printed beside it, over every arm it is read with."""
+    range leaves zero out; not called, its luck is over 5% and its range holds zero. It is never more than the evidence printed
+    beside it comes to, over every arm it is read with: that evidence may have been stronger, and never was weaker."""
     draws = SeededDraw(f"one luck, {arms}")
     called = 0
     for wins in (0.1, 0.3, 0.6, 1.0):
@@ -658,10 +805,16 @@ async def test_a_row_has_one_luck_and_it_is_five_in_a_hundred_or_less_exactly_wh
             decided = row.verdict in ("improved", "regressed")
             called += decided
             assert (luck.luck <= SIGNIFICANCE_ALPHA) == decided == (not row.interval[0] <= 0 <= row.interval[1])
-            assert row.evidence_better is not None and row.evidence_worse is not None
-            if not decided and row.basis == "direction":
-                assert luck.luck == pytest.approx(min(1.0, arms / max(row.evidence_better, row.evidence_worse)))
+            assert luck.luck <= min(1.0, arms / _evidence_now(row)) * (1 + 1e-9)
     assert called
+
+
+def _evidence_now(row: FamilyComparison) -> float:
+    """The evidence a row's bet holds, as its decision weighs the two sides it prints: the stronger of them where the bet is on
+    which way each case falls, whose sides each start at a half, and their even split on the mixture bet's."""
+    better, worse = row.evidence_better, row.evidence_worse
+    assert better is not None and worse is not None
+    return max(better, worse) if row.basis == "direction" else (better + worse) / 2
 
 
 def _luck_of_all(result: Result) -> list[tuple[FamilyComparison, ChangeLuck | None]]:
@@ -691,6 +844,33 @@ async def test_a_quick_page_says_its_luck_is_a_ceiling_over_every_read() -> None
     read."""
     result = await _compared({"v1": _arm("v1", [1] * 20), "v2": _arm("v2", [0] * 5 + [1] * 15)}, 20, k=1)
     assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}" in campaign_report_markdown(result.page)
+
+
+async def test_a_page_names_the_aspect_whose_luck_is_no_ceiling() -> None:
+    """A question about a score leans toward the side it asks about, and its figures are each read once. On a page that also
+    holds a pass rate's, the line that calls that one a ceiling says where it is none."""
+    store = InMemoryDocumentStore()
+    arms = {"v1": _arm("v1", [1] * 20), "v2": _arm("v2", [0] * 5 + [1] * 15)}
+    scored = grader(_scored, range=(0.0, 1.0))
+    asked = {
+        "billing": await _compared(arms, 20, [_passed, scored], k=1, store=store),
+        "tone": await _compared(arms, 20, [scored, _passed], k=1, store=store),
+    }
+    page = off_loop(_joined, asked)
+    ceiling = QUICK_LUCK.removesuffix(".")
+    assert f"{HOW_TO_READ_LUCK} {ceiling}, except on tone, where it counts one read." in campaign_report_markdown(page)
+
+
+async def test_an_arm_with_too_uneven_trials_prints_no_luck_figure() -> None:
+    """An arm averaging one trial a case beside a control averaging three is read by another bet, and values that uneven look
+    different by luck too often for any figure, so its row gives none. What the page calls a ceiling is every other row's."""
+    arms = {"v1": _arm("v1", [2, 1, 3] * 6), "v2": _arm("v2", [2, 1, 0] * 6), "v3": _arm("v3", [1, 1, 0] * 6, read=1)}
+    result = await _compared(arms, 18, k=3)
+    (_, held), (uneven, none) = _luck_of(result)
+    assert held is not None and held.at_most
+    assert uneven.basis == "bounded" and uneven.held_back is None and none is None
+    page = campaign_report_markdown(result.page)
+    assert f"{HOW_TO_READ_LUCK} {QUICK_LUCK}\n" in page and "luck not measured" in page
 
 
 @pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])

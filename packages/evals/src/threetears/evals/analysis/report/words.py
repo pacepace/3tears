@@ -328,17 +328,26 @@ _ADVICE_ACTIONS = worded(
 )
 
 
-def advice_words(advice: Literal["switch", "keep"], arm: str, control: str, *, on: str = "") -> str:
+#: What the same sentence says of a switch advised before the gap is called: the advice takes less evidence than a call.
+_COULD_BE_LUCK = ", though the gap could still be luck"
+
+
+def advice_words(
+    advice: Literal["switch", "keep"], arm: str, control: str, *, on: str = "", uncalled: bool = False
+) -> str:
     """The advice line's action, the one owner of it: ``Advice: switch to v2.`` or ``Advice: keep v1.``; on a page of
-    several aspects, ``Advice on billing: switch to v2.``
+    several aspects, ``Advice on billing: switch to v2.``; ahead of a call, ``Advice: switch to v2, though the gap could still
+    be luck.``
 
     :param advice: What the advice says.
     :param arm: The arm it advises switching to, as the page names it.
     :param control: The control it advises keeping, as the page names it.
     :param on: The aspect it is about, opening on its space (`` on billing``); empty on a page of one aspect.
+    :param uncalled: Whether it switches on a gap not called better, on a question with no margin.
     :return: The sentence, with its closing stop.
     """
-    return _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
+    said = _ADVICE_ACTIONS[advice].format(arm=arm, control=control, on=on)
+    return f"{said.removesuffix('.')}{_COULD_BE_LUCK}." if uncalled else said
 
 
 def allowed_words(size: str, *, points: str | None = None, scale: tuple[str, str] | None = None) -> str:
@@ -412,13 +421,20 @@ def advice_held_words(side: _StandingSide, arm: str, *, grade: str, figure: str,
     return f"{arm} is ahead, but {which} needs evidence of {bar} and this is {grade} ({figure})."
 
 
-def advice_lost_words(arm: str) -> str:
-    """The advice line's one caveat where the arm leads and the trials the test setup lost leave its lead open
-    (:func:`~threetears.evals.analysis.shown.lost_trials`): whichever way it advises, that is what could change it.
+def advice_lost_words(arm: str, *, allowed: str | None = None, switching: bool = False) -> str:
+    """The advice line's one caveat on a row held for the trials the test setup lost
+    (:func:`~threetears.evals.analysis.shown.lost_trials`): that they leave the arm's lead open, or, on a question with a
+    margin, whether it is within it, which is what a switch there rests on.
 
     :param arm: The arm, as the page names it.
+    :param allowed: What the question's margin allows (:func:`allowed_words`); None where it has none, and the arm leads.
+    :param switching: Whether the advice is to switch, on a margin no lost trial could take the arm past.
     :return: The sentence, with its closing stop.
     """
+    if switching and allowed is not None:
+        return f"The trials that were not graded could not take {arm} past {allowed}."
+    if allowed is not None:
+        return f"The trials that were not graded leave open whether {arm} is within {allowed}."
     return f"{arm} is ahead, but the trials that were not graded leave that open."
 
 
