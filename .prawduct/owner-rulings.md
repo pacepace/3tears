@@ -6,6 +6,16 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-25 (one word for a gap that is called: "shown"; a range's head gives no percentage).** Shown a page whose Billing
+row read "Likely worse" at 2% luck, which counts as shown worse, and asked two questions, the owner: "1. Yes 2. Yes". So,
+in the session's wording: (1) every gap the campaign calls, at 5% luck or less, reads "shown better" or "shown worse", in
+place of "clearly" and "likely"; from 5% to 10% it reads "likely better, not shown"; over 10% it could be chance; the luck
+figure stays beside the word. This replaces the bands approved on 2026-12-22 (under 1% clear, 1 to 10% likely). (2) The
+head over a range reads "Likely range (adjusted for N comparisons)", and each range's exact level is in Methods. This
+replaces the 2026-11-09 ruling that heads state the joint 95%, which is true of the calls together and of no one range.
+Built under `build-plan-evals-more-than-luck.md`. Not covered: a push, a merge into `evals/main`, `develop` or `main`, or
+a tag.
+
 
 **2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
 worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
