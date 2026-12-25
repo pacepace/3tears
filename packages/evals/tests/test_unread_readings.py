@@ -213,7 +213,9 @@ async def test_two_like_versions_are_told_apart_by_no_judge_that_cannot_tell(see
     (row,) = result.contrasts()
     assert (row["outcome"], row["advice"]) == ("not_separated", "keep") and result.gate().outcome == "undecided"
     assert "Advice: keep today" in result.render()
-    assert "20 of the arm's 80 trials were not read on it, enough to change this" in row["verdict"]
+    # A yes/no reading's line opens the page, which says what is there: its trials went unread.
+    unread = "were not read" if scored else "went unread"
+    assert f"20 of the arm's 80 trials {unread} on it, enough to change this" in row["verdict"]
     assert row["cases"] == (
         "60 paired; 20 of the control's left out, not read on the other side; 20 of the arm's 80 trials not read"
     )

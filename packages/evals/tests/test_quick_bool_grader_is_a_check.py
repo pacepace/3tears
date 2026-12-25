@@ -254,7 +254,7 @@ async def test_a_comparison_gates_on_a_bool_grader_with_no_annotation() -> None:
 
     assert result.exit_code() == 4
     assert (why := result.why_failed()) is not None and why.startswith(
-        "Right score: wrong worse than good, decided at 7 cases when the evidence reached 42."
+        "Right score: wrong worse than good, decided at 6 cases when the evidence reached 21."
     )
 
 

@@ -587,6 +587,10 @@ It is the coordinating session's decision, not an owner ruling. Every figure bel
 **Tests changed, each citing the ruling:** `test_small_n_read.py`, `test_advice.py`, `test_rereadable_bet.py`, `test_quick_margins.py`, `test_onramp_reading.py`, `test_invoices_rung.py`, `test_presentation_one_reading.py`,
 `test_typed_verdicts.py`, `test_what_each_test_decides.py`, `test_stats_guards.py`, `null_newcomers.py`, `advice_nulls.py`, `reading_state_vocabularies.py`, and `test_case_count_table.py` with its guide's table, `building-an-inventory.md`.
 The table is drawn on the bet a yes/no question is read by. For two versions that fail on unrelated cases, run once, it asks for more cases than before (a true 90% against 80%: 375 to prove for 320), which is B's lead above.
+The first commit missed the files that quote a quick line. They moved after it, for the same ruling: `test_campaign_warnings.py`, `test_one_form_per_measure.py`, `test_quick_bool_grader_is_a_check.py`, `test_quick_comparison.py`,
+`test_quick_eval_files.py`, `test_quick_factorial.py` and `test_quick_guardrails.py` (when a row is decided, at what evidence, and its interval), and the lines `ladder.md`, `reading-reports.md` and `README.md` quote from the examples.
+`test_report_svg.py` keeps its assertion and gains one case both versions get right, since a row whose cases all moved alike has no interval to draw.
+A first screen says what is there, never what is not, so an unread trial that holds a quick row back is said as "went unread on it", in words of its own (`style.quick_waits_on_said`). `test_unread_readings.py` pins those words where the reading is a yes/no one.
 `test_direction_bet.py` and `test_quick_yes_no_reads.py` are new.
 `test_quick_results.py::test_a_question_with_no_margin_reads_the_pass_rate_against_zero_and_files_no_margin[undecided]` fails until Chunk 04 is merged: the scorecard says "unclear" for "No call" on a row that has no interval.
 

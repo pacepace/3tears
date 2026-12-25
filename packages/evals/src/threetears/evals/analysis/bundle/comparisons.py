@@ -66,6 +66,7 @@ from threetears.evals.analysis.style import (
     AFTER_THE_RESULTS,
     LATE_COMPARISON,
     UNDO_LOWERING_IGNORED_SENTENCE,
+    quick_waits_on_said,
     unfinished_said,
     unknown_passes_said,
     unread_trials_said,
@@ -987,6 +988,13 @@ def _held_open(one: _Tested, level: float) -> str | None:
     if one.direction is not None and one.bet_samples is not None:
         if direction_bet(*one.bet_samples).decided_at(1.0 / (1.0 - level)) is None:
             return None
+        return quick_waits_on_said(
+            "the control",
+            "the arm",
+            unread=(unknown.control, unknown.contrast),
+            ran=(unknown.control_ran, unknown.contrast_ran),
+            whole_pass=one.comparison.reading == "trial",
+        )
     else:
         graded = one._replace(both_ways=None)
         alone = _running(graded, level) if one.bet_samples is not None else _drawn(graded, level).shown

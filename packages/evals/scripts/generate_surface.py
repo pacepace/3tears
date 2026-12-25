@@ -572,8 +572,7 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     yield "GETTING THE EXAMPLES: they are not in the installed package; fetch them from the repository"
     yield from (f"  {line}" for line in fetch_commands())
     yield from _wrapped(
-        "Then run one from that fetched directory: python -m threetears.evals 1-triage/triage.py. Each rung reads "
-        "its cases and replays its recordings from beside itself, so keep its directory together."
+        "Run one there: python -m threetears.evals 1-triage/triage.py. Keep each rung's directory whole."
     )
     yield ""
     yield "DOING IT WELL"

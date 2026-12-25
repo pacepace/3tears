@@ -612,6 +612,25 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
+def quick_waits_on_said(
+    control: str, arm: str, *, unread: tuple[int, int], ran: tuple[int, int], whole_pass: bool = False
+) -> str:
+    """What the proof of a quick yes/no comparison waits on, where trials that hold no answer are all that keep it from
+    being decided. It stands in a page's first line, which says what is there and never what is not, so its words differ
+    from :func:`unknown_passes_said`'s.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unread: The control's trials nobody read the reading on, and the arm's; at least one.
+    :param ran: The trials each ran.
+    :param whole_pass: Whether the reading is the pass rate, whose trials are read on some checks and not on others.
+    :return: The sentence, with no closing stop.
+    """
+    sides = [(arm, unread[1], ran[1]), (control, unread[0], ran[0])]
+    counted = " and ".join(f"{count} of {name}'s {of} trials" for name, count, of in sides if count)
+    return f"{counted} went unread on {'some check' if whole_pass else 'it'}, enough to change this"
+
+
 def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
     """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
 
@@ -1082,6 +1101,7 @@ __all__ = [
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
     "unread_trials_said",
+    "quick_waits_on_said",
     "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",

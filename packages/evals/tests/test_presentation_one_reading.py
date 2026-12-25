@@ -134,7 +134,7 @@ def rungs(tmp_path_factory: pytest.TempPathFactory) -> Iterator[dict[str, _Surfa
 #: Rung 3's result as every surface says it: the decision, what the interval allows, what the whole-invoice check was
 #: met on for each arm.
 _RUNG_3_LEAD = (
-    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials was not read on it, enough to change "
+    "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change "
     "this). Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 2 points worse or "
     "41 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score "
     "was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2."
@@ -195,7 +195,7 @@ def test_rung_3_s_lead_sets_its_decision_in_bold_its_figures_regular_and_links_o
         bold = [re.sub(r"<[^>]+>", "", said) for said in re.findall(r"<strong>(.*?)</strong>", line, re.S)]
         # The decision and what holds it back: one reply that was no JSON was read on neither side.
         assert bold == [
-            "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm&#x27;s 90 trials was not read on it, "
+            "Whole invoice score: v2 ahead of v1, proof pending (1 of the arm&#x27;s 90 trials went unread on it, "
             "enough to change this)"
         ], (name, line)
         regular = re.sub(r"<strong>.*?</strong>", "", line, flags=re.S)
@@ -380,7 +380,7 @@ def test_the_undecided_phrase_is_one_glossary_entry_and_the_verdict_column_links
     # keeps it so; every other reading is secondary and undecided.
     assert cells and all(cell.startswith("v2 ") for cell in cells.values()), cells
     assert cells.pop("Whole invoice score") == (
-        "v2 ahead of v1, proof pending (1 of the arm's 90 trials was not read on it, enough to change this)"
+        "v2 ahead of v1, proof pending (1 of the arm's 90 trials went unread on it, enough to change this)"
     ), cells
     assert cells and all("undecided" in cell and "proof pending" not in cell for cell in cells.values()), cells
     # The page says its changes by their luck, so that is the word it defines.
