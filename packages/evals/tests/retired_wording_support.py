@@ -55,4 +55,6 @@ RETIRED_RULES: Final[tuple[str, ...]] = (
     r"\bheading states the level (?:its intervals are|each interval is) read at\b",
     # What decides where no question is asked: each aspect's pass rate, and not nothing.
     r"\b(?:every (?:reading|finding)|everything here) is (?:a lead|\[?exploratory)\b",
+    # What page one says with no control: a pair of versions can be shown better, and no line beside it takes that back.
+    r"\brerun has to confirm\b",
 )

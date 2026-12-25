@@ -49,6 +49,7 @@ __all__ = [
     "LUCK_ALONE",
     "LUCK_AMONG",
     "NOT_SHOWN",
+    "TOO_FEW_END",
     "NO_WORSE",
     "SHOWN_WORSE_WITHIN",
     "MARGIN_AND_LUCK",
@@ -86,6 +87,7 @@ __all__ = [
     "luck_share",
     "luck_verdict",
     "luck_way",
+    "says_luck",
     "shown_means",
     "too_few_cases",
 ]
@@ -153,6 +155,9 @@ LUCK_TAGS: Final[dict[LuckBand, str]] = {
     "likely": f"likely, {NOT_SHOWN}",
     "chance": "could be chance",
 }
+
+#: What a sentence says before the figure, which completes it.
+_LUCK_DOES: Final = "luck alone would do this"
 
 #: The head of the column that prints the figure.
 LUCK_HEADER: Final = "Luck alone would do this"
@@ -357,7 +362,9 @@ def rate_unknown(why: str) -> str:
     return f"How often luck alone would show a gap here is not known: {_RATE_UNKNOWN[why]}."
 
 
-def shown_means(at_most: float | None, *, fewest: int, unknown: str | None = None, apart: bool = False) -> str:
+def shown_means(
+    at_most: float | None, *, fewest: int, unknown: str | None = None, apart: bool = False, rate: bool = True
+) -> str:
     """What "shown" promises, once on a page, and what it does not: :func:`how_to_read_luck` says when a gap is.
 
     :param at_most: How often the campaign could call anything by luck
@@ -366,18 +373,23 @@ def shown_means(at_most: float | None, *, fewest: int, unknown: str | None = Non
     :param unknown: Why it is not known, as the promise names it.
     :param apart: Whether some version ran at another time than the one it is read against, with no check that the setup
         held still between them.
+    :param rate: Whether to say how often: not on an aspect's own page where the campaign has others, which that page
+        cannot answer for.
     :return: The sentences.
     """
     alike = "If the versions behaved alike, at most"
-    if at_most is None:
+    if not rate:
+        said = ""
+    elif at_most is None:
         said = rate_unknown(unknown or "uncounted")
     elif at_most <= SIGNIFICANCE_ALPHA:
         said = f"{alike} 1 campaign in {FixedForms().one_in(SIGNIFICANCE_ALPHA).text} would show any gap."
     else:
         said = f"{alike} {FixedForms().confidence_share(at_most).text} of campaigns would show any gap. {COUNTED_SINCE}"
     rarest = FixedForms().one_in(1.0 - SIGNIFICANCE_ALPHA ** (1.0 / fewest)).text
+    said = f"{said} " if said else ""
     said += (
-        f" With {fewest} case{'' if fewest == 1 else 's'}, a kind of case rarer than about 1 in {rarest} may be missing, and "
+        f"With {fewest} case{'' if fewest == 1 else 's'}, a kind of case rarer than about 1 in {rarest} may be missing, and "
         "this cannot speak for it."
     )
     return f"{said} It assumes nothing else changed between the runs." if apart else said
@@ -710,7 +722,7 @@ def luck_clause(
         costs 2.6× as much as v1 (shown: luck alone would do this under 0.1% of the time)``, ``only 5 cases, too few to
         tell v2 from v1 (…)``; with no closing stop.
     """
-    does = f"luck alone would do this {luck_said(luck, over=over)}" if figure else ""
+    does = f"{_LUCK_DOES} {luck_said(luck, over=over)}" if figure else ""
     band, way = luck_band(luck, called=called), _way(better, up)
     told = _no_way(cases, needs, apart, pending=pending) if band == "chance" else None
     if told is None and spend:
@@ -727,7 +739,18 @@ def luck_clause(
     return f"{said} ({does})" if does else said
 
 
-def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str = "") -> str:
+def says_luck(line: str) -> bool:
+    """Whether a page's first line gives a luck figure, or a change as likely or as possible chance, so that its reader needs
+    what luck is and where each of those words begins.
+
+    :param line: The line, as the page prints it.
+    :return: Whether it does.
+    """
+    likely = [luck_way("likely", way).partition(",")[0] for way in ("better", "worse", "higher", "lower")]
+    return any(said in line for said in (_LUCK_DOES, LUCK_TAGS["chance"], LUCK_TAGS["likely"], *likely))
+
+
+def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str = "", ahead: bool = False) -> str:
     """What a gap comes to in a page's first lines where the margin's own test shows it inside the margin: with the margin's
     size, which a cell leaves to the column beside it (:func:`inside_verdict`).
 
@@ -735,12 +758,15 @@ def accepted_words(margin: str, *, worse: bool, points: bool = True, than: str =
     :param worse: Whether the gap is shown worse all the same.
     :param points: Whether the margin is in points.
     :param than: What the arm is worse than, opening on its space (`` than v1``); empty where the sentence has said it.
+    :param ahead: Whether the sentence has said that the arm is ahead, which "no more than 5 points worse" would take back.
     :return: ``shown worse than v1, within the 25-point margin you accept``, ``no more than 5 points worse, the most you
-        accept``.
+        accept``, ``and shown not to be worse by more than the 5 points you accept``.
     """
     if worse:
         return f"shown worse{than}, within the {margin}{'-point' if points else ''} margin you accept"
     unit = "" if not points else " point" if margin == "1" else " points"
+    if ahead:
+        return f"and shown not to be worse{than} by more than the {margin}{unit} you accept"
     return f"no more than {margin}{unit} worse{than}, the most you accept"
 
 
@@ -816,7 +842,7 @@ def lead_clause(
     if multiple is None and up is None:
         return f"{arm} {_THE_SAME} as {control}"
     said = _moved(arm, control, up=bool(up), multiple=multiple)
-    return f"{said}, {LEAD} (luck alone would do this {luck_said(luck)})" if figure else f"{said}, {LEAD}"
+    return f"{said}, {LEAD} ({_LUCK_DOES} {luck_said(luck)})" if figure else f"{said}, {LEAD}"
 
 
 def _moved(arm: str, control: str, *, up: bool, multiple: float | None) -> str:

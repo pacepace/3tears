@@ -19,7 +19,7 @@ from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 if TYPE_CHECKING:
     from threetears.evals.analysis.significance import SeparationTest
 
-__all__ = ["promise", "promise_unshown"]
+__all__ = ["is_whole_campaign", "promise", "promise_unshown"]
 
 
 class _Promise(NamedTuple):
@@ -63,6 +63,21 @@ def promise_unshown(aspect: AnalysisContextBundle) -> UnkeptPlan | None:
     unshown = plan_unshown(aspect.reading_scope.looks, _deciding_tests(aspect), untimed=untimed)
     # prose-canary: allow — UnkeptPlan.why is a Literal code decides (past among them), never prose
     return None if unshown is None or unshown.why == "past" else unshown
+
+
+def is_whole_campaign(aspect: AnalysisContextBundle) -> bool:
+    """Whether every comparison an aspect's campaign is decided on is this aspect's own, so that its evidence alone says what
+    the campaign's calls promise. Beside other aspects it cannot: one of them may have been chosen after its results.
+
+    :param aspect: The aspect's evidence, read without the campaign's others.
+    :return: Whether they are, on what the aspect records: its comparisons, and the versions the campaign counts here.
+    """
+    family = decided_family(aspect)
+    if family is None:
+        return True
+    readings = {(one.reading, one.name) for one in family.comparisons}
+    counted = 0 if aspect.versions_counted is None else aspect.versions_counted.counted or 0
+    return family.family_size <= max(len(family.comparisons), counted * len(readings))
 
 
 def promise(aspects: Sequence[AnalysisContextBundle], *, pairs: bool = False) -> _Promise:

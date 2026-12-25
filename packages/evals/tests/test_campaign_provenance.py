@@ -80,12 +80,18 @@ def _criteria(page: CampaignReport) -> list[tuple[str, str, str]]:
     return [(row["criterion"].text, row["set_on"].text, row["aspects"].text) for row in table.rows]
 
 
-def _one(aspect: str, what: str = "The aspect, control and margin") -> str:
-    """The one line a page says where criteria on ``aspect`` alone were set late, the aspect named and what was set
-    late named first (the line names what was set late)."""
+def _one(aspect: str, what: str) -> str:
+    """The one line a page says where criteria on ``aspect`` were set late and the aspect itself was not, what was set
+    late named first."""
     if " and " not in what and "," not in what:
         return f"{what} on {aspect} was set after the results there existed, so it was not fixed in advance."
     return f"{what} on {aspect} were set after the results there existed, so they were not fixed in advance."
+
+
+#: The line where the aspect itself was put to the question late: what a reader is told was chosen is the aspect, by name.
+_LATE_AND_MARGIN = (
+    "The aspect late and its margin were chosen after its results existed, so they were not fixed in advance."
+)
 
 
 async def test_a_margin_late_on_some_aspects_is_one_caveat_line_and_one_row_naming_them() -> None:
@@ -105,7 +111,7 @@ async def test_an_aspect_set_after_its_readings_reads_as_asked_and_its_timing_is
     first = first_screen_markdown(page)
     said = _timing(page)
     # The campaign has one control, named in time on billing, so what came late on this aspect is it and its margin.
-    late_on = _one("late", "The aspect and margin")
+    late_on = _LATE_AND_MARGIN
     assert said == [late_on]
     # Criteria set at one time on one aspect share a row.
     assert _criteria(page) == [
@@ -127,8 +133,8 @@ async def test_a_criterion_with_no_recorded_time_says_so_and_never_guesses() -> 
         "billing", "tone", bundle=_set_late(("aspect", None, None), ("control", None, None), ("margin", None, None))
     )
     assert _timing(page) == [
-        "The aspect, control and margin on billing were set after its results existed or have no recorded time, so "
-        "they are not shown fixed in advance."
+        "The aspect billing, its control and its margin were chosen after its results existed or have no recorded "
+        "time, so they are not shown fixed in advance."
     ]
     assert [violation for line in _timing(page) for violation in lint_prose(line)] == []
     assert _criteria(page) == [("Aspect; control; margin", "not recorded", "billing")]
@@ -148,12 +154,56 @@ async def test_a_criterion_late_on_every_aspect_is_one_row_never_one_per_aspect(
     page = await page_of(
         "billing", "tone", bundle=_set_late(("aspect", None, _SET), ("margin", None, _SET), on=("billing", "tone"))
     )
-    assert _timing(page) == [_one("every aspect", "The aspect and margin")]
+    assert _timing(page) == [
+        "Each aspect and its margin were chosen after its results existed, so they were not fixed in advance."
+    ]
     assert _criteria(page) == [("Aspect; margin", "1 Jan 2099", "every aspect")]
     # The control, which the whole campaign shares, named late: one line, one row for every aspect.
     control = await page_of("billing", "tone", bundle=_set_late(("control", None, _SET), on=("billing", "tone")))
     assert _timing(control) == [_one("every aspect", "The control")]
     assert _criteria(control) == [("Control", "1 Jan 2099", "every aspect")]
+
+
+@pytest.mark.parametrize(
+    ("aspects", "on", "said"),
+    [
+        (
+            ("billing", "tone"),
+            ("billing",),
+            "The aspect billing was chosen after its results existed, so it was not fixed in advance.",
+        ),
+        (
+            ("billing", "tone"),
+            ("billing", "tone"),
+            "Each aspect was chosen after its results existed, so it was not fixed in advance.",
+        ),
+        (
+            ("billing", "tone", "steady"),
+            ("billing", "tone"),
+            "2 of 3 aspects (billing and tone) were chosen after their results existed, so they were not fixed in advance.",
+        ),
+    ],
+)
+async def test_an_aspect_chosen_late_is_named_as_what_was_chosen(
+    aspects: tuple[str, ...], on: tuple[str, ...], said: str
+) -> None:
+    """What is recorded late of an aspect is that it was put to the question, so the line says it was chosen, by name, and
+    never of something set "on every aspect"."""
+    page = await page_of(*aspects, bundle=_set_late(("aspect", None, _SET), on=on))
+
+    assert _timing(page) == [said]
+    assert lint_prose(said) == []
+
+
+async def test_an_aspect_chosen_in_time_is_never_said_to_be_chosen_late_beside_one_that_was() -> None:
+    """Billing itself was chosen late, and on tone its margin alone: one line holds both, and names neither as the other."""
+    late = {"billing": _set_late(("aspect", None, _SET)), "tone": _set_late(("margin", None, _SET), on=("tone",))}
+    page = await page_of("billing", "tone", bundle=lambda bundle: late[bundle.aspect](bundle))
+
+    assert _timing(page) == [
+        "Criteria on every aspect were set after the results there existed, so they were not fixed in advance."
+    ]
+    assert _criteria(page) == [("Aspect", "1 Jan 2099", "billing"), ("Margin", "1 Jan 2099", "tone")]
 
 
 @pytest.mark.parametrize("on", [("billing",), ("billing", "tone")])
@@ -181,11 +231,14 @@ async def test_the_one_aspect_page_says_one_timing_line_and_the_campaign_s_fold_
         for block in own.blocks
         if isinstance(block, DisclosureBlock) and block.section == "header" and block.source == "timing"
     ]
-    assert own_timing == [_one("late")]
+    assert own_timing == [
+        "The aspect late, its control and its margin were chosen after its results existed, so they were not fixed in "
+        "advance."
+    ]
     fold = next(fold for fold in page.aspects if fold.aspect == "late")
     assert not [block for block in fold.head if isinstance(block, DisclosureBlock) and block.source == "timing"]
     fold_markdown = campaign_report_markdown(page).split("## late", 1)[1]
-    assert "were set after" not in fold_markdown and "**Criteria set late**" not in fold_markdown
+    assert "not fixed in advance" not in fold_markdown and "**Criteria set late**" not in fold_markdown
     # The aspect's own page dates each criterion once, in its methods: the detail its one line points at.
     (table,) = [block for block in own.blocks if isinstance(block, TableBlock) and block.name == "criteria_set"]
     assert table.section == "methods"
@@ -257,9 +310,12 @@ def _shape_page(name: str, change: Callable[[AnalysisContextBundle], AnalysisCon
 def test_on_any_shape_late_criteria_on_k_aspects_are_one_line_and_k_listed(name: str) -> None:
     first = SHAPES[name]().campaign.aspects[0].label
     page = _shape_page(name, _set_late(("margin", None, _SET), ("aspect", None, _SET), on=(first,)))
-    assert _timing(page) == [_one(first, "The aspect and margin")]
+    said = (
+        f"The aspect {first} and its margin were chosen after its results existed, so they were not fixed in advance."
+    )
+    assert _timing(page) == [said]
     assert {aspects for *_, aspects in _criteria(page)} == {first}
-    assert campaign_report_markdown(page).count(_one(first, "The aspect and margin")) == 1
+    assert campaign_report_markdown(page).count(said) == 1
 
 
 #: An aspect's own sentence for latency read under concurrency on part of its results, as the bundle writes it.

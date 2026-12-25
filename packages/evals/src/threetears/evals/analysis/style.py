@@ -898,13 +898,13 @@ GLOSSARY: dict[str, str] = {
     ),
     "interval": "The range the evidence leaves the true value in; a wide one means the run measured it loosely.",
     EVIDENCE_TERM: (
-        "How strongly the cases favour one arm: weak below 3, moderate from 3, strong from 10, times the comparisons "
-        "tested together, doubled for a score with no question."
+        "How strongly cases favour one arm: weak below 3, strong from 10, moderate between, times the comparisons "
+        "tested together, doubled on a score with no question set beforehand."
     ),
     # The promise the advice keeps (stats.advice_path), said with what it is.
     "advice": (
-        "What to do beside the proof: switch while the candidate leads and its evidence reaches 3 per version read, 10 for a "
-        "switch hard to undo; else keep."
+        "Switch while the candidate leads and the evidence for it is at least moderate, or strong for a switch that is hard "
+        "to undo; else keep."
     ),
     "advice promise": (
         "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "

@@ -793,11 +793,11 @@ def _second(case: Mapping[str, Any], answer: Any) -> bool:
 
 @pytest.mark.parametrize("graders", [(_passed,), (_passed, _second)], ids=["one check", "two checks"])
 async def test_a_switch_waits_for_the_lost_trials_its_evidence_leaves_out(graders: Sequence[Any]) -> None:
-    """v2 passes four cases v1 fails, and fails the four whose trial on v1 was lost: had v1 passed those the two would be
-    level. Nothing is called on one check, and on two each needs twice the evidence, so on both only the advice could act
-    on it. It waits either way."""
-    arms = {"v1": _arm("v1", [0] * 4 + [1] * 20, lost=range(20, 24)), "v2": _arm("v2", [1] * 20 + [0] * 4)}
-    result = await _compared(arms, 24, graders, k=1, question=None)
+    """v2 passes five cases v1 fails, and fails the five whose trial on v1 was lost: had v1 passed those the two would be
+    level. Nothing is called on one check, and on two each needs twice the evidence, a switch too, so on both only the
+    advice could act on it. It waits either way."""
+    arms = {"v1": _arm("v1", [0] * 5 + [1] * 20, lost=range(20, 25)), "v2": _arm("v2", [1] * 20 + [0] * 5)}
+    result = await _compared(arms, 25, graders, k=1, question=None)
     (family,) = result.report.bundle.multiple_comparisons.families
     advised = [row for row in family.comparisons if row.advice is not None]
     assert [(row.name, row.advice, row.held_back) for row in advised] == [("_passed", "keep", "lost")]
@@ -948,6 +948,8 @@ async def test_a_pass_rate_the_question_is_not_asked_of_is_a_lead(parted: str, m
     assert (
         f"v2 reads lower than v1, a lead (luck alone would do this under 0.1% of the time){against}{decides}." in page
     )
+    # The statistics' own row is the same lead, in the same words.
+    assert f"| No call: a lead{decides} |" in page and "leaves open" not in page
     # What the question is asked of keeps its word, where it is called.
     shown = [line for line in page.splitlines() if line.startswith("| ") and "shown worse" in line]
     assert all(line.startswith("| Passed score |") for line in shown)
@@ -1246,6 +1248,16 @@ async def test_the_evidence_s_word_counts_what_the_luck_beside_it_counts(
     assert luck is not None and f"{luck.verdict()}, luck {luck.figure}" == f"{cell} of the time"
     # Strong is where the gap is at least likely, and moderate where luck gives it a third of the time or less.
     assert grade.split(" ")[0] == ("strong" if luck.luck <= 0.1 else "moderate" if luck.luck <= 1 / 3 else "weak")
+
+
+async def test_with_no_question_a_quick_page_says_once_that_every_reading_decides_it() -> None:
+    """A quick comparison is not decided by its pass rate alone, as a campaign that asks nothing is, so it never says so."""
+    arms = {"v1": _arm("v1", [1] * 8 + [0] * 12), "v2": _arm("v2", [1] * 13 + [0] * 7)}
+    result = await _compared(arms, 20, (_passed, _held_too), k=1, question=None)
+
+    page = campaign_report_markdown(result.page)
+    assert page.count("This comparison asks no question, so every reading decides it, all corrected together.") == 1
+    assert "This campaign asks no question" not in page and "every comparison it holds" not in page
 
 
 @pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])

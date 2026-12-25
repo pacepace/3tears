@@ -181,7 +181,7 @@ from threetears.evals.analysis.bundle.mechanisms import (
     ServedModels,
 )
 from threetears.evals.analysis.bundle.counted import VersionRun, ordered
-from threetears.evals.analysis.bundle.deciding import DecidedOn, unasked_disclosure
+from threetears.evals.analysis.bundle.deciding import UNASKED_QUICK_SENTENCE, DecidedOn, unasked_disclosure
 from threetears.evals.analysis.bundle.trials import RedrawnCells, listed_readings, read_trial
 from threetears.evals.analysis.bundle.cell_reads import (
     boundary_dimensions,
@@ -201,19 +201,18 @@ if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime i
 
 
 #: Why a bundle carries no family of comparisons, one sentence per cause.
-#: Opens the exploratory family's disclosure, where the campaign asks the aspect no question.
-_NO_QUESTION_FAMILY = (
-    "This campaign asks no question of this aspect, so every comparison it holds — each contrast against the "
-    "control, on every reading on a merit axis — is corrected as one family."
-)
 #: Opens an aspect's leads: every reading beside the ones it is decided on (:func:`_lead_family`).
 _LEADS = (
     "These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own "
     "luck; none is corrected with another or called better or worse, so a difference among them is one for a later "
     "question to ask."
 )
-_NO_CONTROL = "No version is named the control, so nothing is compared with one here."
-_NO_CONTROL_READ = "The version named the control has no results here, so nothing is compared with it."
+#: Why there is no control to compare with, and what then goes undone (:func:`_no_control`): none is named, or the one named
+#: has nothing to read here.
+_NO_CONTROL = "No version is named the control, so {undone}."
+_NO_CONTROL_READ = "The version named the control has no results here, so {undone}."
+#: What goes unchecked of a guardrail then.
+_NO_GUARDRAIL = "no guardrail was checked, which is not the same as held"
 #: Where a campaign that names no control compares its versions.
 _READ_IN_PAIRS = "The versions are compared with each other in the scorecard, under By aspect, pair by pair."
 
@@ -227,8 +226,18 @@ def _no_control(realized: RealizedDesign, *, paired: bool) -> str:
     :return: The sentences, which say where several versions are compared all the same.
     """
     if realized.control_excluded is not None:
-        return _NO_CONTROL_READ
-    return f"{_NO_CONTROL} {_READ_IN_PAIRS}" if paired else _NO_CONTROL
+        return _NO_CONTROL_READ.format(undone="nothing is compared with it")
+    said = _NO_CONTROL.format(undone="nothing is compared with one here")
+    return f"{said} {_READ_IN_PAIRS}" if paired else said
+
+
+def _no_guardrail(realized: RealizedDesign) -> str:
+    """Why no guardrail was checked on an aspect that has one and found no control.
+
+    :param realized: The derived design, which found none.
+    :return: The sentence.
+    """
+    return (_NO_CONTROL if realized.control_excluded is None else _NO_CONTROL_READ).format(undone=_NO_GUARDRAIL)
 
 
 #: Each reading's figure per case: its value, or how many observations that value is the mean of.
@@ -1583,7 +1592,9 @@ def _family_disclosure(
     looks, ``alpha`` is the level each look reads at, and what the intervals hold together is stated over the plan.
     It says how many of the comparison's cells recorded no answer and ran or run again (:func:`redrawn_sentence`),
     where any did; how many the bet on which way each case falls reads (``by_direction``), and the evidence that calls
-    one; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`."""
+    one; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`. Over every reading
+    (``campaign_wide``) it opens on what a quick comparison that asks no question is decided on, the one family of them a page
+    prints as it is composed here: a campaign's says its own once its rows are called (:func:`called_together`)."""
     asked = "the campaign holds" if campaign_wide else "this question asks about"
     plural = family_size != 1
     if family_size == 0:
@@ -1631,7 +1642,7 @@ def _family_disclosure(
         sentence += f" {redrawn_sentence(*redrawn)}"
     if rereadable:
         sentence += f" {REREAD_SENTENCE}"
-    return f"{_NO_QUESTION_FAMILY} {sentence}" if campaign_wide else sentence
+    return f"{UNASKED_QUICK_SENTENCE} {sentence}" if campaign_wide else sentence
 
 
 def _interval_withholds(interval: tuple[float, float] | None, *, rate: bool) -> str:
@@ -2222,10 +2233,30 @@ def _reached(one: _Tested) -> float:
     return max(1.0, min((most for most in held if most is not None), default=1.0))
 
 
+def tested_together(family: ComparisonFamily, comparison: FamilyComparison) -> int:
+    """How many times over a quick comparison's evidence has to reach a step before it counts as that step: the one count its
+    word (:func:`~threetears.evals.analysis.style.evidence_grade`), its advice and a gate on strong evidence are read at, so
+    evidence that is enough to switch is never called weak.
+
+    Once for each comparison the family decides together: the arms where a question is asked, and with none every reading of
+    every arm. A score's bet that leaned toward no side before its results, since nothing was asked of it by then, stakes half
+    on each and is called on the two together (``FamilyComparison.bet_luck``), so one side's evidence counts at half: twice
+    over. A yes/no reading's bet decides either side on its own.
+
+    :param family: The comparison's family.
+    :param comparison: The comparison.
+    :return: The count, at least 1.
+    """
+    size = max(1, family.family_size)
+    either_side = comparison.basis != "direction" and (family.lean is None or comparison.bet_luck is not None)
+    return 2 * size if either_side else size
+
+
 def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
     """``family`` with its advice read beside its verdicts: on each contrast of the advised reading the bet read
     (:func:`_advice_of`), at the family's ``advice_bar``, the bar the switch's ease of undoing names
-    (:data:`~threetears.evals.analysis.stats.ADVICE_BARS`) times the arms read, so the chance any arm that is not
+    (:data:`~threetears.evals.analysis.stats.ADVICE_BARS`) as many times over as the evidence's word is graded at
+    (:func:`tested_together`; one bar for the family, the highest any of its arms asks), so the chance any arm that is not
     better is advised stays the bar's; where a lowering declared after the results was ignored, the disclosure says so
     (:data:`~threetears.evals.analysis.style.UNDO_LOWERING_IGNORED_SENTENCE`). Every other reading, and a family no bet
     read (an engine campaign's), is left with none."""
@@ -2241,7 +2272,7 @@ def _advised(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceR
     }
     if not advised:
         return family
-    bar = ADVICE_BARS[rule.undo] * len(advised)
+    bar = ADVICE_BARS[rule.undo] * max(tested_together(family, one.comparison) for one in advised.values())
     comparisons = []
     for comparison in family.comparisons:
         one = advised.get((comparison.contrast.variant_key, comparison.contrast.apparatus_class_id))
@@ -3538,7 +3569,7 @@ def multiple_comparisons(
             _guardrails_of(
                 guardrail_readings,
                 [],
-                withheld=_NO_CONTROL_TO_HOLD_AGAINST if guardrail_readings else None,
+                withheld=_no_guardrail(realized) if guardrail_readings else None,
             ),
             _choice_contrasts(results_by_cell, standard=standard, rigs=rigs or {}),
             None
@@ -4815,13 +4846,6 @@ def _first_result(change: MembershipChange) -> datetime | None:
     return ordered(change.first_result_at)
 
 
-#: Why no guardrail was checked, where some reading is one.
-_NO_CONTROL_TO_HOLD_AGAINST = (
-    "No control resolved, so there is no arm to hold another against and no guardrail was checked: every guardrail "
-    "here is unchecked, which is not the same as held."
-)
-
-
 class _Guardrail(NamedTuple):
     """What a guardrail check needs to know about its reading."""
 
@@ -5048,6 +5072,7 @@ __all__ = [
     "identical_arms_family",
     "identical_arms_readings",
     "described_measures",
+    "tested_together",
     "multiple_comparisons",
     "late_question_said",
     "read_by_bet",

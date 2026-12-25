@@ -22,7 +22,7 @@ A comparison carries a **luck figure** (`….luck`): if both arms behaved alike,
 - **"Safe to switch" is another claim.** A gate, floor or margin is cleared, missed or unsettled on its own stricter test, whatever the luck. A candidate can be shown worse and still be inside the margin.
 - **A row may wait.** Where the table says why it was not judged (lost trials, an unfinished run, a plan of looks used up), claim no direction, and say what would settle it.
 - **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
-- **No control.** Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Code says on page one, once, that a rerun has to confirm any difference. Say what that rerun would settle.
+- **No control.** Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Code says on page one, once, that no version was named the control and that the versions are compared two at a time. Say what a rerun would settle.
 - **On a few cases** no gap can be shown, however the cases fall, and the page says so in place of a verdict. Seeing nothing there is no evidence either way: never write it as "no difference".
 - **No luck figure** (a lead whose arms were not paired case by case, two candidates compared with each other): the interval is the evidence. One that excludes zero is stated as a range clear of zero, still a lead; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
 

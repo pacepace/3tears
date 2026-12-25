@@ -1359,7 +1359,8 @@ def gap_rerun(reading: AspectReading, bundle: AnalysisContextBundle, *, rows: in
 def _margin_projection(
     reading: AspectReading, rate: RateReading, bundle: AnalysisContextBundle, *, arms: tuple[str, str], cases: int
 ) -> SampleProjection | None:
-    """The cases that would show a row's pass rate inside its aspect's margin at the campaign's next look, from what this
+    """The cases that would show a row's pass rate inside its aspect's margin at the campaign's next look, or, where this one
+    can no longer read it, at the one look of a new campaign that plans one (as :func:`gap_rerun` is sized), from what this
     look left open. No count where more of the same cases would leave it open too (:func:`held_open`); None on a row that has
     nothing left to show, or no margin."""
     if reading.margin is None:
@@ -1371,13 +1372,15 @@ def _margin_projection(
         return None
     looks = bundle.reading_scope.looks
     planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
-    return project_rate(
+    anew = rerun_read(planned, taken, 1, fresh=chosen_after_results(bundle.reading_scope.late_criteria)).fresh
+    projection = project_rate(
         replace(rate, looks=margin_parts(bundle)),
         cases=cases,
         margin=reading.margin,
         per_case_usd=case_cost_usd(bundle, arms),
-        rerun_looks=margin_rerun_parts(planned, taken),
+        rerun_looks=1 if anew else margin_rerun_parts(planned, taken),
     )
+    return None if projection is None else replace(projection, new_campaign=anew)
 
 
 def open_on_unread(

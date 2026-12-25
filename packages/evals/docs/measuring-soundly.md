@@ -548,6 +548,9 @@ earlier cases disagree with the later ones, and once the planned reads are used 
 - answers lost because of what they said: have a grader return a fail for one it cannot read, never raise;
 - a declared floor or a guardrail read more than once with no plan.
 
+Nor does it cover an aspect, a control or a rule for what passes that was chosen after the results. The page then
+promises no rate, and says why.
+
 **"No worse than the margin" is a claim of its own,** read by the floor's test and not corrected over the rows: a
 candidate is no worse only where that holds on every asked aspect, and needing every part to hold makes a false claim no
 likelier. It does pay for its reads: read at 95% every time, a version that loses exactly the margin was shown inside it

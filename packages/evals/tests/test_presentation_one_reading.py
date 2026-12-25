@@ -303,10 +303,10 @@ def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> No
         if row["shows"].text.startswith("no worse") and row["observed"].text != "none would"
     ]
     sentences = (
-        r"To show v\d no more than \d+ points worse on \w+ takes about ([\d,]+) cases in all \((\$[\d.]+)\), if it differs as "
-        r"it did here\."
-        r"|To show v\d no more than \d+ points worse on \w+ takes (at least [\d,]+) cases in all \((\$[\d.]+)\): every case "
-        r"read alike here\."
+        r"To show v\d at most \d+ points worse on \w+ four times in five takes about ([\d,]+) cases in a new campaign "
+        r"that plans one look \((\$[\d.]+)\), if it differs as here\."
+        r"|To show v\d at most \d+ points worse on \w+ takes (at least [\d,]+) cases in a new campaign that plans "
+        r"one look \((\$[\d.]+)\): every case read alike here\."
     )
     said = [f"{found[1] or found[3]} cases, {found[2] or found[4]}" for found in re.finditer(sentences, lead.text)]
     # The lead takes each version in turn, and the table each aspect.

@@ -352,7 +352,7 @@ class _Warning:
     """One warning code raises on an arm, named by what it is about in the report input's ids.
 
     - ``floor_broken`` and ``floor_unclear``: ``aspect`` is the floor's aspect, ``name`` its ``floor`` key.
-    - ``behind_on``: ``aspect`` is where another arm is shown ahead, ``name`` that arm's id.
+    - ``behind_on``: ``aspect`` is where another arm is shown better, ``name`` that arm's id.
     - ``bar_missed``: ``aspect`` is the bar's aspect, ``name`` its measure key.
     """
 
@@ -386,10 +386,11 @@ def _names_warning(key: str, warning: _Warning, arm: str) -> bool:
 
 
 def _warning_said(report_input: ReportInput, warning: _Warning) -> list[_Part]:
-    """What a warning says, in a sentence's parts: its floor's key, the arm ahead or the bar's measure as written."""
+    """What a warning says, in a sentence's parts: its floor's key, the arm shown better or the bar's measure as written."""
     aspect = _aspect_name(report_input, warning.aspect)
     if warning.kind == "behind_on":
-        return [f"a pair reading on {aspect} shows ", _arm(warning.name), " ahead of it"]
+        # A pair names an arm ahead only where its luck shows it better, never where it is likely better and not shown.
+        return [_arm(warning.name), f" is shown better than it on {aspect}"]
     if warning.kind == "bar_missed":
         return [f"it misses the bar on {warning.name} on {aspect}"]
     return [f"floor {warning.name} on {aspect} reads {warning.kind.removeprefix('floor_')}"]

@@ -27,10 +27,11 @@ every row, where the label would be skipped. A criterion (an aspect, its control
 readings it judges were visible is disclosed: its readings read as any others, and every page and listing over them
 names that criterion and when it was set, since the operator is trusted and the reader judges. The one exception is
 which readings decide: the best of fourteen picked after the results and read alone is called by luck in a third of
-campaigns, so late ones are corrected for every reading they could have been picked from. Data age is no signal: a run
-whose measurement context is unchanged reads exactly like a fresh one, and arms measured minutes, hours or days apart
-are one experiment while nothing that decides their result changed. Each aspect keeps the time it was asked, so adopting
-it into a later campaign never re-dates it.
+campaigns, so late ones are corrected for every reading they could have been picked from. Nothing corrects for an
+aspect, a control or a rule for what passes chosen that late, so the page then promises no rate. Data age is no signal:
+a run whose measurement context is unchanged reads exactly like a fresh one, and arms measured minutes, hours or days
+apart are one experiment while nothing that decides their result changed. Each aspect keeps the time it was asked, so
+adopting it into a later campaign never re-dates it.
 
 **Code reports, the analyst recommends, a person decides.**
 Code reads each aspect against the control: shown better, shown worse, no worse than the margin or unclear, on an

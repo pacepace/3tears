@@ -146,7 +146,7 @@ __all__ = [
     "STANDS_OVER",
     "SURE_LACKS",
     "SURE_LEAD",
-    "SURE_LEADS",
+    "SURE_NO_CONTROL",
     "SURE_LEAD_SHORT",
     "SURE_ON",
     "SURE_ON_MORE",
@@ -452,8 +452,11 @@ STANDS_CASES: Final = "{cases} cases, each run {tries}."
 STANDS_LOOK: Final = "Read {times} with no plan, which raises the figure."
 READ_TWICE: Final = "twice"
 READ_TIMES: Final = "{count} times"
-#: With no control: page one's one statement of what that leaves open, so no verdict in the table hedges for it.
-SURE_LEADS: Final = "No version was named the control before the run, so a rerun has to confirm any difference."
+#: With no control: page one's one statement of what the versions are read against. A pair can be shown better all the
+#: same, so it takes no verdict in the table back.
+SURE_NO_CONTROL: Final = (
+    "No version was named the control before the run, so the versions are compared with each other, two at a time."
+)
 
 #: What switching costs: the gap over the tests, a range and never a sum, per what the table's cost is per; then a month
 #: of it, where a volume is set, saying what it multiplies.

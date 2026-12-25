@@ -904,14 +904,17 @@ def test_a_next_step_prints_what_its_rerun_costs() -> None:
 # --- no control ----------------------------------------------------------------------------------------------------
 
 
-def test_with_no_control_nothing_is_switched_to_and_one_line_says_a_rerun_has_to_confirm_it() -> None:
+def test_with_no_control_nothing_is_switched_to_and_one_line_says_the_versions_are_compared_two_at_a_time() -> None:
+    """The line stands beside a pair shown worse, so it says how the versions are read and never takes that back."""
     page = _page(_set(recommends=[], headline="September costs less"), arms=(_QWEN, _OTHER), given=(_no_control,))
     strip = _strip(page)
 
     settles = page.next[0].settles
     assert strip["do"] == ("What a rerun should settle", settles)
-    leads = "No version was named the control before the run, so a rerun has to confirm any difference."
-    assert strip["sure"][1].startswith(f"{leads}\n") and above_appendix_text(page).count(leads) == 1
+    pairs = (
+        "No version was named the control before the run, so the versions are compared with each other, two at a time."
+    )
+    assert strip["sure"][1].startswith(f"{pairs}\n") and above_appendix_text(page).count(pairs) == 1
     assert strip["cost"][0] == "What the choice costs" and "Each against September, per 1,000" in strip["cost"][1]
     drawn = _drawn(page)
     assert "How it differs" in drawn and ">Option</th>" in drawn and "Shown worse" in drawn

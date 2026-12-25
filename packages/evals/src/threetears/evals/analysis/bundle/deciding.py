@@ -37,7 +37,14 @@ from threetears.evals.analysis.bundle.trials import holds_a_check, reads_a_rate
 from threetears.evals.kernel.declaration import JUDGED_MERIT_AXIS, PASS_RATE_READING, family_measure
 from threetears.evals.kernel.metrics import MeritAxis, MetricDescriptor, goal_check_of
 
-__all__ = ["DecidedOn", "chosen_after_results", "decides_a_choice", "unasked_disclosure", "what_decides"]
+__all__ = [
+    "UNASKED_QUICK_SENTENCE",
+    "DecidedOn",
+    "chosen_after_results",
+    "decides_a_choice",
+    "unasked_disclosure",
+    "what_decides",
+]
 
 #: How a sentence names each axis a question may add to its pass rate.
 _AXIS_WORDS: dict[MeritAxis, str] = {"cost": "cost", "latency": "speed", "reliability": "reliability"}
@@ -157,8 +164,8 @@ class DecidedOn(NamedTuple):
         return f"No reading was declared to decide this question, so its pass rate decides it{also}; {beside}."
 
 
-#: What decides a quick comparison that asks no question.
-_UNASKED_QUICK = "This comparison asks no question, so every reading decides it, all corrected together."
+#: What decides a quick comparison that asks no question, as its family's disclosure opens too.
+UNASKED_QUICK_SENTENCE = "This comparison asks no question, so every reading decides it, all corrected together."
 
 #: What an aspect that is asked nothing is told of its declaration: it declared no design, or its campaign's question is
 #: about axes it does not measure.
@@ -176,7 +183,7 @@ def unasked_disclosure(declared: AspectDeclaration | None, deciding: DecidedOn |
     """
     if asks_a_question(declared):
         return None
-    said = [_UNASKED_QUICK if deciding is None else deciding.sentence]
+    said = [UNASKED_QUICK_SENTENCE if deciding is None else deciding.sentence]
     if declared is None:
         said.append(_NO_DESIGN)
     elif declared.question.strip():
