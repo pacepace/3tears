@@ -102,11 +102,11 @@ def scaled() -> CampaignReport:
 
 
 def _with_intervals(blocks: Iterable[object]) -> TableBlock:
-    """The first contrasts table of some blocks with the leads' rows under it, each row with the stricter test's interval
-    its statistics fold holds."""
+    """The first contrasts table of some blocks with the leads' rows under it, each row with the interval its statistics
+    fold holds, or a lead's own range, the one range a lead prints."""
     held = {block.name: block for block in reversed(list(blocks)) if isinstance(block, TableBlock)}
     rows = [
-        {**row, "interval": stats.get("interval", row.get("interval"))}
+        {**row, "interval": stats.get("interval", row.get("interval", row.get("range")))}
         for stem in ("", "exploratory_")
         if f"{stem}comparisons" in held
         for row, stats in zip(held[f"{stem}comparisons"].rows, held[f"{stem}comparison_statistics"].rows, strict=True)
@@ -151,7 +151,7 @@ def test_a_change_in_points_reads_signed_at_its_rate_s_places_and_its_interval_s
     assert field["candidate-b"]["change"] == "-6.0 pts"
     assert field["candidate-a"]["change"] == "+3.6 pts"
     refund = {row["contrast"]: row for row in _rows(table, "Refund amount check")}
-    assert refund["candidate-a"]["interval"] == "-3.9 to +8.2 pts"
+    assert refund["candidate-a"]["interval"] == "-3.1 to +6.5 pts"
     for row in table.rows:
         text = row["interval"].text
         if text.endswith(" pts"):

@@ -338,7 +338,7 @@ def test_a_paired_row_states_the_gap_a_run_of_todays_size_finds_four_times_in_fi
     alone = stats.paired_detectable_difference(cases, _SPREAD, alpha=0.05)
     assert isinstance(called, float) and called > alone, "a plain paired test at 95% reads no other row beside it"
     strict = resolve(f"{prefix}.detectable_gap_strict", held).value
-    assert strict == pytest.approx(reading_detectable_gap(_SPREAD, cases, 0.95, power=0.8))
+    assert strict == pytest.approx(reading_detectable_gap(_SPREAD, cases, 0.975, power=0.8)), "a first look's level"
     with pytest.raises(UnstatedFigure, match="build the report input again"):
         resolve(f"{prefix}.detectable_gap", _frozen())
     with pytest.raises(UnstatedFigure, match="paired reading"):
@@ -423,10 +423,10 @@ def test_a_launch_estimate_leads_with_what_the_pass_rate_could_detect_at_its_own
 
 
 def test_the_stricter_test_s_reach_is_printed_only_where_it_is_the_larger() -> None:
-    """The stricter test reads each version at a level it does not share with the others, so over three new versions and
+    """The stricter test reads each version at a level it does not share with the others, so over seven new versions and
     enough cases it finds a smaller gap than the campaign's calls do. Printed there it would read as the easier test under
     a name that says otherwise, so the first figure stands alone. So it does where both print as the same whole point."""
-    for n_arms, n_cases, larger in ((2, 20, True), (4, 20, True), (4, 48, None), (4, 100, False)):
+    for n_arms, n_cases, larger in ((2, 20, True), (4, 20, True), (4, 100, None), (8, 100, False)):
         planned = _planned(6, n_arms=n_arms, n_cases=n_cases)
         effect = planned.pass_rate
         assert effect is not None and effect.delta is not None and effect.strict_delta is not None and planned.lead

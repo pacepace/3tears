@@ -522,18 +522,24 @@ A choice's pairs have no direction, so every pair on every aspect is one family.
 
 - **A reading and its interval never disagree.** A row's interval is read at the level its step tested it at, so a
   row is shown exactly where its interval clears.
-- **One aspect reads as a floor reads.** A family of one is read at 95%, the floor's level, on the floor's bounded
-  interval, so a one-aspect campaign's floor and its reading on the same margin are one computation.
+- **Under a plan of looks a margin reads as a floor reads.** Both are the one bounded test of the pass rate at one level,
+  so a floor and a reading on the same margin are one computation.
 - **There is no correction across candidates.** Each candidate is its own decision; with several, one of them is
   shown better or worse by chance more often than 5%, and the page says what its correction covers.
 - **Floors are not corrected.** A floor warns, and a warning that fires less often for every floor added is no
   warning, so each reads at its nominal 95%.
 - **No worse than the margin is not corrected either.** A row neither shown better nor shown worse reads
-  `within_margin` where the floor's own reading of its pass rate, at 95%, keeps the drop within the margin. What
+  `within_margin` where the floor's own test of its pass rate keeps the drop within the margin. What
   that reading feeds is a claim made only when every part holds: a candidate is no worse only where it holds on
   every asked aspect, and such an intersection-union claim errs at most α however many aspects it has, so correcting
-  each part would only make the claim harder to reach without making it safer. The cases that would settle an
-  unclear row are counted at the same level, so a row's count and its floor's are one count.
+  each part would only make the claim harder to reach without making it safer.
+- **It does pay for its looks**, planned or not, as a call of better or worse does. A version that truly loses exactly the
+  margin is shown inside it by luck at most 1 time in 40 at one look, and a campaign that reads it again at 95% each time
+  takes that chance again. In simulation (20 cases a look, each run once, a 20-point margin, no plan) 1.5% of campaigns
+  showed it inside after one look at 95%, 8.0% after five and 11.2% after eight; at what each look may spend, 0.6% after
+  eight. The cases that would settle an unclear row are counted at the next look's level. A declared floor is read at
+  95% at every look with no plan, so it may hold where the row does not
+  ([open](open-problems.md#a-floor-does-not-pay-for-a-look-nobody-planned-accepted-limit)).
 
 ## Order and time
 

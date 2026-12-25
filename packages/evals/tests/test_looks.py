@@ -15,7 +15,8 @@ chance for a test with no true difference behind it to separate (judges design �
   as ``late_plan`` and no plan.
 - **What a plan changes**, through the bundle: the aspect's family reads each look at α/L and states α; a floor's
   ``held`` (rate and cost), a guardrail's ``held`` and a campaign row's ``within_margin`` read on the interval at
-  ``1 − (1 − level)/L``, and the cases an unclear row projects are sized at that level. With no plan nothing moves.
+  ``1 − (1 − level)/L``, and the cases an unclear row projects are sized at that level. With no plan a call and a row's
+  ``within_margin`` are read at the part of the 5% this look may spend, and a floor and a guardrail do not move.
 - **What a reader of a campaign that took an undeclared second look is told**, as typed values: the aspect's looks
   ``{planned: None, taken: 2}`` and one caveat of kind ``looks``, class D, naming the aspect's claims and carrying the
   looks and the false-separation rate measured for them; at method reach where the aspect claims nothing or the
@@ -50,7 +51,13 @@ from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
 from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
 from threetears.evals.analysis.checks import Looks
-from threetears.evals.analysis.floors import floor_projection, floor_readings, project_sample, read_floor
+from threetears.evals.analysis.floors import (
+    floor_projection,
+    floor_readings,
+    margin_held,
+    project_sample,
+    read_floor,
+)
 from threetears.evals.analysis.analyst.facts import contrasts_list, readings_list
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import drawn_head
@@ -115,6 +122,8 @@ from threetears.evals.schema.models import (
     RunLifetime,
 )
 from threetears.evals.schema.job_lease import JobLoss
+from packages.evals.tests.campaign_moment_support import CONTROL as NAMED_CONTROL
+from packages.evals.tests.campaign_moment_support import Launch, campaign_at
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -1025,11 +1034,12 @@ def _between_margin() -> float:
     return _margins()[0]
 
 
-@pytest.mark.parametrize("planned", [None, _PLAN])
-def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_no_plan_and_unclear_under_one(
+@pytest.mark.parametrize("planned", [1, None, _PLAN])
+def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_one_look_planned_and_unclear_under_more(
     planned: int | None,
 ) -> None:
-    """Through the bundle: the plan reaches the floor's held and the row's within_margin."""
+    """Through the bundle: the plan reaches the floor's held and the row's within_margin. With none a floor is read at 95%
+    at every look, and the margin pays for this one as a call does."""
     margin = _between_margin()
     bundle, campaign, _ = _bundle(
         [("g1", 0, range(60))],
@@ -1041,8 +1051,11 @@ def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_no_plan_and_unc
     readings = _readings(bundle, campaign)
     (row,) = readings.readings
     statuses = {status.status for status in readings.floors}
+    if planned == 1:
+        assert statuses == {"held"} and row.reading == "within_margin" and row.within_level == INTERVAL_LEVEL
+        return
     if planned is None:
-        assert statuses == {"held"} and row.reading == "within_margin"
+        assert statuses == {"held"} and row.reading == "unclear" and row.within_level == pytest.approx(0.975)
         return
     assert statuses == {"unclear"} and row.reading == "unclear"
     assert readings.alpha == SIGNIFICANCE_ALPHA
@@ -1050,8 +1063,8 @@ def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_no_plan_and_unc
 
 
 def test_the_cases_an_unclear_row_projects_are_sized_at_the_level_its_held_is_read_at() -> None:
-    """At one margin both rows are unclear; under a plan of three looks the row's held is read on a wider interval, so
-    the cases that would lift it are more."""
+    """At one margin every row is unclear; under a plan of three looks the row's held is read on a wider interval, so
+    the cases that would lift it are more. With none, the next look may spend less than a third: they are more again."""
     low = _margins()[1]
 
     def projected(planned: int | None) -> int:
@@ -1067,7 +1080,7 @@ def test_the_cases_an_unclear_row_projects_are_sized_at_the_level_its_held_is_re
         assert row.projection.if_none.cases is not None
         return row.projection.if_none.cases
 
-    assert projected(_PLAN) > projected(None), "sized at the tighter level"
+    assert projected(None) > projected(_PLAN) > projected(1), "sized at the tighter level"
 
 
 #: Forty cases, the candidate cheaper by a little against noisy costs: cheaper shown at the nominal level, not at the
@@ -1220,12 +1233,16 @@ def test_a_reader_of_a_campaign_that_took_an_undeclared_second_look_is_told_two_
     assert looks.false_separation == []
 
 
-def test_a_claim_of_no_worse_pays_for_no_look_so_a_second_one_nobody_planned_names_it_with_its_rate() -> None:
+def test_a_floor_pays_for_no_look_so_a_second_one_nobody_planned_names_it_with_its_rate_and_never_the_margin() -> None:
     launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
-    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0)[:2])
-    (row,) = [reading for reading in built.aspects[0].readings]
+    paid = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0)[:2])
+    (row,) = [reading for reading in paid.aspects[0].readings]
     assert row.within_margin, "the control: the aspect shows the candidate no worse than its margin"
+    (looks,) = _looks_caveats(paid)
+    assert (looks.reach, looks.false_separation) == ("method", []), "that claim paid for its look, as a call does"
+    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0, floors=[RateDrop(max_points=60.0)])[:2])
     (looks,) = _looks_caveats(built)
+    assert [floor.status for floor in built.floors] == ["held"]
     assert (looks.reach, looks.readings) == ("report", [f"{_ASPECT}/passed"])
     # A pass rate is read against a margin by the bounded test, never by the sign-flip that calls it better or worse.
     assert {quote.test for quote in looks.false_separation} == {"bounded", "t"}
@@ -1250,8 +1267,9 @@ def gained() -> ReportInput:
 
 @pytest.fixture(scope="module")
 def kept() -> ReportInput:
-    """A campaign whose aspect claims the candidate no worse than its margin, and no gain."""
-    return _built(*_bundle([("g1", 0, range(40))], pass_rates=(0.9, 0.95), margin=60.0)[:2])  # type: ignore[no-any-return]
+    """A campaign whose aspect holds the candidate to a floor it keeps, and claims no gain."""
+    held = _bundle([("g1", 0, range(40))], pass_rates=(0.9, 0.95), floors=[RateDrop(max_points=60.0)])
+    return _built(*held[:2])  # type: ignore[no-any-return]
 
 
 #: Each situation a caveat on looks quotes for, and the row it quotes (None: not measured for it, no rate stated).
@@ -1279,7 +1297,7 @@ _SITUATIONS: list[tuple[SeparationTest, int | None, int, str | None]] = [
 def test_the_caveat_quotes_the_row_measured_for_its_situation(
     kept: ReportInput, test: SeparationTest, planned: int | None, taken: int, row: str | None
 ) -> None:
-    """A claim of no worse, which a plan alone pays for: each look past it is read at the level."""
+    """A floor read held, which a plan alone pays for: each look past it is read at the level."""
     (looks,) = _looks_caveats(_restated(kept, planned=planned, taken=taken, tests=[test]))
     (quote,) = looks.false_separation
     assert (quote.test, quote.row, quote.looks) == (test, row, taken)
@@ -1713,9 +1731,9 @@ def test_a_pass_rate_reading_s_level_is_the_one_its_interval_is_read_at() -> Non
     planned = _built(*_bundle(launches, planned=2, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     assert _cited(_restated(planned, planned=2, taken=2, tests=["bounded"]), key) == ["97.5%"]
     unplanned = _built(*_bundle(launches, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
-    assert _cited(unplanned, key) == ["95% at each look"]
+    assert _cited(unplanned, key) == ["99.17%"], "the second look may spend a sixth"
     once = _built(*_bundle([("g1", 0, range(40))], margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
-    assert _cited(once, key) == ["95%"]
+    assert _cited(once, key) == ["97.5%"], "and a first one half"
 
 
 def test_the_analyst_reads_a_family_s_level_as_a_writer_cites_it() -> None:
@@ -1761,6 +1779,59 @@ def test_a_family_naming_no_aspect_is_read_by_the_looks_of_every_aspect_it_cover
     assert _cited(both_kept, "family.level") == [level]
     beside = held(family, named.model_copy(update={"aspect": "second"}))
     assert _cited(beside, "families.0.level", "families.1.level") == [level, f"{level} at each look"]
+
+
+# --- a pass rate inside its margin, read again and again with no plan -------------------------------------------------
+
+
+def _read_after(looks: int) -> AnalysisContextBundle:
+    """Twenty cases an arm at each look, with no plan, held to a margin of 20 points."""
+    launches = [
+        Launch(arm, [1] * 20, at=60.0 * at, starts=20 * at) for at in range(looks) for arm in (NAMED_CONTROL, "v2")
+    ]
+    return campaign_at(launches, margin=20.0).bundles["billing"]
+
+
+def _where_v2_failed(read: AnalysisContextBundle, failed: Sequence[bool]) -> AnalysisContextBundle:
+    """The same evidence with v2 failing those cases, in their order, and the control none."""
+    control, v2 = read.scoreboard
+    kept = [float(not one) for one in failed]
+    passed = int(sum(kept))
+    return read.model_copy(
+        update={
+            "scoreboard": [control, v2.model_copy(update={"passed": passed, "failed": len(kept) - passed})],
+            "floor_contrasts": [
+                one.model_copy(update={"case_values": ([1.0] * len(kept), kept), "case_passed": None})
+                if one.reading == "trial"
+                else one
+                for one in read.floor_contrasts
+            ],
+        }
+    )
+
+
+def test_a_drop_as_big_as_the_margin_is_rarely_shown_inside_it_however_often_it_is_read() -> None:
+    """v2 truly loses exactly the margin, one case in five, the lost ones anywhere among the cases: the test bets on them in
+    their order, so a run of good ones comes to say what sorted cases never would. Read five times with no plan, the margin
+    is shown kept at some look in at most 1 campaign in 40, one side of the 1 in 20. A floor declared at the same points is
+    read at 95% at every look and is held in more of them, and wherever the margin is shown kept so is the floor."""
+    read = {looks: _read_after(looks) for looks in range(1, 6)}
+    floor = Floor(aspect="billing", clause=RateDrop(max_points=20.0))
+    draws, campaigns = SeededDraws(20261225), 200
+    margin_kept = floor_held = 0
+    for _ in range(campaigns):
+        failed = [draws.random() < 0.2 for _ in range(100)]
+        seen = []
+        for looks, scheduled in read.items():
+            evidence = _where_v2_failed(scheduled, failed[: 20 * looks])
+            arms = [board.variant_key for board in evidence.scoreboard]
+            status = read_floor(floor, floor_readings(evidence, *arms), control=NAMED_CONTROL, candidate="v2")
+            seen.append((margin_held(evidence, *arms), status.outcome == "held"))
+        assert all(held for inside, held in seen if inside)
+        margin_kept += any(inside for inside, _ in seen)
+        floor_held += any(held for _, held in seen)
+    assert margin_kept / campaigns <= 0.025, margin_kept
+    assert floor_held / campaigns > 0.04, "the control: these draws do pass a test that pays for no look"
 
 
 # --- the pages of campaigns looked at twice, pinned (#1246) -----------------------------------------------------------
@@ -1887,8 +1958,8 @@ def test_a_change_of_several_candidates_states_the_chance_of_any_wrong_call_unti
         "the chance that anything is wrongly shown better or worse is at most 5%",
     )
     for page in (shape.page(), _read_past(shape, None)):
-        # A margin's 95%, to the level a call is made at.
-        assert _glyph_key(page).endswith("with its 95% to 99.84% interval; right is better.")
+        # The margin's level at a first look, to the level a call is made at.
+        assert _glyph_key(page).endswith("with its 97.5% to 99.84% interval; right is better.")
         assert chance in campaign_report_markdown(page)
     past = _read_past(shape, 2)
     methods = campaign_report_markdown(past)
@@ -1982,10 +2053,10 @@ def test_a_campaign_extended_after_the_record_raises_at_report_reach_with_the_lo
 
 
 def test_a_campaign_whose_looks_were_recorded_gets_a_count_and_a_rate() -> None:
-    """The same two launches, recorded, on an aspect that shows the candidate no worse than its margin: a count of looks,
+    """The same two launches, recorded, on an aspect that holds the candidate to a floor it keeps: a count of looks,
     and the rate measured for that claim, which no look pays for."""
     launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
-    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0)[:2])
+    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), floors=[RateDrop(max_points=60.0)])[:2])
     (looks,) = _looks_caveats(built)
     assert looks.looks is not None and looks.looks.taken == 2
     assert looks.false_separation and all(quote.rate is not None for quote in looks.false_separation)

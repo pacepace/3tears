@@ -353,11 +353,11 @@ def test_the_p95_time_reads_at_the_places_its_interval_sets_with_each_interval_i
     ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``. The campaign declares nothing to decide it, so its time
     is a lead (owner ruling, 2026-12-24)."""
     said = _scaled_markdown()
-    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s |" in said
     assert (
-        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | -0.07 to +0.12 s | No call: a lead,"
-        in said
-    )
+        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s | 56% of the time | "
+        "a lead | -0.07 to +0.12 s |"
+    ) in said
+    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | No call: a lead," in said
 
 
 def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
@@ -365,8 +365,11 @@ def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
     change is +0.0947 (0.095 as printed before was itself rounded), so at the hundredth it reads ``+0.09``, not section
     2.5's ``+0.10``."""
     said = _scaled_markdown()
-    assert "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time |" in said
-    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | -0.02 to +0.21 | No call: a lead," in said
+    assert (
+        "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time | a lead | "
+        "-0.02 to +0.21 |"
+    ) in said
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | No call: a lead," in said
 
 
 def test_a_pass_rate_change_reads_whole_with_an_end_off_zero_taking_the_digits_that_keep_it_off() -> None:

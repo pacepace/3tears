@@ -662,7 +662,9 @@ _EVALS_BYTES = "d49d01c367cb6d1fb081954bf376985199cf645073d84c3ed8780d82c5a93199
 #: The editor's moved again when a quick comparison's range came to be the interval its call is read on, which holds zero up
 #: to a luck of 5%, never 10%. Diffed against the text served before: the ``contrast.`` line, which no longer says that
 #: a range holds zero exactly where luck is over 10%.
-_EDITOR_BYTES = "185a090c03e99de8f39adbd32660b6d9c33c3b5d7851af9730c557c09b86be02"
+#: The editor's moved again when a claim that a drop stays inside its margin came to pay for its looks. Diffed against the
+#: text served before: the grammar's ``settle.margin.`` line, on the level a rerun is judged at.
+_EDITOR_BYTES = "9335818dffc5b12630fdf8dbaae8429460beeb131440d606ae73f5d220afccdf"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.

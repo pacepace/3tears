@@ -64,7 +64,9 @@ from threetears.evals.analysis.report_input import (
     Stratum,
     Task,
 )
-from threetears.evals.analysis.separation import RerunRead, rerun_read
+from threetears.evals.analysis.separation import RerunRead, level_share, reading_rerun_level, rerun_read
+from threetears.evals.analysis.significance import looks_confidence
+from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MATCH_MEASURE, goal_check_of
 
 __all__ = [
@@ -87,6 +89,7 @@ __all__ = [
     "held_means",
     "held_stats",
     "lead_aspect",
+    "margin_rerun_level",
     "margins",
     "measures_named",
     "on_aspect",
@@ -96,6 +99,7 @@ __all__ = [
     "trial_share_scale",
     "undecided_arms",
     "weakest_margin",
+    "within_level",
 ]
 
 #: What a margin is read against: a declared criterion, an aspect's margin, or a floor the pipeline read.
@@ -151,9 +155,12 @@ class Margin:
     :ivar line: The threshold, or ``-margin``, in the same units.
     :ivar gap: How far the figure clears the line, signed toward passing.
     :ivar corrected: Whether a margin's worst end is read on the multiplicity-corrected interval of the arm's contrast
-        (the pass-rate contrast) rather than the plain interval at the nominal level.
+        (the pass-rate contrast) rather than the plain interval the reading's claim is read on.
     :ivar level: The corrected interval's confidence level, as the input states it (``99.69%``); None for a figure read
         on the plain interval, a criterion, or a level the input does not state.
+    :ivar own_level: The plain interval's level, as a share, where the claim read on it pays for its looks (a reading
+        against its aspect's margin); None for one read at the same level at every look (a floor, and a reading of an input
+        built before such a claim paid), and for a criterion.
     """
 
     arm: str
@@ -168,6 +175,7 @@ class Margin:
     gap: float
     corrected: bool = False
     level: str | None = None
+    own_level: float | None = None
 
     @property
     def relative(self) -> float:
@@ -194,7 +202,7 @@ def _corrected_interval(
     """The multiplicity-corrected interval a margin is read on, on a reading's change, in points, where the input holds
     one: that of the pass-rate contrast of the arm against the control (kind ``trial``, how each trial ended) on the
     reading's aspect (``margin_interval``, else the one it is called on). The plain interval a reading carries
-    (``within_interval``) is at the nominal level with no correction, so it can end well short of where the corrected one
+    (``within_interval``) has no correction over the aspect's rows, so it can end well short of where the corrected one
     does; where both exist the worst case is read on the corrected one.
 
     :param report_input: The report input.
@@ -341,6 +349,42 @@ def rerun_of(report_input: ReportInput, aspect: Aspect, *, fresh: bool = False) 
     looks = aspect.looks
     planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
     return rerun_read(planned, taken, deciding_rows(report_input), fresh=fresh)
+
+
+def within_level(aspect: Aspect, reading: Reading) -> float | None:
+    """The level the interval a reading is read against its aspect's margin on is at: the one it states, or, on an input
+    built before that claim paid for its looks, 95%, tightened by a plan of looks alone.
+
+    :param aspect: The aspect.
+    :param reading: An arm's reading on it.
+    :return: The level, as a share; None where the reading states no such interval.
+    """
+    if reading.within_interval is None:
+        return None
+    if reading.within_level is not None:
+        return float(reading.within_level)
+    return looks_confidence(INTERVAL_LEVEL, None if aspect.looks is None else aspect.looks.planned)
+
+
+def margin_rerun_level(aspect: Aspect, reading: Reading, *, line: float, fresh: bool = False) -> float:
+    """The level a rerun of a reading is judged at against its aspect's margin
+    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`): at the campaign's next look, or a new one's.
+
+    :param aspect: The aspect.
+    :param reading: An arm's reading on it.
+    :param line: The margin's line, in points.
+    :param fresh: Whether only a new campaign can answer.
+    :return: The level, as a share.
+    """
+    looks = aspect.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    return reading_rerun_level(
+        level_share(reading.confidence),
+        change=float(reading.change),
+        line=line,
+        planned_looks=planned,
+        taken=None if fresh else taken or 1,
+    )
 
 
 def aspect_board(report_input: ReportInput, aspect_id: str | None) -> Mapping[str, ScoreboardRow]:
@@ -688,6 +732,7 @@ def _interval_margins(report_input: ReportInput, surviving: set[str]) -> Iterato
                 gap=low + float(margin),
                 corrected=corrected is not None,
                 level=corrected[1] if corrected is not None else None,
+                own_level=None if reading.within_level is None else float(reading.within_level),
             )
     for floor in report_input.floors:
         if floor.arm not in surviving or floor.interval is None or floor.margin is None:

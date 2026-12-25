@@ -153,14 +153,14 @@ async def test_an_open_row_s_cases_show_it_no_worse_than_the_margin_and_not_bett
 
 
 async def test_a_row_no_worse_than_the_margin_reads_so_beside_its_held_floor_and_has_nothing_to_settle() -> None:
-    page = await page_of("steady", "tone")
+    page = await page_of("steady", "tone", margins={"steady": 30.0})
     (row,) = page.readings.on_aspect("steady")
     (status,) = page.readings.floors
     assert row.reading == "within_margin" and status.status == "held"
     table = next(block for block in page.blocks if isinstance(block, TableBlock) and block.name == "aspects")
     readings = {cells["aspect"].text: cells["reading"].text for cells in table.rows}
     assert readings == {"steady": "no worse than the margin", "tone": "shown better"}
-    # The headline row and the floor read one interval, so neither contradicts the other, and nothing is to settle.
+    # The row is read at what this look may spend and the floor at 95%, and both are shown, so nothing is to settle.
     assert not any(isinstance(block, TableBlock) and block.name == "to_settle" for block in page.blocks)
     said = _methods(page)
     # How the intervals were read is one paragraph, in the page's methods (P5): the level, the error rate, then the
@@ -169,7 +169,7 @@ async def test_a_row_no_worse_than_the_margin_reads_so_beside_its_held_floor_and
     assert (
         "The campaign is decided on 2 comparisons, corrected together. So each interval is read at 97.5%, not 95%. If "
         "the versions behave alike on every case, the chance that anything is wrongly shown better or worse is at most "
-        "5%. A row no worse than the margin reads 95%, uncorrected: an arm is no worse only where it holds on every "
+        "5%. A row no worse than the margin reads 97.5%, uncorrected: an arm is no worse only where it holds on every "
         "asked aspect at once." in said
     )
     assert "Where such an interval sits above zero" not in said
@@ -190,7 +190,7 @@ async def test_a_page_whose_every_row_is_no_worse_still_states_the_campaign_s_er
         ]
         return readings.model_copy(update={"readings": rows + [rows[0].model_copy(update={"arm": "v3"})]})
 
-    page = await page_of("steady", "tone", readings=all_within)
+    page = await page_of("steady", "tone", planned=1, readings=all_within)
     said = _methods(page)
     assert "interval is read at" not in said and "corrected together" not in said
     # Two arms, one error rate: the correction runs across them (owner ruling, 2026-12-24).
@@ -207,7 +207,7 @@ async def test_a_page_whose_every_row_is_no_worse_still_states_the_campaign_s_er
 
 async def test_a_floor_held_beside_a_row_left_unclear_is_marked_on_its_cell_and_only_the_row_is_to_settle() -> None:
     # The same interval against a 10-point margin is unclear while the 20-point floor holds.
-    page = await page_of("steady", margins={"steady": 10.0})
+    page = await page_of("steady", planned=1, margins={"steady": 10.0})
     (row,) = page.readings.on_aspect("steady")
     (status,) = page.readings.floors
     assert row.reading == "unclear" and status.status == "held"
@@ -667,10 +667,10 @@ def test_cases_and_trials_are_stated_apart_where_an_arm_ran_a_case_more_than_onc
 
 def test_one_sizing_table_holds_the_row_s_count_and_the_floor_s_with_the_rate_that_decides_it() -> None:
     """A18 on S1: billing's floor reads every rate, so for v4 it is decided by the Reply cites policy check and
-    needs more cases as observed than v4's pass rate alone; for v3 the pass rate decides both at the margin's own
+    needs more cases as observed than v4's pass rate alone; one look is planned, so a margin and a floor are read alike, and for v3 the pass rate decides both at the margin's own
     points, so the two are one quantity and one row, saying both. The floor's counts are the aspect fold's own. Every
     case of that check passed in both arms, so its count is the fewest that could settle it."""
-    page = s1_change().page()
+    page = s1_change(planned=1).page()
     settle = _table(page, "to_settle")
     rows = {(row["aspect"].text, row["arm"].text, row["shows"].text): row for row in settle.rows}
     row, floor = (

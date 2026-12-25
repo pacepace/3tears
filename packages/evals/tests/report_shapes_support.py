@@ -246,7 +246,7 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
 
 
 def _assembled(
-    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str
+    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str, planned: int | None
 ) -> tuple[
     EvalCampaign, dict[str, AnalysisContextBundle], list[CampaignArm], list[EvalRun], dict[str, list[EvalResult]]
 ]:
@@ -278,6 +278,7 @@ def _assembled(
                 bars=list(aspect.bars),
                 measure_order=list(aspect.measure_order),
                 primary_readings=list(aspect.primary),
+                planned_looks=planned,
             ),
             question=question,
             asked_at=ASKED_AT if question else None,
@@ -306,10 +307,15 @@ def _assembled(
     return campaign, by_label, arms, every_run, every_result
 
 
-def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION) -> Shape:
+def shape_of(
+    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION, planned: int | None = None
+) -> Shape:
     """One shape assembled, its readings read and each aspect's own page built with the campaign's labels: the four
-    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign."""
-    campaign, bundles, arms, runs, results = _assembled(name, aspects, control=control, question=question)
+    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign.
+    ``planned`` is how many looks every aspect's design plans."""
+    campaign, bundles, arms, runs, results = _assembled(
+        name, aspects, control=control, question=question, planned=planned
+    )
     readings = campaign_readings(campaign, bundles, arms=arms)
     # Tagged as the service tags a campaign's page: its declared arms first.
     labels = readings.arm_labels()
@@ -337,7 +343,7 @@ def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, quest
     )
 
 
-def s1_change() -> Shape:
+def s1_change(*, planned: int | None = None) -> Shape:
     """A change: ``production`` the control, ``v2``, ``v3`` and ``v4`` its candidates, on three aspects.
 
     - ``billing``: v2 falls from eighteen cases to six, breaking the floor on every rate; v3 and v4 hold near it.
@@ -381,6 +387,7 @@ def s1_change() -> Shape:
             ),
         ],
         control=True,
+        planned=planned,
     )
 
 

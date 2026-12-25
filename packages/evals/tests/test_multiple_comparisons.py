@@ -515,9 +515,8 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     """Every case 0.1 better on a measure that declares no range: no test of the mean can call that (#597).
 
     The sign-flip reading called twelve such cases improved. Now the row is not separated, counts in the family at a
-    luck of 1 (it was declared, and no test ran), and its reason names the remedy, on the bundle and in the report. Nothing
-    called it, so its row gives a number and no word (owner ruling, 2026-12-24): its own luck is that of a gap no test here
-    can read.
+    luck of 1 (it was declared, and no test ran), and its reason names the remedy, on the bundle and in the report. The
+    question is decided on it, so its row is no lead's: it is not judged, and says why.
     """
     from threetears.evals.analysis.report.build import build_code_only_report
 
@@ -536,7 +535,7 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     report = build_code_only_report(bundle, assembled_at="2026-10-06T00:00:00Z")
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
-    assert _text(row["verdict"]) == "a lead"
+    assert _text(row["verdict"]) == "not judged (every case changed by the same amount)"
     (strict,) = [
         row["called"] for row in _table(report, "comparison_statistics").values() if row["reading"] == "Field accuracy"
     ]

@@ -30,8 +30,9 @@ No such criterion, or several, is a fault at completion, naming why, and so is a
 What the chart reads is :mod:`~threetears.evals.analysis.report.rows`' selection (:func:`query_aspect`,
 :func:`query_rows`), the one the checks and the page read too.
 
-**A chart's interval level** is the one its rows carry: a reading's nominal level (its ``within_interval``, the one
-a chart of readings draws, is at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL` with no correction; its
+**A chart's interval level** is the one its rows carry: the level a reading is read against its margin at (its
+``within_interval``, the one a chart of readings draws, is at
+:func:`~threetears.evals.analysis.report_margins.within_level`; its
 ``confidence`` is its called interval's, which no chart of readings draws), a contrast's family level
 (:func:`contrast_level`), a measure's or judged dimension's declared level (a stratum's with "uncorrected"). A dot
 strip, bars or a table of arms' figures (measures, judged dimensions, configs) none of which states an interval, where
@@ -104,7 +105,7 @@ from threetears.evals.analysis.report.parts.charting import (
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.look import PageLook, page_look
 from threetears.evals.analysis.report_input import Cell, Contrast, Criterion, Reading, ReportInput, Stat, Stratum, Task
-from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect
+from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect, within_level
 from threetears.evals.analysis.report.rows import (
     OVERALL,
     PriceStep,
@@ -475,10 +476,11 @@ def _level(chart: PlannedChart, report_input: ReportInput, path: str, faults: li
     """The interval level printed on the chart, from the rows it reads; empty where they carry none."""
     source = chart.query.source
     if source == "readings":
-        # A chart of readings draws each one's within_interval, at the nominal level with no correction: never
-        # its called interval's level (confidence, a Holm step's), so readings at different steps share one.
-        drawn = any(r.within_interval is not None for r in _selected_readings(chart, report_input))
-        return _percent(INTERVAL_LEVEL, forms) if drawn else ""
+        # A chart of readings draws each one's within_interval, at the level its aspect's margin is read at: never
+        # its called interval's level (confidence, a Holm step's), so an aspect's readings at different steps share one.
+        aspect = query_aspect(chart.query.aspect, report_input)
+        at = [] if aspect is None else [within_level(aspect, r) for r in _selected_readings(chart, report_input)]
+        return _one(path, "interval level", (_percent(level, forms) for level in at if level is not None), faults)
     if source == "contrasts":
         return _one(path, "interval level", (level for _, level in _selected_contrasts(chart, report_input)), faults)
     if source in ("measures", "judged"):

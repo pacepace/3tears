@@ -14,9 +14,10 @@ pair on every aspect is corrected together (:func:`aa_checks`). Each reading's r
 
 **They separate by the rule that calls arms** (:mod:`~threetears.evals.analysis.shown`), over the readings each aspect is
 decided on and at the part of the 5% this read of it may spend: a check read more strictly than the calls it speaks for
-would stay quiet on a gap that is called. On one aspect, a gap that would be called between two arms is never one the
-check stays quiet on; over several it can be. Each time it is read, it raises an alarm by luck at most 1 time in 20 for
-each arm set up again. A reading that decides nothing is called nothing, so it never separates: it keeps its figures, and may be ``met``.
+would stay quiet on a gap that is called. Where one reading decides one aspect, a gap that would be called between two arms
+is never one the check stays quiet on; over several readings or aspects it can be. Each time it is read, it raises an alarm
+by luck at most 1 time in 20 for each arm set up again. A reading that decides nothing is called nothing, so it never
+separates: it keeps its figures, and may be ``met``.
 Past the looks the design plans, and while a run of the arm has trials to come, nothing separates.
 The other results:
 

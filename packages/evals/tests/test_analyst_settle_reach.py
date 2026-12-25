@@ -175,13 +175,14 @@ def test_a_readings_margin_is_settled_on_the_readings_own_case_spread_and_cases(
                 with pytest.raises(UnstatedFigure):
                     resolve(f"{prefix}.cases_needed", held)
                 continue
-            # Both at the one level the rerun is judged at (``test_rerun_size.py``): inside the margin the nominal
-            # one, tighter under a plan of looks; past it the reading's family level.
+            # Both at the one level the rerun is judged at (``test_rerun_size.py``): inside the margin what the
+            # campaign's next look may spend; past it the reading's family level.
             at = reading_rerun_level(
                 level,
                 change=float(reading.change),
                 line=-float(margin),
                 planned_looks=None if aspect.looks is None else aspect.looks.planned,
+                taken=1 if aspect.looks is None else aspect.looks.taken or 1,
             )
             assert resolve(f"{prefix}.level", held).value == pytest.approx(at)
             sides: tuple[tuple[str, Literal[1, 2]], ...] = (("cases_needed", 1), ("cases_needed_two_sided", 2))

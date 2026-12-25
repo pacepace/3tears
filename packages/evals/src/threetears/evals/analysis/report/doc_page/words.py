@@ -284,9 +284,9 @@ MISSED_GAP: Final = (
 )
 #: The same where the campaign is decided on several comparisons, whose words say what is shown among them all.
 MISSED_UNSHOWN: Final = "With this many cases, a real gap in pass rate{on} smaller than about {points} points{varies} may not be shown here."
-#: The same of the test a margin or a floor is read by, in Method: it asks for more than the page's words do.
+#: The same of the test a margin is read by, in Method: it asks for more than the page's words do.
 STRICT_REACH: Final = (
-    "The stricter test, which a margin or a floor is read by, would usually call a gap in pass rate{on} only from about {points} points "
+    "The stricter test, which a margin is read by, would usually call a gap in pass rate{on} only from about {points} points "
     "up{varies} on this many cases."
 )
 MISSED_ON: Final = " on {places}"
@@ -491,7 +491,7 @@ CAVEAT_LABELS: Final[dict[str, str]] = {
     "confound": "{name} also differed between the arms",
     "apparatus": "{name} may have differed between the arms",
     "short_run": "a run{arms} lost part of its measurements",
-    "unsettled": "On {name}, a loss bigger than the declared margin is not ruled out",
+    "unsettled": "On {name}, a loss bigger than the declared margin is not ruled out{arms}",
     "latency": "Latency is not compared",
     "unreported": "Recorded but not reported: {name}",
     "judge_unstated": "Nothing says which judge scored some of these figures",

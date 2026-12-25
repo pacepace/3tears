@@ -104,9 +104,8 @@ from threetears.evals.analysis.report_margins import (
     measures_named,
     on_aspect,
     rate_scale,
+    within_level,
 )
-from threetears.evals.analysis.significance import looks_confidence
-from threetears.evals.analysis.stats import INTERVAL_LEVEL
 from threetears.evals.analysis.style import lever_reader_name
 
 
@@ -312,11 +311,10 @@ def _reading_figure(report_input: ReportInput, aspect: Aspect, arm_id: str, stat
     if statistic == "margin":
         return _number(path, reading.margin, "the reading's margin", "points")
     if statistic == "level":
-        # The level of the interval `interval`, `low` and `high` read (within_interval): the nominal one, tightened by
-        # a plan of looks and by nothing else. `confidence` is `interval`'s, which no reading key reads.
-        planned = aspect.looks.planned if aspect.looks is not None else None
-        stated = looks_confidence(INTERVAL_LEVEL, planned) if reading.within_interval is not None else None
-        return at_each_look(report_input, aspect.id, _level(path, stated, "the interval's level"), margin=True)
+        # The level of the interval `interval`, `low` and `high` read (within_interval). `confidence` is `interval`'s,
+        # which no reading key reads.
+        level = _level(path, within_level(aspect, reading), "the interval's level")
+        return at_each_look(report_input, aspect.id, level, margin_paid=reading.within_level is not None)
     if statistic == "verdict":
         return _text(path, reading_said(report_input, aspect.id, reading), "the reading")
     if statistic == "why":

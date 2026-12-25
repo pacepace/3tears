@@ -94,7 +94,7 @@ from threetears.evals.analysis.report.words import input_arm_tags, reader_arm_la
 from threetears.evals.analysis.style import EVIDENCE_TERM, LUCK_TERM, UNDECIDED_TERM
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.declaration import RateDrop
-from threetears.evals.analysis.completeness import bundle_stopped_short
+from threetears.evals.analysis.completeness import bundle_has_no_verdict
 
 
 def analysis_writer(analysis: EvalAnalysis) -> str:
@@ -271,10 +271,9 @@ class AnalysisLead(NamedTuple):
 
     :ivar caveats: What warns on the analysis's page, then its one caveat line on when its criteria were set, in the
         page's own words; empty with neither.
-    :ivar verdict: The verdict alone; over evidence with a run that did not finish, what stopped it, with no verdict
-        on the aspect it stopped.
-    :ivar stopped: Whether a run of the evidence did not finish
-        (:func:`~threetears.evals.analysis.completeness.bundle_stopped_short`), so :attr:`verdict` opens on what
+    :ivar verdict: The verdict alone; on an aspect an unfinished run leaves with none, what stopped it.
+    :ivar stopped: Whether some aspect has no verdict for a run that did not finish
+        (:func:`~threetears.evals.analysis.completeness.bundle_has_no_verdict`), so :attr:`verdict` opens on what
         stopped it and the line leads with it.
     """
 
@@ -325,9 +324,9 @@ def analysis_lead(analysis: EvalAnalysis, *, bundle: CampaignBundle | None = Non
         *campaign_warnings(readings, names, forms=PageForms.off_page()),
         *timing_caveats(campaign.aspects, names),
     ]
-    stopped = [aspect for aspect in campaign.aspects if bundle_stopped_short(aspect) is not None]
+    stopped = [aspect for aspect in campaign.aspects if bundle_has_no_verdict(aspect)]
     if len(analysis.aspects) > 1:
-        # An aspect with a run that did not finish is listed by what stopped it, first, and never by a reading.
+        # An aspect an unfinished run leaves with no verdict is listed by what stopped it, first, and never by a reading.
         arm_labels = readings.arm_labels()
         opened = [
             f"{names(aspect.aspect)}: {line.text}"
@@ -505,12 +504,17 @@ def _page(
 
 def _disclosed(bundle: AnalysisContextBundle, verdicts: list[Verdict], arm: Callable[[str], str]) -> list[Verdict]:
     """The verdicts, each with what a gate has to say beside it: how often its aspect was looked at, where that is more than
-    its design planned or could not be counted; and of a drop inside the margin accepted, a floor it breaks all the same."""
+    its design planned or could not be counted; and of a version inside the margin accepted, called worse or not, a floor it
+    breaks all the same."""
+
+    def inside(one: Verdict) -> bool:
+        return one.shown_worse or (one.outcome == "equivalent" and one.margin_source == "campaign")
+
     looks = bundle.reading_scope.looks
     spent = None if looks is None else looks.past_plan
     least = looks.taken if looks is not None and looks.lower_bound else None
     broken: dict[str, float] = {}
-    if any(one.shown_worse for one in verdicts):
+    if any(map(inside, verdicts)):
         for key, read in _floor_verdicts(bundle, arm).items():
             points = [
                 held.floor.clause.max_points
@@ -524,7 +528,7 @@ def _disclosed(bundle: AnalysisContextBundle, verdicts: list[Verdict], arm: Call
             update={
                 "past_plan": spent,
                 "looks_at_least": least,
-                "breaks_floor": broken.get(one.variant_key) if one.shown_worse else None,
+                "breaks_floor": broken.get(one.variant_key) if inside(one) else None,
             }
         )
         for one in verdicts

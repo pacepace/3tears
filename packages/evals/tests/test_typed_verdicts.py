@@ -17,6 +17,7 @@ not shown inside it that passes; a pass over a spent plan of looks; a strong-evi
 
 from __future__ import annotations
 
+import random
 from collections.abc import Mapping
 from typing import Any
 
@@ -345,6 +346,36 @@ class TestTheGate:
         assert (score.verdict, score.within_margin) == ("regressed", True), "one planned look spends the whole 5%"
         assert gate_verdicts(read_once.verdicts).outcome == "passed"
 
+    @pytest.mark.parametrize(
+        ("drawn", "second"),
+        [(21927, ("regressed", "failed")), (1349, ("not_separated", "undecided"))],
+        ids=["shown worse at the second look", "not shown worse at it"],
+    )
+    def test_with_no_plan_a_drop_as_big_as_the_margin_is_accepted_at_no_look_for_one_good_draw(
+        self, drawn: int, second: tuple[str, str]
+    ) -> None:
+        """The version truly loses the 20 points accepted, a case in five, and every look adds twenty cases. Read at 95%
+        whatever had been read before, the second look showed the drop inside the margin and passed the gate, and every
+        look after it failed the same version."""
+        luck = random.Random(drawn)
+        lost = [int(luck.random() < 0.2) for _ in range(160)]
+
+        def read(looks: int) -> tuple[bool, str, str]:
+            launches = [
+                launch
+                for at in range(looks)
+                for launch in (
+                    Launch("production", [1] * 20, at=60.0 * at, starts=20 * at),
+                    Launch("v2", [1 - one for one in lost[20 * at : 20 * at + 20]], at=60.0 * at, starts=20 * at),
+                )
+            ]
+            moment = campaign_at(launches, margin=20.0)
+            (verdict,) = [one for one in moment.verdicts if one.kind == "contrast"]
+            return moment.row().within_margin, verdict.outcome, gate_verdicts([verdict]).outcome
+
+        assert read(2) == (False, *second)
+        assert read(3) == read(8) == (False, "regressed", "failed")
+
     def test_an_accepted_drop_says_when_its_margin_came_after_the_results_and_which_floor_it_breaks(self) -> None:
         """Both are disclosed beside a pass, and neither fails it."""
 
@@ -360,6 +391,32 @@ class TestTheGate:
         assert accepted(RateDrop(max_points=10)) == f"{said}; it breaks the 10-point floor"
         late = accepted(RateDrop(max_points=10), declared=30.0)
         assert late == f"{said}, a margin set after the results; it breaks the 10-point floor"
+
+    def test_a_drop_not_shown_worse_says_a_late_margin_and_a_broken_floor_beside_its_pass_too(self) -> None:
+        """A pass inside the margin rests on that margin whether or not the drop is called worse."""
+
+        def said(moment: Moment) -> list[str]:
+            (verdict,) = [one for one in moment.verdicts if (one.kind, one.arm) == ("contrast", "v2")]
+            assert (verdict.outcome, verdict.shown_worse) == ("equivalent", False)
+            gate = gate_verdicts([verdict])
+            assert gate.outcome == "passed"
+            return [line for line in gate.render().splitlines() if "accepted" in line]
+
+        def passing(count: int) -> list[int]:
+            return [int(case < count) for case in range(20)]
+
+        smaller = [Launch("production", passing(14)), Launch("v2", passing(9))]
+        assert said(campaign_at(smaller, margin=80.0)) == [], "a margin set in time and no floor broken say nothing"
+        accepted = "  accepted: Reply total check: v2 against production no worse than the margin (margin 80 pts)"
+        late = campaign_at(smaller, margin=80.0, aspects={"billing": 30.0})
+        assert said(late) == [f"{accepted}, a margin set after the results"]
+
+        others = [Launch(f"v{at}", passing(14)) for at in range(3, 7)]
+        five = [Launch("production", passing(14)), Launch("v2", passing(6)), *others]
+        broken = campaign_at(five, margin=80.0, planned=3, floors=[RateDrop(max_points=5)])
+        (floor,) = [one for one in broken.readings.floors if one.arm_label == "v2"]
+        assert floor.status == "broken"
+        assert said(broken) == [f"{accepted}; it breaks the 5-point floor"]
 
     def test_a_gate_over_several_aspects_names_the_one_each_line_is_of(self) -> None:
         launches = [Launch("production", [6] * 20, "billing", k=6), Launch("v2", [4] * 20, "billing", k=6)]

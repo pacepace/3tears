@@ -287,7 +287,7 @@ def test_any_other_counted_reading_s_verb_is_neutral_never_a_decision_word_of_th
 def test_a_lead_under_a_margin_states_the_count_its_to_settle_row_states() -> None:
     """The row's own count and price, with how often a run of it settles the reading; where every case read alike no
     such share is promised, and both say the count is the fewest that could."""
-    page = s1_change().page()
+    page = s1_change(planned=1).page()
     (lead,) = _said(page.blocks, "verdict", "answer")
     (settle,) = [block for block in page.blocks if isinstance(block, TableBlock) and block.name == "to_settle"]
     counts = [

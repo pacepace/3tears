@@ -42,6 +42,7 @@ from threetears.evals.analysis.report.luck_words import LUCK_HEADER, LUCK_UNKNOW
 from threetears.evals.analysis.report.parts.words import NO_LUCK_FOR_ANY
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.report_input import Contrast, CostSource, ReportInput
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.chart_query import ChartQuery
 from threetears.evals.kernel.metrics import MeritAxis
 from threetears.evals.kernel.report_doc import PageCompare
@@ -57,18 +58,32 @@ CHECKED = f"goal_state:{CHECK}"
 EVEN, UNEVEN = (3, 3), (3, 1)
 
 
-def _trials(repeats: tuple[int, int]) -> Trials:
-    """The control on its own calls alone, the candidate on a tool's model and a search besides, in every case."""
+def _trials(repeats: tuple[int, int], *, varied: bool = False) -> Trials:
+    """The control on its own calls alone, the candidate on a tool's model and a search besides, in every case: the same
+    more on each, or ``varied``, a little more on each than on the last."""
     trials = []
     for arm, times in zip((BASE, FAST), repeats, strict=True):
         run = run_of(arm)
         spent = {"candidate": 0.002, **({"inner_agent": 0.001, "external": 0.005} if arm == FAST else {})}
-        usage = [RoleUsage(role=role, model="m", cost_usd=cost, call_count=1) for role, cost in spent.items()]
         trials.append(
             (
                 run,
                 [
-                    result_of(run, index, id=f"{run.id}-{index}-{repeat}", k_iteration=repeat, usage=usage)
+                    result_of(
+                        run,
+                        index,
+                        id=f"{run.id}-{index}-{repeat}",
+                        k_iteration=repeat,
+                        usage=[
+                            RoleUsage(
+                                role=role,
+                                model="m",
+                                cost_usd=cost * (1 + index / 100 if varied and arm == FAST else 1),
+                                call_count=1,
+                            )
+                            for role, cost in spent.items()
+                        ],
+                    )
                     for index in range(CASES)
                     for repeat in range(1, times + 1)
                 ],
@@ -82,8 +97,8 @@ def _trials(repeats: tuple[int, int]) -> Trials:
 BOTH: tuple[MeritAxis, ...] = ("quality", "cost")
 
 
-def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = BOTH) -> ReportInput:
-    return analyst_input(campaign_over(_trials(repeats), merit_axes=merit_axes))
+def _input(repeats: tuple[int, int], *, merit_axes: tuple[MeritAxis, ...] = BOTH, varied: bool = False) -> ReportInput:
+    return analyst_input(campaign_over(_trials(repeats, varied=varied), merit_axes=merit_axes))
 
 
 def _contrast(held: ReportInput, arm: str, measure: str) -> Contrast:
@@ -137,16 +152,28 @@ def test_a_comparison_over_uneven_repeats_states_no_luck_and_says_why(measure: s
 
 @pytest.mark.parametrize("measure", [CHECKED, FLOOR_COST_MEASURE])
 def test_a_comparison_over_even_repeats_states_its_luck(measure: str) -> None:
-    held = _input(EVEN)
+    held = _input(EVEN, varied=True)
     contrast = _contrast(held, FAST, measure)
 
-    assert contrast.luck == (1.0 if measure == CHECKED else pytest.approx(2 / 2**CASES))
+    assert contrast.luck is not None
+    assert contrast.luck == 1.0 if measure == CHECKED else contrast.luck < SIGNIFICANCE_ALPHA
     assert contrast.luck_withheld is None
     (cell,) = _cells(held, "contrasts", FAST, (measure,))
     printed, said = _page_one(held, FAST, measure)
     # Read among several comparisons, half the time and more is said as often.
     assert "%" in cell or cell == "often"
     assert printed != [LUCK_UNKNOWN] and said == []
+
+
+def test_a_change_every_case_shares_on_a_measure_with_no_range_states_no_luck_and_says_why() -> None:
+    """No test here can read it. The campaign is decided on it all the same, so it is not judged and is no lead."""
+    held = _input(EVEN)
+    contrast = _contrast(held, FAST, FLOOR_COST_MEASURE)
+
+    assert (contrast.luck, contrast.luck_withheld, contrast.lead) == (None, "constant", False)
+    assert _cells(held, "contrasts", FAST, (FLOOR_COST_MEASURE,)) == [LUCK_WITHHELD["constant"].short]
+    printed, said = _page_one(held, FAST, FLOOR_COST_MEASURE)
+    assert printed == [LUCK_UNKNOWN] and said == [], "and its repeats are not why"
 
 
 @pytest.mark.parametrize("repeats", [UNEVEN, UNEVEN[::-1]], ids=["the candidate run less", "the control run less"])
@@ -198,9 +225,9 @@ def test_with_no_control_a_cost_s_parts_are_held_to_the_same_rule(times: int, st
     assert own.luck == contrast.luck, "its own calls are the whole of its cost"
 
 
-def _aspect(repeats: tuple[int, int]) -> AnalysisContextBundle:
+def _aspect(repeats: tuple[int, int], *, varied: bool = False) -> AnalysisContextBundle:
     """The one aspect's evidence, with the arms run ``repeats`` times a case."""
-    return aspect_bundle(_trials(repeats), merit_axes=BOTH)[1]
+    return aspect_bundle(_trials(repeats, varied=varied), merit_axes=BOTH)[1]
 
 
 @pytest.mark.parametrize(("repeats", "withheld"), [(UNEVEN, True), (EVEN, False)])
@@ -209,7 +236,7 @@ def test_a_bundle_stored_before_a_comparison_carried_its_counts_is_held_to_the_s
 ) -> None:
     """Such a bundle's comparisons carry no ``case_observations``: how many trials each value averages is then the pass
     rate's own count, and a comparison stored without its values reads the floor contrast's."""
-    aspect = _aspect(repeats)
+    aspect = _aspect(repeats, varied=True)
     compared = [one for family in aspect.multiple_comparisons.families for one in family.comparisons]
     assert {one.name for one in compared} == {CHECKED, FLOOR_COST_MEASURE}
     assert any(floor.case_trials is not None for floor in aspect.floor_contrasts), "the pass rate counts its trials"

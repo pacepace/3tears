@@ -2,9 +2,9 @@
 
 :func:`completeness_disclosure` says how much of a run's planned work produced a usable measurement, and
 :func:`degraded_run_disclosures` collects that sentence for every degraded run a projection pools.
-:func:`bundle_stopped_short` says whether a reading over a bundle may open with a verdict, and
-:func:`unfinished_opening` what it opens with where it may not, and :func:`gate_rule` which rule of the verdict chain
-stops a reading over a bundle being read at all.
+:func:`bundle_stopped_short` says which runs of a bundle did not finish, :func:`bundle_has_no_verdict` whether that leaves
+the reading with no verdict to open with, :func:`unfinished_opening` what is said of those runs, and :func:`gate_rule` which
+rule of the verdict chain stops a reading over a bundle being read at all.
 """
 
 from __future__ import annotations
@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterable
 from typing import TYPE_CHECKING, Final, Literal
 
 from threetears.evals.analysis.run_ending import RunEnding, StoppedShort, stopped_short
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
 
 if TYPE_CHECKING:
@@ -115,8 +116,10 @@ def degraded_run_disclosures(runs: Iterable[EvalRun]) -> dict[str, str]:
 
 
 __all__ = [
+    "bundle_has_no_verdict",
     "bundle_stopped_short",
     "unfinished_opening",
+    "unplaced_runs_said",
     "completeness_disclosure",
     "DEGRADED_RUN_CLAUSE",
     "degraded_run_disclosures",
@@ -125,8 +128,7 @@ __all__ = [
 
 
 def bundle_stopped_short(bundle: AnalysisContextBundle) -> StoppedShort | None:
-    """Whether a reading over ``bundle`` may open with a verdict, as every page asks it: None when it may, else the
-    member runs that did not finish (:func:`~threetears.evals.analysis.run_ending.stopped_short`), each with why its
+    """The member runs of ``bundle`` that did not finish, or None when every one did (:func:`~threetears.evals.analysis.run_ending.stopped_short`), each with why its
     record says it ended (``RunSummary.ended_because``; none on a bundle assembled before that was carried).
 
     :param bundle: The campaign's evidence.
@@ -139,15 +141,53 @@ def bundle_stopped_short(bundle: AnalysisContextBundle) -> StoppedShort | None:
     )
 
 
-def _unfinished_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> list[str]:
-    """What stopped each unfinished run of ``bundle``, a sentence each with its closing stop, as a page opens with
-    them in place of a verdict; empty when every run completed (:func:`bundle_stopped_short`).
+def bundle_has_no_verdict(bundle: AnalysisContextBundle) -> bool:
+    """Whether a run of ``bundle`` that did not finish leaves the reading no verdict to open with, as every page asks it.
+
+    A campaign waits for a run only on the versions that read it (``VersionsCounted.unfinished``), so where it judges another,
+    the page says each version's own sentence, the waiting one's that it is not judged yet. A bundle that names no version
+    waiting (a quick comparison, one aspect read without its campaign's others) judges none beside an unfinished run.
+
+    :param bundle: The aspect's evidence.
+    :return: True where a run did not finish and no version is judged; False where every run completed.
+    """
+    return bundle_stopped_short(bundle) is not None and not _judges_a_version(bundle)
+
+
+def _judges_a_version(bundle: AnalysisContextBundle) -> bool:
+    """Whether a campaign with a run still to finish judges some version on the aspect all the same, at a look that may call
+    a difference: one tested against the control, or with no control two with results, neither of which waits for a run or
+    came late."""
+    versions, looks = bundle.versions_counted, bundle.reading_scope.looks
+    if versions is None or versions.counted is None:
+        return False
+    if looks is not None and not read_share(looks.planned, looks.taken):
+        return False
+    held_back = {*versions.unfinished, *versions.late}
+    if bundle.design.control_arm is None:
+        return sum(1 for board in bundle.scoreboard if board.variant_key not in held_back) > 1
+    return any(
+        comparison.verdict != "untested"
+        and held_back.isdisjoint((comparison.control.variant_key, comparison.contrast.variant_key))
+        for family in bundle.multiple_comparisons.families
+        if family.decided_by is not None
+        for comparison in family.comparisons
+    )
+
+
+def _unfinished_sentences(
+    bundle: AnalysisContextBundle, arm: Callable[[str], str], *, unplaced: bool = False
+) -> list[str]:
+    """What stopped each unfinished run of ``bundle``, a sentence each with its closing stop: that there is no verdict, or,
+    where the campaign judges another version (:func:`bundle_has_no_verdict`), none on the one it is of. Empty when every
+    run completed (:func:`bundle_stopped_short`).
 
     A run is named by its arm (``v2's run``), by its id too where the arm has several runs, and as ``The run`` where
     the bundle reads one arm; a run the realized design places in no arm by its id.
 
     :param bundle: The campaign's evidence.
     :param arm: Names an arm by its variant key, as every table of the report does.
+    :param unplaced: Only the runs the realized design places in no arm.
     :return: The sentences.
     """
     short = bundle_stopped_short(bundle)
@@ -156,6 +196,7 @@ def _unfinished_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], st
     design = bundle.design
     placed = [*([design.control_arm] if design.control_arm is not None else []), *design.contrasts]
     arm_of = {run_id: each for each in placed for run_id in each.run_ids}
+    none = bundle_has_no_verdict(bundle)
 
     def who(ending: RunEnding) -> str:
         of = arm_of.get(ending.run_id)
@@ -165,11 +206,27 @@ def _unfinished_sentences(bundle: AnalysisContextBundle, arm: Callable[[str], st
             return "The run"
         return f"{arm(of.variant_key)}'s run{'' if len(of.run_ids) == 1 else f' {ending.run_id}'}"
 
-    return [f"{sentence.rstrip('.')}." for sentence in short.sentences(who)]
+    def on(ending: RunEnding) -> str:
+        of = arm_of.get(ending.run_id)
+        return "" if none else f" on {'its version' if of is None else arm(of.variant_key)}"
+
+    kept = StoppedShort(tuple(one for one in short.endings if not unplaced or one.run_id not in arm_of))
+    return [f"{sentence.rstrip('.')}." for sentence in kept.sentences(who, on)]
+
+
+def unplaced_runs_said(bundle: AnalysisContextBundle) -> list[str]:
+    """What stopped each unfinished run of ``bundle`` that no arm holds a result of, a sentence each, by its id: no reading
+    names its version, so a page that says each version's own sentence says this of it.
+
+    :param bundle: The aspect's evidence.
+    :return: The sentences; empty where every unfinished run is on an arm the aspect reads.
+    """
+    return _unfinished_sentences(bundle, str, unplaced=True)
 
 
 def unfinished_opening(bundle: AnalysisContextBundle, arm: Callable[[str], str]) -> tuple[str, str] | None:
-    """What a reading over ``bundle`` opens with in place of a verdict where a run of it did not finish, or None when
+    """What is said of the runs of ``bundle`` that did not finish, which a reading with no verdict
+    (:func:`bundle_has_no_verdict`) opens with, or None when
     every run completed: what stopped each run, and that followed by what the readings below still count and the remedy
     (:meth:`~threetears.evals.analysis.run_ending.StoppedShort.pooled`).
 

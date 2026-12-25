@@ -72,8 +72,8 @@ here has followed through.
 
 **A step that is more evidence is planned** (:func:`plan_of`) against the rule that lifts its caveat, on the
 interval that rule reads: a gate's borderline is lifted when the figure's two-sided interval, at its table's stated
-level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettled reading when its nominal interval
-(``within_interval``, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`) clears the margin's line
+level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettled reading when the interval its margin
+is read on (``within_interval``, two-sided at what its look may spend) clears the margin's line
 (:func:`~threetears.evals.analysis.answer.unsettled_arms`). Its size is the cases a design needs for that two-sided
 interval, centred on today's estimate, to clear that line four times in five, at
 :data:`~threetears.evals.analysis.separation.POWER`: a reading's by the one rule every size of a reading is read by
@@ -153,6 +153,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     lead_aspect,
+    margin_rerun_level,
     measures_named,
     on_aspect,
     rerun_of,
@@ -166,7 +167,6 @@ from threetears.evals.analysis.separation import (
     level_share,
     line_cases_to_settle,
     reading_cases_to_settle,
-    reading_rerun_level,
     stat_spread,
 )
 from threetears.evals.analysis.checks import Check, Looks
@@ -1060,6 +1060,11 @@ _WITHIN: Final = frozenset({"within_margin", "equivalent"})
 _CLAIMS: Final = _CALLS | _WITHIN
 
 
+def _reads_within(row: Reading) -> bool:
+    """Whether a pass rate is shown within the drop its aspect accepts, called worse or not."""
+    return row.within_margin or row.reading in _WITHIN
+
+
 def _inside_a_margin(report_input: ReportInput, aspect: Aspect, *, paid: bool) -> list[str]:
     """The aspect's contrasts shown inside a margin, by reading, where each look pays for that (``paid``), as it does for a
     measure's own margin on what a campaign is decided on, or where none does. The pass rate inside the drop the aspect
@@ -1087,11 +1092,16 @@ def _inside_a_margin(report_input: ReportInput, aspect: Aspect, *, paid: bool) -
 
 def _aspect_calls(report_input: ReportInput, aspect: Aspect) -> list[str]:
     """Every claim the aspect holds that pays for its looks, by reading: a row's call of better or worse, a contrast's, and
-    a contrast shown inside its own measure's margin (:func:`_inside_a_margin`)."""
+    a drop shown inside a margin, the one the aspect accepts on its pass rate or a contrast's own measure's
+    (:func:`_inside_a_margin`)."""
     return list(
         dict.fromkeys(
             [
-                *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if row.reading in _CALLS),
+                *(
+                    f"{aspect.id}/{_PASSED}"
+                    for row in aspect.readings
+                    if row.reading in _CALLS or (_reads_within(row) and row.within_level is not None)
+                ),
                 *(
                     f"{aspect.id}/{contrast.measure}"
                     for contrast in report_input.contrasts
@@ -1104,12 +1114,12 @@ def _aspect_calls(report_input: ReportInput, aspect: Aspect) -> list[str]:
 
 
 def _aspect_held(report_input: ReportInput, aspect: Aspect) -> list[str]:
-    """Every claim of no worse or of safety the aspect holds that no look pays for, by reading: a pass rate shown within the
-    drop the aspect accepts, a quick comparison's change inside its measure's margin, a floor or guardrail read held. A look
-    a plan does not allow for loosens each."""
+    """Every claim of no worse or of safety the aspect holds that no look pays for, by reading: a floor or guardrail read
+    held, a quick comparison's change inside its measure's margin, and a pass rate shown within the drop the aspect accepts
+    on an input built before that claim paid (``Reading.within_level``). A look a plan does not allow for loosens each."""
     found: list[str] = []
     for reading in (
-        *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if row.within_margin or row.reading in _WITHIN),
+        *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if _reads_within(row) and row.within_level is None),
         *_inside_a_margin(report_input, aspect, paid=False),
         *(
             f"{aspect.id}/{_PASSED}"
@@ -1182,8 +1192,8 @@ def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
 
     **A call of better or worse pays for its looks**, planned or not, so a look nobody planned loosens none: the caveat
     says how strictly this look was judged (``CaveatEntry.call_alpha``) and names a call only where :func:`unkept_plan`
-    does not show the level held; so does a reading shown inside its own measure's margin. **A claim that the pass rate is no
-    worse than its margin, or of safety** (:func:`_aspect_held`) is paid for by a plan alone,
+    does not show the level held; so does a drop shown inside the margin its aspect or its measure accepts. **A claim of
+    safety** (:func:`_aspect_held`: a floor or a guardrail read held) is paid for by a plan alone,
     so every look past it, or past the first with none, loosens it, and it is named. A plan declared after the first look
     is none (``Looks.late_plan``).
 
@@ -1866,8 +1876,8 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     """The plan that settles a candidate's reading against its margin's line, or with no margin against no change, at the
     level a rerun of it is judged at, which its ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints
     one size for one rerun. Against a margin
-    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`): inside it the nominal interval's, which is what
-    lifts an unsettled reading, tightened under a plan of looks; past it the reading's own. Against no change
+    (:func:`~threetears.evals.analysis.report_margins.margin_rerun_level`): inside it what the campaign's next look may
+    spend; past it the reading's own. Against no change
     (:func:`~threetears.evals.analysis.report_margins.rerun_of`): the campaign's next look at every row it is decided on,
     or on fresh cases a new campaign's one look, which it is to declare. The size is
     the cases at which the rule that decides the claim calls the change in four reruns of five
@@ -1903,12 +1913,7 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
             return Plan(unsized="past_any_plan")
         test = "sign_flip"
     else:
-        level = reading_rerun_level(
-            level_share(reading.confidence),
-            change=change,
-            line=line,
-            planned_looks=None if aspect.looks is None else aspect.looks.planned,
-        )
+        level = margin_rerun_level(aspect, reading, line=line, fresh=fresh)
     per_case = None if case_spread is None else float(case_spread)
     try:
         needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate, test=test)

@@ -329,15 +329,15 @@ margin: Advice: keep high. low could be up to 14 points behind high, past the 5 
 margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 16 points worse or 15 better. The margin is read by its own test, which allows low to be as much as 14 points worse. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
 | margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (no clear difference (luck 77%); unclear against the margin) |
-| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |
+| low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |
 | Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
 ```
 
 **The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
-leave room for low effort to be 14 points worse. The second row is the page's **To settle** table: about 125 invoices if
-the two really are alike, 206 if they differ as much as this run saw, and either costs cents to run.
+leave room for low effort to be 14 points worse. The second row is the page's **To settle** table: about 178 invoices if
+the two really are alike, 293 if they differ as much as this run saw, and either costs cents to run.
 
-Before you write 100 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
+Before you write 150 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
 margin allows 50 more of those 1,000 to need a person. At these prices no case count makes that a good trade, and you
 know it for free. [How many cases](building-an-inventory.md#how-many-cases) has the counts for other differences.
 

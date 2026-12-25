@@ -188,8 +188,9 @@ matrix's last row, `All aspects (equal weight)`.
 
 **The readings.** A change reads each candidate on each aspect as **shown better** (its gain's interval lies wholly
 above zero), **shown worse** (its drop's interval lies wholly past the aspect's margin), **no worse than the margin**
-(neither, and its drop's interval at 95%, the floor's own, lies wholly within the margin: `within_margin` in the
-JSON) or **unclear**. An aspect declaring no margin is never no worse than one: asked a question it is a superiority
+(neither, and its drop's interval lies wholly within the margin: `within_margin` in the JSON) or **unclear**. The
+interval a margin is read on pays for its looks, as a call does: 95% where one look was planned, 97.5% at a first look
+where none was, 99.2% at a second. An aspect declaring no margin is never no worse than one: asked a question it is a superiority
 question, shown worse where its drop's interval lies wholly below zero and **no call** where neither
 side clears; asked none, it is never shown worse. "Shown worse" is a
 drop past the margin, which is worse than the control; "no worse than the margin" says the margin, since within it
@@ -214,11 +215,12 @@ own range.
 drops corrected apart (Holm), so each candidate's gains and its drops are each shown wrongly at most 2.5% of the time.
 There is no correction across candidates: with several, one of them is shown better or worse by chance more often.
 A choice's pairs have no direction, so every pair on every aspect is one family. Each row's interval is read at the
-level its row was tested at, so a reading and its interval never disagree, and a campaign of one aspect reads at
-95%, as a floor does, so a floor and the reading on the same margin cannot disagree
-([why](measuring-soundly.md#one-family-per-candidate)). A row no worse than the margin is not corrected: it is the
-floor's own reading of the pass rate at 95%, so a `RateDrop` floor on the pass rate at the margin's points and the
-row read one interval and say one thing. Where a floor and a row still part, on the points they read against or on
+level its row was tested at, so a reading and its interval never disagree
+([why](measuring-soundly.md#one-family-per-candidate)). A row no worse than the margin is not corrected over the
+aspects. It is read by the floor's own test of the pass rate, so under a plan of looks a `RateDrop` floor on the pass
+rate at the margin's points and the row read one interval and say one thing. With no plan the row pays for its looks and
+the floor, read at 95% at every look, does not: the floor may hold where the row is still unclear, and never the other
+way round. Where a floor and a row part, on that, on the points they read against or on
 a check's rate the floor also reads, the cell is marked with the floor's status. Where a contrast in an aspect's fold
 reads the very per-case values a row reads and reaches another verdict (a row shown better, its contrast not
 separated), one line under the matrix names both and the interval each was read on: the row's is bounded and
@@ -229,11 +231,12 @@ looser one sits inside the stricter.
 **To settle.** One table, **To settle**, says for each unclear reading of a change about how many cases would settle
 it, if no difference and if as observed, with the cost: a row left unclear against its margin, read on the pass rate,
 and each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
-and four runs in five of that many settle it, on the test that reads the row, at 95%, if new cases vary as this run's
+and four runs in five of that many settle it, on the test that will read it, at the level of the campaign's next look (a
+floor's at 95%, or tighter under a plan of looks), if new cases vary as this run's
 did. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
 cases that reach it; its cost is over the two arms the row compares. The two counts on one arm and
-aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names) or
-reads them against other points than the margin; where they would not, the two are one row
+aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names),
+reads them against other points than the margin, or is read at 95% where no looks were planned; where they would not, the two are one row
 (`no worse than the 10-point margin, and the 10-point floor holds`). **Decided by** names the rate deciding the floor's as-observed
 count; its no-difference count may be another rate's.
 

@@ -191,8 +191,8 @@ async def test_3b_thirty_invoices_cannot_show_low_effort_within_five_points_and_
     assert "The margin is read by its own test, which allows low to be as much as 14 points worse." in printed[1]
     page = campaign_report_markdown(result.page).splitlines()
     assert (
-        "| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its "
-        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |"
+        "| low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its "
+        "interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |"
     ) in page
     # What the saving is worth beside that margin: both arms' cost, on the scoreboard's scale.
     assert any(
@@ -304,7 +304,7 @@ async def test_3c_its_page_leads_on_its_question_s_measure_with_the_guardrail_v2
     assert module.invoices.margin is None and result.margin is None
     assert (
         "| invoices | v2 | 30 | 73 of 90 trials | 88 of 90 trials | +17 pts | 12% of the time | no clear difference | -4 to "
-        "+37 | -1 to +26 | — | No call |"
+        "+37 | — | No call |"
     ) in lines
     assert "no worse than the margin" not in "\n".join(lines)
 

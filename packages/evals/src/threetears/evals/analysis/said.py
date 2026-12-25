@@ -44,6 +44,8 @@ class SaidFigure:
         reads past itself; None for a figure stated as itself, rounded to the nearest.
     :ivar margin: For a bound, the margin the sentence compares it with (``within 2.5 points (it is at most 2.4)``),
         which its printed figure never crosses, as it never crosses zero; None for none.
+    :ivar nearest: For a bound, whether it rounds to the nearest where that crosses neither line, as an interval's end does,
+        because the page states that interval beside it.
     """
 
     value: float
@@ -51,6 +53,7 @@ class SaidFigure:
     measure: str | None = None
     bound: Literal["lower", "upper"] | None = None
     margin: float | None = None
+    nearest: bool = False
 
 
 @dataclass(frozen=True)
@@ -80,6 +83,13 @@ class Said:
                 elif not isinstance(piece, str) or piece:
                     held.append(piece)
         return cls(tuple(held))
+
+    def nearest(self) -> Said:
+        """The sentence with its bounds rounded to the nearest (:attr:`SaidFigure.nearest`).
+
+        :return: The sentence.
+        """
+        return Said(tuple(part if isinstance(part, str) else replace(part, nearest=True) for part in self.parts))
 
     def __add__(self, other: str | Said) -> Said:
         return Said.of(self, other)

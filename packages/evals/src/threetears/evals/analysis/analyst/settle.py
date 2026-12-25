@@ -167,8 +167,8 @@ _AGAINST_MARGIN = (
     "holds only when each does. Two arms that share too few cases to pair are counted as if they "
     "ran different cases, which asks for more. Where every case read alike no size can be promised: unsettled says "
     "the fewest cases that could settle it. The level is the one the rerun is judged at, which level states: inside "
-    "the line 95%, tighter under a plan of looks; past a margin the reading's family level, past a floor 95%. The "
-    "two-sided "
+    "a margin what the campaign's next look may spend, inside a floor 95%, tighter under a plan of looks; past a margin "
+    "the reading's family level, past a floor 95%. The two-sided "
     "sizes are the ones a page reads; the one-sided are smaller and no page reads a claim on them. Settles says which "
     "side today's change is on; cost_needed and its siblings say about what each size costs"
 )

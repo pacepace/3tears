@@ -335,19 +335,23 @@ def plan_unshown(
     )
 
 
-def margin_unshown(looks: Looks | None) -> bool:
+def margin_unshown(looks: Looks | None, *, paid: bool) -> bool:
     """Whether the level a claim of no worse than a margin is read at is not shown to hold over the looks an aspect had.
 
-    A call of better or worse pays for the looks before it, planned or not; a margin's claim is read at one level at
-    every look, which only a plan tightens. So a look past the plan, or a second with none, loosens it, as does whatever
-    leaves the level of the bounded test it is read by not shown (:func:`plan_unshown`).
+    The margin an aspect accepts on its pass rate pays for the looks before it, planned or not, as a call of better or worse
+    does. A floor is read at one level at every look, which only a plan tightens, as that margin was before it paid: a look
+    past the plan, or a second with none, loosens it. Either is loosened by whatever leaves the level of the bounded test
+    it is read by not shown (:func:`plan_unshown`).
 
     :param looks: The aspect's looks; None for none.
+    :param paid: Whether the claim pays for its looks (the reading states the level it was read at,
+        ``Reading.within_level``).
     :return: Whether a page says that level of each look.
     """
     if looks is None:
         return False
-    return (looks.taken or 0) > (looks.planned or 1) or plan_unshown(looks, ("bounded",)) is not None
+    loosened = not paid and (looks.taken or 0) > (looks.planned or 1)
+    return loosened or plan_unshown(looks, ("bounded",)) is not None
 
 
 def plan_condition(level: str, unkept: UnkeptPlan, readings: Sequence[str], *, held: str = CALLS_HELD) -> str:
@@ -419,7 +423,9 @@ def looks_of(report_input: ReportInput, aspect: str | None) -> Looks | None:
     return next((looks for looks in held if plan_unshown(looks) is not None), held[0] if held else None)
 
 
-def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure, *, margin: bool = False) -> Figure:
+def at_each_look(
+    report_input: ReportInput, aspect: str | None, figure: Figure, *, margin_paid: bool | None = None
+) -> Figure:
     """An interval's level as a key cites it: as it stands where it is shown to hold over the looks the aspect's
     comparisons had, else said of each look (``97.5% at each look``), so no sentence citing it states a level repeated
     reading has spent.
@@ -427,11 +433,13 @@ def at_each_look(report_input: ReportInput, aspect: str | None, figure: Figure, 
     :param report_input: The report input.
     :param aspect: The aspect the interval is read on; None for a family's that names none.
     :param figure: The level, a number or as the input's text.
-    :param margin: Whether the interval is one a margin is read on, which no look pays for (:func:`margin_unshown`).
+    :param margin_paid: On an interval a margin is read on, whether that claim pays for its looks
+        (:func:`margin_unshown`); None on any other.
     :return: The figure, said of each look where the level is not shown to hold over them all.
     """
     looks = looks_of(report_input, aspect)
-    if not (margin_unshown(looks) if margin else plan_unshown(looks)):
+    unshown = plan_unshown(looks) is not None if margin_paid is None else margin_unshown(looks, paid=margin_paid)
+    if not unshown:
         return figure
     if figure.kind == "text":
         return replace(figure, value=f"{figure.value}{AT_EACH_LOOK}")

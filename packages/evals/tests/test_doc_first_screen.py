@@ -719,7 +719,7 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
 ) -> None:
     """Of the page's own words: a plain paired test where a gap is shown over the campaign's 16 comparisons, or, on a quick
     comparison, at the edge of "likely", whose level the line names, since a launch estimate reads the same run at another;
-    never the stricter test, whose size is in Method under what it reads, a margin or a floor (owner ruling, 2026-12-24: it
+    never the stricter test, whose size is in Method under what it reads, a margin (owner ruling, 2026-12-24: it
     no longer decides better or worse)."""
     given = (_tests(*[(0.05, -0.1)] * len(spreads)), _spreads(*spreads), *([make_quick] if quick else []))
     held = _input(*given)
@@ -740,7 +740,7 @@ def test_one_line_first_under_the_table_says_how_big_a_gap_may_not_show_in_the_p
         assert form(page).count(line) == 1
         assert form(page).index(line) < form(page).index("true change likely lies")
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
-    assert "which a margin or a floor is read by, would usually call a gap in pass rate" in method
+    assert "which a margin is read by, would usually call a gap in pass rate" in method
     assert all(f"{points}" in method for points in strict) and (not quick or max(strict) > max(gaps))
     assert "would usually call a gap in pass rate" not in above_appendix_text(page)
 
@@ -759,11 +759,11 @@ def _in_common(shared: int, *, of: int) -> _Change:
 
 def test_the_gap_a_page_can_miss_is_read_on_the_cases_both_arms_ran() -> None:
     """Two arms of 40 cases with 20 in common are read on those 20 alone, so that is the run the sizes are for, in the
-    page's own words and for the test a margin is read by: 40 cases would tell 19 points, or 18."""
+    page's own words and for the test a margin is read by, at a first look's level: 40 cases would tell 19 points, or 20."""
     page = _page(given=(_spreads(30.0), _in_common(20, of=40)))
     assert page.compare is not None and "smaller than about 29 points" in page.compare.missed
     (method,) = [term.text for term in page.method if term.term == "Page one's table"]
-    assert "31 points" in method
+    assert "36 points" in method
     assert [round(paired_detectable_difference(cases, 30.0, alpha=0.05 / 16)) for cases in (20, 40)] == [29, 19]
 
 

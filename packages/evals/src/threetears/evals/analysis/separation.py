@@ -159,7 +159,7 @@ from dataclasses import dataclass
 from statistics import NormalDist
 from typing import Literal, NamedTuple
 
-from threetears.evals.analysis.significance import looks_confidence, read_share
+from threetears.evals.analysis.significance import look_parts, looks_confidence, read_share
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, paired_detectable_difference, paired_t_power
 from threetears.evals.kernel.numbers import round_half_even, spell_count
 
@@ -175,6 +175,7 @@ __all__ = [
     "independent_difference",
     "level_share",
     "line_cases_to_settle",
+    "margin_rerun_parts",
     "reading_cases_to_settle",
     "reading_detectable_gap",
     "reading_rerun_level",
@@ -947,13 +948,28 @@ def reading_cases_to_settle(
     return _unpaired_cases_to_separate(rate / 100, change / 100, line / 100, level, sided=sided, power=power)
 
 
-def reading_rerun_level(stated: float | None, *, change: float, line: float, planned_looks: int | None = None) -> float:
+def margin_rerun_parts(planned: int | None, taken: int | None) -> int:
+    """Into how many parts a rerun's look cuts the error of a claim that a pass rate stays inside the margin its aspect
+    accepts (:func:`~threetears.evals.analysis.significance.look_parts`): the campaign's next look's with no plan, and
+    under one the parts every look it plans shares.
+
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken; None where they were never recorded, which reads as one.
+    :return: The parts.
+    """
+    return planned or look_parts(None, (taken or 1) + 1) or 1
+
+
+def reading_rerun_level(
+    stated: float | None, *, change: float, line: float, planned_looks: int | None = None, taken: int | None = None
+) -> float:
     """At what level the bounded test will read a rerun of a reading against its margin's or its floor's line, two-sided:
     the one rule for every such size a page prints for it. (Against no change, :func:`rerun_read`.)
 
-    - **Inside the line**: the claim is "no worse than the margin", a claim of safety read on the nominal interval with
-      no correction over aspects (:data:`DEFAULT_LEVEL`), and under a plan of looks at the tighter level every look's
-      claim of safety is read at (:func:`~threetears.evals.analysis.significance.looks_confidence`).
+    - **Inside the line**: the claim is "no worse than the margin", a claim of safety read with no correction over
+      aspects. An aspect's margin (``taken``) pays for its looks, planned or not (:func:`margin_rerun_parts`). A floor is
+      read at the nominal level (:data:`DEFAULT_LEVEL`), and under a plan of looks at the tighter one every look's claim of
+      safety is read at (:func:`~threetears.evals.analysis.significance.looks_confidence`).
     - **Past it**: the claim is a drop past the margin, read at the level the reading's interval states. Where it states
       none the nominal one is read.
 
@@ -961,10 +977,13 @@ def reading_rerun_level(stated: float | None, *, change: float, line: float, pla
     :param change: Today's change, in points.
     :param line: The margin's or floor's line the rerun is read against, in points.
     :param planned_looks: The looks the aspect's design declares; None where it declares none.
+    :param taken: The looks the aspect has had, where the line is its margin's; None for a floor's.
     :return: The level, as a share.
     """
     if change > line:
-        return looks_confidence(DEFAULT_LEVEL, planned_looks)
+        return looks_confidence(
+            DEFAULT_LEVEL, planned_looks if taken is None else margin_rerun_parts(planned_looks, taken)
+        )
     return DEFAULT_LEVEL if stated is None else stated
 
 

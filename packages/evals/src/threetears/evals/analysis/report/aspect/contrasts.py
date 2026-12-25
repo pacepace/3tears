@@ -21,7 +21,6 @@ from threetears.evals.analysis.bundle.schema import (
     TRIAL_PASS_NAME,
 )
 from threetears.evals.analysis.bundle.comparisons import (
-    margin_holds_the_change,
     question_margin,
     read_by_bet,
     reading_range,
@@ -141,6 +140,7 @@ from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
     UNPAIRED_PROJECTION_CAP,
     bet_decided_at,
+    interval_holds,
 )
 from threetears.evals.analysis.style import evidence_grade, unread_trials_said
 from threetears.evals.kernel.claims.readings import claim_reading_is_share
@@ -433,7 +433,9 @@ def contrast_advice(
         if comparison.held_back == "lost" and not switching and (margin is not None or lead > 0):
             action = advice_words("keep", verdict.arm, verdict.control, on=on)
             return f"{action} {advice_lost_words(verdict.arm, allowed=allowed)}"
-        if comparison.held_back == "disagree" and (margin is None or not margin_holds_the_change(comparison)):
+        if comparison.held_back == "disagree" and (
+            margin is None or not interval_holds(comparison.bounded_interval, comparison.delta)
+        ):
             return f"{advice_words('keep', verdict.arm, verdict.control, on=on)} {ADVICE_CASES_DISAGREE}"
         if switching:
             # A question with a margin is answered by the margin's own reading, and its caveat says how far that reaches.
@@ -508,7 +510,7 @@ def _margin_worst(bundle: AnalysisContextBundle, comparison: FamilyComparison) -
         or comparison.advice is None
         or comparison.verdict == "improved"
         or comparison.bounded_interval is None
-        or not margin_holds_the_change(comparison)
+        or not interval_holds(comparison.bounded_interval, comparison.delta)
     ):
         return None
     low, high = comparison.bounded_interval
@@ -1910,7 +1912,8 @@ def _contrasts_tables(
     exploratory: bool = False,
 ) -> list[ReportBlock]:
     """The contrasts table over ``laid``'s rows and its statistics folded beneath it; ``exploratory`` titles them as
-    an aspect's leads, under names of their own."""
+    an aspect's leads, under names of their own. A lead read by its luck says one range, its row's: the fold gives no
+    second."""
     shown, statistics, levels = laid.shown, laid.statistics, laid.levels
     control = _control_key(bundle)
     guaranteed = [
@@ -1953,14 +1956,16 @@ def _contrasts_tables(
         ),
         TableColumn(key="cases", header="Cases", term="cases"),
     ]
-    called = (
-        [
-            TableColumn(key="interval", header=interval_head, term="interval"),
-            TableColumn(key="called", header=CALLED_HEADER),
-        ]
-        if laid.lucky
-        else []
-    )
+    called = [
+        *(
+            [TableColumn(key="interval", header=interval_head, term="interval")]
+            if laid.lucky and not exploratory
+            else []
+        ),
+        # Why no test could read a change, and what would let one, is said here alone.
+        *([TableColumn(key="called", header=CALLED_HEADER)] if laid.lucky or "constant" in laid.withheld else []),
+    ]
+    held = {column.key for column in called}
     titled = "Calls and statistics" if laid.lucky and not exploratory else "Statistics"
     against = f"against {arm(control)}" if control is not None else "against the control"
     return [
@@ -1995,7 +2000,7 @@ def _contrasts_tables(
                 TableColumn(key="p_adjusted", header="Adjusted p", term="adjusted p"),
             ],
             rows=[
-                {key: cell for key, cell in row.items() if laid.lucky or key not in ("interval", "called")}
+                {key: cell for key, cell in row.items() if key in held or key not in ("interval", "called")}
                 for row in statistics
             ],
             order="row for row as the contrasts above",

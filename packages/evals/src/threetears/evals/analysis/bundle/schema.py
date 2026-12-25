@@ -2654,7 +2654,7 @@ class ComparisonFamily(EvalDocumentModel):
         exclude_if=lambda value: value is None,
         description=(
             "On a campaign's family, the level of each comparison's `bounded_interval`, which a claim of no worse than a "
-            "margin reads: 1 − alpha over the aspect's own deciding rows, and over the looks planned where any are. On a "
+            "margin reads: 1 − what this look may spend of alpha, over the aspect's own deciding rows. On a "
             "quick question decided by a bet that leans to neither side, 1 − 2 alpha / family_size. None on leads and "
             "every other quick comparison, whose `bounded_interval` is at `interval_level`."
         ),

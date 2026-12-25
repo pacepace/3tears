@@ -54,6 +54,8 @@ from threetears.evals.analysis.stats import (
     unread_samples,
     holm_adjust,
     interval_clears,
+    INTERVAL_ROUNDING,
+    interval_holds,
     interval_permits_separation,
     no_spread_p,
     paired_equivalence,
@@ -95,6 +97,7 @@ from threetears.evals.analysis.shown import (
 )
 from threetears.evals.analysis.significance import (
     SeparationTest,
+    look_parts,
     look_sizes,
     looks_alpha,
     looks_confidence,
@@ -1985,10 +1988,6 @@ class _AdviceRule(NamedTuple):
     points: float | None = None
 
 
-#: How far a change may sit past an interval's end and be taken for the end itself: past what the search for one resolves.
-_INTERVAL_ROUNDING = 1e-6
-
-
 def _past_its_margin(one: _Tested, rule: _AdviceRule) -> LostTrials | None:
     """What the trials the setup lost leave open of the claim that the arm is no worse than the question's margin
     (:func:`~threetears.evals.analysis.shown.lost_trials`); None where they leave nothing open, or it has none."""
@@ -2010,7 +2009,7 @@ def _parted(one: _Tested, level: float) -> bool:
     )
     control, contrast = one.bet_samples
     change = math.fsum(theirs - ours for ours, theirs in zip(control, contrast, strict=True)) / len(control)
-    return drawn is None or not drawn[0] - _INTERVAL_ROUNDING <= change <= drawn[1] + _INTERVAL_ROUNDING
+    return not interval_holds(drawn, change)
 
 
 def _row_held(
@@ -2064,26 +2063,15 @@ def _row_held(
     return None
 
 
-def margin_holds_the_change(comparison: FamilyComparison) -> bool:
-    """Whether the change over all of a quick comparison's cases lies inside the interval its margin is read on: where it
-    does not, the cases disagree on the margin's own test too, and it says nothing of them all."""
-    within, change = comparison.bounded_interval, comparison.delta
-    return (
-        within is not None
-        and change is not None
-        and within[0] - _INTERVAL_ROUNDING <= change <= within[1] + _INTERVAL_ROUNDING
-    )
-
-
 def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule) -> ComparisonFamily:
     """``family``, a quick comparison's, corrected and advised, with each row that can claim nothing (:func:`_row_held`)
     called neither better nor worse, given no interval and advised to keep the control, whichever bet read it.
 
     What a margin reads on it stands, as a campaign's does: "no worse than a margin" is read by its own test, and its
-    advice with it. Two things end that. Where the cases disagree on that test too (:func:`margin_holds_the_change`), it is
-    not equivalent either, and is advised to keep the control; and so is one the lost trials could take past its margin. A
-    row held for its lost trials is never equivalent: a version whose failing answers are the ones its grader cannot read
-    looks no worse for the same reason it looks better.
+    advice with it. Two things end that. Where the cases disagree on that test too
+    (:func:`~threetears.evals.analysis.stats.interval_holds`), it is not equivalent either, and is advised to keep the
+    control; and so is one the lost trials could take past its margin. A row held for its lost trials is never equivalent: a
+    version whose failing answers are the ones its grader cannot read looks no worse for the same reason it looks better.
 
     :param family: The family.
     :param tested: Its comparisons as they were tested, in its order.
@@ -2113,7 +2101,7 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
             comparisons.append(comparison.model_copy(update=kept))
             continue
         why, reason = held
-        holds = margin_holds_the_change(comparison) and not could_pass
+        holds = interval_holds(comparison.bounded_interval, comparison.delta) and not could_pass
         equivalent = why != "lost" and holds and _shown_inside(family, comparison, one, rule)
         update: dict[str, object] = {
             "verdict": "equivalent" if equivalent else "not_separated",
@@ -2184,7 +2172,7 @@ def _reached(one: _Tested) -> float:
     now points to, as its decision weighs it: at least 1, which is what a row that points neither way comes to. Where some
     trial's pass is unknown, the least its readings leave."""
     delta = one.comparison.delta
-    if delta is None or abs(delta) <= _INTERVAL_ROUNDING:
+    if delta is None or abs(delta) <= INTERVAL_ROUNDING:
         return 1.0
     if one.direction is not None:
         return max(1.0, one.direction.reached(upward=delta > 0))
@@ -2855,6 +2843,13 @@ def _read_together(
     return rows, {at: (*alone, calls.get(at, Call(1.0, False, None))) for at, alone in read.items()}
 
 
+def _margin_parts(planned: int | None, taken: int | None) -> int | None:
+    """How many looks what a campaign's margins read shares its error with: those this one allows for
+    (:func:`~threetears.evals.analysis.significance.look_parts`), so an interval drawn against a margin is at the level its
+    claim is read at. Past the last look planned nothing is claimed, and the interval stays at the plan's."""
+    return look_parts(planned, taken) or planned
+
+
 def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> ComparisonFamily:
     """An aspect's family with what its margins read corrected over every row it counts, as its calls are: a comparison
     that waits for a run, or came late, claims no equivalence, and one with no result counts against the rest.
@@ -2873,7 +2868,7 @@ def _margins_over_the_rows(family: ComparisonFamily, aspect: Undecided) -> Compa
         family.aspect,
         family.merit_axes,
         kept,
-        looks=aspect.planned,
+        looks=_margin_parts(aspect.planned, aspect.taken),
         redrawn=aspect.redrawn,
         absent=rows - standing,
     )
@@ -3676,7 +3671,9 @@ def multiple_comparisons(
             carried |= deciding.primary(held, whole_pass=one.comparison.whole_pass)
         # Its margins are read here, by the bounded test over the aspect's own rows; what it calls better or worse is the
         # campaign's to say, over every aspect's (:func:`called_together`).
-        family = _corrected_family(family_aspect, axes, decided, looks=planned_looks, redrawn=redrawn)
+        family = _corrected_family(
+            family_aspect, axes, decided, looks=_margin_parts(planned_looks, taken_looks), redrawn=redrawn
+        )
         family = family.model_copy(update={"primary_readings": list(deciding.primaries), "decided_by": deciding.by})
         undecided = Undecided(
             tuple(decided),
@@ -4961,7 +4958,6 @@ __all__ = [
     "REREAD_SENTENCE",
     "RUN_AGAIN",
     "RUN_AGAIN_UNKEPT",
-    "margin_holds_the_change",
     "PlanningReading",
     "IdenticalArmsReadings",
     "unread_ends",

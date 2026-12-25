@@ -1806,6 +1806,24 @@ def difference_interval(
     return low, high
 
 
+#: How far a change may sit past an interval's end and be taken for the end itself: past what the search for one resolves.
+INTERVAL_ROUNDING = 1e-6
+
+
+def interval_holds(interval: tuple[float, float] | None, change: float | None) -> bool:
+    """Whether the change over all of a comparison's cases lies inside an interval drawn from every read of them. Where it
+    does not, or no gap was left in the interval, the earlier cases and the later ones show different changes, and neither
+    speaks for them all.
+
+    :param interval: The interval; None where nothing was left in it.
+    :param change: The change over all the cases; None where there is none.
+    :return: True where the interval holds the change.
+    """
+    if interval is None or change is None:
+        return False
+    return interval[0] - INTERVAL_ROUNDING <= change <= interval[1] + INTERVAL_ROUNDING
+
+
 def interval_permits_separation(interval: tuple[float, float] | None) -> bool:
     """Whether a separation may stand beside this interval on the difference: it excludes zero, or there is none.
 
@@ -4498,6 +4516,8 @@ __all__ = [
     "bounded_difference_interval",
     "bounded_mean_interval",
     "covering_interval",
+    "INTERVAL_ROUNDING",
+    "interval_holds",
     "interval_permits_separation",
     "bounded_mean_lower_bound",
     "guardrail_decision",

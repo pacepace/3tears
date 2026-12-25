@@ -158,8 +158,14 @@ class _ChartLedger:
         *,
         why: str | None = None,
     ) -> bool:
-        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence, with ``why`` it
-        has no interval where its row says."""
+        """Whether a row of ``variant_key``'s may be drawn; one that may not is counted for the sentence.
+
+        :param variant_key: The arm.
+        :param n_cases: The cases its figure rests on.
+        :param interval: Its interval; None where none was computed.
+        :param what: The reading, as the page heads it.
+        :param why: Why it has none, as its row says it; None where its row does not say.
+        """
         usable = min(self._usable.get(variant_key, 0), n_cases if n_cases is not None else 0)
         if usable < MIN_CASES:
             self._small = MappingProxyType(

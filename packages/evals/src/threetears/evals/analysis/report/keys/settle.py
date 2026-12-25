@@ -86,6 +86,7 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     deciding_rows,
     higher_is_better,
+    margin_rerun_level,
     measures_named,
     on_aspect,
     rerun_of,
@@ -97,7 +98,6 @@ from threetears.evals.analysis.separation import (
     NoSpread,
     Spread,
     difference_spread,
-    level_share,
     reading_cases_to_settle,
     reading_detectable_gap,
     reading_rerun_level,
@@ -106,7 +106,7 @@ from threetears.evals.analysis.separation import (
     stat_spread,
     wrong_side_share,
 )
-from threetears.evals.analysis.significance import looks_confidence, read_share
+from threetears.evals.analysis.significance import look_parts, looks_confidence
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 
 
@@ -437,12 +437,7 @@ def _settle_margin_figure(report_input: ReportInput, values: tuple[str, ...], pa
             path, f"reads {arm_id}'s reading on {aspect_id} by its interval, which the reading does not state"
         )
     # A row held back from a call states no interval of its own, and its margin's stands.
-    level = reading_rerun_level(
-        level_share(reading.confidence),
-        change=float(reading.change),
-        line=-margin,
-        planned_looks=_planned_looks(aspect),
-    )
+    level = margin_rerun_level(aspect, reading, line=-margin)
     read = _reading_change(report_input, aspect, reading, level, path)
     return _settle_change(
         report_input, path, aspect_id, arms, read, -margin, field, unread="margin" in reading.open_on_unread
@@ -835,17 +830,17 @@ def _detectable_gap(
     per_case = apart.per_case
     if cases < 2 or per_case <= 0:
         raise _unstated(path, "names the gap a run of today's size could show, which needs two cases and a spread")
-    aspect = aspect_of(report_input, aspect_id)
+    looks = aspect_of(report_input, aspect_id).looks
+    # Past the last look planned, as a new campaign's one look.
+    parts = look_parts(*((None, None) if looks is None else (looks.planned, looks.taken))) or 1
     if field == "detectable_gap":
-        looks = aspect.looks
-        share = read_share(None, 1) if looks is None else read_share(looks.planned, looks.taken) or read_share(1, 1)
-        gap = shown_gap(per_case, cases, row_level(share, deciding_rows(report_input)), power=POWER)
+        gap = shown_gap(per_case, cases, row_level(1.0 / parts, deciding_rows(report_input)), power=POWER)
         if gap is None:
             raise _unstated(
                 path, f"names the gap {cases} cases could show, and so few can call none among the campaign's rows"
             )
         return _number(path, gap, "the smallest gap a run of today's size calls four times in five", "points")
-    level = looks_confidence(INTERVAL_LEVEL, _planned_looks(aspect))
+    level = looks_confidence(INTERVAL_LEVEL, parts)
     strict = reading_detectable_gap(per_case, cases, level, power=POWER)
     if strict is None:
         raise _unstated(
@@ -1085,7 +1080,7 @@ _SEPARATION_FAMILIES: tuple[_Family, ...] = (
         "need fewer and would not move the verdict; where the two arms share too few cases to pair, the test bounds "
         "each arm on its own cases and the size is for that, which is larger. Every size is at the one level the "
         "rerun is judged at, which "
-        "`level` states: inside the margin the nominal 95%, uncorrected and tighter under a plan of looks (the "
+        "`level` states: inside the margin what the campaign's next look may spend, uncorrected (the "
         "claim is no worse than the margin); past it, the level the reading's family read it at (the claim is shown "
         "worse). The two-sided sizes are the ones a page and a step that adds cases read; the one-sided are "
         "smaller, no page reads a claim on them, and they stay for a document that cites one. `cases` "

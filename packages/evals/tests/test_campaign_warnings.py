@@ -599,6 +599,7 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
         "margin",
         [AspectTrials("billing", [ArmTrials("production", passing=20), ArmTrials("v2", passing=20)], margin=20.0)],
         control=True,
+        planned=1,
     )
     (row,) = shape.readings.readings
     trial = [

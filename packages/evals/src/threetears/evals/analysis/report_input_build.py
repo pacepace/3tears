@@ -632,6 +632,7 @@ class _Builder:
             reading=row.reading,
             change=row.change,
             within_interval=row.within_interval,
+            within_level=row.within_level,
             within_margin=row.within_margin,
             interval=row.interval,
             confidence=row.confidence,

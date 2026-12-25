@@ -368,10 +368,10 @@ PINNED: dict[str, str] = {
         "c8030ab220f21fa1422945cfff2cfa7e62ca5159aa595e5b93112d321c9"
     ),
     "Queue discipline under a full queue evidence_digest": (
-        "v2:8f94821e0d963ce949323c05da3a2317aaef5a25cfdf0e70b4a706a536b8d2d5"
+        "v2:4bd8aa19ee2e4ab4325e82bbe5cddf7a1fcf1b73df5656888f212cb1206fb838"
     ),
     "Queue discipline under a full queue fingerprint": (
-        "v2:8f94821e0d963ce949323c05da3a2317aaef5a25cfdf0e70b4a706a536b8d2d5"
+        "v2:4bd8aa19ee2e4ab4325e82bbe5cddf7a1fcf1b73df5656888f212cb1206fb838"
     ),
     "Queue discipline under a full queue measure_catalog": (
         "be7db1240bcd8149ba17c91f78963c8632823d88d0f99674952fa7eb408d3141"
@@ -382,17 +382,17 @@ PINNED: dict[str, str] = {
         "c8030ab220f21fa1422945cfff2cfa7e62ca5159aa595e5b93112d321c9"
     ),
     "Queue discipline under an empty queue evidence_digest": (
-        "v2:7c47495af1d9a4d4700a15bb5e402f44929e3c2701e447d8b439fafa4154f42a"
+        "v2:c81f0b3c3eecd678ff9f3872f292695d48f633a83902bda38ac94c0e85df920a"
     ),
     "Queue discipline under an empty queue fingerprint": (
-        "v2:7c47495af1d9a4d4700a15bb5e402f44929e3c2701e447d8b439fafa4154f42a"
+        "v2:c81f0b3c3eecd678ff9f3872f292695d48f633a83902bda38ac94c0e85df920a"
     ),
     "Queue discipline under an empty queue measure_catalog": (
         "be7db1240bcd8149ba17c91f78963c8632823d88d0f99674952fa7eb408d3141"
     ),
     "bundle schema_version": "67",
-    "campaign fingerprint v3": "v3:5f6c02f1cd624262e7991ab7e763b6f1573fbbbef0edeff071d9c0f5a53dd865",
-    "campaign document fingerprint v3": "v3:5f6c02f1cd624262e7991ab7e763b6f1573fbbbef0edeff071d9c0f5a53dd865",
+    "campaign fingerprint v3": "v3:9390d87e281085a43d0c59979b079c325fdba4855e5adcab77f4bb098df58a9b",
+    "campaign document fingerprint v3": "v3:9390d87e281085a43d0c59979b079c325fdba4855e5adcab77f4bb098df58a9b",
     "case content hash": "2427afda4a091bccfdeffbdc0ef058b06862b1c310f68df406edf30604604ae2",
     # The one entry that moves with the durable version: ``00107a5b7`` was at 16.2, aspect and check names are 16.3 and
     # arm names 16.4, stratum names 16.5, plan reporter cases 16.6, the analyst's gap notes 16.7, a design's measure
@@ -409,7 +409,7 @@ PINNED: dict[str, str] = {
     # reporter case keys on.
     "durable version": "17.24",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
-    "readings": "75117dc0ee2f537018aad11f39cb1926031d22cd6e3ae70f4b61479d6e177a9b",
+    "readings": "0dd0958fad19dac7471bc1f51cc9de3dd74a28dcd27b539e16aeb3a427b9ca92",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",
     "run-0-candidate context_key": "bdcd277ef947176d0cf5a586ccaf20fead3df0127fe4408595e4b90b8e8b49c0",
     "run-0-candidate variant_key": "8555bc22f5cbb0bf7c72b3c21f66e8876da90c33fedeb9ffd9d7b4571164c0f3",
@@ -450,10 +450,12 @@ PINNED: dict[str, str] = {
 #: The bundles and every fingerprint over them were pinned anew at shape 67, off this tree: a campaign's comparisons are
 #: called together (owner ruling, 2026-12-24), so what each contrast states is a new figure, and no migration of a
 #: shape-66 bundle writes it. That names move nothing is held as before, the named fixture and the unnamed one reading
-#: one pin.
+#: one pin. They were pinned anew at that shape once more, since a drop is read against its margin at the level its look
+#: may spend: beside the bundles pinned first, these differ in ``bounded_level`` and ``bounded_interval`` alone, and the
+#: readings in the interval, the level, the reason and the sizes read from them.
 PINNED_DOCUMENTS: dict[str, str] = {
-    "Queue discipline under a full queue bundle": "12133a2151444adca63c67f92a35127a66518272a84be2981234ef665266007b",
-    "Queue discipline under an empty queue bundle": "2d0f964b7cee4a845202b1cd3b16c1de547e109a2754ffc4ec5ff8349bba36c9",
+    "Queue discipline under a full queue bundle": "bf1422967fc32e651d224c2a6a84506b0d7b54800037729c4b48d0338a123fa4",
+    "Queue discipline under an empty queue bundle": "050a8981d914e2904fd445909dc0e11993b0391b96970e19e4fcd422d24181b2",
     "campaign": "6c2b383b36fc2664a2457021aac7d61d330ed17119760d15694105bb2a99c215",
     "template": "ebdd07699d7ce094a952d8f66505439368260a790589e08f69ae10ad3c10c755",
 }

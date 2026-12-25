@@ -171,7 +171,7 @@ LUCK_WITHHELD: Final[dict[str, Withheld]] = {
     "unfinished": Withheld(
         "not judged yet",
         "a run has not finished",
-        "Nothing is claimed of {which} yet: a run it reads has not finished.",
+        "Nothing is claimed of {which} yet: a run they read has not finished.",
     ),
     "late": Withheld(
         "not judged",
@@ -197,6 +197,11 @@ LUCK_WITHHELD: Final[dict[str, Withheld]] = {
         "not judged",
         "read without the campaign's other aspects",
         "Nothing is claimed of {which}, read without the campaign's other aspects.",
+    ),
+    "constant": Withheld(
+        "not judged",
+        "every case changed by the same amount",
+        "Nothing is claimed of {which}: every case changed by the same amount, which no test here can set against luck.",
     ),
 }
 

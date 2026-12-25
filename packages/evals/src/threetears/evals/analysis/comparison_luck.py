@@ -103,17 +103,17 @@ def comparison_luck(aspect: AnalysisContextBundle, comparison: FamilyComparison)
 
     **One the campaign is decided on** holds the figure it is called by (``p_adjusted``: how often luck alone would give a
     gap that big somewhere among all of them, over every look), the interval it is called on, and how many were read
-    together (``luck_over``). So a word, a range, a verdict and a gate read one figure and cannot part. **A lead**, and one
-    whose test can read no gap like it,
+    together (``luck_over``). So a word, a range, a verdict and a gate read one figure and cannot part. **A lead**
     (``lead``) holds its own luck (:func:`luck_read`), as if it were the only one, with its range at 95%, and is called
-    nothing by it. **A quick comparison's** holds the luck its evidence is called at and the interval it is called on
-    (``FamilyComparison.bet_luck``, ``luck_at_most``): a ceiling over every read it may have, so it too is under 5% exactly
-    where the row is called. Where no bet reads it, or one that leans toward the side its question asks about, it holds its
-    own.
+    nothing by it, and so does one the campaign is decided on that is left untested. **A quick comparison's** holds the luck
+    its evidence is called at and the interval it is called on (``FamilyComparison.bet_luck``, ``luck_at_most``): a ceiling
+    over every read it may have, so it too is under 5% exactly where the row is called. Where no bet reads it, or one that
+    leans toward the side its question asks about, it holds its own.
 
     No luck is held on a comparison nothing is claimed of, and ``luck_withheld`` says why: one a campaign waits on, one that
-    came late, one past the last look planned, one read without its campaign's other aspects, one the trials the setup
-    lost leave open, and a quick comparison's whose cases disagree; nor where the measure declares
+    came late, one past the last look planned, one read without its campaign's other aspects, one whose every case changed by
+    the same amount, which its test cannot read, one the trials the setup lost leave open, and a quick comparison's whose
+    cases disagree; nor where the measure declares
     no range and the side the gap favours failed some of the trials it leaves out (:func:`luck_unclaimed`).
 
     A comparison carries its per-case values, and how many observations each averages. A bundle stored before every paired
@@ -176,8 +176,8 @@ def _as_called(held: Mapping[str, Any], comparison: FamilyComparison, family: Co
     if held.get("luck_withheld") is not None:
         return dict(held)
     if comparison.p_adjusted is None:
-        # Its test can read no such gap (every case of a measure with no range moved alike), so nothing calls it.
-        return {**held, "lead": True}
+        # No test read it: none can where every case of a measure with no range moved alike, and one untested says why.
+        return {**held, "lead": True} if comparison.verdict == "untested" else luck_unread(held, "constant")
     found = luck_called(
         held,
         figure=comparison.p_adjusted,

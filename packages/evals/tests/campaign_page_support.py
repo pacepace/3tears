@@ -80,13 +80,18 @@ async def aspect_fixture(label: str) -> MeasuredAspect:
 
 
 async def campaign_fixture(
-    *labels: str, margins: dict[str, float | None] | None = None, **changes: Any
+    *labels: str, margins: dict[str, float | None] | None = None, planned: int | None = None, **changes: Any
 ) -> tuple[EvalCampaign, list[MeasuredAspect]]:
     """One campaign holding the fixture aspects named, billing's campaign carrying every one and every floor, with
-    ``changes`` to its fields."""
+    ``changes`` to its fields. ``planned`` is how many looks each aspect's design plans."""
     measured = [await aspect_fixture(label) for label in labels]
     aspects = [
-        aspect.model_copy(update={"margin": (margins or {}).get(aspect.label, aspect.margin)})
+        aspect.model_copy(
+            update={
+                "margin": (margins or {}).get(aspect.label, aspect.margin),
+                "design": aspect.design and aspect.design.model_copy(update={"planned_looks": planned}),
+            }
+        )
         for one in measured
         for aspect in one.campaign.aspects
     ]
@@ -100,13 +105,15 @@ async def page_of(
     *labels: str,
     call: CampaignCall | None = None,
     margins: dict[str, float | None] | None = None,
+    planned: int | None = None,
     bundle: Callable[[AnalysisContextBundle], AnalysisContextBundle] = lambda bundle: bundle,
     readings: Callable[[CampaignReadings], CampaignReadings] = lambda readings: readings,
     **changes: Any,
 ) -> CampaignReport:
     """The page over the fixture aspects named, each aspect's page built as a host builds it, with its arms named by
-    the campaign's labels; ``bundle`` and ``readings`` change what is read, ``changes`` the campaign."""
-    campaign, measured = await campaign_fixture(*labels, margins=margins, **changes)
+    the campaign's labels; ``planned`` is how many looks each design plans, ``bundle`` and ``readings`` change what is
+    read, ``changes`` the campaign."""
+    campaign, measured = await campaign_fixture(*labels, margins=margins, planned=planned, **changes)
     bundles = {label: bundle(evidence) for label, evidence in called_as_one(campaign, measured).items()}
     read = readings(campaign_readings(campaign, bundles, arms=arms_of(measured[0])))
     tags = campaign_arm_tags(bundles.values(), read.control)

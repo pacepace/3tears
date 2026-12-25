@@ -10,9 +10,11 @@ counts. Reading a test at α after every batch of new cases, and stopping at the
 than α (``tests/test_simulated_looks.py`` measures how much), so a call of better or worse on a campaign spends a part of
 α at each look (:func:`read_share`): under a plan of ``L`` looks declared before the first
 (``AspectDesign.planned_looks``), α/L at each and nothing past the ``L``-th; with none, α/2 at the first, α/6 at the
-second, α/12 at the third. A plan alone tightens any other claim: an equivalence is read at α/L (:func:`looks_alpha`),
-and a claim that a drop stays within a margin at ``1 − (1 − level)/L`` (:func:`looks_confidence`). Read again with no
-plan, or past it, those err more often than they state, and a caveat says so.
+second, α/12 at the third. So does a claim that what a campaign is decided on stays inside the margin it accepts: the
+pass rate's (at ``1 − (1 − level)/n``, ``n`` its :func:`look_parts`), and a score's, a cost's or a time's. A plan alone tightens any other claim of no
+worse: a floor or a guardrail read held at ``1 − (1 − level)/L`` (:func:`looks_confidence`), and a quick comparison's
+equivalence at α/L (:func:`looks_alpha`). Read again with no plan, or past it, those err more often than they state, and a
+caveat says so.
 
 **What that guarantees, and on what condition.** Spending α in parts is a union bound: the chance any of the readings
 errs is at most the sum of their chances, whatever the dependence among them, PROVIDED each reading errs at most its part.
@@ -207,14 +209,28 @@ def looks_alpha(planned: int | None, alpha: float = SIGNIFICANCE_ALPHA) -> float
     A union bound: if each of ``L`` readings errs at most α/L, the chance any of them does is at most α, whatever the
     dependence among them. Each does for looks at sizes fixed before the data; for a look at a size chosen from the
     readings before it, what holds is what the simulation of that procedure measures (see the module). With no plan
-    every look is read at α. It reads a claim against a margin; what a campaign calls better or worse spends α by
-    :func:`read_share`, plan or none.
+    every look is read at α. It reads a quick comparison and a lead; what a campaign calls better, worse or inside its
+    margin spends α by :func:`read_share`, plan or none.
 
     :param planned: The looks the aspect's design declares (``AspectDesign.planned_looks``); None where none is.
     :param alpha: The error rate the readings state.
     :return: The level each look reads at.
     """
     return alpha / planned if planned else alpha
+
+
+def look_parts(planned: int | None, taken: int | None) -> int | None:
+    """Into how many parts the 1 in 20 is cut at one look, which may spend one of them (:func:`read_share`): the ``L`` a plan
+    allows, whichever look it is, and with no plan j(j+1) at the ``j``-th.
+
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken, this one included; None where they were never recorded, which reads as the first.
+    :return: The parts; None past the last look planned, which has none to spend.
+    """
+    read = taken or 1
+    if planned:
+        return planned if read <= planned else None
+    return read * (read + 1)
 
 
 def read_share(planned: int | None, taken: int | None) -> float:
@@ -229,16 +245,16 @@ def read_share(planned: int | None, taken: int | None) -> float:
     :param taken: The looks taken, this one included; None where they were never recorded, which reads as the first.
     :return: The part, 0 to 1.
     """
-    read = taken or 1
-    if planned:
-        return 1.0 / planned if read <= planned else 0.0
-    return 1.0 / (read * (read + 1))
+    parts = look_parts(planned, taken)
+    return 1.0 / parts if parts else 0.0
 
 
 def looks_confidence(confidence: float, planned: int | None) -> float:
-    """The two-sided level a claim of no worse than a margin is read at under a plan of ``planned`` looks.
+    """The two-sided level a claim of no worse than a margin is read at under a plan of ``planned`` looks, or where its
+    error is cut into as many parts (:func:`look_parts`: a pass rate inside the margin its aspect accepts, read at one level
+    every time, would show a drop as big as the margin inside it far more often than 1 time in 20).
 
-    ``held`` (a floor) and ``within_margin`` (a campaign's row) claim the drop stays within the margin, read off one
+    A floor's ``held`` and a row's ``within_margin`` claim the drop stays within a margin, read off one
     end of a two-sided interval; at ``1 − (1 − confidence)/L`` that end errs at most its nominal tail over all ``L``
     looks where each look's size was fixed before its data (the union bound). Over extends sized by the planner from
     the readings it is not shown: the cost floor's held rows measure just under the tail with upper bounds above it,
@@ -246,7 +262,7 @@ def looks_confidence(confidence: float, planned: int | None) -> float:
     tightened.
 
     :param confidence: The nominal two-sided level.
-    :param planned: The looks the aspect's design declares; None where none is.
+    :param planned: The looks the aspect's design declares, or the parts; None where none is.
     :return: The level the claim is read at: ``confidence`` with no plan or a plan of one.
     """
     return 1.0 - (1.0 - confidence) / planned if planned and planned > 1 else confidence
@@ -750,6 +766,7 @@ __all__ = [
     "format_significance",
     "looks_alpha",
     "looks_confidence",
+    "look_parts",
     "look_sizes",
     "looks_taken",
     "plan_kept",

@@ -63,9 +63,10 @@ def _campaign(
     lost: tuple[int, int] = (0, 0),
     apart: bool = False,
     asked: bool = True,
+    planned: int | None = None,
 ) -> Shape:
-    """A campaign of one aspect per ``shapes`` entry: its passes, its margin (10 points where none is named) and its
-    floor. ``lost`` is each side's last cases lost to the test setup, ``apart`` gives every candidate cases of its own,
+    """A campaign of one aspect per ``shapes`` entry: its passes, its margin (10 points where none is named), its floor and
+    the looks ``planned``. ``lost`` is each side's last cases lost to the test setup, ``apart`` gives every candidate cases of its own,
     and ``asked`` false asks no question, so every row is a lead's question and still called."""
     aspects = [
         AspectTrials(
@@ -81,7 +82,7 @@ def _campaign(
         )
         for label, sides in shapes.items()
     ]
-    return shape_of("support", aspects, control=True, question=QUESTION if asked else "")
+    return shape_of("support", aspects, control=True, question=QUESTION if asked else "", planned=planned)
 
 
 def _rows(shape: Shape) -> dict[str, AspectReading]:
@@ -135,6 +136,7 @@ async def test_a_drop_is_read_against_zero_and_the_margin_is_a_second_fact() -> 
         _campaign(
             {"tone": _dropped(12), "speed": _dropped(9), "billing": _dropped(7)},
             margins={"tone": 0.5, "speed": 80.0, "billing": 60.0},
+            planned=1,
         )
     )
     assert [by[label].reading for label in ("tone", "speed", "billing")] == ["worse", "worse", "worse"]
@@ -232,6 +234,7 @@ async def test_a_one_aspect_floor_and_the_row_s_margin_on_the_same_rate_never_di
             floors={"billing": margin},
             lost=(0, rng.choice([0, 0, 2])) if index > 1 else (0, 0),
             apart=index == 1,
+            planned=1,
         )
         read = shape.readings
         assert len(read.readings) == 2 and len(read.floors) == 2
@@ -366,7 +369,10 @@ async def test_a_row_no_worse_than_the_margin_reads_as_its_floor_does_and_has_no
     # each, so the row reads no worse than the margin on the floor's own interval, uncorrected across the aspects.
     labels = ("tone", "speed", "billing")
     shape = _campaign(
-        dict.fromkeys(labels, _dropped(0)), margins=dict.fromkeys(labels, 20.0), floors=dict.fromkeys(labels, 20.0)
+        dict.fromkeys(labels, _dropped(0)),
+        margins=dict.fromkeys(labels, 20.0),
+        floors=dict.fromkeys(labels, 20.0),
+        planned=1,
     )
     read = shape.readings
     assert len(read.readings) == 3 and len(read.floors) == 3
@@ -387,7 +393,7 @@ async def test_an_unclear_row_s_cases_to_settle_are_its_floor_s_own_count() -> N
     # The candidate fails one case of twenty: at 95% its drop could be as much as 28.4 points, past a 15-point
     # margin, so the row is unclear and counts the cases that would show it within the margin at that same level,
     # the floor's, so the two counts are one.
-    shape = _campaign({"billing": _dropped(1)}, margins={"billing": 15.0}, floors={"billing": 15.0})
+    shape = _campaign({"billing": _dropped(1)}, margins={"billing": 15.0}, floors={"billing": 15.0}, planned=1)
     bundle = shape.bundles["billing"]
     (row,) = shape.readings.readings
     (status,) = shape.readings.floors
@@ -413,7 +419,7 @@ async def test_an_unclear_row_s_cases_to_settle_are_its_floor_s_own_count() -> N
 async def test_a_floor_looser_than_the_margin_can_hold_beside_a_row_left_unclear() -> None:
     # The same evidence against a 10-point margin is unclear, while a 20-point floor holds: the floor and the row
     # read the same interval against different points.
-    read = _campaign({"billing": _dropped(0)}, floors={"billing": 20.0}).readings
+    read = _campaign({"billing": _dropped(0)}, floors={"billing": 20.0}, planned=1).readings
     (row,) = read.readings
     (status,) = read.floors
     assert row.reading == "unclear" and status.status == "held"
