@@ -1771,7 +1771,7 @@ def _rate_words(rate: RateVerdict, words: RateWords = PASS_WORDS) -> str:
 def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> str:
     """The sentences under the sizing table, each said only where a row needs it: what a count is and how often a run of
     it settles, what each side assumes, why a floor's count can exceed the pass rate's, what ``none would`` and
-    ``re-run the lost trials`` and ``record the checks`` mean, and how rough a count is."""
+    ``re-run the lost trials``, ``record the checks`` and ``a new comparison`` mean, and how rough a count is."""
     needs = [
         need
         for sizing in sizings
@@ -1803,6 +1803,11 @@ def _settle_note(sizings: Sequence[_Sizing], words: RateWords = PASS_WORDS) -> s
         said.append(
             'A "record the checks" means only the trials not read on every check keep it open, those that failed before '
             "they could be read among them: more cases alike would leave it open too."
+        )
+    if any(need.kind == "disagree" for need in needs):
+        said.append(
+            'A "new comparison" means the earlier cases and the later ones show different changes, which adding more cannot '
+            "settle."
         )
     said += [
         "A count is rough: it assumes new cases vary as these did and lose no trial, and it would not show an arm "

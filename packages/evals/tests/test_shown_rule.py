@@ -17,10 +17,12 @@ from threetears.evals.analysis.shown import (
     Alone,
     Call,
     Row,
+    SideTrials,
     by_its_own_test,
     by_sign_flip,
     call_rows,
     flip_interval,
+    lost_trials,
     step_edge,
     tuned_edge,
 )
@@ -152,6 +154,29 @@ def test_a_gap_the_trials_the_setup_lost_could_close_claims_nothing() -> None:
     # A gap luck would give anyway is withheld for its luck, never for the trials lost.
     mild = _alone(_rose(2), lost_open=True)
     assert mild.luck == pytest.approx(1 / 2) and mild.held_back is None
+
+
+@pytest.mark.parametrize(
+    ("control", "arm", "uneven"),
+    [
+        # Five to none is luck once in 16, counted on both sides; six to none is once in 32.
+        ((5, 40), (0, 40), False),
+        ((0, 40), (5, 40), False),
+        ((6, 40), (0, 40), True),
+        ((0, 40), (6, 40), True),
+        # Nine each, and one side ran three times the trials: it should have lost three times as many (3.9%).
+        ((9, 100), (9, 300), True),
+        ((9, 200), (9, 200), False),
+    ],
+)
+def test_a_loss_is_uneven_by_what_each_side_ran_and_whichever_side_lost_more(
+    control: tuple[int, int], arm: tuple[int, int], uneven: bool
+) -> None:
+    """Every control trial failed and every one of the arm's passed, so no lost trial could close the gap: the row is held
+    for the losses' split alone."""
+    (first, ran), (second, of) = control, arm
+    held = lost_trials(SideTrials(0, ran - first, 0, first), SideTrials(of - second, of - second, 0, second))
+    assert (held is not None and held.uneven) == uneven and (held is None) == (not uneven)
 
 
 def test_a_row_on_another_test_is_held_back_the_same_ways() -> None:

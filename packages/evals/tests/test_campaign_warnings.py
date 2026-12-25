@@ -284,7 +284,7 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
     # on: six cases one way and none the other is what the bet on each case's direction decides on.
     assert lead == (
         f"**{_ADVICE}{right.heading}: {right.words}. Over 30 paired cases, same is 20 points ahead of current. The "
-        "interval puts same between 0.1 and 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
+        "interval puts same up to 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
     )
     assert "Exploratory comparison." in campaign_report_markdown(page).splitlines()
     assert "same" in right.words and "current" in right.words
@@ -357,7 +357,7 @@ async def test_with_no_question_the_lead_is_the_classifier_s_accuracy_in_the_asp
     assert accuracy.heading == "Accuracy"
     assert lead == (
         f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Over 30 paired cases, same is 20 points ahead of current. "
-        "The interval puts same between 0.03 and 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
+        "The interval puts same up to 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
     )
     assert "same" in accuracy.words and "current" in accuracy.words
     assert warning.startswith("**same may do worse than current on the No secret score guardrail")

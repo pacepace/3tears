@@ -31,8 +31,8 @@ table still has a row without it.
 among them: what the drawn line and luck are, with how far one version run twice read apart on the first measure, the
 scale a reader weighs the gaps above by; then what "shown" promises, which every table that calls a gap says and no other
 line crowds out; then what the arm the others are read against is, where the campaign says or
-nothing corrects for the reader taking it for something else, with what was too small to read or was not read; then what
-the arms left out came to. What a pass is and how many cases were tried how often heads the pass rate's own columns, and
+nothing corrects for the reader taking it for something else, with what a version called better would pass had the trials
+only it lost failed, and what was too small to read or was not read; then what the arms left out came to. What a pass is and how many cases were tried how often heads the pass rate's own columns, and
 is a line only where the table holds no pass rate. A line past the last goes to Method, whole (:attr:`~threetears.evals.analysis.report.doc_page.model.DocCompare.aside`): small print longer than the table it
 explains is read by nobody. Each is said only where the input holds it.
 
@@ -133,7 +133,7 @@ from threetears.evals.analysis.report_input import Contrast, Precision, ReportIn
 from threetears.evals.analysis.report_margins import aspect_board
 from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.stats import paired_detectable_difference
-from threetears.evals.analysis.style import unread_trials_said
+from threetears.evals.analysis.style import lost_lead_said, unread_trials_said
 from threetears.evals.kernel.report_doc import NAME_CHARS, PageCompare
 
 __all__ = ["compare_table", "compared_measures", "compared_with"]
@@ -592,6 +592,47 @@ def _unknown_said(
                     if said and said not in found.setdefault(name, []):
                         found[name].append(said)
     return [f"{label_case(name)}: {'; '.join(said)}." for name, said in found.items() if said]
+
+
+def _lost_leads_said(
+    report_input: ReportInput,
+    compared: Sequence[Contrast],
+    places: Sequence[_Place],
+    arms: Sequence[str],
+    base: str,
+    look: PageLook,
+    forms: PageForms,
+) -> list[str]:
+    """For each version the pass rate calls better, or within its margin, and that lost more of its trials to the test setup
+    than the one it is read against, what its rate would be had they failed
+    (:func:`~threetears.evals.analysis.style.lost_lead_said`): once for each version and aspect. None where the two rates print
+    alike."""
+    said: dict[tuple[str, str], str] = {}
+    for place, name in places:
+        board = aspect_board(report_input, place)
+        for arm in arms:
+            contrast = _contrast(compared, place, arm, TRIAL_PASS_NAME)
+            read = contrast_luck(report_input, contrast) if contrast is not None else None
+            if read is None or not (read.shown or read.within):
+                continue
+            ahead, behind = (base, arm) if read.shown and read.better is False else (arm, base)
+            its, other = board.get(ahead), board.get(behind)
+            if its is None or other is None or not (its.usable and its.ran and other.ran) or its.passed is None:
+                continue
+            (lost, fewer) = (sum(n for cause, n in row.lost.items() if cause != "pass_unread") for row in (its, other))
+            if lost * other.ran <= fewer * its.ran:
+                continue
+            shares = (its.passed / its.usable, its.passed / (its.usable + lost))
+            now, failed = (forms.level(TRIAL_PASS_NAME, share, kind="trial").text for share in shares)
+            if now != failed:
+                sentence = lost_lead_said(
+                    look.arm(ahead).name,
+                    look.arm(behind).name,
+                    lost=((lost, its.ran), (fewer, other.ran)),
+                    rates=(now, failed),
+                )
+                said.setdefault((ahead, name), sentence if len(places) == 1 else f"{label_case(name)}: {sentence}")
+    return list(said.values())
 
 
 def _clearly_behind(
@@ -1053,6 +1094,9 @@ def compare_table(
         for measure in compare.measures
         if any(place not in silent and (measure, place) not in ended for place in places)
     ]
+    leads = []
+    if TRIAL_PASS_NAME in compare.measures:
+        leads = _lost_leads_said(report_input, compared, read_on, arms, control.id, look, forms)
     unread += _withheld_said(compared, places, arms, compare.measures, look)
     unread += _unknown_said(report_input, compared, places, arms, compare.measures, control.name, look)
     drawn_rows = [row for group in groups for row in group.rows]
@@ -1101,7 +1145,7 @@ def compare_table(
     notes = [
         " ".join(said for said in (line, explained, scale) if said),
         promise,
-        " ".join(said for said in (_base_said(report_input, base, look), cases, *few, *unread) if said),
+        " ".join(said for said in (_base_said(report_input, base, look), cases, *leads, *few, *unread) if said),
         " ".join(said for said in (*shared, left, tried) if said),
     ]
     lines = [note for note in notes if note]

@@ -421,7 +421,7 @@ def test_a_decision_the_later_cases_undo_is_withdrawn_and_the_control_kept(
     v1, v2 = early
     result = _faded([v1] * 8 + [v2] * late, [v2] * 8 + [v1] * late, name, **asked)
     first, said = result.render().splitlines()[:2]
-    assert first == f"{name}: Advice: keep v1. The cases disagree, so no one change holds over them all."
+    assert first == f"{name}: Advice: keep v1. The cases disagree: run it again as a new comparison."
     assert said.startswith(
         f"{name}: Passed score: {proof}, undecided (the cases disagree: the earlier ones and the later ones show different "
         "changes)."

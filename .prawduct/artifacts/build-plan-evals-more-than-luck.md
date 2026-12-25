@@ -1079,6 +1079,29 @@ The round on what verifying Chunks 03 and 04 left (3b568e1fd) is merged on top.
 | `test_invoices_rung.py`, with the ladder's page | rung 3b's row reads 14 points for the 17.6 of the campaign's test; rung 3c's row has one range for two |
 | `test_rerun_size.py` | the cases at which the stricter test's gap is the larger, the same, or the smaller: 100 cases of four versions and 100 of eight, for 48 and 100 of four |
 
+### What the tests' verify left
+
+The verify of the tests and wording (T1 to T6, and what was left of N1, N5, N6 and N7), and the coordinating session's addition on the version a call favours.
+
+- `[DECISION: a call, or an advised switch, whose favoured version lost more trials than the other says so beside it; disclosed, not held | holding every such row would cost real calls wherever a few trials are lost at random | user can veto]` "4 of v2's 40 trials were not graded, and none of v1's.
+  If they failed, v2 passes 90%, not 100%." It takes the place of the plain count of what was not graded, on the quick print, the campaign's page (a choice's pairs too) and each fold, and stands under a written report's table. It is silent where the favoured version lost as large a share or a
+  smaller one, and where the two rates print alike. No call moves.
+- `[DECISION, the builder's: a row whose cases disagree asks for a new comparison everywhere | no number of added cases settles it | user can veto]` The advice, the print's last line and the family's disclosure say so, and the disclosure stops inviting more cases. With several candidates it names how
+  many need one and still invites cases for the rest. On a question with a margin, To settle reads "a new comparison" where it read 2,540 cases, and "re-run the lost trials" for a row held for those; the planned step and the `settle.margin.` figures refuse a size for both, as they already did with no margin.
+- `[DECISION, the builder's: how a held row is settled is said one way, "run it again as a new comparison" | "under a new name" was wrong where the runs are kept in memory, and the page is written before anything knows where they are kept | user can veto]` `serving.md` says that a
+  new name is what makes a new comparison of runs that are kept.
+- The disclosure on a version whose trials are too uneven no longer promises that its row says its own bar and level.
+- **Whole points** in the sentence on an interval too: "up to 47 points better" for "between 0.03 and 47", and the margin's own figure beside it.
+
+| Test | What moved, and on what ground |
+|---|---|
+| `test_quick_yes_no_reads.py` | new: a disagreement on a question with a margin gets no size on the page, in the plan or from the settle figures; one version of three disagreeing leaves the others theirs to add; unread trials that could make the cases disagree hold a call; what a call says of the lost trials, in six states. Moved: the advice's words where the cases disagree, "as a new comparison" for "under a new name" (the page now says what the print does), and the disclosure's dropped clause |
+| `test_shown_rule.py` | new: a loss is uneven by what each side ran, counted on both sides (5 to none, 6 to none, 9 of 100 against 9 of 300) |
+| `test_rerun_sizes_deliver.py` | new: an even chance's size under twenty gets no added cases |
+| `test_page_one.py`, `test_one_figure_behind_the_words.py` | new: the same sentence under a written report's table, and on a campaign's change and a choice |
+| `test_advice.py` | the advice's words where the cases disagree |
+| `test_campaign_warnings.py` | an interval's sentence in whole points: "up to 47 points better" for "between 0.03 and 47", and "up to 48" for "between 0.1 and 48" |
+
 ## Status
 
 - 2026-12-24: planned at `evals/main` 9174821bd. Nothing built, no test or simulation run.
@@ -1094,6 +1117,8 @@ The round on what verifying Chunks 03 and 04 left (3b568e1fd) is merged on top.
 - 2026-12-25: the statistics verify closed nine of its eleven findings; what it left is built with the settled luck rule: the luck read on the side the change points to, a margin's switch that waits for lost trials, and the limit counted at every read. A switch advised before
   the gap is called says so.
 - 2026-12-25: merged with the round on Chunks 03 and 04 ("Where the two rounds met"). Every evals test and every guard under `tests/enforcement/`, once on the merged tree: four tests and the two page goldens failed of 40,962, each by a decision named there or mended, and pass since.
+- 2026-12-25: merged with what verifying Chunks 03 and 04 left ("Where the margin's looks met the bet"), then what the tests' verify left built ("What the tests' verify left"). Each new test of that section was run with the part it holds broken, and failed. The 242 files the change
+  is likeliest to reach passed but for two pins the whole points move. The run of every evals test and every guard under `tests/enforcement/` on the commit itself is in the round's report.
 - **The runs reported above for Chunks 01 to 03 were not every file those chunks reach.** They were about 390 of evals' 786 test files, and only some of the guards. The rest had never been run on this branch. Run now, eighteen of them failed.
   Ten were page tests pinning the old figures. Eight were faults, in the chunks before and in this one: no row for bundle shape 67, none for the new modules, a host's word ("arrival") in engine names, a glossary entry of two sentences, a range joined by hand, a figure rounded
   by hand, a closed word compared with no waiver, and a note a guard reads as late. All are fixed here, in the code wherever the code was wrong.

@@ -87,8 +87,7 @@ from threetears.evals.analysis.bundle.schema import AnalysisContextBundle, ArmSc
 from threetears.evals.analysis.bundle.surface import bundle_decision_surface
 from threetears.evals.analysis.bundle.comparisons import (
     REREAD_SENTENCE,
-    RUN_AGAIN,
-    RUN_AGAIN_UNKEPT,
+    RESTART_SENTENCE,
     late_question_said,
     read_by_bet,
     undo_lowering_ignored,
@@ -880,9 +879,7 @@ class Result:
         comparison came to on the measure the eval's first grader reads, what else the evidence tells apart, and each
         guardrail an arm is not shown safe on. The page, its lead, this line and the exit line say one sentence.
         """
-        said = self._verdict().text
-        # Nothing is there to continue where the runs were kept in memory, so a rerun needs no new name.
-        return f"{self.name}: {said.replace(RUN_AGAIN, RUN_AGAIN_UNKEPT) if self.store == MEMORY_WHERE else said}"
+        return f"{self.name}: {self._verdict().text}"
 
     def _advice_line(self) -> list[str]:
         """The print's opening line, above the verdict line: the eval's name, then what to do (:attr:`VerdictLine.advice`,
@@ -916,7 +913,9 @@ class Result:
         (:func:`~threetears.evals.analysis.bundle.comparisons.read_by_bet`) and its runs are kept in a store a later run
         continues it from; where they were kept in memory, that running it again is a new comparison
         (:data:`~threetears.evals.quick.continuation.UNKEPT_SENTENCE`), which is what the page's sentence, said of a
-        store that keeps the runs, comes to there. Empty for one arm, or a family no bet read. A question set after the
+        store that keeps the runs, comes to there. Where the cases of all it is decided on disagree, that only a new
+        comparison settles it (:data:`~threetears.evals.analysis.bundle.comparisons.RESTART_SENTENCE`), wherever its runs are
+        kept. Empty for one arm, or a family no bet read. A question set after the
         results (:func:`~threetears.evals.analysis.bundle.comparisons.late_question_said`), and a lowering of how hard the
         switch is to undo declared after them and ignored
         (:data:`~threetears.evals.analysis.style.UNDO_LOWERING_IGNORED_SENTENCE`), say so first, as the
@@ -931,6 +930,8 @@ class Result:
             if any(undo_lowering_ignored(family, declared) for family in families)
             else []
         )
+        if all(family.disclosure.endswith(RESTART_SENTENCE) for family in families if read_by_bet(family)):
+            return [*late, RESTART_SENTENCE]
         return [*late, UNKEPT_SENTENCE if self.store == MEMORY_WHERE else REREAD_SENTENCE]
 
     def _stopped_lines(self) -> list[str]:

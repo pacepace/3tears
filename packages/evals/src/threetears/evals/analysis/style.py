@@ -658,6 +658,41 @@ def lost_trials_said(
     return f"{counted}, {leaves}; an answer its grader could not read counts as not graded"
 
 
+def lost_lead_said(
+    arm: str,
+    other: str,
+    *,
+    lost: tuple[tuple[int, int], tuple[int, int]],
+    rates: tuple[str, str],
+    reading: str | None = None,
+) -> str:
+    """What is said beside a call, or an advised switch, of a version that lost more of its trials than the one it is read
+    against: how many each lost, and what its rate would be had they failed. Answers a grader cannot read are not graded,
+    and where those are the wrong ones the version looks better for losing them, at a loss too small to hold the row for
+    (:func:`lost_trials_said`). It moves no call.
+
+    :param arm: What the sentence calls the version the call favours.
+    :param other: What it calls the other.
+    :param lost: The version's trials that were not graded and those it ran, and the other's.
+    :param rates: Its rate over its graded trials as the page prints it, and with those that were not graded counted against
+        it.
+    :param reading: The reading the rate is of, by the name the page gives it; None for the pass rate.
+    :return: The sentences.
+    """
+    (count, ran), (fewer, of) = lost
+    was = "was" if count == 1 else "were"
+    said = f"{count} of {arm}'s {ran} trials {was} not graded"
+    if not fewer:
+        said += f", and none of {other}'s"
+    elif of == ran:
+        said += f", and {fewer} of {other}'s"
+    else:
+        said += f". Of {other}'s {of}, {fewer} {'was' if fewer == 1 else 'were'} not"
+    now, failed = rates
+    held = f"{arm} passes" if reading is None else f"{arm}'s {reading} is"
+    return f"{said}. If {'it' if count == 1 else 'they'} failed, {held} {failed}, not {now}."
+
+
 def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
     """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
 
@@ -1144,6 +1179,7 @@ __all__ = [
     "as_sentence",
     "as_clause",
     "evidence_grade",
+    "lost_lead_said",
     "lost_trials_said",
     "check_definition",
     "check_held",

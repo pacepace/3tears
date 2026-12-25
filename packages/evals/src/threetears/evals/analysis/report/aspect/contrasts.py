@@ -265,6 +265,8 @@ def contrast_evidence(
                 measure=comparison.name,
                 kind=comparison.reading,
                 named=_RANGE_SAID if likely is not None else "The interval",
+                # Beside the advice, which says whole points.
+                whole=comparison.evidence_better is not None,
             )
         )
         if _unvaried_means(surface, comparison) is not None:
@@ -279,8 +281,14 @@ def contrast_evidence(
             )
             unit = "" if ruler.unit != PERCENT else " point" if size == "1" else " points"
             if (margin_worst := _margin_worst(bundle, comparison)) is not None and margin_worst < 0:
+                allowed = accepted_drop(bundle, comparison)
+                past = allowed if allowed is not None and margin_worst < -allowed else None
                 worst = page.ruled_change_size(
-                    ruler, margin_worst, places=places, measure=comparison.name, kind=comparison.reading
+                    ruler,
+                    _worst_case(page, ruler, margin_worst, past=past),
+                    places=None if places is None else places._replace(change=0),
+                    measure=comparison.name,
+                    kind=comparison.reading,
                 )
                 counted = "" if ruler.unit != PERCENT else " point" if worst == "1" else " points"
                 allows = f"{allows} {margin_test_words(verdict.arm, f'{worst}{counted}')}".strip()
@@ -369,16 +377,7 @@ def contrast_advice(
     tested = _tested(bundle)
 
     def worst_case(comparison: FamilyComparison, low: float, *, past: float | None = None) -> float:
-        """How far from the control the arm is at worst, as the advice says it: on a rate the nearest whole point, as its
-        interval reads beside it, and the next one down where that would hide that it is ``past`` the margin allowed."""
-        ruler = rulers.of(comparison.name, comparison.reading)
-        if ruler.unit != PERCENT:
-            return low
-        points = low * ruler.factor
-        whole = float(page.whole_points(points).digits)
-        if past is not None and whole >= -past * ruler.factor:
-            whole = float(math.floor(points))
-        return whole / ruler.factor
+        return _worst_case(page, rulers.of(comparison.name, comparison.reading), low, past=past)
 
     def size(comparison: FamilyComparison, change: float, *, whole: bool = False) -> str:
         ruler = rulers.of(comparison.name, comparison.reading)
@@ -495,6 +494,18 @@ def _fallen_since(comparison: FamilyComparison, family: ComparisonFamily, forms:
 #: The largest e-value a sentence states as a figure; past it the evidence is said to be over it, since a bet's capital
 #: on a few dozen agreeing cases runs to many digits that say nothing a reader acts on.
 _EVIDENCE_SHOWN_TO = 1000.0
+
+
+def _worst_case(page: PageForms, ruler: MeasureRuler, low: float, *, past: float | None) -> float:
+    """How far from the control the arm is at worst, as the print says it: on a rate the nearest whole point, as its interval
+    reads beside it, and the next one down where that would hide that it is ``past`` the margin allowed."""
+    if ruler.unit != PERCENT:
+        return low
+    points = low * ruler.factor
+    whole = float(page.whole_points(points).digits)
+    if past is not None and whole >= -past * ruler.factor:
+        whole = float(math.floor(points))
+    return whole / ruler.factor
 
 
 def _margin_worst(bundle: AnalysisContextBundle, comparison: FamilyComparison) -> float | None:

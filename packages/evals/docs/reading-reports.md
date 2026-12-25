@@ -233,7 +233,8 @@ it, if no difference and if as observed, with the cost: a row left unclear again
 and each rate floor left unclear, read on every rate its clause names. Each count is the total cases, not cases to add,
 and four runs in five of that many settle it, on the test that will read it, at the level of the campaign's next look (a
 floor's at 95%, or tighter under a plan of looks), if new cases vary as this run's
-did. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
+did. A row held back for trials that were not graded, or because its cases disagree, gets no count, since more cases
+would leave it as it is: its cells say to re-run the lost trials, or to run a new comparison. It is the one count the `settle.` figures and the aspect's own floor table state too, and a planned step adds the
 cases that reach it; its cost is over the two arms the row compares. The two counts on one arm and
 aspect differ only where the floor reads other rates than the pass rate alone (every rate, or a check it names),
 reads them against other points than the margin, or is read at 95% where no looks were planned; where they would not, the two are one row

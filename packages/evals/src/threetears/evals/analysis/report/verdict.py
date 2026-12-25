@@ -69,7 +69,7 @@ here says pass or fail; too few cases to call a difference.``
 from __future__ import annotations
 
 import math
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Final, Literal, get_args
 
@@ -102,9 +102,9 @@ from threetears.evals.analysis.completeness import (
     setup_failed,
     unfinished_opening,
 )
-from threetears.evals.analysis.floors import definitions_moved, margin_held
+from threetears.evals.analysis.floors import definitions_moved, floor_readings, margin_held
 from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR
-from threetears.evals.analysis.style import left_undecided, measure_name
+from threetears.evals.analysis.style import left_undecided, lost_lead_said, measure_name
 from threetears.evals.analysis.report.keys.luck import comparison_change
 from threetears.evals.analysis.report.luck_words import (
     HALF_THE_TIME,
@@ -113,6 +113,7 @@ from threetears.evals.analysis.report.luck_words import (
     TOO_FEW_ONE,
     luck_band,
 )
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.words import PASS_RATE, comparison_words, judged_heading
 from threetears.evals.kernel.metrics import (
     ACCURACY_MEASURE,
@@ -669,31 +670,97 @@ def not_graded_words(count: PassCount, ungraded: int | None = None) -> str:
 
 
 def ungraded_sentences(
-    bundle: AnalysisContextBundle, arm: Callable[[str], str], case_name: Callable[[str], str]
+    bundle: AnalysisContextBundle,
+    arm: Callable[[str], str],
+    case_name: Callable[[str], str],
+    *,
+    ahead: Sequence[tuple[str, str]] = (),
+    headings: Mapping[str, str] | None = None,
 ) -> str:
     """For each arm of a comparison with trials nothing graded, that its figures are over its graded trials and how
     many were not (``a's figures are over its graded trials: 3 of 10 were not graded.``), or that it has none, then
     which and why
     (:func:`ungraded_sentence`); empty where every trial was graded. Every comparison's verdict line and a page's lead
-    on a compared aspect say it through this.
+    on a compared aspect say it through this. An arm that a call or an advised switch favours, and that lost more of its
+    trials than the other, says instead what its rate would be had they failed (:func:`_lost_leads`).
 
     :param bundle: The aspect's evidence.
     :param arm: Names an arm by its variant key.
     :param case_name: Names a case by its id.
+    :param ahead: On a choice, whose pairs no comparison of the bundle holds, each arm a pair puts ahead and the other, by
+        variant key.
+    :param headings: What the page calls each reading, by its measure, where its comparison is of one.
     :return: The sentences, each with a leading space and its closing stop, or empty.
     """
+    counts = {board.variant_key: pass_count(bundle, board) for board in bundle.scoreboard}
+    short = {key for key, count in counts.items() if count.ungraded and count.graded}
+    leads = _lost_leads(bundle, arm, short, ahead=ahead, headings=headings or {}) if short else {}
     said = ""
     for board in bundle.scoreboard:
-        count = pass_count(bundle, board)
+        count = counts[board.variant_key]
         if count.ungraded:
             lost = count.ungraded
             said += (
-                f" {arm(board.variant_key)}'s figures are over its graded trials: {lost} of {count.ran} "
-                f"{'was' if lost == 1 else 'were'} not graded."
-                if count.graded
-                else f" {arm(board.variant_key)} has no graded trial."
+                f" {leads[board.variant_key]}"
+                if board.variant_key in leads
+                else (
+                    f" {arm(board.variant_key)}'s figures are over its graded trials: {lost} of {count.ran} "
+                    f"{'was' if lost == 1 else 'were'} not graded."
+                    if count.graded
+                    else f" {arm(board.variant_key)} has no graded trial."
+                )
             )
             said += ungraded_sentence(count, case_name, arm=arm(board.variant_key))
+    return said
+
+
+def _lost_leads(
+    bundle: AnalysisContextBundle,
+    arm: Callable[[str], str],
+    short: Collection[str],
+    *,
+    ahead: Sequence[tuple[str, str]],
+    headings: Mapping[str, str],
+) -> dict[str, str]:
+    """For each arm of ``short`` that a call or an advised switch on a yes/no reading favours, and that lost more of its
+    trials than the arm it is read against, what its rate would be had they failed
+    (:func:`~threetears.evals.analysis.style.lost_lead_said`): one sentence an arm, of the reading the question is asked on
+    where that favours it. None where the two rates print alike."""
+    favoured: list[tuple[str, str, FamilyComparison | None]] = [(first, second, None) for first, second in ahead]
+    rows = [one for family in bundle.multiple_comparisons.families for one in family.comparisons]
+    for one in sorted(rows, key=lambda one: (one.advice is None, one.reading != "trial" and not one.whole_pass)):
+        control, contrast = one.control.variant_key, one.contrast.variant_key
+        if one.verdict in ("improved", "equivalent") or one.advice == "switch":
+            favoured.append((contrast, control, one))
+        if one.verdict == "regressed":
+            favoured.append((control, contrast, one))
+    said: dict[str, str] = {}
+    for key, other, comparison in favoured:
+        if key not in short or key in said:
+            continue
+        whole = comparison is None or comparison.reading == "trial" or comparison.whole_pass
+        measure = None if comparison is None or whole else comparison.name
+        rate = next((one for one in floor_readings(bundle, other, key).rates if one.measure == measure), None)
+        if rate is None or not rate.candidate_n:
+            continue
+        (fewer, lost), of, ran = rate.lost, rate.control_ran, rate.candidate_ran
+        if lost * of <= fewer * ran:
+            continue
+        graded = rate.candidate_passed / rate.candidate_n
+        if rate.samples and rate.samples[1]:
+            graded = math.fsum(rate.samples[1]) / len(rate.samples[1])
+        shares = (graded, rate.candidate_passed / (rate.candidate_n + lost))
+        if comparison is not None and not whole and not comparison.higher_is_better:
+            shares = (1.0 - shares[0], 1.0 - shares[1])
+        now, failed = (FixedForms().share(share).text for share in shares)
+        if now != failed:
+            said[key] = lost_lead_said(
+                arm(key),
+                arm(other),
+                lost=((lost, ran), (fewer, of)),
+                rates=(now, failed),
+                reading=None if measure is None else headings.get(measure) or measure_name(measure),
+            )
     return said
 
 
@@ -724,14 +791,19 @@ def interval_words(
     worse_end, better_end = (low, high) if higher_is_better else (high, low)
     sign = 1 if higher_is_better else -1
     if sign * worse_end >= 0:
-        near, far = sorted((abs(low), abs(high)))
-        return f"{named} puts {arm} between {amount(near)} and {amount(far)}{unit} better."
+        return f"{named} puts {arm} {_between(low, high, amount)}{unit} better."
     if sign * better_end <= 0:
-        near, far = sorted((abs(low), abs(high)))
-        return f"{named} puts {arm} between {amount(near)} and {amount(far)}{unit} worse."
+        return f"{named} puts {arm} {_between(low, high, amount)}{unit} worse."
     worse = amount(worse_end)
     counted = unit.removesuffix("s") if worse == "1" else unit
     return f"{named} allows {arm} to be as much as {worse}{counted} worse or {amount(better_end)} better."
+
+
+def _between(low: float, high: float, amount: Callable[[float], str]) -> str:
+    """The sizes an interval on one side of zero runs over: ``between 3 and 47``, or ``up to 47`` where its near end leaves
+    zero out and rounds to it."""
+    near, far = sorted((abs(low), abs(high)))
+    return f"up to {amount(far)}" if near and amount(near) == "0" else f"between {amount(near)} and {amount(far)}"
 
 
 def _is_cost(measure: str, bundle: AnalysisContextBundle) -> bool:
@@ -895,7 +967,9 @@ def verdict_line(
     declared_question = bundle.question_declared
     # Every figure below is over the graded trials: an arm that lost any says so, and which, beside them; and where
     # nothing graded can fail a trial, an arm that failed to answer some says how many it answered.
-    ungraded = ungraded_sentences(bundle, arm, case_name or (lambda case: case)) + answered_sentences(bundle, arm)
+    headings = {one.name: one.heading for one in verdicts}
+    ungraded = ungraded_sentences(bundle, arm, case_name or (lambda case: case), headings=headings)
+    ungraded += answered_sentences(bundle, arm)
     answered = [board for board in boards if board.usable]
     if answered and all(pass_count(bundle, board).none_answered for board in answered):
         # No arm gave an answer a grader read (each runner raised on every case): there is nothing to compare, and

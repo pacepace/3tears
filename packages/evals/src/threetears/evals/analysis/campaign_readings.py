@@ -67,6 +67,7 @@ from threetears.evals.analysis.floors import (
     FloorDecision,
     FloorOutcome,
     FloorState,
+    CasesNeeded,
     FloorStatus,
     FloorReadings,
     RateReading,
@@ -1295,26 +1296,34 @@ def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) ->
         projected.
     """
     control = _bundle_control(bundle)
-    if not margin_open(reading) or reading.margin is None or control is None:
+    if control is None or reading.margin is None or not (reading.reading == "unclear" or margin_open(reading)):
         return None
     base = floor_readings(bundle, control, reading.arm)
     rate, run_cases = base.pass_rate(), base.run_cases()
     if rate is None or not run_cases:
         return None
-    return _margin_projection(rate, bundle, arms=(control, reading.arm), cases=run_cases, margin=reading.margin)
+    return _margin_projection(reading, rate, bundle, arms=(control, reading.arm), cases=run_cases)
 
 
 def _margin_projection(
-    rate: RateReading, bundle: AnalysisContextBundle, *, arms: tuple[str, str], cases: int, margin: float
+    reading: AspectReading, rate: RateReading, bundle: AnalysisContextBundle, *, arms: tuple[str, str], cases: int
 ) -> SampleProjection | None:
-    """The cases that would show a pass rate inside its aspect's margin at the campaign's next look, from what this look
-    left open."""
+    """The cases that would show a row's pass rate inside its aspect's margin at the campaign's next look, from what this
+    look left open. No count where more of the same cases would leave it open too (:func:`held_open`); None on a row that has
+    nothing left to show, or no margin."""
+    if reading.margin is None:
+        return None
+    if reading.reading == "unclear" and (held := held_open(reading, bundle)) is not None:
+        need = CasesNeeded(held)
+        return SampleProjection(cases=cases, if_none=need, if_observed=need)
+    if not margin_open(reading):
+        return None
     looks = bundle.reading_scope.looks
     planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
     return project_rate(
         replace(rate, looks=margin_parts(bundle)),
         cases=cases,
-        margin=margin,
+        margin=reading.margin,
         per_case_usd=case_cost_usd(bundle, arms),
         rerun_looks=margin_rerun_parts(planned, taken),
     )
@@ -1499,10 +1508,10 @@ def _lost_said(first: str, second: str, lost: LostTrials) -> str:
 def _lost_of(rate: RateReading, *, margin: float | None = None) -> LostTrials | None:
     """What the trials the setup lost leave open of a rate's gap, or of the claim that it stays inside a ``margin``, as a
     share (:func:`~threetears.evals.analysis.shown.lost_trials`)."""
-    unread = (0, 0) if rate.unknown is None else (rate.unknown.control, rate.unknown.contrast)
+    unread = (rate.control_remaining - rate.lost[0], rate.candidate_remaining - rate.lost[1])
     return lost_trials(
-        SideTrials(rate.control_passed, rate.control_n, unread[0], max(0, rate.control_remaining - unread[0])),
-        SideTrials(rate.candidate_passed, rate.candidate_n, unread[1], max(0, rate.candidate_remaining - unread[1])),
+        SideTrials(rate.control_passed, rate.control_n, unread[0], rate.lost[0]),
+        SideTrials(rate.candidate_passed, rate.candidate_n, unread[1], rate.lost[1]),
         margin=margin,
     )
 
@@ -1681,14 +1690,9 @@ def campaign_readings(
             paired_cases=_paired_cases(row.rate, row.base.fewest_cases()),
             precision=_precision(row.rate, (row.control_key, row.arm_key)),
         )
-        if margin_open(read) and row.margin is not None and (run_cases := row.base.run_cases()):
-            projection = _margin_projection(
-                row.rate,
-                checked[row.aspect],
-                arms=(row.control_key, row.arm_key),
-                cases=run_cases,
-                margin=row.margin,
-            )
+        if run_cases := row.base.run_cases():
+            both = (row.control_key, row.arm_key)
+            projection = _margin_projection(read, row.rate, checked[row.aspect], arms=both, cases=run_cases)
             read = read.model_copy(update={"projection": projection})
         readings.append(read)
     floors = [

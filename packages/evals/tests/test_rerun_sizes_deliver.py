@@ -255,6 +255,20 @@ def test_a_size_under_twenty_cases_is_not_an_even_chance_in_disguise(
     assert _shown(20270216, size - 2, rates, tries, rows=rows, share=1.0) < 0.62
 
 
+@pytest.mark.parametrize(
+    ("rates", "tries", "rows"), [((0.95, 0.55), 6, 18), ((0.90, 0.30), 3, 6), ((0.80, 0.40), 6, 3)]
+)
+def test_an_even_chance_s_size_under_twenty_cases_takes_no_more_of_them(
+    rates: tuple[float, float], tries: int, rows: int
+) -> None:
+    """The cases a four-in-five size adds under twenty would call the gap in four of five here too, under a line that says
+    half."""
+    held, prefix = _asked_apart(rates, tries, rows=rows, looks=Looks(planned=1, taken=1))
+    size = int(_number_at(held, f"{prefix}.cases_needed"))
+    assert size < 20
+    assert _EVEN[0] <= _shown(20270215, size, rates, tries, rows=rows, share=1.0) <= _EVEN[1]
+
+
 def test_a_size_says_which_read_it_is_for() -> None:
     """A campaign that can be read again is told the total for its next look, and one whose plan is spent the size of a
     new campaign with one look declared: more of its own cases would be read at nothing."""

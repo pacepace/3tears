@@ -433,14 +433,21 @@ def _settle_margin_figure(report_input: ReportInput, values: tuple[str, ...], pa
     if field == "cases":
         return _cases_today(report_input, aspect_id, arms, path)
     if reading.interval is None and reading.within_interval is None:
-        raise _unstated(
-            path, f"reads {arm_id}'s reading on {aspect_id} by its interval, which the reading does not state"
-        )
+        by_its_interval = f"reads {arm_id}'s reading on {aspect_id} by its interval, which the reading does not state"
+        raise _unstated(path, by_its_interval if reading.held_open is None else _HELD_OPEN[reading.held_open])
     # A row held back from a call states no interval of its own, and its margin's stands.
     level = margin_rerun_level(aspect, reading, line=-margin)
     read = _reading_change(report_input, aspect, reading, level, path)
     return _settle_change(
-        report_input, path, aspect_id, arms, read, -margin, field, unread="margin" in reading.open_on_unread
+        report_input,
+        path,
+        aspect_id,
+        arms,
+        read,
+        -margin,
+        field,
+        unread="margin" in reading.open_on_unread,
+        held_open=reading.held_open,
     )
 
 

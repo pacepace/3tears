@@ -450,7 +450,7 @@ def advice_fallen_words(bar: str, cases: int) -> str:
 
 
 #: The advice line's one caveat where the earlier cases and the later ones show different changes, so the control is kept.
-ADVICE_CASES_DISAGREE = "The cases disagree, so no one change holds over them all."
+ADVICE_CASES_DISAGREE = "The cases disagree: run it again as a new comparison."
 
 
 #: What an engine comparison's first line says where a quick one's advises: what to read, which is the proof under it.

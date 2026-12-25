@@ -83,10 +83,11 @@ packages (bumped in lock-step).
 - **Its interval is wider, and holds what it says.** It is at 95%, where a question's was at 90%, and holds every gap that no
   read so far has ruled out, by this bet and by the one before it both. It leaves zero out exactly where the version is
   called. Read after every case, it misses the true gap in at most 3.6% of comparisons in every setting counted. An
-  interval is drawn where every case moved by the same amount too.
+  interval is drawn where every case moved by the same amount too, and its sentence gives whole points.
 - **Cases that disagree are called nothing.** Where the change over all the cases is one an earlier read ruled out, the page
   says that the cases disagree, calls the version neither better nor worse, draws no interval and advises keeping the
-  control. Run it again as a new comparison. While one true gap holds throughout this came up in at most 1.5% of
+  control. The print and the page say to run it again as a new comparison, where they used to invite more cases, and To
+  settle gives it no size. While one true gap holds throughout this came up in at most 1.5% of
   comparisons.
 - **A quick row has one luck and one range.** Its luck is a ceiling over every arm and every read: 1 over the strongest
   evidence it has reached that the version is on the side its change now points to, times the candidates. So it is 5% or
@@ -101,6 +102,10 @@ packages (bumped in lock-step).
   that one version lost clearly more of, and keeps the control meanwhile. An answer the grader could not read counts as
   lost, so have a grader return a fail for one and never raise. A few lost trials can still get past both
   (`packages/evals/docs/open-problems.md`).
+- **A call that favours the version that lost more trials says what they could hide.** Too few to hold the row, they may
+  still be the ones it got wrong: "4 of v2's 40 trials were not graded, and none of v1's. If they failed, v2 passes 90%, not
+  100%." It stands beside a call or an advised switch, on the quick print, the campaign page and under a written report's
+  table, and changes no call.
 - **A quick question with a margin is advised by its margin,** unless the version is called better. A drop shown worse and
   shown inside the margin fails no build there either, and the page says both. How far behind the version could be is one
   figure, the bet's own, in the print, the page's interval and the reason a row is still open.

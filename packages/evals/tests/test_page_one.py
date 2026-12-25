@@ -241,6 +241,43 @@ def test_a_row_whose_own_figures_would_mislead_is_over_the_shared_cases_and_says
         assert row.over in form
 
 
+@pytest.mark.parametrize(
+    ("delta", "lost", "said"),
+    [
+        (
+            0.05,
+            (0, 60),
+            "60 of 1017's 897 trials were not graded, and none of September's. If they failed, 1017 passes 82.3%, not "
+            "88.2%.",
+        ),
+        (
+            -0.05,
+            (60, 0),
+            "60 of September's 897 trials were not graded, and none of 1017's. If they failed, September passes 85.3%, "
+            "not 91.4%.",
+        ),
+        (0.05, (60, 60), None),
+        (0.05, (60, 0), None),
+        (-0.05, (0, 60), None),
+    ],
+    ids=["better", "worse", "as many each", "the other lost more", "the one called worse lost more"],
+)
+def test_a_call_that_favours_the_version_that_lost_more_trials_says_what_they_could_have_been(
+    delta: float, lost: tuple[int, int], said: str | None
+) -> None:
+    def losing(held: dict[str, Any]) -> None:
+        _luck(_OTHER, 0.004, delta)(held)
+        for arm, count in zip((_CONTROL, _OTHER), lost, strict=True):
+            row = held["scoreboard"][arm]
+            row.update(usable=row["ran"] - count, lost={"infra": count} if count else {})
+
+    page = _page(_comparing([_OTHER], ["passed"]), losing)
+    (row,) = _rows(page)
+    assert row.shown and row.so == f"1017 clearly {'better' if delta > 0 else 'worse'}"
+    for form in (doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)):
+        assert "If they failed, " not in form if said is None else said in html.unescape(form)
+
+
 def test_a_long_table_names_the_rows_luck_gives_at_least_half_the_time_in_one_line() -> None:
     """Five aspects by two arms: past eight rows, the arms on which luck gives the gap half the time or more are named
     by aspect, and one that reads "no clear difference" under that keeps its row and its figure. At eight or fewer every

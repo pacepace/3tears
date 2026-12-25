@@ -463,6 +463,23 @@ class RateReading:
         )
         return replace(alone, interval=alone.interval_at(self.confidence))
 
+    @property
+    def control_ran(self) -> int:
+        """Every trial the control ran."""
+        return self.control_n + self.control_remaining
+
+    @property
+    def candidate_ran(self) -> int:
+        """Every trial the arm ran."""
+        return self.candidate_n + self.candidate_remaining
+
+    @property
+    def lost(self) -> tuple[int, int]:
+        """The trials the setup lost, the control's and the arm's: those that could still be added, less the ones that ran and
+        whose pass is unknown."""
+        unread = (0, 0) if self.unknown is None else (self.unknown.control, self.unknown.contrast)
+        return max(0, self.control_remaining - unread[0]), max(0, self.candidate_remaining - unread[1])
+
     def drop_bounds(self) -> tuple[float, float]:
         """The arm's drop from the control in points, at best and at worst for the arm."""
 
@@ -1713,10 +1730,10 @@ def control_cannot_show(
 #: had (``cases`` of them), ``enough`` (a rerun of the run's own ``cases`` would), ``lost`` (the interval already clears and only the
 #: lost trials keep the drop from being shown within the margin), ``never`` (no number of cases would), or ``beyond``
 #: (more than ``cases``, the most a plan names).
-NeedKind = Literal["more", "enough", "lost", "unread", "never", "beyond"]
+NeedKind = Literal["more", "enough", "lost", "unread", "never", "beyond", "disagree"]
 
 #: Each kind's rank when two floors are needed together: the one needing more decides.
-_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "unread": 4, "never": 5}
+_NEED_RANK: dict[str, int] = {"enough": 0, "lost": 1, "more": 2, "beyond": 3, "unread": 4, "never": 5, "disagree": 6}
 
 
 @dataclass(frozen=True)

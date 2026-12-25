@@ -31,12 +31,17 @@ from threetears.evals.analysis import (
 )
 from threetears.evals.analysis.bundle.trials import committed_order
 from threetears.evals.analysis.campaign_readings import held_open
-from threetears.evals.analysis.caveats import UnkeptPlan
+from threetears.evals.analysis.analyst.snapshot import analyst_input
+from threetears.evals.analysis.caveats import UnkeptPlan, plan_of
 from threetears.evals.analysis.checks import Looks
+from threetears.evals.analysis.errors import UnstatedFigure
+from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change
 from threetears.evals.analysis.report.keys.vocabulary import plan_unshown
 from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_WITHHELD, QUICK_LUCK
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown, report_markdown
+from threetears.evals.analysis.report_input import CaveatEntry
+from threetears.evals.analysis.service import assemble_campaign_bundle
 from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, direction_bet
 from threetears.evals.kernel.candidate_kind import QUICK_PATH_FILER
 from threetears.evals.kernel.seeded_draw import SeededDraw
@@ -52,10 +57,9 @@ _QUESTION = "Does v2 pass more often than v1?"
 #: An answer no grader can read, so its trial is left out.
 _LOST = "lost"
 
-#: What a row held for its lost trials says of the ones no grader could read, and how it is settled: these runs are kept in
-#: memory, so there is nothing to give a new name to on their print.
-_READ_AS = "an answer its grader could not read counts as not graded; fix why, and run it again"
-_AGAIN, _AGAIN_UNKEPT = f"{_READ_AS} under a new name to settle it", f"{_READ_AS} to settle it"
+#: What a row held for its lost trials says of the ones no grader could read, and how it is settled, wherever its runs are
+#: kept.
+_AGAIN = "an answer its grader could not read counts as not graded; fix why, and run it again as a new comparison to settle it"
 
 #: Why a row is held whose control lost six of forty trials and whose arm lost none.
 _SIX = "6 of the control's 40 trials were not graded and none of the arm's, too uneven a loss to compare the two"
@@ -129,8 +133,13 @@ def _rows(result: Result) -> list[FamilyComparison]:
     return [row for row in family.comparisons if row.name == family.primary]
 
 
-#: Why a row is called nothing whose cases show one change early and another late.
+#: Why a row is called nothing whose cases show one change early and another late, and what a comparison decided on that row
+#: alone closes on.
 _DISAGREE = "the cases disagree: the earlier ones and the later ones show different changes"
+_RESTART = (
+    "The earlier cases and the later ones show different changes, which adding more cannot settle: run it again as a new "
+    "comparison."
+)
 
 
 async def _continued(
@@ -167,14 +176,98 @@ async def test_cases_that_disagree_are_called_neither_way(tmp_path: Path, wins: 
     assert row.interval is None and row.decided_at_cases is None and row.decided_evidence is None
     assert row.not_separated_reason == _DISAGREE
     advice, proof = str(late).splitlines()[:2]
-    assert advice == "yes no: Advice: keep v1. The cases disagree, so no one change holds over them all."
+    assert advice == "yes no: Advice: keep v1. The cases disagree: run it again as a new comparison."
     assert f"undecided ({_DISAGREE})" in proof
     assert "proving it needs" not in proof and "decided at" not in proof and "interval" not in proof
     assert late.exit_code() == 0
+    # More cases of this comparison settle nothing, so no surface asks for them.
+    (family,) = late.report.bundle.multiple_comparisons.families
+    assert family.disclosure.endswith(_RESTART) and _RESTART in str(late)
+    for said in (str(late), campaign_report_markdown(late.page)):
+        assert "add cases" not in said.lower() and "as often as you like" not in said
     # No number of later cases undoes it either, so what plans a rerun of its pass rate is told so and sizes none.
     for reading in late.page.readings.readings:
         assert held_open(reading, late.report.bundle) == "disagree"
     assert late.page.readings.readings or graded is not _passed
+
+
+@pytest.mark.parametrize("margin", [0.05, 0.3], ids=["past the margin", "inside it"])
+async def test_cases_that_disagree_ask_for_a_new_comparison_on_a_question_with_a_margin_too(
+    tmp_path: Path, margin: float
+) -> None:
+    """v2 wins its first twenty cases, then loses thirty of thirty-four. The page's table of what would settle it gives no
+    number of cases, since none would, and a rerun's plan and a settle figure of the same row give none either."""
+    said: dict[str, Any] = {"question": "Is v2 no worse than v1?", "margin": margin}
+    _, late = await _continued((20, 0), (4, 30), tmp_path, **said)
+    (row,) = _rows(late)
+    assert (row.verdict, row.held_back, row.within_margin) == ("not_separated", "disagree", False)
+    assert str(late).startswith("yes no: Advice: keep v1. The cases disagree: run it again as a new comparison.")
+    (reading,) = late.page.readings.readings
+    projection = reading.projection
+    assert projection is not None and (projection.if_none.kind, projection.if_observed.kind) == ("disagree", "disagree")
+    page = campaign_report_markdown(late.page)
+    (settles,) = [line for line in page.splitlines() if "| a new comparison |" in line]
+    assert settles.startswith("| v2 | a new comparison | a new comparison |") and _DISAGREE in settles
+    assert 'A "new comparison" means' in page and _RESTART in page and "as often as you like" not in page
+    held = analyst_input(off_loop(assemble_campaign_bundle, late.host, late.campaign_id, late.scope_id))
+    ((aspect, read),) = [(aspect, read) for aspect in held.aspects for read in aspect.readings]
+    with pytest.raises(UnstatedFigure, match="Run it again as a new comparison"):
+        resolve(f"settle.margin.{aspect.id}.{read.arm}.cases_needed_80", held)
+    unsettled = CaveatEntry(
+        id=f"unsettled:{aspect.id}",
+        kind="unsettled",
+        reach="report",
+        arms=[read.arm],
+        readings=[f"{aspect.id}/passed"],
+    )
+    plan = plan_of(held, unsettled)
+    assert plan is not None and (plan.unsized, plan.cases) == ("cases_disagree", None)
+
+
+async def test_one_version_whose_cases_disagree_leaves_the_others_theirs_to_add(tmp_path: Path) -> None:
+    """v2 wins its first ten cases and loses the forty after; v3 passes what v1 does. More cases may still tell v3 from v1,
+    so the page asks for them, and says that v2 needs a comparison of its own."""
+    won = [1] * 10 + [0] * 40
+    arms = {
+        "v1": _arm("v1", [1 - one for one in won]),
+        "v2": _arm("v2", won),
+        "v3": _arm("v3", [1 - one for one in won]),
+    }
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(50)]
+    results = [
+        await Eval(bank[:count], arms, [_passed], k=1, name="yes no", question=_QUESTION).run(
+            store=str(tmp_path / "evals.sqlite"), scope="three"
+        )
+        for count in (10, 50)
+    ]
+    assert [row.held_back for row in _rows(results[-1])] == ["disagree", None]
+    (family,) = results[-1].report.bundle.multiple_comparisons.families
+    assert (
+        "1 of the arms has cases that disagree, which adding more cannot settle: read it in a new comparison. "
+        in family.disclosure
+    )
+    assert "as often as you like" in family.disclosure and _RESTART not in str(results[-1])
+
+
+async def test_trials_nobody_read_that_could_make_the_cases_disagree_hold_a_call(tmp_path: Path) -> None:
+    """v2 wins ten cases, enough to call it better, and raises on the twelve after, which v1 passes. Counted as fails, those
+    twelve make the change over all the cases one the first ten ruled out, so the call waits for them; left out, they
+    leave it standing."""
+    arms = {
+        "v1": _arm("v1", [0] * 10 + [1] * 12),
+        "v2": _raising("v2", [1] * 22, at=range(10, 22)),
+    }
+    bank = [{"id": f"c{index:03d}", "n": index} for index in range(22)]
+    early, late = [
+        await Eval(bank[:count], arms, [_held], k=1, name="yes no", question=_QUESTION).run(
+            store=str(tmp_path / "evals.sqlite"), scope="unread"
+        )
+        for count in (10, 22)
+    ]
+    assert _rows(early)[0].verdict == "improved"
+    (row,) = _rows(late)
+    assert row.unknown_passes is not None and row.unknown_passes.contrast == 12
+    assert (row.verdict, row.held_back, row.advice) == ("not_separated", "unread", "keep")
 
 
 async def test_a_comparison_with_a_case_still_to_run_reads_every_figure_over_the_same_cases(tmp_path: Path) -> None:
@@ -402,7 +495,8 @@ async def test_a_lead_only_the_control_s_lost_trials_give_waits_for_them() -> No
     assert row.interval is None and row.decided_at_cases is None and row.not_separated_reason == f"{_SIX}; {_AGAIN}"
     advice, proof = str(result).splitlines()[:2]
     assert advice == "yes no: Advice: keep v1. v2 is ahead, but the trials that were not graded leave that open."
-    assert f"v2 ahead of v1, proof pending ({_SIX}; {_AGAIN_UNKEPT}). " in proof
+    assert f"v2 ahead of v1, proof pending ({_SIX}; {_AGAIN}). " in proof
+    assert _AGAIN in campaign_report_markdown(result.page) and "new name" not in campaign_report_markdown(result.page)
     assert "v1's figures are over its graded trials: 6 of 40 were not graded." in proof
     assert "proving it needs" not in proof and "no interval is drawn" not in proof
     (board,) = [block for block in result.report.blocks if isinstance(block, TableBlock) and block.name == "scoreboard"]
@@ -474,7 +568,7 @@ async def test_a_margin_stands_on_a_lead_that_waits_where_no_lost_trial_could_pa
 async def test_an_arm_read_as_a_score_is_waits_for_its_lost_trials_too() -> None:
     """v3 lost two trials of every case's three, so the bet a score is read by reads it. All it kept passed where the
     control's failed, and what it lost could have failed too: that is no more a call for being read by another bet. Its row
-    counts them, and the page says the bar and the level that row is read at."""
+    counts them, and the page says a stricter bar reads it, promising no figure the row does not print."""
     arms = {"v1": _arm("v1", [1] * 30), "v2": _arm("v2", [1] * 30), "v3": _arm("v3", [1] * 30, read=1)}
     result = await _compared(arms, 30, k=3)
     _, short = _rows(result)
@@ -485,9 +579,7 @@ async def test_an_arm_read_as_a_score_is_waits_for_its_lost_trials_too() -> None
         f"{_AGAIN}"
     )
     (family,) = result.report.bundle.multiple_comparisons.families
-    assert (
-        "a stricter one that holds there reads it, and the row says its own bar and its own level" in family.disclosure
-    )
+    assert "a stricter one that holds there reads it. " in family.disclosure and "says its own" not in family.disclosure
 
 
 async def test_trials_that_went_unread_are_never_said_to_be_lost() -> None:
@@ -503,8 +595,8 @@ async def test_trials_that_went_unread_are_never_said_to_be_lost() -> None:
     assert row.not_separated_reason == "2 of the arm's 8 trials went unread on it, enough to change this"
 
 
-async def test_only_a_new_name_runs_a_lost_trial_again(tmp_path: Path) -> None:
-    """Why a row that waits names a new name: continued, a comparison plays none of its recorded trials again, the ones
+async def test_only_a_new_comparison_runs_a_lost_trial_again(tmp_path: Path) -> None:
+    """Why a row that waits asks for a new comparison: continued, a comparison plays none of its recorded trials again, the ones
     the setup lost among them; under a new name it plays every one."""
     played: Counter[str] = Counter()
 
@@ -707,7 +799,51 @@ async def test_a_switch_reached_early_waits_for_the_trials_lost_since(tmp_path: 
     assert (row.verdict, row.advice, row.held_back, row.advised_at_cases) == ("not_separated", "keep", "lost", None)
     advice, proof = str(result).splitlines()[:2]
     assert advice == "yes no: Advice: keep v1. v2 is ahead, but the trials that were not graded leave that open."
-    assert "fix why, and run it again under a new name to settle it" in proof
+    assert "fix why, and run it again as a new comparison to settle it" in proof
+
+
+@pytest.mark.parametrize(
+    ("v1", "v2", "verdict", "said"),
+    [
+        # v2 is called better, and lost the four it would have failed.
+        (
+            ([0] * 6 + [1] * 34, ()),
+            ([1] * 40, range(36, 40)),
+            "improved",
+            "4 of v2's 40 trials were not graded, and none of v1's. If they failed, v2 passes 90%, not 100%.",
+        ),
+        (
+            ([0] * 12 + [1] * 28, [0]),
+            ([1] * 40, range(36, 40)),
+            "improved",
+            "4 of v2's 40 trials were not graded, and 1 of v1's. If they failed, v2 passes 90%, not 100%.",
+        ),
+        # v2 is called worse, so it is v1 the losses favour.
+        (
+            ([1] * 40, range(36, 40)),
+            ([0] * 14 + [1] * 26, ()),
+            "regressed",
+            "4 of v1's 40 trials were not graded, and none of v2's. If they failed, v1 passes 90%, not 100%.",
+        ),
+        # The version called better lost no more than the other, or fewer.
+        (([0] * 12 + [1] * 28, [30]), ([1] * 40, [31]), "improved", None),
+        (([0] * 12 + [1] * 28, [30, 32]), ([1] * 40, [31]), "improved", None),
+        # Nothing is called, and nothing advised.
+        (([0] * 2 + [1] * 38, ()), ([1] * 38 + [0] * 2, [39]), "not_separated", None),
+    ],
+    ids=["better", "one lost there too", "worse", "alike", "the other lost more", "no call"],
+)
+async def test_a_call_says_what_the_version_it_favours_would_pass_had_its_lost_trials_failed(
+    v1: tuple[list[int], Collection[int]], v2: tuple[list[int], Collection[int]], verdict: str, said: str | None
+) -> None:
+    """A grader that raises on a malformed answer leaves out answers that were wrong. Too few to hold the row, they still
+    flatter the version that gave them, so the print and the page say by how much, and no call moves for it."""
+    arms = {"v1": _arm("v1", v1[0], lost=v1[1]), "v2": _arm("v2", v2[0], lost=v2[1])}
+    result = await _compared(arms, 40, k=1)
+    (row,) = _rows(result)
+    assert (row.verdict, row.held_back) == (verdict, None)
+    for form in (str(result), campaign_report_markdown(result.page)):
+        assert "If they failed, " not in form if said is None else said in form
 
 
 async def test_malformed_answers_do_not_make_an_arm_the_better_one() -> None:

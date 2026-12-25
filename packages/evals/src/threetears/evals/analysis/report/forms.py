@@ -683,6 +683,7 @@ class PageForms(FixedForms):
         measure: str = "",
         kind: _MeasureKind = None,
         named: str = "The interval",
+        whole: bool = False,
     ) -> str:
         """What an interval on an arm's change from the control allows, as the verdict line's figures say it
         (:func:`~threetears.evals.analysis.report.verdict.interval_words`): each end's size unsigned, as the contrasts
@@ -699,15 +700,24 @@ class PageForms(FixedForms):
         :param measure: The measure or dimension it is a change of; empty for none.
         :param kind: Its reading.
         :param named: What the sentence calls the interval.
+        :param whole: Whether each end is said in whole points, as the advice beside it is, whatever the table prints; an end
+            under half a point on the other side of zero reads 1, so the sentence never says that side was left out. Not
+            where the whole interval is within half a point of zero.
         :return: The sentence, with its closing stop.
         """
         low, high = (end * ruler.factor for end in interval)
+        whole = whole and ruler.unit == PERCENT and max(abs(low), abs(high)) > 0.5
         places = self._set_places(places, measure, kind)
         if places is not None and places.change is not None and (span := places.span()) is not None:
             low, high = max(low, -span), min(high, span)
 
         def size(value: float) -> str:
-            return self._ruled_size(ruler, value, places=places, measure=measure, kind=kind)
+            if not whole:
+                return self._ruled_size(ruler, value, places=places, measure=measure, kind=kind)
+            text = round_half_even(abs(value), 0)
+            text = "1" if text == "0" and low < 0 < high else text
+            self._issued.append(_Issued(*_keyed(measure, kind), "change", value, text))
+            return text
 
         return interval_words(
             arm,

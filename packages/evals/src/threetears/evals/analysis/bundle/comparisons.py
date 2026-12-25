@@ -1459,6 +1459,14 @@ REREAD_SENTENCE = (
 )
 
 
+#: What such a family's disclosure closes on in its place, and the print says, where the cases of every comparison it is
+#: decided on disagree: the change over all of them is one an earlier read ruled out, and no later case undoes that.
+RESTART_SENTENCE = (
+    "The earlier cases and the later ones show different changes, which adding more cannot settle: run it again as a new "
+    "comparison."
+)
+
+
 def redrawn_sentence(
     cells: int, cut: int, taken_up: int = 0, taken_up_cut: int = 0, continued: int = 0, continued_cut: int = 0
 ) -> str:
@@ -1536,15 +1544,15 @@ def read_by_bet(family: ComparisonFamily) -> bool:
     cases are appended (:data:`REREAD_SENTENCE`).
 
     Read off what the family stores of its correction, its ``disclosure``, which this module composes
-    (:func:`_family_disclosure`) and which closes on :data:`REREAD_SENTENCE` exactly where the bet read it: nothing
-    else is stored to say so, and a reader reads it as the page shows it. Whether the bet reads a campaign at all is
+    (:func:`_family_disclosure`) and which closes on :data:`REREAD_SENTENCE`, or on :data:`RESTART_SENTENCE` where only a new
+    comparison would help, exactly where the bet read it: a reader reads it as the page shows it. Whether the bet reads a campaign at all is
     decided from its stored origin, kinds and case lists when its bundle is assembled
     (:func:`~threetears.evals.analysis.bundle.trials.bet_places`).
 
     :param family: The family.
     :return: Whether the bet read it.
     """
-    return family.disclosure.endswith(REREAD_SENTENCE)
+    return family.disclosure.endswith((REREAD_SENTENCE, RESTART_SENTENCE))
 
 
 def _family_disclosure(
@@ -2123,7 +2131,25 @@ def _held(family: ComparisonFamily, tested: Sequence[_Tested], rule: _AdviceRule
                 advice = _advice_of(one, family.advice_bar, rule.points, "not_separated") or "keep"
             update |= {"advice": advice, "advised_at_cases": None}
         comparisons.append(comparison.model_copy(update=update))
-    return family.model_copy(update={"comparisons": comparisons})
+    disclosure = _restarting(family.disclosure, [one for one in comparisons if one.p_adjusted is not None])
+    return family.model_copy(update={"comparisons": comparisons, "disclosure": disclosure})
+
+
+def _restarting(disclosure: str, deciding: Sequence[FamilyComparison]) -> str:
+    """A family's disclosure, which invites its reader to add cases as often as they like, with what that cannot do where the
+    cases of a comparison it is decided on disagree. One shown no worse than its margin all the same has nothing left to
+    settle."""
+    parted = sum(1 for one in deciding if one.held_back == "disagree" and one.verdict != "equivalent")
+    if not parted or not disclosure.endswith(REREAD_SENTENCE):
+        return disclosure
+    head = disclosure.removesuffix(REREAD_SENTENCE)
+    if parted == len(deciding):
+        return f"{head}{RESTART_SENTENCE}"
+    has, them = ("has", "it") if parted == 1 else ("have", "them")
+    return (
+        f"{head}{parted} of the arms {has} cases that disagree, which adding more cannot settle: read {them} in a new "
+        f"comparison. {REREAD_SENTENCE}"
+    )
 
 
 def _with_luck(family: ComparisonFamily, tested: Sequence[_Tested]) -> ComparisonFamily:
@@ -2389,7 +2415,7 @@ def _primary_disclosure(
             sentence += (
                 f" {uneven} of the arms {'has' if uneven == 1 else 'have'} too different numbers of trials on some cases for "
                 "that bet, so a stricter one that holds there reads "
-                f"{'it' if uneven == 1 else 'them'}, and the row says its own bar and its own level."
+                f"{'it' if uneven == 1 else 'them'}."
             )
     if lean is None:
         sentence += f" {LATE_QUESTION_SENTENCE if uneven is None else LATE_YES_NO_QUESTION_SENTENCE}"
@@ -2701,10 +2727,9 @@ _HELD_BACK: dict[HeldBack, str] = {
 }
 
 
-#: How the trials a quick comparison's setup lost are had: continued, it plays none of its recorded trials again. Where its
-#: runs were kept in memory nothing is there to continue, and the print leaves the new name out (:data:`RUN_AGAIN_UNKEPT`).
-RUN_AGAIN = "fix why, and run it again under a new name to settle it"
-RUN_AGAIN_UNKEPT = "fix why, and run it again to settle it"
+#: How a comparison held for the trials the setup lost is settled: run again it finds its own runs and plays only the cases
+#: added, so it is a new comparison that reads every case again (a new name, where its runs are kept).
+RUN_AGAIN = "fix why, and run it again as a new comparison to settle it"
 
 
 def _lost_said(lost: LostTrials) -> str:
@@ -4956,8 +4981,8 @@ __all__ = [
     "LATE_QUESTION_SENTENCE",
     "LATE_YES_NO_QUESTION_SENTENCE",
     "REREAD_SENTENCE",
+    "RESTART_SENTENCE",
     "RUN_AGAIN",
-    "RUN_AGAIN_UNKEPT",
     "PlanningReading",
     "IdenticalArmsReadings",
     "unread_ends",

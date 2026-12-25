@@ -648,6 +648,30 @@ async def test_a_quick_question_with_a_margin_gives_one_figure_wherever_it_is_sa
     assert {round(float(one)) for one in behind} == {round(-ends[0])}, behind
 
 
+@pytest.mark.parametrize("choice", [False, True], ids=["a change", "a choice"])
+@pytest.mark.parametrize("fell", [False, True], ids=["ahead", "behind"])
+def test_a_campaign_s_call_says_what_the_version_it_favours_would_pass_had_its_lost_trials_failed(
+    choice: bool, fell: bool
+) -> None:
+    """The setup lost three of the twenty trials of the version that is called ahead, too few to hold the row. Whichever
+    version that is, the lead says what it would pass had they failed, and says it of no other version."""
+    full, short = (Launch(CONTROL, raised(0)), Launch("v2", raised(11), lost=range(17, 20)))
+    if fell:
+        full, short = Launch("v2", raised(0)), Launch(CONTROL, raised(11), lost=range(17, 20))
+    moment = campaign_at([full, short] if not fell else [short, full], planned=1, choice=choice)
+    lead = moment.page()
+    if choice:
+        (pair,) = moment.readings.pairs
+        assert pair.ahead_label == short.arm
+    else:
+        assert moment.comparison().verdict == ("regressed" if fell else "improved")
+    assert (
+        f"3 of {short.arm}'s 20 trials were not graded, and none of {full.arm}'s. If they failed, {short.arm} passes 85%, "
+        "not 100%."
+    ) in lead
+    assert lead.count("If they failed, ") == 1 and "figures are over its graded trials" not in lead
+
+
 def test_an_interval_nobody_computed_names_the_version_it_is_of_where_another_has_one() -> None:
     late = _CAMPAIGNS["late"]().page()
     assert "No interval drawn for Pass rate on v9: added after the first results." in late

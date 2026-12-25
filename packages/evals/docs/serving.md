@@ -130,6 +130,8 @@ had already imported. That is why the name is the habit and the notice is the ba
   and it finishes what is missing. The first Ctrl+C lets the cases in flight finish; a second stops at once, and the ones
   it cut run again. If the comparison could not be filed, stderr says so (`the comparison was not filed`), and the next
   run may run cases you have already seen.
+- **Where a page asks for a new comparison**, as when its cases disagree or too many trials were not graded, give the eval
+  a new name. Continued under its old one, it plays none of the trials it holds again.
 - **`store=":memory:"`** keeps nothing, so each run there is a new comparison, and the print says so.
 - **A comparison an earlier version stored** recorded none of this, or read code by other rules. A `Model.prompt` arm, a
   log or a judge that recorded nothing starts a new comparison once; a function's continues, and is not known.

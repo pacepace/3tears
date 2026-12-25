@@ -545,7 +545,15 @@ def _lead_blocks(
         # Every count above is over the graded trials: an arm with trials nothing graded says so beside them, as the
         # quick print's comparison line does (one owner, :func:`~threetears.evals.analysis.report.verdict.passed_clause`).
         labels = readings.arm_labels()
-        if ungraded := ungraded_sentences(report.bundle, lambda key: labels.get(key, key), case_namer(report.bundle)):
+        ahead = [
+            (pair.ahead, pair.second if pair.ahead == pair.first else pair.first)
+            for pair in readings.pairs
+            if pair.aspect == aspect.label and pair.ahead is not None
+        ]
+        ungraded = ungraded_sentences(
+            report.bundle, lambda key: labels.get(key, key), case_namer(report.bundle), ahead=ahead
+        )
+        if ungraded:
             sentences.append(ungraded.strip())
         # Where nothing graded can fail a trial, an arm that failed to answer some says how many it answered, so the
         # lead never reads as every case answered.
