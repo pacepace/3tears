@@ -1248,6 +1248,16 @@ async def test_the_evidence_s_word_counts_what_the_luck_beside_it_counts(
     assert grade.split(" ")[0] == ("strong" if luck.luck <= 0.1 else "moderate" if luck.luck <= 1 / 3 else "weak")
 
 
+async def test_with_no_question_a_quick_page_says_once_that_every_reading_decides_it() -> None:
+    """A quick comparison is not decided by its pass rate alone, as a campaign that asks nothing is, so it never says so."""
+    arms = {"v1": _arm("v1", [1] * 8 + [0] * 12), "v2": _arm("v2", [1] * 13 + [0] * 7)}
+    result = await _compared(arms, 20, (_passed, _held_too), k=1, question=None)
+
+    page = campaign_report_markdown(result.page)
+    assert page.count("This comparison asks no question, so every reading decides it, all corrected together.") == 1
+    assert "This campaign asks no question" not in page and "every comparison it holds" not in page
+
+
 @pytest.mark.parametrize("asked", [_QUESTION, None], ids=["a question", "no question"])
 async def test_two_versions_that_read_alike_are_ahead_of_each_other_nowhere(asked: str | None) -> None:
     """A gap of nothing runs no way: beside a version that is ahead, one level with the control has no clear difference,

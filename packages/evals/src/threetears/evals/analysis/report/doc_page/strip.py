@@ -48,7 +48,7 @@ from threetears.evals.analysis.report.doc_page.words import (
     SURE_FELL,
     SURE_LACKS,
     SURE_LEAD,
-    SURE_LEADS,
+    SURE_NO_CONTROL,
     SURE_LEAD_SHORT,
     SURE_LEANS,
     SURE_OF,
@@ -211,8 +211,8 @@ def how_sure(
     :param read: Every row compared, by arm's name and measure.
     :param names: Each measure's reader name, by key.
     :param spent: The measures that are money spent.
-    :param controlled: Whether the arms are read against a control; with none, the first line says a rerun has to confirm
-        what is read here, and no other line of page one does.
+    :param controlled: Whether the arms are read against a control; with none, the first line says they are compared with
+        each other, two at a time, and no other line of page one does.
     :param stands: What the call on each arm stands on, by its name; empty for one the campaign is decided on no row of.
     :param leads: How often luck alone would give each arm's gap on each measure the campaign is not decided on, by its
         name and the measure's key.
@@ -224,7 +224,7 @@ def how_sure(
     quality = {measure for _, measure in read} - set(spent)
     arms = list(dict.fromkeys(arm for arm, _ in read))
     several = len(arms) > 1
-    lines = [] if controlled else [SURE_LEADS]
+    lines = [] if controlled else [SURE_NO_CONTROL]
     for arm in arms:
         # What the campaign is decided on first. Of that, cost: it is said shortest, and its counterpart is what a reader
         # then weighs.

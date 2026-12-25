@@ -85,6 +85,7 @@ ONCE_SAID: Final = (
     "the line says when it was: `v2 better than v1, decided at 7 cases",
     "A heading states the level each interval is read at",
     "Where no question is asked, every reading is a lead and the control is kept",
+    "Code says on page one, once, that a rerun has to confirm any difference",
 )
 
 

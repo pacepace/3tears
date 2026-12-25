@@ -181,7 +181,7 @@ from threetears.evals.analysis.bundle.mechanisms import (
     ServedModels,
 )
 from threetears.evals.analysis.bundle.counted import VersionRun, ordered
-from threetears.evals.analysis.bundle.deciding import DecidedOn, unasked_disclosure
+from threetears.evals.analysis.bundle.deciding import UNASKED_QUICK_SENTENCE, DecidedOn, unasked_disclosure
 from threetears.evals.analysis.bundle.trials import RedrawnCells, listed_readings, read_trial
 from threetears.evals.analysis.bundle.cell_reads import (
     boundary_dimensions,
@@ -201,11 +201,6 @@ if TYPE_CHECKING:  # runtime models — TYPE_CHECKING-only to keep the runtime i
 
 
 #: Why a bundle carries no family of comparisons, one sentence per cause.
-#: Opens the exploratory family's disclosure, where the campaign asks the aspect no question.
-_NO_QUESTION_FAMILY = (
-    "This campaign asks no question of this aspect, so every comparison it holds — each contrast against the "
-    "control, on every reading on a merit axis — is corrected as one family."
-)
 #: Opens an aspect's leads: every reading beside the ones it is decided on (:func:`_lead_family`).
 _LEADS = (
     "These readings are leads, which this aspect is not decided on. Each keeps its own figures and its own "
@@ -1597,7 +1592,9 @@ def _family_disclosure(
     looks, ``alpha`` is the level each look reads at, and what the intervals hold together is stated over the plan.
     It says how many of the comparison's cells recorded no answer and ran or run again (:func:`redrawn_sentence`),
     where any did; how many the bet on which way each case falls reads (``by_direction``), and the evidence that calls
-    one; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`."""
+    one; and where the bet read it (``rereadable``), it closes on :data:`REREAD_SENTENCE`. Over every reading
+    (``campaign_wide``) it opens on what a quick comparison that asks no question is decided on, the one family of them a page
+    prints as it is composed here: a campaign's says its own once its rows are called (:func:`called_together`)."""
     asked = "the campaign holds" if campaign_wide else "this question asks about"
     plural = family_size != 1
     if family_size == 0:
@@ -1645,7 +1642,7 @@ def _family_disclosure(
         sentence += f" {redrawn_sentence(*redrawn)}"
     if rereadable:
         sentence += f" {REREAD_SENTENCE}"
-    return f"{_NO_QUESTION_FAMILY} {sentence}" if campaign_wide else sentence
+    return f"{UNASKED_QUICK_SENTENCE} {sentence}" if campaign_wide else sentence
 
 
 def _interval_withholds(interval: tuple[float, float] | None, *, rate: bool) -> str:

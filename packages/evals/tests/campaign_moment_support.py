@@ -481,7 +481,8 @@ def campaign_at(
         )
         (aspect,) = one.aspects
         # The product dates an aspect when it is declared, whether or not its campaign asks a question.
-        held.append(aspect.model_copy(update={"membership": _membership(here), "asked_at": minutes(declared)}))
+        at = {"asked_at": minutes(declared), "declared_at": minutes(declared)}
+        held.append(aspect.model_copy(update={"membership": _membership(here), **at}))
         base = one if base is None else base.model_copy(update={"floors": [*base.floors, *one.floors]})
     assert base is not None, "a campaign has an aspect"
     campaign = base.model_copy(update={"aspects": held})

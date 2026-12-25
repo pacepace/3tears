@@ -177,6 +177,24 @@ def test_a_campaign_declares_its_control_candidate_margin_and_floor_before_any_r
     )
 
 
+@pytest.mark.parametrize("question", ["", "Does the wider chunk extract as well?"], ids=["no question", "a question"])
+def test_the_looks_a_design_plans_are_read_whether_or_not_a_question_is_asked(
+    storage: EvalStorage, question: str
+) -> None:
+    """The design is dated when it is declared, asked or not, so a plan made before the first result is in force."""
+    planned = _aspect()
+    planned["design"]["planned_looks"] = 2
+    campaign = _create(storage, question=question, aspects=[planned])
+    _run(storage, "run-narrow", TOYHOST_NARROW)
+    _run(storage, "run-wide", TOYHOST_WIDE)
+    joined = _join(storage, campaign, "run-narrow", "run-wide")
+
+    (aspect,) = assemble_campaign_bundle(_host(storage), joined.id, TOYHOST_SCOPE).aspects
+
+    looks = aspect.reading_scope.looks
+    assert looks is not None and (looks.planned, looks.taken, looks.late_plan) == (2, 1, None)
+
+
 def test_declared_before_the_first_result_nothing_reads_as_set_late(storage: EvalStorage) -> None:
     campaign = _create(storage)
     _run(storage, "run-narrow", TOYHOST_NARROW)

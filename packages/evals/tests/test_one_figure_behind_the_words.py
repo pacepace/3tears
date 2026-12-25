@@ -974,6 +974,17 @@ def test_what_is_compared_chosen_after_the_results_is_said_and_no_rate_is_promis
         assert (promised.called_at_most, promised.called_unknown) == (None, "chosen")
 
 
+def test_a_campaign_with_no_question_says_once_for_each_aspect_that_its_pass_rate_decides_it() -> None:
+    launches = [*_pair("billing", raised(9)), *_pair("tone", raised(4))]
+    page = campaign_at(launches, aspects={"billing": BEFORE, "tone": BEFORE}, question="", planned=1).page()
+
+    decided = (
+        "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+    )
+    assert page.count(decided) == 2 == page.count("asks no question of this aspect")
+    assert "every comparison it holds" not in page
+
+
 def test_an_analysis_stored_before_a_late_control_was_recorded_says_nothing_new_of_it() -> None:
     """One stored when a late control was recorded only under a question holds no word of it: its page says what it said, and
     never that the control was chosen in time."""
