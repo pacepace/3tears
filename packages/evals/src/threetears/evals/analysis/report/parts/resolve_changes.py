@@ -72,7 +72,7 @@ import math
 import re
 from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
-from typing import NamedTuple, Protocol, get_args
+from typing import NamedTuple, get_args
 
 from threetears.evals.analysis.analyst.cited import CitedFigure
 from threetears.evals.analysis.analyst.compare import ComparisonRow
@@ -392,21 +392,6 @@ def _luck_captions(
     return tuple(notes)
 
 
-class _HasEnds(Protocol):
-    """An interval as the page's forms print it, by its two ends' digits."""
-
-    @property
-    def low_digits(self) -> str: ...
-
-    @property
-    def high_digits(self) -> str: ...
-
-
-def _end_digits(ends: _HasEnds | None) -> tuple[str, str] | None:
-    """An interval's two ends' digits as the page's forms printed them; None for no interval."""
-    return None if ends is None else (ends.low_digits, ends.high_digits)
-
-
 def _decided(
     context: ChartContext,
     drawn: Quantity,
@@ -597,7 +582,7 @@ def _reference_arm(context: ChartContext) -> tuple[str, str] | None:
         return None
     if source == "compare":
         second = context.query.arms[1]
-        return _arm_label(context, second), _arm_name(context, second)
+        return _arm_name(context, second), _arm_name(context, second)
     control = context.base
     return (control.name, control.name) if control is not None else None
 
@@ -1117,14 +1102,6 @@ def _difference_quantity(context: ChartContext, key: str) -> Quantity:
 
 def _arm_name(context: ChartContext, arm: str) -> str:
     return context.look.arm(arm).name if arm in context.look.arms else arm
-
-
-def _arm_label(context: ChartContext, arm: str) -> str:
-    return context.look.arm(arm).name if arm in context.look.arms else arm
-
-
-def _arm_tag(context: ChartContext, arm: str) -> str:
-    return context.look.arm(arm).tag if arm in context.look.arms else arm
 
 
 def _factor(figure: CitedFigure, drawn: Quantity) -> float:
