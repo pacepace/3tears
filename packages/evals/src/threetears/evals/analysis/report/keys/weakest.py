@@ -12,13 +12,15 @@ from threetears.evals.analysis.report.keys.vocabulary import (
     _number,
     _refuse,
     _text,
+    joint_guarantee,
     joint_level,
     looks_of,
-    plan_unshown,
+    margin_unshown,
 )
 from threetears.evals.analysis.report.parts.words import UNSHOWN_LOOKS_LEVEL
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.analysis.report_margins import Margin, undecided_arms, weakest_margin
+from threetears.evals.analysis.separation import level_share
 from threetears.evals.analysis.stats import INTERVAL_LEVEL
 
 
@@ -79,13 +81,21 @@ def _weakest_interval(report_input: ReportInput, margin: Margin, path: str) -> F
     what = "the level of the interval the weakest margin is read on"
     if margin.kind == "criterion":
         return _text(path, "the figure as measured, on no interval", "which interval the weakest margin is read on")
-    if margin.corrected:
-        # The family that set its level, as the margin's reading found it: the first on its aspect, or on every aspect.
+    unshown = margin_unshown(looks_of(report_input, margin.aspect), paid=margin.own_level is not None)
+    # What a margin reads apart from the call is corrected over its aspect's rows alone, where a call of better or worse
+    # is corrected over every aspect's.
+    rows = [one for one in report_input.contrasts if one.aspect == margin.aspect and one.p_adjusted is not None]
+    apart = any(one.margin_interval is not None for one in rows)
+    if margin.corrected and not (apart and len(rows) == 1):
+        # The family that set its level: the first on its aspect, or on every aspect.
         family = next(
             (held for held in report_input.contrast_families if held.aspect in (margin.aspect, None) and held.level),
             None,
         )
-        joint = joint_level(family, looks_of(report_input, family.aspect) if family is not None else None)
+        if unshown or family is None:
+            joint = None
+        else:
+            joint = joint_guarantee(family.alpha, len(rows)) if apart else joint_level(family)
         if joint is None:
             # The family states no joint guarantee to say, and the per-interval level is no reading text's.
             return _text(path, "the multiplicity-corrected interval", "which interval the weakest margin is read on")
@@ -93,10 +103,11 @@ def _weakest_interval(report_input: ReportInput, margin: Margin, path: str) -> F
         return replace(
             read, said_between=("the ", f" interval, adjusted for {_COMPARISONS_SLOT} comparisons"), joint=joint
         )
-    if plan_unshown(looks_of(report_input, margin.aspect)) is not None:
+    if unshown:
         # A plain interval read more than once is each look's own: no level is one it holds at over them.
         return _text(path, f"{UNSHOWN_LOOKS_LEVEL} interval", "which interval the weakest margin is read on")
-    return replace(_level(path, INTERVAL_LEVEL, what), said_between=("the ", " interval"))
+    level = level_share(margin.level) if margin.corrected else margin.own_level
+    return replace(_level(path, level or INTERVAL_LEVEL, what), said_between=("the ", " interval"))
 
 
 def _weakest_rate(report_input: ReportInput, found: Margin) -> tuple[str, str] | None:

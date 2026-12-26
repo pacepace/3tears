@@ -6,6 +6,29 @@
      earlier one is a new entry naming the one it replaces, by its date and subject, never by
      "above" or "below". Plain prose. tests/enforcement/test_owner_rulings_order.py fails on an
      entry dated after the one before it and on a paragraph that appears twice. -->
+**2026-12-25 (one word for a gap that is called: "shown"; a range's head gives no percentage).** Shown a page whose Billing
+row read "Likely worse" at 2% luck, which counts as shown worse, and asked two questions, the owner: "1. Yes 2. Yes". So,
+in the session's wording: (1) every gap the campaign calls, at 5% luck or less, reads "shown better" or "shown worse", in
+place of "clearly" and "likely"; from 5% to 10% it reads "likely better, not shown"; over 10% it could be chance; the luck
+figure stays beside the word. This replaces the bands approved on 2026-12-22 (under 1% clear, 1 to 10% likely). (2) The
+head over a range reads "Likely range (adjusted for N comparisons)", and each range's exact level is in Methods. This
+replaces the 2026-11-09 ruling that heads state the joint 95%, which is true of the calls together and of no one range.
+Built under `build-plan-evals-more-than-luck.md`. Not covered: a push, a merge into `evals/main`, `develop` or `main`, or
+a tag.
+
+
+**2026-12-24 (a drop inside the accepted margin does not fail a build).** Asked "If a version is shown to be a little
+worse, but also shown to be within the drop you said you'd accept, should the build still pass?", with the page to say
+"shown worse, within the margin", and yes recommended, the owner: "yes". So the build fails on a drop only when it is not
+shown to be inside the margin the campaign accepted. This is question 2 of `build-plan-evals-more-than-luck.md`;
+Chunk 03 rests on it.
+
+**2026-12-24 (what decides a campaign when nobody says).** Asked "When nobody says what decides a campaign, should it be
+each test's pass rate, plus cost, speed or reliability if the question asks about them?", with yes recommended because
+every further reading makes each one harder to call, the owner: "yes". So a campaign that declares nothing is decided by
+each aspect's pass rate, and by the readings on cost, speed or reliability when its question names them; every other
+measure shows its numbers with no word for better or worse. This is question 1 of
+`build-plan-evals-more-than-luck.md`; Chunk 01 rests on it.
 
 **2026-12-24 (a chart's colours are safe for a colour-blind reader).** Shown the round B report pages redrawn before the
 truth wave merges, the owner, with a picture of a two-arm cost chart on the dark theme: "The pages you sent look great,

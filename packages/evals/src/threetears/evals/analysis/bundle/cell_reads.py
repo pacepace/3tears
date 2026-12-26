@@ -298,6 +298,24 @@ def failed_by_case(
     return unread_by_case(failed, judged_rows, applying, projected, catalog) if failed else {}
 
 
+def lost_by_reading(
+    members: Iterable[ResultView], applying: Mapping[str, frozenset[CaseReading]]
+) -> Counter[CaseReading]:
+    """How many of a cell's trials the setup lost, by each reading their case was read on elsewhere: in no case's value, so
+    a call on a yes/no reading is made only where it stands whichever way they had gone.
+
+    :param members: The cell's results.
+    :param applying: What each case was read on, over every arm.
+    :return: The trials lost, by reading.
+    """
+    return Counter(
+        reading
+        for result in members
+        if classify_result(result) is ResultOutcome.INFRA_EXCLUDE
+        for reading in applying.get(result.test_case_id, frozenset())
+    )
+
+
 def judged_measures(
     records: list[ScoreRecord],
     results_by_cell: dict[CellKey, list[ResultView]],
@@ -667,12 +685,11 @@ def _differential_claim_loss(by_cell: Mapping[CellKey, list[ScoreRecord]]) -> bo
     is valid and conservative however many cells were lost, and one law at every count means no reading's p moves as a
     campaign's losses cross a threshold. Its 5% is held by that construction: the permutation's size is its level, and
     reading its draws sequentially adds at most 0.0003. The ``claim-loss.*`` claims of ``tests/stats_certificate.py``
-    certify the implementation is not anti-conservative, each null row's false-withhold rate not above 5% by more than
-    one point on the 95% upper bound of 4,000 draws: over twelve cases at two, three and four arms, equal losses of 10%
-    and of 3%, at one repeat a case, and a loss a few cases carry; an equal 20% over forty cases of four repeats at two
-    arms (about 64 lost cells); and a loss two fifths of sixty cases carry at one repeat a case, at three and four arms
-    (about 49 and 65 lost cells, in strata of three or four cells). A 0% against 30% loss is caught at least 75% of the
-    time.
+    certify the implementation is not anti-conservative, each row's false-withhold rate not above 5% by more than one
+    point on the 95% upper bound of 4,000 draws: over twelve cases, an equal loss of 3% at two arms, and at four arms one
+    of 10% at one repeat a case and one a few cases carry; an equal 20% over forty cases of four repeats at two arms (about
+    64 lost cells); and a loss two fifths of sixty cases carry at one repeat a case, at four arms (about 65 lost cells, in
+    strata of four).
 
     :param by_cell: Each arm's rows of the reading, by cell.
     :return: Whether the test rejects at :data:`_CLAIM_LOSS_LEVEL`.

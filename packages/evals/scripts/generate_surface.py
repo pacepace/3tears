@@ -572,15 +572,14 @@ def _agent_lines(surface: Surface) -> Iterator[str]:
     yield "GETTING THE EXAMPLES: they are not in the installed package; fetch them from the repository"
     yield from (f"  {line}" for line in fetch_commands())
     yield from _wrapped(
-        "Then run one from that fetched directory: python -m threetears.evals 1-triage/triage.py. Each rung reads "
-        "its cases and replays its recordings from beside itself, so keep its directory together."
+        "Run one there: python -m threetears.evals 1-triage/triage.py. Keep each rung's directory whole."
     )
     yield ""
     yield "DOING IT WELL"
     for habit in (
         "Start from what the app must never get wrong, half the cases lookalikes that go the other way.",
         "Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you quote a "
-        "judge, have a person label its answers (labels=) and read how many of the bad ones it caught.",
+        "judge, have a person label its answers (labels=) and read how many bad ones it caught.",
         "Read the misses before the rates. A miss is the app's fault, the case's or the grader's.",
         "In a comparison the first grader is the question: what the change should improve, and nothing the control "
         "passes every time. What must never get worse is a later grader with guard=. Never widen a guard to pass.",

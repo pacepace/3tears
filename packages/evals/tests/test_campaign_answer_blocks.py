@@ -8,6 +8,7 @@ import pytest
 
 from threetears.evals.analysis import CampaignReport, build_code_only_report, campaign_readings, campaign_report_html
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.model import DisclosureBlock
 from threetears.evals.kernel.declaration import CampaignCall, OverriddenBar
@@ -15,6 +16,7 @@ from threetears.evals.analysis.style import measure_name_of
 
 from packages.evals.tests.style_support import unlinked
 from packages.evals.tests.campaign_support import (
+    called_as_one,
     ASSEMBLED_AT,
     CANDIDATE_LABEL,
     CONTROL_LABEL,
@@ -35,11 +37,11 @@ from packages.evals.tests.campaign_page_support import (
 #: The lead on billing and tone: each aspect's decision, what Accuracy was on each arm, what the interval allows, at
 #: the whole points its intervals of about 35 points set (number policy, rule 2).
 _LEAD = (
-    "Accuracy on billing: v2 worse than production. The stricter test calls it; luck alone would do this under "
-    "0.1% of the time. Of 60 trials each, Accuracy was right on 54 for production and "
-    "18 for v2. Over 20 paired cases, the likely range puts v2 between 40 and 80 points worse. Accuracy on tone: v2 "
-    "better than production. The stricter test calls it; luck alone would do this under 0.1% of the time. Of 60 trials each, Accuracy was right on 18 for production and 57 for v2. Over 20 "
-    "paired cases, the likely range puts v2 between 45 and 83 points better."
+    "Accuracy on billing: v2 shown worse than production. Luck alone would do this under 0.1% of the time, on at least one of 2 "
+    "comparisons. Of 60 trials each, Accuracy was right on 54 for production and 18 for v2. Over 20 paired cases, the likely "
+    "range puts v2 between 33 and 88 points worse. Accuracy on tone: v2 shown better than production. Luck alone would do this "
+    "under 0.1% of the time, on at least one of 2 comparisons. Of 60 trials each, Accuracy was right on 18 for production "
+    "and 57 for v2. Over 20 paired cases, the likely range puts v2 between 38 and 90 points better."
 )
 
 
@@ -100,13 +102,13 @@ async def test_a_call_that_keeps_the_control_overrides_nothing() -> None:
 
 async def test_a_choice_aspect_every_arm_ties_on_sets_its_plain_conclusion_in_bold_as_the_other_aspects() -> None:
     """On a page of several aspects each aspect's decision is bold; refunds, where alpha and beta tie on the pass rate,
-    concludes plainly that the evidence leaves them undecided, so that is bold too."""
+    concludes plainly that there is no clear difference between them, so that is bold too."""
     page = await kind_page_of("billing", "refunds")
     (lead,) = [block for block in page.blocks if isinstance(block, DisclosureBlock) and block.source == "verdict"]
 
     assert lead.emphasis == [
-        "On billing, the evidence leaves alpha and beta undecided",
-        "On refunds, the evidence leaves alpha and beta undecided",
+        "On billing, no clear difference between alpha and beta (luck 50% or more)",
+        "On refunds, no clear difference between alpha and beta",
     ]
 
 
@@ -120,10 +122,15 @@ async def test_a_choice_with_no_report_leads_on_its_pairs_then_lays_the_pairs_ou
     assert page.readings.kind == "choice" and "recommendation" not in page.json_document()
     # The lead is each aspect's pairs; the cost's routing is a Design & provenance row, not a first-screen line.
     lead = (
-        "On billing, the evidence leaves alpha and beta undecided. On refunds, the evidence leaves alpha and "
-        "beta undecided."
+        "On billing, no clear difference between alpha and beta (luck 50% or more). On refunds, no clear difference between "
+        "alpha and beta."
     )
-    assert opening(page) == [("verdict", lead)]
+    # Its pairs are what the campaign is decided on, so what luck means and how often it would show a gap follow the lead.
+    assert opening(page) == [
+        ("verdict", lead),
+        ("comparisons", how_to_read_luck(2, rereads=True)),
+        ("comparisons", shown_means(0.05, fewest=20)),
+    ]
     # The pairs are code's readings, laid out after the answer wherever the scorecard puts them.
     # The lead's words as printed: the undecided reading it first says is linked inside it, each decision in bold.
     markdown, html = campaign_report_markdown(page), _unbolded(unlinked(campaign_report_html(page)))
@@ -138,7 +145,7 @@ async def test_a_recorded_call_names_each_missed_bar_it_overrides_and_each_it_do
     page says both, beside the call."""
     measured = [await kind_fixture(label) for label in ("tone", "billing")]
     campaign = joined(measured)
-    bundles = {one.bundle.aspect: one.bundle for one in measured}
+    bundles = called_as_one(campaign, measured)
     read = campaign_readings(campaign, bundles, arms=measured[0].arms())
     missed = {status.aspect: status for status in read.missed_bars() if status.arm_label == "alpha"}
     assert set(missed) == {"tone", "billing"}

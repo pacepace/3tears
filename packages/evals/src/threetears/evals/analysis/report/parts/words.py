@@ -10,7 +10,8 @@ from __future__ import annotations
 
 from typing import Literal
 
-from threetears.evals.analysis.report.luck_words import LUCK_HEADER, SO_HEADER, UNDECIDED, luck_band
+from threetears.evals.analysis.report.luck_words import ADJUSTED_FOR, LUCK_HEADER, NO_WORSE, SO_HEADER, UNDECIDED
+from threetears.evals.analysis.style import ADDITIONS_UNTIMED
 
 __all__ = [
     "ZERO_TEMPLATE",
@@ -27,12 +28,17 @@ __all__ = [
     "OPEN_MARKS_NOTE",
     "MARGIN_BAND_TEMPLATE",
     "FAMILY_LEVEL_TEMPLATE",
+    "CALLS_HELD",
+    "LEADS_HELD",
     "PLAN_LEVEL_TEMPLATE",
     "PLAN_PAST_CLAUSE",
     "PLAN_SIZED_CLAUSE",
     "PLAN_UNCOUNTED_CLAUSE",
     "ONE_LOOK_LEVEL_TEMPLATE",
     "ONE_LOOK_PAST_CLAUSE",
+    "UNPLANNED_LEVEL_TEMPLATE",
+    "UNPLANNED_UNCOUNTED_CLAUSE",
+    "UNTIMED_CLAUSE",
     "AT_EACH_LOOK",
     "PLANNED_ALPHA_TEMPLATE",
     "UNSHOWN_PLAN_LEVEL",
@@ -133,9 +139,8 @@ __all__ = [
     "NO_LUCK_FOR_ANY",
     "NO_LUCK_NOTE",
     "STRICT_INTERVAL_NOTE",
-    "STRICT_READ_ON",
+    "CALLED_INTERVAL_NOTE",
     "SHARED_CHANGES_NOTE",
-    "LUCK_WITHHELD_NOTE",
     "NO_RANGE_NOTE",
     "explains_strict_intervals",
     "cases_counted",
@@ -276,9 +281,9 @@ FULL_RESULTS_HEADERS: dict[str, str] = {
 
 #: A corrected comparison's verdict as its pill says it, by the pipeline's verdict.
 CONTRAST_VERDICT_WORDS: dict[str, str] = {
-    "improved": "Improved",
-    "regressed": "Regressed",
-    "equivalent": "Equivalent",
+    "improved": "Shown better",
+    "regressed": "Shown worse",
+    "equivalent": NO_WORSE.capitalize(),
     # A comparison that holds a luck figure says its verdict by it; this is one that holds none.
     "not_separated": UNDECIDED.capitalize(),
     "untested": "Untested",
@@ -375,16 +380,21 @@ OPEN_MARKS_NOTE = "Open marks: no interval."
 MARGIN_BAND_TEMPLATE = "{line}; shaded: no worse than the margin"
 
 #: An interval's level where its family is corrected together: the joint guarantee the family's intervals hold at, in
-#: plain words, as a chart's head and a table both print it (``95% (adjusted for 16 comparisons)``; a chart's head reads
-#: ``95% intervals (adjusted for 16 comparisons)``). The per-interval level (``99.69%``) is Method's and the glossary's.
-FAMILY_LEVEL_TEMPLATE = "{joint} (adjusted for {size} comparisons)"
+#: plain words, as a table's cell prints it (``95% (adjusted for 16 comparisons)``). The intervals a campaign's calls
+#: are made on hold at no level together, so there it is each one's own that stands first (``99.69% (adjusted for 16
+#: comparisons)``).
+FAMILY_LEVEL_TEMPLATE = "{joint} " + ADJUSTED_FOR
 
-#: What a page states in place of a plan's level not shown held (``vocabulary.plan_condition``): the level, whose
-#: intervals hold it (``each arm's`` where a correction runs per arm only), the plan, and one clause saying why it is
-#: not shown, naming the readings behind it. No clause says the level holds for a reading.
-PLAN_LEVEL_TEMPLATE = (
-    "{level} is the level {intervals} are read to hold together over the {planned} looks the design plans{clause}."
-)
+#: What a level is held of, where a family is called better or worse: its calls together, never its intervals, each of
+#: which holds at its own level alone.
+CALLS_HELD = "the calls of better and worse are held to together"
+#: The same of a family of leads, none of which is called: each one's interval, alone.
+LEADS_HELD = "each lead's interval is read to hold"
+
+#: What a page states in place of a plan's level not shown held (``vocabulary.plan_condition``): the level, what is held at
+#: it (:data:`CALLS_HELD`, :data:`LEADS_HELD`), the plan, and one clause saying why it is not shown, naming the readings
+#: behind it. No clause says the level holds for a reading.
+PLAN_LEVEL_TEMPLATE = "{level} is the level {held} over the {planned} looks the design plans{clause}."
 #: Within the plan, a test not shown to keep the level where a look's cases were sized from an earlier reading
 #: (:func:`~threetears.evals.analysis.significance.plan_kept`).
 PLAN_SIZED_CLAUSE = (
@@ -397,14 +407,22 @@ PLAN_PAST_CLAUSE = "; the most looks any contrast behind {readings} had is {take
 PLAN_UNCOUNTED_CLAUSE = (
     "; not every look behind {readings} was counted, so more than planned may have been taken, and it is not shown"
 )
-#: The same where the design plans no second look, so the level was only ever one look's: read again, it is not the
-#: level over the looks taken.
-ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {intervals} are read to hold together at each look{clause}."
-#: Read more than once with no second look planned.
+#: The same where the design plans one look and no second.
+ONE_LOOK_LEVEL_TEMPLATE = "{level} is the level {held} at the one look planned{clause}."
+#: Read more than once with one look planned.
 ONE_LOOK_PAST_CLAUSE = (
     "; the most looks any contrast behind {readings} had is {taken}, and the design plans no second one, so it is not "
     "shown to hold over them"
 )
+#: The same where the design plans no number of looks, so each look pays for the ones before it.
+UNPLANNED_LEVEL_TEMPLATE = "{level} is the level {held} over every look taken{clause}."
+#: Under no plan, the count of looks is a lower one or was not recorded, so a look may have paid for too few.
+UNPLANNED_UNCOUNTED_CLAUSE = (
+    "; not every look behind {readings} was counted, so more may have been taken than were paid for, and it is not shown"
+)
+#: When some comparison was added is not recorded (``VersionsCounted.untimed``), so what those before it were read against
+#: is not known.
+UNTIMED_CLAUSE = f"; {ADDITIONS_UNTIMED}, so it is not shown for {{readings}}"
 #: What a figure key's level is said with where the comparison was read more than its plan allows, or is not shown to
 #: keep it (``vocabulary.at_each_look``): each look's interval holds at it, and nothing says they do together.
 AT_EACH_LOOK = " at each look"
@@ -571,7 +589,7 @@ _MARGIN_WORDS: dict[bool, str] = {True: "within margin", False: "outside margin"
 
 def reading_words(said: str, within: bool | None) -> str:
     """A reading's status as its pill says it: what its change comes to, then whether it is within the margin, where one
-    is declared (``Likely worse, within margin``).
+    is declared (``Likely worse, not shown, within margin``).
 
     :param said: What the change comes to (:func:`~threetears.evals.analysis.report.luck_words.luck_verdict`), or,
         with no luck figure, its direction (:func:`change_words`).
@@ -582,49 +600,48 @@ def reading_words(said: str, within: bool | None) -> str:
     return opened if within is None else f"{opened}, {_MARGIN_WORDS[within]}"
 
 
-def luck_status(luck: float, better: bool | None) -> Literal["good", "warn", "bad", "neutral"]:
-    """The status a verdict's pill is drawn in, by its luck's band and its direction: a clear change in its direction's
-    colour; a likely loss as a warning; everything else quiet, a likely gain included, since a gain drawn as settled is
-    the costlier mistake. The words beside the colour say which.
+def luck_status(better: bool | None, *, coloured: bool) -> Literal["good", "bad", "neutral"]:
+    """The status a verdict's pill is drawn in: a gap that is shown in its direction's colour, and every other quiet, so
+    the colour claims what the word does.
 
-    :param luck: How often luck alone would give the change, 0 to 1.
     :param better: Whether the change is in the arm's favour; None where the measure has no better direction.
-    :return: ``good``, ``warn``, ``bad`` or ``neutral``.
+    :param coloured: Whether a colour may say it (``ChangeLuck.coloured``).
+    :return: ``good``, ``bad`` or ``neutral``.
     """
-    band = luck_band(luck)
-    if better is None or band == "chance":
+    if better is None or not coloured:
         return "neutral"
-    if band == "clear":
-        return "good" if better else "bad"
-    return "neutral" if better else "warn"
+    return "good" if better else "bad"
 
 
 #: What a caption about a chart's strict intervals opens on.
-_STRICT_OPENING = "The lines are a stricter test's"
+_STRICT_OPENING = "These lines differ from the likely range"
+#: What one about the intervals each change is called on opens on.
+_CALLED_OPENING = "Each line is the interval its change is called better or worse on"
 
-#: The caption under a change chart that draws the interval the engine decides on beside its luck: where a margin, a
-#: floor or a budget is drawn, which that interval alone is read against (``gate``, :data:`STRICT_READ_ON`), or where its
-#: rows are read several ways. Every other change chart draws its likely ranges, which agree with the luck by
-#: construction and need no caption. The strict interval reaches zero where luck is unlikely mostly for what it does not
-#: assume, not for the comparisons it allows for (``every``, :data:`EVERY_COMPARISON`, where its family corrects some):
-#: uncorrected, it reaches zero as well.
+#: The caption under a change chart that draws a margin, a floor or a budget beside its rows' luck: its lines are the
+#: intervals the ``line`` is read on, the bounded test's, wider or narrower than the likely ranges as each is read at
+#: its own level, and able to reach zero beside a gap the luck says is shown. Every other change chart draws its likely
+#: ranges, which agree with the luck by construction and need no caption.
 STRICT_INTERVAL_NOTE = (
-    _STRICT_OPENING + "{gate}. It assumes nothing about how results vary{every}, so they can reach zero where luck is "
-    "unlikely."
+    _STRICT_OPENING
+    + ", because the {line} is read by a test of its own. One can reach zero beside a gap that is shown."
 )
-STRICT_READ_ON = ", which the {line} is read on"
-EVERY_COMPARISON = " and allows for all {n} comparisons"
+#: The caption under one with no such line whose rows are read several ways, so it draws the intervals the engine calls
+#: a change on: they reach zero where luck is unlikely for the comparisons (``every``, :data:`EVERY_COMPARISON`, where
+#: its family corrects some) and looks they allow for.
+CALLED_INTERVAL_NOTE = _CALLED_OPENING + ". It allows for {every}every look taken, so it can reach zero where luck is unlikely."
+EVERY_COMPARISON = "all {n} comparisons and "
 
 
 def explains_strict_intervals(note: str) -> bool:
-    """Whether a caption is the one saying what a strict interval beside a luck figure is
-    (:data:`STRICT_INTERVAL_NOTE`, however filled): it explains the page's marks, not one chart's figures, so a page
-    says it once.
+    """Whether a caption is one saying what an interval that is no likely range is, beside a luck figure
+    (:data:`STRICT_INTERVAL_NOTE` and :data:`CALLED_INTERVAL_NOTE`, however filled): it explains the page's marks, not one
+    chart's figures, so a page says it once.
 
     :param note: A caption.
     :return: Whether it is that one.
     """
-    return note.startswith(_STRICT_OPENING)
+    return note.startswith((_STRICT_OPENING, _CALLED_OPENING))
 
 
 #: A change with its luck's short tag, as a narrow chart's row ends.
@@ -639,16 +656,15 @@ LUCK_REASON = "Luck alone would do this {said}"
 #: The stricter interval a readings cell's margin is decided on, beside the likely range its change is said with.
 MARGIN_READ_ON = "The margin is read on {interval}"
 
-#: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure.
+#: The caption under a chart or table of changes where none of its rows, or only some, hold a luck figure. One that was
+#: withheld says why instead (:data:`~threetears.evals.analysis.report.luck_words.LUCK_WITHHELD`).
 NO_LUCK_NOTE = "No luck figure is held for {which}."
 NO_LUCK_FOR_ANY = "these changes"
 
-#: The same where the arms were compared case by case and the figure was withheld (:func:`~threetears.evals.analysis.
-#: luck.luck_misled`): the reader is told why, since it is the run's design and a rerun can mend it.
-LUCK_WITHHELD_NOTE = "No luck figure for {which}: the two ran different numbers of repeats."
-
 #: A forest of likely ranges where some row has none: every case of it moved alike, or it ran under five cases.
-NO_RANGE_NOTE = "A mark with no line has no range: its cases all moved alike, or were fewer than five."
+NO_RANGE_NOTE = (
+    "A mark with no line has no range: its cases all moved alike, were fewer than five, or were tried too unevenly."
+)
 
 
 # --- the gate family's charts (GENERATOR §3, §5.1) ---------------------------------------------------------------

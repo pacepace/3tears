@@ -125,19 +125,18 @@ def test_the_reading_states_every_check_the_primary_first_and_each_apps_tally_pe
     assert "    by app (docs@control, docs@candidate): x 0 of 3, 3 of 3; y 1 of 3, 2 of 3" in said
 
 
-#: The package's certified claims under the on-ramp's null (apps as cases, three trials each, base shares from 0.1 to
-#: 0.6, an arm-by-app spread of sd 0.1): a question's primary read once, or continued to five reads, separates at most
-#: alpha. Counted through the package's reading by ``packages/evals/scripts/certify_stats.py``.
-ONRAMP_CLAIMS = ("small-n.once.onramp", "small-n.continued.onramp.separates", "small-n.planned.onramp.separates")
+#: The package's certified claim under the on-ramp's null (apps as cases, three trials each, base shares from 0.1 to
+#: 0.6, an arm-by-app spread of sd 0.1): a question's primary read at twenty-four apps, then continued once with eight
+#: more, as the held-out plans are, separates at most alpha. Counted through the package's reading by
+#: ``packages/evals/scripts/certify_stats.py``.
+ONRAMP_CLAIM = "small-n.planned.onramp.separates"
 
 
 def test_the_error_rate_the_reading_holds_is_the_packages_certified_claim_under_the_onramp_null() -> None:
     """The reading is the package's own (an ``Eval`` over the apps), so the error rate it holds is the package's, which
-    its certification counts and holds at alpha for each on-ramp claim. ``test_stats_guards.py`` pins the first shard
-    of each on every build."""
-    certified = {claim.id: claim for claim in CLAIMS}
-    for claim in ONRAMP_CLAIMS:
-        assert (certified[claim].test, certified[claim].target) == ("at_most", ALPHA), claim
+    its certification counts and holds at alpha. ``test_stats_guards.py`` pins the claim's first draws on every build."""
+    (claim,) = [claim for claim in CLAIMS if claim.id == ONRAMP_CLAIM]
+    assert (claim.test, claim.target) == ("at_most", ALPHA)
 
 
 @pytest.mark.timeout(300)
@@ -146,8 +145,8 @@ def test_seeded_noise_only_runs_separate_with_apps_as_cases_less_often_than_with
 
     Fifteen seeded runs whose arms differ only by noise (12 apps, 10 trials each, an arm-by-app draw of sd 0.4 that a
     binomial over trials has no term for). Read with the app as the case, none separates; read with each trial as its
-    own case, the arm-by-app draw counted ten times over, three do. The counts are the ones this code gave on this seed
-    under the package's reading of 2026-11-18; a replay that pooled trials reads the second count in the first place.
+    own case, the arm-by-app draw counted ten times over, five do. The counts are the ones this code gave on this seed
+    under the package's reading of 2026-12-24; a replay that pooled trials reads the second count in the first place.
     """
 
     def separated(rows: list[dict[str, Any]]) -> bool:
@@ -160,7 +159,7 @@ def test_seeded_noise_only_runs_separate_with_apps_as_cases_less_often_than_with
         rows = simulated_rows(rng, apps=12, k=10, effect=0.0, spread=0.4)
         as_cases += separated(rows)
         pooled += separated([{**row, "app": f"{row['app']}#{row['repeat']}"} for row in rows])
-    assert (as_cases, pooled) == (0, 3)
+    assert (as_cases, pooled) == (0, 5)
 
 
 def _plan(**changed: Any) -> Plan:
@@ -404,7 +403,7 @@ def test_the_primary_opens_on_the_package_s_advice_and_a_secondary_on_its_proof_
     rows = _rows(
         {
             "docs@control": {app: (1, 3) for app in "abcdefgh"},
-            "docs@candidate": {**{app: (3, 3) for app in "abcdef"}, "g": (1, 3), "h": (2, 3)},
+            "docs@candidate": {**{app: (3, 3) for app in "abcde"}, "f": (1, 3), "g": (1, 3), "h": (2, 3)},
         }
     )
 
@@ -412,9 +411,11 @@ def test_the_primary_opens_on_the_package_s_advice_and_a_secondary_on_its_proof_
 
     (primary,) = [line for line in said if line.startswith(f"  {PRIMARY} (primary): ")]
     assert primary.startswith(
-        f"  {PRIMARY} (primary): onramp: Advice: switch to docs@candidate. At worst it is 8 points behind docs@control. "
-        "Measures the app score: docs@candidate ahead of docs@control, proof pending. Over 8 paired cases"
+        f"  {PRIMARY} (primary): onramp: Advice: switch to docs@candidate, though the gap could still be luck. "
+        "At worst it is 22 points behind docs@control. "
+        "Measures the app score: docs@candidate likely better than docs@control, not shown; proof pending. "
+        "Over 8 paired cases"
     ), primary
-    assert "; proving it needs evidence of 22." in primary
+    assert "; proving it needs evidence of 20." in primary
     secondaries = [line for line in said if "(secondary, a lead only): " in line]
     assert secondaries and not any("Advice" in line for line in secondaries), secondaries

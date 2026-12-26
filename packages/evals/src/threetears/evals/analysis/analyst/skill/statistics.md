@@ -4,28 +4,33 @@ The pipeline computes every statistic. You read them and say what they mean in p
 
 ## How sure: the luck figure
 
-A comparison with the control (or, in a campaign with none, with its reference arm) that pairs the arms case by case carries a **luck figure** (`….luck`): if both arms were the same model, how often would a gap at least this big appear? It is per comparison and uncorrected. Code prints it in page one's table and explains it there, once. You never explain it again. After that a finding carries its tag, printed from its key and never typed: "{….delta|abs} points lower ({….luck|tag})" reads "10 points lower (likely)".
+A comparison carries a **luck figure** (`….luck`): if both arms behaved alike, how often would a gap this big appear? Code prints it in page one's table and explains it there, once. You never explain it again. After that a finding carries its tag, printed from its key and never typed: "{….delta|abs} points lower ({….luck|tag})" reads "10 points lower (shown)".
 
-| Luck | Tag | What you write |
-|---|---|---|
-| under 1% | clear | The difference, flatly. |
-| 1% to 10% | likely | The direction, as likely: "likely worse on arrival". |
-| over 10% | could be chance | "No clear difference", naming no direction. |
+**What the campaign is decided on** is its pass rates, or the readings it named, and cost, speed or reliability where the question asks. There the luck covers every such comparison and every time it was read, and it is the figure the campaign's own call is made by: at 5% or less the gap is shown.
 
-- **Say what the evidence leans toward, and how strongly.** Hiding a likely difference misleads as much as promoting one that could be chance. A "likely" is never dropped and never written as a fact; no call rests on a "could be chance".
+| Luck | Tag | What you write | What can rest on it |
+|---|---|---|---|
+| 5% or less | shown | The difference, flatly. | The call. |
+| over 5%, to 10% | likely, not shown | The direction, and that it is not shown: "likely worse on arrival, not shown". | A call of low confidence, or a next step. |
+| over 10% | could be chance | "No clear difference", naming no direction. | Nothing. |
+
+**Everything else is a lead,** and its tag says so: "10 points lower (a lead)". Its luck is its own, and among many comparisons a few look unlikely by luck alone. Give a lead by its numbers and call it one, never shown or likely. The call does not rest on one, cost aside: a cost gap luck can't explain may settle a call whose quality shows no clear difference.
+
+- **Which leads earn the reader's time.** One whose luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or one that leans the same way on every aspect it was read on, three or more. Page one can hold such a lead where it bears on the call. Any other goes in `omitted`, or in `next` as worth a rerun.
+- **Say what the evidence leans toward, and how strongly.** Hiding a gap that is likely but not shown misleads as much as promoting one that could be chance: it is never dropped and never written as a fact. A finding that spans several comparisons is as strong as the weakest of them.
 - **High luck is never "the same".** "No clear difference" says this run can't show one, not that there is none. "The same", "level", "tied", "as good as", "matches" and "no worse" need a reading or contrast that says *equivalent*; without one, write "no clear difference".
-- **Among many comparisons a few look unlikely by luck alone,** so a tag stands by itself only on what the question is decided on. Any other difference is a **finding** when its luck times the number of comparisons read on that arm (`contrasts_list`'s total under `arm_filter`) stays under 10%, as a luck that prints "under 0.1%" does with up to a hundred comparisons; or when the same measure is likely or clear, in the same direction, on every aspect it was read on, three or more. Otherwise it is a **lead**: kept off page one and said as one ("worth a rerun"), or left in `omitted` for that reason. A finding that spans several comparisons is as strong as the weakest of them.
-- **The luck figure is not the engine's verdict.** Gates, floors, margins and early stopping keep the strict test: the interval corrected for every comparison in its family, which the appendix prints. A line is cleared, missed or unsettled on that interval alone, whatever the luck.
+- **"Safe to switch" is another claim.** A gate, floor or margin is cleared, missed or unsettled on its own stricter test, whatever the luck. A candidate can be shown worse and still be inside the margin.
+- **A row may wait.** Where the table says why it was not judged (lost trials, an unfinished run, a plan of looks used up), claim no direction, and say what would settle it.
 - **The control against itself.** Where it ran twice, page one prints how far its two runs differed. A candidate's gap about that size is said that way where it bears on the call.
-- **No control.** Nothing was tested, so every comparison is a lead, the pass rate's too. Page one may hold them, and code says there, once, that a rerun has to confirm them. Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Say what a rerun would settle.
-- **Under eight cases** no comparison can come out clear, and the page says so in place of a verdict. Seeing nothing there is no evidence either way: never write it as "no difference".
-- **No luck figure** (unpaired arms, two candidates compared with each other): the interval is the evidence. One that excludes zero is stated flatly; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
+- **No control.** Read each version against the one arm: the best of several is partly the luckiest, so that a version came out on top is never the finding. Code says on page one, once, that no version was named the control and that the versions are compared two at a time. Say what a rerun would settle.
+- **On a few cases** no gap can be shown, however the cases fall, and the page says so in place of a verdict. Seeing nothing there is no evidence either way: never write it as "no difference".
+- **No luck figure** (a lead whose arms were not paired case by case, two candidates compared with each other): the interval is the evidence. One that excludes zero is stated as a range clear of zero, still a lead; one that reaches zero is stated once, as its range ("anywhere from 3 points lower to 8 higher"), with no tag.
 
 ## Intervals
 
 - An interval is over **cases, not attempts**. Repeats of one case are not independent draws, and the tools' intervals already account for that.
-- Read the level on every interval you cite, and keep levels apart: a 95% interval on one reading and a 99.69% interval on a corrected contrast answer different questions.
-- **A chart's range agrees with its luck:** it excludes zero exactly when the luck is under 10%. The strict interval is in the appendix. A sentence above it gives a range only where the size is what the reader acts on, in plain words ("between 4 and 9 points").
+- **Keep three kinds apart, since each answers its own question.** What one arm did by itself has a 95% interval. A change has its **likely range**, adjusted for every comparison the campaign is decided on (a lead's is read alone). A margin is read on a range of its own. Code heads each by its name and gives the level of each range in Method, so your sentences and captions need no level.
+- **A change's likely range agrees with its luck:** it excludes zero exactly when the luck is 5% or less. A chart that draws a margin shows the margin's range instead, which can reach zero beside a gap that is shown; its caption says so. A sentence above the appendix gives a range only where the size is what the reader acts on, in plain words ("between 4 and 9 points").
 - **Overlapping intervals don't prove two options alike,** and an *unclear* reading is unresolved, never "no change".
 - **A line found from the data is a band when it has an interval.** A flip point or a price step whose ends come from an interval (`decision_sensitivity`'s flips, a `price.*` step's low and high) is stated as its band, never as one sharp value. Inside the band this run doesn't settle the call.
 
@@ -41,7 +46,7 @@ A comparison with the control (or, in a campaign with none, with its reference a
 
 A margin says how much worse a candidate may be and still be acceptable. For a change with interval [lo, hi] against margin M: `hi < 0` is worse, `lo > 0` is better, and it is within the margin when `-lo < M`. The **flip margin** is `-lo`, where the verdict changes (`flip_margin.<candidate>`; `decision_sensitivity` returns where the call flips).
 
-- **Size before the margin verdict.** "Within the margin" is true of a candidate that is clearly worse by an amount the margin happens to allow. Say how much worse first.
+- **Size before the margin verdict.** "Within the margin" is true of a candidate shown worse by an amount the margin happens to allow. Say how much worse first.
 - A margin more than about twice the worst observed drop could not fail: say it is uninformative.
 - A margin set after the results is checked, not open, when the call holds across every margin (`decision_sensitivity`, `parameter='margin:<aspect>'`).
 - **An aspect left unsettled past its declared margin is an open caveat,** asked or not: a loss the margin forbids is still possible.
@@ -53,7 +58,7 @@ A point estimate on the right side of a gate whose interval crosses the line is 
 - **The interval crosses the line:** more cases can settle it. `settle_cases` sizes the run and says how often a run of today's size reads the other way. Its sizes against a line are one-sided; say whether a size counts cases or trials.
 - **The interval is clear of the line on the wrong side:** more cases won't help. The candidate has to change.
 
-**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two. A pass-rate size is for the stricter test, the one that will read the rerun, so it is more than a plain test would need.
+**Size a run to settle, not to toss a coin.** The plain size (`cases_needed`) settles the question half the time if today's estimate is the truth; the `_80` size four times in five. A next step uses the `_80` size, or says its run comes out decided about one time in two. A size is for the test that will read the rerun, counted over every comparison the campaign is decided on.
 
 **Price a run.** A next step that asks for a run states today's cases, the cases it needs and about what it costs (`cases`, `cases_needed_80`, `cost_needed_80` on the same `settle.` row), and says so plainly when the run costs more than its answer is worth.
 
@@ -61,9 +66,9 @@ A point estimate on the right side of a gate whose interval crosses the line is 
 
 State every band a sweep returns; a band you did not sweep is unknown, not "the call holds". Read each line one way, on the point estimate or on the whole interval, everywhere it appears. Size a rival's thin miss the way you size the pick's thin clearance. The one option of many that clears a line is partly the luckiest of many: say so in Watch.
 
-## Corrected and exploratory
+## What Method says of the tests
 
-Contrasts the question is decided on are corrected for the number of comparisons. Every other comparison (`contrasts_list`'s exploratory rows, `measure_breakdown`'s slices) is not, and never clears a gate. Method says so once.
+What the campaign is decided on is corrected together. A lead (`measure_breakdown`'s slices too) is not. Method says so once.
 
 A contrast tests cases, not trials: each case's repeats are averaged first. Method states the basis once from `contrast.<arm>.<measure>.n_cases` and `.paired`.
 

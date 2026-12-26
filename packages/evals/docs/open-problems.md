@@ -156,17 +156,99 @@ differing by a ratio) it covers 88% to 93%.
 
 ## Reporting
 
-### A count of looks misses two kinds of look (accepted limit)
+### A version that loses its own failing trials can look better
 
-A look is a decision to collect more evidence after a comparison could be read. Two are not counted:
+No issue filed yet. **A grader that raises on an answer it cannot read loses every trial that answer failed.** A trial the
+setup lost counts for neither version, so the version that answered badly looks better than it is. Read after every case,
+two versions that both pass 90% are then called apart in up to 43% of quick comparisons, where the page promises 5%.
 
-- **A batch read part-way.** Runs launched together are one look. Someone who reads them before all have finished, and
-  stops the rest because of what they saw, has looked twice, and nothing stored says so.
+A gap waits where the lost trials could close it, and where one version lost clearly more of them than the other. A few
+trials do neither, and a quick comparison is read while they are still few: once more of them are lost the call is
+withdrawn, and by then it may have been acted on. Two versions that behave alike were simulated at 20 cases of 6 runs, 40
+of 3, 50 of 6 and 100 of 1, one of them losing part of the trials it fails, 4,000 quick comparisons and 1,500 campaigns a
+design. The share called apart, lowest and highest design:
+
+| Both pass | One loses, of the trials it fails | Quick, called at any read | Quick, at its last read | Campaign, read once |
+|---|---|---|---|---|
+| 40% | all | 0% to 6% | 0% | 0% |
+| 70% | all | 0% to 27% | 0% | 0% |
+| 80% | all | 3% to 35% | 0% | 0% |
+| 90% | all | 12% to 43% | 0% to 5% | 0% to 6% |
+| 95% | all | 8% to 27% | 0% to 22% | 0% to 23% |
+| 98% | all | 0% to 12% | 0% to 9% | 1% to 24% |
+| 80% | three quarters | 4% to 21% | 0% | 0% |
+| 90% | three quarters | 9% to 21% | 0% to 7% | 0% to 10% |
+| 95% | three quarters | 4% to 13% | 1% to 12% | 2% to 15% |
+| 70% | half | 2% to 9% | 0% | 0% |
+| 90% | half | 5% to 9% | 0% to 6% | 0% to 10% |
+| 40% to 90% | 30% | 0% to 6% | 0% to 4% | 0% to 7% |
+| 40% to 95% | 10%, or none | 1% to 4% | 0% to 3% | 0% to 5% |
+
+**Another size can be worse.** Where one version loses every trial it fails and each case ran once, a campaign read once
+calls the two apart in 19% at 30 cases where both pass 80%, and in 22% at 60 cases where both pass 90%.
+
+The fix is on the host's side: have a grader return a fail for an answer it cannot read, never raise, and read the Lost
+column of the scoreboard before leaning on a gap of a few points.
+
+### What more cases cannot rule out (accepted limit)
+
+"Shown better" says the gap is more than luck on the cases tested. Three things can still make it wrong, and more cases
+cure none of them:
+
+- **A kind of case too rare to be in the set.** Where one version collapses on such a kind, "better" can be false, and
+  more runs of each case make that likelier, not less. Take 20 cases, two versions that pass 95% over all, and a kind that
+  one case in 20 is of, which one version always fails. It is shown better in 16% of comparisons read alone and 2% in a
+  campaign decided on nine where each case ran six times, and in 31% of comparisons read alone and 15% in a campaign
+  decided on nine where each ran ten. Twenty cases may hold none of a kind rarer than about 1 in 7. Add the rare kinds you
+  fear by hand, as a stratum.
+- **Something else that changed between the runs.** If a version scores 3 points apart from one run to the next, two copies
+  of it are called apart in 8% to 13% of comparisons at 20 cases, and 26% to 44% at 100. Run the control twice: the
+  [A/A check](concepts.md#aa-check) shows what the setup alone moves.
+- **On a quick comparison, small gains on many cases and a few cases broken.** Such a version can be shown better though it
+  is no better on average. Take one that lifts five cases in six from 60% to 80% and drops the rest from 100% to 0, each
+  case run five times. Read after every case, it is shown better in 7.1% of comparisons by 40 cases and in 7.8% by 100
+  (20,000 simulated each), where the page promises at most 5%. Read the cases that got worse.
+
+### Three choices a count of looks does not pay for
+
+A look is a decision to collect more evidence after a comparison could be read. Runs launched together are one look, and
+nothing is called better or worse until each has finished, so reading them part-way decides nothing. Three choices still
+cost more than is counted, and the page says so for the first two:
+
+- **Versions or aspects added one at a time, with no plan of looks.** Each joins the comparisons the campaign is decided
+  on, but those called before it came were called among fewer. Nine added so, and the campaign read after each, call
+  something in 4.3% of campaigns whose versions behave alike at twenty cases run six times, and in 5.5% [5.3, 5.7] at
+  sixty (40,000 campaigns each). The page states the most it can be instead of 5%: 7.1% after nine added one at a time and
+  read once each, 9.0% after twenty, and more with every further one. Under a plan, one nobody named before the first
+  result is called nothing.
+- **An aspect that runs later and is read on more than was counted for it.** A question on cost counts a pass rate and a
+  cost on each aspect with no results yet, and one may then be read on two costs. What was called before it ran was called
+  among fewer, under a plan too. The page states the most it can be: 6% where two were counted on each of two aspects and
+  the second brought three, 8.4% where it brought ten. Launch every aspect together and it stays at 5%.
 - **A size chosen from the control's results.** Launching the candidate on a number of cases picked after reading the
   control alone is counted as one look. In simulation that called two identical versions apart 7.7% of the time, where
   5% was stated.
 
-Decide the number of cases before the first run, or declare the looks (`planned_looks`), and neither arises.
+Two comparisons are counted too few, and the page does not know it. A version nobody named is missed once every run of it is
+deleted: its look still counts and its comparison does not. A sweep names none of its versions, and neither does a run put
+in by hand under no arm. Archive a run rather than delete it, and its version still counts. And an aspect already read may
+gain a reading at a later look, as a cost its first trials did not record. When it did is not stored, so where another
+aspect was read again before that, the rate can be over what the page says.
+
+Name every version and aspect and decide the number of cases before the first run, with the looks declared
+(`planned_looks`), and launch the aspects together: none of these arises.
+
+### A floor does not pay for a look nobody planned (accepted limit)
+
+With no plan of looks, a declared floor is read at 95% at every look. A call of better or worse, and a drop shown inside
+the margin its aspect accepts, are read more strictly the more often they are read. So a floor can come to be held by luck:
+a version that truly loses exactly the floor's points was held at some look in 1.5% of campaigns read once, 7.3% of
+campaigns read five times and 10.5% of campaigns read eight times (20 cases a look, each run once, a 20-point floor). On
+the same points the margin's row can still read unclear beside a floor that reads held.
+
+A guardrail is read the same way. A floor warns and never decides, and a broken one warns at every look. A written report names a held floor in its caveat on
+looks, with the rate measured for it. The page code writes says a floor is read on its own interval, uncorrected. It does
+not say that the interval is at 95% at every look. Declare `planned_looks` and the floor is read at the plan's level too.
 
 ### Latency read under concurrency is withheld rather than reported with a flag
 

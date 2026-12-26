@@ -131,10 +131,10 @@ class TestAMismatchNamesWhatMoved:
         host, campaign_id, scope_id = off_loop(_corpus_host)
         analysis = await _generated(host, campaign_id, scope_id)
         current = off_loop(inspect_analysis_bundle, host, analysis.id, scope_id).bundle
-        # What the same evidence digested to under the version before: only the shape version differs. Recorded as
-        # `v2:`, the fingerprint that hashes the bundle's shape; a `v3:` record reads no shape
-        # (`test_evidence_fingerprint.py`).
-        older = current.model_copy(update={"schema_version": current.schema_version - 1})
+        # What the same evidence digested to under an earlier version: only the shape version differs. Recorded as
+        # `v2:`, the fingerprint that hashes the bundle's shape, at the shape before the last one it was stored under
+        # (66, which it is still answered in); a `v3:` record reads no shape (`test_evidence_fingerprint.py`).
+        older = current.model_copy(update={"schema_version": 65})
         off_loop(
             _restored,
             host,

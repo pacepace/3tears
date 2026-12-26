@@ -30,6 +30,7 @@ from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.kernel.errors import NotFoundError, StorageError, ValidationFailedError
+from threetears.evals.kernel.run_pages import ResultKey
 from threetears.evals.kernel.storage import EvalStorage
 from threetears.evals.run import curation
 
@@ -53,6 +54,7 @@ def _storage_double() -> MagicMock:
     """
     storage = MagicMock(spec=EvalStorage)
     storage.query_eval_result_ids_by_run.return_value = []
+    storage.query_eval_result_keys_by_run.return_value = []
     storage.list_campaigns.return_value = []
     # A run that left reads as gone: its departure records no first result, as a deleted run's does.
     storage.load_eval_run.return_value = None
@@ -64,11 +66,18 @@ def _storage_double() -> MagicMock:
     return storage
 
 
+def _keys(*ids: str) -> list[ResultKey]:
+    """What a store answers for a run holding these results."""
+    return [ResultKey(one, "case-1", 1, "model", "2026-07-01T00:00:00Z") for one in ids]
+
+
 def _run(run_id: str = "doomed", *, status: str = "completed") -> Any:
     """A run stand-in carrying only what the delete path reads."""
     run = MagicMock()
     run.id = run_id
     run.status = status
+    run.launch_group_id = None
+    run.completeness = None
     return run
 
 
@@ -180,7 +189,7 @@ def test_delete_run_destroys_results_before_the_run_document() -> None:
     that outlived their run are unreadable rows that still enter every aggregate.
     """
     storage = _storage_double()
-    storage.query_eval_result_ids_by_run.return_value = ["res-1"]
+    storage.query_eval_result_keys_by_run.return_value = _keys("res-1")
     calls: list[str] = []
 
     def deleting(what: str) -> Callable[..., bool]:
@@ -211,7 +220,7 @@ def test_delete_run_refuses_a_live_run_and_destroys_nothing() -> None:
 
 def test_a_failed_result_delete_leaves_the_run_document_alone() -> None:
     storage = _storage_double()
-    storage.query_eval_result_ids_by_run.return_value = ["res-1"]
+    storage.query_eval_result_keys_by_run.return_value = _keys("res-1")
     storage.delete_eval_result.return_value = False
 
     with pytest.raises(StorageError):
@@ -223,7 +232,7 @@ def test_a_failed_result_delete_leaves_the_run_document_alone() -> None:
 def test_a_refused_result_delete_names_its_cause_and_leaves_the_run_alone() -> None:
     """#650: a result kept because its trace survived is a failed cascade, not a clean one."""
     storage = _storage_double()
-    storage.query_eval_result_ids_by_run.return_value = ["res-kept", "res-gone"]
+    storage.query_eval_result_keys_by_run.return_value = _keys("res-kept", "res-gone")
 
     def _delete(result_id: str, scope_id: str) -> bool:
         if result_id == "res-kept":
@@ -326,6 +335,26 @@ def test_deleting_a_run_detaches_membership_and_leaves_the_declared_control_alon
     (saved,) = [call.args[0] for call in storage.save_campaign.call_args_list]
     assert saved.run_ids == ["cell"], "detached from the aspect that held it"
     assert saved.control is not None and saved.control.variant_key == "c" * 64
+
+
+@pytest.mark.parametrize(("stored", "empty"), [(20, False), (None, False), (0, True)])
+def test_a_deleted_run_leaves_as_one_that_held_nothing_only_where_it_recorded_storing_none(
+    stored: int | None, empty: bool
+) -> None:
+    """A delete taken up again may find the results gone already, so that none is found is no sign the run was never read:
+    its campaign then counts its looks as a lower bound."""
+    campaign = _controlled(["ctl", "cell"], "c" * 64, id="camp-1")
+    storage = _storage_double()
+    storage.list_campaigns.return_value = [campaign]
+    storage.load_campaign_with_etag.return_value = (campaign, "etag-1")
+    run = _run("cell")
+    run.completeness = None if stored is None else MagicMock(persisted_cells=stored)
+
+    curation.delete_run(storage, run, SCOPE, confirm="cell")
+
+    (saved,) = [call.args[0] for call in storage.save_campaign.call_args_list]
+    (left,) = [change for change in saved.aspects[0].membership if change.run_id == "cell" and change.change == "left"]
+    assert (left.first_result_at, left.empty) == (None, empty)
 
 
 def test_archiving_a_run_already_in_the_target_state_writes_nothing() -> None:

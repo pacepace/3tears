@@ -48,7 +48,7 @@ from threetears.evals.kernel.declaration import (
     decision_readings,
     refuse_an_undeclarable_design,
 )
-from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MetricDescriptor, goal_check_measure
+from threetears.evals.kernel.metrics import ACCURACY_MEASURE, MeritAxis, MetricDescriptor, goal_check_measure
 import pytest
 from pydantic import ValidationError
 
@@ -400,15 +400,18 @@ def _margin(floors: Sequence[DecisionClause]) -> float | None:
     return next((c.max_points for c in floors if isinstance(c, RateDrop) and c.reading is None), None)
 
 
-async def _assembled(comparison: Result, floors: Sequence[DecisionClause]) -> AnalysisContextBundle:
-    """``comparison``'s campaign with G2's question asked before its runs and ``floors`` on its aspect, assembled."""
+async def _assembled(
+    comparison: Result, floors: Sequence[DecisionClause], *, asks: Sequence[MeritAxis] = ()
+) -> AnalysisContextBundle:
+    """``comparison``'s campaign with G2's question asked before its runs, about ``asks`` where it names any axis, and
+    ``floors`` on its aspect, assembled."""
     storage = comparison.host.storage
     campaign = off_loop(get_campaign, storage, comparison.campaign_id, comparison.scope_id)
     campaign = redeclared(
         campaign,
         question=G2_QUESTION,
         asked_at=_ASKED_AT,
-        design={"merit_axes": []},
+        design={"merit_axes": list(asks)},
         margin=_margin(floors),
         floors=floors,
     )
@@ -426,8 +429,8 @@ async def _ruled(
 
     The floors are on the campaign before its bundle is assembled, so its family is one a floor can read: the label
     check's pass rate (compared as ``accuracy``), which is the overall pass rate case for case, the eval having one
-    label, so the family holds it once. With ``spread`` each reply's cost varies from case to case, and the family
-    holds the cost too.
+    label, so the family holds it once. With ``spread`` each reply's cost varies from case to case and the question asks
+    about cost, so the family holds the cost too.
     """
     cases = [{"text": f"queue request {index}", "label": "queued"} for index in range(len(control_passes))]
     # Each arm at one cost per reply unless ``spread``: a gap with no spread on a measure with no declared range, which
@@ -438,7 +441,7 @@ async def _ruled(
         "candidate": _passing(candidate_passes, 0.0021, 2 * spread),
     }
     comparison = await Eval(cases, arms, ["label"], k=3, name="ruled").run(store=":memory:")
-    bundle = await _assembled(comparison, floors)
+    bundle = await _assembled(comparison, floors, asks=("quality", "cost") if spread else ())
     assert bundle.design.control_arm is not None
     control = bundle.design.control_arm.variant_key
     (candidate,) = [board.variant_key for board in bundle.scoreboard if board.variant_key != control]
@@ -480,10 +483,11 @@ async def test_an_asked_aspect_with_no_margin_compares_the_overall_pass_rate() -
     (family,) = bundle.multiple_comparisons.families
     assert not [comparison for comparison in family.comparisons if comparison.reading == "trial"]
     (compared,) = [comparison for comparison in family.comparisons if comparison.name == "accuracy"]
-    # Seven cases a side, every one moved from failing to passing: on 0 to 1 the bounded test reads it, at α.
+    # Seven cases a side, every one moved from failing to passing: the paired sign-flip reads it, 2 ways in 2^7, on a
+    # first look with none planned, which may spend half of the 5% (owner ruling, 2026-12-24).
     assert family.family_size == 1 and (compared.verdict, compared.delta) == ("improved", 1.0)
-    assert compared.basis == "bounded"
-    assert compared.p_raw is not None and compared.p_adjusted == pytest.approx(compared.p_raw)
+    assert (compared.basis, compared.p_raw) == ("sign_flip", 2 / 2**7)
+    assert compared.p_adjusted == pytest.approx(2 * 2 / 2**7)
 
 
 async def test_seven_cases_with_the_bounded_interval_inside_the_margin_hold_the_rate_floor() -> None:
@@ -548,7 +552,8 @@ async def test_a_check_floor_never_holds_on_a_t_interval_the_bounded_one_does_no
 
     Simulated at the margin, that t interval let switch through up to 12% of the time against the 2.5% it states
     (``docs/measuring-soundly.md``). Here it clears the margin while the bounded interval reaches far past it. The
-    family draws the check's rate on its bounded interval too, so no reading of the bundle offers the t interval.
+    family calls the check's rate by the sign-flip (owner ruling, 2026-12-24) and holds the bounded interval beside it
+    for the floor, so no reading of the bundle offers the t interval.
     """
     bundle, control, candidate = await _ruled([3, 3, 3, 3, 3, 3, 2], [3] * 7)
     (check,) = [
@@ -557,15 +562,14 @@ async def test_a_check_floor_never_holds_on_a_t_interval_the_bounded_one_does_no
         for comparison in family.comparisons
         if comparison.name == "accuracy"
     ]
-    assert check.basis == "bounded" and check.case_values is not None
+    assert check.basis == "sign_flip" and check.interval_basis in (None, "sign_flip") and check.case_values is not None
     (family,) = bundle.multiple_comparisons.families
     assert family.interval_level is not None
     t_interval = difference_interval(
         *check.case_values, paired=check.test == "paired", confidence=family.interval_level, value_range=(0.0, 1.0)
     )
     assert t_interval is not None and t_interval[0] > -0.10, "the t interval clears the 10-point margin"
-    assert check.interval == check.bounded_interval, "the family draws the rate on its bounded interval"
-    assert check.interval is not None and check.interval[0] < -0.10
+    assert check.bounded_interval is not None and check.bounded_interval[0] < -0.10
     readings = floor_readings(bundle, control, candidate)
     (label,) = [rate for rate in readings.rates if rate.name == "Label matched"]
     assert label.interval is not None and label.interval[0] < -0.10, "the bounded interval does not"

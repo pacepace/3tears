@@ -169,6 +169,15 @@ class Looks(_Shape):
             "the first comparison, a lower count; None where none were."
         ),
     )
+
+    @property
+    def past_plan(self) -> tuple[int, int] | None:
+        """The looks taken and the looks planned, where more were taken than planned: nothing is then left to call a
+        difference with. None otherwise."""
+        if self.planned is None or self.taken is None or self.taken <= self.planned:
+            return None
+        return self.taken, self.planned
+
     # Left out where true, so the looks of a campaign created once looks were counted read {planned, taken} alone.
     plannable: bool = Field(
         default=True,
@@ -221,9 +230,9 @@ class Looks(_Shape):
         default_factory=list,
         exclude_if=lambda value: not value,
         description=(
-            "The tests the aspect's readings are read by, sorted: ``bounded`` (a pass rate, a judged score, a "
-            "guardrail) and ``t`` (a mean, a measure's score, a cost per reply). What a caveat on looks quotes a "
-            "measured rate for."
+            "The tests the aspect's comparisons are called better or worse by, sorted: ``sign_flip`` (a yes/no reading "
+            "over the same cases), ``bounded`` (one over different cases, a judged score on its scale) and ``t`` (a "
+            "mean, a cost per reply). What a caveat on looks quotes a measured rate for."
         ),
     )
     late_plan: int | None = Field(

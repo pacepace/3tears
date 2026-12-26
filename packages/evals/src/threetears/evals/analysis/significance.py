@@ -7,19 +7,24 @@ says what the test did and did not cover.
 **Looks.** A look is an occasion on which a contrast's test could have been read again on more or different
 evidence: one more chance for a test with no true difference behind it to separate, the same thing a family's size
 counts. Reading a test at α after every batch of new cases, and stopping at the first separation, errs far more often
-than α (``tests/test_simulated_looks.py`` measures how much), so a design may declare how many looks it plans
-(``AspectDesign.planned_looks``), before the first: each of its ``L`` looks is then read at α/L (:func:`looks_alpha`),
-and a claim that a drop stays within a margin at ``1 − (1 − level)/L`` (:func:`looks_confidence`).
+than α (``tests/test_simulated_looks.py`` measures how much), so a call of better or worse on a campaign spends a part of
+α at each look (:func:`read_share`): under a plan of ``L`` looks declared before the first
+(``AspectDesign.planned_looks``), α/L at each and nothing past the ``L``-th; with none, α/2 at the first, α/6 at the
+second, α/12 at the third. So does a claim that what a campaign is decided on stays inside the margin it accepts: the
+pass rate's (at ``1 − (1 − level)/n``, ``n`` its :func:`look_parts`), and a score's, a cost's or a time's. A plan alone tightens any other claim of no
+worse: a floor or a guardrail read held at ``1 − (1 − level)/L`` (:func:`looks_confidence`), and a quick comparison's
+equivalence at α/L (:func:`looks_alpha`). Read again with no plan, or past it, those err more often than they state, and a
+caveat says so.
 
-**What that guarantees, and on what condition.** α/L at each look is a union bound: the chance any of ``L`` readings
-errs is at most the sum of their chances, whatever the dependence among them, PROVIDED each reading errs at most α/L.
+**What that guarantees, and on what condition.** Spending α in parts is a union bound: the chance any of the readings
+errs is at most the sum of their chances, whatever the dependence among them, PROVIDED each reading errs at most its part.
 For looks at sizes fixed before the data, each reading is a fixed-size test and does. Where the next batch is sized
 from the readings so far (a step that adds the cases an unclear reading would need), the reading at the data-chosen
-size is no fixed-size test, and nothing in the bound says it still errs at most α/L: what holds there is what the
+size is no fixed-size test, and nothing in the bound says it still errs at most its part: what holds there is what the
 simulation of that procedure measures (:data:`FALSE_SEPARATION`, ``planner_extends``), and an
-extend is one of the ``L`` looks only because it is counted as one. It measures the bound holding on the bounded test
-and failing on the t test (a plan of 2, one planner-sized extend: 5.6%), so keeping a plan is shown only where the
-measured rate's upper bound is at most α (:func:`plan_kept`). Past ``L`` looks the bound says nothing. The union
+extend is one of the ``L`` looks only because it is counted as one. It measures the bound holding on the sign-flip and the
+bounded test, and failing on the t test under a plan (a plan of 2, one planner-sized extend: 5.6%), so spending within α is
+shown only where the measured rate's upper bound is at most α (:func:`plan_kept`). The union
 bound is conservative (for three looks, about a third more cases at the last than Pocock's boundaries, and more than
 O'Brien–Fleming's); it is chosen because looks here are irregular and their sizes not fixed in advance, which group
 sequential boundaries need. A stage-wise betting product, its stakes fixed before each stage, would hold α under any
@@ -204,8 +209,8 @@ def looks_alpha(planned: int | None, alpha: float = SIGNIFICANCE_ALPHA) -> float
     A union bound: if each of ``L`` readings errs at most α/L, the chance any of them does is at most α, whatever the
     dependence among them. Each does for looks at sizes fixed before the data; for a look at a size chosen from the
     readings before it, what holds is what the simulation of that procedure measures (see the module). With no plan
-    the first look is read at α, as every test always was; how many more were taken is counted
-    (:func:`looks_taken`) and qualifies the reading rather than tightening it after the fact.
+    every look is read at α. It reads a quick comparison and a lead; what a campaign calls better, worse or inside its
+    margin spends α by :func:`read_share`, plan or none.
 
     :param planned: The looks the aspect's design declares (``AspectDesign.planned_looks``); None where none is.
     :param alpha: The error rate the readings state.
@@ -214,10 +219,42 @@ def looks_alpha(planned: int | None, alpha: float = SIGNIFICANCE_ALPHA) -> float
     return alpha / planned if planned else alpha
 
 
-def looks_confidence(confidence: float, planned: int | None) -> float:
-    """The two-sided level a claim of no worse than a margin is read at under a plan of ``planned`` looks.
+def look_parts(planned: int | None, taken: int | None) -> int | None:
+    """Into how many parts the 1 in 20 is cut at one look, which may spend one of them (:func:`read_share`): the ``L`` a plan
+    allows, whichever look it is, and with no plan j(j+1) at the ``j``-th.
 
-    ``held`` (a floor) and ``within_margin`` (a campaign's row) claim the drop stays within the margin, read off one
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken, this one included; None where they were never recorded, which reads as the first.
+    :return: The parts; None past the last look planned, which has none to spend.
+    """
+    read = taken or 1
+    if planned:
+        return planned if read <= planned else None
+    return read * (read + 1)
+
+
+def read_share(planned: int | None, taken: int | None) -> float:
+    """The part of the 1 in 20 one read of an aspect may spend on calling anything better or worse
+    (:mod:`~threetears.evals.analysis.shown`).
+
+    Under a plan of ``L`` reads each has 1/L, and a read past the ``L``-th nothing, since the plan is spent. With no plan the
+    ``j``-th read has 1/(j(j+1)): a half, a sixth, a twelfth. Either way the parts of every read there could ever be add up to
+    at most one, so reading again never needs to be counted against, or forgiven, after the fact.
+
+    :param planned: The looks the plan in force allows; None where none is.
+    :param taken: The looks taken, this one included; None where they were never recorded, which reads as the first.
+    :return: The part, 0 to 1.
+    """
+    parts = look_parts(planned, taken)
+    return 1.0 / parts if parts else 0.0
+
+
+def looks_confidence(confidence: float, planned: int | None) -> float:
+    """The two-sided level a claim of no worse than a margin is read at under a plan of ``planned`` looks, or where its
+    error is cut into as many parts (:func:`look_parts`: a pass rate inside the margin its aspect accepts, read at one level
+    every time, would show a drop as big as the margin inside it far more often than 1 time in 20).
+
+    A floor's ``held`` and a row's ``within_margin`` claim the drop stays within a margin, read off one
     end of a two-sided interval; at ``1 − (1 − confidence)/L`` that end errs at most its nominal tail over all ``L``
     looks where each look's size was fixed before its data (the union bound). Over extends sized by the planner from
     the readings it is not shown: the cost floor's held rows measure just under the tail with upper bounds above it,
@@ -225,16 +262,17 @@ def looks_confidence(confidence: float, planned: int | None) -> float:
     tightened.
 
     :param confidence: The nominal two-sided level.
-    :param planned: The looks the aspect's design declares; None where none is.
+    :param planned: The looks the aspect's design declares, or the parts; None where none is.
     :return: The level the claim is read at: ``confidence`` with no plan or a plan of one.
     """
     return 1.0 - (1.0 - confidence) / planned if planned and planned > 1 else confidence
 
 
 #: The test a reading's claim is read by: ``bounded`` (the bounded test by betting on a declared range: a pass rate, a
-#: judged score on its scale, a guardrail) or ``t`` (the t test: a mean, a measure's score, a cost per reply). The same
-#: two names a comparison's ``interval_basis`` uses.
-SeparationTest = Literal["bounded", "t"]
+#: judged score on its scale, a guardrail), ``sign_flip`` (the exact paired sign-flip: a yes/no reading a campaign is
+#: decided on, over the same cases) or ``t`` (the t test: a mean, a measure's score, a cost per reply). The same names a
+#: comparison's ``interval_basis`` uses.
+SeparationTest = Literal["bounded", "sign_flip", "t"]
 
 #: How a contrast's looks were added: in batches whose sizes were fixed before the data (``fixed_batches``), or each
 #: after the first sized by a planner from the reading before it (``planner_extends``: a step that adds the cases an
@@ -256,7 +294,7 @@ class MeasuredRow(NamedTuple):
 
     :ivar test: The test each look is read by.
     :ivar procedure: How the looks after the first were added.
-    :ivar planned: The looks planned, each read at α/L; None where every look is read at α.
+    :ivar planned: The looks planned, each read at α/L; None where none is.
     :ivar rates: The rate by the looks taken: ``rates[0]`` after one look, ``rates[k]`` after ``k + 1``. No rate is
         stated past the last: the simulation measured none. Within a row a rate only grows with looks (a replicate
         that separated by one look has separated by every later one).
@@ -265,6 +303,8 @@ class MeasuredRow(NamedTuple):
     :ivar launched: The cases the first look read, in each setting simulated.
     :ivar largest_step: The most cases one later look added in the simulation.
     :ivar setting: What was simulated, in one line.
+    :ivar paid: With no plan, whether each look spends its part of α (:func:`read_share`), as a call of better or worse
+        does, rather than being read at α, as a claim against a margin is.
     """
 
     test: SeparationTest
@@ -275,6 +315,7 @@ class MeasuredRow(NamedTuple):
     launched: tuple[int, ...]
     largest_step: int
     setting: str
+    paid: bool = False
 
 
 _T_FIXED = "a single paired contrast, a mean on the t test, normal per-case values"
@@ -287,6 +328,9 @@ _BOUNDED_PLANNER = (
     "a single paired contrast, a pass rate of three trials at 0.8 or 0.5 on the bounded test, launched at 20 or 40 "
     "cases"
 )
+_FLIP_FIXED = _BOUNDED_FIXED.replace("the bounded test", "the paired sign-flip")
+_FLIP_PLANNER = _BOUNDED_PLANNER.replace("the bounded test", "the paired sign-flip")
+_PAID = "; each look spends its part of 5%, a half, a sixth, a twelfth and on"
 _PLANNER = "; each extend the cases the caveat step's planner sizes, at most 100 a step; the larger over the launches"
 
 #: How often a test with no true difference separates at some look, stopped at the first separation, as the seeded
@@ -295,6 +339,8 @@ _PLANNER = "; each extend the cases the caveat step's planner sizes, at most 100
 #: (:class:`MeasuredRow`); a caveat on looks quotes one of them by name with its setting
 #: (:func:`looks_false_separation`) and never a rate no row states. A row is a reference figure, never a campaign's
 #: own rate: a campaign launched smaller, extended by more cases a step, or reading several claims at once can err more.
+#: A row ``paid by look`` is how a campaign's calls of better or worse are read with no plan; under a plan the sign-flip's
+#: rows stop at its last look, since nothing is called past it.
 #: The planner-sized rows measure the capped procedure with the planner the caveat steps use for that test (a pass rate
 #: sized for the strict test that reads it, a mean by a t interval's plain formula): with no true difference its size is
 #: often thousands of cases, so the cap of 100 a step makes most extends +100; a planner sized otherwise, or a cap set
@@ -379,6 +425,91 @@ FALSE_SEPARATION: Final[Mapping[str, MeasuredRow]] = MappingProxyType(
             100,
             _BOUNDED_PLANNER + _PLANNER,
         ),
+        "sign_flip, fixed batches, paid by look": MeasuredRow(
+            "sign_flip",
+            "fixed_batches",
+            None,
+            (0.0175, 0.02175, 0.023, 0.024),
+            4000,
+            (20,),
+            20,
+            _FLIP_FIXED + _PAID,
+            paid=True,
+        ),
+        "sign_flip, planner-sized, paid by look": MeasuredRow(
+            "sign_flip",
+            "planner_extends",
+            None,
+            (0.0165, 0.022, 0.025, 0.02675),
+            4000,
+            (20, 40),
+            100,
+            _FLIP_PLANNER + _PLANNER + _PAID,
+            paid=True,
+        ),
+        "sign_flip, fixed batches, plan of 2": MeasuredRow(
+            "sign_flip", "fixed_batches", 2, (0.013, 0.027), 4000, (20,), 20, _FLIP_FIXED
+        ),
+        "sign_flip, planner-sized, plan of 2": MeasuredRow(
+            "sign_flip", "planner_extends", 2, (0.017, 0.0348), 10_000, (20, 40), 100, _FLIP_PLANNER + _PLANNER
+        ),
+        "sign_flip, fixed batches, plan of 3": MeasuredRow(
+            "sign_flip", "fixed_batches", 3, (0.01275, 0.02175, 0.02975), 4000, (20,), 20, _FLIP_FIXED
+        ),
+        "sign_flip, planner-sized, plan of 3": MeasuredRow(
+            "sign_flip",
+            "planner_extends",
+            3,
+            (0.01225, 0.02675, 0.03625),
+            4000,
+            (20, 40),
+            100,
+            _FLIP_PLANNER + _PLANNER,
+        ),
+        "bounded, fixed batches, paid by look": MeasuredRow(
+            "bounded",
+            "fixed_batches",
+            None,
+            (0.0, 0.001, 0.00175, 0.00225),
+            4000,
+            (20,),
+            20,
+            _BOUNDED_FIXED + _PAID,
+            paid=True,
+        ),
+        "bounded, planner-sized, paid by look": MeasuredRow(
+            "bounded",
+            "planner_extends",
+            None,
+            (0.0075, 0.01075, 0.0135, 0.01425),
+            4000,
+            (20, 40),
+            100,
+            _BOUNDED_PLANNER + _PLANNER + _PAID,
+            paid=True,
+        ),
+        "t, fixed batches, paid by look": MeasuredRow(
+            "t",
+            "fixed_batches",
+            None,
+            (0.0285, 0.03375, 0.0365, 0.03725),
+            4000,
+            (20,),
+            20,
+            _T_FIXED + ", cases 20 to 80 in batches of 20" + _PAID,
+            paid=True,
+        ),
+        "t, planner-sized, paid by look": MeasuredRow(
+            "t",
+            "planner_extends",
+            None,
+            (0.02525, 0.03425, 0.03575, 0.03625),
+            4000,
+            (20, 40),
+            100,
+            _T_PLANNER + _PLANNER + _PAID,
+            paid=True,
+        ),
     }
 )
 
@@ -431,12 +562,13 @@ class MeasuredRate(NamedTuple):
     unquoted: Unquoted | None
 
 
-def _rows(test: SeparationTest, planned: int | None) -> dict[LooksProcedure, tuple[str, MeasuredRow]]:
-    """The measured row of each procedure for ``test`` under a plan of ``planned``."""
+def _rows(test: SeparationTest, planned: int | None, *, paid: bool) -> dict[LooksProcedure, tuple[str, MeasuredRow]]:
+    """The measured row of each procedure for ``test`` under a plan of ``planned``, or with none, each look spending its
+    part of α where ``paid``."""
     return {
         row.procedure: (name, row)
         for name, row in FALSE_SEPARATION.items()
-        if row.test == test and row.planned == planned
+        if row.test == test and row.planned == planned and (planned is not None or row.paid == paid)
     }
 
 
@@ -447,6 +579,7 @@ def looks_false_separation(
     *,
     launched: int | None = None,
     largest_step: int | None = None,
+    paid: bool = False,
 ) -> MeasuredRate:
     """The reference false-separation rate for a contrast read by ``test``, looked at ``taken`` times under a plan of
     ``planned``, in the setting the rows simulated: what a caveat on looks quotes, with that setting.
@@ -468,9 +601,10 @@ def looks_false_separation(
     :param taken: The looks taken, at least one.
     :param launched: The cases the campaign's contrast read at its first look; None where not known.
     :param largest_step: The most cases one of its later looks added; None where not known.
+    :param paid: With no plan, whether the claim spent its part of α at each look, as a call of better or worse does.
     :return: The rate with its row and setting, or why none is quoted.
     """
-    rows = _rows(test, planned)
+    rows = _rows(test, planned, paid=paid)
     if set(rows) != set(LOOKS_PROCEDURES) or any(taken > len(row.rates) for _, row in rows.values()):
         return MeasuredRate(test, None, None, None, taken, None, (), None, "not_measured")
     name, row = max(rows.values(), key=lambda named: named[1].rates[taken - 1])
@@ -495,23 +629,23 @@ def looks_false_separation(
     )
 
 
-def plan_kept(test: SeparationTest, planned: int, taken: int) -> bool:
-    """Whether a contrast read by ``test``, looked at ``taken`` times within a plan of ``planned``, is shown to err at
-    most α over them.
+def plan_kept(test: SeparationTest, planned: int | None, taken: int) -> bool:
+    """Whether calling a contrast better or worse by ``test``, looked at ``taken`` times, is shown to err at most α over
+    them: within a plan of ``planned`` looks, or with none, each look spending its part (:func:`read_share`).
 
     For batches fixed in advance the union bound shows it (the module). For extends sized by the planner from the
     reading before, no theorem does: it is shown only where the row measured for that procedure has an upper bound
     (:func:`measured_upper_bound`) at most α at that count. Which procedure added the looks is not stored, so both must
     be shown; a plan, a test or a count no planner-sized row measured is not.
 
-    :param test: The test the contrast's claims are read by.
-    :param planned: The looks the plan in force allows.
+    :param test: The test the contrast is called by.
+    :param planned: The looks the plan in force allows; None where none is.
     :param taken: The looks taken, at most ``planned``.
-    :return: Whether keeping the plan is shown to hold α.
+    :return: Whether it is shown to hold α.
     """
     if taken <= 1:
         return True
-    extends = _rows(test, planned).get("planner_extends")
+    extends = _rows(test, planned, paid=True).get("planner_extends")
     if extends is None or taken > len(extends[1].rates):
         return False
     _, row = extends
@@ -632,6 +766,7 @@ __all__ = [
     "format_significance",
     "looks_alpha",
     "looks_confidence",
+    "look_parts",
     "look_sizes",
     "looks_taken",
     "plan_kept",

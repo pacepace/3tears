@@ -307,7 +307,7 @@ class EvalCampaign(DurableDocumentModel):
         default="",
         description=(
             "The one question the campaign asks of its arms, in the operator's words: what would make a candidate "
-            "the one to adopt. Empty = it asks none: every reading is exploratory, though a design is declared."
+            "the one to adopt. Empty = it asks none: each aspect is decided on its pass rate, and every other reading is a lead."
         ),
     )
     arms: list[CampaignArm] = Field(

@@ -61,14 +61,12 @@ Each email is triaged k=3 times; it replays `recordings/triage.jsonl` offline, a
 GETTING THE EXAMPLES: they are not in the installed package; fetch them from the repository
   git clone --depth 1 --branch <tag> --filter=blob:none --sparse https://github.com/pacepace/3tears
   cd 3tears && git sparse-checkout set packages/evals/examples && cd packages/evals/examples
-Then run one from that fetched directory: python -m threetears.evals 1-triage/triage.py. Each rung
-  reads its cases and replays its recordings from beside itself, so keep its directory together.
+Run one there: python -m threetears.evals 1-triage/triage.py. Keep each rung's directory whole.
 
 DOING IT WELL
 - Start from what the app must never get wrong, half the cases lookalikes that go the other way.
 - Grade with the cheapest thing that can decide: a field, then a function, then a Judge. Before you
-  quote a judge, have a person label its answers (labels=) and read how many of the bad ones it
-  caught.
+  quote a judge, have a person label its answers (labels=) and read how many bad ones it caught.
 - Read the misses before the rates. A miss is the app's fault, the case's or the grader's.
 - In a comparison the first grader is the question: what the change should improve, and nothing the
   control passes every time. What must never get worse is a later grader with guard=. Never widen a
@@ -82,11 +80,13 @@ The first line printed is the answer. Rung 1 prints:
     refund-after-cancel, gdpr-delete, book-demo, phish-suspend, and 7 more.
 A comparison prints what to do (contrasts()'s "advice"), then what is proven. A v2 that is no better
   is called a switch at most 1 time in 3 (1 in 10 with undo="hard"):
-  compare: Advice: switch to v2. At worst it is 1 point behind v1.
-  compare: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points
-    ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence
-    that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met
-    on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+  compare: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind
+    v1.
+  compare: Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the
+    arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points
+    ahead of v1. The likely range allows v2 to be as much as 4 points worse or 38 better. The
+    evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice
+    score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 Run again with cases appended, it continues, its error kept. After an edit, give the arm or the eval
   a new name: stored answers are read again under the old one. Only a Model.prompt arm starts afresh
   by itself. The first line says where a function's code changed, or may have.

@@ -1,5 +1,5 @@
 {
- "schema": "report-input/1",
+ "schema": "report-input/2",
  "meta": {
   "campaign": "Persona model tradeoff",
   "behavior": "Persona chat model",

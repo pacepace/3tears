@@ -100,15 +100,13 @@ def test_verbose_prints_each_result_whole(capsys: pytest.CaptureFixture[str]) ->
 def test_a_comparison_whose_gate_fails_exits_4(capsys: pytest.CaptureFixture[str]) -> None:
     assert main([_write("regression.py", REGRESSION)]) == EXIT_GATE_FAILED
 
-    # The exit line opens with the result as the page leads with it, which is what the gate failed on. An interval's
-    # two ends read at one precision, the whole points its width sets (number policy, rule 2): "56" and "100". The
-    # decision says when it was made; the evidence past a thousand is said to be over it.
+    # The exit line opens with the result as the page leads with it, which is what the gate failed on. The decision says
+    # when it was made, and the interval is every gap no read has ruled out, though every case moved alike.
     exit_line = [line for line in capsys.readouterr().out.splitlines() if line.startswith("exit 4: ")]
     assert exit_line == [
-        "exit 4: Accuracy: wrong worse than right, decided at 7 cases when the evidence reached 42. Now, over 20 paired "
-        "cases, wrong is 100 points behind right. The interval puts wrong between 56 and 100 points worse. The evidence "
-        "that wrong is worse is strong (over 1,000). Of 20 trials each, Accuracy was right on 20 for right and 0 for "
-        "wrong. The gate failed on it."
+        "exit 4: Accuracy: wrong shown worse than right, decided at 6 cases when the evidence reached 21. Over 20 paired cases, "
+        "wrong is 100 points behind right. The likely range puts wrong between 56 and 100 points worse. Of 20 trials each, "
+        "Accuracy was right on 20 for right and 0 for wrong. The gate failed on it."
     ]
 
 

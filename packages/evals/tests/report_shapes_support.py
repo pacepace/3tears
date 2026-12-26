@@ -2,9 +2,10 @@
 change of one aspect.
 
 A test of the page passes on at least two of them, so no rule of the page fits one campaign alone. Each is built as
-a host's would be: every arm on every aspect is one run of its own trials, stored and assembled into the aspect's
-bundle (:func:`~threetears.evals.analysis.assemble_context_bundle`), each aspect's own page built over it, the
-campaign's readings read over every bundle, and the campaign's page over those.
+a host's would be: every arm on every aspect is one run of its own trials, stored and assembled into the campaign's
+bundles, every row it is decided on called together
+(:func:`~threetears.evals.analysis.bundle.assemble.assemble_aspects`), each aspect's own page built over its bundle,
+the campaign's readings read over every bundle, and the campaign's page over those.
 
 The trials are written case by case rather than run, so every figure is exact and every build of a shape is the same
 page, byte for byte: its ids, its times and its figures are fixed. The question was asked, and every criterion set,
@@ -25,7 +26,8 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 
-from threetears.evals.analysis import assemble_context_bundle, build_code_only_report
+from threetears.evals.analysis import build_code_only_report
+from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
@@ -96,6 +98,10 @@ class ArmTrials:
     :ivar scores: Each judged dimension's score per case, by the dimension; empty judges nothing.
     :ivar unanswered: The last cases on which every attempt fails to answer, its runner's own code raising: a candidate
         failure no grader read; none by default.
+    :ivar passes: How many of its attempts pass the first check on each case, from the first case, in place of
+        ``passing`` and ``flaky``; None counts them by those.
+    :ivar lost: The last cases on which every attempt is lost to the test setup, so none is read; none by default.
+    :ivar starts: How many cases further on than the aspect's first its cases start, so two arms share fewer or none.
     """
 
     label: str
@@ -107,6 +113,15 @@ class ArmTrials:
     latency_ms: float | None = None
     scores: Mapping[str, Sequence[int]] = field(default_factory=dict)
     unanswered: int = 0
+    passes: Sequence[int] | None = None
+    lost: int = 0
+    starts: int = 0
+
+    def attempts_passing(self, index: int) -> int:
+        """How many of its attempts pass the first check on its ``index``-th case."""
+        if self.passes is not None:
+            return self.passes[index]
+        return self.k if index < self.passing else int(index < self.passing + self.flaky)
 
 
 @dataclass(frozen=True)
@@ -125,6 +140,9 @@ class AspectTrials:
     expressions: tuple[str] | tuple[str, str] = CHECKS
     #: The measures the aspect's graders list, in order (``AspectDesign.measure_order``), the first the lead reads.
     measure_order: Sequence[str] = ()
+    #: The readings declared to decide the aspect (``AspectDesign.primary_readings``); with none, its pass rate alone
+    #: does and every other is a lead (owner ruling, 2026-12-24).
+    primary: Sequence[str] = ()
 
 
 @dataclass(frozen=True)
@@ -168,7 +186,7 @@ def _run(aspect: str, arm: ArmTrials) -> EvalRun:
         status="completed",
         candidate_model=arm.label,
         k_runs=arm.k,
-        test_case_ids=[_case(index) for index in range(CASES)],
+        test_case_ids=[_case(arm.starts + index) for index in range(CASES)],
         created_at=FIRST_RUN_AT,
     )
 
@@ -182,7 +200,7 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
     results = []
     for index in range(CASES):
         for attempt in range(1, arm.k + 1):
-            first = index < arm.passing or (attempt == 1 and index < arm.passing + arm.flaky)
+            first = attempt <= arm.attempts_passing(index)
             second = arm.second is None or index < arm.second
             usage = (
                 [RoleUsage(role="candidate", model=arm.label, cost_usd=arm.cost, call_count=1, served_model=arm.label)]
@@ -195,7 +213,7 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
                     eval_run_id=run.id,
                     scope_id=run.scope_id,
                     model=arm.label,
-                    test_case_id=_case(index),
+                    test_case_id=_case(arm.starts + index),
                     k_iteration=attempt,
                     scored_at=FIRST_RUN_AT,
                     goal_state_outcomes=[
@@ -218,6 +236,8 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
                     **(
                         {"candidate_error": "the candidate raised KeyError: 'opened'", "candidate_code_raised": True}
                         if index >= CASES - arm.unanswered
+                        else {"infra_error": "the service was unreachable"}
+                        if index >= CASES - arm.lost
                         else {}
                     ),
                 )
@@ -226,12 +246,12 @@ def _results(run: EvalRun, aspect: AspectTrials, arm: ArmTrials) -> list[EvalRes
 
 
 def _assembled(
-    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str
+    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str, planned: int | None
 ) -> tuple[
     EvalCampaign, dict[str, AnalysisContextBundle], list[CampaignArm], list[EvalRun], dict[str, list[EvalResult]]
 ]:
-    """Each aspect as a one-aspect campaign over its runs, assembled; then one campaign holding every aspect, every
-    floor and every arm, the first aspect's arm the control where ``control``."""
+    """One campaign holding every aspect over its runs, every floor and every arm, the first aspect's arm the control
+    where ``control``; and its bundles, assembled together as a host's are."""
     labels = list(dict.fromkeys(arm.label for aspect in aspects for arm in aspect.arms))
     arms = [
         CampaignArm(
@@ -243,7 +263,6 @@ def _assembled(
         for index, label in enumerate(labels)
     ]
     held = []
-    bundles: dict[str, AnalysisContextBundle] = {}
     every_run: list[EvalRun] = []
     every_result: dict[str, list[EvalResult]] = {}
     for aspect in aspects:
@@ -255,7 +274,11 @@ def _assembled(
             run_ids=[run.id for run in runs],
             # An empty question asks none: an exploratory campaign, its design scoped to no question and dated never.
             design=minimal_aspect_design(
-                merit_axes=[] if question else None, bars=list(aspect.bars), measure_order=list(aspect.measure_order)
+                merit_axes=[] if question else None,
+                bars=list(aspect.bars),
+                measure_order=list(aspect.measure_order),
+                primary_readings=list(aspect.primary),
+                planned_looks=planned,
             ),
             question=question,
             asked_at=ASKED_AT if question else None,
@@ -272,9 +295,6 @@ def _assembled(
         held.append(one)
         every_run.extend(runs)
         every_result.update(results)
-        bundles[aspect.label] = assemble_context_bundle(
-            one, storage=ToyhostStorage(runs, results), profile=toyhost_profile()
-        )
     first = held[0]
     campaign = first.model_copy(
         update={
@@ -282,13 +302,20 @@ def _assembled(
             "floors": [floor for one in held for floor in one.floors],
         }
     )
-    return campaign, bundles, arms, every_run, every_result
+    bundles = assemble_aspects(campaign, storage=ToyhostStorage(every_run, every_result), profile=toyhost_profile())
+    by_label = {aspect.label: bundle for aspect, bundle in zip(aspects, bundles, strict=True)}
+    return campaign, by_label, arms, every_run, every_result
 
 
-def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION) -> Shape:
+def shape_of(
+    name: str, aspects: Sequence[AspectTrials], *, control: bool, question: str = QUESTION, planned: int | None = None
+) -> Shape:
     """One shape assembled, its readings read and each aspect's own page built with the campaign's labels: the four
-    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign."""
-    campaign, bundles, arms, runs, results = _assembled(name, aspects, control=control, question=question)
+    shapes below, or a test's own of the same parts. An empty ``question`` asks none, an exploratory campaign.
+    ``planned`` is how many looks every aspect's design plans."""
+    campaign, bundles, arms, runs, results = _assembled(
+        name, aspects, control=control, question=question, planned=planned
+    )
     readings = campaign_readings(campaign, bundles, arms=arms)
     # Tagged as the service tags a campaign's page: its declared arms first.
     labels = readings.arm_labels()
@@ -316,13 +343,13 @@ def shape_of(name: str, aspects: Sequence[AspectTrials], *, control: bool, quest
     )
 
 
-def s1_change() -> Shape:
+def s1_change(*, planned: int | None = None) -> Shape:
     """A change: ``production`` the control, ``v2``, ``v3`` and ``v4`` its candidates, on three aspects.
 
     - ``billing``: v2 falls from eighteen cases to six, breaking the floor on every rate; v3 and v4 hold near it.
     - ``tone``: v2 rises from ten to eighteen; v3 runs twice per case, its second attempt failing on four cases its
       first passes; v4 passes the first check as production does but the second on only eight cases, breaking the
-      floor read on that check alone.
+      floor read on that check alone. Its design declares every reading it carries primary, so each is called.
     - ``refunds``: production passes no case, so no drop past the margin can show; v2 passes five.
     """
     return shape_of(
@@ -347,6 +374,7 @@ def s1_change() -> Shape:
                     ArmTrials("v4", passing=10, second=8, cost=0.001),
                 ],
                 floors=(RateDrop(max_points=15, reading=CHECKS[1]),),
+                primary=("passed", *CHECKS, "production_replicating_cost"),
             ),
             AspectTrials(
                 "refunds",
@@ -359,6 +387,7 @@ def s1_change() -> Shape:
             ),
         ],
         control=True,
+        planned=planned,
     )
 
 

@@ -151,7 +151,10 @@ def _code_change(form: MeasureForm, value: float) -> str:
 
 def _said_held(figure: SaidFigure, places: int) -> tuple[float, int]:
     """A floor's figure as printed and the places it prints at: ``places``, or as many more as keep a bound on its
-    side of zero and of the margin its sentence compares it with (owner's boundary rule), at most the policy's cap."""
+    side of zero and of the margin its sentence compares it with (owner's boundary rule), at most the policy's cap. One
+    stated beside its interval rounds to the nearest, as that does, where that keeps it on its side."""
+    if figure.nearest and not _said_crosses(figure, near := round(figure.value, places)):
+        return near, places
     held = _said_bound(figure, places)
     while places < _POLICY_MOST_PLACES and _said_crosses(figure, held):
         places += 1

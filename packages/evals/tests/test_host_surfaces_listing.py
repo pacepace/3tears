@@ -272,13 +272,17 @@ def _analysed(host: EvalHost, campaign_id: str) -> CampaignLine:
 #: build's bundle, read as the build before it fingerprinted a shape-3 frame, computes the old pin. It was re-pinned when
 #: a mean spend or time took the interval that holds its level on skewed data, and again when a mean on a declared range
 #: took Wilson's shape (#1183): each time the ends of those intervals moved, and the labels and every other figure did
-#: not.
+#: not. It was pinned anew at bundle shape 67, where a campaign's comparisons came to be called together (owner ruling,
+#: 2026-12-24): what its contrasts and its rows state is a new figure, and the labels are what they were. Its three arms
+#: read every case the same, and each pair's stored reason says that, where it spoke of an interval there is not. And
+#: again when what a campaign that asks no question says of itself came to name its pass rate as what decides it, which is
+#: one sentence of the bundle and no figure.
 _FROZEN_LABELS = [
     "Read every invoice line twice an…endor's own wo…",
     "Read every invoice line once and…ndor's own wor…",
     "(none)",
 ]
-_FROZEN_FINGERPRINT = "v3:b09f43694b1f3f4b8ad5b0d55b90a575fbc38fc8da6ff41a3718ae23c7d88bf5"
+_FROZEN_FINGERPRINT = "v3:031bb0fb10f44838da8d8604dad90b98672a1ffc6337ae54f7a655f3f5daa59e"
 
 
 def test_the_bundle_freezes_the_labels_and_fingerprint_it_froze_before() -> None:
@@ -533,8 +537,7 @@ def test_an_arm_a_person_labelled_is_listed_by_its_label() -> None:
     for printed in _lines(line):
         assert ELISION not in printed, printed
     assert line.report.headline == (
-        "No clear difference from plain for Changed extractor instructions or read twice on "
-        "any reading the question asks."
+        "No clear difference from plain for Changed extractor instructions or read twice on the pass rate."
     )
     assert "Adopting Changed extractor instructions overrides the bar it misses on extract_invoice_fields." in (
         line.report.caveats

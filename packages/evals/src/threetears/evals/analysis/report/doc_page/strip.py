@@ -22,6 +22,8 @@ from threetears.evals.analysis.costs import PER_THOUSAND_FACTORS, per_noun
 from threetears.evals.analysis.report.cost_unit import MoneyRuler, per_one
 from threetears.evals.analysis.report.doc_page.model import DocCompareRow
 from threetears.evals.analysis.report.doc_page.words import (
+    COMPARE_CANDIDATE,
+    COMPARE_OPTION,
     COST_ABOUT,
     COST_ACROSS,
     COST_AGAINST,
@@ -31,27 +33,41 @@ from threetears.evals.analysis.report.doc_page.words import (
     COST_MONTHS,
     COST_MONTH_OF,
     COST_NO_VOLUME,
-    COST_UNCLEAR,
+    COST_UNSHOWN,
     DO_EITHER,
     DO_KEEP,
     DO_NOTHING,
     DO_PICK,
     DO_SWITCH,
     SURE_ALL,
+    SURE_ANY,
+    SURE_ARM,
     SURE_BOTH,
     SURE_COST,
+    SURE_EITHER,
     SURE_FELL,
-    SURE_HEAD,
-    SURE_LEADS,
+    SURE_LACKS,
+    SURE_LEAD,
+    SURE_NO_CONTROL,
+    SURE_LEAD_SHORT,
+    SURE_LEANS,
+    SURE_OF,
     SURE_ON,
     SURE_ON_MORE,
-    SURE_ON_SHORT,
+    SURE_OTHER,
     SURE_QUALITY,
 )
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.keys.luck import contrast_luck, printed_change, read_from
 from threetears.evals.analysis.report.keys.reads import cost_basis, money_set
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, LuckBand, luck_band, luck_spent
+from threetears.evals.analysis.report.luck_words import (
+    LEAD,
+    LUCK_WITHHELD,
+    NO_CLEAR_DIFFERENCE,
+    UNDECIDED,
+    WITHIN_MARGIN,
+    luck_way,
+)
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.parts.look import PageLook
 from threetears.evals.analysis.report.unit_once import interval_beside
@@ -70,76 +86,113 @@ _CHANGE_SLOTS = ("where_it_flips", "what_settles_it")
 # --- how sure -------------------------------------------------------------------------------------------------------
 
 
-#: How one test fell: its band, or, where no band speaks for it, one of :data:`SURE_FELL`'s, with the words of its verdict.
-type _Fell = tuple[LuckBand | Literal["within", "few", "none"], str]
+#: How one test fell: that it is shown or likely, with the way it ran, or, where no way is said of it, its own words.
+type _Fell = tuple[Literal["shown", "likely", "within", "chance", "few", "lead", "none"], str]
 
 #: The order the falls are said in: the surest first, then what says nothing.
-_ORDER: Final = ("clear", "likely", "within", "chance", "few", "none")
+_ORDER: Final = ("shown", "likely", "within", "chance", "few", "lead", "none")
+
+
+#: What a row nothing is claimed of comes to, which is then how sure its measure is.
+_UNJUDGED: Final = frozenset(held.head for held in LUCK_WITHHELD.values())
+
+#: Which way money spent ran, by which way that is for the arm.
+_SPENT_WAY: Final = {"better": "lower", "worse": "higher"}
 
 
 def _fell(row: DocCompareRow, *, spend: bool) -> _Fell:
     if row.strength == "none":
-        return "none", SURE_FELL["none"]
-    if row.within:
-        return "within", SURE_FELL["within"]
+        return "none", row.so if row.so in _UNJUDGED else SURE_FELL["none"]
+    if row.strength == "lead":
+        return "lead", LEAD
     if row.too_few:
         return "few", SURE_FELL["few"]
-    if spend and row.strength != "chance":
-        # The row says how many times as much, which each says apart: counted together, a cost's way is what they share.
-        return row.strength, luck_spent(row.strength, row.way)
+    way = _SPENT_WAY.get(row.way, row.way) if spend else row.way
+    if row.within:
+        worse = row.shown and row.way == "worse"
+        return ("shown", f"{way}, {WITHIN_MARGIN}") if worse else ("within", SURE_FELL["within"])
+    if row.strength != "chance":
+        return row.strength, way
     # The row's own verdict, so one result has one wording on the page; the arm is the strip's to name.
-    return row.strength, row.so.removeprefix(f"{row.arm} ")
+    return "chance", row.so.removeprefix(f"{row.arm} ")
 
 
-def _head(kinds: set[str]) -> str:
-    """How strong a measure's tests are together, in the bands' own words: what holds of every one, else whether any is
-    clear."""
-    if kinds in ({"clear"}, {"likely"}):
-        (band,) = kinds
-        return LUCK_TAGS["clear" if band == "clear" else "likely"]
-    if len(kinds) == 1 and not kinds & {"chance"}:
-        return SURE_HEAD[next(iter(kinds))]
-    return SURE_HEAD["some"].format(clear=LUCK_TAGS["clear"]) if "clear" in kinds else SURE_HEAD["open"]
+#: What a verdict that says a thing is missing is said of: none of the tests, never all of them.
+_MISSING: Final = frozenset((NO_CLEAR_DIFFERENCE, SURE_FELL["none"]))
 
 
-def _on(count: int, tests: int, *, first: bool, forms: PageForms, short: bool = False) -> str:
-    """The tests a verdict holds on: ``in all 3 tests``, ``on 1 of 3 tests`` (``short``, ``on 1 of 3``), then ``on 2``;
-    empty where there is one."""
+def _on(said: str, count: int, tests: int, *, first: bool, forms: PageForms) -> str:
+    """The tests a verdict holds on: ``in all 3 tests``, ``on 1 of 3 tests``, then ``on 2``; ``in either test`` for what
+    is missing from both; empty where there is one."""
     if count == tests:
-        return "" if tests == 1 else SURE_BOTH if tests == 2 else SURE_ALL.format(count=forms.count(tests).text)
-    said = SURE_ON_MORE if not first else SURE_ON_SHORT if short else SURE_ON
+        each, both = (SURE_ANY, SURE_EITHER) if said in _MISSING else (SURE_ALL, SURE_BOTH)
+        return "" if tests == 1 else both if tests == 2 else each.format(count=forms.count(tests).text)
+    said = SURE_ON if first else SURE_ON_MORE
     return said.format(count=forms.count(count).text, tests=forms.count(tests).text)
 
 
+def _leaning(way: str, count: int, tests: int, left: int, *, first: bool, forms: PageForms) -> str:
+    """That some tests lean a way and are not shown to: ``1 of 3 tests leans worse but is not shown``, ``the other leans
+    better but is not shown`` where it is the one test ``left`` of them."""
+    if first:
+        which = SURE_OF.format(count=forms.count(count).text, tests=forms.count(tests).text)
+    else:
+        which = SURE_OTHER if count == left == 1 else forms.count(count).text
+    return SURE_LEANS["one" if count == 1 else "many"].format(which=which, way=way)
+
+
+def _strong(said: str, after: str) -> str:
+    """The strong words, then what they hold of; a comma of their own closes before it."""
+    if not after:
+        return f"**{said}**"
+    return f"**{_closed(said)}** {after}"
+
+
+def _closed(said: str) -> str:
+    """Words that may go on, a comma of their own closed: ``worse, within the margin,``."""
+    return f"{said}," if "," in said else said
+
+
 def _measure_sure(name: str, rows: Sequence[DocCompareRow], *, spend: bool, short: bool, forms: PageForms) -> str:
-    """How sure one arm's change on one measure is, in the words its rows carry: ``**Quality: undecided.** Likely worse
-    on 1 of 3 tests, no clear difference on 2.`` ``short``, for a line of several arms', it is a clause that keeps what
-    is clear or likely: ``quality undecided (likely worse on 1 of 3)``."""
+    """How sure one arm's change on one measure is, with no closing stop: what is shown and on how many of its tests, then
+    how the rest fell, so no word for the measure is stronger than its tests: ``**Quality: shown worse** on 1 of 3 tests,
+    no clear difference on 2``, ``**Quality: undecided.** 1 of 3 tests leans worse but is not shown; no clear difference on
+    2``. ``short``, for a line of several arms', it is a clause with no colon of its own that leaves out the tests that
+    say nothing: ``**quality shown worse** on 1 of 3 tests``."""
+    of = f"{name} {{}}" if short else f"{name}: {{}}"
     counted = Counter(_fell(row, spend=spend) for row in rows)
-    order = sorted(counted, key=lambda fell: _ORDER.index(fell[0]))
-    head, tests = _head({kind for kind, _ in counted}), len(rows)
-    parts = [
-        f"{said} {_on(counted[kind, said], tests, first=not place, forms=forms, short=short)}".strip()
-        for place, (kind, said) in enumerate(order)
-    ]
-    kind, only = order[0]
-    # Which way a cost ran is the next part's; what a head says already is not said again.
-    told = len(order) == 1 and (kind in SURE_FELL or (spend and only == luck_spent("clear", "worse")))
-    every = _on(tests, tests, first=True, forms=forms)
-    if not short:
-        head = f"{name}: {head}"
-        if told:
-            return f"**{head}** {every}." if every else f"**{head}.**"
-        return f"**{head}.** {label_case(', '.join(parts))}."
-    if kind not in ("clear", "likely"):
-        # "Quality undecided" is a clause; a head that says why nothing is known is said after a colon.
-        return f"**{name}{':' if order[0][0] in ('few', 'none') and len(order) == 1 else ''} {head}**"
-    if len(order) == 1 and spend:
-        return f"**{only}** {every}".strip()
-    if len(order) == 1:
-        return f"**{name} {only}** {every}".strip()
-    kept = [part for part, (kind, _) in zip(parts, order, strict=True) if kind in ("clear", "likely")]
-    return f"**{name} {head}** ({', '.join(kept)})"
+    falls = sorted(counted.items(), key=lambda fall: _ORDER.index(fall[0][0]))
+    tests, (kind, only) = len(rows), falls[0][0]
+    if len(falls) == 1 and (kind in ("likely", "within", "few", "none") or only == UNDECIDED):
+        said = luck_way("likely", only) if kind == "likely" else only
+        every = "" if short and kind != "likely" else _on(said, tests, tests, first=True, forms=forms)
+        if short and said in (SURE_FELL["few"], SURE_FELL["none"]):
+            return _strong(SURE_LACKS.format(name=name, said=said), every)
+        return _strong(of.format(said), every)
+    parts: list[str] = []
+    left, opened = tests, ""
+    for (kind, said), count in falls:
+        on = _on(said, count, tests, first=left == tests, forms=forms)
+        if kind == "shown":
+            word = luck_way("shown", said)
+            parts.append(_strong(word if parts else of.format(word), on))
+        elif kind == "likely":
+            parts.append(_leaning(said, count, tests, left, first=left == tests, forms=forms))
+        elif not short:
+            parts.append(f"{_closed(said)} {on}" if on else said)
+        left -= count
+    if falls[0][0][0] != "shown":
+        opened = f"**{of.format(UNDECIDED)}{(',' if parts else '') if short else '.'}**"
+        parts[:1] = [part if short else label_case(part) for part in parts[:1]]
+    # Commas part the tests, unless what is said of some holds one.
+    held = any(kind == "likely" or (kind == "chance" and "," in said) for (kind, said), _ in falls)
+    between = "; " if held and not short else ", "
+    return f"{opened} {between.join(parts)}".strip()
+
+
+def _ended(said: str) -> str:
+    """A clause as a sentence, its stop inside the strong words it ends on."""
+    return f"{said.removesuffix('**')}.**" if said.endswith("**") else f"{said}."
 
 
 def how_sure(
@@ -148,15 +201,21 @@ def how_sure(
     spent: Sequence[str],
     *,
     controlled: bool,
+    stands: Mapping[str, str],
+    leads: Mapping[tuple[str, str], str],
     forms: PageForms,
 ) -> str:
-    """How sure the call is, counted from the table's own rows, those it says in a line under it included.
+    """How sure the call is, counted from the table's own rows, those it says in a line under it included, then what it
+    stands on. What the campaign is decided on comes first; a measure it is not decided on gives its luck as a number.
 
     :param read: Every row compared, by arm's name and measure.
     :param names: Each measure's reader name, by key.
     :param spent: The measures that are money spent.
-    :param controlled: Whether the arms are read against a control; with none, the first line says a rerun has to confirm
-        what is read here, and no other line of page one does.
+    :param controlled: Whether the arms are read against a control; with none, the first line says they are compared with
+        each other, two at a time, and no other line of page one does.
+    :param stands: What the call on each arm stands on, by its name; empty for one the campaign is decided on no row of.
+    :param leads: How often luck alone would give each arm's gap on each measure the campaign is not decided on, by its
+        name and the measure's key.
     :param forms: The page's forms, which spell each count.
     :return: The words, a line per arm where there are several; empty where no row holds a luck figure.
     """
@@ -165,20 +224,28 @@ def how_sure(
     quality = {measure for _, measure in read} - set(spent)
     arms = list(dict.fromkeys(arm for arm, _ in read))
     several = len(arms) > 1
-    lines = [] if controlled else [SURE_LEADS]
+    lines = [] if controlled else [SURE_NO_CONTROL]
     for arm in arms:
-        # Cost first: it is said shortest, and its counterpart is what a reader then weighs.
+        # What the campaign is decided on first. Of that, cost: it is said shortest, and its counterpart is what a reader
+        # then weighs.
         own = [(measure, rows) for (one, measure), rows in read.items() if one == arm and rows]
         said = []
-        for measure, rows in sorted(own, key=lambda pair: pair[0] not in spent):
+        for measure, rows in sorted(own, key=lambda pair: ((arm, pair[0]) in leads, pair[0] not in spent)):
             spend = measure in spent
             name = SURE_COST if spend else SURE_QUALITY if len(quality) == 1 else names[measure]
             if several:
                 name = name.lower() if name in (SURE_COST, SURE_QUALITY) else name
             else:
                 name = label_case(name)
-            said.append(_measure_sure(name, rows, spend=spend, short=several, forms=forms))
-        lines.append(f"{arm}: {', '.join(said)}." if several else " ".join(said))
+            if (arm, measure) in leads and any(row.strength == "lead" for row in rows):
+                said.append((SURE_LEAD_SHORT if several else SURE_LEAD).format(name=name, luck=leads[arm, measure]))
+                continue
+            sure = _measure_sure(name, rows, spend=spend, short=several, forms=forms)
+            said.append(sure if several else _ended(sure))
+        role = COMPARE_CANDIDATE if controlled else COMPARE_OPTION
+        lines.append(_ended(SURE_ARM.format(role=role, arm=arm, said="; ".join(said))) if several else " ".join(said))
+        if stands.get(arm):
+            lines[-1:] = [f"{lines[-1]} {stands[arm]}"] if several else [lines[-1], stands[arm]]
     return "\n".join(lines)
 
 
@@ -204,30 +271,33 @@ def _gap(low: float, high: float, ruler: MoneyRuler, forms: PageForms) -> str:
 
 
 def _shown(report_input: ReportInput, contrast: Contrast) -> bool:
-    """Whether a cost's change is clear or likely, in the table's own reading: its luck, or, with none held, what the
-    engine's test came to."""
+    """Whether a cost's change is shown, in the table's own reading: as its luck has it, or, with none held, as the engine's
+    test came to."""
     read = contrast_luck(report_input, contrast)
     if read is not None:
-        return luck_band(read.luck) != "chance"
+        return read.shown
     return contrast.verdict not in ("not_separated", "untested")
 
 
 #: How an amount too small for cents opens, which is a bound and so never "about" one.
 _UNDER = "under "
 
-#: The most tests a cost is said to be unclear on by name; past it they are counted.
+#: The most tests a cost is said not to be shown on by name; past it they are counted.
 _NAMED_TESTS = 2
 
 
-def _unclear(places: Sequence[str], tests: int, forms: PageForms) -> str:
-    """Which tests a cost is not shown on, in a few words; empty where it is on each."""
+def _unshown(places: Sequence[str], tests: int, forms: PageForms, *, lead: bool) -> str:
+    """Which tests a cost is not shown on, in a few words; empty where it is on each, and that it is a ``lead`` where the
+    campaign is decided on none of them."""
     if not places:
         return ""
+    if lead:
+        return COST_UNSHOWN["lead"]
     if len(places) == tests:
-        return COST_UNCLEAR["one" if tests == 1 else "all"]
+        return COST_UNSHOWN["one" if tests == 1 else "all"]
     if len(places) <= _NAMED_TESTS:
-        return COST_UNCLEAR["named"].format(places=listed(list(places)))
-    return COST_UNCLEAR["some"].format(count=forms.count(len(places)).text, tests=forms.count(tests).text)
+        return COST_UNSHOWN["named"].format(places=listed(list(places)))
+    return COST_UNSHOWN["some"].format(count=forms.count(len(places)).text, tests=forms.count(tests).text)
 
 
 def switching_costs(
@@ -260,7 +330,8 @@ def switching_costs(
         return ""
     factor = PER_THOUSAND_FACTORS[measure.unit or ""]
     gaps: dict[str, list[float]] = {}
-    unclear: dict[str, list[str]] = {}
+    unshown: dict[str, list[str]] = {}
+    decided: set[str] = set()
     seen = set()
     for contrast in read_from(report_input, [*report_input.contrasts, *report_input.exploratory], base):
         if contrast.arm not in arms or contrast.measure != source or (contrast.arm, contrast.aspect) in seen:
@@ -269,12 +340,14 @@ def switching_costs(
         if contrast.arm not in look.arms:
             continue
         seen.add((contrast.arm, contrast.aspect))
+        if not contrast.lead:
+            decided.add(contrast.arm)
         change = printed_change(report_input, contrast)
         if change is not None:
             gaps.setdefault(contrast.arm, []).append(change * factor)
             if change and not _shown(report_input, contrast):
                 place = look.reader("aspect", contrast.aspect) if contrast.aspect is not None else ""
-                unclear.setdefault(contrast.arm, []).append(place)
+                unshown.setdefault(contrast.arm, []).append(place)
     if not gaps:
         return ""
     volume, noun = report_input.meta.volume_per_month, per_noun(measure)
@@ -293,7 +366,7 @@ def switching_costs(
             month = _gap(min(months[arm]), max(months[arm]), monthly, forms)
             if any(months[arm]) and not month.startswith(_UNDER):
                 month = COST_ABOUT.format(gap=month)
-        doubt = _unclear(unclear.get(arm, []), len(gaps[arm]), forms)
+        doubt = _unshown(unshown.get(arm, []), len(gaps[arm]), forms, lead=arm not in decided)
         if several:
             lines.append(f"{look.arm(arm).name}: {said}{doubt}{COST_MONTH_OF.format(gap=month) if month else ''}.")
         else:

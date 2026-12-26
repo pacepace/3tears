@@ -12,7 +12,7 @@ from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from threetears.evals.analysis.bundle.schema import AnalysisContextBundle
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_HEADER, how_to_read_luck, quick_luck
 from threetears.evals.analysis.report.model import ReportBlock
 from threetears.evals.analysis.report.verdict import guardrail_name
 from threetears.evals.analysis.style import StyleViolation, lint_prose
@@ -42,13 +42,29 @@ def _unnamed(header: str, names: Collection[str]) -> str:
     return header
 
 
+#: Among how many comparisons a page says its luck is read.
+_AMONG = re.compile(r"on any of the campaign's (\d+) deciding comparisons")
+
+
+def _explains_luck(line: str) -> bool:
+    """Whether a line is the one that explains luck, over as many comparisons as it says, with what a lead is or not."""
+    among = _AMONG.search(line)
+    over = int(among[1]) if among else None
+    return any(
+        line == how_to_read_luck(count, rereads=rereads, leads=leads)
+        for count in (over, over or 1)
+        for rereads in (False, True)
+        for leads in (False, True)
+    )
+
+
 def lint_page(markdown: str, *, question: str | None = None, names: Collection[str] = ()) -> list[StyleViolation]:
     """Every rule a rendered ``report.md`` breaks, outside the data it quotes.
 
     Headings and table headers are held to the header rule; prose lines to every rule. Table body cells, fenced
     blocks, folded trial details, the methods' disclosures fold and a line quoting something whole (the declared
     question under the title) are data and quoted text, not prose. The one line that explains luck states every edge of
-    its bands at once, in the owner's words, so it is held to none; and the head of the column that holds the figure is the owner's too.
+    its bands at once, in the owner's words, so it is held to none, though what follows it on a quick comparison's page is; and the head of the column that holds the figure is the owner's too.
 
     :param markdown: The page.
     :ptype markdown: str
@@ -66,7 +82,9 @@ def lint_page(markdown: str, *, question: str | None = None, names: Collection[s
     header_row = False
     titled = False
     for line in markdown.splitlines():
-        if line == HOW_TO_READ_LUCK:
+        ceiling = next((said for said in (quick_luck(), quick_luck(unranged=True)) if line.endswith(f" {said}")), "")
+        if _explains_luck(line.removesuffix(f" {ceiling}")):
+            found += lint_prose(ceiling) if ceiling else []
             continue
         if line.startswith("```"):
             fenced = not fenced
@@ -112,6 +130,10 @@ _ABSENCE_SOURCES = frozenset({"floor", "bar", "guardrails", "caveat", "basis"})
 #: The id prefix of a report-wide caveat line, which states an absence where that absence changes the reading.
 _CAVEAT_ID = "caveat-"
 
+#: The line that explains luck, whose middle band is "likely better or worse, but not shown": what a word means, never
+#: what the page lacks.
+_LUCK_LINE = "how-to-read-luck"
+
 #: Code a reader copies, not prose.
 _CODE_SPAN = re.compile(r"`[^`]*`")
 
@@ -138,7 +160,8 @@ def reading_names(bundles: Iterable[AnalysisContextBundle]) -> list[str]:
 def absence_violations(blocks: Iterable[ReportBlock], *, names: Iterable[str] = ()) -> list[Absence]:
     """Every line of a page's first screen that opens or turns on an absence (``No``, ``Nothing``, ``not``,
     ``never``, ``none``): the page says what it is, never what it is not. What warns and the report-wide caveats are
-    exempt, since there the absence is the warning or changes the reading, and so is the question quoted; a block
+    exempt, since there the absence is the warning or changes the reading, and so are the question quoted and the line that
+    says what each band of luck means; a block
     with no words (a table, a chart) holds none.
 
     :param blocks: The page's first screen, in order (its blocks in the first-screen sections).
@@ -156,7 +179,7 @@ def absence_violations(blocks: Iterable[ReportBlock], *, names: Iterable[str] = 
             continue
         if getattr(block, "source", None) in _ABSENCE_SOURCES:
             continue
-        if str(getattr(block, "anchor", None) or "").startswith(_CAVEAT_ID):
+        if str(getattr(block, "anchor", None) or "").startswith((_CAVEAT_ID, _LUCK_LINE)):
             continue
         masked = _CODE_SPAN.sub("", text)
         for name in masks:

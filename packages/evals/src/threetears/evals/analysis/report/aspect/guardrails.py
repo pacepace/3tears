@@ -7,7 +7,7 @@ from __future__ import annotations
 from collections.abc import Callable, Mapping, Sequence
 
 from threetears.evals.analysis.quantities import delta_unit
-from threetears.evals.analysis.report.aspect.common import _at, _interval_on_delta, _level_text, _note
+from threetears.evals.analysis.report.aspect.common import _at, _interval_on_delta, _note
 from threetears.evals.analysis.report.campaign.scorecard import bar_threshold
 from threetears.evals.analysis.report.figures import MeasureRuler, Rulers, report_rulers
 from threetears.evals.analysis.report.forms import PageForms
@@ -45,15 +45,10 @@ _GUARDRAILS_DISCLOSURE = (
 )
 
 
-def _interval_header(levels: set[float], forms: PageForms) -> str:
-    """The interval column's header, carrying the one level every row holds at; bare where the rows differ."""
-    return f"Interval ({_level_text(next(iter(levels)), forms)})" if len(levels) == 1 else "Interval"
-
-
 def _straddled(check: GuardrailCheck, ruler: MeasureRuler, forms: PageForms) -> str:
     """Why a guardrail whose interval straddles its line is undecided, on the page's ruler for its reading: the line
     in points for a rate, beside the interval and margin columns that state it so. The interval itself is its own
-    column's, with the level in that column's header, so the reason does not say it twice."""
+    column's, at the level the methods state, so the reason does not say it twice."""
     line = -check.margin if check.higher_is_better else check.margin
     declared = forms.in_unit(
         line * ruler.factor, delta_unit(ruler.unit), role="declared", measure=check.name, kind=check.reading
@@ -272,7 +267,7 @@ def _guardrail_blocks(
                 TableColumn(key="arm_mean", header="Arm mean", term="arm mean"),
                 TableColumn(key="cases", header="Cases", term="cases"),
                 TableColumn(key="delta", header="Change", term="change"),
-                TableColumn(key="interval", header=_interval_header({INTERVAL_LEVEL}, forms), term="interval"),
+                TableColumn(key="interval", header="Interval", term="interval"),
                 TableColumn(key="margin", header="Margin", term="margin"),
                 TableColumn(key="decision", header="Decision", term="decision"),
             ],

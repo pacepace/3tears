@@ -20,14 +20,18 @@ and its report leads with what the evidence taught. A watch re-runs a fixed suit
 measurement; its value is the regression it catches, so most of its runs change nothing.
 
 **What nobody asked about is a lead, not an answer.**
-A reading the question did not ask about is labelled exploratory wherever a reader meets it, so a report cannot
-lead with it as if it were confirmed; a campaign that asks no question says once that every finding is exploratory,
-rather than on every row, where the label would be skipped. A criterion (an aspect, its control, margin, bars or
-floors) set once the readings it judges were visible is disclosed, not demoted: its readings read as any others, and
-every page and listing over them names that criterion and when it was set, since the operator is trusted and the
-reader judges. Data age is no signal: a run whose measurement context is unchanged reads exactly like a fresh one,
-and arms measured minutes, hours or days apart are one experiment while nothing that decides their result changed.
-Each aspect keeps the time it was asked, so adopting it into a later campaign never re-dates it.
+A reading the question did not ask about is labelled exploratory wherever a reader meets it, so a report cannot lead
+with it as if it were confirmed. A campaign that asks no question is decided on each aspect's pass rate: one reading an
+aspect, since each further one makes the others harder to show. It says once that nothing was asked, rather than on
+every row, where the label would be skipped. A criterion (an aspect, its control, margin, bars or floors) set once the
+readings it judges were visible is disclosed: its readings read as any others, and every page and listing over them
+names that criterion and when it was set, since the operator is trusted and the reader judges. The one exception is
+which readings decide: the best of fourteen picked after the results and read alone is called by luck in a third of
+campaigns, so late ones are corrected for every reading they could have been picked from. Nothing corrects for an
+aspect, a control or a rule for what passes chosen that late, so the page then promises no rate. Data age is no signal:
+a run whose measurement context is unchanged reads exactly like a fresh one, and arms measured minutes, hours or days
+apart are one experiment while nothing that decides their result changed. Each aspect keeps the time it was asked, so
+adopting it into a later campaign never re-dates it.
 
 **Code reports, the analyst recommends, a person decides.**
 Code reads each aspect against the control: shown better, shown worse, no worse than the margin or unclear, on an
@@ -97,12 +101,13 @@ Five cases run three times are five pieces of evidence, not fifteen: repeats of 
 comparisons run on per-case means, every interval is computed over cases, and a reading of one case repeated
 has no interval.
 
-**A verdict comes from a corrected test, and "undecided" never means "no difference".**
-Each contrast against the control is `improved`, `regressed`, `equivalent`, `not_separated` or
-`untested`, read off a Holm-adjusted p within one family: the aspect's, where it is asked a question (whenever that was asked: a question set after
-the runs is disclosed, not demoted), or else one exploratory family over every reading on a merit axis (the rig's own readings, such as the judge's time and spend, are on none).
-`equivalent` takes an equivalence test (TOST) against the measure's declared margin, corrected in the same
-family; the run-history read follows the same rule. Twenty uncorrected tests find a chance "winner" more often
+**"Shown" is a promise about the whole campaign, and "undecided" never means "no difference".**
+Each contrast against the control is `improved`, `regressed`, `equivalent`, `not_separated` or `untested`. A gap is called
+where luck alone would give it 5% of the time or less, counting every comparison the campaign is decided on (Holm) and
+every time it may be read, so at most 1 campaign in 20 whose versions behave alike shows any
+([what that promises](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises)). A reading the campaign is not
+decided on is a lead, with its own figures and no verdict. `equivalent` takes an equivalence test (TOST) against the
+measure's declared margin. Twenty uncorrected tests find a chance "winner" more often
 than not. False-discovery control across campaigns stays out. One reading may be read sequentially: the report
 writer's pairwise preference, a bet fixed for its planned cases before the first, whose every prefix holds its level,
 so a declared rule may stop it early
@@ -225,14 +230,16 @@ figure against any other.
    join an interval the same way.
    - Money is the one exception: `$` is a prefix, so each end carries it (`$20.00 ($16.00 to $25.00)`).
      `$16.00 to 25.00` would read as a bare 25.00, and style guides write `$16–$25`.
-4. **A heading states the joint guarantee.** A chart's head reads `95% intervals (adjusted for 16 comparisons)`, a
-   column's header `95% interval (adjusted for 16 comparisons)`, and either plain `95%` where nothing is adjusted.
-   The package's own words print the per-interval level a correction implies (99.69%) only in Method and the
-   glossary. `{family.level}` is the key that cites it. A level printed as text rounds as a value does by its
-   interval: its distance from 100% to two significant figures (`99.69%`, `97.5%`, an uncorrected 98.33% as `98.3%`;
-   owner ruling, 2026-11-14), in a head, a cell and the prose alike. The level a figure holds stays exact, so only
-   the text gives up "never rounded": two levels that differ past those figures print alike. An interval at another
-   level, one no family adjustment explains, states its own.
+4. **A heading says what its intervals are, in words a reader can use.** A range of changes is headed `Likely range
+   (adjusted for 16 comparisons)` on every table, chart and print, and the Methods say, once, what level that comes to. A
+   chart that draws a margin is headed `Range the margin is read on`, since the margin has a test of its own and a line there
+   can reach zero beside a gap that is shown. What a version did by itself keeps its level, `95% intervals`. (Owner ruling,
+   2026-12-25.)
+   - Two heads were rejected. `99.69% interval` is exact, and nobody reading it knows what to do with the figure. "95%" is
+     true of a campaign's calls together and of no one range under it.
+   - A level rounds as a value does by its interval: its distance from 100% to two significant figures (`99.69%`, `97.5%`,
+     98.33% as `98.3%`; owner ruling, 2026-11-14), wherever it is stated. The level a figure holds stays exact, so only the
+     text gives up "never rounded": two levels that differ past those figures print alike.
 5. **Figures that are not measurements keep fixed forms.**
    - A count is whole and grouped: `765 of 897`.
    - A declared value prints as declared: a margin, a floor or a setting reads `-15 pts`, never `-15.0 pts`.
@@ -276,7 +283,7 @@ What the policy changed, on Kairo's written page and the scaled campaign's code 
 | Failed-reply notices (Kairo) | `0.0022 notices`, `-0.0022 notices`, `-0.0069 to +0.0025 notices` | four decimals, set by one stratum's figure |
 | The margin (Kairo) | `-15 pts` in the chart, "the 15-point margin" in the prose | `-15.0 pts` in the chart |
 | Adjusted p (Kairo) | `< 0.001`, `0.005`, `0.11`, `0.50`, `1.00` | `< 0.000001`, `0.00008342`, `0.4996`, `1` |
-| A corrected interval's heading (Kairo) | `95% interval (adjusted for 16 comparisons)` | `99.7% (95% across 16 comparisons)` |
+| A corrected range's heading (Kairo) | `Likely range (adjusted for 16 comparisons)`, its `99.69%` in the Methods | `99.7% (95% across 16 comparisons)` |
 | A p95 time's change (scaled) | `+0.03 s`, `-0.13 to +0.19 s` | `+0.028 s`, `[-0.131, 0.187] s` |
 | Fields stripped, a change (scaled) | `+0.09`, `-0.09 to +0.28` | `+0.095`, `[-0.092, 0.282]` |
 | Hedges' g, pairing r (scaled) | `0.08`, `0.12` | `0.08475`, `0.1228` |
@@ -471,12 +478,11 @@ forbidden in capitals and done anyway), so each rule below is computed into the 
   [Did a lever take effect](reading-reports.md#did-a-lever-take-effect-mechanism-checks-and-observed-mechanisms).
 
   *Evidence:* agent with tools, reasoning-effort sweep, setting confirmed sent, 0 reasoning tokens in every arm, 2026-09, single campaign.
-- **Significance has three states:** separated, `not_separated`, and `untested`: no test could decide
+- **Significance has three states:** shown, `not_separated`, and `untested`: no test could decide
   (fewer than two cases a side, or an arm that took no turn). The frontier's dominance and cheapest-pick read
   the same three, and so does the history's step-to-step change flag. A gap with zero spread (every case moved
   by one amount) is read by the bounded test on the measure's declared range; with no range it is
-  `not_separated` and says to declare one, since the exact sign-flip test tests symmetry, not the mean. Zero
-  spread is decided on each value's written decimal, so a float residue never passes for a spread.
+  `not_separated` and says to declare one. Zero spread is decided on each value's written decimal, so a float residue never passes for a spread.
   Collapsing the last two retires a lever nobody tested. A fourth, `equivalent`, is a claim of its own: an equivalence test against a declared margin.
 - **Subtract a part from a whole only under declared containment** (`MetricDescriptor.contained_by`) and
   when the declared parts exhaust it. One remainder of about 95 seconds described no wall-clock at all,
@@ -522,9 +528,7 @@ What a campaign can decide is read off its arms, never declared: one arm is a **
 no recommendation), several with no control a **choice** (every pair read both ways), a control and candidates a
 **change** (each candidate shown better, shown worse, no worse than the margin or unclear against the control). A
 margin or a relative floor
-needs a control, so a campaign naming none is refused one and held to absolute bars. Each candidate's aspects are one
-Holm family, gains and drops apart, read on the same bounded interval a floor reads, so a one-aspect campaign's floor
-and reading cannot disagree; there is no correction across candidates, and the page says so. One report is written
+needs a control, so a campaign naming none is refused one and held to absolute bars. One report is written
 over the whole campaign, its call weighed against every warning its arms raise, and a person's
 call (`campaign_record`) is recorded against code's readings, refused while it leaves a broken floor or missed bar of
 its arm unnamed.
@@ -532,8 +536,28 @@ its arm unnamed.
 **Rejected.** A separate decision object beside the campaign (a second thing to keep in step with the first); a
 floor that blocks adoption (it would decide on evidence that at a few cases is mostly unclear, and hide the
 tradeoff the reader is there to weigh); one report per aspect (the writer could not weigh one aspect against
-another); one Holm family over every candidate (a candidate's evidence would weaken as unrelated arms joined);
-a call that may skip a warning (the override would leave no record of what it overrode).
+another); a call that may skip a warning (the override would leave no record of what it overrode).
+
+### What a page may call better or worse
+
+**Problem.** Better and worse were read by the test a floor needs, which holds for any pattern of values. At 20 cases it is
+blind to any gap under about 40 points, so pages said nothing of drops a team could see.
+
+**Choice** (owner, 2026-12-24). Two claims, each by the test it needs. **Shown better or worse** says the gap is more than
+luck on the cases tested. **Safe to switch** bounds how far the mean could have moved, and keeps the stricter test, as floors
+and guardrails do. The first takes up two choices this page once rejected:
+
+- **The paired sign-flip** was rejected because it tests whether two versions behave alike, not whether the mean moved: one
+  rare case that loses everything can hide among many small wins. That is still so, and no claim about the mean reads it.
+  But "the versions differ by more than luck" is now the claim, and it finds a fall from 60% to 36% at 20 cases of 6 runs
+  in 95% of campaigns that decide on one comparison.
+- **One family over every candidate** was rejected because each candidate's evidence weakens as others join. It does, from
+  95% to 80% at five comparisons. But a reader acts on the whole page, and candidates corrected apart leave it with no
+  error rate of its own.
+
+**Rejected.** Counting only the comparisons finished so far: identical versions read after every arrival were then called
+apart in up to 13% of simulated campaigns, against 5% with every declared one counted from the first read. Letting every
+reading a question touches decide: at 20 cases such a campaign would seldom show anything.
 
 ### A failure is charged to whoever caused it
 
@@ -567,9 +591,8 @@ Six steps, each fixing the last:
    completing with a page that says "rerun" hid it. A run lost only to judge-call errors completes, since a
    re-judge recovers it; a sweep goes on past an arm that measured nothing. A model's own
    failures stay its outcome, as in step 4: a declined call is the provider declining it, not the model failing
-   it. The lost trials are given their best and worst outcomes where a floor or a campaign
-   reading is decided, and nowhere else (a bar, the frontier's pass^k and an aspect page's contrasts read the trials
-   left; a cell a budget stop never started is in no lost count), and an arm
+   it. A floor gives the lost trials their best and worst outcomes, and a gap they could close is not called (a bar and
+   the frontier's pass^k read the trials left; a cell a budget stop never started is in no lost count), and an arm
    that loses more than a tenth of its trials to one cause is flagged (`differential_exclusions`). Rejected: a
    second `rationed` flag beside `account_refused`, two flags for one question that could both be set.
 
@@ -650,17 +673,17 @@ accepted but absent ([open problems](open-problems.md)).
 |---|---|---|---|
 | [Miller, "Adding Error Bars to Evals"](https://arxiv.org/abs/2411.00640) (2024) | Report the standard error, clustered when questions come in related groups (about 3× the naive value on one benchmark). Resample each question K times; compare models on paired differences; size an eval by power analysis. | Adapted | Repeats are averaged within a case; arms are tested paired on shared cases (Welch when they share fewer than two). Standard errors are Miller's cluster-robust form over cases on `n_cases − 1` df, and a rate's Wilson interval uses the effective sample size. A launch estimate sizes the eval by power: the smallest difference its paired test finds at 80%, from earlier runs' variance. |
 | [Anthropic, "A statistical approach to model evaluations"](https://www.anthropic.com/research/statistical-approach-to-model-evals) (2024-11) | The Miller paper's five recommendations for practitioners: a standard error with every score, clustered standard errors, resampling within questions, paired differences, power analysis. | Adapted | As in the Miller row, with t rather than the normal at small n. |
-| [Bowyer, Aitchison & Ivanova](https://arxiv.org/abs/2503.01747) (ICML 2025); [Brown, Cai & DasGupta](https://doi.org/10.1214/ss/1009213286) (2001) | Central-limit intervals undercover below a few hundred datapoints; use exact or Bayesian methods, and Wilson or Jeffreys intervals for proportions. | Adapted | Every 0/1 measure takes a Wilson interval, so 3 of 3 keeps a width. Means use t, clipped to the measure's scale. A gap with zero spread is read by the bounded test on the measure's declared range on every surface, and with no range is `not_separated`: the exact sign-flip test it once read tests symmetry, not the mean. |
-| [Holm](https://www.jstor.org/stable/4615733) (1979); [Benjamini & Hochberg](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x) (1995) | Control error across a family of tests: the family-wise rate (Holm) or the false discovery rate (BH). | Adapted | Holm runs within each aspect's family where the campaign asks that aspect a question, whenever it was asked, or within one exploratory family otherwise, and a separation needs the adjusted p below α and its interval clear of zero. Across a campaign's aspects, Holm runs again per candidate, gains and drops apart, and over every pair × aspect for a choice; there is no correction across candidates. Only measures on a merit axis join a family (judge latency and judge-inclusive cost stay out), and each contrast's interval is Bonferroni-widened to 1 − α/m. There is no FDR across campaigns. The one sequential reading is the report writer's pairwise preference, its bet fixed for N cases before the first so every prefix keeps α; the fixed-n readings beside it are read once, on every case the arms ran. The run-history lens tests each adjacent pair of runs uncorrected. |
-| [Lakens, equivalence testing (TOST)](https://doi.org/10.1177/1948550617697177) (2017) | Claim "no difference" only when the interval sits inside a declared equivalence margin. | Adapted | A comparison that misses significance reads `not_separated`, which claims no null. A campaign comparison reads `equivalent` only when a paired TOST against the measure's declared margin (`materiality_threshold`) passes after Holm correction; judged dimensions and unpaired tests run no equivalence test. The run-history read applies the same rule per step. The same threshold is the margin a bar's verdict allows. A history step reads `equivalent` only on a host measure that declares both a margin and a range; the engine's own measures it series declare no margin, so their steps never do. |
+| [Bowyer, Aitchison & Ivanova](https://arxiv.org/abs/2503.01747) (ICML 2025); [Brown, Cai & DasGupta](https://doi.org/10.1214/ss/1009213286) (2001) | Central-limit intervals undercover below a few hundred datapoints; use exact or Bayesian methods, and Wilson or Jeffreys intervals for proportions. | Adapted | Every 0/1 measure takes a Wilson interval, so 3 of 3 keeps a width. Means use t, clipped to the measure's scale. A gap with zero spread is read by the bounded test on the measure's declared range on every surface, and with no range is `not_separated`. |
+| [Holm](https://www.jstor.org/stable/4615733) (1979); [Benjamini & Hochberg](https://doi.org/10.1111/j.2517-6161.1995.tb02031.x) (1995) | Control error across a family of tests: the family-wise rate (Holm) or the false discovery rate (BH). | Adapted | Holm runs once, over every comparison the campaign is decided on: each candidate on each aspect, or every pair on every aspect for a choice, and a gap is shown at 0.05 or less. Only measures on a merit axis are compared so (judge latency and judge-inclusive cost stay out), and each contrast's interval leaves out zero exactly where it is called. There is no FDR across campaigns. The one sequential reading is the report writer's pairwise preference, its bet fixed for N cases before the first so every prefix keeps α; the fixed-n readings beside it are read once, on every case the arms ran. The run-history lens tests each adjacent pair of runs uncorrected. |
+| [Lakens, equivalence testing (TOST)](https://doi.org/10.1177/1948550617697177) (2017) | Claim "no difference" only when the interval sits inside a declared equivalence margin. | Adapted | A comparison that misses significance reads `not_separated`, which claims no null. A campaign comparison reads `equivalent` only when a paired TOST against the measure's declared margin (`materiality_threshold`) passes, corrected over its aspect's rows; judged dimensions and unpaired tests run no equivalence test. The run-history read applies the same rule per step. The same threshold is the margin a bar's verdict allows. A history step reads `equivalent` only on a host measure that declares both a margin and a range; the engine's own measures it series declare no margin, so their steps never do. |
 | [Waudby-Smith & Ramdas, estimating means of bounded random variables by betting](https://doi.org/10.1093/jrsssb/qkad009) (JRSS-B 2024) | A test of a mean that holds its error rate for any distribution on a known range, at any sample size. | Adopted | Each one-sided test of the TOST on a measure with a declared range (the predictable plug-in bet, its stake capped at 0.9 of the most it could stake without ruin). A t-test on coarse scores claimed `equivalent` at up to fifteen times its rate where a regression broke a few cases outright. |
 | [Gelman & Stern](https://doi.org/10.1198/000313006X152649) (2006) | Test a difference directly. "A moved and B did not" is not evidence that A and B differ. | Adopted | Each contrast is tested against the control itself, and a scope divergence tests the whole's movement minus the part's; neither is inferred from two separate verdicts. |
 | [τ-bench, Yao et al.](https://arxiv.org/abs/2406.12045) (2024); [Chen et al.](https://arxiv.org/abs/2107.03374) (2021) | pass^k is the chance that all k trials succeed, estimated without bias as E[C(c,k)/C(n,k)] from n ≥ k trials. pass@k is "at least one of k". | Adopted | Per case C(c,k)/C(n,k), averaged over the cases with n ≥ k (`compute_pass_hat_k`), reported as the pass^1..pass^K curve with each point's case count. The frontier pools a case's trials across runs of one variant under one measurement context, so a repeat run adds trials rather than a second copy of each case. The field is `pass_hat_k`, never a pass@k name. |
 | [Inspect](https://inspect.aisi.org.uk/reference/inspect_ai.scorer.html) (UK AISI) | Epoch reducers, including `pass_at` and `pass_k`; `stderr(cluster=<metadata key>)`; bootstrap stderr; LLM roles named and resolved late. | Adapted | Inspect serves as the vocabulary reference. The judge and simulator models are resolved at launch and recorded in the [measurement context](concepts.md#measurement-context). Stderr is clustered by case on every reading; bootstrap stderr is not built. |
-| [Kohavi, Henne & Sommerfield](https://ai.stanford.edu/~ronnyk/2007GuideControlledExperiments.pdf) (2007); [NIST/SEMATECH e-Handbook](https://www.itl.nist.gov/div898/handbook/pri/section3/pri332.htm) | Factors and levels; control against treatments; one overall evaluation criterion; blocking on nuisance factors; A/A tests to measure the system's own noise. | Adapted | A [lever](concepts.md#lever) is a factor, and the [rig](concepts.md#apparatus-rig) is the held-constant nuisance factors. Arms launched together share drift, which is blocking. The composite stays secondary to per-dimension results. A/A runs are not a built practice. |
+| [Kohavi, Henne & Sommerfield](https://ai.stanford.edu/~ronnyk/2007GuideControlledExperiments.pdf) (2007); [NIST/SEMATECH e-Handbook](https://www.itl.nist.gov/div898/handbook/pri/section3/pri332.htm) | Factors and levels; control against treatments; one overall evaluation criterion; blocking on nuisance factors; A/A tests to measure the system's own noise. | Adapted | A [lever](concepts.md#lever) is a factor, and the [rig](concepts.md#apparatus-rig) is the held-constant nuisance factors. Arms launched together share drift, which is blocking. The composite stays secondary to per-dimension results. A host can read an arm set up twice against itself ([A/A check](concepts.md#aa-check)). |
 | [Kohavi, Tang & Xu, *Trustworthy Online Controlled Experiments*](https://doi.org/10.1017/9781108653985) (2020); [Ng, *Machine Learning Yearning*](https://home-wordpress.deeplearning.ai/wp-content/uploads/2022/03/andrew-ng-machine-learning-yearning.pdf) (2018), "optimizing and satisficing metrics" | Keep guardrail metrics, which must not degrade, apart from the criterion you optimize (Kohavi); a "satisficing" metric need only clear a threshold while one "optimizing" metric is maximized (Ng). | Adapted | A boundary judged dimension or a measure declared `guardrail` joins no composite and no comparison family. Each is decided per arm against the control as non-inferiority against its margin: `held`, `breached` or `undecided`. A breach warns, and the writer may not recommend the arm; an undecided guardrail is stated rather than blocking anything, since at a few cases almost every guardrail is undecided. |
 | [Kapoor et al., "AI Agents That Matter"](https://arxiv.org/abs/2407.01502) (2024) | Optimise accuracy and cost jointly, and hold out data against overfitting. | Adapted | The frontier ranks on what shipping costs, and the cost of measuring is kept apart ([cost and budgets](cost-and-budgets.md)). A contestant is flagged dominated only when another is shown better on every axis by paired tests, Holm-adjusted across the subject's pairs; otherwise it reads `not_separated`, or `untested` where no test could decide. There is no held-out split. |
-| [Center for Open Science, preregistration](https://www.cos.io/initiatives/prereg) | State the plan before the study; keep confirmatory work apart from exploratory work. | Adapted | A [campaign](concepts.md#campaign) declares its question and each aspect's design, and the bundle compares the design with the one actually realised. Each aspect keeps the time it was asked, and each criterion set after the aspect's first stored result is disclosed with its time wherever its readings are shown, never demoted; when the runs ran never counts (owner, 2026-10-21 and 2026-10-23: operators are trusted to act in good faith). A reading the question did not ask about is labelled exploratory in the bundle, the report and the writer's view, and a finding resting only on such readings carries the label; a campaign asking no question says once that every finding is exploratory. The declaration freezes once an aspect holds a run; asking again is a new campaign that adopts the aspects, each keeping its own times, and what it adds is named where it was set after its aspect's readings were visible. |
+| [Center for Open Science, preregistration](https://www.cos.io/initiatives/prereg) | State the plan before the study; keep confirmatory work apart from exploratory work. | Adapted | A [campaign](concepts.md#campaign) declares its question and each aspect's design, and the bundle compares the design with the one actually realised. Each aspect keeps the time it was asked, and each criterion set after the aspect's first stored result is disclosed with its time wherever its readings are shown; when the runs ran never counts (owner, 2026-10-21 and 2026-10-23: operators are trusted to act in good faith). A reading the question did not ask about is labelled exploratory in the bundle, the report and the writer's view, and a finding resting only on such readings carries the label; a campaign asking no question is decided on each aspect's pass rate, and says once that nothing was asked. The declaration freezes once an aspect holds a run; asking again is a new campaign that adopts the aspects, each keeping its own times, and what it adds is named where it was set after its aspect's readings were visible. |
 | [Messing, "Hidden Measurement Error in LLM Pipelines"](https://arxiv.org/abs/2604.11581) (2026); [Kotawala, "Resolution Diagnostics for Paired LLM Evaluation"](https://arxiv.org/abs/2605.30315) (2026) | Naive standard errors omit judge and prompt variance. Invert the paired test to find the smallest detectable effect; many published gaps do not resolve. | Adapted | One judge per dimension; its noise sets the evidence tier, not the interval. A launch estimate states the smallest difference its paired test detects at 80% power, from earlier runs' repeat and case variance ([cost and budgets](cost-and-budgets.md)); judge and prompt variance are not separated in it. |
 
 ### Judging and graders
@@ -719,7 +742,7 @@ Most of what follows is established practice; what the engine adds is narrower
 | [van der Bles et al.](https://doi.org/10.1098/rsos.181870) (2019) | Keep direct uncertainty (the range) apart from indirect uncertainty (the quality of the evidence). | Adopted | Intervals and [evidence tiers](concepts.md#evidence-tier) render as separate axes. |
 | [Padilla et al.](https://doi.org/10.3389/fpsyg.2020.579267) (2021) | Show verbal confidence alongside quantified uncertainty, never instead of it. | Adapted | Tier words sit beside n and intervals. A report's confidence is one of three closed forms, conditional on its open caveats, so no field can carry a probability a model made up; nothing calibrates one. |
 | [Frans et al.](https://pmc.ncbi.nlm.nih.gov/articles/PMC10623599/) (2023) | Quantile dot plots were read more accurately than error bars, with no clear effect on decision quality. | Not adopted | An interval is drawn as a small glyph in the table row that states its figure, so rows compare at a glance, with every value also written as text. Quantile dot plots are not built. |
-| [NeurIPS paper checklist](https://neurips.cc/Conferences/2022/PaperInformation/PaperChecklist), statistical significance item | Put error bars on main claims, say what variability they capture, and draw no impossible bounds. | Adopted | Intervals are computed over cases, never repeats; each heading states what a family's intervals hold at together (`95% intervals, adjusted for 5 comparisons`), and intervals are clipped to the measure's scale. |
+| [NeurIPS paper checklist](https://neurips.cc/Conferences/2022/PaperInformation/PaperChecklist), statistical significance item | Put error bars on main claims, say what variability they capture, and draw no impossible bounds. | Adopted | Intervals are computed over cases, never repeats; each heading says what they are and what they were adjusted for, the Methods their level, and intervals are clipped to the measure's scale. |
 | [GRADE](https://book.gradepro.org/guideline/overview-of-the-grade-approach) | Rate certainty high, moderate, low or very low, downgrading for bias, imprecision and inconsistency. | Adapted | Evidence tiers are GRADE-like, but they grade the judge (`calibrated`, `separation`, `incidental`, `undetermined`), and code assigns them. |
 | [Uncertainty Toolkit for Analysts in Government](https://analystsuncertaintytoolkit.github.io/UncertaintyWeb/) (UK) | Give ranges over point estimates, anchor verbal probability to numbers, give each caveat its reason, and quantify nothing rather than imply false precision. | Adopted | Every reading carries its interval or says why it has none, tier words sit beside numbers, and a caveat attaches to the finding it qualifies. |
 | [Vega-Lite](https://vega.github.io/vega-lite/) | A declarative grammar in which a chart is data. | Rejected | A report draws two marks, the outcome bar and the interval glyph a table row draws beside its figure, as inline SVG of its own with every value written as text. A scriptless page cannot run vega-embed, and a pinned rasteriser wheel for two marks cost more than the marks; a host that wants its own pictures reads `campaign.json` and each aspect's bundle beside the page. |

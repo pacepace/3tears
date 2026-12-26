@@ -1,5 +1,6 @@
-"""An engine family reads a reading on 0 to 1 by the bounded test its interval is drawn by, and holds an eval of one
-check once.
+"""An engine family reads a grade on 0 to 1, and two arms with no case in common, by the bounded test its interval is
+drawn by, a yes/no reading over the same cases by the paired sign-flip (owner ruling, 2026-12-24), and holds an eval of
+one check once.
 
 **The bounded test holds α on pass/fail pairs.** The engine reads a comparison once at the count it has (no committed
 order lets it be read again as cases are added): on 0 to 1, by the fixed-n plug-in bet
@@ -12,10 +13,10 @@ statistics certification counts it by seeded simulation, not exactly (the plug-i
 so its capital is path-dependent). The paired t test the engine read by before separated fair coin pairs 5.28% of the
 time at 40 cases.
 
-**Through the product**: forty cases where one arm alone passed ten and the other two, which the t test would separate
-and the bounded test does not; and seven of forty to one arm alone, which the bounded test separates beside an interval
-that excludes zero. The mixture bet the engine read by before left that one not separated beside the same interval. No
-engine contrast reads not separated beside an interval that excludes zero, paired or unpaired.
+**Through the product**, one look planned: forty cases where one arm alone passed ten and the other two, which the t test
+would separate and the bounded test does not; and nine of forty to one arm alone, which both tests separate, each beside an
+interval that excludes zero. No engine contrast reads not separated beside an interval that excludes zero, paired or
+unpaired.
 
 **One hypothesis, read once.** An eval whose every trial is graded on one check passes a trial exactly where the check
 holds, so its pass rate is the check case for case; the family holds the check alone. With a second check the pass
@@ -24,9 +25,9 @@ rate is no one check's, and the family holds it beside both.
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
 - ``_fixed_count_test``: returning the t-test's reading for a reading on 0 to 1, so the grade separates.
-- ``_fixed_count_test``: reading the paired p by the mixture bet, so seven of forty read not separated beside an
-  interval that excludes zero.
-- ``_corrected_family``: not tuning the bet to α/m, so the p is not the interval's bet.
+- ``_fixed_count_test``: reading the paired p by the mixture bet, so the grade's p is not its interval's bet.
+- ``_read_alone``: not tuning the bet to the row's even part of the level, so the p is not the interval's bet.
+- ``_read_alone``: reading the check by the bounded test too, so a check is read as a grade is.
 - ``_unpaired_bounded_p``: reading at the midpoint cut, so an unpaired interval excludes zero beside no separation.
 - ``multiple_comparisons``: not calling ``_repeats_a_reading`` on the engine, so the pass rate joins the check.
 - ``_one_check``: returning the first check of several, so a two-check eval loses its pass rate.
@@ -35,6 +36,7 @@ Mutations that turn this file red (each run against a saved copy and restored fr
 from __future__ import annotations
 
 import itertools
+import math
 import random
 from collections import Counter
 from dataclasses import replace
@@ -43,6 +45,7 @@ from fractions import Fraction
 import pytest
 
 from threetears.evals.analysis import AnalysisContextBundle, ComparisonFamily, assemble_context_bundle
+from threetears.evals.analysis.bundle.schema import FamilyComparison
 from threetears.evals.analysis.stats import (
     SIGNIFICANCE_ALPHA,
     bet_order,
@@ -99,12 +102,13 @@ def _pairs(plus: int, minus: int, cases: int = 40) -> tuple[list[float], list[fl
     return [0.0] * plus + [1.0] * minus + both + neither, [1.0] * plus + [0.0] * minus + both + neither
 
 
-#: Forty cases, ten the contrast alone passed and two the control alone: the t test separates them, the bounded one not.
+#: Forty cases, ten the contrast alone passed and two the control alone: the t test separates them; the bounded one and the
+#: sign-flip, corrected over two rows, do not.
 _CONTROL, _CONTRAST = _pairs(10, 2)
 
-#: Forty cases, seven the contrast alone passed and none the control: the bounded test tuned to α/2 separates them, and
-#: the interval it draws at 97.5% excludes zero; the mixture bet the engine read by before did not (p 0.048).
-_SWEEP = _pairs(7, 0)
+#: Forty cases, nine the contrast alone passed and none the control: the bounded test tuned to α/2 separates them, and the
+#: interval it draws at 97.5% excludes zero; so does the sign-flip, which counts 2 ways in 2^9.
+_SWEEP = _pairs(9, 0)
 
 
 def _bundle(
@@ -143,7 +147,7 @@ def _bundle(
     campaign = make_aspect_campaign(
         label="answers",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=["reliability"]),
+        design=minimal_aspect_design(merit_axes=["reliability"], planned_looks=1),
         question="does the contrast answer in full more often?",
         asked_at=asked,
         control=CampaignArm(
@@ -164,6 +168,11 @@ def _bundle(
 def _family(bundle: AnalysisContextBundle) -> ComparisonFamily:
     (family,) = bundle.multiple_comparisons.families
     return family
+
+
+def _named(family: ComparisonFamily, name: str) -> FamilyComparison:
+    (compared,) = [comparison for comparison in family.comparisons if comparison.name == name]
+    return compared
 
 
 # --- the bounded test's own rate ---------------------------------------------------------------------------------------
@@ -203,7 +212,9 @@ def test_the_bounded_test_holds_alpha_exactly_on_every_pass_fail_sequence_up_to_
 # --- the product -----------------------------------------------------------------------------------------------------
 
 
-def test_the_engine_reads_a_check_and_a_grade_on_0_to_1_by_the_bounded_test_not_the_t_test() -> None:
+def test_the_engine_reads_a_check_by_the_sign_flip_and_a_grade_on_0_to_1_by_the_bounded_test_not_the_t_test() -> None:
+    """Owner ruling, 2026-12-24: a yes/no reading over the same cases is read by the exact sign-flip, which counts what
+    luck does; a grade that is no check keeps the bounded test."""
     t_p = composite_significance(_CONTROL, _CONTRAST, paired=True).p_value
     assert t_p is not None and 2 * t_p < SIGNIFICANCE_ALPHA, "the t test would separate both, Holm over the two"
 
@@ -212,25 +223,27 @@ def test_the_engine_reads_a_check_and_a_grade_on_0_to_1_by_the_bounded_test_not_
     level = SIGNIFICANCE_ALPHA / 2
     bounded = bounded_separation_p(_CONTROL, _CONTRAST, paired=True, value_range=(0.0, 1.0), alpha=level)
     assert bounded is not None and bounded > level
-    for name in ("answered_in_full", "graded"):
-        (compared,) = [comparison for comparison in family.comparisons if comparison.name == name]
-        assert (compared.basis, compared.test) == ("bounded", "paired"), name
-        assert compared.p_raw == pytest.approx(bounded, rel=1e-12), "the bet its interval is drawn by, tuned to α/2"
-        assert compared.interval == compared.bounded_interval and compared.interval_basis == "bounded", name
-        assert compared.verdict == "not_separated", name
+    checked, graded = (_named(family, name) for name in ("answered_in_full", "graded"))
+    assert (graded.basis, graded.test) == ("bounded", "paired")
+    assert graded.p_raw == pytest.approx(bounded, rel=1e-12), "the bet its interval is drawn by, tuned to α/2"
+    assert graded.interval == graded.bounded_interval and graded.interval_basis == "bounded"
+    assert (checked.basis, checked.test, checked.interval_basis) == ("sign_flip", "paired", "sign_flip")
+    assert checked.p_raw == pytest.approx(2 * sum(math.comb(12, ways) for ways in range(3)) / 2**12), "12 cases moved"
+    assert checked.verdict == graded.verdict == "not_separated"
 
 
-def test_a_contrast_whose_interval_excludes_zero_is_separated_by_the_same_bet() -> None:
-    """Seven of forty to the contrast alone: the bet tuned to α/2 gives p ≈ 0.022 and its 97.5% interval excludes zero,
-    so both readings separate. Read by the mixture's p beside that interval, as before, they read not separated
-    beside an interval that excludes zero."""
+def test_a_contrast_whose_interval_excludes_zero_is_separated_by_the_same_test() -> None:
+    """Nine of forty to the contrast alone: the bet tuned to α/2 and the sign-flip each separate it beside an interval of
+    their own that excludes zero."""
     family = _family(_bundle(_SWEEP))
-    for name in ("answered_in_full", "graded"):
-        (compared,) = [comparison for comparison in family.comparisons if comparison.name == name]
+    own = {
+        "answered_in_full": 2 / 2**9,
+        "graded": bounded_separation_p(*_SWEEP, paired=True, value_range=(0.0, 1.0), alpha=SIGNIFICANCE_ALPHA / 2),
+    }
+    for name, luck in own.items():
+        compared = _named(family, name)
         assert compared.interval is not None and compared.interval[0] > 0.0, name
-        assert compared.p_raw == pytest.approx(
-            bounded_separation_p(*_SWEEP, paired=True, value_range=(0.0, 1.0), alpha=SIGNIFICANCE_ALPHA / 2)
-        )
+        assert compared.p_raw == pytest.approx(luck), name
         assert compared.verdict == "improved", name
 
 
@@ -337,5 +350,5 @@ def test_an_engine_family_of_a_one_check_eval_holds_the_check_once() -> None:
 def test_an_engine_family_of_two_checks_holds_the_pass_rate_beside_them() -> None:
     family = _family(_bundle(second_check=True))
     (passed,) = [comparison for comparison in family.comparisons if comparison.reading == "trial"]
-    assert passed.name == "passed" and passed.basis == "bounded"
+    assert passed.name == "passed" and passed.basis == "sign_flip"
     assert {comparison.name for comparison in family.comparisons} >= {"answered_in_full", "graded", "passed"}

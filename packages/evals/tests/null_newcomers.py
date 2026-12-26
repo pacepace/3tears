@@ -1,23 +1,20 @@
 """Newcomers under the null on the quick path, each simulated two ways over the same seeded answers: through the product
 (``Eval.run`` into a store, its reading as the print states it) and restated over the bet alone (the package's own
-statistics functions, :func:`~threetears.evals.analysis.stats.bounded_separation_p`,
-:func:`~threetears.evals.analysis.stats.bet_evidence` and
-:func:`~threetears.evals.analysis.stats.bounded_difference_interval`, over the committed order
+:func:`~threetears.evals.analysis.stats.direction_bet`, which reads every yes/no reading here, over the committed order
 :func:`~threetears.evals.analysis.bundle.trials.committed_order`, with no ``Eval.run``).
 
-The restatement is what the statistics certification counts its newcomers on (``stats_certificate.py``): it is fast enough
-to read tens of thousands of them. It is held to the product read for read (:func:`same_reads`): the certification runs
-a few hundred newcomers through both and every reading's p and decision must agree, so a count on the restatement is the
+The restatement is the bet the statistics certification counts on (``stats_certificate.py``), fast enough to read tens of
+thousands of comparisons. It is held to the product read for read (:func:`same_reads`): the certification runs a few
+hundred newcomers through both and every reading's p and decision must agree, so a count on the restatement is the
 product's count.
 
 Each newcomer is one of:
 
-- **small n** (a question asked, so its first grader is the primary, decided on the bet staked
-  :data:`~threetears.evals.analysis.stats.DECLARED_DIRECTION_SHARE` toward the better side): read once at
+- **small n** (a question asked, so its first grader is the primary, which the bet decides leaning no way): read once at
   :data:`ONCE_AT` cases; continued from eight cases up to five reads (:func:`small_continued`); or read once at sixteen
   cases at a true difference of :data:`EFFECT`, where its interval should cover it (:func:`small_covers`). Its null is
   one of :data:`Null`;
-- **no question** (the even hedge): two arms answering right half the time, from 20 cases up to five runs, each run
+- **no question** (the same bet): two arms answering right half the time, from 20 cases up to five runs, each run
   continuing the one comparison or re-running every case in a store of its own (:func:`rereadable`);
 - **watched** (product only): a newcomer who stops each run partway, so which cells a stop finds in flight depends on
   time (:func:`watched`); under one interrupt the stopped cells drain, and every reading is the bet over the longest
@@ -40,17 +37,10 @@ from threetears.evals.analysis import ComparisonFamily, assemble_context_bundle
 from threetears.evals.analysis.bundle.trials import committed_order
 from threetears.evals.analysis.campaigns import get_campaign, list_campaigns
 from threetears.evals.analysis.stats import (
-    DECLARED_DIRECTION_SHARE,
     EVIDENCE_STEPS,
     SIGNIFICANCE_ALPHA,
-    bet_decided_at,
-    bet_evidence,
-    bounded_difference_interval,
-    bounded_separation_p,
-    holm_adjust,
-    interval_permits_separation,
-    paired_equivalence,
-    separation_test,
+    DirectionBet,
+    direction_bet,
 )
 from threetears.evals.kernel.result_condition import runs_again
 from threetears.evals.quick import as_host
@@ -62,15 +52,15 @@ from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.off_loop import off_loop
 
-#: The pass rate's range, which the per-case shares and their differences are read on.
-RATE = (0.0, 1.0)
+#: The evidence one candidate is decided at.
+BAR = 1 / SIGNIFICANCE_ALPHA
 
 #: The question every small-n comparison asks, so its first grader is the primary.
 QUESTION = "Does v2 pass more often than v1?"
 
 #: Which null a small-n newcomer runs under: pass/fail once a case at a share drawn from 0.1 to 0.5 on both arms; the
 #: on-ramp's shape (apps as cases, three trials, an arm-by-app spread); or a skewed null whose mean difference is zero
-#: but whose differences are not symmetric.
+#: but whose differences are not symmetric, which is no null of the direction bet's: its versions differ case by case.
 Null = Literal["binary", "onramp", "skewed"]
 
 #: The cases a small-n single read reads.
@@ -92,13 +82,12 @@ class Read:
     """One reading of a newcomer's comparison.
 
     :param cases: The cases launched when it was read.
-    :param p: The p the decision reads: the primary's, staked toward the asked side, with a question asked; the even
-        hedge's without. ``None`` where the product reads none.
+    :param p: The p the decision reads: one over the larger side's evidence where it was decided, and now where it was
+        not; 1 where the cases disagree. ``None`` where the product reads none.
     :param decided: Whether it decided either way.
     :param better: The evidence the bet holds now that the contrast is better (small n only).
     :param worse: The evidence it holds that it is worse (small n only).
-    :param interval: The primary's interval, where one was read (the restatement reads it only where a coverage needs
-        it).
+    :param interval: The primary's interval (small n only); None where the cases disagree.
     :param decided_at: The cases at which the primary's bet first reached its level, where it decided (small n only).
     """
 
@@ -155,11 +144,6 @@ def _ordered(seed: str, launches: Sequence[range]) -> list[int]:
         int(case.rsplit("-", 1)[1])
         for case in committed_order(seed, [[f"{seed}-{index}" for index in added] for added in launches])
     ]
-
-
-def _primary_permits(interval: tuple[float, float] | None) -> bool:
-    """Whether a separation may stand beside the primary's interval: one was read and it excludes zero."""
-    return interval is not None and interval_permits_separation(interval)
 
 
 # --- small n ---------------------------------------------------------------------------------------------------------
@@ -262,59 +246,25 @@ def _small_read(result: Result, cases: int) -> Read:
     )
 
 
-#: The share of a question's bet staked on the contrast rising: toward the better side (a question), toward the worse
-#: side (a gate, a question with a margin), or evenly (a question set after the results).
-Lean = Literal["better", "worse", "none"]
+def _read_of(bet: DirectionBet, cases: int, *, small: bool = False) -> Read:
+    """The bet's reading over its cases in their committed order, whatever the question asks: decided at the count where
+    either side's evidence first reached 20, its p one over the most the side its change points to ever held, decided or not,
+    and 1 where it points neither way. Where the change over all the cases is one an earlier read ruled out, the cases disagree and it claims nothing. ``small`` adds
+    the evidence each side holds now, the interval no read has narrowed further, and the count it was decided at."""
+    point, drawn = bet.decided_at(BAR), bet.interval(BAR)
+    change = math.fsum(bet.lows) / len(bet.lows)
+    if drawn is None or not drawn[0] - 1e-9 <= change <= drawn[1] + 1e-9:
+        return Read(cases, 1.0, False, *(bet.evidence if small else ()))
+    p = 1.0 if abs(change) <= 1e-9 else min(1.0, 1.0 / max(bet.up if change > 0 else bet.down))
+    if not small:
+        return Read(cases, p, point is not None)
+    return Read(cases, p, point is not None, *bet.evidence, drawn, None if point is None else point[0])
 
-_TOWARD: dict[Lean, float] = {
-    "better": DECLARED_DIRECTION_SHARE,
-    "worse": 1.0 - DECLARED_DIRECTION_SHARE,
-    "none": 0.5,
-}
 
-
-def _small_restated(
-    a: Sequence[float],
-    b: Sequence[float],
-    cases: int,
-    *,
-    interval: bool = False,
-    lean: Lean = "better",
-    margin: float | None = None,
-) -> Read:
-    """The primary's reading of ``a`` against ``b`` in their committed order: the bet staked as ``lean`` says, its p
-    corrected by Holm with the equivalence test against ``margin`` where one is declared (one arm, so at most one
-    hypothesis true), decided where the corrected p is below α, at the count where the bet first reached its level; the
-    evidence each side holds now; and, where ``interval``, the even hedge's confidence sequence at 1 − 2α read on the
-    capital now."""
-    toward = _TOWARD[lean]
-    p = bounded_separation_p(list(a), list(b), paired=True, value_range=RATE, mixture=True, toward=toward)
-    p = 1.0 if p is None else p
-    adjusted = p
-    if margin is not None:
-        _, equivalence = paired_equivalence(
-            [y - x for x, y in zip(a, b, strict=True)], margin, value_range=RATE, mixture=True
-        )
-        if equivalence is not None:
-            adjusted = holm_adjust([p, equivalence], max_true=1)[0]
-    evidence = bet_evidence(list(a), list(b), value_range=RATE)
-    better, worse = evidence if evidence is not None else (None, None)
-    point = None
-    if adjusted < SIGNIFICANCE_ALPHA:
-        level = SIGNIFICANCE_ALPHA * p / adjusted if adjusted > 0 else SIGNIFICANCE_ALPHA
-        point = bet_decided_at(list(a), list(b), value_range=RATE, toward=toward, alpha=min(1.0, level))
-    bounds = None
-    if interval:
-        bounds = bounded_difference_interval(
-            list(a),
-            list(b),
-            paired=True,
-            value_range=RATE,
-            confidence=1.0 - 2.0 * SIGNIFICANCE_ALPHA,
-            mixture=True,
-            current=True,
-        )
-    return Read(cases, adjusted, point is not None, better, worse, bounds, point[0] if point is not None else None)
+def _small_restated(a: Sequence[float], b: Sequence[float], cases: int) -> Read:
+    """The primary's reading of ``a`` against ``b`` in their committed order (:func:`_read_of`). A margin's equivalence test
+    is corrected on its own and moves none of it."""
+    return _read_of(direction_bet(a, b), cases, small=True)
 
 
 async def small_once_product(null: Null, tag: str, n: int = ONCE_AT) -> list[Read]:
@@ -335,8 +285,8 @@ def small_once(null: Null, tag: str, n: int = ONCE_AT) -> list[Read]:
 
 
 #: What a continued small-n newcomer asks: whether v2 does better (``question``); whether it is no worse within five
-#: points, a gate, whose bet leans toward worse (``gate``); or nothing up front, then at each read a question pointed at
-#: whichever arm leads, set after the results, which leans no way (``late``).
+#: points, a gate (``gate``); or nothing up front, then at each read a question pointed at whichever arm leads, set after
+#: the results (``late``).
 Asks = Literal["question", "gate", "late"]
 
 #: A gate's question and its margin, in the pass rate's units.
@@ -382,10 +332,8 @@ async def small_continued_product(
 def small_continued(
     null: Null, tag: str, asks: Asks = "question", *, start: int = 8, reads: int = READS, add: int | None = None
 ) -> list[Read]:
-    """:func:`small_continued_product` restated over the bet alone: the same draws, the committed order, the bet staked
-    as the question leans (the asked side, toward worse for a gate with its equivalence test beside it under Holm,
-    evenly and against the trailing arm for a question set after the results), the decision rule, the add sizes and
-    the evidence."""
+    """:func:`small_continued_product` restated over the bet alone: the same draws, the committed order, the bet (against
+    the trailing arm for a question set after the results), the decision rule, the add sizes and the evidence."""
     seed = case_set_seed(small_cases(start))
     launches: list[range] = []
     values: dict[int, tuple[float, float]] = {}
@@ -399,14 +347,9 @@ def small_continued(
             if index not in values:
                 values[index] = _small_values(null, tag, index)
         a, b = [values[i][0] for i in order], [values[i][1] for i in order]
-        if asks == "late":
-            if sum(b) / len(b) - sum(a) / len(a) < 0:
-                a, b = b, a
-            taken.append(_small_restated(a, b, n, lean="none"))
-        elif asks == "gate":
-            taken.append(_small_restated(a, b, n, lean="worse", margin=GATE_MARGIN))
-        else:
-            taken.append(_small_restated(a, b, n))
+        if asks == "late" and sum(b) / len(b) - sum(a) / len(a) < 0:
+            a, b = b, a
+        taken.append(_small_restated(a, b, n))
         if taken[-1].decided:
             break
         p = taken[-1].p if taken[-1].p is not None else 1.0
@@ -465,10 +408,10 @@ async def small_covers_product(tag: str, n: int = COVER_AT) -> list[Read]:
 
 
 def small_covers(tag: str, n: int = COVER_AT) -> list[Read]:
-    """:func:`small_covers_product` restated over the bet alone, its interval read."""
+    """:func:`small_covers_product` restated over the bet alone."""
     seed = case_set_seed(small_cases(n))
     values = [_cover_values(tag, index) for index in _ordered(seed, [range(n)])]
-    return [_small_restated([a for a, _ in values], [b for _, b in values], n, interval=True)]
+    return [_small_restated([a for a, _ in values], [b for _, b in values], n)]
 
 
 def missed_side(reads: Sequence[Read]) -> Literal["low", "high"] | None:
@@ -546,20 +489,10 @@ async def rereadable_product(tag: str, *, continued: bool) -> list[Read]:
 
 
 def _even_read(a: Sequence[float], b: Sequence[float], cases: int) -> Read:
-    """The even hedge's reading of ``a`` against ``b`` in their committed order, with no question asked: decided where
-    its p is below α, its delta moved and its interval at 1 − α excludes zero."""
+    """The bet's reading of ``a`` against ``b`` in their committed order, with no question asked (:func:`_read_of`)."""
     if len(a) < 2:
         return Read(cases, None, False)
-    p = bounded_separation_p(list(a), list(b), paired=True, value_range=RATE, mixture=True)
-    p = 1.0 if p is None else p
-    delta = sum(b) / len(b) - sum(a) / len(a)
-    decided = False
-    if p < SIGNIFICANCE_ALPHA and delta:
-        bounds = bounded_difference_interval(
-            list(a), list(b), paired=True, value_range=RATE, confidence=1.0 - SIGNIFICANCE_ALPHA, mixture=True
-        )
-        decided = _primary_permits(bounds)
-    return Read(cases, p, decided)
+    return _read_of(direction_bet(a, b), cases)
 
 
 def rereadable(tag: str, *, continued: bool) -> list[Read]:
@@ -595,13 +528,12 @@ def rereadable(tag: str, *, continued: bool) -> list[Read]:
 
 
 def horizon_crossed(tag: str, k: int, horizon: int) -> bool:
-    """Whether the even hedge's capital ever reaches 1/α over ``horizon`` seeded pairs under the null, each case the
+    """Whether either side's evidence ever reaches 1/α over ``horizon`` seeded pairs under the null, each case the
     mean of ``k`` fair coins on each arm (:func:`coin_value`): the most any drained watcher's readings can see
     (:func:`watched`), since each reads a prefix of one committed order whose values are each cell's first draw."""
     a = [sum(coin_value(tag, n, "a", call) for call in range(1, k + 1)) / k for n in range(horizon)]
     b = [sum(coin_value(tag, n, "b", call) for call in range(1, k + 1)) / k for n in range(horizon)]
-    p = bounded_separation_p(a, b, paired=True, value_range=RATE, mixture=True)
-    return p is not None and p < SIGNIFICANCE_ALPHA
+    return direction_bet(a, b).decided_at(BAR) is not None
 
 
 # --- a comparison's record, read again -------------------------------------------------------------------------------
@@ -642,7 +574,7 @@ Rule = Literal["prefix", "recorded", "filed"]
 
 
 def reading_p(runs: Sequence[Any], results: Sequence[EvalResult], rule: Rule = "prefix") -> float | None:
-    """The mixture bet's p on ``_correct`` over a comparison's recorded cells, each case's value its arm's mean over the
+    """The bet's p on ``_correct`` over a comparison's recorded cells, each case's value its arm's mean over the
     repeats recorded (a row that runs again recording nothing), read by ``rule``:
 
     - ``prefix`` (the product): the cases of the committed order
@@ -691,7 +623,7 @@ def reading_p(runs: Sequence[Any], results: Sequence[EvalResult], rule: Rule = "
     if len(order) < 2 or len(variants) != 2:
         return None
     a, b = ([sum(values[case][variant]) / len(values[case][variant]) for case in order] for variant in variants)
-    return separation_test(a, b, paired=True, value_range=RATE, mixture=True).p
+    return _read_of(direction_bet(a, b), len(order)).p
 
 
 def same_p(read: float | None, recomputed: float | None) -> bool:
@@ -714,11 +646,6 @@ Stop = Literal["lead", "blind"]
 
 
 #: The most cases a watcher's comparison launches over ``launches`` runs: 20, and each add at most a hundred.
-def watched_horizon(launches: int) -> int:
-    """The most cases a watcher launches over ``launches`` runs: 20, then at most a hundred an add."""
-    return 20 + (launches - 1) * _first_add(0.0)
-
-
 def _seconds(latency: Latency, tag: str, arm: str, n: int, call: int, right: bool) -> float:
     """How long ``arm``'s answer to case ``n`` (its ``call``-th) takes under ``latency``."""
     if latency == "alike-apart":
@@ -850,8 +777,7 @@ async def watched(
         indexes = [int(case.rsplit("-", 1)[1]) for case in order]
         a = [sum(coin_value(tag, i, "a", call) for call in range(1, k + 1)) / k for i in indexes]
         b = [sum(coin_value(tag, i, "b", call) for call in range(1, k + 1)) / k for i in indexes]
-        path = bounded_separation_p(a, b, paired=True, value_range=RATE, mixture=True) if len(a) >= 2 else None
-        seen.path_crossed = path is not None and path < SIGNIFICANCE_ALPHA
+        seen.path_crossed = len(a) >= 2 and direction_bet(a, b).decided_at(BAR) is not None
     return seen
 
 

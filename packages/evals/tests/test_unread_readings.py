@@ -74,7 +74,7 @@ from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import resolve
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.full_results import every_table
-from threetears.evals.analysis.report_input import BarRead, Contrast, ReportInput
+from threetears.evals.analysis.report_input import BarRead, CaveatEntry, Contrast, ReportInput
 from threetears.evals.analysis.report_input_build import report_input
 from threetears.evals.analysis.campaign_bundle import CampaignBundle
 from threetears.evals.kernel.campaign import EvalCampaign
@@ -213,7 +213,9 @@ async def test_two_like_versions_are_told_apart_by_no_judge_that_cannot_tell(see
     (row,) = result.contrasts()
     assert (row["outcome"], row["advice"]) == ("not_separated", "keep") and result.gate().outcome == "undecided"
     assert "Advice: keep today" in result.render()
-    assert "20 of the arm's 80 trials were not read on it, enough to change this" in row["verdict"]
+    # A yes/no reading's line opens the page, which says what is there: its trials went unread.
+    unread = "were not read" if scored else "went unread"
+    assert f"20 of the arm's 80 trials {unread} on it, enough to change this" in row["verdict"]
     assert row["cases"] == (
         "60 paired; 20 of the control's left out, not read on the other side; 20 of the arm's 80 trials not read"
     )
@@ -363,9 +365,8 @@ def test_a_gap_the_unread_trials_could_turn_round_is_given_no_luck_anywhere_on_t
 def test_a_level_reading_with_a_third_of_an_arm_s_trials_unread_is_undecided_and_says_how_many() -> None:
     """Every answer either arm gave is right, and ``brisk``'s model refused 20 cases of 60: read level, and nothing shows
     the two are."""
-    campaign, bundle = campaign_of(
-        asked_campaign((FILED,), asked=True, trials=_ended("refused", cases=60, rates=(1.0, 2 / 3)))
-    )
+    trials = _ended("refused", cases=60, rates=(1.0, 2 / 3))
+    campaign, bundle = campaign_of(asked_campaign((FILED,), asked=True, primary=_CALLED, trials=trials))
     held = report_input(bundle, counted=True)
     contrast = _contrasts(held)[RESOLVES]
     assert contrast.delta == 0 and contrast.luck is None and contrast.unknown_passes is not None
@@ -381,7 +382,7 @@ def test_an_opening_line_claims_no_level_reading_where_a_row_is_undecided() -> N
     """The arms file alike, and the judge cannot tell on what ``brisk`` got wrong: the page opens on "undecided", since
     "no clear difference on any reading" would deny the judged row."""
     trials = told_where_right(160, short=BRISK, rates=(0.7, 0.7), seed=3)
-    campaign, bundle = campaign_of(asked_campaign((FILED,), asked=True, trials=trials))
+    campaign, bundle = campaign_of(asked_campaign((FILED,), asked=True, primary=_CALLED, trials=trials))
     page = code_page(campaign, bundle)
     assert "| — (not read) | undecided |" in page
     opening = next(line for line in page.splitlines() if line.startswith("**"))
@@ -394,7 +395,7 @@ def test_a_check_s_own_row_reads_the_trials_it_was_not_recorded_on_and_never_cal
     campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
 
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
-    assert "| undecided |" in row and "clearly better" not in row
+    assert "| undecided |" in row and "shown better" not in row
     assert "96 of the control's left out, not read on the other side; 96 of the arm's 160 trials not read |" in row
     assert "not run" not in row
 
@@ -405,6 +406,11 @@ _ENDED: dict[str, dict[str, Any]] = {
     "timed_out": {"covariates": {TURN_BUDGET_ENDED_KEY: 1.0}},
     "lost": {"infra_error": "the setup broke"},
 }
+
+
+#: What decides the question of a test that reads what each reading is called: with none declared the pass rate alone
+#: does, and every other reading is a lead (owner ruling, 2026-12-24).
+_CALLED = ("passed", FILED, CITED, RESOLVES)
 
 
 def _ended(how: str, *, cases: int = 160, rates: tuple[float, float] = (0.7, 0.7), least: int | None = None) -> Trials:
@@ -458,12 +464,15 @@ def _contrasts(held: ReportInput) -> dict[str, Contrast]:
 def test_a_trial_the_arm_failed_is_unread_on_what_it_holds_nothing_of_and_one_the_setup_lost_is_left_out(
     how: str, verdict: str, why: str
 ) -> None:
-    """As good as ``steady``, and every trial it left a reading on was right."""
-    campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=_ended(how)))
+    """As good as ``steady``, and every trial it left a reading on was right. Where the setup lost the trials, each reading
+    leaves them out of what it shows, and a yes/no one is still called nothing: a call must survive the lost trials
+    counted against it."""
+    campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, primary=_CALLED, trials=_ended(how)))
     held = report_input(bundle, counted=True)
 
     read = _contrasts(held)
-    assert {read[measure].verdict for measure in (RESOLVES, CITED, goal_check_measure(FILED))} == {verdict}
+    assert read[RESOLVES].verdict == verdict
+    assert {read[measure].verdict for measure in (CITED, goal_check_measure(FILED))} == {"not_separated"}
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
     assert f"| 112 paired; 48 of the control's left out, {why} |" in row
     if how != "lost":
@@ -482,7 +491,7 @@ def test_what_a_trial_was_read_on_before_it_failed_counts_as_it_stands(ended: bo
             for result in _ended("refused", least=0)(run, candidate=candidate)
         ]
 
-    _, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
+    _, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, primary=_CALLED, trials=trials))
     read = _contrasts(report_input(bundle, counted=True))
     for measure in (RESOLVES, CITED, goal_check_measure(FILED)):
         assert read[measure].unknown_passes is None and read[measure].n_cases == 160
@@ -491,12 +500,12 @@ def test_what_a_trial_was_read_on_before_it_failed_counts_as_it_stands(ended: bo
 
 def test_one_failure_among_hundreds_of_trials_withholds_no_call() -> None:
     trials = _ended("refused", cases=400, rates=(0.6, 0.9), least=1)
-    campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, trials=trials))
+    campaign, bundle = campaign_of(asked_campaign((FILED, CITED), asked=True, primary=_CALLED, trials=trials))
 
     read = _contrasts(report_input(bundle, counted=True))
     assert {read[measure].verdict for measure in (RESOLVES, CITED, goal_check_measure(FILED))} == {"improved"}
     row = next(line for line in code_page(campaign, bundle).splitlines() if line.startswith("| Source cited |"))
-    assert "| clearly better |" in row
+    assert "| shown better |" in row
     assert "1 of the control's left out, the other side failed on it without answering; 1 of the arm's 400" in row
 
 
@@ -621,10 +630,9 @@ def _deep(cases: int, *, failed: int, unrecorded: int) -> Trials:
 
 
 def _deep_campaign(*, failed: int, unrecorded: int) -> tuple[EvalCampaign, CampaignBundle]:
-    """Sixty cases of :func:`_deep` under a bar of six on the depth."""
-    asked = _measured(
-        asked_campaign((FILED,), asked=True, trials=_deep(60, failed=failed, unrecorded=unrecorded)), _DEPTH
-    )
+    """Sixty cases of :func:`_deep` under a bar of six on the depth, which decides the question beside the pass rate."""
+    trials = _deep(60, failed=failed, unrecorded=unrecorded)
+    asked = _measured(asked_campaign((FILED,), asked=True, primary=("passed", _DEPTH.name), trials=trials), _DEPTH)
     bar = BarOverride(measure_id=_DEPTH.name, threshold=6.0, direction="higher_is_better")
     return campaign_of(replace(asked, campaign=redeclared(asked.campaign, design={"bars": [bar]})))
 
@@ -656,7 +664,7 @@ def test_an_arm_that_failed_wins_no_claim_on_a_measure_with_no_range_and_every_s
     rows = [line for line in code_page(campaign, bundle).splitlines() if "Depth score" in line and _UNCLAIMED in line]
     assert any("undecided" in row and "not read)" in row for row in rows), "the contrast's row, with no luck figure"
     assert any("undecided: the interval clears the bar only over the trials that were read" in row for row in rows)
-    assert not any(word in row for row in rows for word in ("clearly", "likely better", "improved", "cleared:"))
+    assert not any(word in row for row in rows for word in ("shown better", "likely better", "improved", "cleared:"))
     look, forms = block_look(held, fact_arms(held)), PageForms.of(held)
     compared = compare_table(held, PageCompare(arms=[BRISK], measures=[_DEPTH.name]), look, forms=forms)
     assert compared is not None and _UNCLAIMED.replace("read on it", "read on Depth score") in " ".join(compared.notes)
@@ -703,7 +711,7 @@ def test_a_claim_against_the_arm_that_failed_stands_on_a_measure_with_no_range(
 
         return [one(case) for case in range(40)]
 
-    asked = _measured(asked_campaign((FILED,), asked=True, trials=trials), measure)
+    asked = _measured(asked_campaign((FILED,), asked=True, primary=(measure.name,), trials=trials), measure)
     contrast = _contrasts(report_input(campaign_of(asked)[1], counted=True))[measure.name]
     assert contrast.verdict == verdict and sum(contrast.unread_left_out or ()) == 10
     withheld = verdict == "not_separated"
@@ -776,9 +784,9 @@ def test_one_arm_clears_no_bar_on_the_cases_it_did_not_refuse(refused: int) -> N
 
 
 def test_two_arms_that_refuse_the_same_cases_clear_no_bar_and_neither_is_favoured() -> None:
-    asked = _measured(
-        asked_campaign((FILED,), asked=True, trials=_refusing(lambda _arm, case, _k: case < 20)), _FIELDS, _DEPTH
-    )
+    primary = (RESOLVES, _FIELDS.name, _DEPTH.name)
+    trials = _refusing(lambda _arm, case, _k: case < 20)
+    asked = _measured(asked_campaign((FILED,), asked=True, primary=primary, trials=trials), _FIELDS, _DEPTH)
 
     read = _bars_of(asked, STEADY, BRISK)
     for arm in (STEADY, BRISK):
@@ -968,9 +976,30 @@ def test_a_reading_only_unread_trials_hold_open_is_sized_by_no_count_of_cases(
     assert whole.aspects[0].readings[0].open_on_unread == [] and resolve(path, whole).value
 
 
-def test_a_row_and_a_check_that_part_on_the_trials_not_read_say_so() -> None:
+def test_a_reading_held_for_the_trials_not_graded_is_sized_by_no_count_of_cases() -> None:
+    """``brisk`` files on far more of the trials that were graded, and the setup lost a third of its own and none of
+    ``steady``'s. New cases would lose as many, so no number of them settles it: the size is refused, saying what to mend."""
+
+    def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
+        ran = read_alike(60, short=BRISK, share=0, seed=7, rates=(0.4, 0.95))(run, candidate=candidate)
+        gone = {"infra_error": "the service was unreachable"}
+        return [one.model_copy(update=gone) if candidate and at % 3 == 0 else one for at, one in enumerate(ran)]
+
+    asked = asked_campaign((FILED, CITED), asked=True, trials=trials)
+    held = report_input(campaign_of(asked)[1], counted=True)
+    (reading,) = held.aspects[0].readings
+    assert reading.reading == "unclear" and reading.held_open == "lost" and reading.open_on_unread == []
+    assert "too uneven a loss to compare the two" in (reading.why or "")
+    with pytest.raises(UnstatedFigure, match="Fix why they were lost, then run it again"):
+        resolve(f"settle.passed.b.{BRISK}.{STEADY}.cases_needed_80", held)
+    unsettled = CaveatEntry(id="unsettled:b", kind="unsettled", reach="report", arms=[BRISK], readings=["b/passed"])
+    assert plan_of(held, unsettled) == Plan(unsized="not_graded", arms=(BRISK, STEADY))
+
+
+def test_a_row_and_a_check_that_part_on_the_trials_not_read_each_say_why() -> None:
     """``brisk`` cites on every try and is judged on one try in two: the row holds the unjudged tries open and the check
-    does not, over the same per-case values. The interval's strictness is no reason for it."""
+    does not, over the same per-case values. Each row is called once (owner ruling, 2026-12-24), so no line sets the row
+    against a contrast of its own: the pass rate's row says what holds it open, beside the check's call."""
 
     def trials(run: EvalRun, *, candidate: bool) -> list[EvalResult]:
         first = told_where_right(160, short=BRISK, rates=(1, 1), seed=3)(run, candidate=candidate)
@@ -987,12 +1016,17 @@ def test_a_row_and_a_check_that_part_on_the_trials_not_read_say_so() -> None:
             for k in (1, 2)
         ]
 
-    campaign, bundle = campaign_of(asked_campaign((CITED, RESOLVES), asked=True, trials=trials))
+    asked = asked_campaign((CITED, RESOLVES), asked=True, primary=("passed", CITED), trials=trials)
+    campaign, bundle = campaign_of(asked)
 
-    said = next(line for line in code_page(campaign, bundle).splitlines() if "over the same per-case values" in line)
-    assert "brisk's row reads undecided and its contrast on Source cited reads improved" in said
-    assert "160 of brisk's 320 trials were not read on every check, enough to change this" in said
-    assert "bounded interval" not in said
+    page = code_page(campaign, bundle)
+    assert "160 of brisk's 320 trials were not read on every check, enough to change this" in page
+    rows = {row.split("|")[2].strip(): row for row in page.splitlines() if row.startswith("| Q1 |")}
+    assert "| Shown better |" in rows["Source cited"]
+    assert (
+        "No call: 160 of the arm's 320 trials were not read on every check, enough to change this" in rows["Pass rate"]
+    )
+    assert "over the same per-case values" not in page
 
 
 @pytest.mark.parametrize(("read_on", "said"), [(1, True), (40, False)])

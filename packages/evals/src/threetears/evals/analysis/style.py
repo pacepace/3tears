@@ -29,9 +29,11 @@ from datetime import datetime
 from typing import TYPE_CHECKING, Literal
 
 from threetears.evals.analysis.arms import arm_names
-from threetears.evals.analysis.stats import EVIDENCE_STEPS
+from threetears.evals.analysis.luck import LUCK_EDGE
+from threetears.evals.analysis.stats import EVIDENCE_STEPS, SIGNIFICANCE_ALPHA
 from threetears.evals.kernel.declaration import CampaignArm, resolve_control_arm
 from threetears.evals.kernel.metrics import MATCH_MEASURE, MetricDescriptor, goal_check_of
+from threetears.evals.kernel.numbers import spell_share
 from threetears.evals.schema.models import OUTCOME_DIM_ID, TRANSCRIPT_DIM_ID
 from threetears.evals.schema.lever_words import lever_id_words
 from threetears.evals.schema.goal_grammar import (
@@ -612,6 +614,117 @@ def unknown_passes_said(
     return f"{counted} {was} not read on {'every check' if whole_pass else 'it'}, enough to change this"
 
 
+def quick_waits_on_said(
+    control: str, arm: str, *, unread: tuple[int, int], ran: tuple[int, int], whole_pass: bool = False
+) -> str:
+    """What the proof of a quick yes/no comparison waits on, where trials that hold no answer are all that keep it from
+    being decided. It stands in a page's first line, which says what is there and never what is not, so its words differ
+    from :func:`unknown_passes_said`'s.
+
+    :param control: What the sentence calls the control.
+    :param arm: What it calls the arm.
+    :param unread: The control's trials nobody read the reading on, and the arm's; at least one.
+    :param ran: The trials each ran.
+    :param whole_pass: Whether the reading is the pass rate, whose trials are read on some checks and not on others.
+    :return: The sentence, with no closing stop.
+    """
+    sides = [(arm, unread[1], ran[1]), (control, unread[0], ran[0])]
+    counted = " and ".join(f"{count} of {name}'s {of} trials" for name, count, of in sides if count)
+    return f"{counted} went unread on {'some check' if whole_pass else 'it'}, enough to change this"
+
+
+def lost_trials_said(
+    control: str, arm: str, *, lost: tuple[tuple[int, int], tuple[int, int]], uneven: bool, margined: bool = False
+) -> str:
+    """Why nothing is called of a gap the trials the setup lost leave open
+    (:func:`~threetears.evals.analysis.shown.lost_trials`): which side lost how many, what that leaves open, and that an
+    answer nobody could read is one of them, since a version whose own answers its grader cannot read is the one to look at.
+
+    :param control: What the sentence calls the control, or the first arm.
+    :param arm: What it calls the arm.
+    :param lost: The control's trials that were not graded and those it ran, and the arm's; at least one was not.
+    :param uneven: Whether one side lost clearly more than the other; else those could close the gap, or take the arm past
+        its margin.
+    :param margined: Whether what they leave open is that the arm is within its margin.
+    :return: The clause, with no closing stop.
+    """
+    sides = sorted(((arm, *lost[1]), (control, *lost[0])), key=lambda side: -side[1])
+    (most, count, ran), (other, fewer, of) = sides
+    counted = f"{count} of {most}'s {ran} trials {'was' if count + fewer == 1 else 'were'} not graded"
+    if fewer or uneven:
+        counted += f" and {fewer or 'none'} of {other}'s{'' if of == ran else f' {of}'}"
+    could = f"take {arm} past its margin" if margined else "close this gap"
+    leaves = "too uneven a loss to compare the two" if uneven else f"enough to {could}"
+    return f"{counted}, {leaves}; an answer its grader could not read counts as not graded"
+
+
+def lost_lead_said(
+    arm: str,
+    other: str,
+    *,
+    lost: tuple[tuple[int, int], tuple[int, int]],
+    rates: tuple[str, str],
+    reading: str | None = None,
+) -> str:
+    """What is said beside a call, or an advised switch, of a version that lost more of its trials than the one it is read
+    against: how many each lost, and what its rate would be had they failed. Answers a grader cannot read are not graded,
+    and where those are the wrong ones the version looks better for losing them, at a loss too small to hold the row for
+    (:func:`lost_trials_said`). It moves no call.
+
+    :param arm: What the sentence calls the version the call favours.
+    :param other: What it calls the other.
+    :param lost: The version's trials that were not graded and those it ran, and the other's.
+    :param rates: Its rate over its graded trials as the page prints it, and with those that were not graded counted against
+        it.
+    :param reading: The reading the rate is of, by the name the page gives it; None for the pass rate.
+    :return: The sentences.
+    """
+    (count, ran), (fewer, of) = lost
+    was = "was" if count == 1 else "were"
+    said = f"{count} of {arm}'s {ran} trials {was} not graded"
+    if not fewer:
+        said += f", and none of {other}'s"
+    elif of == ran:
+        said += f", and {fewer} of {other}'s"
+    else:
+        said += f". Of {other}'s {of}, {fewer} {'was' if fewer == 1 else 'were'} not"
+    now, failed = rates
+    held = f"{arm} passes" if reading is None else f"{arm}'s {reading} is"
+    return f"{said}. If {'it' if count == 1 else 'they'} failed, {held} {failed}, not {now}."
+
+
+def unfinished_said(control: str, arm: str, *, waits_on: tuple[bool, bool]) -> str:
+    """Why nothing is claimed of a comparison yet: a run it reads has trials to come.
+
+    :param control: What the sentence calls the control, or the first arm.
+    :param arm: What it calls the arm.
+    :param waits_on: Whether a run of the control's has not finished, and one of the arm's; at least one.
+    :return: The clause, with no closing stop.
+    """
+    whose = f"{control} and a run of {arm}" if all(waits_on) else control if waits_on[0] else arm
+    return f"a run of {whose} {'have' if all(waits_on) else 'has'} not finished, so nothing is claimed of this yet"
+
+
+#: Why a comparison that came late is called nothing, and what to do about it at no cost.
+LATE_COMPARISON = (
+    "it was not named before the campaign's first comparison could be read, and the looks the design planned are spent on "
+    "the comparisons that were. Name a version or an aspect before the first result, or put its runs and the control's in "
+    "a campaign of their own; nothing has to run again"
+)
+
+
+#: What a stated error rate leaves out, where a question, a control or what a pass is made of was set after the results:
+#: whoever set it could see which way each choice would read.
+AFTER_THE_RESULTS = "That does not cover choices made after the results."
+
+#: Why a stated error rate is over 5%: a comparison counts against those read after it joins, not those read before.
+COUNTED_SINCE = (
+    "That is more than 5% because some comparisons joined after the first results and were not counted until then."
+)
+#: What a stated error rate closes with where when some comparison was added is not recorded, so nothing bounds it.
+ADDITIONS_UNTIMED = "when each comparison was added is not recorded"
+
+
 def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on: str = "it") -> str:
     """What a claim on a measure makes of the trials not read on it, those the candidate failed first among them: how many
     its interval counts at both ends of the measure's range, or how many it leaves out, since a measure that declares no
@@ -641,15 +754,17 @@ def unread_trials_said(both_ends: int, left_out: int = 0, failed: int = 0, *, on
 _EVIDENCE_GRADES: tuple[str, str, str] = ("weak", "moderate", "strong")
 
 
-def evidence_grade(evidence: float) -> str:
+def evidence_grade(evidence: float, *, together: int = 1) -> str:
     """The word every surface says an e-value's strength in (:data:`_EVIDENCE_GRADES`): ``weak`` below 3,
     ``moderate`` from 3, ``strong`` from 10 (:data:`~threetears.evals.analysis.stats.EVIDENCE_STEPS`). Never a
     verdict: a decision is the comparison's ``verdict``, read off the bet's capital at ``1/α``.
 
     :param evidence: The e-value.
+    :param together: How many times over each step is: the comparisons its luck and its call count, since a word at another
+        scale would read against both.
     :return: The word.
     """
-    moderate, strong = EVIDENCE_STEPS
+    moderate, strong = (step * together for step in EVIDENCE_STEPS)
     return (
         _EVIDENCE_GRADES[2]
         if evidence >= strong
@@ -659,10 +774,28 @@ def evidence_grade(evidence: float) -> str:
     )
 
 
-#: How the undecided reading opens in each of its forms (:func:`left_undecided`, :func:`all_left_undecided`): the
-#: one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
+#: How the undecided reading opens (:func:`left_undecided`): the one owner of those words, so whether a sentence opening on them is capitalised (:func:`as_sentence`) never rests on a
 #: copy of them that a rewording would leave behind.
 _UNDECIDED_OPENING = "the evidence leaves "
+
+#: What a gap too likely to be chance comes to, whichever way it runs and whatever it is of: never "the same", which
+#: nothing measured, so its figure goes beside it. And what opens a line that names the closest of its gaps, none of
+#: them shown.
+NO_CLEAR_DIFFERENCE = "no clear difference"
+NO_DIFFERENCE_SHOWN = "no difference is shown"
+
+#: How a clause code writes about its arms opens where it opens on no arm's name: with one of these, or with how few
+#: cases there are.
+_OWN_OPENING = re.compile(
+    "|".join(
+        (
+            *map(re.escape, (_UNDECIDED_OPENING, NO_CLEAR_DIFFERENCE, NO_DIFFERENCE_SHOWN)),
+            r"only \d",
+            "no pair is judged",
+        )
+    ),
+    re.IGNORECASE,
+)
 
 
 def left_undecided(arms: Sequence[str], control: str) -> str:
@@ -682,10 +815,9 @@ def left_undecided(arms: Sequence[str], control: str) -> str:
     return f"{_UNDECIDED_OPENING}{named} against {control} undecided"
 
 
-def all_left_undecided(arms: Sequence[str]) -> str:
-    """The undecided reading where no arm is the control, as a choice's arms are read: ``the evidence leaves alpha and
-    beta undecided``, with more arms ``the evidence leaves C, R-ground and Bad undecided``. Said where no reading
-    separates any of them, plainly, without naming what was compared.
+def all_alike(arms: Sequence[str]) -> str:
+    """What a choice comes to where every arm passed as many of the same trials: ``no clear difference between alpha and
+    beta``, with more arms ``no clear difference between C, R-ground and Bad``. The word each of their pairs says, said once.
 
     :param arms: The arms, as the page names them; at least two.
     :return: The clause, with no closing stop.
@@ -694,29 +826,29 @@ def all_left_undecided(arms: Sequence[str]) -> str:
     if len(arms) < 2:
         raise ValueError(f"deciding between arms needs two or more, and {len(arms)} were given")
     *first, last = arms
-    return f"{_UNDECIDED_OPENING}{', '.join(first)} and {last} undecided"
+    return f"{NO_CLEAR_DIFFERENCE} between {', '.join(first)} and {last}"
 
 
 def as_sentence(said: str) -> str:
-    """``said`` as it opens a sentence: the undecided reading's opening word capitalised (``The evidence leaves v2
-    and v1 undecided``), anything else as given, since an arm's name or a reading's heading opens a sentence as written.
-    The one rule every lead, fold and bold decision capitalises by.
+    """``said`` as it opens a sentence: the opening word of a reading that tells no arm apart capitalised (``The
+    evidence leaves v2 and v1 undecided``, ``No clear difference between v2 and v1``), anything else as given, since an
+    arm's name or a reading's heading opens a sentence as written. The one rule every lead, fold and bold decision
+    capitalises by.
 
     :param said: A clause.
-    :return: The clause, sentence-cased where it opens on the undecided reading.
+    :return: The clause, sentence-cased where it opens on words of code's own.
     """
-    return said[:1].upper() + said[1:] if said.startswith(_UNDECIDED_OPENING) else said
+    return said[:1].upper() + said[1:] if _OWN_OPENING.match(said) else said
 
 
 def as_clause(said: str) -> str:
-    """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the undecided reading's opening word
-    in lower case (``the evidence leaves v2 and v1 undecided``), anything else as given.
+    """``said`` as it stands inside a sentence, the inverse of :func:`as_sentence`: the opening word of a reading that
+    tells no arm apart in lower case (``the evidence leaves v2 and v1 undecided``), anything else as given.
 
     :param said: A clause, maybe sentence-cased.
     :return: The clause.
     """
-    opening = _UNDECIDED_OPENING[:1].upper() + _UNDECIDED_OPENING[1:]
-    return said[:1].lower() + said[1:] if said.startswith(opening) else said
+    return said[:1].lower() + said[1:] if _OWN_OPENING.match(said) else said
 
 
 #: Every term of art a page may use, in one plain sentence each.
@@ -761,18 +893,22 @@ GLOSSARY: dict[str, str] = {
         "How often two identical versions would differ this much: the smaller it is, the less a change could be chance."
     ),
     "likely range": (
-        "How big the change could be by the same reading luck takes; it holds zero exactly where luck is over 10%."
+        "How big the change could be; it leaves out zero exactly where luck is "
+        f"{spell_share(SIGNIFICANCE_ALPHA)} or less ({spell_share(LUCK_EDGE)} on a quick comparison that counts one read)."
     ),
-    "interval": "The range the true value likely lies in; a wide one means the run measured it loosely.",
-    EVIDENCE_TERM: "How strongly the cases so far favour one arm: weak below 3, moderate from 3, strong from 10.",
+    "interval": "The range the evidence leaves the true value in; a wide one means the run measured it loosely.",
+    EVIDENCE_TERM: (
+        "How strongly cases favour one arm: weak below 3, strong from 10, moderate between, times the comparisons "
+        "tested together, doubled on a score with no question set beforehand."
+    ),
     # The promise the advice keeps (stats.advice_path), said with what it is.
     "advice": (
-        "What to do beside the proof: switch while the candidate leads and its evidence has reached moderate (strong "
-        "where the switch is hard to undo), and keep otherwise."
+        "Switch while the candidate leads and the evidence for it is at least moderate, or strong for a switch that is hard "
+        "to undo; else keep."
     ),
     "advice promise": (
-        "However often anyone looks, the advice says switch to a candidate no better (with a margin, worse by more "
-        "than it) at most one time in three (one in ten)."
+        "However often anyone looks, the advice switches to a candidate that matches the control (with a margin, one "
+        "worse by more) at most one time in three (one in ten)."
     ),
     "change": "The arm's value minus the control's: in points for a rate, in the reading's own unit otherwise.",
     "cases": "How many independent cases are behind a figure; paired means both arms ran the same ones.",
@@ -790,16 +926,19 @@ GLOSSARY: dict[str, str] = {
     ),
     "pairing r": "How much a case's result on one arm predicts its result on the other; high means pairing helped.",
     "adjusted p": (
-        "The chance of a change this large with no real difference, raised to allow for every comparison tested; "
-        "under 0.05 the stricter test calls the change."
+        "The chance that luck alone gives a change this large on any of the comparisons decided together; at 0.05 or "
+        "less it is called better or worse."
     ),
     "decision": "What the guardrail or bar came to on this arm: held or breached, cleared or missed, else undecided.",
     "stratum": "A named group of cases the author set apart, read on its own beside the whole.",
     "label": "One class a classifier may predict; precision and recall are read per label.",
-    "margin": "The smallest change worth acting on, declared before the run.",
+    "margin": "The biggest drop you said you would accept, declared before the run.",
     "guardrail": "A reading an arm must not get worse on, whatever it gains elsewhere.",
     "bar": "A threshold a reading must clear on its own, without a control.",
-    "exploratory": "Run before any question was declared: each reading is a lead for a later run to test.",
+    "exploratory": (
+        "A campaign that asks no question: each aspect's pass rate decides it, in a quick comparison every reading does, "
+        "and any other reading is a lead."
+    ),
     "floor status": (
         "Broken where an interval shows the arm past the floor, or it costs no less; held where one shows it "
         "within, from 5 cases per arm."
@@ -1040,7 +1179,10 @@ __all__ = [
     "EVIDENCE_TERM",
     "UNDO_LOWERING_IGNORED_SENTENCE",
     "UNDECIDED_PHRASE",
+    "NO_CLEAR_DIFFERENCE",
+    "NO_DIFFERENCE_SHOWN",
     "unread_trials_said",
+    "quick_waits_on_said",
     "unknown_passes_said",
     "CASE_LABEL_CHARS",
     "CHECK_LINK_TITLE",
@@ -1055,10 +1197,12 @@ __all__ = [
     "arm_display_name",
     "arm_name",
     "left_undecided",
-    "all_left_undecided",
+    "all_alike",
     "as_sentence",
     "as_clause",
     "evidence_grade",
+    "lost_lead_said",
+    "lost_trials_said",
     "check_definition",
     "check_held",
     "check_names",

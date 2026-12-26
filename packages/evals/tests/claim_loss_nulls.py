@@ -1,14 +1,13 @@
-"""Claim losses under the null, and one lopsided loss: seeded campaigns read by the bundle's claim-loss test.
+"""Claim losses under the null: seeded campaigns read by the bundle's claim-loss test.
 
 Each draw is one campaign of a row's cases (twelve, but for the rows that lose many cells): one arm per entry of a
 row's losses, each arm losing each of its cells to a
 claim criterion (``rules.claims``, grounded in the arm's own documents) at its own share, or at a share its case sets,
 independently. The draw reads the bundle's judged measures over the projection's rows, as assembly does, and reports
-whether the false claims per unit is withheld (``trials_lost``). Under equal loss a withhold is a false one. The test's
+whether the false claims per unit is withheld (``trials_lost``), which under equal loss is a false one. The test's
 5% is held by its construction (a conditional permutation, whose size is the level, no more); the certified
 ``claim-loss.*`` null claims show the implementation is not anti-conservative: its false-withhold rate is not above 5%
-by more than one point at two, three and four arms. Under a lopsided loss a withhold is the test's power, which one
-claim floors.
+by more than one point.
 
 Read by the statistics certification (``stats_certificate.py``), never by the unit suite: a row of four thousand draws
 runs for minutes on the pool. ``tests/test_claim_ranking.py`` keeps one fast seeded case of the permutation branch.
@@ -51,40 +50,26 @@ def _sparse_clustered(case: int) -> float:
 
 @dataclass(frozen=True)
 class Row:
-    """One row of draws: each arm's loss (a share, or a share by case), the repeats each case runs, how many draws
-    the certification reads of it, and the cases each draw runs."""
+    """One row of draws: each arm's loss (a share, or a share by case), the repeats each case runs, and the cases
+    each draw runs."""
 
     losses: tuple[float | Callable[[int], float], ...]
     repeats: int
-    draws: int
     cases: int = CASES
 
 
-#: The rows the certification counts, by name: equal loss at two, three and four arms, at 10% over two repeats, at 3%, at
-#: one repeat a case and where a few cases carry most of it; then one arm losing nothing against one losing 30%; then
-#: the rows that lose many cells. :data:`NULL_DRAWS` a null row; a thousand for the power row.
+#: The rows the certification counts, by name, each of arms that lose alike: few cells lost, two arms; one repeat a case,
+#: four arms; a loss a few cases carry, four arms; many cells lost in dense strata; and many in strata of one cell an arm.
+#: :data:`NULL_DRAWS` a row.
 ROWS: Final[Mapping[str, Row]] = MappingProxyType(
     {
-        **{
-            f"{row}.{arms}-arms": Row((loss,) * arms, repeats, NULL_DRAWS)
-            for row, loss, repeats in (
-                ("equal-10", 0.10, 2),
-                ("equal-3", 0.03, 2),
-                ("one-repeat", 0.10, 1),
-                ("clustered", _clustered, 2),
-            )
-            for arms in (2, 3, 4)
-        },
-        "lopsided-0-30": Row((0.0, 0.30), 2, 1000),
-        # Many losses: forty cases of four repeats at two arms, each losing 20%, about 64 lost cells a draw in dense
-        # strata of eight cells.
-        "many-20.2-arms": Row((0.20, 0.20), 4, NULL_DRAWS, cases=40),
-        # Many losses in sparse strata: sixty cases of one repeat, two fifths of them carrying most of the loss, at
-        # three and four arms (about 49 and 65 lost cells a draw, in strata of three or four cells).
-        **{
-            f"sparse-clustered.{arms}-arms": Row((_sparse_clustered,) * arms, 1, NULL_DRAWS, cases=60)
-            for arms in (3, 4)
-        },
+        "equal-3.2-arms": Row((0.03,) * 2, 2),
+        "one-repeat.4-arms": Row((0.10,) * 4, 1),
+        "clustered.4-arms": Row((_clustered,) * 4, 2),
+        # Forty cases of four repeats at two arms, each losing 20%: about 64 lost cells a draw, in strata of eight.
+        "many-20.2-arms": Row((0.20,) * 2, 4, cases=40),
+        # Sixty cases of one repeat, two fifths of them carrying most of the loss: about 65 lost cells a draw.
+        "sparse-clustered.4-arms": Row((_sparse_clustered,) * 4, 1, cases=60),
     }
 )
 

@@ -1,8 +1,10 @@
-"""Multiple comparisons: each declared question's family is corrected as one, and verdicts read the adjusted p.
+"""Multiple comparisons: the readings an aspect is decided on are corrected as one, and verdicts read the adjusted p.
 
 Ten comparisons at α=0.05 find a chance "difference" more often than not, so the bundle tests each
-contrast against the control on every reading a live question asks about, Holm-corrects inside the
-question's family, and reads each verdict off the adjusted p.
+contrast against the control on every reading the aspect is decided on, Holm-corrects inside that
+family, and reads each verdict off the adjusted p. The fixture declares every reading it carries as
+primary, so each is in the family (owner ruling, 2026-12-24: with none declared the pass rate decides
+alone); which readings decide is held by ``test_primary_readings.py``.
 
 Mutations that turn this file red (each run against a saved copy and restored from it):
 
@@ -21,6 +23,7 @@ from datetime import datetime, timedelta
 
 import random
 from collections.abc import Sequence
+from typing import Any
 from dataclasses import replace
 
 import pytest
@@ -42,6 +45,7 @@ from threetears.evals.analysis.stats import (
 )
 from threetears.evals.analysis.report.blocks import CellValue, TableBlock
 from threetears.evals.analysis.report.model import Report
+from threetears.evals.analysis.style import AFTER_THE_RESULTS
 from threetears.evals.kernel import CampaignArm
 from threetears.evals.kernel.identity import IDENTITY_VERSION
 from threetears.evals.schema import EvalResult, RubricScore
@@ -105,19 +109,26 @@ def _bundle(
     unpaired: int | None = None,
     apparatus: bool = False,
     asked_after_runs: bool = False,
+    primary: Sequence[str] | None = None,
+    planned: int | None = 1,
 ) -> AnalysisContextBundle:
     """A control and one contrast, scored on one judged dimension per entry of ``differences``, on each of ``rigs``.
 
     The control scores 3 on every dimension of every case; the contrast scores ``3 + difference``.
-    Results carry no goal check and no cost, so the judged dimensions are the whole family — unless
+    Results carry no goal check and no cost, so the judged dimensions and the pass rate are the whole family — unless
     ``matched`` gives each side's per-case classifier verdicts, landed as ``match``, or ``accuracy`` each side's
     per-case ``field_accuracy``. ``contrast_cases`` names the cases the contrast ran (default: all of them);
     ``unpaired`` instead gives the contrast that many cases of its own, none shared with the control, so the
     comparison is unpaired.
     ``apparatus`` gives every result a judge phase and a blended spend that differ sharply between the arms —
     the rig's own readings, which no family may test.
+    ``primary`` is what the design declares decides the question; by default, every reading the results carry. The design
+    plans ``planned`` looks, by default one, so a figure is raised for its family alone.
     """
     dims = _dims(len(differences))
+    if primary is None:
+        carried = ["accuracy"] if matched is not None else ["field_accuracy"] if accuracy is not None else []
+        primary = [*dims, *carried, *(["passed"] if dims else [])] if questions else []
     runs = []
     results: dict[str, list[EvalResult]] = {}
     for model, rig in ((model, rig) for model in (CONTROL, CONTRAST) for rig in rigs):
@@ -168,7 +179,11 @@ def _bundle(
     campaign = make_aspect_campaign(
         label="b",
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=(merit_axes or ["quality"]) if questions else None),
+        design=minimal_aspect_design(
+            merit_axes=(merit_axes or ["quality"]) if questions else None,
+            primary_readings=list(primary),
+            planned_looks=planned,
+        ),
         question="is the contrast better?" if questions else "",
         asked_at=asked if questions else None,
         control=CampaignArm(
@@ -196,8 +211,8 @@ def _family(bundle: AnalysisContextBundle) -> ComparisonFamily:
 
 
 def _judged(family: ComparisonFamily) -> list[FamilyComparison]:
-    """The family's judged comparisons: under a question the aspect's pass rate is a member too (owner, 2026-11-06:
-    every asked question's family holds its pass rate, margin or none), so a judged reading is picked out by kind."""
+    """The family's judged comparisons: the fixture declares the aspect's pass rate primary too, so a judged reading is
+    picked out by kind."""
     return [comparison for comparison in family.comparisons if comparison.reading == "judged"]
 
 
@@ -247,9 +262,9 @@ class TestAFamilyOfTenCorrectsAVerdictAwayAndTheWriterSeesOnlyTheAdjustedP:
     def test_the_borderline_reading_separates_on_raw_p_and_not_on_adjusted(self) -> None:
         family = _family(_bundle([BORDERLINE, *[NOISE] * 9]))
 
-        # Ten judged readings and the question's pass rate (the contrast fails seven cases' trials the control
-        # passes; on 0 to 1, so read by the bounded test tuned to the family's α/11, p ≈ 0.022), which ranks first, so
-        # the borderline reading's step is the tenth of eleven.
+        # Ten judged readings and the question's pass rate (the contrast fails seven cases' trials the control passes: a
+        # yes/no reading over the same cases, so read by the paired sign-flip, 2 ways in 2^7), which ranks first, so the
+        # borderline reading's step is the tenth of eleven.
         assert family.family_size == 11
         assert len(family.comparisons) == 11 and family.n_untested == 0
         borderline = next(c for c in family.comparisons if c.name == "extraction.d0")
@@ -259,19 +274,19 @@ class TestAFamilyOfTenCorrectsAVerdictAwayAndTheWriterSeesOnlyTheAdjustedP:
         assert borderline.p_adjusted == pytest.approx(min(1.0, 10 * borderline.p_raw))
         assert borderline.verdict == "not_separated"
         passed = _pass_rate(family)
-        assert passed.basis == "bounded" and passed.p_raw is not None and passed.p_raw < borderline.p_raw
+        assert passed.basis == "sign_flip" and passed.p_raw is not None and passed.p_raw < borderline.p_raw
         assert passed.p_adjusted == pytest.approx(min(1.0, 11 * passed.p_raw))
         assert "11 comparisons" in family.disclosure and "Holm" in family.disclosure
 
     def test_the_same_reading_alone_is_a_separation_so_the_family_made_the_difference(self) -> None:
-        # Alone means a family of one: asked nothing, the pass rate never joins (it would move every reading's p).
-        family = _family(_bundle([BORDERLINE], questions=False))
+        # Alone means a family of one: the one reading the question is decided on.
+        family = _family(_bundle([BORDERLINE], primary=["extraction.d0"]))
 
         (alone,) = family.comparisons
         assert family.family_size == 1
         assert alone.p_adjusted == pytest.approx(alone.p_raw)
         assert alone.verdict == "improved"
-        # Asked, the question's pass rate is the family's second member, and that alone takes the separation away.
+        # The pass rate declared beside it is the family's second member, and that alone takes the separation away.
         asked = _family(_bundle([BORDERLINE]))
         (judged,) = _judged(asked)
         assert asked.family_size == 2 and judged.p_raw == pytest.approx(alone.p_raw)
@@ -319,7 +334,8 @@ class TestVerdicts:
         (single,) = _judged(thin)
         assert single.verdict == "untested"
         assert single.untested_reason is not None and "fewer than two" in single.untested_reason
-        assert _pass_rate(thin).verdict == "untested" and thin.family_size == 0
+        assert _pass_rate(thin).verdict == "untested"
+        assert thin.family_size == 2, "each was declared, so each still counts, at a luck of 1"
 
     @pytest.mark.parametrize("cases", [30, 40])
     def test_a_constant_shift_is_separated_by_the_bounded_test_with_its_interval(self, cases: int) -> None:
@@ -380,24 +396,35 @@ class TestWhatAFamilyCovers:
         assert family.merit_axes == ["cost"]
         assert not [c for c in family.comparisons if c.reading == "judged"]
 
-    def test_no_question_means_one_campaign_wide_family_over_every_reading(self) -> None:
-        """A campaign that asked nothing is not licensed to report chance differences: every comparison is one family."""
+    def test_no_question_means_the_pass_rate_alone_is_tested_and_every_other_reading_is_a_lead(self) -> None:
+        """A campaign that asked nothing is not licensed to report chance differences: it calls its pass rate and
+        nothing else (owner ruling, 2026-12-24: what decides a campaign when nobody says)."""
         bundle = _bundle([CLEAR, *[NOISE] * 9], questions=False)
 
         family = _family(bundle)
         assert bundle.multiple_comparisons.withheld is None
-        assert (family.aspect, family.merit_axes, family.family_size) == (None, [], 10)
-        assert family.disclosure.startswith("This campaign asks no question of this aspect, so every comparison")
+        assert (family.aspect, family.merit_axes, family.family_size) == (None, [], 1)
+        assert family.disclosure.startswith(
+            "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead. "
+        )
+        leads = bundle.multiple_comparisons.exploratory
+        assert leads is not None and {c.verdict for c in leads.comparisons} == {"not_separated"}
 
     def test_a_question_asked_after_the_runs_builds_the_family_one_asked_before_them_builds(self) -> None:
         """Disclosed, never enforced (owner, 2026-10-21): the same question over the same runs reads the same family,
-        corrected the same way, whenever it was asked; only the late criteria say the aspect came after them."""
-        timely = _bundle([CLEAR, *[NOISE] * 9])
-        late = _bundle([CLEAR, *[NOISE] * 9], asked_after_runs=True)
+        corrected the same way, whenever it was asked; only the late criteria say the aspect came after them, and the
+        family's sentence that its 5% does not cover that choice. Neither plans its looks: a plan declared after the
+        results is not in force."""
+        timely = _bundle([CLEAR, *[NOISE] * 9], primary=(), planned=None)
+        late = _bundle([CLEAR, *[NOISE] * 9], primary=(), planned=None, asked_after_runs=True)
 
         family = _family(late)
-        assert (family.aspect, family.family_size) == ("b", 11), "ten judged readings and the question's pass rate"
-        assert late.multiple_comparisons == timely.multiple_comparisons
+        assert (family.aspect, family.family_size) == ("b", 1), "the question's pass rate (owner ruling, 2026-12-24)"
+        said = f" {AFTER_THE_RESULTS}"
+        assert said in family.disclosure
+        unsaid = family.model_copy(update={"disclosure": family.disclosure.replace(said, "")})
+        assert unsaid == _family(timely)
+        assert late.multiple_comparisons.exploratory == timely.multiple_comparisons.exploratory
         assert late.question_declared and timely.question_declared
         (aspect,) = [said for said in late.reading_scope.late_criteria if said.criterion == "aspect"]
         assert late.first_result_at is not None
@@ -405,21 +432,44 @@ class TestWhatAFamilyCovers:
         assert timely.reading_scope.late_criteria == []
 
     def test_a_chance_difference_in_a_campaign_with_no_question_does_not_separate(self) -> None:
-        """The Done-when case, with no question declared: raw p ≈ 0.026 separates alone and not among ten."""
-        borderline = next(
-            c
-            for c in _family(_bundle([BORDERLINE, *[NOISE] * 9], questions=False)).comparisons
-            if c.name.endswith("d0")
-        )
+        """The Done-when case, with no question declared: raw p ≈ 0.026 separates alone, and among ten readings nobody
+        asked about it is a lead called nothing (owner ruling, 2026-12-24)."""
+        leads = _bundle([BORDERLINE, *[NOISE] * 9], questions=False).multiple_comparisons.exploratory
+        assert leads is not None
+        borderline = next(c for c in leads.comparisons if c.name.endswith("d0"))
         assert borderline.p_raw is not None and borderline.p_raw < 0.05
         assert borderline.verdict == "not_separated"
-        assert borderline.p_adjusted is not None and borderline.p_adjusted >= 0.05
+        assert borderline.p_adjusted is None
 
-    def test_no_control_means_no_family(self) -> None:
-        bundle = _bundle([CLEAR], control=None)
+    @pytest.mark.parametrize(
+        ("control", "graded", "said"),
+        [
+            (
+                None,
+                {"differences": [CLEAR]},
+                "No version is named the control, so nothing is compared with one here. The versions are compared with each "
+                "other in the scorecard, under By aspect, pair by pair.",
+            ),
+            # Versions are compared two by two on the pass rate alone, and a score fails no trial.
+            (
+                None,
+                {"differences": [], "accuracy": ([0.5] * 12, [0.6] * 12)},
+                "No version is named the control, so nothing is compared with one here.",
+            ),
+            (
+                "gone",
+                {"differences": [CLEAR]},
+                "The version named the control has no results here, so nothing is compared with it.",
+            ),
+        ],
+        ids=["none named", "none named and no pass rate", "no results"],
+    )
+    def test_no_control_means_no_family_and_says_where_the_versions_are_compared(
+        self, control: str | None, graded: dict[str, Any], said: str
+    ) -> None:
+        bundle = _bundle(control=control, **graded)
         assert bundle.multiple_comparisons.families == []
-        assert bundle.multiple_comparisons.withheld is not None
-        assert "No control resolved" in bundle.multiple_comparisons.withheld
+        assert bundle.multiple_comparisons.withheld == said
 
     def test_a_contrast_is_paired_with_the_control_on_its_own_rig_only(self) -> None:
         """Two rigs: each contrast cell meets the control cell of its rig, never the other's."""
@@ -491,8 +541,9 @@ def _accuracy_unranged() -> HostProfile:
 def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_why() -> None:
     """Every case 0.1 better on a measure that declares no range: no test of the mean can call that (#597).
 
-    The sign-flip reading called twelve such cases improved. Now the row is not separated, joins no family (no
-    test ran to correct), and its reason names the remedy, on the bundle and in the report's verdict words.
+    The sign-flip reading called twelve such cases improved. Now the row is not separated, counts in the family at a
+    luck of 1 (it was declared, and no test ran), and its reason names the remedy, on the bundle and in the report. The
+    question is decided on it, so its row is no lead's: it is not judged, and says why.
     """
     from threetears.evals.analysis.report.build import build_code_only_report
 
@@ -502,7 +553,7 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     (comparison,) = [c for c in family.comparisons if c.name == "field_accuracy"]
     assert (comparison.verdict, comparison.p_raw, comparison.interval) == ("not_separated", None, None)
     assert comparison.not_separated_reason == UNIFORM_MOVE_NEEDS_RANGE and comparison.untested_reason is None
-    assert family.family_size == 0 and family.n_untested == 0
+    assert family.family_size == 1 and family.n_untested == 0
 
     ranged = _family(_bundle([], accuracy=([0.8] * 12, [0.9] * 12)))
     (on_range,) = [c for c in ranged.comparisons if c.name == "field_accuracy"]
@@ -511,9 +562,9 @@ def test_a_uniform_shift_on_a_measure_with_no_range_is_not_separated_and_says_wh
     report = build_code_only_report(bundle, assembled_at="2026-10-06T00:00:00Z")
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
-    assert _text(row["verdict"]) == "clearly better"
+    assert _text(row["verdict"]) == "not judged (every case changed by the same amount)"
     (strict,) = [
-        row["strict"] for row in _table(report, "comparison_statistics").values() if row["reading"] == "Field accuracy"
+        row["called"] for row in _table(report, "comparison_statistics").values() if row["reading"] == "Field accuracy"
     ]
     assert _text(strict).startswith("No call: ") and "declaring value_range" in _text(strict)
 
@@ -546,7 +597,7 @@ def test_the_report_and_the_bundle_hold_an_immaterial_verdict_labelled() -> None
 
     # A margin on a share is stated in points, as the change it bounds is.
     assert (
-        _text(row["verdict"]).startswith("clearly better")
+        _text(row["verdict"]).startswith("shown better")
         and "immaterial: the observed delta is inside the margin of ±30 pts on Field accuracy, which does not show"
         in _text(row["verdict"])
     )
@@ -570,7 +621,7 @@ def test_an_equivalent_row_does_not_carry_the_caveat_that_contradicts_it() -> No
     table = _table(report, "comparisons")
     (row,) = [row for row in table.values() if row["reading"] == "Field accuracy"]
 
-    assert _text(row["verdict"]).endswith("within the margin (margin ±25 pts)")
+    assert _text(row["verdict"]).endswith("no worse than the margin (margin ±25 pts)")
     assert "does not show" not in _text(row["verdict"])
 
 
@@ -578,19 +629,19 @@ def test_an_equivalent_row_does_not_carry_the_caveat_that_contradicts_it() -> No
 
 
 def test_a_contrast_carries_its_interval_and_effect_size_at_the_family_level() -> None:
-    """Two judged readings and the question's pass rate, so each interval is at 1 − α/3 ≈ 98.33%, from the same paired
-    test as the p."""
+    """Two judged readings and the question's pass rate, one of them called, so every interval is at the level the two
+    still standing are read at, 1 − α/2 = 97.5%, from the same paired test as the p (owner ruling, 2026-12-24)."""
     from threetears.evals.analysis.stats import difference_interval
 
     family = _family(_bundle([CLEAR, NOISE]))
-    assert family.interval_level == pytest.approx(1 - 0.05 / 3)
+    assert family.interval_level == pytest.approx(1 - 0.05 / 2)
     clear = next(c for c in family.comparisons if c.name == "extraction.d0")
     assert clear.interval == pytest.approx(
-        difference_interval([3.0] * 12, [3.0 + d for d in CLEAR], paired=True, confidence=1 - 0.05 / 3)
+        difference_interval([3.0] * 12, [3.0 + d for d in CLEAR], paired=True, confidence=1 - 0.05 / 2)
     )
     assert clear.interval is not None and clear.interval[0] > 0, "a separation this clear excludes zero"
     assert clear.hedges_g == composite_significance([3.0] * 12, [3.0 + d for d in CLEAR], paired=True).hedges_g
-    assert "98.33%" in family.disclosure
+    assert "97.5%" in family.disclosure
 
 
 #: Two arms within a point of each other on each of 24 cases: shown inside a 25-point margin. The test reads
@@ -653,14 +704,14 @@ def test_the_means_and_counts_are_over_the_cases_the_test_read_and_the_dropped_o
     assert comparison.delta == pytest.approx(sum(accuracy[1][:9]) / 9 - 0.5)
 
 
-def test_the_campaign_wide_family_leaves_out_the_rig_s_own_readings() -> None:
+def test_a_campaign_that_asks_nothing_leaves_out_the_rig_s_own_readings() -> None:
     """With no question, every reading on a merit axis is tested — and judge_ms and cost_usd sit on none.
 
     A judged A/B once reported "judge_ms … improved on the control": the judge phase's time and the blended
     spend that includes the judge's are what it cost to MEASURE an arm, not anything the arm did.
     """
-    family = _family(_bundle([CLEAR], questions=False, apparatus=True))
-    names = {c.name for c in family.comparisons}
+    comparisons = _bundle([CLEAR], questions=False, apparatus=True).multiple_comparisons
+    names = {c.name for family in comparisons.stated_families() for c in family.comparisons}
     assert "extraction.d0" in names
     assert not names & {"judge_ms", "cost_usd", "program_cost", "async_wait_ms"}
 
@@ -681,7 +732,7 @@ def test_the_report_states_each_contrast_s_means_cases_interval_and_effect_size(
     # A share's mean is on the percent ruler, its interval in points; the level sits once in the column's header.
     assert stats["control_mean"] == pytest.approx(50.0)
     assert isinstance(stats["interval"], str) and stats["interval"].endswith(" pts")
-    assert next(column.header for column in folded.columns if column.key == "interval") == "Stricter 95% interval"
+    assert next(column.header for column in folded.columns if column.key == "interval") == "Likely range"
     hedges_g = stats["hedges_g"]
     assert isinstance(hedges_g, float) and hedges_g > 0
 

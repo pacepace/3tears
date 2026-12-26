@@ -98,12 +98,16 @@ def _luck_words(report_input: ReportInput, split: CostSplit, part: CostSource) -
     whole cost gives in its own contrast."""
     if part.luck is not None:
         return luck_said(float(part.luck))
-    withheld = any(
-        one.luck_withheld is not None
-        for one in report_input.every_contrast
-        if (one.aspect, one.arm, one.measure) == (split.aspect, split.arm, FLOOR_COST_MEASURE)
+    withheld = next(
+        (
+            one.luck_withheld
+            for one in report_input.every_contrast
+            if (one.aspect, one.arm, one.measure) == (split.aspect, split.arm, FLOOR_COST_MEASURE)
+            and one.luck_withheld is not None
+        ),
+        None,
     )
-    return LUCK_WITHHELD if withheld else LUCK_UNKNOWN
+    return LUCK_UNKNOWN if withheld is None else LUCK_WITHHELD[withheld].short
 
 
 def cost_parts(context: ChartContext) -> list[CostPart]:

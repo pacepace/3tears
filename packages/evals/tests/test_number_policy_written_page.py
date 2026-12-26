@@ -4,15 +4,19 @@ Each test holds one Kairo row of the table under "What the policy changed" (``pa
 number policy) to the text the page prints, read off its Markdown, so a reader's view of one measure is held where
 the reader meets it: every measure at one precision on the whole page, read from its uncertainty (rule 2); an
 interval in its one form, the unit once (rule 3); the fixed forms of a p, a margin and an exact zero (rule 4); and
-every heading stating the joint guarantee a corrected family holds at, the per-interval level left to Method.
+every heading saying what a level was adjusted for. A quick comparison's states the joint guarantee its intervals hold
+at; a campaign's calls hold no interval at one, so its heading states each one's own level (owner ruling, 2026-12-24).
 """
 
 from __future__ import annotations
 
+import copy
 import json
 from functools import cache
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of, strict_only
+import pytest
+
+from packages.evals.tests.report_doc_support import converted_doc, make_quick, snapshot_of, strict_only
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
 from threetears.evals.analysis.report.forms import PageForms
@@ -27,16 +31,31 @@ _KAIRO = "prototype3/kairo"
 _FAMILY_LEVEL = "{family.level}"
 
 
-def _markdown(doc: dict[str, object]) -> str:
+def _held(*, quick: bool = False, strict: bool = False) -> ReportInput:
+    """Kairo's input: ``quick``, as a comparison no campaign is decided on; ``strict``, with no likely range held, so its
+    page tables the interval each row is called on beside its adjusted p."""
+    held = copy.deepcopy(snapshot_of(_KAIRO).report_input)
+    if quick:
+        make_quick(held)
+    read = ReportInput.model_validate(held)
+    return strict_only(read) if strict else read
+
+
+def _markdown(doc: dict[str, object], *, quick: bool = False, strict: bool = False) -> str:
     """Kairo's written page for a document, as Markdown."""
-    held = ReportInput.model_validate(snapshot_of(_KAIRO).report_input)
-    return doc_page_markdown(build(ReportDoc.model_validate(doc), held, strict=True))
+    return doc_page_markdown(build(ReportDoc.model_validate(doc), _held(quick=quick, strict=strict), strict=True))
 
 
 @cache
 def _lines() -> tuple[str, ...]:
     """Kairo's written page as Markdown, line by line."""
     return tuple(_markdown(converted_doc(_KAIRO)).splitlines())
+
+
+@cache
+def _strict_lines() -> tuple[str, ...]:
+    """The same page where no likely range is held, line by line."""
+    return tuple(_markdown(converted_doc(_KAIRO), strict=True).splitlines())
 
 
 def _up(name: str) -> str:
@@ -62,7 +81,7 @@ def test_the_change_chart_s_head_reads_the_pass_rate_at_its_measure_s_precision(
 
 
 def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_precision() -> None:
-    """Change chart, qwen3.8-flash: ``-7.6 pts · -10.4 to -4.8 pts``, its likely range, at the pass rate's one precision, its
+    """Change chart, qwen3.8-flash: ``-7.6 pts · -12.9 to -1.8 pts``, its likely range, at the pass rate's one precision, its
     values table writing the unit its values are read in (rule 3: an interval alone ends on its unit), then its luck and
     what it comes to by it; the note's figure is the value's, so it is not printed twice."""
     assert (
@@ -70,19 +89,27 @@ def test_the_change_chart_reads_qwen_s_change_its_interval_and_its_note_at_one_p
             "Pass rate · September 85.3%",
             "qwen3.8-flash",
             "-7.6 pts",
-            "-10.4 to -4.8 pts",
+            "-12.9 to -1.8 pts",
             "under 0.1% of the time",
-            "clearly worse",
+            "shown worse, within the margin",
         )
         in _lines()
     )
 
 
 def test_1017_s_change_reads_as_its_prose_does() -> None:
-    """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-5.4 to -0.6 pts)``, one precision."""
+    """Prose, 1017: its drop of ``3.0`` points sits beside ``-3.0 pts (-7.4 to +2.6 pts)``, one precision. The range and the luck
+    are the campaign's call's, over its 16 comparisons (owner ruling, 2026-12-24)."""
     lines = _lines()
     assert (
-        _row("Pass rate · September 85.3%", "1017", "-3.0 pts", "-5.4 to -0.6 pts", "5% of the time", "likely worse")
+        _row(
+            "Pass rate · September 85.3%",
+            "1017",
+            "-3.0 pts",
+            "-7.4 to +2.6 pts",
+            "28% of the time",
+            "no worse than the margin",
+        )
         in lines
     )
     assert any("1017's drop of 3.0 points" in line for line in lines)
@@ -113,7 +140,7 @@ def test_the_send_message_check_keeps_its_decimal() -> None:
     lines = _lines()
     assert _row(_up("Send message or queue voice check"), "99.7%", "98.7%", "100.0%") in lines
     assert any("| Send message or queue voice check | -1.0 pts |" in line for line in lines)
-    assert any("| Send message or queue voice check | -3.6 to +1.6 pts |" in line for line in lines)
+    assert any("| Send message or queue voice check | -3.6 to +1.6 pts |" in line for line in _strict_lines())
 
 
 def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() -> None:
@@ -121,26 +148,49 @@ def test_failed_reply_notices_read_at_two_figures_of_their_interval_s_width() ->
     lines = _lines()
     assert _row("Failed-reply notices\N{NO-BREAK SPACE}↓", "0.0022", "0", "0") in lines
     assert any("| Failed-reply notices | -0.0022 notices |" in line for line in lines)
-    assert any("| Failed-reply notices | -0.0069 to +0.0025 notices |" in line for line in lines)
+    assert any("| Failed-reply notices | -0.0069 to +0.0025 notices |" in line for line in _strict_lines())
 
 
-def test_every_heading_states_the_joint_guarantee_and_method_keeps_the_per_interval_level() -> None:
-    """Interval level: a chart of the corrected contrasts heads its strict intervals ``95% interval (adjusted for 16
-    comparisons)`` where it draws those, never ``99.7%``, and their likely range by its name and level where it draws
-    that; the per-interval ``99.69%`` is Method's, at its stored precision."""
-    lines = _lines()
-    held = strict_only(ReportInput.model_validate(snapshot_of(_KAIRO).report_input))
-    strict = doc_page_markdown(build(ReportDoc.model_validate(converted_doc(_KAIRO)), held, strict=True)).splitlines()
-    heads = [line for line in strict if "interval (" in line and line.startswith("| ")]
-    assert heads and all("95% interval (adjusted for 16 comparisons)" in line for line in heads), heads
-    assert any("| Likely range, 90% |" in line for line in lines)
+@pytest.mark.parametrize(
+    ("quick", "head", "stated"),
+    [
+        (True, "Likely range", "Each likely range is read on its own, at 90%."),
+        (
+            False,
+            "Likely range (adjusted for 16 comparisons)",
+            "The 16 comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
+            "99.69%.",
+        ),
+    ],
+)
+def test_every_heading_says_what_its_range_was_adjusted_for_and_method_names_the_per_interval_level(
+    quick: bool, head: str, stated: str
+) -> None:
+    """A range of changes is headed by what it is and how many comparisons it is adjusted for, a likely range and the
+    interval a stored input's changes are called on alike, and Method names each one's level once, at its stored precision:
+    ``99.69%``, never ``99.7%`` (owner ruling, 2026-12-25)."""
+    doc = converted_doc(_KAIRO)
+    lines = _markdown(doc, quick=quick).splitlines()
+    strict = _markdown(doc, quick=quick, strict=True).splitlines()
+    heads = [line for line in strict if " (adjusted for" in line and line.startswith("| Row |")]
+    assert heads and all("| Interval it is called on (adjusted for 16 comparisons) |" in line for line in heads), heads
+    assert not any("% interval (adjusted" in line for line in [*lines, *strict])
+    beside = "The range the margin is read on is at 95%. A range marked unpaired is read on its own, at 95%."
+    assert any(f"| {head} |" in line for line in lines)
+    assert [line for line in lines if line.startswith("- **Likely ranges**")] == [
+        f"- **Likely ranges** {stated} {beside}"
+    ]
+    assert [line for line in strict if line.startswith("- **Likely ranges**")] == [
+        "- **Likely ranges** The interval a gap is called on, where that is not its likely range, is read at 99.69%. "
+        f"{beside}"
+    ]
     assert not any("99.7% (" in line or "99.7% interval" in line for line in lines)
     assert any(line.startswith("- **Intervals**") and "each interval at 99.69%" in line for line in lines)
 
 
 def test_adjusted_p_values_read_as_apa_writes_them() -> None:
     """Adjusted p: ``< 0.001 · < 0.001 · 0.50 · 1.00`` for ``< 0.000001 · 0.00008342 · 0.4996 · 1``."""
-    lines = _lines()
+    lines = _strict_lines()
     cost = _row("B · 1017", "Production cost, per 1,000 replies", "+$0.17 to +$0.81", "< 0.001")
     assert any(line.startswith(cost) for line in lines)
     assert any(
@@ -152,19 +202,22 @@ def test_adjusted_p_values_read_as_apa_writes_them() -> None:
 
 def test_a_corrected_comparison_s_interval_writes_its_unit_once() -> None:
     """Corrected comparison interval: ``-12.9 to -1.8 pts``, never ``-12.9 pts to -1.8 pts``."""
-    assert any(line.startswith("| A · qwen3.8-flash | Pass rate | -12.9 to -1.8 pts |") for line in _lines())
+    assert any(line.startswith("| A · qwen3.8-flash | Pass rate | -12.9 to -1.8 pts |") for line in _strict_lines())
 
 
-def test_only_the_family_level_key_prints_the_per_interval_level() -> None:
+@pytest.mark.parametrize("quick", [True, False], ids=["quick", "campaign"])
+def test_only_the_family_level_key_and_a_campaign_s_method_print_the_per_interval_level(quick: bool) -> None:
     """The per-interval 99.69% is the ``{family.level}`` key's, and Method's and the glossary's where they cite it:
-    Kairo's page prints it once for each time its document cites the key, and, with every such citation written out
-    in words, nowhere at all. No heading, scale line or phrase the package builds states it."""
+    Kairo's page prints it once for each time its document cites the key. With every such citation written out in words
+    a quick comparison's page prints it nowhere at all: no heading, scale line or phrase the package builds states it. A
+    campaign's prints it once, in the method line that says how its likely ranges are read, and nowhere else."""
     doc = converted_doc(_KAIRO)
     cited = json.dumps(doc).count(_FAMILY_LEVEL)
     assert cited, "Kairo's document cites the family's level, so this tests something"
-    assert "\n".join(_lines()).count("99.69%") == cited
-    worded = json.loads(json.dumps(doc).replace(_FAMILY_LEVEL, "the corrected level"))
-    assert "99.69" not in _markdown(worded)
+    worded = _markdown(json.loads(json.dumps(doc).replace(_FAMILY_LEVEL, "the corrected level")), quick=quick)
+    stated = [line for line in worded.splitlines() if "99.69" in line]
+    assert [line.startswith("- **Likely ranges** ") for line in stated] == [True] * (not quick), stated
+    assert _markdown(doc, quick=quick).count("99.69%") == cited + len(stated)
 
 
 def test_a_preference_reads_at_its_interval_s_precision() -> None:

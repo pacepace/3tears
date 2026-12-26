@@ -20,7 +20,7 @@ from typing import Any
 import pytest
 
 from threetears.evals.analysis import assemble_context_bundle
-from threetears.evals.analysis.bundle.schema import NO_QUESTION_EXPLORATORY, LateCriterion, late_criteria
+from threetears.evals.analysis.bundle.schema import LateCriterion, late_criteria
 from threetears.evals.kernel.declaration import GuardrailMargin
 from threetears.evals.analysis.campaigns import set_campaign_control, update_campaign
 from threetears.evals.analysis.report.campaign.names import AspectNames
@@ -301,7 +301,9 @@ def test_a_design_with_no_question_says_so_as_before() -> None:
 
     bundle = _bundle(fixture)
 
-    assert bundle.reading_scope.disclosure == NO_QUESTION_EXPLORATORY
+    assert bundle.reading_scope.disclosure == (
+        "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+    )
     assert bundle.reading_scope.late_criteria == [], "no question asked, and its bar was set before its readings"
 
 
@@ -327,9 +329,9 @@ def test_one_result_whose_time_cannot_be_ordered_hides_no_late_criterion_and_is_
 
 
 def test_a_guardrail_s_margin_is_timed_whatever_is_asked_and_said_once() -> None:
-    """A guardrail breached or not yet shown safe opens the first screen whether or not a question is asked, so its
-    margin is timed always. Under a question it carries the aspect's own time, which the aspect's line names, so it is
-    not said twice; with none asked it gets its one line."""
+    """A guardrail breached or not yet shown safe opens the first screen whether or not a question is asked, and the aspect's
+    pass rate is decided either way, so both are timed always. Under a question the margin carries the aspect's own time, which
+    the aspect's line names, so it is not said twice; with none asked one line names both."""
     fixture = ops_fixture()
     _asked_late(fixture)
     bundle = _bundle(fixture)
@@ -349,7 +351,11 @@ def test_a_guardrail_s_margin_is_timed_whatever_is_asked_and_said_once() -> None
         ("bar", "cost_usd"),
     ]
     late = late_criteria(unasked, bundle.first_result_at)
-    assert [(said.criterion, said.name) for said in late] == [("bar", "cost_usd"), ("guardrail", "tone")]
+    assert [(said.criterion, said.name) for said in late] == [
+        ("aspect", None),
+        ("bar", "cost_usd"),
+        ("guardrail", "tone"),
+    ]
     page = bundle.model_copy(
         update={
             "declared": unasked,
@@ -358,8 +364,8 @@ def test_a_guardrail_s_margin_is_timed_whatever_is_asked_and_said_once() -> None
     )
     # The page says it once, in the one caveat line on when its criteria were set, and Design & provenance dates it.
     assert timing_caveats([page]) == [
-        f"The bar and guardrail margin on {bundle.aspect} were set after the results there existed, so they were not "
-        "fixed in advance."
+        f"The aspect {bundle.aspect}, its bar and its guardrail margin were chosen after its results existed, so they were "
+        "not fixed in advance."
     ]
     # Its criteria table dates the margin; the test setup table beside it (cost as routed, always) never says it.
     tables = {

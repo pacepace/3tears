@@ -17,7 +17,9 @@ modifiers.
 One input and what a good answer looks like: one email and the triage a person gave it. A case is a dict, or a line
 of a `.jsonl` file, frozen once stored, which is what lets two runs over the same cases be compared. Three keys are
 reserved and never handed to the runner: `id` names the case (the report calls it by that name), `stratum` names its
-kind (a `lookalike`, say) so every reading is also split by kind, and `world` is an agent's starting state.
+kind (a `lookalike`, say) so every reading is also split by kind, and `world` is an agent's starting state. A copy of a
+case is one more repeat of it and no new case: listed under two names, which nothing notices, it counts twice and makes a
+difference look surer than it is. Two cases under one `id` are refused.
 
 ### Runner
 
@@ -35,7 +37,8 @@ Its kind is what its author declared: `-> bool`, or no annotation, grades pass o
 a numpy type) or naming `None` (`-> bool | None`), and an `async def` grader, are refused when the eval is built, and a value its kind cannot hold fails the run, naming the case:
 `None` from a pass or fail grader, or from a grader of a number anything but a finite number on its declared range. A string that is not a name is a [goal-state check](#goal-state-check) over a world. A grader that
 raises excludes its trial: it is part of the measuring setup, not the runner, and every count beside it says how many
-trials were not graded, and which.
+trials were not graded, and which. So return a fail for an answer the grader cannot parse, and never raise on it: a version
+that answers badly would lose the trials it got wrong, and look better for it.
 
 ### Judge
 
@@ -48,11 +51,14 @@ too, so it is checked against people's labels before its scores are leaned on, a
 
 A runner given as a mapping, `{"v1": ..., "v2": ...}`: each runner is an arm, every arm runs over the same cases, and
 the first key is the **control** the others are tested against. The first line is **advice**: switch, or keep what you
-run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 better than v1`,
-`v2 worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or undecided (`v2 ahead of v1, proof
-pending`), which never means "no difference". Only the question's own reading, its first grader's, is decided; every
-other reading is shown and decides nothing. A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
-elsewhere cannot pay for it.
+run. Under it each reading gets a difference, an interval and a **verdict** that names both arms: `v2 shown better than
+v1`, `v2 shown worse than v1`, `equivalent` (shown inside a margin you declared), `untested`, or not settled yet (`v2
+ahead of v1, but that could be chance; proof pending`), which never means "no difference". Only the question's own
+reading, its first grader's, is decided; every other is shown and decides nothing. (Ask none and every reading is
+decided together, so each is harder to show.) A guardrail is decided apart, `held`, `breached` or `undecided`, so a gain
+elsewhere cannot pay for it. Kept in a store, a comparison continues when you add cases, and reading it after every one
+is safe, because a case once read never changes. Judge its answers again, or change what a case asks, and it is a new
+comparison: give it a new name.
 
 ### Report
 
@@ -274,8 +280,13 @@ them as one condition.
 #### A/A check
 The control (or a candidate) run twice: launched again with `replicate=2`, in the same launch group as the arms it
 should speak for, and its second set-up read against its first on every reading the contrasts read, paired by case, as
-one two-sided family. Whatever separates the two is the test setup's, so a reading where they separated sets aside every
-`improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. It is `met` only
+one two-sided family. The two separate by the rule that calls arms, on the readings each aspect is decided on. Where one
+reading decides one aspect, a gap that would be called between two arms is never one the check stays quiet on; over
+several readings or aspects it can be. Each time it is read, it raises an alarm by luck at most 1 time in 20 for each arm
+set up again.
+Whatever separates the two is the test setup's, so a reading where they separated sets aside every
+`improved` contrast the check covers (`identical_arms_separated`), and a quiet check raises nothing. A reading that decides
+nothing shows its figures and never separates. It is `met` only
 where the two are shown equivalent at the reading's declared margin; at a handful of cases it is `undecided`, which is
 no proof the setup is sound. Readers see "the control run twice" and "A/A check".
 *Example:* the control run twice moved field accuracy by 25 points between its two set-ups, so the candidate's
@@ -530,22 +541,22 @@ agreement, never its point estimate, and an undecided one says how many more res
 #### Campaign
 What a person set out to learn, and the runs gathered to learn it (`EvalCampaign`): **one question** asked of its
 **arms**, measured on one or more **aspects**, with the **floors** a candidate is warned for crossing, in one scope.
-Membership is chosen, not queried: a run joins one aspect of a campaign, and may sit in several campaigns. The
-hierarchy is campaign → aspect → run → cell. A campaign is authored, so it is durable: no core baseline reset
-deletes it ([Stored data](adopting-a-host.md#stored-data-what-is-kept)). A campaign none of whose aspects declares
-a design is **exploratory**, and its creator says so (`exploratory=True`); that is read off the missing designs,
-never stored. One that declares a design but asks no question asks nothing, so its readings are exploratory too.
-*Example:* "Should v2 replace v1?", control v1, measured on two aspects, routing and replies. Declaring one:
-[Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects).
+Membership is chosen, not queried: a run joins one aspect of a campaign, and may sit in several campaigns. The hierarchy
+is campaign → aspect → run → cell. A campaign is authored, so it is durable: no core baseline reset deletes it ([Stored
+data](adopting-a-host.md#stored-data-what-is-kept)). A campaign none of whose aspects declares a design is
+**exploratory**, and its creator says so (`exploratory=True`); that is read off the missing designs, never stored.
+Whether it declares a design or not, a campaign that asks no question is decided on each aspect's pass rate, and every
+other reading is a lead. *Example:* "Should v2 replace v1?", control v1, measured on two aspects, routing and replies.
+Declaring one: [Measuring soundly](measuring-soundly.md#declare-the-campaign-its-question-arms-and-aspects).
 
 #### Aspect
 One place a campaign's question is measured (`Aspect`): a template, the runs gathered on it, its **margin** (how
-far, in points of the pass rate, a candidate may fall below the control there before it is shown worse) and its
+far, in points of the pass rate, a candidate may fall below the control there and still be accepted) and its
 **design** (the axes it varies, what it held fixed, the merit axes its readings are tested on, its bars). Each
 aspect is read on its own, against the same control, and keeps its own pre-registration time (`asked_at`), which
 also dates its bars and a margin or floor declared with it. A criterion set after the aspect's first stored result
-reads as one set before it, and every page names it once with its time (`reading_scope.late_criteria`); when the
-runs ran never counts. A campaign adopting another's aspect (`aspects_from`) keeps those times, so it reads as the
+reads as one set before it, primary readings aside, and every page names it once with its time
+(`reading_scope.late_criteria`); when the runs ran never counts. A campaign adopting another's aspect (`aspects_from`) keeps those times, so it reads as the
 campaign declared before the runs did; whatever it adds is dated when it is added. (Known gap: an aspect adopted from
 a campaign that asked no question keeps that time when the adopting campaign first asks it one, so being put to the
 question after its readings is not named.) A campaign stored before aspects
@@ -559,7 +570,7 @@ broken floor is the first line of the page. It never removes an option, blocks o
 the writer recommends, and a person decides. Read `broken` on an asked aspect, it caps the candidate's standing in
 code's dominance read (`options_dominance`): a candidate shown better there is read not shown no worse, and the
 reason names the floor. An `unclear` floor caps nothing. Held on every floor of every asked aspect, each declaring one, a candidate is shown no worse,
-which licenses the writer to recommend it as a separated gain does: a floor is how a campaign asks "no worse?".
+which licenses the writer to recommend it as a shown gain does: a floor is how a campaign asks "no worse?".
 
 #### Campaign kind
 What a campaign can decide, read off its arms and never declared (`campaign_kind`):
@@ -567,7 +578,7 @@ What a campaign can decide, read off its arms and never declared (`campaign_kind
 | Kind | Arms | Code reports, per aspect | The writer |
 |---|---|---|---|
 | measurement | one | each measure with its interval, and each bar met or missed | a status report: the arm against its bars and thresholds; no recommendation |
-| choice | two or more, no control | every pair's difference with its interval, and which arm is shown ahead | picks an arm, or says no clear winner |
+| choice | two or more, no control | every pair's difference with its interval, and which arm is shown better | picks an arm, or says no clear winner |
 | change | a control and candidates | each candidate against the control: shown better, shown worse, no worse than the margin or unclear | recommends a switch or keeping the control |
 
 A margin and a relative floor read a candidate against a control, so a campaign naming none is refused either,
@@ -606,15 +617,15 @@ identity version it is **stale**: the bundle says it cannot be resolved (`contro
 address it again from a run. A candidate arm nobody named is read off the runs: each other variant among them is
 one. *Example:* the v1 arm.
 
-#### Delta, interval and adjusted p
+#### Delta, luck and interval
 What a comparison reports for each arm against the control, per reading. The **delta** (the report's **Change**
 column) is the arm's mean minus the control's, over the cases the test read: in points for a rate, in the reading's
-own unit otherwise. Its **interval** is where the true difference plausibly lies, widened so that every interval
-tested together holds at once, 95% of the time. The **adjusted p** (Holm's, in the folded Statistics table) is the
-p-value corrected for every comparison in its family. A separation needs that p below 0.05 and an interval that
-excludes zero. A design that declares its **primary readings** (`AspectDesign.primary_readings`) makes its family those
-readings alone; every other reading is read in an exploratory family, corrected on its own, shown in a table of its own
-and never part of the decision. See [reading a comparison](reading-reports.md#reading-a-comparison).
+own unit otherwise. Its **luck** is how often two versions that behave alike would differ this much on any comparison the
+campaign is decided on. At 5% or less the gap is **shown**. Its **interval** is how big the difference could be, and leaves
+out zero exactly where the gap is shown. A campaign is decided on each aspect's pass rate, or on the **primary readings** its
+design names (`AspectDesign.primary_readings`); every other reading is a **lead**, with its own figures and no verdict. See
+[what "shown" promises](measuring-soundly.md#when-a-gap-is-shown-and-what-that-promises).
+*Example:* v2 passes 24 points fewer at a luck of 2%: shown worse.
 
 #### Advice
 What to do on a comparison, said above its verdict on the first grader's reading: `switch` to the candidate once the
@@ -623,18 +634,20 @@ while it is still ahead, and whenever the verdict has decided it better; `keep` 
 anyone looks, if the candidate is not really better (on a question with a margin: if it is worse by more than the
 margin, read as that share of the reading's scale: 5 points are 0.2 of a 1 to 5 score), the advice says switch at most one time in three, or one time in ten for a switch declared hard to undo. A
 program reads
-it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and fails too on advice to
-keep the control that rests on strong evidence the candidate is worse. See
+it as `Result.contrasts()`'s `advice`; the gate reads the verdict, and on a question about a score fails too on advice to
+keep the control that rests on strong evidence the candidate is worse. With several candidates every bar is multiplied by
+their number; with no question asked, by every comparison tested together, one for each candidate on every reading. On a
+score with no question, or one set after the results, it is doubled. See
 [reading a comparison](reading-reports.md#a-small-comparison-on-the-quick-path).
 
 #### Verdict
-What a comparison's evidence supports, per arm and reading: **separated** (printed `v2 better than v1` or `v2 worse
-than v1`, each arm by its label), **undecided** (typed `not_separated`: on a comparison an `Eval` runs, `v2 ahead
-of v1, undecided` with its change, interval and graded evidence; elsewhere by its luck, `v2 likely worse than v1`, or
-with no luck figure as undecided, which never means "no difference"), **equivalent** (shown inside a margin the measure declares, and the only verdict that says "good
-enough"), or **untested** (no test could decide). A report names, under Not tested, each measure that declares no
-margin and so can never read equivalent. A guardrail is decided apart, as `held`, `breached` or `undecided`, and a bar as `cleared`, `missed` or
-`undecided`. Each is also a typed value a program reads (`Result.verdicts()`), which the printed words are
+What a comparison's evidence supports, per arm and reading: **shown** better or worse (printed `v2 shown better than
+v1` or `v2 shown worse than v1`, each arm by its label), **not shown** (typed `not_separated`, and said by its luck:
+`v2 likely worse than v1, not shown`, then past 10% `no clear difference`, or on a comparison an `Eval` runs `v2 ahead of
+v1, but that could be chance`; none of them means the two are the same), **no worse than the margin** (typed
+`equivalent`: shown inside a declared margin, and the only verdict that says "good enough"), or **untested** (no test could
+decide). A report names, under Not tested, each measure that declares no margin and so can never read equivalent. A
+guardrail is decided apart, as `held`, `breached` or `undecided`, and a bar as `cleared`, `missed` or `undecided`. Each is also a typed value a program reads (`Result.verdicts()`), which the printed words are
 rendered from. See [reading a comparison](reading-reports.md#reading-a-comparison).
 
 #### Miss
@@ -647,9 +660,11 @@ comparison); [rung 1](ladder.md#rung-1-your-own-function) says how to read them.
 #### Analysis bundle
 Everything code computed about one aspect of a campaign, assembled once and fingerprinted
 (`AnalysisContextBundle`, its `aspect` naming which), so two reads of the same fingerprint read the same evidence. A
-campaign of several aspects is assembled one aspect at a time (`assemble_context_bundle(..., aspect=...)`). The CLI's
-`bundle` prints it inside a `BundleInspection` wrapper (campaign, scope, fingerprint, and the bundle as its `bundle`
-field); save the bundle alone with `bundle.to_json()`.
+campaign's rows are called together over all its aspects, so read one with
+`inspect_campaign_bundle(host, campaign_id, scope_id, aspect=...)`, which assembles them all; one aspect assembled
+alone (`assemble_context_bundle(..., aspect=...)`) shows its numbers and calls nothing better or worse. The inspection,
+which the CLI's `bundle` prints too, is a `BundleInspection` (campaign, scope, fingerprint, and the bundle as its
+`bundle` field); save the bundle alone with `bundle.to_json()`.
 
 #### Report snapshot
 A campaign's bundles, built into the report input and frozen as one stored document the analyst's tools read. It is
@@ -677,8 +692,10 @@ stated beside the lead, and does not lower the form by itself.
 
 #### Trial
 One case run once on one arm — one stored result. It is passed, failed (the candidate's failure: its model, its
-budget, a check or a judged dimension) or lost (the test setup's: the harness faulted, the judge could not tell, or
-the judge's reply was cut off at its cap). A lost trial says nothing about the candidate.
+budget, a check or a judged dimension) or lost (the test setup's: the harness faulted, the grader raised, the judge could
+not tell, or the judge's reply was cut off at its cap). A lost trial counts for neither arm, which is fair only where what
+lost it has nothing to do with the answer. So where the lost trials could close a gap, or one arm lost clearly more of them
+than the other, the report calls that gap nothing, says how many each arm lost, and is settled by a run that loses fewer.
 
 #### Decision surface
 The campaign's measured analysis cells (one `CellFacts` each) and the bars they were held to, frozen when

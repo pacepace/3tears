@@ -96,8 +96,8 @@ Run a comparison again under its name, into the same store, and it continues: th
 only what is missing runs. So when a reading is undecided, add cases to the end of the file and run it again, as often as
 you like, with nothing declared first. Each comparison of the arms on a pass rate, or on a score within its declared
 range, keeps its error rate however often you look: the order the cases are read in is fixed before any answer, and the
-bet that reads them needs no count declared ahead. The price is somewhat wider intervals than a test planned for one
-look. Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
+bet that reads them needs no count declared ahead. More cases find a gain of ten points or so, seldom one of two or three
+([what a few cases can do](reading-reports.md#a-small-comparison-on-the-quick-path)). Guardrails, floors, each arm's own rate, cost and latency are read at the cases run so far, and looking at those
 again is not covered.
 
 **After an edit, give the arm or the eval a new name** (`v2` becomes `v3`), and every case runs again. Two kinds of change
@@ -130,6 +130,8 @@ had already imported. That is why the name is the habit and the notice is the ba
   and it finishes what is missing. The first Ctrl+C lets the cases in flight finish; a second stops at once, and the ones
   it cut run again. If the comparison could not be filed, stderr says so (`the comparison was not filed`), and the next
   run may run cases you have already seen.
+- **Where a page asks for a new comparison**, as when its cases disagree or too many trials were not graded, give the eval
+  a new name. Continued under its old one, it plays none of the trials it holds again.
 - **`store=":memory:"`** keeps nothing, so each run there is a new comparison, and the print says so.
 - **A comparison an earlier version stored** recorded none of this, or read code by other rules. A `Model.prompt` arm, a
   log or a judge that recorded nothing starts a new comparison once; a function's continues, and is not known.
@@ -252,27 +254,33 @@ outcome `--fail-on` names occurred:
 | Outcome | Fails on |
 |---|---|
 | `regressed` | a contrast shown worse than the control |
-| `strong-evidence-worse` | a contrast not decided, on the reading the advice is read on, where the advice is to keep the control and the evidence that the arm is worse is strong (10 or more) |
+| `strong-evidence-worse` | a score the advice rests on, not decided, where the advice is to keep the control and the page calls the evidence that the arm is worse strong: 10 or more for each comparison tested together, 20 on a score with no question or one set after the results |
 | `not-separated`, `untested` | a contrast the evidence could not decide |
 | `breached` | a guardrail shown worse than the control by more than its margin |
 | `undecided-guardrail` | a guardrail neither shown held nor breached |
 | `missed`, `undecided-bar` | a bar a cell is shown to miss, or not shown to clear or miss |
 
 The default is `--fail-on regressed,strong-evidence-worse,breached,undecided-guardrail`: a regression and a breach must
-not ship, strong evidence of a regression goes with advice to keep the control, and a guardrail not shown held is not
-known to be safe. Advice to keep the control on weaker evidence never fails a build.
+not ship, and a guardrail not shown held is not known to be safe. A pass or fail question needs no
+`strong-evidence-worse`, since the test that reads it finds a drop as readily as a gain. A score's leans toward the gain
+([why](reading-reports.md#a-small-comparison-on-the-quick-path)), so strong evidence of a drop fails the build before the
+drop is shown. Advice to keep the control on weaker evidence never fails a build. Nor does a drop that is shown and is
+also shown to be inside the margin the campaign accepts: the gate prints it as accepted, `v2 shown worse than v1,
+within the margin`. A smaller drop, shown inside the margin and not shown worse, passes too, whatever `--fail-on` names.
+Either way the gate says so where that margin was set after the results or the version breaks a floor.
 
-**How often strong evidence fails a build whose versions are identical** (a pass/fail check, 8 to 100 cases, each run
-once):
+**How often a build of two identical versions fails.** On a pass or fail question, at most 2.5% of the time over all the
+candidates, however often it is read. On a score, whose worst case is a value at one end of its range or the other (8 to 100
+cases, each run once):
 
 | Read | 1 candidate | 2 candidates | 3 candidates |
 |---|---|---|---|
-| once | up to 1.3% | up to 2.5% | up to 3.5% |
-| again after every 4 cases | up to 5.5% | up to 9.6% | up to 13% |
-| again after every case | up to 6.7% | up to 12% | up to 16% |
+| once | up to 1.3% | up to 1.2% | up to 1.0% |
+| again after every 4 cases | up to 5.5% | up to 5.1% | up to 4.4% |
+| again after every case | up to 6.7% | up to 6.5% | up to 5.6% |
 
-It can never do so more than one time in ten for each candidate, however often it is read. To fail on the proof alone,
-leave `strong-evidence-worse` out of `--fail-on`.
+However often it is read, that stays under one time in ten. To fail on the proof alone, leave `strong-evidence-worse` out of
+`--fail-on`.
 
 A verdict left undecided that `--fail-on` does not name exits `0`, and the gate prints it as undecided, never as
 passed. To require every arm be shown improved or equivalent,
@@ -280,6 +288,12 @@ add `not-separated,untested`. `--reading` gates only the readings it names. A ca
 (no control, no bar, no guardrail) is refused. In code, `Result.gate()` and `gate_verdicts()` do the same. They read
 verdicts, and a run that did not finish has none to fail, so a build of your own exits by `Result.exit_code()`, which
 fails that too ([rung 3d](ladder.md#rung-3d-the-gate-in-ci)).
+
+**A spent plan of looks calls nothing.** Read more often than its design plans, an aspect calls nothing better or worse, so a
+gate that failed at the planned look may read undecided after more cases are added. It exits `0`, as any undecided verdict
+`--fail-on` does not name, says that the plan is spent, and says to ask the question again of a new campaign. Where not
+every look could be counted, as when a run was deleted before its look was recorded, the gate says how many there were at
+least.
 
 **Results about code known to have changed never pass**, whatever the verdicts are and whatever `--fail-on` names: the
 gate exits `4` and leads with what changed. Every door agrees: `Result.gate()`, `Result.exit_code()`, an eval file's exit,
@@ -500,7 +514,7 @@ argument (below). By default they are interleaved: every arm is prepared, then a
 launches one arm after another and `concurrent` launches them all at once, each its own launch. To compare latency,
 also declare `measure_latency`, which every arm's launch takes and which runs the arms sequential. Launched one after
 another or all at once, each run joins the named campaign as it is created; interleaved, every run joins once all
-the arms are prepared and started. That campaign is created exploratory, since a sweep takes no design, and its readings are leads: to ask a
+the arms are prepared and started. That campaign is created exploratory, since a sweep takes no design, so its pass rates decide it and every other reading is a lead: to ask a
 question of what it found, `campaign_create` an aspect over the sweep's runs (`run_ids` from `job_poll`) with its arms
 named by `from_run_ids`; its readings read as any others do, and the page names each criterion it sets after the runs' results were stored. Its one job's progress counts the arms launched and finished, and a `job_cancel` stops
 the arms in flight and launches none after them ([the first drains, a second cuts](#a-cancel-drains-then-cuts)). An arm refused at its launch, or whose run ends `failed`, ends

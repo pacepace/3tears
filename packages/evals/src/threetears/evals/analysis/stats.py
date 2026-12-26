@@ -1806,6 +1806,24 @@ def difference_interval(
     return low, high
 
 
+#: How far a change may sit past an interval's end and be taken for the end itself: past what the search for one resolves.
+INTERVAL_ROUNDING = 1e-6
+
+
+def interval_holds(interval: tuple[float, float] | None, change: float | None) -> bool:
+    """Whether the change over all of a comparison's cases lies inside an interval drawn from every read of them. Where it
+    does not, or no gap was left in the interval, the earlier cases and the later ones show different changes, and neither
+    speaks for them all.
+
+    :param interval: The interval; None where nothing was left in it.
+    :param change: The change over all the cases; None where there is none.
+    :return: True where the interval holds the change.
+    """
+    if interval is None or change is None:
+        return False
+    return interval[0] - INTERVAL_ROUNDING <= change <= interval[1] + INTERVAL_ROUNDING
+
+
 def interval_permits_separation(interval: tuple[float, float] | None) -> bool:
     """Whether a separation may stand beside this interval on the difference: it excludes zero, or there is none.
 
@@ -2220,7 +2238,6 @@ def bounded_difference_interval(
     confidence: float = INTERVAL_LEVEL,
     planned_n: int | None = None,
     mixture: bool = False,
-    current: bool = False,
 ) -> tuple[float, float] | None:
     """The interval on ``mean(b) − mean(a)`` from the bounded test by betting, valid at every n on a declared range.
 
@@ -2253,8 +2270,6 @@ def bounded_difference_interval(
     :param planned_n: The cases the bet was fixed for before the first pair, the pairs given in the order bet on;
         None for a bet over these pairs alone, in :func:`bet_order` of their count.
     :param mixture: Read the mixture bet's interval, over the pairs in the order given.
-    :param current: With ``mixture``, read every difference on the hedged capital now rather than on the most it
-        ever reached: still a confidence sequence, always holding the observed difference.
     :return: ``(low, high)``, or None with fewer than two values a side, or a value outside the declared range.
     :raises ValueError: ``planned_n`` on an unpaired reading, or below the pairs given; ``mixture`` unpaired or with
         ``planned_n``.
@@ -2273,9 +2288,7 @@ def bounded_difference_interval(
         width = float(high - low)
         diffs = [y - x for x, y in zip(a, b)]
         if mixture:
-            kept = _hedged_interval(
-                _scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence, current=current
-            )
+            kept = _hedged_interval(_scaled_to_unit(diffs, (-width, width), ordered=True), 1.0 - confidence)
             return None if kept is None else (-width + 2.0 * width * kept[0], -width + 2.0 * width * kept[1])
         return _bounded_mean_interval(diffs, (-width, width), alpha=tail, planned_n=planned_n)
     bounds = (float(low), float(high))
@@ -2731,18 +2744,8 @@ def bet_evidence(
     :return: ``(upward, downward)``, each at least 0; None with fewer than two pairs, samples of different lengths, or
         a value outside the declared range.
     """
-    a = [exact_decimal(v) for v in sample_a]
-    b = [exact_decimal(v) for v in sample_b]
-    if len(a) < 2 or len(a) != len(b):
-        return None
-    low, high = exact_decimal(value_range[0]), exact_decimal(value_range[1])
-    if high <= low or any(not low <= v <= high for v in (*a, *b)):
-        return None
-    width = float(high - low)
-    scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)[-1]
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)[-1]
-    return math.exp(up), math.exp(down)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    return None if paths is None else (math.exp(paths[0][-1]), math.exp(paths[1][-1]))
 
 
 def advice_path(
@@ -2774,7 +2777,7 @@ def advice_path(
     :param sample_a: The control's per-case values, in the order bet on.
     :param sample_b: The arm's, aligned with ``sample_a``, the side whose rising mean the advice switches to.
     :param value_range: The reading's declared inclusive bounds.
-    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, times the arms read).
+    :param bar: The evidence the advice switches at (:data:`ADVICE_BARS`, once for each comparison read together).
     :param margin: How far below ``a`` the declared question lets ``b`` fall, in the reading's units; 0 for a question
         that asks whether ``b`` does better.
     :return: The advice after each pair (True for switch), in order; None with fewer than two pairs, samples of
@@ -2835,6 +2838,53 @@ def bet_decided_at(
         read (as :func:`bet_evidence`).
     """
     _check_toward(toward, mixture=True)
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    threshold = math.log(1.0 / alpha)
+    log_up, log_down = math.log(toward), math.log1p(-toward)
+    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
+        if hedged >= threshold:
+            upward = up[index] + log_up >= down[index] + log_down
+            return index + 1, upward, math.exp(up[index] if upward else down[index])
+    return None
+
+
+def bet_reached(
+    sample_a: Sequence[float | Fraction],
+    sample_b: Sequence[float | Fraction],
+    *,
+    value_range: tuple[float, float],
+    upward: bool,
+) -> float | None:
+    """The most the even hedge of the mixture bet ever held over paired samples read in the order given, at a read where one
+    side carried it: that ``mean(b) > mean(a)`` (``upward``), or that it is below. It reaches ``1/alpha`` exactly where
+    :func:`bet_decided_at` first decides for a side, or later, at a read that side led; and it is never more than the most the
+    hedge held at all, so versions alike in the mean ever bring it to ``c`` at most ``1/c`` of the time.
+
+    :param sample_a: The control's per-case values, in the order bet on.
+    :param sample_b: The arm's, aligned with ``sample_a``.
+    :param value_range: The reading's declared inclusive bounds.
+    :param upward: The side.
+    :return: The capital, 1 where that side never led; None where the samples cannot be read (as :func:`bet_evidence`).
+    """
+    paths = _mixture_paths(sample_a, sample_b, value_range=value_range)
+    if paths is None:
+        return None
+    up, down = paths
+    log_half = math.log(0.5)
+    hedged = _log_add_exps([u + log_half for u in up], down, log_half)
+    led = [held for held, above, below in zip(hedged, up, down, strict=True) if (above >= below) == upward]
+    return math.exp(min(max(led, default=0.0), _MOST_LOG_EVIDENCE))
+
+
+def _mixture_paths(
+    sample_a: Sequence[float | Fraction], sample_b: Sequence[float | Fraction], *, value_range: tuple[float, float]
+) -> tuple[list[float], list[float]] | None:
+    """The log capital of the mixture bet's two sides after each pair, against no difference in the means: that ``b`` is
+    above, and that it is below. None with fewer than two pairs, samples of different lengths, or a value outside the
+    declared range."""
     a = [exact_decimal(v) for v in sample_a]
     b = [exact_decimal(v) for v in sample_b]
     if len(a) < 2 or len(a) != len(b):
@@ -2844,15 +2894,180 @@ def bet_decided_at(
         return None
     width = float(high - low)
     scaled = _scaled_to_unit([y - x for x, y in zip(a, b)], (-width, width), ordered=True)
-    up = _mixture_log_path(scaled, 0.5)
-    down = _mixture_log_path([1.0 - z for z in scaled], 0.5)
-    threshold = math.log(1.0 / alpha)
-    log_up, log_down = math.log(toward), math.log1p(-toward)
-    for index, hedged in enumerate(_log_add_exps([u + log_up for u in up], down, log_down)):
-        if hedged >= threshold:
-            upward = up[index] + log_up >= down[index] + log_down
-            return index + 1, upward, math.exp(up[index] if upward else down[index])
-    return None
+    return _mixture_log_path(scaled, 0.5), _mixture_log_path([1.0 - z for z in scaled], 0.5)
+
+
+#: How hard the direction bet stakes on a case, as the multiples of its gap :func:`direction_bet` averages over: the least
+#: pay where many cases each move a little, ``16`` where a few move a lot. Any fixed set is valid. On cases run once every
+#: gap is a whole case, and a stake too big for the difference loses more on the cases that fall the other way than it wins,
+#: so its evidence shrinks as cases are added: from 60%, ``1/4`` gains on a drop of 5.5 points or more, ``1`` only from 21.
+_DIRECTION_SIZES = (0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0)
+
+#: The most two cases' gaps, or a sum of them, sit apart and still count as the same: a third off by a float's last digits
+#: is a third.
+_SAME_GAP = 1e-9
+
+#: The most evidence stored, as a log: a thousand agreeing cases would otherwise run past what a float holds.
+_MOST_LOG_EVIDENCE = 700.0
+
+#: How many times the direction bet's interval halves the bracket each of its ends is searched for in: to a millionth of a
+#: point, past any digit printed.
+_DIRECTION_HALVINGS = 28
+
+
+class DirectionBet(NamedTuple):
+    """What the bet on which way each case falls holds, over a yes/no reading's cases in the order they were added
+    (:func:`direction_bet`): one figure per side after every case, which the decision, the advice, the evidence shown and
+    the interval all read, so none of them can part.
+
+    **What it promises.** Versions that behave alike on each case are as likely to differ one way there as the other, whatever
+    the size of the difference, so neither side's evidence grows on average at any case. Each side starts at a half, so it
+    ever reaches ``c`` at most ``1 / 2c`` of the time and the two together at most ``1 / c`` (Ville's inequality), however
+    often it is read. It says nothing of versions that differ case by case and are alike on average: a claim about the mean
+    ("no worse than a margin") reads :func:`bounded_mean_p`, never this.
+
+    **What it does not.** Reading often is safe; it does not make every difference show. On cases run once a drop under about
+    5 points may never be decided however many are added (:data:`_DIRECTION_SIZES`). A planned campaign is the place for a
+    difference that small.
+
+    :ivar lows: Each case's gap, the arm's share less the control's, its unread trials counted against the arm.
+    :ivar highs: The same with them counted for it; ``lows`` where every trial was read.
+    :ivar up: The evidence that the arm is above the control, after each case.
+    :ivar down: The evidence that it is below.
+    """
+
+    lows: tuple[float, ...]
+    highs: tuple[float, ...]
+    up: tuple[float, ...]
+    down: tuple[float, ...]
+
+    @property
+    def evidence(self) -> tuple[float, float]:
+        """The evidence held now that the arm is above the control, and that it is below."""
+        return self.up[-1], self.down[-1]
+
+    @property
+    def p(self) -> float:
+        """One over the most either side's evidence ever reached, a two-sided p valid however often it is read."""
+        return min(1.0, 1.0 / max(*self.up, *self.down))
+
+    def reached(self, *, upward: bool) -> float:
+        """The most one side's evidence ever was, after any case: that the arm is above (``upward``), or that it is below."""
+        return max(self.up if upward else self.down)
+
+    def decided_at(self, bar: float) -> tuple[int, bool, float] | None:
+        """When a side's evidence first reached ``bar``: after how many cases, whether it was the arm's being above, and
+        the evidence then. It stands once made, however the evidence moves after. None where neither ever did."""
+        for count, (up, down) in enumerate(zip(self.up, self.down), start=1):
+            if max(up, down) >= bar:
+                return count, up >= down, max(up, down)
+        return None
+
+    def advises(self, bar: float, *, upward: bool = True) -> bool:
+        """Whether to switch to the arm now: its evidence on its better side (``upward`` where higher is better) reached
+        ``bar`` after some case, and it is still ahead there."""
+        ahead = math.fsum(self.lows) > _SAME_GAP if upward else math.fsum(self.highs) < -_SAME_GAP
+        return ahead and self.reached(upward=upward) >= bar
+
+    def interval(self, bar: float) -> tuple[float, float] | None:
+        """How big the gap could be: every gap that no read so far has ruled out, one read after each case.
+
+        **What one read rules out.** This bet turned around rules out a gap which, taken off each case, leaves a side's
+        evidence at ``bar``. That alone takes every case to shift alike, up to noise as likely either way, and a version that
+        passes nearly everything can only fall: read after every case, the turned bet leaves a true drop from 95% to 85%
+        out of its 95% in 16% of comparisons, nearly always by understating it. So a gap is ruled out only where the
+        mixture bet (:func:`bounded_difference_interval`), which holds for any cases, rules it out at the same level too.
+        The one exception is a read at which this bet leaves zero out and the mixture bet does not yet: this bet's end
+        stands there, or the call it makes would stand beside an interval that reaches zero.
+
+        **What reading them together gives.** The interval leaves zero out exactly where a side's evidence ever reached
+        ``bar`` (:meth:`decided_at`), so a call and its interval cannot part, and it only narrows as cases are added. Read
+        after every case to 100, at gaps from 3 to 97 points, it leaves the true gap out at some read in at most 2.5% of
+        comparisons (``test_shown_rule_delivers.py``).
+
+        :param bar: The evidence a decision takes, one over the share of comparisons the interval may miss in.
+        :return: ``(low, high)``; None where the reads have ruled out every gap between them, as they do once both sides'
+            evidence has reached ``bar``.
+        """
+        low, high = _least_open(self.lows, self.up, bar), -_least_open([-gap for gap in self.highs], self.down, bar)
+        return (low, high) if low <= high else None
+
+
+def direction_bet(
+    control: Sequence[float],
+    arm: Sequence[float],
+    *,
+    highest: tuple[Sequence[float], Sequence[float]] | None = None,
+) -> DirectionBet:
+    """Bet on which way each case of a yes/no reading falls, staking more where its gap is bigger (:class:`DirectionBet`).
+
+    On a case whose gap is ``d`` the bet that the arm is above multiplies its capital by ``1 + tanh(size * d)`` and the
+    other side's by ``1 - tanh(size * d)``, for each of :data:`_DIRECTION_SIZES`; a side's evidence is the average over
+    them, times the half it starts with.
+
+    :param control: The control's share of trials passed on each case, in the order the cases were added. A trial nobody
+        could read is counted so the gap is lowest: held here, and not on the arm's side.
+    :param arm: The arm's, aligned with it.
+    :param highest: Both sides again with those trials counted the other way; None where every trial was read. Each side's
+        evidence is then the one that holds whichever way they went.
+    :return: The bet, read after every case.
+    :raises ValueError: No case, or sides of different lengths.
+    """
+    lows, highs = (
+        tuple(float(b) - float(a) for a, b in zip(*sides, strict=True))
+        for sides in ((control, arm), highest or (control, arm))
+    )
+    if not lows or len(lows) != len(highs):
+        raise ValueError(f"a bet reads the same cases both ways, at least one: {len(lows)} and {len(highs)}")
+    return DirectionBet(
+        lows, highs, tuple(_direction_evidence(lows)), tuple(_direction_evidence([-gap for gap in highs]))
+    )
+
+
+def _direction_evidence(gaps: Sequence[float]) -> list[float]:
+    """The evidence after each case that its gaps lie above zero."""
+    # log(1 + tanh x), written so that no gap, however far from the centre tried, rounds to a stake that loses everything.
+    log1p, exp, log2 = math.log1p, math.exp, math.log(2.0)
+    paths = [list(accumulate([log2 - log1p(exp(-2.0 * size * gap)) for gap in gaps])) for size in _DIRECTION_SIZES]
+    return [
+        math.fsum(exp(min(held, _MOST_LOG_EVIDENCE)) for held in each) / (2.0 * len(_DIRECTION_SIZES))
+        for each in zip(*paths, strict=True)
+    ]
+
+
+def _least_open(gaps: Sequence[float], evidence: Sequence[float], bar: float) -> float:
+    """The least gap that no read of the cases in order has ruled out as too small (:meth:`DirectionBet.interval`).
+
+    :param gaps: Each case's gap, in the order the cases were added.
+    :param evidence: The direction bet's evidence that they lie above zero, after each.
+    :param bar: The evidence a gap is ruled out at.
+    :return: The gap; zero or less exactly where ``evidence`` never reached ``bar``.
+    """
+    scaled = [(gap + 1.0) / 2.0 for gap in gaps]
+    means = [total / count for count, total in enumerate(accumulate(gaps), start=1)]
+    threshold = math.log(bar)
+
+    def by_the_mixture(centre: float) -> list[bool]:
+        held = _hedged_log_path(scaled, (centre + 1.0) / 2.0)
+        return [capital >= threshold and mean > centre for capital, mean in zip(held, means, strict=True)]
+
+    at_zero = by_the_mixture(0.0)
+    # Where this bet leaves zero out and the mixture bet does not, its own end stands.
+    alone = [held >= bar and not other for held, other in zip(evidence, at_zero, strict=True)]
+
+    def ruled_out(centre: float) -> bool:
+        reached = [held >= bar for held in _direction_evidence([gap - centre for gap in gaps])]
+        if any(own and hit for own, hit in zip(alone, reached, strict=True)):
+            return True
+        return any(reached) and any(a and b for a, b in zip(reached, by_the_mixture(centre), strict=True))
+
+    # Zero is asked first, so that the end lies off it exactly where the evidence ever reached the bar.
+    decided = any(held >= bar for held in evidence)
+    refused, held = (0.0, 1.0) if decided else (-1.0, 0.0)
+    for _ in range(_DIRECTION_HALVINGS):
+        centre = (refused + held) / 2.0
+        refused, held = (centre, held) if ruled_out(centre) else (refused, centre)
+    return held if decided or refused > -1.0 else -1.0
 
 
 def _check_planned(planned_n: int | None, *, paired: bool, given: int) -> None:
@@ -3072,8 +3287,9 @@ EVIDENCE_STEPS = (3.0, 10.0)
 #: The evidence the advice switches at (:func:`advice_path`), by how easy the switch is to undo: the evidence words' own
 #: steps, so the bars never drift from the grades a reader sees. ``easy`` (the default) switches at moderate evidence and
 #: says switch to an arm that is not better at most one time in three, however often it is read; ``hard`` at strong, at
-#: most one time in ten. With several arms read against one control the bar is this times their count, so the chance any
-#: arm that is not better is advised stays the same (the mean of their e-values is an e-value).
+#: most one time in ten. With several comparisons read together the bar is this times their count
+#: (``comparisons.tested_together``), so the chance any arm that is not better is advised stays the same (the mean of their
+#: e-values is an e-value).
 ADVICE_BARS: Mapping[Literal["easy", "hard"], float] = MappingProxyType(
     {"easy": EVIDENCE_STEPS[0], "hard": EVIDENCE_STEPS[1]}
 )
@@ -3147,15 +3363,9 @@ def _hedged_p(scaled: Sequence[float], m: float, toward: float = 0.5) -> float:
     return _capital_p(_hedged_log_path(scaled, m, toward))
 
 
-def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = False) -> tuple[float, float] | None:
+def _hedged_interval(scaled: Sequence[float], alpha: float) -> tuple[float, float] | None:
     """Every rescaled mean the even hedge has never rejected at ``alpha`` over the values read so far, as an interval
     on ``[0, 1]``: the confidence sequence's reading at this many values, covering at every count at once.
-
-    ``current`` reads each mean on the capital now, not on the most it ever reached: every mean whose hedged capital
-    at this count is below ``1/alpha``. That too is a confidence sequence (the true mean is outside it at some count only
-    where its capital reached ``1/alpha`` at that count, which Ville's inequality bounds at ``alpha`` over every count
-    together), wider than the running intersection, and it always holds the values' mean, whose capital never exceeds
-    1 (each bet's log capital there is at most the sum of its stakes times ``z − mean``, which is zero).
 
     Found from a mean it keeps (the values' mean, else the first of 63 evenly spaced points it keeps) by bisection
     toward each end, as :func:`bounded_mean_lower_bound` finds its bound; each end is the farthest mean found
@@ -3165,10 +3375,7 @@ def _hedged_interval(scaled: Sequence[float], alpha: float, *, current: bool = F
     threshold = math.log(1.0 / alpha)
 
     def kept(m: float) -> bool:
-        path = _hedged_log_path(scaled, m)
-        if current:
-            return (path[-1] if path else 0.0) < threshold
-        return max(path, default=0.0) < threshold
+        return max(_hedged_log_path(scaled, m), default=0.0) < threshold
 
     centre = sum(scaled) / len(scaled)
     start = next((m for m in (centre, *(j / 64 for j in range(1, 64))) if kept(m)), None)
@@ -4279,6 +4486,7 @@ __all__ = [
     "UNPAIRED_TEST_NAME",
     "ChangeLabel",
     "ChangeVerdict",
+    "DirectionBet",
     "KappaMoments",
     "LevelDifference",
     "SignificanceResult",
@@ -4287,6 +4495,7 @@ __all__ = [
     "advice_path",
     "bet_decided_at",
     "bet_evidence",
+    "bet_reached",
     "bounded_mean_p",
     "case_means",
     "case_rate_interval",
@@ -4297,6 +4506,7 @@ __all__ = [
     "composite_significance",
     "contrast_cases",
     "contrast_samples",
+    "direction_bet",
     "ReadingCounts",
     "unread_samples",
     "difference_interval",
@@ -4307,6 +4517,8 @@ __all__ = [
     "bounded_difference_interval",
     "bounded_mean_interval",
     "covering_interval",
+    "INTERVAL_ROUNDING",
+    "interval_holds",
     "interval_permits_separation",
     "bounded_mean_lower_bound",
     "guardrail_decision",

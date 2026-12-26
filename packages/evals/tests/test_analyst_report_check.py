@@ -590,7 +590,11 @@ def _served(tool: MountedTool) -> list[str]:
 #: an internal id printed on a page.
 #: The evals tool moved again when campaign_runs_add came to put a run already in an aspect on its arm where it was on
 #: none. Diffed against the text served before: that action's detail alone.
-_EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37"
+#: It moved again when a campaign came to be decided on what it named (owner ruling, 2026-12-24). Diffed against the text
+#: served before: ``primary_readings`` alone, in the input and in ``campaign_create`` and ``campaign_update``.
+#: Moved again when a margin came to be said as the drop you accept. Diffed against the text served before: the sentence on
+#: what a margin is, in ``campaign_create``'s detail and in its and ``campaign_update``'s ``aspects``.
+_EVALS_BYTES = "62069baf49db61bd0607c3a05e96fe94ddac4e53f9a118a6b1bdfd5c512f8fa1"
 #: The editor's and the analyst's moved again when arms_compare's help came to say a paired row cites the cases its
 #: contrast's test read (``cases``), and when the figure-key grammar's line on money per reply came to say a bare key
 #: reads per 1,000 replies under a cent and in plain dollars from a cent up (one money form per figure type).
@@ -651,7 +655,21 @@ _EVALS_BYTES = "c9883bb0c0158fec93c31d2430def6afdcec6442443ee2e8ff9013fc7f8c5f37
 #: Both moved again when a cost came to read per 1,000,000 wherever cents cannot tell its family apart, and when
 #: ``pass_check_unread`` came to be said of any share of an arm's trials, not of none alone. Diffed against the text
 #: served before: the three money lines and that kind's words.
-_EDITOR_BYTES = "5531f1961329d1bfd50fd882f5f09bc2896fbc334fca97a8f2722bc8125bbd37"
+#: Both moved again when better and worse came to mean more than luck over the whole campaign (owner ruling, 2026-12-24).
+#: Diffed against the text served before: what ``contrasts_list`` says its interval is, and, in the editor's, what the
+#: grammar's ``contrast.`` line says it is and what its ``settle.passed.`` line says ``detectable_gap_strict`` reads.
+#: The editor's moved again when two arms' pass rates came to be sized for the test that calls one better or worse, at the
+#: level of the look that would read the rerun, and once more when that line was cut to fit its help page. Diffed
+#: against the text served before: the grammar's ``settle.passed.`` line alone.
+#: The editor's moved again when a quick comparison's range came to be the interval its call is read on, which holds zero up
+#: to a luck of 5%, never 10%. Diffed against the text served before: the ``contrast.`` line, which no longer says that
+#: a range holds zero exactly where luck is over 10%.
+#: The editor's moved again when a claim that a drop stays inside its margin came to pay for its looks. Diffed against the
+#: text served before: the grammar's ``settle.margin.`` line, on the level a rerun is judged at.
+#: The editor's and the analyst's moved again when a called gap came to be said in one word (owner ruling, 2026-12-25).
+#: Diffed against the text served before: the grammar's ``tag`` line, whose tags are "shown", "likely, not shown", "could be
+#: chance" and "a lead", and, in the editor's cut alone, the ``contrast.`` line, whose example verdict reads "shown worse".
+_EDITOR_BYTES = "4e41a874465ce4392a375efeba3f7195ac86deb647181997adc4ae17a012b88b"
 
 #: The analyst tool's actions before ``report_check``, in help's order, and the digest of their help pages, the tool's
 #: description and its topics.
@@ -687,7 +705,9 @@ _ANALYST_ACTIONS_BEFORE = [
 #: 7f95a5103 had left the pin by that line.
 #: Moved again for the `cost.gap.` and `price.` lines (see _EDITOR_BYTES).
 #: Moved again for ``caveats_list``'s and ``settle_cases``'s details (see _EDITOR_BYTES).
-_ANALYST_BYTES = "0a370ab96939c5aeeeb6400e63ef6c5aa209fb7e892b7206159ee5fd69faeba9"
+#: Moved again for ``contrasts_list``'s interval (see _EDITOR_BYTES).
+#: Moved again for the ``tag`` line (see _EDITOR_BYTES).
+_ANALYST_BYTES = "7c13f3c2396296bf363919c77939e8d303a6dc315c6911f6bdbd8c0356adc221"
 
 
 def test_the_evals_tool_serves_the_bytes_it_served_before() -> None:

@@ -87,7 +87,7 @@ class _Read:
         alias_costs: Sequence[float | None] | None = None,
     ) -> None:
         """``alias_costs``, one per alias run, also has every alias run pass as often as the control: the arms then
-        differ on cost alone."""
+        differ on cost alone, which the question then asks about beside the quality."""
         trials: list[tuple[EvalRun, list[EvalResult]]] = []
         for arm, served_by, passing in ((_CONTROL, control_served, 5), (_ALIAS, alias_served, 1)):
             for index, served in enumerate(served_by):
@@ -113,7 +113,7 @@ class _Read:
             id="campaign-answer-split",
             label=ASPECT,
             run_ids=[run.id for run in runs],
-            design=minimal_aspect_design(merit_axes=[]),
+            design=minimal_aspect_design(merit_axes=[] if alias_costs is None else ["quality", "cost"]),
             question=QUESTION,
             asked_at=ASKED_AT,
             control=self.arms[0],

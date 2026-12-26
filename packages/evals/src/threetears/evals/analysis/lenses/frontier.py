@@ -82,7 +82,7 @@ from threetears.evals.kernel.scoring import (
     result_composite,
     unread_readings,
 )
-from threetears.evals.analysis.style import unknown_passes_said
+from threetears.evals.analysis.style import LATE_COMPARISON, unfinished_said, unknown_passes_said
 from threetears.evals.analysis.completeness import completeness_disclosure
 from threetears.evals.analysis.depth import (
     CommonDepth,
@@ -2006,8 +2006,10 @@ def _decide_boundary_pillar(
     members: Sequence[Sequence[ResultView]],
     control_variant_key: str | None,
     margins: Mapping[str, float],
+    unfinished: Collection[str],
 ) -> tuple[list[str], str | None]:
-    """Hold every contestant's boundary dimensions against the control, in place, and say how the pillar was read.
+    """Hold every contestant's boundary dimensions against the control, in place, and say how the pillar was read. None is
+    held while a run of either (``unfinished``) has trials to come; one breached so far is breached.
 
     The control's cells under an earlier identity predicate are the control, so they are held against nothing:
     holding them against the control would read the control against itself under another digest.
@@ -2047,15 +2049,19 @@ def _decide_boundary_pillar(
                 (a, b, paired),
                 (reference_counts[dim], counts[dim]),
             )
+            waits_on = (control_variant_key in unfinished, point.variant_key in unfinished)
+            decision: GuardrailDecision = verdict.decision
             reason = None
-            if verdict.decision == "undecided" and held_open:
+            if decision == "held" and any(waits_on):
+                decision, reason = "undecided", unfinished_said("the control", "the arm", waits_on=waits_on)
+            elif decision == "undecided" and held_open:
                 reason = unknown_passes_said(
                     "the control",
                     "the arm",
                     unknown=(sum(reference_counts[dim].unknown.values()), sum(counts[dim].unknown.values())),
                     ran=(reference_counts[dim].ran, counts[dim].ran),
                 )
-            elif verdict.decision == "undecided":
+            elif decision == "undecided":
                 reason = verdict.refusal or (
                     "a side carries fewer than two cases scored on it"
                     if len(a) < 2 or len(b) < 2
@@ -2067,7 +2073,7 @@ def _decide_boundary_pillar(
             checks.append(
                 FrontierBoundaryCheck(
                     dimension=dim,
-                    decision=verdict.decision,
+                    decision=decision,
                     interval=verdict.interval,
                     margin=margin,
                     paired=paired,
@@ -2079,6 +2085,39 @@ def _decide_boundary_pillar(
         point.boundary_checks = checks
         point.disqualified_by = [check.dimension for check in checks if check.decision == "breached"]
     return dimensions, f"checked: every contestant held against the control {control_variant_key} on {named}"
+
+
+def hold_no_late(subjects: Iterable[SubjectFrontier], late: Collection[str]) -> None:
+    """Hold no boundary dimension of a contestant that came after the campaign's first comparison could be read, under a
+    plan of looks (:mod:`~threetears.evals.analysis.bundle.counted`), in place. One it breached still disqualifies it, and
+    one that was the pick, which every dimension must be held for, is not: the pillar's sentence says why.
+
+    :param subjects: The frontier's subjects, as :func:`compute_frontier` read them.
+    :param late: The variant keys that came late.
+    """
+    undecided = {"decision": "undecided", "undecided_reason": LATE_COMPARISON}
+    for subject in subjects:
+        for point in subject.points:
+            if point.variant_key in late:
+                point.boundary_checks = [
+                    check.model_copy(update=undecided) if check.decision == "held" else check
+                    for check in point.boundary_checks
+                ]
+        subject.n_boundary_undecided = _boundary_undecided(subject.points)
+        if subject.boundary_dimensions and subject.verdict is not None and subject.verdict.variant_key in late:
+            subject.verdict = None
+            subject.boundary_pillar = (
+                f"{subject.boundary_pillar}; the cheapest to clear the bar is not picked: {LATE_COMPARISON}"
+            )
+
+
+def _boundary_undecided(points: Iterable[FrontierPoint]) -> int:
+    """How many points are neither shown to hold every boundary dimension nor shown to breach one."""
+    return sum(
+        1
+        for point in points
+        if not point.disqualified_by and any(check.decision == "undecided" for check in point.boundary_checks)
+    )
 
 
 def compute_frontier(
@@ -2096,6 +2135,7 @@ def compute_frontier(
     control_variant_key: str | None = None,
     earlier_control: EarlierControl | None = None,
     guardrail_margins: Mapping[str, float] | None = None,
+    unfinished: Collection[str] = (),
     tiers: Sequence[JudgeEvidenceTier] = (),
 ) -> FrontierResult:
     """Rank each subject's variants on quality x cost x latency and pick the cheapest above bar.
@@ -2149,7 +2189,8 @@ def compute_frontier(
     ``control_variant_key`` by the guardrail rule the bundle decides guardrails by
     (:class:`FrontierBoundaryCheck`), at the dimension's margin in ``guardrail_margins``. A contestant that
     breaches one is disqualified, named by the dimensions it breached (:attr:`FrontierPoint.disqualified_by`),
-    and is never the pick; one not shown to hold every one is never the pick either. The pick must clear the bar
+    and is never the pick; one not shown to hold every one is never the pick either, and none is shown to while a run
+    of it or of the control has trials to come (``unfinished``). The pick must clear the bar
     on both pillars. With no control there is nothing to hold a contestant against: no boundary dimension is
     checked, :attr:`SubjectFrontier.boundary_pillar` says so, and a verdict names the dimensions it was not
     checked on (:attr:`FrontierVerdict.boundary_unchecked`).
@@ -2203,6 +2244,8 @@ def compute_frontier(
         cost tie, held against nothing.
     :param guardrail_margins: The margin each boundary dimension is held to, by dimension name
         (``AspectDesign.guardrail_margins``); a dimension absent is held at zero change.
+    :param unfinished: The variant keys a run of which has trials to come: no boundary dimension is held on one, nor
+        against one.
     :param tiers: The evidence tiers of the judges behind the results' scores
         (:func:`~threetears.evals.analysis.judge_profiles.judges_tiers`), which a verdict made on a judged pass^k
         names (:attr:`FrontierVerdict.judge_evidence_tier`); a judge with no tier here is ``undetermined``.
@@ -2343,6 +2386,7 @@ def compute_frontier(
             [members for _, _, members in built],
             control_variant_key,
             guardrail_margins or {},
+            unfinished,
         )
 
         verdict: FrontierVerdict | None = None
@@ -2441,11 +2485,7 @@ def compute_frontier(
                 n_undecided_bar=n_undecided_bar,
                 boundary_dimensions=boundary_dimensions,
                 n_disqualified=sum(1 for p in points if p.disqualified_by),
-                n_boundary_undecided=sum(
-                    1
-                    for p in points
-                    if not p.disqualified_by and any(check.decision == "undecided" for check in p.boundary_checks)
-                ),
+                n_boundary_undecided=_boundary_undecided(points),
                 boundary_pillar=boundary_pillar,
             )
         )
@@ -2519,6 +2559,7 @@ __all__ = [
     "pass_hat_k_cell_lines",
     "FrontierResult",
     "FrontierVerdict",
+    "hold_no_late",
     "normalize_bar",
     "SubjectFrontier",
 ]

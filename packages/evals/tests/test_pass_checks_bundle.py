@@ -154,7 +154,7 @@ def test_a_pass_of_one_check_is_read_once_as_that_check(rule: tuple[str, ...], r
 
 def test_a_pass_of_one_judged_dimension_is_read_beside_its_score() -> None:
     """A 1 to 5 dimension's reading is its mean score, not the share of trials at the bar: two hypotheses."""
-    (family,) = _bundle((WARM,), asked=True).multiple_comparisons.families
+    (family,) = _bundle((WARM,), asked=True, primary=(WARM, "passed")).multiple_comparisons.families
     assert {("judged", WARM), ("trial", TRIAL_PASS_NAME)} <= {(one.reading, one.name) for one in family.comparisons}
 
 

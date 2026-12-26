@@ -48,6 +48,7 @@ from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.errors import NotFoundError
 from threetears.evals.kernel.host import EvalHost
 from threetears.evals.run.curation import set_analysis_archived
+from packages.evals.tests.factories import decided_on
 from packages.evals.tests.fixtures.toyhost.campaign import toyhost_bundle
 from packages.evals.tests.report_support import toy_campaign_host, toy_report
 from packages.evals.tests.off_loop import off_loop
@@ -357,6 +358,9 @@ def _controlled() -> tuple[Any, Report]:
     and the page names it as set after its readings were visible (``test_campaign_aspects.py``).
     """
     host, campaign = toy_campaign_host()
+    # Every reading it carries is declared to decide the question, so each is called.
+    readings = ("passed", "field_accuracy >= 0.92", "field_accuracy", "extraction.layout_fidelity", "total_ms")
+    host.storage.save_campaign(decided_on(campaign, *readings, "production_replicating_cost"))
     named = set_campaign_control(
         host.storage, campaign.id, campaign.scope_id, campaign.run_ids[0], set_by="t", profile=host.profile
     )
@@ -381,11 +385,12 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     by_reading = {row["reading"]: row["verdict"] for row in comparisons.values()}
     # The campaign's page folds this page, and names each arm by the campaign's label for it.
     # Field accuracy, a score on 0 to 1, is read by the bounded test: every document 0.13 higher over twelve cannot show
-    # its mean moved there (p ≈ 0.53), where the t test read the float residue of one shift as a spread (p ≈ 0).
-    assert str(by_reading["Field accuracy"]).startswith("clearly better")
-    strict = {row["reading"]: row["strict"] for row in statistics.values()}
-    assert (strict["Field accuracy"], strict["Turn time"]) == ("No call", "Worse")
-    assert by_reading["Turn time"] == "clearly worse"
+    # its mean moved there, where the t test read the float residue of one shift as a spread (p ≈ 0). Its word is that
+    # test's, as its call is (owner ruling, 2026-12-24).
+    assert by_reading["Field accuracy"] == "no clear difference"
+    called = {row["reading"]: row["called"] for row in statistics.values()}
+    assert (called["Field accuracy"], called["Turn time"]) == ("No call", "Shown worse")
+    assert by_reading["Turn time"] == "shown worse"
     assert any(
         isinstance(block, DisclosureBlock) and block.source == "comparisons" and "Holm" in block.text
         for block in report.blocks
@@ -396,8 +401,9 @@ def test_a_code_only_report_states_the_contrasts_code_tested_against_the_control
     # no chart of the differences stands apart from the table.
     changes = {str(row["reading"].value): row["change"] for row in comparisons.rows}
     drawn = {reading for reading, cell in changes.items() if cell.low is not None}
-    # Field accuracy moved by one amount on every document, so it has no likely range, and draws no line among them.
-    assert "Turn time" in drawn and "Field accuracy" not in drawn
+    # Each draws the interval its row is called on (owner ruling, 2026-12-24): Field accuracy, which moved by one amount on
+    # every document and so has no likely range of its own, draws the one its test gives on its declared range.
+    assert {"Turn time", "Field accuracy"} <= drawn
     assert all(cell.zero_line for cell in changes.values() if cell.low is not None)
     assert not [block for block in report.blocks if isinstance(block, ChartBlock) and block.section == "contrasts"]
 
@@ -411,19 +417,18 @@ def test_a_contrast_states_its_figures_on_the_measure_s_one_ruler() -> None:
     assert (turn_time["arm_mean"].value, turn_time["arm_mean"].unit) == (1.42, "s")
     (comparisons,) = [b for b in report.blocks if isinstance(b, TableBlock) and b.name == "comparisons"]
     (shown,) = [row for row in comparisons.rows if row["reading"].value == "Turn time"]
-    # What every interval guarantees is said once, in the column's header, never in each cell: the family's joint 95%
-    # over its six members, the question's pass rate among them (owner, 2026-11-06); each interval's own 1 − α/6 is the
-    # family's disclosure's and the glossary's (owner ruling, level in headings).
+    # Each interval says the level its row is called at, which is its own (owner ruling, 2026-12-24): the calls are held to
+    # 95% together over the campaign's six comparisons, and no interval of theirs is at it, so the head says none.
     # A change reads signed, and it and its interval's ends at two significant figures of the set, as a count does.
     assert (shown["change"].text, turn_time["interval"].text) == ("+0.50 s", "+0.45 to +0.55 s")
-    assert (
-        next(column.header for column in statistics.columns if column.key == "interval")
-        == "Stricter 95% interval (adjusted for 6 comparisons)"
+    assert next(column.header for column in statistics.columns if column.key == "interval") == (
+        "Likely range (adjusted for 6 comparisons)"
     )
-    # A program's row has no header, so its interval says its level: 1 − 0.05/6 as text, which reads to two significant
-    # figures of the chance it misses (owner ruling, 2026-11-14: a text level rounds as a value does by its interval).
+    # A program's row has no header, so its interval says its level: four of the six stand on a first look that may spend
+    # half of the 5% (owner ruling, 2026-12-24), 1 − 0.025/4 as text, which reads to two significant figures of the
+    # chance it misses (owner ruling, 2026-11-14: a text level rounds as a value does by its interval).
     (row,) = [row for row in contrast_rows(report.bundle) if row["reading"] == "Turn time"]
-    assert row["change"] == "+0.50 s (+0.45 to +0.55 s at 99.17%)"
+    assert row["change"] == "+0.50 s (+0.45 to +0.55 s at 99.38%)"
     # A share on 0–1 is stated as a percent, its cell restated onto that ruler, in the whole percents its interval sets:
     # that of a mean on a declared range (stats.reading_mean_interval).
     (accuracy,) = [row for row in statistics.rows if row["reading"].value == "Field accuracy"]

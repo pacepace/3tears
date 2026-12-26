@@ -164,7 +164,7 @@ BOXES = [
     ("sim", 832, 584, 120, 60, "Simulator", [("role simulator", "s")], False),
     ("judge", 964, 584, 120, 60, "Judge", [("role judge", "s")], False),
     # evals: report column
-    ("bundle", 1112, 112, 176, 48, "Evidence bundle", [("→ report-input/1", "s")], False),
+    ("bundle", 1112, 112, 176, 48, "Evidence bundle", [("→ report-input/2", "s")], False),
     ("snap", 1112, 268, 376, 44, "Report snapshot", [("EvalReportSnapshot · frozen, by id", "s")], False),
     (
         "analyst",

@@ -72,6 +72,7 @@ from threetears.evals.analysis.bundle.schema import (
     ArmCases,
     ArmCostSources,
     ArmPricing,
+    ComparisonFamily,
     CostSourceSpend,
     DescriptiveContrast,
     FamilyComparison,
@@ -94,6 +95,7 @@ from threetears.evals.analysis.campaign_readings import (
     AspectReading,
     PairReading,
     bar_unread,
+    held_open,
     open_on_unread,
     reading_name,
 )
@@ -112,12 +114,15 @@ from threetears.evals.analysis.comparison_luck import (
     comparison_luck,
     cost_observations,
     luck_over_rigs,
+    luck_called,
     luck_read,
     luck_unclaimed,
+    luck_unread,
 )
 from threetears.evals.analysis.completeness import bundle_stopped_short, unfinished_opening
 from threetears.evals.analysis.caveats import evidence_of, gate_of, raise_caveats, screen
 from threetears.evals.analysis.report_input import (
+    REPORT_INPUT_SCHEMA,
     SHARE_UNIT,
     ANALYST_ASPECT_FIELDS,
     ANALYST_CONTRAST_FIELDS,
@@ -168,7 +173,8 @@ from threetears.evals.analysis.report_input import (
     Unanswered,
 )
 from threetears.evals.analysis.luck import LUCK_EDGE
-from threetears.evals.analysis.stats import INTERVAL_LEVEL, contrast_samples
+from threetears.evals.analysis.promise import promise
+from threetears.evals.analysis.stats import INTERVAL_LEVEL, SIGNIFICANCE_ALPHA, contrast_samples
 from threetears.evals.analysis.style import (
     check_held,
     declared_arm_names,
@@ -342,7 +348,7 @@ class _Builder:
         )
         return ReportInput.model_validate(
             {
-                "schema": "report-input/1",
+                "schema": REPORT_INPUT_SCHEMA,
                 "meta": self.meta(provenance),
                 "arms": self.arms(),
                 "aspects": [self.aspect(aspect, counted=counted) for aspect in bundle.aspects],
@@ -382,6 +388,7 @@ class _Builder:
         """The masthead's facts: the campaign, its question and kind, its design and when it ran."""
         bundle = self.bundle
         created = [summary.created_at for aspect in bundle.aspects for summary in aspect.run_summaries]
+        promised = promise(bundle.aspects, pairs=any(one.p_holm is not None for one in bundle.readings.pairs))
         return Meta(
             campaign=bundle.name,
             question=bundle.declaration.question or None,
@@ -393,6 +400,9 @@ class _Builder:
             provenance=provenance,
             synthetic=False,
             volume_per_month=bundle.declaration.volume_per_month,
+            called_at_most=promised.at_most,
+            called_unknown=promised.unknown,
+            ran_apart=promised.apart,
         )
 
     def arms(self) -> list[Arm]:
@@ -622,8 +632,11 @@ class _Builder:
             reading=row.reading,
             change=row.change,
             within_interval=row.within_interval,
-            gain_interval=row.gain_interval,
-            gain_confidence=row.gain_confidence,
+            within_level=row.within_level,
+            within_margin=row.within_margin,
+            interval=row.interval,
+            confidence=row.confidence,
+            p_holm=row.p_holm,
             margin=row.margin,
             control_passed=f"{row.control_passed} of {row.control_trials}",
             arm_passed=f"{row.arm_passed} of {row.arm_trials}",
@@ -633,6 +646,7 @@ class _Builder:
             why=row.reason or None,
             precision=self.precision(row.precision),
             open_on_unread=open_on_unread(row, self.of_aspect(row.aspect)),
+            held_open=held_open(row, self.of_aspect(row.aspect)),
         )
 
     def pair(self, pair: PairReading) -> PairRead:
@@ -651,6 +665,7 @@ class _Builder:
             why=pair.reason or None,
             precision=self.precision(pair.precision),
             open_on_unread=bool(open_on_unread(pair, self.of_aspect(pair.aspect))),
+            held_open=held_open(pair, self.of_aspect(pair.aspect)),
         )
 
     def precision(self, precision: BundlePrecision | None) -> Precision | None:
@@ -1099,13 +1114,12 @@ class _Builder:
         for aspect in self.bundle.aspects:
             rows: list[tuple[tuple[int, float], Contrast]] = []
             for family in aspect.multiple_comparisons.families:
-                level = _level(family.interval_level)
                 for comparison in family.comparisons:
                     rank = (
                         0 if comparison.verdict in SEPARATED_VERDICTS else 1,
                         comparison.p_adjusted if comparison.p_adjusted is not None else 1.0,
                     )
-                    rows.append((rank, self.contrast(aspect, comparison, level, counted=counted)))
+                    rows.append((rank, self.contrast(aspect, family, comparison, counted=counted)))
             contrasts.extend(contrast for _, contrast in sorted(rows, key=lambda row: row[0]))
         return contrasts
 
@@ -1119,8 +1133,7 @@ class _Builder:
             family = aspect.multiple_comparisons.exploratory
             if family is None:
                 continue
-            level = _level(family.interval_level)
-            rows = [self.contrast(aspect, comparison, level, counted=True) for comparison in family.comparisons]
+            rows = [self.contrast(aspect, family, comparison, counted=True) for comparison in family.comparisons]
             found.extend(sorted(rows, key=lambda row: (row.luck is None, row.luck)))
         return found
 
@@ -1144,7 +1157,8 @@ class _Builder:
 
     def side_by_side(self, aspect: AnalysisContextBundle) -> list[Contrast]:
         """In a campaign with no control, an aspect's arms compared over the cases they share, the least likely by luck
-        first: what a reader is told of two arms no test compared, so each reads untested and its reason says so.
+        first: a pair of pass rates the campaign is decided on holds the luck it is called by, any other comparison is a
+        lead, and each one's reason says which.
 
         Each arm against the campaign's reference on everything the bundle holds case by case. With no arm marked, every
         pair of arms on what page one's table opens on (the pass rate, cost per reply and the primary judged dimension),
@@ -1190,11 +1204,17 @@ class _Builder:
         ends = unread_ends((kind, name), aspect.measure_catalog, aspect.judged_measures)
         base, arm = cells
         delta = math.fsum(after) / len(after) - math.fsum(before) / len(before)
-        luck = luck_read((before, after) if paired else None, counts, cells_unknown(cells, kind, name, ends=ends))
+        luck = luck_read(
+            (before, after) if paired else None,
+            counts,
+            cells_unknown(cells, kind, name, ends=ends),
+            edge=SIGNIFICANCE_ALPHA,
+        )
         left_out = cells_left_out(cells, kind, name) if ends is None else None
         failed = cells_failed(cells, kind, name, favoured=_favoured(aspect, kind, name, delta))
         if failed and left_out is not None:
             luck = luck_unclaimed(luck, left_out, (base.ran or 0, arm.ran or 0))
+        luck = self._claimed(aspect, kind, base.variant_key, arm.variant_key, luck)
         return Contrast(
             arm=self.arm(arm.variant_key),
             control=self.arm(base.variant_key),
@@ -1203,7 +1223,7 @@ class _Builder:
             aspect=aspect.aspect,
             verdict="untested",
             delta=delta,
-            reason=_NO_CONTROL,
+            reason=_PAIR_DECIDES if "luck_over" in luck else _PAIR_LEADS if luck.get("lead") else _PAIR_HELD,
             n_cases=len(after),
             control_n_cases=len(before) if len(before) != len(after) else None,
             paired=paired,
@@ -1213,11 +1233,45 @@ class _Builder:
             failed_left_out=failed or None,
         )
 
+    def _claimed(
+        self, aspect: AnalysisContextBundle, kind: str, control: str, arm: str, luck: dict[str, Any]
+    ) -> dict[str, Any]:
+        """What two arms' contrast holds of luck in a campaign with no control. A choice is decided on the pass rate of
+        every pair of arms, so such a pair holds the figure and the interval it is called by; everything else is a lead."""
+        versions = aspect.versions_counted
+        if versions is not None and {control, arm} & set(versions.late):
+            return luck_unread(luck, "late")
+        if versions is not None and any(versions.waits_on(control, arm)):
+            return luck_unread(luck, "unfinished")
+        looks = aspect.reading_scope.looks
+        readings = self.bundle.readings
+        pairs = [one for one in readings.pairs if kind == "trial" and one.aspect == aspect.aspect]
+        pair = next((one for one in pairs if {one.first, one.second} == {control, arm}), None)
+        if pair is None or pair.p_holm is None or "luck" not in luck:
+            return {**luck, "lead": True}
+        if looks is not None and looks.past_plan is not None:
+            return luck_unread(luck, "spent")
+        way = 0.01 if pair.first == arm else -0.01
+        ends = None if pair.interval is None else (pair.interval[0] * way, pair.interval[1] * way)
+        called = luck_called(
+            luck,
+            figure=pair.p_holm,
+            alone=pair.p,
+            ends=None if ends is None else (min(ends), max(ends)),
+            over=readings.family_size,
+            turned_round=False,
+        )
+        return {**called, "own_level": _level(pair.confidence)}
+
     def described(self, aspect: AnalysisContextBundle, one: DescriptiveContrast) -> Contrast:
         """One descriptive contrast, from its per-case values."""
         paired = one.test == "paired"
         cases = one.contrast.n_cases
-        luck = luck_read(one.case_values if paired and one.case_values is not None else None, one.case_observations)
+        luck = luck_read(
+            one.case_values if paired and one.case_values is not None else None,
+            one.case_observations,
+            edge=SIGNIFICANCE_ALPHA,
+        )
         return Contrast(
             arm=self.arm(one.contrast.variant_key),
             control=self.arm(one.control.variant_key),
@@ -1230,6 +1284,7 @@ class _Builder:
             n_cases=cases,
             control_n_cases=one.control.n_cases if one.control.n_cases != cases else None,
             paired=paired,
+            lead=True,
             **luck,
         )
 
@@ -1288,10 +1343,17 @@ class _Builder:
         return found
 
     def contrast(
-        self, aspect: AnalysisContextBundle, comparison: FamilyComparison, level: str | None, *, counted: bool
+        self, aspect: AnalysisContextBundle, family: ComparisonFamily, comparison: FamilyComparison, *, counted: bool
     ) -> Contrast:
-        """One comparison of an arm against the control, as the report input holds it."""
+        """One comparison of an arm against the control, as the report input holds it, with the interval its margin is
+        read on where that is another than the one it is called on."""
         reading = check_reading(comparison.reading, comparison.name)
+        declared = aspect.declared
+        on_the_pass = comparison.reading == "trial" or comparison.whole_pass
+        margined = comparison.equivalence_margin is not None or (
+            on_the_pass and declared is not None and declared.margin is not None
+        )
+        by_margin = comparison.bounded_interval if margined and family.bounded_level is not None else None
         aa = _aa_check(aspect.checks, reading, comparison.contrast.variant_key)
         return Contrast(
             arm=self.arm(comparison.contrast.variant_key),
@@ -1302,7 +1364,11 @@ class _Builder:
             verdict=comparison.verdict,
             delta=comparison.delta,
             interval=comparison.interval,
-            level=level,
+            level=_level(family.interval_level),
+            own_level=_level(comparison.interval_level),
+            margin_interval=by_margin,
+            margin_level=_level(family.bounded_level) if by_margin is not None else None,
+            within_margin=comparison.within_margin,
             p_adjusted=comparison.p_adjusted,
             materiality=comparison.materiality,
             confounds=[confound.dimension for confound in comparison.mechanism_confounds],
@@ -1328,6 +1394,7 @@ class _Builder:
                 family_size=family.family_size,
                 disclosure=family.disclosure,
                 level=_level(family.interval_level),
+                decides=family.decided_by is not None,
             )
             for aspect in self.bundle.aspects
             for family in aspect.multiple_comparisons.families
@@ -1638,8 +1705,13 @@ def _analyst_only(declared: frozenset[str], counted: bool, fields: Callable[[], 
 #: Why a contrast on a measure with no better direction carries no verdict.
 _NO_BETTER_END = "Neither direction is better on this measure, so it is described and never tested."
 
-#: Why a contrast in a campaign with no control carries no verdict.
-_NO_CONTROL = "The campaign names no control, so no test compared these arms: a lead, never a finding."
+#: What a contrast in a campaign with no control is to it: a pair of arms' pass rates it is decided on, any other
+#: comparison, or one a run or a late version holds back.
+_PAIR_DECIDES = (
+    "The campaign names no control: it is decided on the pass rate of every two arms, and this is one of those."
+)
+_PAIR_LEADS = "The campaign names no control and is not decided on this comparison: a lead."
+_PAIR_HELD = "The campaign names no control, and nothing is claimed of this comparison."
 
 #: The most arms every pair of which is compared where no arm is the reference: 28 pairs.
 _EVERY_PAIR = 8

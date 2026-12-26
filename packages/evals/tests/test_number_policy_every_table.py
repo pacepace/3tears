@@ -121,9 +121,10 @@ async def test_a_measure_reads_at_one_precision_in_the_matrix_and_its_fold() -> 
 _KAIRO = "prototype3/kairo"
 
 
-def test_two_arms_compared_on_a_corrected_contrast_head_their_interval_with_its_joint_guarantee() -> None:
-    """A chart of two arms compared overall reads its row on the paired contrast's corrected interval: its head and
-    its values table state the family's joint guarantee, never the per-interval ``99.69%``."""
+def test_two_arms_compared_on_a_decided_contrast_head_their_interval_with_what_it_is_and_was_adjusted_for() -> None:
+    """A chart of two arms compared overall reads its row on the paired contrast's interval, the one the campaign's call is
+    made on: its head and its values table say what it is and what it was adjusted for, and the page's method alone the
+    level it is read at (owner ruling, 2026-12-25)."""
     doc = copy.deepcopy(converted_doc(_KAIRO))
     evidence = doc["claims"][3]["evidence"][1]
     evidence["query"].update(
@@ -140,10 +141,11 @@ def test_two_arms_compared_on_a_corrected_contrast_head_their_interval_with_its_
     at = next(index for index, line in enumerate(lines) if "Two arms' cost, compared." in line)
     head = next(line for line in lines[at:] if line.startswith("| Row |"))
     assert head == (
-        "| Row | Value, $ per 1,000 replies | 95% interval (adjusted for 16 comparisons) | Luck alone would do this "
-        "| So |"
+        "| Row | Value, $ per 1,000 replies | Interval it is called on (adjusted for 16 comparisons) | Luck alone would do "
+        "this | So |"
     )
-    assert not any("99.69% interval" in line for line in lines)
+    assert not any("% interval (adjusted" in line for line in lines)
+    assert len([line for line in lines if "is not its likely range, is read at 99.69%" in line]) == 1
 
 
 async def test_rule_3_on_a_page_table_an_interval_alone_ends_on_its_unit_and_beside_its_figure_carries_none() -> None:
@@ -244,13 +246,13 @@ def _kairo_chart(block: str, query: dict[str, object]) -> list[str]:
 
 def test_a_change_chart_over_contrasts_names_its_unit_in_its_values_table() -> None:
     """Diverging bars over the contrasts, a change in points under a ``+num`` format: the values table writes ``pts``
-    on each change and once after its interval, never ``-7.6 | -10.4 to -4.8``."""
+    on each change and once after its interval, never ``-7.6 | -12.9 to -1.8``."""
     rows = _kairo_chart(
         "diverging_bars",
         {"source": "contrasts", "aspect": "character adherence (v2)", "measures": ["passed"], "arms": [], "strata": []},
     )
     assert rows and all(" pts | " in row for row in rows), rows
-    assert any("| -7.6 pts | -10.4 to -4.8 pts |" in row for row in rows), rows
+    assert any("| -7.6 pts | -12.9 to -1.8 pts |" in row for row in rows), rows
 
 
 def test_a_change_chart_over_strata_names_its_unit_in_its_values_table() -> None:

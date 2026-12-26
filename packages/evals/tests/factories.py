@@ -89,6 +89,7 @@ __all__ = [
     "RECORDED_REQUEST_SETTINGS",
     "analysed_aspect",
     "as_listed",
+    "decided_on",
     "declared",
     "fixture_variant_key",
     "load_listed",
@@ -636,6 +637,32 @@ def make_aspect_campaign(
     )
     fields.update(overrides)
     return make_campaign(**fields)
+
+
+def decided_on(campaign: EvalCampaign, *readings: str) -> EvalCampaign:
+    """``campaign`` with its question asked of every aspect and ``readings`` declared to decide it before any run.
+
+    For a test of what a contrast on them is called: with none declared an aspect's pass rate decides it, and every
+    other reading is a lead that is called nothing (owner ruling, 2026-12-24).
+
+    :param campaign: The campaign, each of whose aspects declares a design.
+    :ptype campaign: EvalCampaign
+    :param readings: The readings, as a design names them; an overall pass rate is ``passed``.
+    :ptype readings: str
+    :return: The campaign.
+    :rtype: EvalCampaign
+    """
+    early = "2000-01-01T00:00:00+00:00"
+    aspects = []
+    for aspect in campaign.aspects:
+        assert aspect.design is not None, "a reading is declared on a design"
+        design = aspect.design.model_copy(
+            update={"primary_readings": list(readings), "merit_axes": aspect.design.merit_axes or []}
+        )
+        dated = {"asked_at": aspect.asked_at or early, "primary_readings_declared_at": early}
+        aspects.append(aspect.model_copy(update={"design": design, **dated}))
+    question = campaign.question or "is the candidate better than the control?"
+    return campaign.model_copy(update={"aspects": aspects, "question": question})
 
 
 def empty_bundle(**overrides: Any) -> AnalysisContextBundle:

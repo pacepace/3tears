@@ -24,6 +24,8 @@ __all__ = [
     "REPORT_DOCS",
     "converted_doc",
     "converted_docs",
+    "make_quick",
+    "read_against_no_margin",
     "snapshot_arms",
     "snapshot_caveats",
     "snapshot_of",
@@ -109,6 +111,34 @@ def strict_only(report_input: ReportInput) -> ReportInput:
             for field in ("contrasts", "exploratory", "descriptive")
         }
     )
+
+
+def read_against_no_margin(held: dict[str, Any]) -> None:
+    """Take the margin a campaign accepted off its comparisons, in place, so each comes to what its luck says alone: for a
+    test that plants a luck and reads the words it gives, which a comparison shown inside a margin does not take.
+
+    :param held: The input, as JSON.
+    """
+    for contrast in held["contrasts"]:
+        contrast.pop("within_margin", None)
+        if contrast["verdict"] == "equivalent":
+            contrast["verdict"] = "not_separated"
+
+
+def make_quick(held: dict[str, Any]) -> None:
+    """Make an input's comparison a quick one, in place: nothing is decided with anything else, so each luck is its own,
+    and no margin a campaign accepted is read.
+
+    :param held: The input, as JSON.
+    """
+    read_against_no_margin(held)
+    for contrast in [*held["contrasts"], *(held.get("exploratory") or [])]:
+        for name in ("luck_over", "lead", "needs_cases", "apart_on"):
+            contrast.pop(name, None)
+    for family in held["contrast_families"]:
+        family.pop("decides", None)
+    for name in ("called_at_most", "called_unknown", "ran_apart"):
+        held["meta"].pop(name, None)
 
 
 def _input(name: str) -> ReportInput:

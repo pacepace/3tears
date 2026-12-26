@@ -12,13 +12,13 @@ section, and decides nothing.
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Coroutine, Mapping
+from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, get_args
 
 import pytest
 
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
+from threetears.evals.analysis.report.luck_words import how_to_read_luck, shown_means
 from threetears.evals.analysis.report.campaign.names import aspect_name
 from threetears.evals import Answer, Eval
 from threetears.evals.analysis import (
@@ -33,12 +33,10 @@ from threetears.evals.analysis import (
 from threetears.evals.analysis.campaigns import get_campaign
 from threetears.evals.analysis.report.serialize_md import report_markdown
 from threetears.evals.analysis.bundle.schema import (
-    NO_AXIS_EXPLORATORY,
-    NO_QUESTION_EXPLORATORY,
     asks_a_question,
-    exploratory_disclosure,
     question_axes,
 )
+from threetears.evals.analysis.bundle.deciding import unasked_disclosure, what_decides
 from threetears.evals.analysis.report import DisclosureBlock, TableBlock
 from threetears.evals.analysis.report.build import analysis_campaign_bundle
 from threetears.evals.analysis.floors import (
@@ -54,6 +52,7 @@ from threetears.evals.analysis.style import lint_prose
 from packages.evals.tests.style_support import unlinked, lint_page
 from threetears.evals.kernel import RefusedInput
 from threetears.evals.kernel.declaration import CostLower, DecisionClause, Floor, RateDrop
+from threetears.evals.kernel.metrics import MeritAxis
 
 from packages.evals.tests.aspect_support import redeclared
 from packages.evals.tests.factories import analysed_aspect, make_analysis
@@ -96,9 +95,11 @@ async def _shape(
     spread: float = 0.0,
     floors: tuple[DecisionClause, ...] = FLOORS,
     asked_at: str = "2000-01-01T00:00:00+00:00",
+    asks: Sequence[MeritAxis] = (),
 ) -> tuple[AnalysisContextBundle, str, str]:
     """The fixture shape with the candidate passing all but its last ``failed`` cases, and ``floors`` declared with
-    the question asked at ``asked_at``; the aspect's margin is the every-rate floor's, as an upgraded aspect's is."""
+    the question asked at ``asked_at``, about ``asks`` where it names any axis; the aspect's margin is the every-rate
+    floor's, as an upgraded aspect's is."""
     cases = [{"text": f"queue request {index}", "label": "queued"} for index in range(CASES)]
     arms = {
         "production": _first_cases(PRODUCTION_PASSES, 0.0031),
@@ -111,7 +112,7 @@ async def _shape(
         campaign,
         question=QUESTION,
         asked_at=asked_at,
-        design={"merit_axes": []},
+        design={"merit_axes": list(asks)},
         margin=next((c.max_points for c in floors if isinstance(c, RateDrop) and c.reading is None), None),
         floors=floors,
     )
@@ -231,9 +232,9 @@ async def test_a_candidate_costing_more_on_its_whole_interval_breaks_the_cost_fl
 
 
 async def test_the_floor_reads_its_interval_at_the_nominal_level_with_no_correction() -> None:
-    # A cost that varies from case to case, so the family holds two comparisons: the label's accuracy, which an eval of
-    # one label passes on exactly (its pass rate, read once), and the cost.
-    bundle, control, candidate = await _shape(7, spread=0.0001)
+    # A question about cost too, and a cost that varies from case to case, so the family holds two comparisons: the
+    # label's accuracy, which an eval of one label passes on exactly (its pass rate, read once), and the cost.
+    bundle, control, candidate = await _shape(7, spread=0.0001, asks=("quality", "cost"))
     (family,) = bundle.multiple_comparisons.families
     assert family.family_size > 1 and family.interval_level is not None and family.interval_level > INTERVAL_LEVEL
     assert not [comparison for comparison in family.comparisons if comparison.reading == "trial"]
@@ -280,13 +281,14 @@ async def test_a_broken_floor_s_warning_is_one_line_under_the_verdict_never_abov
     header = [block for block in report.blocks if block.section == "header"]
     sources = [block.source for block in header if isinstance(block, DisclosureBlock)]
     said = [block.text for block in header if isinstance(block, DisclosureBlock)]
-    under = [text for text in said[sources.index("verdict") + 1 :] if text != HOW_TO_READ_LUCK]
-    assert under[0] == warning, "the warning is under the verdict and the line that explains its luck"
+    explained = [how_to_read_luck(1, rereads=True), shown_means(0.05, fewest=20)]
+    under = [text for text in said[sources.index("verdict") + 1 :] if text not in explained]
+    assert under[0] == warning, "the warning is under the verdict and the lines that explain its luck"
     markdown = report_markdown(report)
     lines = markdown.splitlines()
     assert lines[0] == f"# {report.title}"
     verdict = next(block.text for block in header if isinstance(block, DisclosureBlock) and block.source == "verdict")
-    assert lines.index(f"**{warning}**") == lines.index(HOW_TO_READ_LUCK) + 2 == lines.index(f"**{verdict}**") + 4
+    assert [lines.index(line) - lines.index(f"**{verdict}**") for line in (*explained, f"**{warning}**")] == [2, 4, 6]
     # The line's words as printed: a term it first uses is linked inside it.
     page = unlinked(report_html(report))
     header_html = page[page.index("<header>") : page.index("</header>")]
@@ -439,6 +441,17 @@ async def test_a_question_naming_no_axis_of_this_aspect_is_not_asked_of_it_and_s
         update={"design": bundle.declared.design.model_copy(update={"merit_axes": None})}
     )
     assert not asks_a_question(unasked) and question_axes(unasked) is None
-    assert exploratory_disclosure(unasked) == NO_AXIS_EXPLORATORY
-    assert "names no axis this aspect measures" in NO_AXIS_EXPLORATORY
-    assert exploratory_disclosure(unasked.model_copy(update={"question": ""})) == NO_QUESTION_EXPLORATORY
+    decided = (
+        "This campaign asks no question of this aspect, so its pass rate decides it. Every other reading is a lead."
+    )
+    on_the_pass = what_decides(unasked, rated=True, first_result_at=None)
+    assert unasked_disclosure(unasked, on_the_pass) == (
+        f"{decided} The campaign's question names no axis this aspect measures."
+    )
+    assert unasked_disclosure(unasked.model_copy(update={"question": ""}), on_the_pass) == decided
+    # With no pass rate nothing decides it, and a quick comparison is decided on every reading: neither is said of either.
+    on_nothing = what_decides(unasked, rated=False, first_result_at=None)
+    assert "so nothing here is decided: every reading is a lead." in (unasked_disclosure(unasked, on_nothing) or "")
+    assert (unasked_disclosure(unasked, None) or "").startswith(
+        "This comparison asks no question, so every reading decides"
+    )

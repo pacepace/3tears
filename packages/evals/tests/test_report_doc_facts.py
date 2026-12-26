@@ -18,7 +18,7 @@ from typing import Any
 import pytest
 
 from packages.evals.tests.fixtures.report_inputs.misfits import MISFITS
-from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import LATER_DOCS, converted_doc, read_against_no_margin, snapshot_of
 from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE
 from threetears.evals.analysis.report.figure_keys import cost_arms
 from threetears.evals.analysis.report.doc_page.facts import EditorFact, editor_facts
@@ -150,7 +150,7 @@ def test_another_arm_ahead_on_a_pair_reading_is_a_behind_on_warning_and_the_arm_
     behind = _of(_facts(_KAIRO, recommends=["September"], input_change=_pair_ahead), "warning_unanswered")
 
     assert _warnings(behind) == ["behind_on"]
-    assert f"a pair reading on {_KAIRO_ASPECT} shows " in behind[0].fact and " ahead of it" in behind[0].fact
+    assert f" is shown better than it on {_KAIRO_ASPECT}. " in behind[0].fact
     assert "1017" in behind[0].fact
     assert _warnings(_facts(_KAIRO, recommends=["1017"], input_change=_pair_ahead)) == []
 
@@ -266,14 +266,15 @@ def test_recommending_the_control_is_no_adoption() -> None:
 
 
 def test_a_settled_loss_past_the_margin_on_an_unasked_aspect_is_a_fact() -> None:
-    """s1 recommending v2 with billing unasked: v2's billing interval lies wholly past minus the margin."""
+    """s1 recommending v2 with billing unasked: v2's billing interval, at a first look's level, lies wholly past minus the
+    margin."""
     facts = _of(_facts(_S1, recommends=["v2"], input_change=_unasked("billing")), "settled_loss_unasked")
 
     assert [(fact.path, fact.figures) for fact in facts] == [
         ("recommends[0]", ["arm:v2", "aspects.billing.reading.v2.interval", "aspects.billing.reading.v2.margin"])
     ]
     # In the pass rate's whole points, read from its intervals (number rule 2).
-    assert "-83 to -24 points, lies wholly at or below minus the margin of 10 points" in facts[0].fact
+    assert "-86 to -19 points, lies wholly at or below minus the margin of 10 points" in facts[0].fact
 
 
 def test_a_settled_loss_on_an_asked_aspect_is_no_unasked_fact() -> None:
@@ -709,8 +710,9 @@ def _wordless(doc: dict[str, Any]) -> None:
             evidence["caption"] = "A block."
 
 
-def _untagged(**fields: str) -> list[EditorFact]:
-    """The fact over a page comparing 1017's pass rate with September's, luck 6%, and its cost, luck 30%."""
+def _untagged(*, luck: float = 0.06, ceiling: bool = False, **fields: str) -> list[EditorFact]:
+    """The fact over a page comparing 1017's pass rate with September's, ``luck`` or, a ``ceiling``, at most that, and its
+    cost, luck 30%."""
 
     def write(doc: dict[str, Any]) -> None:
         _wordless(doc)
@@ -724,11 +726,22 @@ def _untagged(**fields: str) -> list[EditorFact]:
                 doc[name] = text
 
     def read(data: dict[str, Any]) -> None:
+        read_against_no_margin(data)
         for contrast in data["contrasts"]:
             if contrast["arm"] == "1017" and contrast["measure"] in ("passed", FLOOR_COST_MEASURE):
-                contrast["luck"] = 0.06 if contrast["measure"] == "passed" else 0.3
+                contrast["luck"] = luck if contrast["measure"] == "passed" else 0.3
+                contrast["luck_at_most"] = ceiling and contrast["measure"] == "passed"
 
     return _of(_facts(_STORED_KAIRO, doc_change=write, input_change=read), _UNTAGGED)
+
+
+def test_a_ceiling_that_rules_nothing_out_is_said_to_the_editor_by_its_words_alone() -> None:
+    """A quick comparison's luck of up to all of it is printed nowhere, so the editor is told what the row says and
+    no figure."""
+    (held,) = _untagged(headline="Switch.", luck=0.6, ceiling=True)
+    (capped,) = _untagged(headline="Switch.", luck=1.0, ceiling=True)
+    assert ": behind, could be chance, luck 60%. " in f"{held.fact} "
+    assert ": behind, could be chance. " in f"{capped.fact} "
 
 
 def test_the_headline_is_read_beside_the_luck_of_every_row_page_one_compares() -> None:
@@ -845,7 +858,7 @@ def test_a_clear_difference_on_a_recommended_arm_the_document_never_mentions_is_
     (fact,) = _unsaid(_apart("1017", "speech_unreadable", 0.09, 0.0001), _apart("1017", "greeting_warmth", 0.1, 0.05))
 
     assert fact.figures[0] == "arm:1017"
-    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% is likely, not clear"
+    assert "`speech_unreadable`" in fact.fact and "greeting_warmth" not in fact.fact, "5% comes up on any campaign"
 
 
 @pytest.mark.parametrize("said", ["key", "block"])
@@ -945,7 +958,8 @@ def test_a_difference_said_under_its_complement_is_said_and_a_cost_is_said_by_an
     assert not _unsaid(
         _apart("1017", "calls_three_times", -0.53, 0.0001),
         _apart("1017", "never_topped_up", 0.53, 0.0001),
-        _apart("1017", "production_replicating_cost", 0.001, 0.0001),
+        # Shown, as its stored verdict says, so the fields that cite it untagged claim no more than its luck does.
+        {**_apart("1017", "production_replicating_cost", 0.001, 0.0001), "verdict": "regressed"},
         doc_change=says,
     )
 

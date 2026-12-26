@@ -20,8 +20,8 @@ records draw them, on the code pages of the shape campaigns, and on charts resol
 - a dot strip's ticks share the precision their step needs ("$0.00, $0.05, $0.10"; "0%, 50%, 100%"), never the
   decimals a value is stated to;
 - a line chart's end labels and a static matrix's headings and row labels wrap, never cut;
-- a family-corrected level reads in every chart head of contrasts as the joint guarantee, "95% intervals (adjusted for
-  16 comparisons)".
+- a family-corrected level reads in every chart head of contrasts with what it was adjusted for, "99.69% intervals
+  (adjusted for 16 comparisons)".
 
 Mutations that turn this file red: linear ticks on a log axis (``kFmtTicks`` in ``kScatter``'s log branch); bars drawn
 on a log axis; a label too long for its column drawn as its tag; points labelled only where they carry a label; the
@@ -623,11 +623,14 @@ def test_an_axis_never_prints_one_label_at_two_places(domain: tuple[float, float
 # --- the interval level -----------------------------------------------------------------------------------------------
 
 
+#: What heads the intervals of a chart whose rows hold their luck and no likely range, on Kairo's 16 comparisons.
+_CALLED_ON = "Interval it is called on (adjusted for 16 comparisons)"
+
+
 @pytest.mark.parametrize("kind", ["diverging_bars", "dot_interval"])
 def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind: str) -> None:
-    """Kairo's corrected contrasts drawn as diverging bars or a dot strip printed "99.69% intervals" in the head, as
-    the forest did. Every chart of them reads the guarantee the family holds at, "95% intervals (adjusted for 16
-    comparisons)", now."""
+    """Kairo's contrasts drawn as diverging bars or a dot strip are headed by what their ranges are and what they were
+    adjusted for, as a forest of them is, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     report_input = _input("prototype5/kairo")
     spec = ChartSpec.model_validate(
         {
@@ -655,26 +658,25 @@ def test_a_family_corrected_level_reads_plainly_on_every_chart_of_contrasts(kind
     )
     block = drawn.chart
     assert isinstance(block, ChartBlock) and block.data is not None
-    assert block.data.level == "95% (adjusted for 16 comparisons)"  # type: ignore[union-attr]
+    assert block.data.level == "99.69% (adjusted for 16 comparisons)"  # type: ignore[union-attr]
     for width, svg in _svgs(block):
         texts = _texts(svg)
-        assert "95% intervals (adjusted for 16 comparisons)" in texts, (width, texts)
-        assert not [text for text in texts if "99.69" in text], width
+        assert len([text for text in texts if text == _CALLED_ON]) == 1, (width, texts)
+        assert not [text for text in texts if "99.69" in text], "the method's to say"
 
 
 def test_a_family_corrected_level_reads_plainly_in_the_chart_head() -> None:
-    """Kairo's corrected forest printed "99.69% intervals" in its head, a level a reader cannot read. Its head reads
-    "95% intervals (adjusted for 16 comparisons)" now, on the chart and in its values table, and 99.69% is printed
-    nowhere on it."""
+    """Kairo's forest is headed by what its ranges are and what they were adjusted for, on the chart and in its values table,
+    once, and by no level, which the page's method states (owner ruling, 2026-12-25)."""
     for name in ("prototype5/kairo",):
         forests = [block for asked, source, block, _ in _charts(name) if (asked, source) == ("forest", "contrasts")]
         assert forests
         for block in forests:
             assert isinstance(block.data, ForestChart)
-            assert block.data.level == "95% (adjusted for 16 comparisons)"
+            assert block.data.level == "99.69% (adjusted for 16 comparisons)"
             headers, _ = block.values_table()
-            assert "95% interval (adjusted for 16 comparisons)" in headers
+            assert _CALLED_ON in headers
             for width, svg in _svgs(block):
                 texts = _texts(svg)
-                assert any(text.endswith("95% intervals (adjusted for 16 comparisons)") for text in texts), width
-                assert not [text for text in texts if "99.69" in text], width
+                assert len([text for text in texts if text.endswith(_CALLED_ON)]) == 1, (width, texts)
+                assert not [text for text in texts if "99.69" in text], "the method's to say"

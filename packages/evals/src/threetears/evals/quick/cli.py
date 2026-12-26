@@ -49,8 +49,9 @@ then never name the host::
   ``--fail-on`` takes a comma-separated list of ``regressed``, ``strong-evidence-worse``, ``not-separated``,
   ``untested``, ``breached``, ``undecided-guardrail``, ``missed`` and ``undecided-bar``; the default is
   ``regressed,strong-evidence-worse,breached,undecided-guardrail``
-  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, strong evidence of one where the advice is to
-  keep the control, a breached guardrail, and a guardrail not shown held, since one not known to be safe must not ship
+  (:data:`~threetears.evals.analysis.gate.DEFAULT_FAIL_ON`): a regression, strong evidence of one on a quick
+  comparison's score where the advice is to keep the control (a yes/no reading calls such a drop a regression), a
+  breached guardrail, and a guardrail not shown held, since one not known to be safe must not ship
   as if it were. A verdict left undecided that ``--fail-on``
   does not name exits 0 and is printed as undecided, never as passed. ``--reading`` (repeatable) gates only those
   readings. A campaign with no verdict at all is refused (exit 2): a gate that read nothing passed nothing.

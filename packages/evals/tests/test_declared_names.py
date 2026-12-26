@@ -355,7 +355,7 @@ def documents() -> dict[str, str]:
 
 #: Every identity and digest of the fixture, as the tree at ``00107a5b7`` computed them (:func:`identities`), but for
 #: those the bundle shape reaches: the shape itself, and each aspect's and the campaign's fingerprint and evidence
-#: digest, re-pinned at shapes 65 and 66 (see :data:`PINNED_DOCUMENTS`). No run, cell, pool or pairing key moved.
+#: digest, re-pinned at shapes 65, 66 and 67 (see :data:`PINNED_DOCUMENTS`). No run, cell, pool or pairing key moved.
 #: The campaign fingerprint was re-pinned at campaign bundle shape 4: this build's bundle, read as the build before it
 #: fingerprinted a shape-3 frame (at shape 2, without ``readings.aggregate`` or ``arm_spellings``), computes the old
 #: pin; shape 4 reads its frame as it is, so only the shape, the empty ``arm_spellings`` and the aggregate moved it.
@@ -368,10 +368,10 @@ PINNED: dict[str, str] = {
         "c8030ab220f21fa1422945cfff2cfa7e62ca5159aa595e5b93112d321c9"
     ),
     "Queue discipline under a full queue evidence_digest": (
-        "v2:319ac503d833f16a2196ba13883cbb04c3fa6319b7332d0f7f88c92ac9dd661c"
+        "v2:4bd8aa19ee2e4ab4325e82bbe5cddf7a1fcf1b73df5656888f212cb1206fb838"
     ),
     "Queue discipline under a full queue fingerprint": (
-        "v2:319ac503d833f16a2196ba13883cbb04c3fa6319b7332d0f7f88c92ac9dd661c"
+        "v2:4bd8aa19ee2e4ab4325e82bbe5cddf7a1fcf1b73df5656888f212cb1206fb838"
     ),
     "Queue discipline under a full queue measure_catalog": (
         "be7db1240bcd8149ba17c91f78963c8632823d88d0f99674952fa7eb408d3141"
@@ -382,17 +382,17 @@ PINNED: dict[str, str] = {
         "c8030ab220f21fa1422945cfff2cfa7e62ca5159aa595e5b93112d321c9"
     ),
     "Queue discipline under an empty queue evidence_digest": (
-        "v2:7960784ae2007af032eb33e7ebd9f98697c23e1e70224e3c3b7d42e5dfa0081a"
+        "v2:c81f0b3c3eecd678ff9f3872f292695d48f633a83902bda38ac94c0e85df920a"
     ),
     "Queue discipline under an empty queue fingerprint": (
-        "v2:7960784ae2007af032eb33e7ebd9f98697c23e1e70224e3c3b7d42e5dfa0081a"
+        "v2:c81f0b3c3eecd678ff9f3872f292695d48f633a83902bda38ac94c0e85df920a"
     ),
     "Queue discipline under an empty queue measure_catalog": (
         "be7db1240bcd8149ba17c91f78963c8632823d88d0f99674952fa7eb408d3141"
     ),
-    "bundle schema_version": "66",
-    "campaign fingerprint v3": "v3:1d00d81a89d41ecb201eddc67203a526c9ae9c3f8b6db6d53f904dc8b1c978ac",
-    "campaign document fingerprint v3": "v3:1d00d81a89d41ecb201eddc67203a526c9ae9c3f8b6db6d53f904dc8b1c978ac",
+    "bundle schema_version": "67",
+    "campaign fingerprint v3": "v3:9390d87e281085a43d0c59979b079c325fdba4855e5adcab77f4bb098df58a9b",
+    "campaign document fingerprint v3": "v3:9390d87e281085a43d0c59979b079c325fdba4855e5adcab77f4bb098df58a9b",
     "case content hash": "2427afda4a091bccfdeffbdc0ef058b06862b1c310f68df406edf30604604ae2",
     # The one entry that moves with the durable version: ``00107a5b7`` was at 16.2, aspect and check names are 16.3 and
     # arm names 16.4, stratum names 16.5, plan reporter cases 16.6, the analyst's gap notes 16.7, a design's measure
@@ -409,7 +409,7 @@ PINNED: dict[str, str] = {
     # reporter case keys on.
     "durable version": "17.24",
     "measured_template_digest": "16e80e0cbd36ae4d39ca180c5f08bcb9d165afaab0e7e014ff42464f11e4f3df",
-    "readings": "29f0e8ce68005f27cfc8ff7c76ef3623a174125af4a46b8e587bb7af7d88ebc9",
+    "readings": "0dd0958fad19dac7471bc1f51cc9de3dd74a28dcd27b539e16aeb3a427b9ca92",
     "run-0-candidate case_set_fingerprint": "89df90840e5dc430494c9d36ab9ae0dff05c199d54ddf7027f3f339c44bcfe56",
     "run-0-candidate context_key": "bdcd277ef947176d0cf5a586ccaf20fead3df0127fe4408595e4b90b8e8b49c0",
     "run-0-candidate variant_key": "8555bc22f5cbb0bf7c72b3c21f66e8876da90c33fedeb9ffd9d7b4571164c0f3",
@@ -447,9 +447,15 @@ PINNED: dict[str, str] = {
 #: They were re-pinned at cell model 16 (#1439) the same way: stamped 15, this build writes them byte for byte as
 #: pinned at 15. And at cell model 17 (claim definitions pool apart, owner 2026-12-11): stamped 16, this build writes
 #: them byte for byte as pinned at 16; the fixture holds no claim criterion, so no cell moved.
+#: The bundles and every fingerprint over them were pinned anew at shape 67, off this tree: a campaign's comparisons are
+#: called together (owner ruling, 2026-12-24), so what each contrast states is a new figure, and no migration of a
+#: shape-66 bundle writes it. That names move nothing is held as before, the named fixture and the unnamed one reading
+#: one pin. They were pinned anew at that shape once more, since a drop is read against its margin at the level its look
+#: may spend: beside the bundles pinned first, these differ in ``bounded_level`` and ``bounded_interval`` alone, and the
+#: readings in the interval, the level, the reason and the sizes read from them.
 PINNED_DOCUMENTS: dict[str, str] = {
-    "Queue discipline under a full queue bundle": "e9aa382acf1463308963e18082e2859de1d05934c5fc2ad67211ca3e6fff91a2",
-    "Queue discipline under an empty queue bundle": "30a4c3f978a4c4ab38eab71fd2716d9de3e59470d8aa58a2eca95183ef6d7b9c",
+    "Queue discipline under a full queue bundle": "bf1422967fc32e651d224c2a6a84506b0d7b54800037729c4b48d0338a123fa4",
+    "Queue discipline under an empty queue bundle": "050a8981d914e2904fd445909dc0e11993b0391b96970e19e4fcd422d24181b2",
     "campaign": "6c2b383b36fc2664a2457021aac7d61d330ed17119760d15694105bb2a99c215",
     "template": "ebdd07699d7ce094a952d8f66505439368260a790589e08f69ae10ad3c10c755",
 }

@@ -79,7 +79,8 @@ triage_eval = Eval("emails.jsonl", runner=triage, grader=["category", "urgent", 
   is read as a classifier: a confusion matrix, and each label's precision and recall with an interval counted over
   cases, not repeats. Any other field is a pass rate.
 - **A function is a grader.** `escalates` fails only an email a person must see that the triage left alone. That
-  rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it.
+  rule is asymmetric, which a field name cannot say. Its name names the reading and its docstring describes it. Have it
+  return a fail for an answer it cannot read, never raise: a trial with no grade can hold back the whole comparison.
 - **Reserved keys.** A case's `id` names it, its `stratum` (here `plain` or `lookalike`) splits every reading in the
   report, and its `world` is where its world starts ([rung 4a](#rung-4a-an-agent-graded-on-the-world-it-leaves)). None of the
   three reaches the runner or a grader: they say what the case is, never what the product is asked. If your function
@@ -240,15 +241,15 @@ compare = Eval(
   nothing. (What must never get worse is a [guardrail](#rung-3c-a-guardrail-decided-on-its-own).) A grader the control
   already passes every time cannot show an improvement: v1 reads the currency right 90 times in 90, so a question about
   currency could never favour v2.
-- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page calls
-  what it finds `Exploratory`.
+- **`question=`** is written before you run, so the results cannot talk you into another one. Without it the page is an
+  `Exploratory comparison`: every reading is tested together, and each is harder to show.
 - **One `Model` for each eval.** A replay serves each recorded answer once.
 
 What it printed, first lines and errors:
 
 ```text
-compare: Advice: switch to v2. At worst it is 1 point behind v1.
-compare: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. The interval allows v2 to be as much as 1 point worse or 38 better. The evidence that v2 is better is strong (14); proving it needs evidence of 22. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
+compare: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
+compare: Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. The likely range allows v2 to be as much as 4 points worse or 38 better. The evidence that v2 is better is moderate (7.5); proving it needs evidence of 20. Whole invoice score was met on 73 of 90 trials for v1. Whole invoice score was met on 88 of 89 for v2.
 ...
 v1 (control): 90 result(s): 90 scored
   Whole invoice score: 81%, 73 of 90 trials
@@ -264,23 +265,25 @@ v2: 90 result(s): 89 scored, 1 failed by the candidate
 and the row its page opens on, then two rows of its **By stratum** table (open **Evidence**, then **By stratum**):
 
 ```text
-| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (likely better (luck 2%)) |
+| compare | 30 | 81% (73 of 90 trials, 30 cases) | 98% · +17 pts (a lead, luck 12%; the question is decided on Whole invoice score) |
 | ▸ v1 | Whole invoice score | 81% ± 7 (n=90 over 30 cases) | 100% ± 0 (n=30 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 43% ± 13 (n=30 over 10 cases) |
 | v2 | Whole invoice score | 99% ± 1 (n=89 over 30 cases) | 100% ± 0 (n=29 over 10 cases) | 100% ± 0 (n=30 over 10 cases) | 97% ± 3 (n=30 over 10 cases) |
 ```
 
 **How to read it.** Three things, together:
 
-1. **The advice** is what to do. It says switch once the evidence is moderate. If v2 were really no better, it would say
-   so at most one time in three; where a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it
-   is one time in ten.
-2. **Luck** is how often two identical versions would differ this much: 2% here. Under 1% is clear, 1 to 10% is likely,
-   and over 10% the page says `no clear difference`. That never means the two are the same. It means this run cannot
-   tell.
+1. **The advice** is what to do. It says switch once the evidence is moderate, and where that is before the gap is more
+   than luck, the same sentence says so. If v2 were really no better, it would say switch at most one time in three; where
+   a switch is hard to undo, declare `Eval(..., undo="hard")` before you run, and it is one time in ten.
+2. **Luck** is how often two identical versions would differ this much: at most 12% here, however often you read it.
+   At 5% or less a page says `shown better`: more than luck, so act on it. Over 5% and up to 10% it says `likely better,
+   not shown`: a reason to run more cases. Over 10% it says `ahead, could be chance`: these cases cannot tell yet. This row
+   says `a lead` instead: it counts every grader, and you asked about one.
 3. **Proof** takes more: `proof pending` until the evidence reaches the bar it names. Decide on the advice when you
    could switch back tomorrow. Wait for proof when you could not.
 
-One v2 reply was broken JSON. It counts against v2, as it would against you in production.
+One v2 reply was broken JSON. It counts against v2, as it would against you in production. No grader could read it, so
+the proof has to hold whatever they would have said of it, and here that is what it waits on.
 
 **The lesson: ask about what matters, then look at where the answer came from.** The last two rows split the result by
 kind of invoice: all of them, clean, multi-currency, noisy scan. The whole gain is on noisy scans, 43% to 97%: the line in V2
@@ -324,19 +327,20 @@ within_margin = Eval(
 What it printed, and three rows of its page (both arms, the cases that would settle it, the price):
 
 ```text
-margin: Advice: keep high. low could be up to 15 points behind high, past the 5 points you allow.
-margin: Whole invoice score: low behind high, proof pending. Over 30 paired cases, low is 1 point behind high. The interval allows low to be as much as 15 points worse or 12 better. The evidence that low is worse is weak (1.2). Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
+margin: Advice: keep high. low could be worse by more than the 5 points you accept.
+margin: Whole invoice score: low behind high, but that could be chance; proof pending. Over 30 paired cases, low is 1 point behind high. The likely range allows low to be as much as 16 points worse or 15 better. The evidence that low is worse is weak (0.79); proving it needs evidence of 20. Whole invoice score was met on 90 of 90 trials for high. Whole invoice score was met on 88 of 89 for low.
 ...
-| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (no clear difference (luck 50%); unclear against the margin) |
-| low | 125 cases, $0.07 | 206 cases, $0.12 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 16) |
-| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | low ahead of high (lower is better), undecided (a secondary reading, which the question leaves open) | -$0.09 to -$0.02 | 30 paired |
+| margin | 30 | 100% (90 of 90 trials, 30 cases; cannot show a gain) | 98% · -2 pts (a lead, luck 77%; unclear against the margin; the question is decided on Whole invoice score) |
+| low | 178 cases, $0.11 | 293 cases, $0.17 | margin | no worse than the 5-point margin | Pass rate | its interval reaches zero, and low's drop is not shown to stay within 5 points (it could be as much as 14) |
+| Production cost, per 1,000 replies | $0.13 ($0.10 to $0.16) | $0.07 ($0.04 to $0.10) | -$0.06 | 0.5% of the time | costs 46% less, a lead; the question is decided on Whole invoice score | -$0.09 to -$0.02 | 30 paired |
 ```
 
 **The lesson: 98% against 100% is not "the same", and the page says what it would take to find out.** Thirty invoices
-leave room for low effort to be 15 points worse. The second row is the page's **To settle** table: about 125 invoices if
-the two really are alike, 206 if they differ as much as this run saw, and either costs cents to run.
+leave room for low effort to be 14 points worse. The second row is the page's **To settle** table: about 178 invoices if
+the two really are alike, 293 if they differ as much as this run saw. Both are on the safe side for a quick comparison,
+and either costs cents to run.
 
-Before you write 100 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
+Before you write 150 more invoices, do the sum on the third row. Low effort saves 6 cents per 1,000 invoices, and the
 margin allows 50 more of those 1,000 to need a person. At these prices no case count makes that a good trade, and you
 know it for free. [How many cases](building-an-inventory.md#how-many-cases) has the counts for other differences.
 
@@ -360,8 +364,8 @@ def no_invented_total(case: dict, out: Invoice) -> bool:
 What it printed, first lines and last:
 
 ```text
-invoices: Advice: switch to v2. At worst it is 1 point behind v1.
-invoices: Whole invoice score: v2 ahead of v1, proof pending. Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
+invoices: Advice: switch to v2, though the gap could still be luck. At worst it is 4 points behind v1.
+invoices: Whole invoice score: v2 ahead of v1, but that could be chance; proof pending (1 of the arm's 90 trials went unread on it, enough to change this). Over 30 paired cases, v2 is 18 points ahead of v1. ... v2 may do worse than v1 on the No invented total score guardrail.
 ...
   No invented total score: 99%, 88 of 89 trials; guardrail undecided against v1
 ...
@@ -409,16 +413,16 @@ if __name__ == "__main__":
 `cd examples/3-invoices && python ci.py` exits 4, on the guardrail. Past runs are kept in `.evals/`, so leave it out of
 the repository and the CI cache: a build that starts empty tests the code as it is.
 
-**The lesson: a gate fails on what you decided matters.** By default that is four things: v2 shown worse on the
-question, strong evidence that it is, a guardrail breached, and a guardrail not shown held. A second check's drop is on
-the page and fails nothing, so make it the question or a guardrail if it should.
+**The lesson: a gate fails on what you decided matters.** By default that is v2 shown worse on the question, a guardrail
+breached, and a guardrail not shown held. (A question about a score also fails on strong evidence that v2 is worse.) A
+second check's drop is on the page and fails nothing, so make it the question or a guardrail if it should.
 
 A guardrail you cannot settle yet keeps the build red. Add cases, or say in the code that you accept not knowing:
 
 `raise SystemExit(result.exit_code() == 1 or result.gate(fail_on=["regressed", "strong-evidence-worse", "breached"]).failed)`
 
 A breach still fails that build, and the page still says the guardrail is undecided. To go the other way, and stop a
-version until it is shown better, add `not-separated` to the default four. [Serving](serving.md#gate) has every outcome,
+version until it is shown better, add `not-separated` to the defaults. [Serving](serving.md#gate) has every outcome,
 and gates a comparison stored earlier.
 
 ## Rung 3e: two levers at once
@@ -453,7 +457,7 @@ async def main() -> None:
 What it printed, and the page's table of pass rate against price:
 
 ```text
-grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind Prompt v1, effort low.
+grid: Advice: switch to Prompt v2, effort high. At worst it is level with Prompt v1, effort low.
 ...
 | Prompt v1, effort low | $0.05 | $0.03 to $0.06 | 81 | 67 to 95 |
 | Prompt v2, effort low | $0.07 | $0.04 to $0.10 | 98 | 90 to 100 |
@@ -462,7 +466,7 @@ grid: Advice: switch to Prompt v2, effort high. At worst it is 4 points behind P
 ```
 
 `python grid.py`, from its directory, also prints the second reading: `Advice: keep Prompt v2, effort low. Prompt v2,
-effort high is ahead, but a switch needs evidence of 9 and this is weak (1.2).`
+effort high is ahead, but a switch needs evidence of 9 and this is weak (0.79).`
 
 **The lesson: a grid says which lever did the work.** Against what runs today, the advice is the dearest arm. Read
 against its neighbour, the story changes: the prompt took it from 81% to 98%, and high effort added two that could be

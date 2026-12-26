@@ -222,7 +222,7 @@ def test_the_row_across_every_aspect_and_the_chart_state_no_figure_for_a_candida
     printed = campaign_report_markdown(page)
     # The control's level, then v2's cell withheld where it read -70 pts, then v3's own change.
     assert (
-        f"| {EQUAL_WEIGHT_ROW} | — | 70% (mean of the aspects above, each weighted equally) | — (withheld) | 72% · +2 pts |"
+        f"| {EQUAL_WEIGHT_ROW} | — | 70% (mean of the aspects above, each weighted equally) | — (withheld) | 72% · +2 pts (a lead) |"
         in printed
     )
 

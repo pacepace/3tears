@@ -30,9 +30,10 @@ No such criterion, or several, is a fault at completion, naming why, and so is a
 What the chart reads is :mod:`~threetears.evals.analysis.report.rows`' selection (:func:`query_aspect`,
 :func:`query_rows`), the one the checks and the page read too.
 
-**A chart's interval level** is the one its rows carry: a reading's nominal level (its ``within_interval``, the one
-a chart of readings draws, is at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL` with no correction; its
-``gain_confidence`` is the gain interval's, which no chart of readings draws), a contrast's family level
+**A chart's interval level** is the one its rows carry: the level a reading is read against its margin at (its
+``within_interval``, the one a chart of readings draws, is at
+:func:`~threetears.evals.analysis.report_margins.within_level`; its
+``confidence`` is its called interval's, which no chart of readings draws), a contrast's family level
 (:func:`contrast_level`), a measure's or judged dimension's declared level (a stratum's with "uncorrected"). A dot
 strip, bars or a table of arms' figures (measures, judged dimensions, configs) none of which states an interval, where
 some is a pass/fail rate with a count, is completed at the level of the interval code computes from that count, marked
@@ -104,7 +105,7 @@ from threetears.evals.analysis.report.parts.charting import (
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.parts.look import PageLook, page_look
 from threetears.evals.analysis.report_input import Cell, Contrast, Criterion, Reading, ReportInput, Stat, Stratum, Task
-from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect
+from threetears.evals.analysis.report_margins import criterion_aspect, criterion_place, lead_aspect, within_level
 from threetears.evals.analysis.report.rows import (
     OVERALL,
     PriceStep,
@@ -177,7 +178,8 @@ BLOCK_SOURCES: Mapping[str, frozenset[str]] = {
     "table": frozenset(_SOURCES),
 }
 
-#: The kinds that draw an interval on every row, so every row they select must carry one.
+#: The kinds that draw an interval on every row, so every row they select must carry one, but a contrast drawn as its
+#: point beside them (:func:`_drawn_bare`).
 INTERVAL_KINDS = frozenset({"forest"})
 
 #: The kinds the kit draws as small multiples: those whose chart model carries ``panels``
@@ -474,10 +476,11 @@ def _level(chart: PlannedChart, report_input: ReportInput, path: str, faults: li
     """The interval level printed on the chart, from the rows it reads; empty where they carry none."""
     source = chart.query.source
     if source == "readings":
-        # A chart of readings draws each one's within_interval, at the nominal level with no correction: never
-        # its gain interval's level (gain_confidence, a Holm step's), so readings at different steps share one.
-        drawn = any(r.within_interval is not None for r in _selected_readings(chart, report_input))
-        return _percent(INTERVAL_LEVEL, forms) if drawn else ""
+        # A chart of readings draws each one's within_interval, at the level its aspect's margin is read at: never
+        # its called interval's level (confidence, a Holm step's), so an aspect's readings at different steps share one.
+        aspect = query_aspect(chart.query.aspect, report_input)
+        at = [] if aspect is None else [within_level(aspect, r) for r in _selected_readings(chart, report_input)]
+        return _one(path, "interval level", (_percent(level, forms) for level in at if level is not None), faults)
     if source == "contrasts":
         return _one(path, "interval level", (level for _, level in _selected_contrasts(chart, report_input)), faults)
     if source in ("measures", "judged"):
@@ -921,7 +924,7 @@ def _query_faults(path: str, chart: ChartSpec, report_input: ReportInput, option
     rows: list[SourceRow] = query_rows(query, report_input)
     if not rows and (shaped or source not in _ANALYSED):
         yield _nothing_selected(path, query, report_input)
-    elif chart.kind in INTERVAL_KINDS and any(row.interval is None for row in rows):
+    elif chart.kind in INTERVAL_KINDS and any(row.interval is None and not _drawn_bare(row, rows) for row in rows):
         yield (
             f"{path}.kind",
             f"is {chart.kind!r}, and some row it selects carries no interval: a {chart.kind} draws intervals",
@@ -930,6 +933,18 @@ def _query_faults(path: str, chart: ChartSpec, report_input: ReportInput, option
         yield from bare_key_faults(f"{path}.reference[{index}].key", reference.key, report_input)
     if chart.emphasis and chart.emphasis not in _emphasizable(options, report_input):
         yield f"{path}.emphasis", f"is {chart.emphasis!r}, which is no arm, option, stratum or task to stress"
+
+
+def _drawn_bare(row: SourceRow, rows: Sequence[SourceRow]) -> bool:
+    """Whether a chart that draws intervals draws this row, which carries none, as its point beside the others' lines: a
+    contrast that was tested and that no test turned around (its cases all moved alike, or its two arms ran them too
+    different numbers of times), where another row it is drawn with carries an interval and its luck."""
+    return (
+        isinstance(row.item, Contrast)
+        and row.item.p_adjusted is not None
+        and any(isinstance(one.item, Contrast) and one.interval is not None for one in rows)
+        and any(isinstance(one.item, Contrast) and one.item.luck is not None for one in rows)
+    )
 
 
 def _nothing_selected(path: str, query: ChartQuery, report_input: ReportInput) -> _Fault:

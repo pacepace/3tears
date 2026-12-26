@@ -60,7 +60,7 @@ from threetears.evals.analysis.report.figure_keys import (
 )
 from threetears.evals.analysis.report.keys.reads import cost_measure, pass_rate_measure
 from threetears.evals.analysis.report.forms import ColumnMoney, MeasureForm, PageForms, Printed
-from threetears.evals.analysis.report.model import CampaignReport, Report, ReportBlock
+from threetears.evals.analysis.report.model import CampaignReport, DisclosureBlock, Report, ReportBlock
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.parts.look import PageLook
@@ -290,7 +290,7 @@ def _named(blocks: list[ReportBlock], name: str) -> TableBlock:
 def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> None:
     """Each candidate's change in points and the level it lands at in percent, at the one precision the pass rate's
     narrowest interval sets across the campaign (whole points here), and its interval in the one form, bare under its
-    ``(pts)`` head: ``23% · +2 pts`` and ``-1 to +6``, the likely range it draws; the stricter interval in the same form."""
+    ``(pts)`` head: ``23% · +2 pts`` and ``-3 to +8``, the likely range it draws and is called on, in one column."""
     scaled = _scaled()
     forms = PageForms.of_campaign(scaled.readings, scaled.reports)
     matrix = _named(scaled.page.blocks, "scorecard")
@@ -307,9 +307,11 @@ def test_the_scaled_campaign_s_pass_rate_reads_as_its_scorecard_prints_it() -> N
         assert (change.digits, change.unit) == (change.text.removesuffix(" pts"), "pts")
         assert interval.digits == f"{interval.low_digits} to {interval.high_digits}"
         assert interval.text == f"{interval.digits} pts"
-        assert (line["change"].text, line["range"].text) == (change.text, interval.digits)
-    drawn = (changes[0].figure, aspects.rows[0]["range"].text, aspects.rows[0]["interval"].text)
-    assert drawn == ("23% · +2 pts", "-1 to +6", "-3 to +8")
+        assert (line["change"].text, line["interval"].text) == (change.text, interval.text)
+        assert "range" not in line
+    drawn = (changes[0].figure, aspects.rows[0]["interval"].text)
+    # Its narrowest interval, the campaign's own call's (owner ruling, 2026-12-24), is under ten points wide.
+    assert drawn == ("23.0% · +2.5 pts", "-2.9 to +7.9 pts")
 
 
 def test_a_measurement_s_scorecard_reads_as_its_forms() -> None:
@@ -348,10 +350,14 @@ def _scaled_markdown() -> str:
 def test_the_p95_time_reads_at_the_places_its_interval_sets_with_each_interval_in_one_form() -> None:
     """A 2.4 s p95 with a ±0.07 s interval reads to the hundredth, its level, its change and both intervals alike, each
     interval ``low to high``, the unit on the figure it follows (``2.42 s (2.35 to 2.49)``): never
-    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``."""
+    ``2.4 [2.4, 2.5] s`` beside ``+0.028 s [-0.131, 0.187] s``. The campaign declares nothing to decide it, so its time
+    is a lead (owner ruling, 2026-12-24)."""
     said = _scaled_markdown()
-    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s |" in said
-    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | -0.13 to +0.19 s | No call |" in said
+    assert (
+        "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s (2.35 to 2.49) | +0.03 s | 56% of the time | "
+        "a lead | -0.07 to +0.12 s |"
+    ) in said
+    assert "| 95th-percentile extraction time | candidate-a | 2.39 s | 2.42 s | No call: a lead," in said
 
 
 def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
@@ -359,16 +365,28 @@ def test_fields_stripped_reads_at_the_places_its_interval_sets() -> None:
     change is +0.0947 (0.095 as printed before was itself rounded), so at the hundredth it reads ``+0.09``, not section
     2.5's ``+0.10``."""
     said = _scaled_markdown()
-    assert "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time |" in said
-    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | -0.09 to +0.28 | No call |" in said
+    assert (
+        "| Fields stripped | candidate-b | 1.43 | 1.53 (1.45 to 1.61) | +0.09 | 11% of the time | a lead | "
+        "-0.02 to +0.21 |"
+    ) in said
+    assert "| Fields stripped | candidate-b | 1.43 | 1.53 | No call: a lead," in said
 
 
 def test_a_pass_rate_change_reads_whole_with_an_end_off_zero_taking_the_digits_that_keep_it_off() -> None:
     """The pass rate's intervals set whole points across the campaign, so a change reads ``-7 pts``; the interval's high
     end, -0.03, would read as zero, so it alone takes the digits that keep it off (owner ruling, 2026-11-09), and the
     unit is written once: never ``-7.4 pts [-15.09, -0.03] pts``."""
-    assert "| Pass rate | candidate-b | 21% | 13% | -7 pts | under 0.1% of the time |" in _scaled_markdown()
-    assert "| Pass rate | candidate-b | 21% | 13% | -15 to -0.03 pts | Worse |" in _scaled_markdown()
+    corpus = hot_path_corpus(scale=1)
+    (aspect,) = service.assemble_campaign_bundle(corpus.host, corpus.campaign.id, HOT_PATH_SCOPE).aspects
+    drawn = _drawn_to(aspect, lambda delta: (delta - 0.077, -0.0003 if delta < 0 else delta + 0.07))
+    page = build_code_only_report(drawn, assembled_at=ASSEMBLED_AT)
+    rows = {
+        block.name: next(row for row in block.rows if row["contrast"].text == "candidate-b")
+        for block in page.blocks
+        if isinstance(block, TableBlock) and block.name in ("comparisons", "comparison_statistics")
+    }
+    assert rows["comparisons"]["change"].text == "-7 pts"
+    assert rows["comparison_statistics"]["interval"].text == "-15 to -0.03 pts"
 
 
 def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
@@ -387,14 +405,13 @@ def test_the_statistics_print_each_effect_and_p_in_its_fixed_form() -> None:
             assert cell.figure == form(value).text
 
 
-def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
-    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
-    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+def _drawn_to(aspect: AnalysisContextBundle, ends: Callable[[float], tuple[float, float]]) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval drawn to ``ends`` of its change."""
     families = [
         family.model_copy(
             update={
                 "comparisons": [
-                    comparison.model_copy(update={"interval": (comparison.delta - 0.004, comparison.delta + 0.004)})
+                    comparison.model_copy(update={"interval": ends(comparison.delta)})
                     if comparison.reading == "trial" and comparison.delta is not None
                     else comparison
                     for comparison in family.comparisons
@@ -406,6 +423,12 @@ def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
     return aspect.model_copy(
         update={"multiple_comparisons": aspect.multiple_comparisons.model_copy(update={"families": families})}
     )
+
+
+def _narrowed(aspect: AnalysisContextBundle) -> AnalysisContextBundle:
+    """``aspect`` with each pass rate contrast's interval cut to ±0.4 points about its change: the campaign's narrowest
+    pass rate interval, which sets a tenth of a point where every other aspect's sets whole points."""
+    return _drawn_to(aspect, lambda delta: (delta - 0.004, delta + 0.004))
 
 
 def _pass_rate_changes(*, together: bool) -> tuple[list[str], list[str]]:
@@ -498,12 +521,12 @@ def test_no_rate_prints_at_two_precisions_on_one_page(source: str) -> None:
 
 def _narrowed_readings(readings: CampaignReadings) -> CampaignReadings:
     """``readings`` with each row's pass rate intervals cut to ±0.4 points about its change: the code page's own
-    intervals become the campaign's narrowest, which sets a tenth of a point where every aspect's sets whole points."""
+    intervals become the campaign's narrowest, which sets a tenth of a point whatever every aspect's own sets."""
     rows = [
         row.model_copy(
             update={
                 name: (row.change - 0.4, row.change + 0.4)
-                for name in ("gain_interval", "drop_interval", "within_interval")
+                for name in ("interval", "within_interval")
                 if getattr(row, name) is not None
             }
         )
@@ -517,8 +540,7 @@ def test_the_code_page_s_readings_set_the_precision_of_every_aspect_page_the_eng
 ) -> None:
     """The engine's own route (``campaign_report``): where the code page's readings hold the campaign's narrowest pass
     rate interval, each aspect's page, built by the service in the campaign's forms, prints the pass rate at the
-    tenth that interval sets, as the code page does. An aspect page built over its own bundle alone, or in forms that
-    leave the readings out, would read its own whole points."""
+    tenth that interval sets, as the code page does, whatever its own bundle alone would set."""
     real = campaign_readings
     monkeypatch.setattr(service, "campaign_readings", lambda *args, **kwargs: _narrowed_readings(real(*args, **kwargs)))
     page = _scaled_page(two_aspects=True)
@@ -623,7 +645,7 @@ def _widened_campaign(factor: float) -> tuple[list[AnalysisContextBundle], Campa
     rows = []
     for row in bundle.readings.readings:
         update: dict[str, object] = {
-            name: _widened(getattr(row, name), factor) for name in ("within_interval", "gain_interval", "drop_interval")
+            name: _widened(getattr(row, name), factor) for name in ("within_interval", "interval")
         }
         if row.precision is not None:
             update["precision"] = row.precision.model_copy(update={"half_width": row.precision.half_width * factor})
@@ -741,19 +763,19 @@ def _code_forms() -> PageForms:
 
 
 def test_a_change_its_half_width_and_its_sized_ends_read_at_the_pass_rate_s_places() -> None:
-    """On the scaled campaign the pass rate's narrowest interval sets whole points: a change, how far an interval
-    reaches and an interval's ends sized in a sentence all read whole, half to even, but for an end a whole point
-    would print as zero, which takes just the digits that keep it off zero."""
+    """On the scaled campaign the pass rate's narrowest interval sets a tenth of a point: a change, how far an interval
+    reaches and an interval's ends sized in a sentence all read at it, half to even, but for an end a tenth would print
+    as zero, which takes just the digits that keep it off zero."""
     forms = _code_forms()
     change = forms.change("passed", 2.46, kind="trial")
-    assert (change.held, change.text) == (2.0, "+2 pts")
+    assert (change.held, change.text) == (2.5, "+2.5 pts")
     width = forms.half_width("passed", 3.04, kind="trial")
-    assert (width.held, width.text, width.unit) == (3.0, "3 pts", "pts")
+    assert (width.held, width.text, width.unit) == (3.0, "3.0 pts", "pts")
     assert [entry.role for entry in forms.ledger] == ["change", "half_width"]
     sized = forms.sizes("passed", -3.46, 7.9, kind="trial")
-    assert (sized.low_text, sized.high_text) == ("3", "8")
+    assert (sized.low_text, sized.high_text) == ("3.5", "7.9")
     finer = forms.sizes("passed", -0.03, 4.2, kind="trial")
-    assert (finer.low_text, finer.high_text) == ("0.03", "4")
+    assert (finer.low_text, finer.high_text) == ("0.03", "4.2")
 
 
 def test_a_level_drawn_in_percent_reads_half_to_even_in_a_cell_and_in_words_alike() -> None:
@@ -954,7 +976,7 @@ def test_a_decision_that_prints_nothing_issues_nothing() -> None:
     forms.count(3)
     before = forms.ledger
     assert forms.told_apart(0.99688) == 0.9969
-    assert forms.drawn_held("passed", 86.65, kind="trial") == 87.0
+    assert forms.drawn_held("passed", 86.65, kind="trial") == 86.7
     assert forms.ledger == before
 
 
@@ -962,8 +984,9 @@ def test_a_decision_that_prints_nothing_issues_nothing() -> None:
 def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> None:
     """On a change's matrix each pass rate level issued is one a cell prints: the control's (its pooled rate and its
     candidates' baselines compared, not issued), each candidate's level beside its change, and each baseline a cell
-    names in words; on the row across the aspects, the control's level across them in place of its own figure; and
-    each arm's pass rate the cost and pass rate chart states."""
+    names in words; on the row across the aspects, the control's level across them in place of its own figure; each
+    arm's pass rate the cost and pass rate chart states; and, over several aspects, the two rates the first sentence says
+    with each change."""
     # The page and the one forms it was built with, built once: every check below reads that page.
     page, forms = _page_and_forms(lambda: _scaled_page(two_aspects=two_aspects))
     rows = _named(page.blocks, "scorecard").rows
@@ -979,8 +1002,11 @@ def test_the_control_cell_issues_only_the_level_it_prints(two_aspects: bool) -> 
     charted = sum(
         len(block.points) for block in page.blocks if isinstance(block, ChartBlock) and block.chart == "cost_quality"
     )
+    lead = next(one.text for one in page.blocks if isinstance(one, DisclosureBlock) and one.source == "verdict")
+    said = 2 * len(re.findall(r"passed \d[\d.]*% and ", lead))
+    assert said == (2 * len(page.readings.readings) if two_aspects else 0), lead
     levels = forms.issued("passed", kind="trial", role="level")
-    assert len(levels) == len(printed) + named + charted
+    assert len(levels) == len(printed) + named + charted + said
     controls = [cell for cell in printed if cell.level is None]
     assert len(controls) == len(rows) and {cell.figure for cell in controls} <= {entry.text for entry in levels}
 

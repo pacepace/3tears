@@ -13,6 +13,9 @@ every door says why: ``report_read`` stands in code-only, ``analyses_list`` and 
 regeneration, and a call, a snapshot freeze and a writer case mint over it are
 refused, each naming the bundle as frozen before names left the evidence. The shape-65 bundles are a generated
 report's own, with the words 66 dropped put back, and the Kairo round 2 campaign's.
+
+A bundle of shape 66, and a campaign bundle of shape 4, are refused for another reason, said as itself: their verdicts
+were called within each aspect, and this build calls a campaign's comparisons together (owner ruling, 2026-12-24).
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from typing import Any
 
 import pytest
 
+from threetears.evals.analysis.analyst.snapshot import frozen_input
 from threetears.evals.analysis.bundle.schema import (
     AnalysisContextBundle,
     evidence_digest,
@@ -36,14 +40,17 @@ from threetears.evals.analysis.report.build import analysis_campaign_bundle, bui
 from threetears.evals.analysis.report.campaign.answer_blocks import NO_LONGER_READS, retired_generation
 from threetears.evals.analysis.report.serialize import ReportFormat
 from threetears.evals.analysis.report.serialize_md import report_markdown
+from threetears.evals.analysis.report_input import REPORT_INPUT_SCHEMA, report_input_document_digest
 from threetears.evals.analysis.service import record_campaign_call
 from threetears.evals.kernel.campaign import EvalAnalysis
 from threetears.evals.kernel.errors import RefusedInput, ValidationFailedError
+from threetears.evals.kernel.report_snapshot import FREEZE_AGAIN_REMEDY
 from threetears.evals.kernel.stored_parts import LISTED_FIELD
 from threetears.evals.ops.analysis import analyses_list, campaigns_list, report_read
 from threetears.evals.ops.analyst import report_snapshot_freeze
 from threetears.evals.ops.report_writer.writer_bank import WriterCaseMint, writer_case_mint
 from threetears.evals.storage import InMemoryDocumentStore
+from packages.evals.tests.analyst_support import fixture_snapshots
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, empty_bundle, make_analysis
 from packages.evals.tests.fixtures.report_inputs.dataset import KAIRO_BUNDLE
@@ -194,7 +201,7 @@ async def _written(store: InMemoryDocumentStore) -> tuple[OpsFixture, EvalAnalys
 @pytest.mark.parametrize("shape", [LAST_READ_AS_STORED, NAMED_SHAPE])
 def test_no_earlier_shape_is_read_as_stored_and_one_frozen_before_names_left_the_evidence_says_so(shape: int) -> None:
     # A deliberate change (owner ruling, 2026-11-11): 64 was read as stored; every shape before 66 is now refused.
-    assert CURRENT_SHAPE == 66
+    assert CURRENT_SHAPE == 67
     refuse_a_bundle_of_another_shape({"schema_version": CURRENT_SHAPE}, what="this analysis", remedy="regenerate")
     with pytest.raises(RefusedInput) as refused:
         refuse_a_bundle_of_another_shape({"schema_version": shape}, what="this analysis", remedy="regenerate")
@@ -202,12 +209,38 @@ def test_no_earlier_shape_is_read_as_stored_and_one_frozen_before_names_left_the
     assert refused.value.remedy == "regenerate"
 
 
+def test_a_bundle_whose_verdicts_were_called_within_each_aspect_is_refused_saying_so() -> None:
+    """Owner ruling, 2026-12-24: a call means the same on every page, so one another rule made is never read as ours."""
+    with pytest.raises(RefusedInput, match="whose verdicts were called within each aspect") as refused:
+        refuse_a_bundle_of_another_shape({"schema_version": 66}, what="this analysis", remedy="regenerate")
+    assert "shape 66," in refused.value.fault and f"(shape {CURRENT_SHAPE})" in refused.value.fault
+    assert refused.value.remedy == "regenerate"
+
+    current = campaign_bundle(empty_bundle(campaign_id="c"))
+    called = "before every comparison a campaign is decided on was called together"
+    with pytest.raises(RefusedInput, match=called) as frame:
+        CampaignBundle.from_dict({**current.to_dict(), "schema_version": 4})
+    assert "shape 4" in frame.value.fault and frame.value.remedy
+
+
+def test_a_snapshot_that_froze_another_rule_s_calls_is_refused_with_the_remedy_to_freeze_again() -> None:
+    (current, *_) = fixture_snapshots("s").values()
+    assert frozen_input(current).schema_ == REPORT_INPUT_SCHEMA == "report-input/2"
+    held = {**current.report_input, "schema": "report-input/1"}
+    earlier = current.model_copy(
+        update={"report_input": held, "report_input_digest": report_input_document_digest(held)}
+    )
+    with pytest.raises(RefusedInput, match="was decided by another rule") as refused:
+        frozen_input(earlier)
+    assert "report-input/1" in refused.value.fault and refused.value.remedy == FREEZE_AGAIN_REMEDY
+
+
 @pytest.mark.parametrize("shape", [2, 3])
 def test_a_campaign_bundle_frozen_before_names_left_the_readings_is_refused_saying_so(shape: int) -> None:
     """Its floors' reasons quoted measures' reader names and its derived arms carried no spelling: shape 2 was read as
     3, and 3 as itself, until the readings dropped every name (campaign bundle shape 4). Both are refused now, whole or
     as a frame, naming why, and what holds one is regenerated."""
-    assert CAMPAIGN_BUNDLE_SHAPE == 4
+    assert CAMPAIGN_BUNDLE_SHAPE == 5
     current = campaign_bundle(empty_bundle(campaign_id="c"))
     assert CampaignBundle.from_dict(current.to_dict()) == current
     reads: tuple[Callable[[], CampaignBundle], ...] = (
@@ -222,7 +255,7 @@ def test_a_campaign_bundle_frozen_before_names_left_the_readings_is_refused_sayi
 
 def test_the_kairo_bundle_at_shape_65_is_refused_as_frozen_before_names_left_the_evidence() -> None:
     # The real two-arm campaign, taken back to 65 with the sentence 66 dropped: it no longer reads, where the same
-    # bundle at 66 reads and lays out.
+    # bundle at this build's shape reads and lays out.
     with gzip.open(KAIRO_BUNDLE, "rt", encoding="utf-8") as stream:
         raw = json.load(stream)
     current = CampaignBundle.from_dict(raw)

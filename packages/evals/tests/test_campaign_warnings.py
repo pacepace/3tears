@@ -43,7 +43,7 @@ from packages.evals.tests.campaign_support import (
 from packages.evals.tests.campaign_bundle_support import campaign_bundle
 from packages.evals.tests.factories import analysed_aspect, make_analysis
 from packages.evals.tests.off_loop import off_loop
-from packages.evals.tests.report_shapes_support import SHAPES, ArmTrials, AspectTrials, shape_of
+from packages.evals.tests.report_shapes_support import CHECKS, SHAPES, ArmTrials, AspectTrials, shape_of
 
 
 def _warned(blocks: Sequence[object], source: str) -> list[str]:
@@ -187,8 +187,8 @@ def test_each_guardrail_is_named_with_its_own_aspects_never_another_s() -> None:
 _THIRTY = [{"n": index} for index in range(30)]
 
 #: The advice line a quick comparison's lead opens on, above its proof, where same leads current on 30 cases: its
-#: evidence (24) is past the bar, and the interval's low end is the one caveat.
-_ADVICE = "Advice: switch to same. At worst it is 2 points behind current. "
+#: evidence (21) is past the bar for proof, so the interval's low end is above zero.
+_ADVICE = "Advice: switch to same. At worst it is level with current. "
 
 
 def _right(case: dict[str, int], answer: str) -> bool:
@@ -280,14 +280,11 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
         if verdict.kind == "contrast" and verdict.name == "_right"
     ]
     lead, warning = _bold(page)
-    # The decision, then where same stands, the interval's two ends at one precision, as a set reads, the graded
-    # evidence and the counts it rests on. Read by the quick path's mixture bet in committed order, the interval reaches
-    # across zero, so it is said as how far each way it allows; the evidence is strong, yet with no question asked the
-    # even hedge holds half of it each way, short of a decision.
+    # The decision and when it was made, then where same stands, the interval's two ends and the counts it rests
+    # on: six cases one way and none the other is what the bet on each case's direction decides on.
     assert lead == (
-        f"**{_ADVICE}{right.heading}: {right.words}. Over 30 paired cases, same is 20 points ahead of current. The interval "
-        "allows same to be as much as 2 points worse or 46 better. The evidence that same is better is strong (24). "
-        "Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
+        f"**{_ADVICE}{right.heading}: {right.words}. Over 30 paired cases, same is 20 points ahead of current. The "
+        "likely range puts same up to 48 points better. Of 30 trials each, Right score was met on 20 for current and 26 for same.**"
     )
     assert "Exploratory comparison." in campaign_report_markdown(page).splitlines()
     assert "same" in right.words and "current" in right.words
@@ -298,8 +295,9 @@ async def test_with_no_question_and_no_classifier_the_lead_is_the_first_grader_a
 
 async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_on_the_pass_rate() -> None:
     """A campaign stored with no graders' order, as every campaign filed before the order was, asking no question and
-    reading no classifier, leads as it did: on the pass rate, every grader's reading together, which the page's one
-    exploratory line marks a lead. The same campaign stating its order leads on its first grader."""
+    reading no classifier, leads as it did: on the pass rate, every grader's reading together, which is its first
+    grader's on every trial here and takes that one's call. The same campaign stating its order leads on its first
+    grader."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=4, leaks=0)},
@@ -322,9 +320,8 @@ async def test_a_campaign_stating_no_grader_order_and_asking_no_question_leads_o
     (row,) = result.page.readings.readings
     lead, _ = _bold(build_campaign_report(unstated, result.page.readings, reports))
     assert lead == (
-        f"**Pass rate: same against current {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would do this "
-        "3% of the time. Of 30 cases each, current passed 20 and same 26. The likely range puts same between 7 and 33 "
-        "points better.**"
+        "**Pass rate: same is 20 points higher than current, shown better: luck alone would do this 5% of the time. Of 30 "
+        "cases each, current passed 20 and same 26. The likely range puts same between 0.1 and 48 points better.**"
     )
     led, _ = _bold(build_campaign_report(stated, result.page.readings, reports))
     assert led.startswith(f"**{_ADVICE}Right score: ") and led.endswith(".**") and ", a lead" not in led
@@ -360,9 +357,8 @@ async def test_with_no_question_the_lead_is_the_classifier_s_accuracy_in_the_asp
     lead, warning = _bold(result.page)
     assert accuracy.heading == "Accuracy"
     assert lead == (
-        f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Over 30 paired cases, same is 20 points ahead of current. The "
-        "interval allows same to be as much as 2 points worse or 46 better. The evidence that same is better is strong "
-        "(24). Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
+        f"**{_ADVICE}{accuracy.heading}: {accuracy.words}. Over 30 paired cases, same is 20 points ahead of current. "
+        "The likely range puts same up to 47 points better. Of 30 trials each, Accuracy was right on 20 for current and 26 for same.**"
     )
     assert "same" in accuracy.words and "current" in accuracy.words
     assert warning.startswith("**same may do worse than current on the No secret score guardrail")
@@ -397,9 +393,9 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     assert row.confirmatory
     lead, warning = _bold(page)
     assert lead == (
-        f"**Pass rate: v2 against production {READING_WORDS[row.reading]}. The stricter test calls it; luck alone would "
-        "do this under 0.1% of the time. Of 20 cases each, production passed 6 and v2 19. The interval puts v2 between "
-        "28 and 88 points better.**"
+        f"**Pass rate: v2 is 65 points higher than production, {READING_WORDS[row.reading]}: luck alone would do "
+        "this under 0.1% of the time. Of 20 cases each, production passed 6 and "
+        "v2 19. The likely range puts v2 between 38 and 90 points better.**"
     )
     assert warning == "**v2 may do worse than production on the reply polite (judged) guardrail on billing.**"
     html = header_html(page)
@@ -411,31 +407,31 @@ def test_with_a_declared_question_the_lead_is_its_measure_decided_ahead_of_the_g
     [
         (
             19,
-            "v2 against production shown better. The stricter test calls it; luck alone would do this under 0.1% of the "
-            "time",
-            "The likely range puts v2 between 45 and 83 points better.",
+            "v2 is 55 points higher than production, shown better: luck alone would do this 0.2% of the time",
+            "The likely range puts v2 between 27 and 83 points better.",
         ),
         (
             0,
-            "v2 against production shown worse. The stricter test calls it; luck alone would do this 3% of the time",
-            "The likely range puts v2 between 11 and 50 points worse.",
+            "v2 is 40 points lower than production, shown worse: luck alone would do this 2% of the time",
+            "The likely range puts v2 between 12 and 67 points worse.",
         ),
         (
-            7,
-            "v2 is 5 points higher than production, no clear difference: luck alone would do this almost always",
-            "The likely range puts v2 between 0 and 12 points better.",
+            9,
+            "v2 is 5 points higher than production, but only 1 of 20 cases came out differently, too few to tell: luck "
+            "alone would do this almost always",
+            "The likely range puts v2 between 0 and 17 points better.",
         ),
     ],
     ids=["shown-better", "shown-worse", "undecided"],
 )
 def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int, words: str, interval: str) -> None:
     """A superiority question (asked, no margin, owner 2026-11-06): the lead reads the pass rate against zero, shown
-    better, shown worse or by its luck, decided rather than a lead, and never "no
+    better, shown worse or by its luck, the figure it is called by, decided rather than a lead, and never "no
     worse than the margin". The undecided arm passes one case more than the control: a rate both arms tie on is never
     the lead (owner, 2026-12-09)."""
     shape = shape_of(
         "superiority",
-        [AspectTrials("billing", [ArmTrials("production", passing=6), ArmTrials("v2", passing=passing)], margin=None)],
+        [AspectTrials("billing", [ArmTrials("production", passing=8), ArmTrials("v2", passing=passing)], margin=None)],
         control=True,
     )
     (row,) = shape.readings.readings
@@ -458,14 +454,17 @@ def test_a_question_with_no_margin_leads_on_the_superiority_verdict(passing: int
     }
     page = build_campaign_report(shape.campaign, shape.readings, reports)
     lead, _ = _bold(page)
-    assert lead == f"**Pass rate: {words}. Of 20 cases each, production passed 6 and v2 {passing}. {interval}**"
+    assert lead == f"**Pass rate: {words}. Of 20 cases each, production passed 8 and v2 {passing}. {interval}**"
     markdown = campaign_report_markdown(page)
     assert "no worse than the margin" not in markdown and "No margin was declared" not in markdown
 
 
-def _grounding(passing: tuple[int, int, int], label: str = "grounding") -> AspectTrials:
+def _grounding(
+    passing: tuple[int, int, int], label: str = "grounding", primary: Sequence[str] = ("passed", *CHECKS)
+) -> AspectTrials:
     """Three arms, ``C`` ``R-ground`` and ``Bad``, three runs per case, with no graders' order: each passes the first
-    check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C."""
+    check on ``passing`` cases, and the second on 15, 16 and 3 cases, so the second check tells Bad apart from C. The
+    question is declared decided on the pass rate and both checks, unless ``primary`` says otherwise."""
     return AspectTrials(
         label,
         [
@@ -473,12 +472,14 @@ def _grounding(passing: tuple[int, int, int], label: str = "grounding") -> Aspec
             for arm, passed, second in zip(("C", "R-ground", "Bad"), passing, (15, 16, 3), strict=True)
         ],
         margin=None,
+        primary=primary,
     )
 
 
 def _three_arms(passing: tuple[int, int, int], *, control: bool, question: str) -> Any:
-    """The grounding aspect (:func:`_grounding`) as a campaign of its own."""
-    return shape_of("grounding", [_grounding(passing)], control=control, question=question)
+    """The grounding aspect (:func:`_grounding`) as a campaign of its own; asked nothing, it declares nothing."""
+    aspect = _grounding(passing) if question else _grounding(passing, primary=())
+    return shape_of("grounding", [aspect], control=control, question=question)
 
 
 def _aspect_line_lead(shape: Any) -> str:
@@ -487,24 +488,32 @@ def _aspect_line_lead(shape: Any) -> str:
     return as_sentence(aspect_verdict(shape.bundles[label], arm_labels=shape.readings.arm_labels()).lead)
 
 
-@pytest.mark.parametrize("question", ["", QUESTION], ids=["exploratory", "declared"])
+@pytest.mark.parametrize(
+    ("question", "lead_said"),
+    [
+        ("", "No clear difference from C for Bad or R-ground on the pass rate."),
+        (QUESTION, "Reply cites policy check: Bad shown worse than C."),
+    ],
+    ids=["exploratory", "declared"],
+)
 def test_a_pass_rate_every_arm_ties_on_is_never_the_lead_and_the_lead_is_the_reading_that_separates(
-    question: str,
+    question: str, lead_said: str
 ) -> None:
     """Every arm passes none of its 60 trials, so no contrast on the pass rate can separate them: the lead is the
     campaign's most important conclusion, the check that tells Bad apart from C, as the aspect's own verdict line says
-    it, and names no tie (owner, 2026-12-10), on a declared campaign and an exploratory one alike. The aspect's fold
-    shows that lead too, never the tied rows, which stay in the scorecard as data."""
+    it, and names no tie (owner, 2026-12-10). An exploratory campaign calls no check better or worse, so its lead speaks
+    of the pass rate alone (owner ruling, 2026-12-24). The aspect's fold shows the lead too, never the tied rows, which
+    stay in the scorecard as data."""
     shape = _three_arms((0, 0, 0), control=True, question=question)
     assert all(row.arm_passed == 0 and row.control_passed == 0 for row in shape.readings.readings), "the control"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "Reply cites policy check: Bad worse than C."
+    assert lead == lead_said
     assert lead == _aspect_line_lead(shape), "the page and the quick print say one thing"
     (fold,) = page.aspects
-    assert fold.shows == "Reply cites policy check: Bad worse than C"
+    assert as_sentence(fold.shows) == lead_said.removesuffix(".")
     assert len(shape.readings.readings) == 2, "the tied rows stay, as data"
 
 
@@ -512,7 +521,7 @@ def test_a_listing_of_several_aspects_reads_a_tied_aspect_by_what_separates_its_
     """A stored analysis of two aspects is listed by what code read on each; on grounding every arm passes none of its
     trials, so it is listed by the check that tells Bad apart from C, as its fold and the page's lead say it, never by
     the tied pass-rate rows."""
-    shape = shape_of("two", [_grounding((0, 0, 0)), _grounding((9, 11, 2), label="tone")], control=True, question="")
+    shape = shape_of("two", [_grounding((0, 0, 0)), _grounding((9, 11, 2), label="tone")], control=True)
     bundle = campaign_bundle(*shape.bundles.values(), arms=shape.arms, readings=shape.readings.readings)
     stored = make_analysis(
         campaign_id=bundle.campaign_id,
@@ -525,7 +534,7 @@ def test_a_listing_of_several_aspects_reads_a_tied_aspect_by_what_separates_its_
     verdict = analysis_lead(stored, bundle=bundle).verdict
 
     grounding, tone = verdict.split("; tone: ")
-    assert grounding == "grounding: Reply cites policy check: Bad worse than C"
+    assert grounding == "grounding: Reply cites policy check: Bad shown worse than C"
     assert "Reply cites" not in tone, "an aspect whose rate differs reads its rows"
 
 
@@ -533,14 +542,16 @@ def test_a_choice_every_arm_ties_on_leads_on_the_plain_conclusion_never_its_pair
     """A choice reads its arms in pairs on the pass rate alone; where every arm ties on it, nothing separates them:
     the lead and the aspect's fold say so plainly, never each tied pair, which stays in the scorecard."""
     shape = _three_arms((0, 0, 0), control=False, question="")
-    pairs = pairs_words(shape.readings, "grounding", marked=False)
-    assert pairs is not None and "leaves C and R-ground undecided" in pairs, "the control: the pairs say a tie"
+    pairs = pairs_words(shape.readings, "grounding", None)
+    assert pairs is not None and "no clear difference between C and R-ground" in pairs, (
+        "the control: the pairs say a tie"
+    )
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
-    assert lead == "The evidence leaves C, R-ground and Bad undecided."
-    assert page.aspects[0].shows == "the evidence leaves C, R-ground and Bad undecided"
+    assert lead == "No clear difference between C, R-ground and Bad."
+    assert page.aspects[0].shows == "no clear difference between C, R-ground and Bad"
 
 
 def test_a_pass_rate_one_arm_differs_on_keeps_the_pass_rate_lead() -> None:
@@ -585,12 +596,13 @@ def test_a_tie_a_margin_settles_is_no_tie() -> None:
 
 def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead() -> None:
     """Both arms pass all 20 cases under a 20-point margin: the row reads no worse than the margin, which answers the
-    question, while the equivalence test on the pass rate does not separate. One rule decides it for every surface:
+    question, and its comparison is typed so (owner ruling, 2026-12-24). One rule decides it for every surface:
     no tie, so the page leads on the row and the fold says it."""
     shape = shape_of(
         "margin",
         [AspectTrials("billing", [ArmTrials("production", passing=20), ArmTrials("v2", passing=20)], margin=20.0)],
         control=True,
+        planned=1,
     )
     (row,) = shape.readings.readings
     trial = [
@@ -599,21 +611,21 @@ def test_a_tie_a_margin_reads_no_worse_than_is_no_tie_and_keeps_the_row_s_lead()
         for comparison in family.comparisons
         if comparison.reading == "trial"
     ]
-    assert row.reading == "within_margin" and trial == ["not_separated"], "the control"
+    assert row.reading == "within_margin" and trial == ["equivalent"], "the control"
 
     page = shape.page()
     (lead,) = _warned(page.blocks, "verdict")
 
     assert not arms_tie_on_pass_rate(shape.bundles["billing"])
-    assert lead.startswith("Pass rate: v2 against production no worse than the margin.")
+    assert lead.startswith("Pass rate: v2 is level with production, no more than 20 points worse, the most you accept.")
     assert page.aspects[0].shows == "v2 no worse than the margin"
 
 
 async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothing_compared() -> None:
     """Both arms answer alike, so they tie on the first grader's check (20 of 30 each) and on the pass rate, and
     nothing separates them: under the advice, which keeps the control and says its action alone, the page's lead and
-    the quick print's line say plainly that the evidence leaves them undecided, naming no measure or check compared
-    (owner, 2026-12-10)."""
+    the quick print's line say plainly that there is no clear difference between them, as their row does, naming no
+    measure or check compared (owner, 2026-12-10). The page's lead adds what each passed and how far apart they could be."""
     result = await Eval(
         _THIRTY,
         {"current": _answering(misses=10, leaks=0), "same": _answering(misses=10, leaks=0)},
@@ -625,10 +637,14 @@ async def test_arms_nothing_separates_lead_on_the_plain_conclusion_naming_nothin
 
     (lead,) = _warned(result.page.blocks, "verdict")
 
-    assert lead == "Advice: keep current. The evidence leaves same and current undecided on any reading."
+    assert lead == (
+        "Advice: keep current. No clear difference between same and current on any reading. Right score was met on 20 of 30 "
+        "trials for each. The likely range allows same to be as much as 15 points worse or 15 better."
+    )
     assert result.render().splitlines()[:2] == [
         "current vs same: Advice: keep current.",
-        "current vs same: Exploratory: the evidence leaves same and current undecided on any reading.",
+        "current vs same: Exploratory: no clear difference between same and current on any reading. Right score was met on 20 "
+        "of 30 trials for each. The likely range allows same to be as much as 15 points worse or 15 better.",
     ]
 
 

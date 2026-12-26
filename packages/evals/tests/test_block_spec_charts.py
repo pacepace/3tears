@@ -118,6 +118,20 @@ class TestCharts:
                 contrast.update(interval=None, verdict="untested")
         assert "carries no interval" in _why(_plan(), "summary[0].kind", data)
 
+    def test_a_forest_draws_a_tested_contrast_with_no_interval_as_a_point_beside_ones_that_carry_theirs(self) -> None:
+        """Two arms alike on every case have no spread to turn a test around, and state no interval (owner ruling,
+        2026-12-24): the others' lines are still drawn. With none left to draw, the forest is refused."""
+        data = _data()
+        drawn = _plan()["summary"][0]["query"]["measures"]
+        first, *others = [contrast for contrast in data["contrasts"] if contrast["measure"] in drawn]
+        first.update(interval=None, p_adjusted=1.0)
+        for contrast in others:
+            contrast.update(luck=0.4)
+        assert others and "summary[0].kind" not in _paths(_plan(), "summary[0]", data=data)
+        for contrast in others:
+            contrast.update(interval=None)
+        assert "carries no interval" in _why(_plan(), "summary[0].kind", data)
+
     def test_an_absent_measure_is_refused(self) -> None:
         plan = _plan()
         plan["summary"][0]["query"]["measures"].append("persona.booth_stays_offstage")

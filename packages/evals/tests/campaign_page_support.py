@@ -31,6 +31,7 @@ from threetears.evals.analysis.report.model import (
 from threetears.evals.analysis.report.words import campaign_arm_tags
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignCall, RateDrop
+from threetears.evals.storage import InMemoryDocumentStore
 
 from packages.evals.tests.fixtures.report_inputs.dataset import kairo_bundle
 from packages.evals.tests.report_shapes_support import COST_BAR
@@ -39,6 +40,7 @@ from packages.evals.tests.campaign_support import (
     MeasuredAspect,
     MeasuredKind,
     arms_of,
+    called_as_one,
     joined,
     measured_aspect,
     measured_kind,
@@ -46,6 +48,9 @@ from packages.evals.tests.campaign_support import (
 
 
 _MEASURED: dict[str, MeasuredAspect] = {}
+
+#: Where every fixture aspect of a change is stored, so a campaign of several is assembled as one.
+_CHANGES = InMemoryDocumentStore()
 
 
 #: When the late aspect was asked, its margin set and its control named: long after its readings were visible.
@@ -59,27 +64,34 @@ async def aspect_fixture(label: str) -> MeasuredAspect:
     if label not in _MEASURED:
         if label == "billing":
             _MEASURED[label] = await measured_aspect(
-                "billing", production=18, candidate=6, floors=(RateDrop(max_points=10),)
+                "billing", production=18, candidate=6, floors=(RateDrop(max_points=10),), store=_CHANGES
             )
         elif label == "tone":
-            _MEASURED[label] = await measured_aspect("tone", production=6, candidate=19)
+            _MEASURED[label] = await measured_aspect("tone", production=6, candidate=19, store=_CHANGES)
         elif label == "steady":
             _MEASURED[label] = await measured_aspect(
-                "steady", production=20, candidate=20, margin=20, floors=(RateDrop(max_points=20),)
+                "steady", production=20, candidate=20, margin=20, floors=(RateDrop(max_points=20),), store=_CHANGES
             )
         else:
-            _MEASURED[label] = await measured_aspect(label, production=6, candidate=19, asked_at=_ASKED_LATE)
+            _MEASURED[label] = await measured_aspect(
+                label, production=6, candidate=19, asked_at=_ASKED_LATE, store=_CHANGES
+            )
     return _MEASURED[label]
 
 
 async def campaign_fixture(
-    *labels: str, margins: dict[str, float | None] | None = None, **changes: Any
+    *labels: str, margins: dict[str, float | None] | None = None, planned: int | None = None, **changes: Any
 ) -> tuple[EvalCampaign, list[MeasuredAspect]]:
     """One campaign holding the fixture aspects named, billing's campaign carrying every one and every floor, with
-    ``changes`` to its fields."""
+    ``changes`` to its fields. ``planned`` is how many looks each aspect's design plans."""
     measured = [await aspect_fixture(label) for label in labels]
     aspects = [
-        aspect.model_copy(update={"margin": (margins or {}).get(aspect.label, aspect.margin)})
+        aspect.model_copy(
+            update={
+                "margin": (margins or {}).get(aspect.label, aspect.margin),
+                "design": aspect.design and aspect.design.model_copy(update={"planned_looks": planned}),
+            }
+        )
         for one in measured
         for aspect in one.campaign.aspects
     ]
@@ -93,14 +105,16 @@ async def page_of(
     *labels: str,
     call: CampaignCall | None = None,
     margins: dict[str, float | None] | None = None,
+    planned: int | None = None,
     bundle: Callable[[AnalysisContextBundle], AnalysisContextBundle] = lambda bundle: bundle,
     readings: Callable[[CampaignReadings], CampaignReadings] = lambda readings: readings,
     **changes: Any,
 ) -> CampaignReport:
     """The page over the fixture aspects named, each aspect's page built as a host builds it, with its arms named by
-    the campaign's labels; ``bundle`` and ``readings`` change what is read, ``changes`` the campaign."""
-    campaign, measured = await campaign_fixture(*labels, margins=margins, **changes)
-    bundles = {changed.aspect: changed for changed in (bundle(one.bundle) for one in measured)}
+    the campaign's labels; ``planned`` is how many looks each design plans, ``bundle`` and ``readings`` change what is
+    read, ``changes`` the campaign."""
+    campaign, measured = await campaign_fixture(*labels, margins=margins, planned=planned, **changes)
+    bundles = {label: bundle(evidence) for label, evidence in called_as_one(campaign, measured).items()}
     read = readings(campaign_readings(campaign, bundles, arms=arms_of(measured[0])))
     tags = campaign_arm_tags(bundles.values(), read.control)
     reports = {
@@ -171,6 +185,9 @@ def header_html(page: CampaignReport) -> str:
 
 _KINDS: dict[str, MeasuredKind] = {}
 
+#: Where every fixture aspect of the other two kinds is stored.
+_CHOICES = InMemoryDocumentStore()
+
 
 async def kind_fixture(label: str) -> MeasuredKind:
     """Each fixture aspect of the other two kinds, measured once: on tone alpha passes nineteen cases to beta's six,
@@ -183,7 +200,9 @@ async def kind_fixture(label: str) -> MeasuredKind:
             "solo": ({"alpha": 15}, True),
         }
         arms, control = shapes[label]
-        _KINDS[label] = await measured_kind(label, arms, control=control, bars=[COST_BAR], costs={"beta": 0.0005})
+        _KINDS[label] = await measured_kind(
+            label, arms, control=control, bars=[COST_BAR], costs={"beta": 0.0005}, store=_CHOICES
+        )
     return _KINDS[label]
 
 
@@ -193,7 +212,7 @@ async def kind_page_of(
 ) -> CampaignReport:
     measured = [await kind_fixture(label) for label in labels]
     campaign = joined(measured)
-    bundles = {one.bundle.aspect: bundle(one.bundle) for one in measured}
+    bundles = {label: bundle(evidence) for label, evidence in called_as_one(campaign, measured).items()}
     read = campaign_readings(campaign, bundles, arms=measured[0].arms())
     tags = campaign_arm_tags(bundles.values(), read.control)
     reports = {

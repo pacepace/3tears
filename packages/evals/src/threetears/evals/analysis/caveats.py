@@ -72,8 +72,8 @@ here has followed through.
 
 **A step that is more evidence is planned** (:func:`plan_of`) against the rule that lifts its caveat, on the
 interval that rule reads: a gate's borderline is lifted when the figure's two-sided interval, at its table's stated
-level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettled reading when its nominal interval
-(``within_interval``, two-sided at :data:`~threetears.evals.analysis.stats.INTERVAL_LEVEL`) clears the margin's line
+level, clears the line (:mod:`~threetears.evals.analysis.criteria`); an unsettled reading when the interval its margin
+is read on (``within_interval``, two-sided at what its look may spend) clears the margin's line
 (:func:`~threetears.evals.analysis.answer.unsettled_arms`). Its size is the cases a design needs for that two-sided
 interval, centred on today's estimate, to clear that line four times in five, at
 :data:`~threetears.evals.analysis.separation.POWER`: a reading's by the one rule every size of a reading is read by
@@ -127,6 +127,7 @@ from threetears.evals.analysis.report_input import (
     Aspect,
     BarRead,
     CallRead,
+    Contrast,
     DispositionRead,
     CaveatEntry,
     Criterion,
@@ -152,8 +153,10 @@ from threetears.evals.analysis.report_margins import (
     criterion_figures,
     criterion_other_aspect,
     lead_aspect,
+    margin_rerun_level,
     measures_named,
     on_aspect,
+    rerun_of,
     trial_share_scale,
 )
 from threetears.evals.analysis.separation import (
@@ -164,12 +167,17 @@ from threetears.evals.analysis.separation import (
     level_share,
     line_cases_to_settle,
     reading_cases_to_settle,
-    reading_rerun_level,
     stat_spread,
 )
 from threetears.evals.analysis.checks import Check, Looks
-from threetears.evals.analysis.significance import MeasuredRate, SeparationTest, looks_false_separation, plan_kept
-from threetears.evals.analysis.stats import SMALL_N_BAND_FLOOR, lost_trials_could_flip
+from threetears.evals.analysis.significance import (
+    MeasuredRate,
+    SeparationTest,
+    looks_false_separation,
+    plan_kept,
+    read_share,
+)
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA, SMALL_N_BAND_FLOOR, lost_trials_could_flip
 from threetears.evals.kernel.declaration import ArmDisposition, CampaignCall
 from threetears.evals.kernel.host.profile import CANDIDATE_MODEL_LEVER
 from threetears.evals.kernel.metrics import FRONTIER_RANKING_MEASURE
@@ -1041,22 +1049,78 @@ def _aa_checks(report_input: ReportInput) -> Iterator[CaveatEntry]:
             )
 
 
-#: The verdicts that claim something of a reading (a gain, a drop, a change within the margin, an equivalence): what a
-#: look past the plan loosens. Not separated, unclear and untested claim nothing.
-_CLAIMS: Final = frozenset({"better", "worse", "improved", "regressed", "within_margin", "equivalent"})
+#: The verdicts that call a reading better or worse, each look paying for the ones before it
+#: (:func:`~threetears.evals.analysis.significance.read_share`).
+_CALLS: Final = frozenset({"better", "worse", "improved", "regressed"})
+
+#: The verdicts that claim a change stays within a margin.
+_WITHIN: Final = frozenset({"within_margin", "equivalent"})
+
+#: Every verdict that claims something of a reading. Not separated, unclear and untested claim nothing.
+_CLAIMS: Final = _CALLS | _WITHIN
 
 
-def _aspect_claims(report_input: ReportInput, aspect: Aspect) -> list[str]:
-    """Every claim the aspect's tests make, by reading: a row's change, a contrast's verdict, a floor or guardrail read
-    held. A claim of no worse or of safety is read at every look as a gain is, so a look past the plan loosens it too."""
+def _reads_within(row: Reading) -> bool:
+    """Whether a pass rate is shown within the drop its aspect accepts, called worse or not."""
+    return row.within_margin or row.reading in _WITHIN
+
+
+def _inside_a_margin(report_input: ReportInput, aspect: Aspect, *, paid: bool) -> list[str]:
+    """The aspect's contrasts shown inside a margin, by reading, where each look pays for that (``paid``), as it does for a
+    measure's own margin on what a campaign is decided on, or where none does. The pass rate inside the drop the aspect
+    accepts is its row's claim, so where a campaign decides, that row's contrast is not one."""
+    decides = any(family.decides for family in report_input.contrast_families if family.aspect in (None, aspect.id))
+    if decides is not paid:
+        return []
+    rows = {row.arm: row.change for row in aspect.readings}
+
+    def its_row(contrast: Contrast) -> bool:
+        change = rows.get(contrast.arm)
+        same = (
+            change is not None
+            and contrast.delta is not None
+            and math.isclose(100 * contrast.delta, change, abs_tol=1e-9)
+        )
+        return contrast.kind == "trial" or (contrast.kind == "measure" and same)
+
+    return [
+        f"{aspect.id}/{contrast.measure}"
+        for contrast in report_input.contrasts
+        if contrast.aspect == aspect.id and contrast.verdict in _WITHIN and not (paid and its_row(contrast))
+    ]
+
+
+def _aspect_calls(report_input: ReportInput, aspect: Aspect) -> list[str]:
+    """Every claim the aspect holds that pays for its looks, by reading: a row's call of better or worse, a contrast's, and
+    a drop shown inside a margin, the one the aspect accepts on its pass rate or a contrast's own measure's
+    (:func:`_inside_a_margin`)."""
+    return list(
+        dict.fromkeys(
+            [
+                *(
+                    f"{aspect.id}/{_PASSED}"
+                    for row in aspect.readings
+                    if row.reading in _CALLS or (_reads_within(row) and row.within_level is not None)
+                ),
+                *(
+                    f"{aspect.id}/{contrast.measure}"
+                    for contrast in report_input.contrasts
+                    if contrast.aspect == aspect.id and contrast.verdict in _CALLS
+                ),
+                *_inside_a_margin(report_input, aspect, paid=True),
+            ]
+        )
+    )
+
+
+def _aspect_held(report_input: ReportInput, aspect: Aspect) -> list[str]:
+    """Every claim of no worse or of safety the aspect holds that no look pays for, by reading: a floor or guardrail read
+    held, a quick comparison's change inside its measure's margin, and a pass rate shown within the drop the aspect accepts
+    on an input built before that claim paid (``Reading.within_level``). A look a plan does not allow for loosens each."""
     found: list[str] = []
     for reading in (
-        *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if row.reading in _CLAIMS),
-        *(
-            f"{aspect.id}/{contrast.measure}"
-            for contrast in report_input.contrasts
-            if contrast.aspect == aspect.id and contrast.verdict in _CLAIMS
-        ),
+        *(f"{aspect.id}/{_PASSED}" for row in aspect.readings if _reads_within(row) and row.within_level is None),
+        *_inside_a_margin(report_input, aspect, paid=False),
         *(
             f"{aspect.id}/{_PASSED}"
             for floor in report_input.floors
@@ -1073,12 +1137,24 @@ def _aspect_claims(report_input: ReportInput, aspect: Aspect) -> list[str]:
     return found
 
 
+def looks_kept(report_input: ReportInput) -> bool:
+    """Whether the looks a campaign had leave its calls their level: how often it would call anything by luck is known, or is
+    not for another reason than its looks, that what it compares was chosen after the results.
+
+    :param report_input: The report input.
+    :return: Whether they do; False where nothing decides the campaign.
+    """
+    meta = report_input.meta
+    return meta.called_at_most is not None or meta.called_unknown == "chosen"
+
+
 class UnkeptPlan(NamedTuple):
     """Why the level an aspect's looks are read for is not shown to hold over them (:func:`unkept_plan`).
 
     :ivar planned: The looks the plan in force allows; None with none.
     :ivar taken: The looks taken; None where they were not recorded.
-    :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), or within the plan a test
+    :ivar why: More taken than planned (``past``), a count that may be short (``uncounted``), when some comparison was added
+        not recorded (``untimed``), or within the plan, or with none, a test
         :func:`~threetears.evals.analysis.significance.plan_kept` does not show (``sized``).
     :ivar tests: The tests it is not shown on: for ``sized`` those ``plan_kept`` does not show, else every test given.
     :ivar at_least: Whether ``taken`` is a lower count, so a page says at least that many.
@@ -1086,34 +1162,34 @@ class UnkeptPlan(NamedTuple):
 
     planned: int | None
     taken: int | None
-    why: Literal["past", "uncounted", "sized"]
+    why: Literal["past", "uncounted", "untimed", "sized"]
     tests: tuple[SeparationTest, ...]
     at_least: bool = False
 
 
-def unkept_plan(
-    looks: Looks, tests: Iterable[SeparationTest] | None = None, *, planned: int | None = None
-) -> UnkeptPlan | None:
-    """Whether an aspect's looks are shown to hold the level they are read for, the one decision of it: the caveat on
-    looks (:func:`_looks`) is raised where not, and a page prints a level only where it is. Shown where the looks
-    taken are at most the plan (one, with none), exactly counted, and kept on each test (``plan_kept``); looks not
-    recorded where the stored evidence changed at most once. It decides what is said, never how a reading was read.
+def unkept_plan(looks: Looks, tests: Iterable[SeparationTest] | None = None) -> UnkeptPlan | None:
+    """Whether the calls of better or worse on an aspect are shown to hold their level over its looks, the one decision of
+    it: a page prints a level only where they are, and the caveat on looks (:func:`_looks`) names them where not.
+
+    Each look pays for the ones before it (:func:`~threetears.evals.analysis.significance.read_share`), planned or not.
+    So the level is shown where the looks are exactly counted, at most the plan where there is one, and the test's own
+    measured error over them is at most the level (``plan_kept``); with looks not recorded, where the stored evidence
+    changed at most once. It decides what is said, never how a reading was read, and says nothing of a claim no look pays
+    for (:func:`_aspect_held`).
 
     :param looks: The aspect's looks.
     :param tests: The tests the readings in question use; None for ``Looks.tests``.
-    :param planned: The plan the readings were read under where not the aspect's own
-        (``CampaignReadings.planned_looks``); None for the aspect's.
     :return: Why the level is not shown; None where it is.
     """
-    plan = planned if planned is not None else looks.planned
+    plan = looks.planned
     used = tuple(looks.tests if tests is None else sorted(set(tests)))
     taken = looks.taken
     if taken is None:
         # Looks not recorded: a single change of the stored evidence is one look; more could be any number.
         return UnkeptPlan(plan, taken, "uncounted", used) if (looks.evidence_changes or 0) > 1 else None
-    if taken > (plan or 1):
+    if plan is not None and taken > plan:
         return UnkeptPlan(plan, taken, "past", used, looks.lower_bound)
-    if plan is None:
+    if plan is None and taken <= 1:
         return None
     if looks.lower_bound:
         return UnkeptPlan(plan, taken, "uncounted", used)
@@ -1121,26 +1197,64 @@ def unkept_plan(
     return UnkeptPlan(plan, taken, "sized", unshown) if unshown else None
 
 
+def plan_unshown(
+    looks: Looks | None,
+    tests: Iterable[SeparationTest | Literal["direction"]] | None = None,
+    *,
+    untimed: bool = False,
+) -> UnkeptPlan | None:
+    """Why the level an aspect's comparisons are read for is not shown to hold over the looks taken, planned or not
+    (:func:`unkept_plan`); None where it is, as for every comparison read once.
+
+    An aspect with no plan whose looks were never recorded (``Looks.taken`` None) keeps its level: how its evidence
+    was stored is no sign anyone read it twice, so a page takes no hedge from it. The caveat on looks says, one step
+    down, that they were not recorded.
+
+    A quick comparison's yes/no readings hold their level however often they are read (``direction``,
+    :func:`~threetears.evals.analysis.stats.direction_bet`), so they owe nothing for the looks: None where every reading is
+    one, or where no reading was tested at all, and only the others' tests are asked after where some are.
+
+    :param looks: The aspect's looks (``reading_scope.looks``, or the report input's ``Aspect.looks``); None for none.
+    :param tests: The tests the readings whose level is printed use; None for every test the aspect's readings use.
+    :param untimed: Whether when some comparison was added is not recorded (``VersionsCounted.untimed``).
+    :return: Why the level is not shown, or None.
+    """
+    read_by = None if tests is None else set(tests)
+    owing: set[SeparationTest] | None = None if read_by is None else {test for test in read_by if test != "direction"}
+    if owing is not None and not owing:
+        return None
+    counted = looks is not None and (looks.taken is not None or (looks.planned or 1) > 1)
+    if looks is not None and counted and (unkept := unkept_plan(looks, owing)) is not None:
+        return unkept
+    return (
+        UnkeptPlan(looks.planned if looks else None, None, "untimed", tuple(sorted(owing or ()))) if untimed else None
+    )
+
+
 def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
-    """A caveat per aspect whose looks are not shown to hold the level they are read for (:func:`unkept_plan`): looked
-    at more often than its plan allows, its plan's keeping not shown, or its looks not recorded.
+    """A caveat per aspect looked at more often than its plan allows, or more than once with none, or whose calls are not
+    shown to hold their level over its looks (:func:`unkept_plan`).
 
-    **Counted looks** (``Looks.taken``, recorded, or recorded since durable 17.3) raise it as :func:`unkept_plan`
-    decides; a plan declared after the first look is none (``Looks.late_plan``).
+    **A call of better or worse pays for its looks**, planned or not, so a look nobody planned loosens none: the caveat
+    says how strictly this look was judged (``CaveatEntry.call_alpha``) and names a call only where :func:`unkept_plan`
+    does not show the level held; so does a drop shown inside the margin its aspect or its measure accepts. **A claim of
+    safety** (:func:`_aspect_held`: a floor or a guardrail read held) is paid for by a plan alone,
+    so every look past it, or past the first with none, loosens it, and it is named. A plan declared after the first look
+    is none (``Looks.late_plan``).
 
-    It carries, per test the aspect's readings are read by (``Looks.tests``), a reference false-separation rate with
-    the setting it was simulated in (:func:`~threetears.evals.analysis.significance.looks_false_separation`), for
-    exactly that many looks; none where no row measured the situation or the aspect's own launch or extend sizes fall
-    outside the setting. It is never the campaign's own rate. Where the count is a lower count (a deleted run, a
-    re-judge, looks recorded only since 17.3), the count is shown alone, with no rate: more looks may have been taken,
-    and no row is a floor.
+    It carries, per test the claims it names are read by, a reference false-separation rate with the setting it was
+    simulated in (:func:`~threetears.evals.analysis.significance.looks_false_separation`), for exactly that many looks:
+    a call's with each look spending its part, a claim of no worse's with each read at the level. None where it names no
+    claim, where no row measured the situation, or where the aspect's own launch or extend sizes fall outside the setting.
+    It is never the campaign's own rate. Where the count is a lower count (a deleted run, a re-judge, looks recorded only
+    since 17.3), the count is shown alone, with no rate: more looks may have been taken, and no row is a floor.
 
     **Looks not recorded** and none recorded since (``Looks.recorded`` false, ``taken`` None) raise one entry at method
     reach saying so, where the stored evidence changed more than once, with no rate: the count is neither a lower nor an
     upper bound on looks. A single launch stays silent.
 
-    It names every claim of the aspect (:func:`_aspect_claims`). Its reach is the report's (scoped for an unasked aspect
-    beside asked ones), and the method's where the aspect makes no claim, where its looks were not recorded and none
+    Its reach is the report's (scoped for an unasked aspect beside asked ones), and the method's where it names no claim
+    (then it names the pass rate), where the aspect's looks were not recorded and none
     were since, or where the campaign was created before looks were counted (``Looks.plannable`` false) and every
     member's joining is recorded: its looks could not have been planned. Looks recorded since 17.3 on a campaign
     whose earlier looks were not (an existing campaign extended or joined since) reach the report: they were taken
@@ -1149,11 +1263,18 @@ def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
     asked = asked_aspects(report_input)
     for aspect in report_input.aspects:
         looks = aspect.looks
-        if looks is None or unkept_plan(looks) is None:
+        if looks is None:
             continue
-        claims = _aspect_claims(report_input, aspect)
-        readings = claims or [f"{aspect.id}/{_PASSED}"]
         planned, taken = looks.planned, looks.taken
+        # Where the campaign's calls are shown to hold their level, a test that is not is a lead's, which calls nothing.
+        owing = () if looks_kept(report_input) else None
+        unkept = unkept_plan(looks, owing) is not None
+        if not unkept and (taken or 0) <= (planned or 1):
+            continue
+        calls = _aspect_calls(report_input, aspect) if unkept else []
+        held = _aspect_held(report_input, aspect)
+        claims = list(dict.fromkeys([*calls, *held]))
+        readings = claims or [f"{aspect.id}/{_PASSED}"]
         if taken is None:
             yield _entry(report_input, f"looks:{aspect.id}", "looks", "method", readings=readings, looks=looks)
             continue
@@ -1162,21 +1283,30 @@ def _looks(report_input: ReportInput) -> Iterator[CaveatEntry]:
             reach = "method"
         else:
             reach = "report" if aspect.asked or not asked else "scoped"
-        # A lower count is shown alone: more looks may have been taken, so no row is the situation's.
-        quoted = (
-            []
-            if looks.lower_bound
-            else [
-                _reference(
-                    looks_false_separation(
-                        test, planned, taken, launched=looks.launched, largest_step=looks.largest_step
-                    )
+        # A yes/no reading is called by the sign-flip, and shown within a margin by the bounded test.
+        margins = sorted({"bounded" if test == "sign_flip" else test for test in looks.tests}) if held else []
+        quoted = [
+            _reference(
+                looks_false_separation(
+                    test, planned, taken, launched=looks.launched, largest_step=looks.largest_step, paid=paid
                 )
-                for test in looks.tests
-            ]
-        )
+            )
+            for tests, paid in ((looks.tests if calls else [], True), (margins, False))
+            for test in tests
+        ]
         yield _entry(
-            report_input, f"looks:{aspect.id}", "looks", reach, readings=readings, looks=looks, false_separation=quoted
+            report_input,
+            f"looks:{aspect.id}",
+            "looks",
+            reach,
+            readings=readings,
+            looks=looks,
+            call_alpha=SIGNIFICANCE_ALPHA * read_share(planned, taken),
+            # A lower count is shown alone: more looks may have been taken, so no row is the situation's. Under a plan a
+            # test's calls and its claims of no worse read one row, quoted once.
+            false_separation=[]
+            if looks.lower_bound
+            else [one for at, one in enumerate(quoted) if one not in quoted[:at]],
         )
 
 
@@ -1790,19 +1920,24 @@ def _control_rate(report_input: ReportInput, aspect: Aspect) -> float | None:
 
 
 def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *, fresh: bool) -> Plan:
-    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change,
-    two-sided at the level a rerun of it is judged at
-    (:func:`~threetears.evals.analysis.separation.reading_rerun_level`: inside a margin the nominal interval's, which
-    is what lifts an unsettled reading, tightened under a plan of looks; past a margin or against no change the
-    reading's own family level), the level its
-    ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints one size for one rerun. The size is
-    the cases at which the rule that decides a reading calls the change in four reruns of five
+    """The plan that settles a candidate's reading against its margin's line, or with no margin against no change, at the
+    level a rerun of it is judged at, which its ``settle.margin.`` and ``settle.passed.`` keys size it at, so a page prints
+    one size for one rerun. Against a margin
+    (:func:`~threetears.evals.analysis.report_margins.margin_rerun_level`): inside it what the campaign's next look may
+    spend; past it the reading's own. Against no change
+    (:func:`~threetears.evals.analysis.report_margins.rerun_of`): the campaign's next look at every row it is decided on,
+    or on fresh cases a new campaign's one look, which it is to declare. The size is
+    the cases at which the rule that decides the claim calls the change in four reruns of five
     (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`), from the spread of one case's change
     the reading states and never from its interval's width, or, where it says its two arms share too few cases to pair,
     from the control's rate, each arm on cases of its own. A reading that states neither (an input built before
-    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open. A step that adds cases plans the size less the cases the reading rests
-    on: those both arms ran, where it pairs them."""
-    if reading.within_interval is None and reading.gain_interval is None:
+    readings carried a spread) reads no size, nor does one that only the trials not read on every check hold open, nor one held
+    back for its trials that were not graded or because its cases disagree. A step
+    that adds cases plans the size less the cases the reading rests on: those both arms ran, where it pairs them."""
+    if reading.held_open is not None:
+        return Plan(unsized="not_graded" if reading.held_open == "lost" else "cases_disagree")
+    margin = reading.margin if reading.margin is not None else aspect.margin
+    if margin is not None and reading.within_interval is None and reading.interval is None:
         return Plan(unsized="no_interval")
     case_spread = None if reading.precision is None else reading.precision.case_spread
     rate = _control_rate(report_input, aspect) if reading.paired_cases == 0 else None
@@ -1812,21 +1947,23 @@ def _reading_plan(report_input: ReportInput, aspect: Aspect, reading: Reading, *
     if rests_on is None:
         return Plan(unsized="no_count")
     change = float(reading.change)
-    margin = reading.margin if reading.margin is not None else aspect.margin
     line = 0.0 if margin is None else -float(margin)
     if abs(change - line) <= _ON_THE_LINE * max(1.0, abs(change)):
         return Plan(unsized="on_the_line")
     if ("zero" if margin is None else "margin") in reading.open_on_unread:
         return Plan(unsized="not_read")
-    level = reading_rerun_level(
-        level_share(reading.gain_confidence),
-        change=change,
-        line=None if margin is None else line,
-        planned_looks=None if aspect.looks is None else aspect.looks.planned,
-    )
+    test: Literal["bounded", "sign_flip"] = "bounded"
+    if margin is None:
+        level, anew = rerun_of(report_input, aspect, fresh=fresh)
+        if anew and not fresh:
+            # The campaign has no look left to call anything with, so no number of added cases settles it.
+            return Plan(unsized="past_any_plan")
+        test = "sign_flip"
+    else:
+        level = margin_rerun_level(aspect, reading, line=line, fresh=fresh)
     per_case = None if case_spread is None else float(case_spread)
     try:
-        needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate)
+        needed = reading_cases_to_settle(per_case, change, line, level, sided=2, power=POWER, rate=rate, test=test)
     except PastAnyPlan:
         return Plan(unsized="past_any_plan")
     except NoSpread:

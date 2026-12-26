@@ -423,7 +423,7 @@ def with_rescore_noise(
     figures; elsewhere it stays unset.
 
     :param measures: The bundle's judged measures.
-    :param comparisons: The aspect's corrected families, the exploratory one beside declared primary readings with them.
+    :param comparisons: The aspect's comparisons, its leads with them.
     :param results_by_cell: Each cell's results, the grouping both were read over.
     :param records: The score projection rows the judged values were read off.
     :return: The judged measures and the families, each with its figures filled.
@@ -473,8 +473,7 @@ def with_rescore_noise(
             )
         return family.model_copy(update={"comparisons": compared})
 
-    # The exploratory family beside declared primary readings is stated as the decision's is, so its judged contrasts
-    # carry their share too.
+    # A lead is stated as a contrast the aspect is decided on is, so its judged contrasts carry their share too.
     leads = comparisons.exploratory
     return filled, comparisons.model_copy(
         update={

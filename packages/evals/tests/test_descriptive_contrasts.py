@@ -67,12 +67,12 @@ def _as_before(bundle: AnalysisContextBundle) -> AnalysisContextBundle:
     """The bundle as a build before any of this assembled it."""
     unset = {"paired_values": None, "case_observations": None}
     comparisons = bundle.multiple_comparisons
-    families = [
+    (family, leads) = (
         family.model_copy(update={"comparisons": [one.model_copy(update=unset) for one in family.comparisons]})
-        for family in comparisons.families
-    ]
+        for family in comparisons.stated_families()
+    )
     floors = [one.model_copy(update={"case_observations": None}) for one in bundle.floor_contrasts]
-    without = comparisons.model_copy(update={"families": families, "descriptive": []})
+    without = comparisons.model_copy(update={"families": [family], "exploratory": leads, "descriptive": []})
     return bundle.model_copy(update={"multiple_comparisons": without, "floor_contrasts": floors})
 
 
@@ -93,7 +93,8 @@ def test_the_analyst_reads_it_last_with_its_luck_and_no_better_direction() -> No
     assert contrast not in held.contrasts and contrast not in held.exploratory
     stem = f"aspects.{ASPECT}.contrast.{FAST}.{FIELD_COUNT_ERROR}"
     assert resolve(f"{stem}.luck", held).value == contrast.luck
-    assert resolve(f"{stem}.verdict", held).value == "likely higher"
+    # The campaign is not decided on it, so it has a number and no word (owner ruling, 2026-12-24).
+    assert resolve(f"{stem}.verdict", held).value == "a lead"
     listed = contrasts_list(held, limit=1_000).contrasts
     assert listed[-1].standing == "descriptive" and [row.standing for row in listed].count("descriptive") == 1
 

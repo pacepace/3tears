@@ -13,7 +13,15 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Final, Protocol
 
+from threetears.evals.analysis.report.luck_words import NOT_SHOWN
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
+from threetears.evals.analysis.report.parts.words import CONTRAST_VERDICT_WORDS
+from threetears.evals.analysis.stats import SIGNIFICANCE_ALPHA
+
 __all__ = [
+    "LEADS_LOW",
+    "LEADS_REST",
+    "ORDER_NOTE_DECIDED",
     "every_check_said",
     "PASS_CHECK_REACH",
     "PassGaps",
@@ -23,7 +31,7 @@ __all__ = [
     "TEXT_HEADING",
     "WHOLE_LEAD",
     "ABOUT_THE_TEST",
-    "ABOUT",
+    "AT_MOST_ABOUT",
     "AGAINST",
     "ALIKE_NOTE",
     "ARMS_SAID",
@@ -34,9 +42,9 @@ __all__ = [
     "CHECKS_SAID",
     "COMPARED_SAID",
     "CONFOUNDS_NOTE",
-    "COULD_BE_CHANCE",
+    "NOT_SHOWN_HEADING",
     "COMPARED_WITH_TITLE",
-    "EXPECTED_BY_LUCK",
+    "RARE_BY_LUCK",
     "PAIRS_TITLE",
     "PAIR_OF",
     "EXPLORATORY_LEAD",
@@ -64,15 +72,14 @@ __all__ = [
     "SERVED_BY_HEADER",
     "SETTING_HEADER",
     "STORED_HEADER",
-    "STRICTER_LEAD",
-    "STRICTER_LEVEL",
-    "STRICTER_ON_EACH",
-    "STRICTER_SAID",
-    "STRICTER_TITLE",
-    "STRICT_CALLS",
-    "STRICT_CALL_HEADER",
-    "STRICT_INTERVAL",
-    "STRICT_LEVEL_HEADER",
+    "CALLED_HEADER",
+    "CALLED_LEAD",
+    "CALLED_LEAD_DECIDED",
+    "CALLED_LEVEL",
+    "CALLED_LEVEL_HEADER",
+    "CALLED_SAID",
+    "CALLED_TITLE",
+    "CALLED_WORDS",
     "TOOLS_HEADER",
     "UNTESTED_NOTE",
     "ZERO_NOTE",
@@ -98,6 +105,12 @@ ARROWS_NOTE: Final = "↑ higher is better, ↓ lower is better."
 ORDER_NOTE: Final = (
     "After the pass rate, the differences luck is least likely to explain come first, and measures with no luck figure "
     "last."
+)
+
+#: The same where a campaign is decided on some of them.
+ORDER_NOTE_DECIDED: Final = (
+    "The pass rate comes first, then what else the campaign is decided on, then the leads, the least likely by luck first; "
+    "measures with no luck figure come last."
 )
 
 #: The order of a table turned a figure per row, in words.
@@ -129,43 +142,51 @@ PAIR_OF: Final = "{arm} against {base}"
 EXPLORATORY_LEAD: Final = "Leads to follow up: the question was not decided on any of these."
 
 #: What luck alone would make of this many comparisons, beside what was found: the warning a list this long needs.
-EXPECTED_BY_LUCK: Final = (
-    "If the arms were identical, luck alone would make {likely} of these {compared} read likely or better, {clear} of "
-    "them clear. In fact {found_likely} did, {found_clear} of them clear."
+RARE_BY_LUCK: Final = (
+    "If nothing differed, we would expect {expected} of these {compared} to reach a luck of {edge} or less. "
+    "{found} did."
 )
-ABOUT: Final = "about {count}"
-FEWER_THAN_ONE: Final = "fewer than one"
+#: A luck reaches a share at most that often, and less where few results are possible, so what is expected is a most.
+AT_MOST_ABOUT: Final = "at most about {count}"
+FEWER_THAN_ONE: Final = "fewer than 1"
+NONE_DID: Final = "None"
 
-#: An arm's comparisons in groups: what a reader asking which measures got better looks for.
+#: An arm's comparisons in groups: what a reader asking which measures got better looks for, and what is shown of none.
 IN_FAVOUR: Final = "In its favour"
 AGAINST: Final = "Against it"
 NO_DIRECTION: Final = "Different, with no better direction"
-COULD_BE_CHANCE: Final = "Could be chance"
+NOT_SHOWN_HEADING: Final = NOT_SHOWN[0].upper() + NOT_SHOWN[1:]
 NOTHING_THERE: Final = "Nothing."
+#: A lead's groups, by its number: those worth following up, then, folded, the rest.
+LEADS_LOW: Final = "Luck of {edge} or less"
+LEADS_REST: Final = "Luck over {edge}"
 
 #: The head of the column that gives the range of real gaps the evidence leaves likely.
 RANGE_HEADER: Final = "Likely range"
 
-#: The stricter test's own fold: its title, by how many comparisons it allows for, what it is for, and its heads.
-STRICTER_TITLE: Final = "Stricter test, allowing for {comparisons}"
-STRICTER_ON_EACH: Final = "{counts} comparisons on each aspect"
-STRICTER_LEAD: Final = (
-    "Automatic gates and early stopping use this test. It has to be right about all the comparisons at once, so it "
-    "asks for far more evidence before it calls a difference, and calls fewer. What it leaves uncalled may still be "
-    "real: the luck figure above says how likely."
+#: The fold saying what is called better or worse: its title, what a call takes, and its heads.
+CALLED_TITLE: Final = "What is called better or worse"
+CALLED_LEAD: Final = (
+    "Automatic gates read these calls. They ask for more evidence the more comparisons are decided together, and on a pass "
+    "rate, or a score with a declared range, enough to hold however often it is read. What is left uncalled may still be "
+    "real."
 )
-STRICTER_SAID: Final = "it calls {called} of {tested}"
-STRICTER_LEVEL: Final = "Its intervals are {level} intervals."
-STRICT_INTERVAL: Final = "Stricter interval"
-STRICT_LEVEL_HEADER: Final = "Its confidence"
-STRICT_CALL_HEADER: Final = "It calls"
-STRICT_CALLS: Final[dict[str, str]] = {
-    "improved": "Better",
-    "regressed": "Worse",
-    "equivalent": "Within the margin",
+#: The same where a campaign's own figure calls them: that figure allows for the rest already.
+CALLED_LEAD_DECIDED: Final = (
+    f"Automatic gates read these calls. A gap is called at a luck of {FixedForms().share(SIGNIFICANCE_ALPHA).text} or less, "
+    "which already allows for every comparison the campaign is decided on and every look."
+)
+CALLED_SAID: Final = "{called} of {tested} called"
+CALLED_LEVEL: Final = "The intervals' confidence is {level}."
+CALLED_LEVEL_HEADER: Final = "Its confidence"
+CALLED_HEADER: Final = "Called"
+#: What a comparison was called, in the words of its verdict; what no test called is no verdict on it.
+CALLED_WORDS: Final[dict[str, str]] = {
+    **CONTRAST_VERDICT_WORDS,
     "not_separated": "No call",
     "untested": "Not tested",
 }
+
 #: What else differed from the control, and the arms or aspects a line holds on.
 CONFOUNDS_NOTE: Final = "Also differed from the control{on}: {confounds}."
 ON: Final = " on {places}"

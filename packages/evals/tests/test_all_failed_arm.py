@@ -41,7 +41,7 @@ all-failed stratum's cost or latency in the strata table.
 from __future__ import annotations
 
 import dataclasses
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import pytest
@@ -76,6 +76,7 @@ from threetears.evals.run import list_results
 from threetears.evals.storage import InMemoryDocumentStore
 from packages.evals.tests.factories import (
     analysed_aspect,
+    decided_on,
     fixture_variant_key,
     make_analysis,
     make_campaign,
@@ -209,9 +210,12 @@ def _bundle(
     design: V15Design | None = None,
     profile: HostProfile = _PROFILE,
     cases: list[EvalTestCase] | None = None,
+    decides: Sequence[str] = (),
 ) -> AnalysisContextBundle:
+    """The arms' bundle, its question decided on ``decides`` where any is named."""
     storage, campaign = _store(_three_arms() if arms is None else arms, design=design, cases=cases)
-    return assemble_context_bundle(campaign, storage=storage, profile=profile)
+    asked = decided_on(campaign, *decides) if decides else campaign
+    return assemble_context_bundle(asked, storage=storage, profile=profile)
 
 
 def _controlled(control: str, **bars: tuple[float, str]) -> V15Design:
@@ -396,7 +400,7 @@ class TestCostAndLatencyAreReadOverTurnsTaken:
 # =============================================================================
 
 
-def _budget_campaign() -> AnalysisContextBundle:
+def _budget_campaign(*decides: str) -> AnalysisContextBundle:
     """A control at ~1 s and $0.01, against an arm whose odd cases the budget ended at 60 s and $0.20.
 
     The arm's answered half is twice as fast and half as cheap as the control. Read over its answered turns
@@ -411,7 +415,7 @@ def _budget_campaign() -> AnalysisContextBundle:
             for index, case in enumerate(cases)
         ],
     }
-    return _bundle(arms, design=_controlled("control"))
+    return _bundle(arms, design=_controlled("control"), decides=decides)
 
 
 class TestATurnTheBudgetEndedStaysInCostAndLatency:
@@ -427,7 +431,7 @@ class TestATurnTheBudgetEndedStaysInCostAndLatency:
     # judge's spend, is on no merit axis and enters no family.
     @pytest.mark.parametrize("reading", ["total_ms", "production_replicating_cost", _TURN_COST])
     def test_it_never_reads_faster_or_cheaper_than_the_control(self, reading: str) -> None:
-        comparison = _comparison(_budget_campaign(), reading, _FLAKY)
+        comparison = _comparison(_budget_campaign(reading), reading, _FLAKY)
         assert comparison.verdict != "improved"
         assert comparison.delta is not None and comparison.delta > 0
 
@@ -439,7 +443,7 @@ class TestATurnTheBudgetEndedStaysInCostAndLatency:
         assert not control.dominated_by
 
 
-def _late_failure_campaign() -> AnalysisContextBundle:
+def _late_failure_campaign(*decides: str) -> AnalysisContextBundle:
     """A control at ~15 s and $0.15, against an arm whose odd conversations failed on their LAST turn.
 
     The provider failed the sixth turn after five delivered ones, 40 s and $0.40 in; the arm's other
@@ -462,7 +466,7 @@ def _late_failure_campaign() -> AnalysisContextBundle:
         else _delivered("late", case, ms=10_000.0 + 10 * index, cost=0.10)
         for index, case in enumerate(cases)
     ]
-    return _bundle({"control": control, "late": late}, design=_controlled("control"))
+    return _bundle({"control": control, "late": late}, design=_controlled("control"), decides=decides)
 
 
 class TestAModelFailureAfterDeliveredTurnsStaysInCostAndLatency:
@@ -474,7 +478,7 @@ class TestAModelFailureAfterDeliveredTurnsStaysInCostAndLatency:
 
     @pytest.mark.parametrize("reading", ["total_ms", "production_replicating_cost"])
     def test_it_never_reads_faster_or_cheaper_than_the_control(self, reading: str) -> None:
-        comparison = _comparison(_late_failure_campaign(), reading, "late")
+        comparison = _comparison(_late_failure_campaign(reading), reading, "late")
         assert comparison.verdict != "improved"
         assert comparison.delta is not None and comparison.delta > 0
 
@@ -577,7 +581,7 @@ class TestAnArmWhereNoResultTookATurn:
         assert "no result took a turn" in (bar.reason or "")
 
     def test_its_latency_contrast_says_every_result_failed(self) -> None:
-        comparison = _comparison(_bundle(design=_controlled(_STEADY)), "total_ms", _REFUSING)
+        comparison = _comparison(_bundle(design=_controlled(_STEADY), decides=["total_ms"]), "total_ms", _REFUSING)
         assert comparison.verdict == "untested"
         assert comparison.untested_reason == (
             "every result of the arm failed with no turn taken, so there is no turn's time or spend to compare"
@@ -641,7 +645,7 @@ def _classifier_campaign(*, half: bool) -> AnalysisContextBundle:
         _classified(_REFUSING, case, index, matched=True) if half and index % 2 == 0 else _refused(_REFUSING, case)
         for index, case in enumerate(cases)
     ]
-    return _bundle({"control": control, _REFUSING: refusing}, design=_controlled("control"))
+    return _bundle({"control": control, _REFUSING: refusing}, design=_controlled("control"), decides=["accuracy"])
 
 
 class TestAClassifiersRefusalIsAMiss:

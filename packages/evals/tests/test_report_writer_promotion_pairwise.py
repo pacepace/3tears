@@ -21,6 +21,7 @@ import dataclasses
 import re
 from collections.abc import Mapping
 from dataclasses import replace
+from datetime import datetime, timedelta
 from fractions import Fraction
 from typing import Any
 
@@ -72,6 +73,7 @@ from threetears.evals.ops.report_writer.writer_pairwise import (
 )
 from threetears.evals.ops.report_writer.writer_promotion import WriterPromotion, writer_promotion
 from threetears.evals.run.judge import CANNOT_TELL
+from threetears.evals.schema.models import JudgeRescore
 
 #: The share range the primary reading is on.
 _RANGE = (0.0, 1.0)
@@ -311,6 +313,38 @@ async def test_a_gated_reading_regressed_keeps_the_control_beside_an_improved_pr
     assert read.decision == "keep", read.why
     assert all(verdict.heading in read.why for verdict in regressed)
     assert "the primary reading" not in read.why
+
+
+async def test_a_campaign_re_judged_past_its_plan_of_looks_neither_promotes_nor_keeps() -> None:
+    """One re-judge after the first read is a second look, and the design plans one: nothing it gates on can be called, so
+    nothing shown worse is no sign that nothing is."""
+    writer = tuple({document: {FINISHED_MEASURE: done} for document in TOYHOST_DOCUMENTS} for done in (True, False))
+    host, campaign_id = _campaign(prefers_the_candidate, writer=writer)
+    before = _read(host, campaign_id, await _pass(host, campaign_id))
+    assert before.decision == "keep" and "Report finished" in before.why
+
+    off_loop(_re_judge_one, host, campaign_id)
+    after = _read(host, campaign_id, await _pass(host, campaign_id))
+    assert after.primary is not None and after.primary.outcome == "improved"
+    assert "regressed" not in _outcomes(after, "contrast").values()
+    assert after.decision == "undecided", after.why
+    assert "past the one look its design plans" in after.why and "a new campaign" in after.why
+
+
+def _re_judge_one(host: EvalHost, campaign_id: str) -> None:
+    """Score one stored result's judge again, a day after everything ran."""
+    campaign = host.storage.load_campaign(campaign_id, TOYHOST_SCOPE)
+    assert campaign is not None
+    result = host.storage.query_eval_results_by_run(campaign.run_ids[0], TOYHOST_SCOPE)[0]
+    later = (datetime.fromisoformat(result.scored_at) + timedelta(days=1)).isoformat()
+    again = JudgeRescore(
+        dims=["extraction.layout_fidelity"],
+        prior_judge_error="cut off",
+        judge_model=SCORING_JUDGE,
+        cost_usd=None,
+        rejudged_at=later,
+    )
+    host.storage.save_eval_result(result.model_copy(update={"judge_rescores": [again]}))
 
 
 async def test_a_breached_guardrail_keeps_the_control_beside_an_improved_primary() -> None:

@@ -8,46 +8,30 @@ campaign's kind, which its arms decide (:func:`campaign_kind`) and nothing decla
   and whether it is **shown better**, **shown worse**, **no worse than the margin** or **unclear**; per floor and
   candidate, whether it is broken, held or unclear; and for an unclear reading, the cases that would settle it.
 - **A choice** (two or more arms, no control): per aspect, every pair of arms, the difference between them and which
-  is **shown ahead**, if either; one family over every pair × aspect, since a pair has no direction.
+  is **shown ahead**, if either; one family over every pair × aspect.
 - **A measurement** (one arm): each aspect's measures for that arm, each with its interval; nothing is compared.
 
 Every kind reads each arm against each absolute bar, as the aspect's bundle adjudicated it. The writer's
 recommendation and the person's call both read the report, and neither can change it.
 
-The sections below are a change's; a choice's pairs are read by the same step-down over one family.
+**Better or worse is the campaign's call, copied here.** A change's row on an aspect is that aspect's contrast on the pass
+rate, or on the one check it is case for case: its interval, its figures and its word are the contrast's, called with every
+other row the campaign is decided on (:mod:`~threetears.evals.analysis.shown`), so a row and its contrast never part. It
+is read against zero, whatever margin the aspect declares and whether or not a question is asked of it. A choice has no
+control and so no contrasts: its pairs are called here, by the same rule, over every pair × aspect.
 
-**One family per candidate across its aspects, two directions.** Each candidate's rows, one per aspect, are tested
-as one family at the campaign's α, separately for gains and for drops: a gain is the change tested against zero, a
-drop the change tested against the aspect's margin. **The question's type decides the margin**: a question asked with
-no margin is a superiority question, its drop tested against zero as its gain is, so its row reads shown better, shown
-worse or neither (the page then says how likely luck is, or that they are undecided); a question with a margin is a non-inferiority
-question, its drop tested against the margin its author declared; an aspect asked nothing (every reading a lead) with
-no margin tests no drop. Each direction's claims are one-sided, read off a two-sided
-interval, so each errs at most α/2 and the gains and drops together at most α, per candidate. **There is no error
-control across candidates**: with several candidates, one of them is shown better or worse by chance more often than
-α. Floors are read intersection-union, each at its nominal level with no correction, since a warning that fires less
-often for every floor added is no warning.
+**A pass rate the aspect is not decided on is a lead.** Where an aspect is decided on other readings
+(:func:`~threetears.evals.analysis.bundle.deciding.what_decides`), its pass rate is called neither better nor worse: it
+keeps its change and an interval of its own, and can still read within the margin, which is a claim of its own.
 
-**No worse than the margin is read as a floor is.** A row neither shown better nor shown worse reads ``within_margin``
-where the candidate's drop is shown to stay within the aspect's margin: the floor's own reading
-(:func:`~threetears.evals.analysis.floors.read_floor`) on the pass rate at the nominal level, uncorrected,
-so a row and a ``RateDrop`` floor on the same rate and points never disagree. It needs no correction because of what
-it feeds: a candidate is no worse only where it holds on every asked aspect, and a claim made only when every part
-holds (an intersection-union test) errs at most α however many parts it has. The cases that would settle an unclear
-row are projected at the same level, so a row's count and its floor's are one count.
-
-**The reading is read off the interval.** Each direction is Holm's step-down over its family, carried on the
-intervals and made monotone by construction (:func:`_step_down`): a family of ``m`` rows is read on each row's
-two-sided bounded interval (:func:`~threetears.evals.analysis.stats.bounded_difference_interval`) at the levels
-``1 − α/k``, ``k`` from 1 to ``m``, and a row counts as shown at a level only where it is shown there and at every
-looser level, so the procedure never relies on the intervals nesting. A row's interval is read at the level its step
-showed it at, or at a level where it does not clear, so its reading and its interval never contradict. One aspect
-makes a family of one, read at ``1 − α``, the 95% a floor reads, so a one-aspect campaign's floor on its pass rate and
-each candidate's reading against the same margin are one computation and cannot disagree: a drop is shown by
-:func:`~threetears.evals.analysis.floors.read_floor` itself, on the pass rate alone, with the floor's case
-floor and its bound over lost trials, and a gain by the same rules mirrored. Each row's p is read on its family's
-grid, ``α / k`` for the largest ``k`` it reaches (1 where it reaches none), so its Holm-adjusted p
-(:func:`~threetears.evals.analysis.stats.holm_adjust`) is at most α exactly where the row is shown, to rounding.
+**No worse than the margin is a second fact, read by the test a floor is.** Whatever a row is called, ``within_margin`` says
+whether the candidate's drop is shown to stay within the aspect's margin
+(:func:`~threetears.evals.analysis.floors.margin_reading`). A row neither better nor worse is read by it
+(``no worse than the margin``); a row shown worse may be shown within it too, and holds both. It pays for its looks as a
+call does (:func:`~threetears.evals.analysis.significance.look_parts`), where a floor pays only for the ones planned. It
+needs no correction over the rows because of what it feeds: a candidate is no worse only where it holds on every asked
+aspect, and a claim made only when every part holds (an intersection-union test) errs at most α however many parts it has.
+The cases that would settle an unclear row are projected at the level the next look reads it at.
 
 :func:`campaign_readings` reads every aspect's evidence bundle and nothing else: no storage, so a caller resolves the
 arms (named and derived, :func:`~threetears.evals.analysis.campaigns.campaign_arms`) and assembles the bundles first.
@@ -57,15 +41,23 @@ from __future__ import annotations
 
 import math
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from statistics import NormalDist, fmean, variance
 from types import MappingProxyType
-from typing import Final, Literal, Self
+from typing import Final, Literal, NamedTuple, Self
 
 from pydantic import Field, ValidationInfo, field_validator, model_validator
 
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, AnalysisContextBundle, ArmScoreboard
+from threetears.evals.analysis.bundle.comparisons import rate_luck
+from threetears.evals.analysis.bundle.deciding import chosen_after_results, decides_a_choice
+from threetears.evals.analysis.bundle.schema import (
+    FLOOR_COST_MEASURE,
+    AnalysisContextBundle,
+    ArmScoreboard,
+    ComparisonFamily,
+    FamilyComparison,
+)
 from threetears.evals.analysis.bundle.trials import pass_count, reads_a_rate
 from threetears.evals.analysis.cells import MEASURE_DEFINITIONS_DIMENSION, split_arms, unread_arms
 from threetears.evals.analysis.depth import Depth, Precision, precision
@@ -75,6 +67,7 @@ from threetears.evals.analysis.floors import (
     FloorDecision,
     FloorOutcome,
     FloorState,
+    CasesNeeded,
     FloorStatus,
     FloorReadings,
     RateReading,
@@ -82,23 +75,56 @@ from threetears.evals.analysis.floors import (
     case_cost_usd,
     evaluate_floor,
     floor_readings,
+    PassBet,
+    pass_bet,
+    margin_parts,
     margin_reading,
     project_rate,
     project_rate_by_repeats,
 )
-from threetears.evals.analysis.significance import looks_alpha, looks_confidence
+from threetears.evals.analysis.luck import luck_p
+from threetears.evals.analysis.shown import (
+    Alone,
+    Call,
+    HeldBack,
+    LostTrials,
+    Row,
+    SideTrials,
+    by_its_own_test,
+    by_sign_flip,
+    call_rows,
+    flip_interval,
+    lost_trials,
+    tuned_edge,
+)
+from threetears.evals.analysis.separation import (
+    POWER,
+    NoSpread,
+    margin_rerun_parts,
+    reading_cases_to_settle,
+    rerun_read,
+)
+from threetears.evals.analysis.significance import looks_alpha, looks_confidence, read_share
 from threetears.evals.analysis.said import Said, SaidFigure
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
     SIGNIFICANCE_ALPHA,
     SMALL_N_BAND_FLOOR,
     covering_interval,
-    holm_adjust,
+    interval_permits_separation,
     interval_clears,
     interval_withheld,
     pooled_rate_interval,
 )
-from threetears.evals.analysis.style import code, measure_name, unknown_passes_said, unread_trials_said
+from threetears.evals.analysis.style import (
+    LATE_COMPARISON,
+    code,
+    lost_trials_said,
+    measure_name,
+    unfinished_said,
+    unknown_passes_said,
+    unread_trials_said,
+)
 from threetears.evals.kernel.analysis_measures import BarDecision, BarVerdict
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import CampaignArm
@@ -126,13 +152,17 @@ __all__ = [
     "ShownReading",
     "campaign_kind",
     "campaign_readings",
+    "margin_open",
     "measure_interval_withheld",
     "PASSED_READING",
     "reading_name",
     "projection_by_repeats",
     "bar_unread",
+    "held_open",
     "open_on_unread",
     "reading_projection",
+    "GapRerun",
+    "gap_rerun",
     "reading_reason",
 ]
 
@@ -142,11 +172,11 @@ PASSED_READING: Final[str] = "passed"
 #: The fields of the readings that hold an arm's label, which :meth:`CampaignReadings.relabelled` prints by a name.
 _LABEL_FIELDS = frozenset({"arm_label", "control_label", "first_label", "second_label", "ahead_label"})
 
-#: What one aspect × candidate row shows against the control. ``better``: the gain is shown, its Holm-adjusted p
-#: under the campaign's α. ``worse``: a drop past the aspect's margin is shown, likewise. ``within_margin``: neither,
-#: and the drop is shown to stay within the margin, at the nominal level as a floor reads (the page says "no worse
-#: than the margin"). ``unclear``: none of these. ``within_margin`` is never read on an aspect with no margin, and
-#: ``worse`` there only where a question asks the aspect, its drop then tested against zero (a superiority question).
+#: What one aspect × candidate row shows against the control. ``better`` and ``worse``: a gain or a drop more than luck,
+#: against zero, over every row the campaign is decided on (:mod:`~threetears.evals.analysis.shown`). ``within_margin``:
+#: neither, and the drop is shown to stay within the margin (the page says "no
+#: worse than the margin"). ``unclear``: none of these. A row ``worse`` may be within the margin too, which
+#: ``AspectReading.within_margin`` says.
 ShownReading = Literal["better", "worse", "within_margin", "unclear"]
 
 
@@ -161,14 +191,11 @@ class AspectReading(EvalDocumentModel):
     Every figure is the candidate minus the control, in points of a 0-100 pass rate, so a positive change is a
     candidate passing more.
 
-    **The reading is decided per direction.** The gain and the drop are two Holm families per candidate, so each
-    direction has its own p values and its own interval, read at the level that direction's step read it at: ``better`` is the
-    gain shown (its interval wholly above zero), ``worse`` the drop past the margin shown (its interval wholly below
-    minus the margin, or wholly below zero on an asked aspect with no margin: a superiority question). A row that is
-    neither reads ``within_margin`` where its interval at the nominal level, the
-    floor's own and uncorrected, lies wholly above minus the margin (``within_interval``): the candidate is shown no
-    worse than the control by more than the margin. ``unclear`` is none of these, and a page showing one shows the
-    intervals, so a reader sees how far each side is from settling.
+    ``better`` and ``worse`` are the campaign's call on the row's contrast, read against zero, and the interval beside it
+    leaves out zero exactly where the row is one of them. Whether the drop is shown to stay within the margin is a second
+    fact (``within_margin``), read at ``within_level`` with no correction over the rows, on ``within_interval``: it is what a
+    row neither better nor worse reads, and it stands beside a row shown worse. A lead (a pass rate its aspect is not decided
+    on) is called neither better nor worse. ``unclear`` is none of these.
     """
 
     aspect: str = Field(description="The aspect's label.")
@@ -187,73 +214,70 @@ class AspectReading(EvalDocumentModel):
             "ran under more than one; None where they share one, or none. The counts are over every rig."
         ),
     )
-    gain_interval: tuple[float, float] | None = Field(
+    interval: tuple[float, float] | None = Field(
         description=(
-            "The change's interval in points, low then high, at `gain_confidence`: what `better` is read on. None "
-            "when the arms' cases cannot bound it."
+            "The change's interval in points, low then high, at `confidence`: every change the row's own test does not "
+            "reject there, so it leaves out zero exactly where the row reads `better` or `worse`. On a lead, the bounded "
+            "interval read on its own. None where the arms' cases cannot bound it, where something could take a call "
+            "back (the contrast's `held_back`), and past the last look planned."
         )
     )
-    gain_confidence: float | None = Field(
+    confidence: float | None = Field(description="The level `interval` is read at. None with no interval.")
+    p: float | None = Field(
         description=(
-            "The level `gain_interval` is read at: the level the gains' step-down showed the row at, or, not shown, "
-            "a level at which its interval does not clear, so the interval and the gain reading never contradict. "
-            "None with no interval."
+            "How often luck alone would give the change, by the row's own test; 1 where something could take a call "
+            "back. None when untested, which a lead always is."
         )
     )
-    drop_interval: tuple[float, float] | None = Field(
+    p_holm: float | None = Field(
         description=(
-            "The change's interval in points, low then high, at `drop_confidence`: what `worse` is read on, against "
-            "the margin, or against zero on an asked aspect with no margin. None when the arms' cases cannot bound "
-            "it, or the aspect declares no margin and is asked no question."
+            "`p` over what this look may spend, Holm-adjusted across every row the campaign is decided on: at most α "
+            "exactly where the row reads `better` or `worse`. None when untested."
         )
     )
-    drop_confidence: float | None = Field(
+    alike: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
         description=(
-            "The level `drop_interval` is read at, by the rule `gain_confidence` is, in the drops' family. None with "
-            "no interval."
-        )
-    )
-    gain_p: float | None = Field(
-        description=(
-            "The gain's p, unadjusted, on its family's grid: `α / k` for the largest `k` at which the gain is shown at "
-            "`1 − α/k` and every looser level (its interval above zero, at the case floor, past the lost trials), 1 "
-            "where it is shown at none. None when untested."
-        )
-    )
-    gain_p_holm: float | None = Field(
-        description=(
-            "`gain_p` Holm-adjusted across this candidate's aspects: at most α exactly where the row reads `better` "
-            "(to rounding). None when untested."
-        )
+            "Whether the row was read and no case came out differently on the two arms, so there is no gap to put an "
+            "interval on. False on a row that waits, came late, is held back or is past the last look planned, whose "
+            "`reason` says which."
+        ),
     )
     within_interval: tuple[float, float] | None = Field(
         default=None,
         description=(
-            "The change's interval in points, low then high, at the nominal level (`stats.INTERVAL_LEVEL`) with no "
-            "correction, as a floor reads it (under a plan of L looks, at 1 − (1 − level)/L, as a floor's held is "
-            "read): what `within_margin` is read on, and what an unclear row's `projection` counts from. None when "
-            "the arms' cases cannot bound it, or the aspect declares no margin."
+            "The change's interval in points, low then high, at `within_level`, by the test a floor is read by and with no "
+            "correction over the rows: what `within_margin` is read on. None when the arms' cases cannot bound it, the "
+            "aspect declares no margin, and past the last look planned."
         ),
     )
-    drop_p: float | None = Field(
+    within_level: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
         description=(
-            "The drop's p past the margin (past zero on an asked aspect with no margin), unadjusted, on its family's "
-            "grid as `gain_p` is. None when untested, which an aspect with no margin asked no question always is."
-        )
+            "The level `within_interval` is read at: all but what this look may spend of the 1 in 20, under a plan or with "
+            "none. None with no interval, and on a row frozen before the claim paid for its looks, read at 95%, or at "
+            "1 − 5%/L under a plan of L looks."
+        ),
     )
-    drop_p_holm: float | None = Field(
+    within_margin: bool = Field(
+        default=False,
         description=(
-            "`drop_p` Holm-adjusted across this candidate's aspects: at most α exactly where the row reads `worse`. "
-            "None when untested."
-        )
+            "Whether the drop is shown to stay within the aspect's margin, whatever `reading` says: a row may be shown "
+            "worse and shown within the margin. False with no margin, and past the last look planned."
+        ),
     )
     reading: ShownReading = Field(
-        description="What the row shows: `better`, `worse`, `within_margin` (no worse than the margin) or `unclear`."
+        description=(
+            "What the row shows: `better` or `worse` than the control, against zero; neither and no worse than the "
+            "margin (`within_margin`); or `unclear`."
+        )
     )
     margin: float | None = Field(
         description=(
-            "The aspect's margin in points, the drop tested against. None = none declared: the row is never "
-            "`within_margin`, and `worse` only where a question asks the aspect, its drop tested against zero."
+            "The aspect's margin in points, which `within_margin` is read against. None = none declared, and the row is "
+            "never within it."
         )
     )
     control_cases: int = Field(ge=0, description="The usable cases the control's rate was read over.")
@@ -264,9 +288,9 @@ class AspectReading(EvalDocumentModel):
     arm_trials: int = Field(ge=0, description="Trials the candidate was measured on.")
     projection: SampleProjection | None = Field(
         description=(
-            "For an `unclear` row, the drop side only: the cases at which four reruns in five would show the "
-            "candidate no worse than the control by more than the aspect's margin (read `within_margin`), at "
-            "`within_interval`'s level, as a floor's are. None for a settled row, for an aspect with no margin, or "
+            "For a row shown neither inside its margin nor past it, the drop side only: the cases at which four reruns in five would show the "
+            "candidate no worse than the control by more than the aspect's margin (read `within_margin`), at the level the "
+            "next look reads it at. None for a row settled against its margin, for an aspect with no margin, or "
             "where nothing can be projected. No gain is projected. A row frozen by a build that sized a coin toss "
             "keeps that count: `reading_projection` reads today's."
         )
@@ -358,19 +382,28 @@ class PairReading(EvalDocumentModel):
         ),
     )
     interval: tuple[float, float] | None = Field(
-        description="The difference's two-sided bounded interval in points at `confidence`; None when unbounded."
+        description=(
+            "The difference's two-sided interval in points at `confidence`, by the pair's own test: it leaves out zero "
+            "exactly where an arm is ahead. None when unbounded, where every case moved by the same amount (which can "
+            "put an arm ahead), where something could take a call back, and past the last look planned."
+        )
     )
     confidence: float | None = Field(
-        description="The level `interval` is read at, by the step-down over every pair × aspect. None with none."
+        description="The level `interval` is read at, over every pair × aspect. None with none."
     )
-    p: float | None = Field(description="The pair's p on its family's grid, unadjusted. None when untested.")
+    p: float | None = Field(
+        description="How often luck alone would give the difference, by the pair's own test. None when untested."
+    )
     p_holm: float | None = Field(
-        description="`p` Holm-adjusted across every pair × aspect: at most α exactly where an arm is ahead."
+        description=(
+            "`p` over what this look may spend, Holm-adjusted across every pair × aspect: at most α exactly where an "
+            "arm is ahead."
+        )
     )
     ahead: str | None = Field(
         description=(
-            "The variant key of the arm shown ahead (`first` or `second`): the interval excludes zero, every arm at "
-            "the case floor, and past the lost trials. None = no separation. A reading, never a pick."
+            "The variant key of the arm shown ahead (`first` or `second`): `p_holm` is at most α, whatever the "
+            "trials lost or not read came to. None = no separation. A reading, never a pick."
         )
     )
     ahead_label: str | None = Field(
@@ -688,9 +721,9 @@ class CampaignReadings(EvalDocumentModel):
     per floor × candidate; for a choice, one reading per pair of arms per aspect; for a measurement, each arm's
     measures; for every kind, each arm against each absolute bar.
 
-    Each candidate's rows are corrected across its own aspects (Holm, gains and drops apart, each direction erring at
-    most α/2); nothing corrects across candidates, so with several, one is shown by chance more often than α. A row
-    no worse than the margin is read at the nominal level with no correction, as a floor is.
+    Every row the campaign is decided on is corrected with every other, over its aspects and its candidates
+    (:mod:`~threetears.evals.analysis.shown`): where its versions behave alike, at most α of campaigns show any of them
+    better or worse. A row no worse than the margin is read at the nominal level with no correction, as a floor is.
     """
 
     campaign_id: str = Field(description="The campaign read.")
@@ -698,24 +731,19 @@ class CampaignReadings(EvalDocumentModel):
         gt=0.0,
         lt=1.0,
         description=(
-            "The campaign's α: the error each candidate's two Holm families are read for, held over every look a plan "
-            "allows whose size was fixed before its data, and over planner-sized extends only where "
-            "`significance.plan_kept` shows it (on the bounded test, not on the t test); under a plan each look is "
-            "tested at `look_alpha`."
+            "The campaign's α: the most often any row is shown better or worse where the versions behave alike, over "
+            "every row it is decided on and every look whose size was fixed before its data; over planner-sized "
+            "extends, as far as `significance.plan_kept` shows it. More where rows joined after the first results and were "
+            "not counted until then: each aspect's `versions_counted.called_at_most` then says how often."
         ),
     )
-    # Left out with no plan, so readings with none dump as they did.
-    look_alpha: float | None = Field(
-        default=None,
-        exclude_if=lambda value: value is None,
+    family_size: int = Field(
+        default=0,
+        ge=0,
         description=(
-            "The level each look's two Holm families are tested at under a plan of L looks (the largest plan among the "
-            "aspects): alpha / L. None with no plan in force, where each look is tested at `alpha`."
+            "How many rows the campaign is decided on, corrected together: every contrast its aspects are decided on, "
+            "over every candidate; for a choice, every pair × aspect. 0 where it compares nothing."
         ),
-    )
-    # Left out with no plan, so readings with none dump as they did.
-    planned_looks: int | None = Field(
-        default=None, ge=2, exclude_if=lambda value: value is None, description="The L of `look_alpha`; None with none."
     )
     control: str | None = Field(description="The control arm's variant key; None when the campaign declares none.")
     control_label: str = Field(description="What a reader calls the control; empty when there is none.")
@@ -872,7 +900,8 @@ class _Floors:
 
 @dataclass
 class _Row:
-    """One aspect × candidate row while it is read: its evidence, and its pass rate at each level it was read at."""
+    """One aspect × candidate row while it is read: its evidence, the campaign's call on its pass rate where its aspect is
+    decided on it (``called``, with the family it was called in), and its pass rate at each level it was read at."""
 
     aspect: str
     margin: float | None
@@ -885,8 +914,11 @@ class _Row:
     confirmatory: bool
     rigs: list[str]
     levels: dict[float, RateReading]
-    drops: dict[float, tuple[FloorOutcome, Said]]
     depths: Mapping[str, Depth | None]
+    called: tuple[ComparisonFamily, FamilyComparison] | None
+    margin_parts: int | None
+    bet: PassBet | None
+    drop: tuple[FloorOutcome, Said] | None = None
 
     def at(self, confidence: float) -> RateReading:
         """The pass rate with its bounded interval at ``confidence``, computed again from the same per-case values a
@@ -898,150 +930,155 @@ class _Row:
             self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
         return self.levels[confidence]
 
-    def within(self, confidence: float) -> RateReading:
-        """The pass rate as a claim of within the margin reads it: its interval at ``confidence``, the level that claim
-        is read at (under a plan of looks, already the tighter one, so it is not tightened again)."""
-        return replace(self.at(confidence), looks=None) if self.rate.looks else self.at(confidence)
+    @property
+    def margin_rate(self) -> RateReading:
+        """The pass rate on the interval its margin is read on: its own, or a quick comparison's by its bet."""
+        return self.rate if self.bet is None else self.bet.against_a_margin(self.rate)
+
+    @property
+    def within_level(self) -> float | None:
+        """The level the drop is read against the margin at; None with no margin or no interval, while a run it reads has not
+        finished, on a row that came late, and past the last look planned."""
+        read = self.margin_rate
+        if self.margin is None or read.interval is None or read.confidence is None:
+            return None
+        if self.rate.late or any(self.rate.waits_on):
+            return None
+        if self.bet is not None:
+            return read.confidence
+        return None if self.margin_parts is None else looks_confidence(INTERVAL_LEVEL, self.margin_parts)
+
+    @property
+    def within_interval(self) -> tuple[float, float] | None:
+        """The interval that is read on, in points; None where it has no level."""
+        level = self.within_level
+        if level is None:
+            return None
+        return _points(self.at(level) if self.bet is None else self.margin_rate)
 
     def fewest(self) -> int | None:
         """The fewer usable cases of the two arms; None when either was not counted."""
         return self.base.fewest_cases()
 
-    def gain_shown(self, confidence: float) -> bool:
-        """Whether the gain is shown at ``confidence``: every arm at the case floor, the interval wholly above zero,
-        and still a gain with every lost trial given its worst outcome for the candidate (the floor's rules, mirrored)."""
-        rate = self.at(confidence)
-        fewest = self.fewest()
-        if rate.interval is None or fewest is None or fewest < _CASE_FLOOR:
-            return False
-        return rate.interval[0] > 0 and rate.drop_bounds()[1] < 0
+    @property
+    def within_margin(self) -> bool:
+        """Whether the drop is shown within the margin."""
+        return self.drop_verdict()[0] == "held"
 
     @property
-    def against_zero(self) -> bool:
-        """Whether the drop is tested against zero: a question asks the aspect and declares no margin, so it asks
-        whether the candidate does better (a superiority question), and a drop shown is shown worse."""
-        return self.margin is None and self.confirmatory
+    def confidence(self) -> float | None:
+        """The level its interval is read at: the campaign's, or for a lead the level one look is read at, a quick comparison's
+        its bet's. None while a run it reads has not finished."""
+        if any(self.rate.waits_on):
+            return None
+        if (decided := self.called or self.bet) is None:
+            return None if self.rate.interval is None else 1.0 - looks_alpha(self.rate.looks)
+        family, comparison = decided
+        return None if comparison.interval is None else comparison.interval_level or family.interval_level
 
-    def drop_tested(self) -> bool:
-        """Whether the row's drop is tested at all: against the margin, or against zero under a superiority
-        question; an aspect asked nothing with no margin tests none."""
-        return self.rate.interval is not None and (self.margin is not None or self.against_zero)
+    def interval(self) -> tuple[float, float] | None:
+        """Its interval in points, low then high."""
+        if (decided := self.called or self.bet) is not None:
+            held = decided[1].interval
+            return None if held is None else (100 * held[0], 100 * held[1])
+        return None if self.confidence is None else _points(self.at(self.confidence))
 
-    def drop_shown(self, confidence: float) -> bool:
-        """Whether the drop is shown at ``confidence``: past the margin by the floor's own reading
-        (:meth:`drop_verdict`); with no margin under a question, by the rules a gain is read by, mirrored: every arm
-        at the case floor, the interval wholly below zero, and still a drop with every lost trial given its best
-        outcome for the candidate."""
-        if self.margin is not None:
-            return self.drop_verdict(confidence)[0] == "broken"
-        rate = self.at(confidence)
-        fewest = self.fewest()
-        if not self.against_zero or rate.interval is None or fewest is None or fewest < _CASE_FLOOR:
+    def luck(self) -> float | None:
+        """How often luck alone would give its gap, before any other row is looked at; None for a lead, and while a run it
+        reads has not finished."""
+        return None if self.called is None or any(self.rate.waits_on) else self.called[1].p_raw
+
+    def alike(self) -> bool:
+        """Whether its call was read and no case came out differently on the two arms."""
+        if self.called is None or any(self.rate.waits_on):
             return False
-        return rate.interval[1] < 0 and rate.drop_bounds()[0] > 0
+        family, comparison = self.called
+        read = comparison.held_back is None and comparison.p_raw is not None and family.look_alpha != 0
+        return read and comparison.interval is None and self.rate.change() == 0
 
-    def drop_verdict(self, confidence: float) -> tuple[FloorOutcome, Said]:
-        """The drop against the margin at ``confidence``, and the reason: the floor's own reading on the pass rate
-        alone, at that level (:func:`~threetears.evals.analysis.floors.margin_reading`, which a tie on the pass rate
-        reads too).
+    def reading(self) -> ShownReading:
+        """What it shows: the campaign's call, else whether it is within the margin."""
+        called = None if self.called is None else self.called[1].verdict
+        if called in ("improved", "regressed"):
+            return "better" if called == "improved" else "worse"
+        return "within_margin" if self.within_margin else "unclear"
+
+    def drop_verdict(self) -> tuple[FloorOutcome, Said]:
+        """The drop against the margin, and the reason (:func:`~threetears.evals.analysis.floors.margin_reading`, which a tie
+        on the pass rate reads too).
         ``broken`` is the drop shown past the margin, ``held`` the drop shown within it, ``unclear`` neither; with no
-        margin, ``unclear`` with no reason. The reason's figures are held as numbers
-        (:class:`~threetears.evals.analysis.said.Said`)."""
-        if self.margin is None:
+        margin, ``unclear`` with no reason. It is never ``held`` where the trials the setup lost leave it open: a version
+        whose failing answers are the ones its grader cannot read looks no worse for the same reason it looks better. The
+        reason's figures are held as numbers (:class:`~threetears.evals.analysis.said.Said`)."""
+        if self.margin is None or self.margin_rate.interval is None:
             return "unclear", Said()
-        if confidence not in self.drops:
+        if self.drop is None:
             verdict = margin_reading(
                 self.base,
-                self.at(confidence),
+                self.margin_rate,
+                parts=self.margin_parts if self.bet is None else 1,
                 aspect=self.aspect,
                 margin=self.margin,
                 control=self.control_label,
                 candidate=self.arm_label,
-                confidence=confidence,
             )
-            self.drops[confidence] = (verdict.outcome, verdict.reason)
-        return self.drops[confidence]
+            # A quick comparison's page states the interval its bet reads the margin on, so its reason rounds as that does.
+            self.drop = verdict.outcome, verdict.reason if self.bet is None else verdict.reason.nearest()
+            if verdict.outcome == "held" and (lost := self._lost_open()) is not None:
+                self.drop = "unclear", Said.of(lost)
+        return self.drop
+
+    def _lost_open(self) -> str | None:
+        """What the trials the setup lost leave open of a drop shown within the margin on the graded ones; None where they
+        leave nothing open. On a quick comparison they are those that could take it past the margin, as its question reads
+        them; on a campaign, those its row is held for."""
+        if self.margin is None:
+            return None
+        if self.bet is not None:
+            lost = None if self.bet.within_margin else _lost_of(self.rate, margin=self.margin / 100)
+        elif self.called is not None and self.called[1].held_back == "lost":
+            lost = _lost_of(self.rate)
+        else:
+            return None
+        return None if lost is None else _lost_said(self.control_label, self.arm_label, lost)
 
 
-def _high(rate: RateReading) -> float:
-    """The interval's high end as a share, or infinity with none."""
-    return rate.interval[1] if rate.interval is not None else math.inf
+def _call_on(
+    bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None
+) -> tuple[ComparisonFamily, FamilyComparison] | None:
+    """The campaign's call on an arm's pass rate, with the family it was called in: the comparison on it, or on the one
+    check that is it case for case. None where the aspect is not decided on it, where a quick comparison's bet reads it
+    instead, and where it was read without its campaign's others (:func:`_read_alone`)."""
+    found = _decided_on_the_pass(bundle, control, arm, rig)
+    if found is None:
+        return None
+    return found if found[1].p_adjusted is not None or found[1].held_back in ("late", "unfinished") else None
 
 
-@dataclass(frozen=True)
-class _Decision:
-    """One row in one direction's family: whether it is shown, the level its interval is read at, and its p."""
-
-    shown: bool
-    level: float
-    p: float
-
-
-def _step_down(rows: Sequence[int], shown: Callable[[int, float], bool], alpha: float) -> dict[int, _Decision]:
-    """Holm's step-down on one family, read on the intervals and made monotone by construction.
-
-    The family of ``m`` rows is read at the levels ``1 − α/k``, ``k`` from 1 to ``m``, loosest first. A row's
-    **reach** is the largest ``k`` at which it is shown at that level and at every looser one, so whether a row
-    counts as shown never rises as the level tightens, whatever the interval does between levels. With ``k`` rows
-    not yet shown, a step shows every one whose reach is at least ``k``; they leave, and the next step reads the rest
-    at their new ``k``; a step showing none ends it. This is Holm's procedure exactly on the p values ``α / reach``
-    (1 where the reach is 0): a row is shown exactly where its Holm-adjusted p is at most ``α``. Each such p is valid
-    (a row reaches ``k`` only where its interval at ``1 − α/k`` clears), so the family's error is Holm's.
-
-    A shown row's interval is read at the level its step showed it at; one not shown at the last step's level, or,
-    where its interval clears there but not at some looser level, at the loosest level it does not clear, so its
-    interval never says it was shown.
-
-    :return: Each row's decision.
-    """
-    size = len(rows)
-    grid = [1.0 - alpha / k for k in range(1, size + 1)]
-    reach: dict[int, int] = {}
-    for index in rows:
-        reached = 0
-        for k, level in enumerate(grid, start=1):
-            if not shown(index, level):
-                break
-            reached = k
-        reach[index] = reached
-    decided: dict[int, _Decision] = {}
-    remaining = list(rows)
-    while remaining:
-        k = len(remaining)
-        hits = [index for index in remaining if reach[index] >= k]
-        if not hits:
-            for index in remaining:
-                level = grid[k - 1] if not shown(index, grid[k - 1]) else grid[reach[index]]
-                decided[index] = _Decision(shown=False, level=level, p=_p(alpha, reach[index]))
-            break
-        for index in hits:
-            decided[index] = _Decision(shown=True, level=grid[k - 1], p=_p(alpha, reach[index]))
-        remaining = [index for index in remaining if index not in hits]
-    return decided
+def _decided_on_the_pass(
+    bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None
+) -> tuple[ComparisonFamily, FamilyComparison] | None:
+    """The comparison an aspect is decided on that reads an arm's pass rate, with its family; None where none does, or no
+    test could read it."""
+    for family in bundle.multiple_comparisons.families:
+        for comparison in family.comparisons:
+            sides = comparison.control, comparison.contrast
+            if (
+                (comparison.reading == "trial" or comparison.whole_pass)
+                and [side.variant_key for side in sides] == [control, arm]
+                and rig in (None, sides[0].apparatus_class_id)
+                and comparison.p_raw is not None
+            ):
+                return family, comparison
+    return None
 
 
-def _p(alpha: float, reach: int) -> float:
-    """A row's p on its family's grid: ``α / reach``, 1 for a row shown at no level."""
-    return alpha / reach if reach else 1.0
-
-
-def _families(rows: Sequence[_Row], keep: Callable[[_Row], bool]) -> list[list[int]]:
-    """One family per candidate, in candidate order: the rows of that candidate ``keep`` admits, across its aspects."""
-    by_arm: dict[str, list[int]] = {}
-    for index, row in enumerate(rows):
-        if keep(row):
-            by_arm.setdefault(row.arm_key, []).append(index)
-    return list(by_arm.values())
-
-
-def _decided(
-    rows: Sequence[_Row], keep: Callable[[_Row], bool], shown: Callable[[int, float], bool], alpha: float
-) -> dict[int, _Decision]:
-    """Every family's step-down, each candidate's apart."""
-    decided: dict[int, _Decision] = {}
-    for family in _families(rows, keep):
-        decided.update(_step_down(family, shown, alpha))
-    return decided
+def _read_alone(bundle: AnalysisContextBundle, control: str, arm: str, rig: str | None) -> bool:
+    """Whether an arm's pass rate is decided on and was read without its campaign's other aspects, so nothing was called of
+    it (:func:`~threetears.evals.analysis.bundle.comparisons.called_nothing`): its family counts no comparison, though
+    it holds one."""
+    found = _decided_on_the_pass(bundle, control, arm, rig)
+    return found is not None and found[0].family_size == 0
 
 
 def _bundle_control(bundle: AnalysisContextBundle) -> str | None:
@@ -1192,26 +1229,20 @@ def _level(level: float) -> SaidFigure:
     return SaidFigure(level, "level")
 
 
-def _row_reason(row: _Row, reading: ShownReading, gain_level: float | None, drop_level: float | None) -> Said:
-    """Why ``row`` reads as ``reading``, its gains and its drops read at the levels their families read them at (None
-    where a family holds no such row): :func:`_reason` on the floor's own readings at those levels."""
-    within_reason = row.drop_verdict(INTERVAL_LEVEL)[1] if row.drop_tested() else Said()
-    drop_reason = row.drop_verdict(drop_level)[1] if drop_level is not None else Said()
-    return _reason(
-        row,
-        reading,
-        gain_level or row.rate.confidence or INTERVAL_LEVEL,
-        drop_level or INTERVAL_LEVEL,
-        drop_reason,
-        within_reason,
-    )
+#: Why a row with no interval is called nothing: every case moved by the one amount, which leaves no spread to read one
+#: from, and that amount is nothing, or the cases are too few.
+_ALIKE = "every case read the same on both arms"
+_MOVED_ALIKE = "every case moved by the same amount, over too few cases to rule luck out"
+
+#: Why a pass rate the aspect is not decided on is called nothing, for a candidate's change and for a choice's pair.
+_LEAD_SAID = "{what} is a lead: this aspect is not decided on its pass rate, so it is not called {called}"
 
 
 def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, control_label: str) -> Said:
     """Why one row reads as it does, read again from its aspect's evidence with its figures held as numbers, so a page
     states it in its own forms (:meth:`~threetears.evals.analysis.report.forms.PageForms.said`) where the readings
     freeze it as text (:attr:`AspectReading.reason`, which the campaign's fingerprint reads). The same sentence the
-    readings froze, from the same evidence, at the levels the row records, each arm named as ``reading`` and
+    readings froze, from the same evidence, each arm named as ``reading`` and
     ``control_label`` name it (a page's relabelled readings name each by its printed name).
 
     :param reading: The row, as read (relabelled for print or not).
@@ -1240,14 +1271,30 @@ def reading_reason(reading: AspectReading, bundle: AnalysisContextBundle, *, con
         confirmatory=reading.confirmatory,
         rigs=_shared_rigs(bundle, control_key, reading.arm),
         levels={},
-        drops={},
         depths=_depths(bundle),
+        called=_call_on(bundle, control_key, reading.arm, rate.rig),
+        margin_parts=margin_parts(bundle),
+        bet=pass_bet(bundle, control_key, reading.arm),
     )
-    return _row_reason(row, reading.reading, reading.gain_confidence, reading.drop_confidence)
+    return _reason(row, alone=_read_alone(bundle, control_key, reading.arm, rate.rig))
+
+
+def margin_open(reading: AspectReading) -> bool:
+    """Whether a row is shown neither inside its margin nor past it, so more cases could yet show which: one left unclear,
+    and one shown worse whose drop could be either side of the margin (a drop fails a build unless it is shown inside).
+
+    :param reading: The row, as read.
+    :return: True where a margin was declared, an interval reads the row against it, and neither side is shown.
+    """
+    if reading.margin is None or reading.within_interval is None:
+        return False
+    if reading.reading == "worse":
+        return not reading.within_margin and reading.within_interval[1] >= -reading.margin
+    return reading.reading == "unclear"
 
 
 def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) -> SampleProjection | None:
-    """The cases that would settle one row left unclear against its margin, read again from its aspect's evidence by
+    """The cases that would settle one row open against its margin (:func:`margin_open`), read again from its aspect's evidence by
     the rule a rerun is sized by now, so a page states that count whatever build froze the row: one that sized a coin
     toss stored about half of it (:attr:`AspectReading.projection`). For a row this build read, the row's own.
 
@@ -1257,14 +1304,83 @@ def reading_projection(reading: AspectReading, bundle: AnalysisContextBundle) ->
         projected.
     """
     control = _bundle_control(bundle)
-    if reading.reading != "unclear" or reading.margin is None or reading.within_interval is None or control is None:
+    if control is None or reading.margin is None or not (reading.reading == "unclear" or margin_open(reading)):
         return None
     base = floor_readings(bundle, control, reading.arm)
     rate, run_cases = base.pass_rate(), base.run_cases()
     if rate is None or not run_cases:
         return None
-    per_case = case_cost_usd(bundle, (control, reading.arm))
-    return project_rate(rate, cases=run_cases, margin=reading.margin, per_case_usd=per_case)
+    return _margin_projection(reading, rate, bundle, arms=(control, reading.arm), cases=run_cases)
+
+
+class GapRerun(NamedTuple):
+    """The run that would call a row better or worse in four of five, were its change what it is here
+    (:func:`gap_rerun`).
+
+    :ivar cases: The cases it runs in all, today's among them unless it is a ``new_campaign``'s.
+    :ivar new_campaign: Whether only a new campaign can call it: this one has no look left, or the question, a control or
+        what a pass is made of was set after its results.
+    :ivar cost_usd: What those cases cost over the two arms; None where unpriced.
+    """
+
+    cases: int
+    new_campaign: bool
+    cost_usd: float | None
+
+
+def gap_rerun(reading: AspectReading, bundle: AnalysisContextBundle, *, rows: int) -> GapRerun | None:
+    """The run that would call a row's change from no change, sized by the rule a written report's ``settle.passed.`` keys
+    size it by (:func:`~threetears.evals.analysis.separation.reading_cases_to_settle`, on the sign-flip), so a page and a
+    report state one count for it. A row read against a margin is sized by :func:`reading_projection`.
+
+    :param reading: The row, as read (relabelled for print or not).
+    :param bundle: The evidence of the row's aspect.
+    :param rows: The rows the campaign is decided on (:attr:`CampaignReadings.family_size`).
+    :return: The run; None where the arms do not pair by case, or no size can be promised: every case alike, or past any
+        plan.
+    """
+    spread = None if reading.precision is None else reading.precision.case_spread
+    control = _bundle_control(bundle)
+    if control is None or reading.margin is not None or spread is None or not reading.change:
+        return None
+    looks = bundle.reading_scope.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    late = chosen_after_results(bundle.reading_scope.late_criteria)
+    level, anew = rerun_read(planned, taken, rows, fresh=late)
+    try:
+        cases = reading_cases_to_settle(spread, reading.change, 0.0, level, sided=2, power=POWER, test="sign_flip")
+    except NoSpread:
+        # NOSILENT: no count can be promised, which is no fault: the page then says none.
+        return None
+    each = case_cost_usd(bundle, (control, reading.arm))
+    return GapRerun(cases, anew, None if each is None else cases * each)
+
+
+def _margin_projection(
+    reading: AspectReading, rate: RateReading, bundle: AnalysisContextBundle, *, arms: tuple[str, str], cases: int
+) -> SampleProjection | None:
+    """The cases that would show a row's pass rate inside its aspect's margin at the campaign's next look, or, where this one
+    can no longer read it, at the one look of a new campaign that plans one (as :func:`gap_rerun` is sized), from what this
+    look left open. No count where more of the same cases would leave it open too (:func:`held_open`); None on a row that has
+    nothing left to show, or no margin."""
+    if reading.margin is None:
+        return None
+    if reading.reading == "unclear" and (held := held_open(reading, bundle)) is not None:
+        need = CasesNeeded(held)
+        return SampleProjection(cases=cases, if_none=need, if_observed=need)
+    if not margin_open(reading):
+        return None
+    looks = bundle.reading_scope.looks
+    planned, taken = (None, None) if looks is None else (looks.planned, looks.taken)
+    anew = rerun_read(planned, taken, 1, fresh=chosen_after_results(bundle.reading_scope.late_criteria)).fresh
+    projection = project_rate(
+        replace(rate, looks=margin_parts(bundle)),
+        cases=cases,
+        margin=reading.margin,
+        per_case_usd=case_cost_usd(bundle, arms),
+        rerun_looks=1 if anew else margin_rerun_parts(planned, taken),
+    )
+    return None if projection is None else replace(projection, new_campaign=anew)
 
 
 def open_on_unread(
@@ -1283,26 +1399,57 @@ def open_on_unread(
         return []
     if isinstance(reading, PairReading):
         first, second = sorted((reading.first, reading.second))
-        settled, level = reading.ahead is not None, reading.confidence
+        settled = reading.ahead is not None
     else:
         control = _bundle_control(bundle)
         if control is None:
             return []
         first, second = control, reading.arm
-        settled, level = reading.reading != "unclear", reading.gain_confidence
+        settled = reading.reading != "unclear"
     rate = floor_readings(bundle, first, second).pass_rate()
     if settled or rate is None or rate.unknown is None:
         return []
-    read = rate if level is None else replace(rate, interval=rate.interval_at(level), confidence=level)
-    found: list[Literal["zero", "margin"]] = [] if read.held_open(first, second) is None else ["zero"]
+    level = INTERVAL_LEVEL if reading.confidence is None else reading.confidence
+    found: list[Literal["zero", "margin"]] = ["zero"] if _open_on_unread(rate, level) else []
     if isinstance(reading, AspectReading) and reading.margin is not None:
         projection = reading_projection(reading, bundle)
         within = projection is not None and projection.if_observed.kind == "unread"
-        alone = rate.known()
-        past = replace(alone, interval=alone.interval_at(reading.drop_confidence or INTERVAL_LEVEL)).least_drop()
+        past = rate.known().least_drop()
         if within or (past is not None and past > reading.margin):
             found.append("margin")
     return found
+
+
+def held_open(
+    reading: AspectReading | PairReading, bundle: AnalysisContextBundle
+) -> Literal["lost", "disagree"] | None:
+    """Why a row or a pair claims nothing that more of the same cases would not settle: the trials that were not graded leave
+    its gap open (``lost``), and as many of any new ones would be lost again; or its earlier cases and its later ones show
+    different changes (``disagree``), which later cases do not undo.
+
+    :param reading: The row or the pair, as read.
+    :param bundle: The evidence of its aspect, the bundle it was read from.
+    :return: Why; None where neither holds it back.
+    """
+    if isinstance(reading, PairReading):
+        rate = floor_readings(bundle, *sorted((reading.first, reading.second))).pass_rate()
+        return "lost" if reading.ahead is None and rate is not None and _lost_of(rate) is not None else None
+    control = _bundle_control(bundle)
+    called = None if control is None else _decided_on_the_pass(bundle, control, reading.arm, None)
+    held = None if called is None else called[1].held_back
+    return held if held == "lost" or held == "disagree" else None
+
+
+def _open_on_unread(rate: RateReading, level: float) -> bool:
+    """Whether the trials that were read alone would call a rate's change more than luck at ``level``, read by the test the
+    campaign's rows are."""
+    if rate.unknown is None or rate.samples is None:
+        return False
+    if rate.paired:
+        luck = luck_p(*rate.samples, paired=True)
+        return luck is not None and luck <= 1.0 - level
+    alone = replace(rate, unknown=None).interval_at(level)
+    return alone is not None and interval_permits_separation(alone)
 
 
 def projection_by_repeats(reading: AspectReading, bundle: AnalysisContextBundle) -> SampleProjection | None:
@@ -1328,91 +1475,121 @@ def projection_by_repeats(reading: AspectReading, bundle: AnalysisContextBundle)
     return replace(projection, per_case_usd=sum(cost or 0.0 for cost in spent) / most)
 
 
-def _reason(
-    row: _Row, reading: ShownReading, gain_level: float, drop_level: float, drop_reason: Said, within_reason: Said
-) -> Said:
-    """Why a row reads as it does, in one sentence naming the arms: for ``worse`` the drop family's reason at the
-    row's level, for ``within_margin`` the floor's reason at the nominal level, and for an unclear row with a margin
-    whose interval reaches both sides, the floor's reason for what keeps the drop from being shown within it. Its
-    figures are held as numbers; the readings freeze it as text (:meth:`~threetears.evals.analysis.said.Said.
-    stored`)."""
-    arm, control = row.arm_label, row.control_label
+#: Why a pass rate its campaign is decided on is called nothing by an aspect's bundle read without the others, and which
+#: reading calls it.
+_READ_ALONE = (
+    "{arm}'s change is not called here: this aspect was read on its own, and its campaign calls every aspect's comparisons "
+    "together. Read the campaign's own bundle for its call"
+)
+
+
+def _reason(row: _Row, *, alone: bool = False) -> Said:
+    """Why a row reads as it does, in one sentence naming the arms: for a row called better or worse, that its interval
+    clears zero, and how its drop reads against the margin; for ``within_margin`` the floor's reason; and for an unclear row
+    what kept it from being called, or with a margin, from being shown within it. Its figures are held as numbers; the
+    readings freeze it as text (:meth:`~threetears.evals.analysis.said.Said.stored`).
+
+    :param row: The row.
+    :param alone: Whether its aspect was read without its campaign's others.
+    """
+    arm, control, reading = row.arm_label, row.control_label, row.reading()
+    against_margin, margin_reason = row.drop_verdict()
+    # Where every case moved by the one amount there is no spread, so no interval says how big the gap could be.
+    uniform = row.interval() is None
     if reading == "better":
-        return Said.of(f"{arm}'s gain over {control} is shown: its whole interval is above zero")
+        shown = "every case rose by the same amount" if uniform else "its whole interval is above zero"
+        return Said.of(f"{arm}'s gain over {control} is shown: {shown}")
     if reading == "worse":
-        return drop_reason or Said.of(f"{arm}'s drop below {control} is shown: its whole interval is below zero")
+        shown = "every case fell by the same amount" if uniform else "its whole interval is below zero"
+        said = Said.of(f"{arm}'s drop below {control} is shown: {shown}")
+        return said if row.margin is None else said + "; " + margin_reason
     if reading == "within_margin":
-        nominal, corrected = row.at(INTERVAL_LEVEL), row.at(gain_level)
-        if corrected.interval is not None and corrected.interval[0] > 0:
-            # Its gain clears zero at the level its family read it at: only the lost trials keep it from better.
-            return within_reason + "; its gain clears zero, but the lost trials could still take it back"
-        if nominal.interval is not None and nominal.interval[0] > 0:
-            return Said.of(
-                within_reason,
-                "; its gain clears zero at ",
-                _level(INTERVAL_LEVEL),
-                ", not at the ",
-                _level(gain_level),
-                f" its gains are read at, corrected across {arm}'s aspects",
-            )
-        return within_reason
+        return margin_reason
+    if row.rate.late or any(row.rate.waits_on):
+        nothing = Said.of(
+            f"the gap between {control} and {arm} is called nothing: {LATE_COMPARISON}"
+            if row.rate.late
+            else unfinished_said(control, arm, waits_on=row.rate.waits_on)
+        )
+        return nothing + "; " + margin_reason if against_margin == "broken" else nothing
     fewest = row.fewest()
-    rate = row.at(gain_level)
-    if rate.interval is None:
+    if row.rate.interval is None:
         return Said.of(_no_interval(arm, control, row.rigs))
     if fewest is None:
         return Said.of("the usable cases were not counted on both arms")
     if fewest < _CASE_FLOOR:
         return Said.of(f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases")
-    if rate.interval[0] > 0:
-        return Said.of(f"{arm}'s gain clears zero, but the lost trials could still take it back")
-    if (held_open := rate.held_open(control, arm) or row.at(drop_level).held_open(control, arm)) is not None:
-        return Said.of(held_open)
-    if (unread := row.rate.unknown) is not None and row.margin is not None:
-        within, past = row.rate.known().held_worst_drop(), row.at(drop_level).known().least_drop()
-        if (within is not None and within <= row.margin) or (past is not None and past > row.margin):
-            return Said.of(
-                unknown_passes_said(
-                    control,
-                    arm,
-                    unknown=(unread.control, unread.contrast),
-                    ran=(unread.control_ran, unread.contrast_ran),
-                    whole_pass=True,
-                )
-            )
-    if row.against_zero:
-        # A superiority question: each direction against zero, at the level its family read it at.
-        at_nominal = row.at(INTERVAL_LEVEL).interval or rate.interval
-        if _high(row.at(drop_level)) < 0:
-            return Said.of(f"{arm}'s drop clears zero, but the lost trials could still take it back")
-        for side, cleared, level in (("drop", at_nominal[1] < 0, drop_level), ("gain", at_nominal[0] > 0, gain_level)):
-            if cleared:
-                return Said.of(
-                    f"{arm}'s {side} clears zero at ",
-                    _level(INTERVAL_LEVEL),
-                    ", not at the ",
-                    _level(level),
-                    f" its {side}s are read at, corrected across {arm}'s aspects",
-                )
+    if row.called is None and alone:
+        said = Said.of(_READ_ALONE.format(arm=arm))
+        return said if row.margin is None else said + "; " + margin_reason
+    if row.called is None:
+        span = row.interval()
+        if row.margin is None or against_margin == "broken" or (span is not None and not span[0] <= 0 <= span[1]):
+            said = Said.of(_LEAD_SAID.format(what=f"{arm}'s change", called="better or worse"))
+            return said if row.margin is None else said + "; " + margin_reason
+        return "its interval reaches zero, and " + margin_reason
+    _, comparison = row.called
+    side = "gain" if row.rate.change() > 0 else "drop"
+    if (held := _held_back(comparison.held_back, row.rate, 1.0 - (row.confidence or 1.0), control, arm)) is not None:
+        return Said.of(held)
+    if comparison.interval is None and comparison.not_separated_reason is not None:
+        # Past the last look planned.
+        return Said.of(comparison.not_separated_reason)
+    if comparison.p_raw is not None and comparison.p_raw <= SIGNIFICANCE_ALPHA:
+        return Said.of(
+            f"{arm}'s {side} is more than luck read on its own, and not over every row the campaign is decided on and "
+            "every look it may have"
+        )
+    opening = "its interval reaches zero" if not uniform else _ALIKE if row.rate.change() == 0 else _MOVED_ALIKE
+    if row.margin is None:
         # Frozen with an analysis's readings (its frame), so its words stay as stored: a page states it as a reason, in
         # the glossary's words (report.words.reason_words).
-        return Said.of(f"its interval reaches zero, so {arm} and {control} are not separated")
-    if row.margin is None:
-        if rate.interval[1] < 0:
-            return Said.of(
-                f"{arm}'s drop is shown on its interval, but no margin was declared, so it is never shown worse"
-            )
-        return Said.of("its interval reaches zero, and no margin was declared to show a drop against")
-    points = SaidFigure(row.margin, "margin")
-    if _high(row.at(drop_level)) < -row.margin / 100:
+        return Said.of(f"{opening}, so {arm} and {control} are not separated")
+    if against_margin == "broken":
         return Said.of(
-            f"{arm}'s drop is past the margin on its interval, but the lost trials could still bring it within"
+            f"{arm}'s drop is past the ",
+            SaidFigure(row.margin, "margin"),
+            "-point margin read alone, and not shown over every row the campaign is decided on",
         )
-    if _high(row.at(drop_level)) < 0:
-        return Said.of(f"{arm}'s drop is shown, but not past the ", points, "-point margin on its whole interval")
-    if within_reason:
-        return "its interval reaches zero, and " + within_reason
-    return Said.of("its interval reaches zero and does not lie past the ", points, "-point margin")
+    return f"{opening}, and " + margin_reason
+
+
+def _lost_said(first: str, second: str, lost: LostTrials) -> str:
+    """What the trials the setup lost leave open of a gap, naming both arms."""
+    return lost_trials_said(first, second, lost=(lost.control, lost.arm), uneven=lost.uneven, margined=lost.margined)
+
+
+def _lost_of(rate: RateReading, *, margin: float | None = None) -> LostTrials | None:
+    """What the trials the setup lost leave open of a rate's gap, or of the claim that it stays inside a ``margin``, as a
+    share (:func:`~threetears.evals.analysis.shown.lost_trials`)."""
+    unread = (rate.control_remaining - rate.lost[0], rate.candidate_remaining - rate.lost[1])
+    return lost_trials(
+        SideTrials(rate.control_passed, rate.control_n, unread[0], rate.lost[0]),
+        SideTrials(rate.candidate_passed, rate.candidate_n, unread[1], rate.lost[1]),
+        margin=margin,
+    )
+
+
+def _held_back(held: HeldBack | None, rate: RateReading, edge: float, first: str, second: str) -> str | None:
+    """Why a row or a pair can claim nothing whatever its gap, naming both arms, ``first`` the one its rate reads as the
+    control; None where nothing holds it back. Trials not read hold one back too where those that were read would have it
+    called at ``edge``."""
+    if held == "late":
+        return f"the gap between {first} and {second} is called nothing: {LATE_COMPARISON}"
+    if held == "repeats":
+        return f"{first} and {second} average too different numbers of trials on some cases, so luck cannot be counted"
+    if held == "lost" and (lost := _lost_of(rate)) is not None:
+        return f"the gap between {first} and {second} is called nothing: {_lost_said(first, second, lost)}"
+    unread = rate.unknown
+    if unread is not None and (held == "unread" or (edge > 0 and _open_on_unread(rate, 1.0 - edge))):
+        return unknown_passes_said(
+            first,
+            second,
+            unknown=(unread.control, unread.contrast),
+            ran=(unread.control_ran, unread.contrast_ran),
+            whole_pass=True,
+        )
+    return None
 
 
 def campaign_readings(
@@ -1429,15 +1606,12 @@ def campaign_readings(
 
     **A change.** Per aspect and candidate, the aspect's pass rate
     (:func:`~threetears.evals.analysis.floors.aspect_pass_rate`): the change in points, shown better, shown
-    worse or unclear, read by the step-down on intervals the module describes, Holm across each candidate's aspects
-    at :data:`~threetears.evals.analysis.stats.SIGNIFICANCE_ALPHA`, or at α/L where an aspect's design plans ``L`` looks
-    (the largest plan among them, :func:`~threetears.evals.analysis.significance.looks_alpha`), gains and drops apart;
-    nothing corrects across candidates. An aspect with no margin that a question asks is read against zero both ways (a superiority
-    question: shown better, shown worse or unclear); one asked nothing is never shown worse and tests no drop. A row neither shown better nor shown worse reads ``within_margin`` where
-    the floor's own reading of its pass rate against the margin, at the nominal level, is ``held`` (read, as a floor's
-    is, at the level a plan of looks tightens it to). An unclear row
-    with a margin carries the cases at which four reruns in five would show the candidate within it
-    (:func:`~threetears.evals.analysis.floors.project_rate`, at the nominal level, as a floor's are).
+    worse or unclear, as its contrast was called with every other row the campaign is decided on (its bundles hold the
+    calls, :func:`~threetears.evals.analysis.bundle.comparisons.called_together`). A row neither shown better nor shown
+    worse reads ``within_margin`` where its drop is shown inside the margin
+    (:func:`~threetears.evals.analysis.floors.margin_reading`, at what this look may spend), and a row shown worse says so
+    beside it. An unclear row with a margin carries the cases at which four reruns in five would show the candidate within it
+    at the next look (:func:`~threetears.evals.analysis.floors.project_rate`).
     Per floor and candidate, :func:`~threetears.evals.analysis.floors.evaluate_floor`, at the nominal level
     with no correction. A row is confirmatory where the campaign asks that aspect a question (the bundle's
     ``question_declared``), whenever it was asked: a criterion set after the aspect's readings were visible reads as
@@ -1450,7 +1624,7 @@ def campaign_readings(
     change and intervals are read on one rig's per-case shares, named where both arms ran under several.
 
     **A choice** (no control, two or more arms) reads no row and no floor: every pair of arms on every aspect both ran
-    on, the difference and the arm shown ahead, by one step-down over every pair × aspect. **A measurement** (one arm,
+    on, the difference and the arm shown ahead, called together over every pair × aspect. **A measurement** (one arm,
     a control alone among them) reads no row, pair or floor: each aspect's measures for its arm. **Every kind** reads
     each arm against each absolute bar the bundle adjudicated.
 
@@ -1467,32 +1641,25 @@ def campaign_readings(
     checked = _checked_bundles(campaign, bundles)
     every = _distinct(arms)
     kind = campaign_kind(every)
-    # A candidate's gains and drops are one family across its aspects, read again whenever any of them is: under the
-    # largest plan of looks among them each look reads at α/L, so the family's error holds over every planned look
-    # whose size was fixed before its data (over planner-sized extends, only where `plan_kept` shows it).
-    plans = [bundle.reading_scope.looks.planned for bundle in checked.values() if bundle.reading_scope.looks]
-    plan = max((looks for looks in plans if looks is not None and looks > 1), default=None)
-    alpha = looks_alpha(plan)
-    look_alpha = alpha if plan is not None else None
     labels = [aspect.label for aspect in campaign.aspects]
     bars = _bar_statuses(campaign, checked, every)
     control = campaign.control or next((arm for arm in every if arm.role == "control"), None)
     memo = _Floors()
     splits = _answer_splits(campaign, checked, every)
     if kind != "change" or control is None:
+        pairs, size = _pair_readings(campaign, checked, every, memo) if kind == "choice" else ([], 0)
         return _aggregated(
             CampaignReadings(
                 campaign_id=campaign.id,
                 alpha=SIGNIFICANCE_ALPHA,
-                look_alpha=look_alpha,
-                planned_looks=plan,
+                family_size=size,
                 control=None,
                 control_label="",
                 aspects=labels,
                 readings=[],
                 floors=[],
                 kind=kind,
-                pairs=_pair_readings(campaign, checked, every, alpha, memo) if kind == "choice" else [],
+                pairs=pairs,
                 bars=bars,
                 measures=_measure_readings(campaign, checked, every) if kind == "measurement" else [],
                 answer_splits=splits,
@@ -1535,92 +1702,53 @@ def campaign_readings(
                     confirmatory=bundle.question_declared,
                     rigs=_shared_rigs(bundle, control_key, arm.variant_key),
                     levels={},
-                    drops={},
                     depths=_depths(bundle),
+                    called=_call_on(bundle, control_key, arm.variant_key, rate.rig),
+                    margin_parts=margin_parts(bundle),
+                    bet=pass_bet(bundle, control_key, arm.variant_key),
                 )
             )
 
-    def gain_kept(row: _Row) -> bool:
-        return row.rate.interval is not None
-
-    def drop_kept(row: _Row) -> bool:
-        return row.drop_tested()
-
-    gains = _decided(rows, gain_kept, lambda index, level: rows[index].gain_shown(level), alpha)
-    drops = _decided(rows, drop_kept, lambda index, level: rows[index].drop_shown(level), alpha)
-    gain_holm = _holm(rows, gain_kept, gains, alpha)
-    drop_holm = _holm(rows, drop_kept, drops, alpha)
     readings: list[AspectReading] = []
-    for index, row in enumerate(rows):
-        gain, drop = gains.get(index), drops.get(index)
-        gained, dropped = gain is not None and gain.shown, drop is not None and drop.shown
-        # The nominal level's reading is the floor's own: held is the drop shown within the margin, uncorrected.
-        within = row.drop_verdict(INTERVAL_LEVEL)[0] if drop_kept(row) else "unclear"
-        # A gain and a drop past the margin on one estimate's two intervals would contradict each other; should the
-        # two ever both be shown, neither is claimed.
-        reading: ShownReading
-        if gained != dropped:
-            reading = "better" if gained else "worse"
-        elif not gained and within == "held":
-            reading = "within_margin"
-        else:
-            reading = "unclear"
-        gain_level = gain.level if gain is not None else None
-        drop_level = drop.level if drop is not None else None
-        gain_rate = row.at(gain_level) if gain_level is not None else None
-        drop_rate = row.at(drop_level) if drop_level is not None else None
-        # Read at the level its held is read at: the nominal one, or under a plan of looks the tighter one, which the
-        # cases projected are read at too, so both are the ones the reading rests on.
-        within_rate = (
-            row.within(looks_confidence(INTERVAL_LEVEL, row.rate.looks))
-            if drop_kept(row) and row.margin is not None
-            else None
+    for row in rows:
+        read = AspectReading(
+            aspect=row.aspect,
+            arm=row.arm_key,
+            arm_label=row.arm_label,
+            change=row.rate.change(),
+            rig=_rig_read(row.rate, row.rigs),
+            interval=row.interval(),
+            confidence=row.confidence,
+            p=row.luck(),
+            p_holm=None if row.called is None else row.called[1].p_adjusted,
+            alike=row.alike(),
+            within_interval=row.within_interval,
+            within_level=row.within_level,
+            within_margin=row.within_margin,
+            reading=row.reading(),
+            margin=row.margin,
+            control_cases=row.base.control_cases or 0,
+            arm_cases=row.base.candidate_cases or 0,
+            control_passed=row.rate.control_passed,
+            control_trials=row.rate.control_n,
+            arm_passed=row.rate.candidate_passed,
+            arm_trials=row.rate.candidate_n,
+            projection=None,
+            reason=_reason(
+                row, alone=_read_alone(checked[row.aspect], row.control_key, row.arm_key, row.rate.rig)
+            ).stored(),
+            confirmatory=row.confirmatory,
+            control_depth=row.depths.get(row.control_key),
+            arm_depth=row.depths.get(row.arm_key),
+            depth_differs=_depth_differs(row.rate),
+            paired_cases=_paired_cases(row.rate, row.base.fewest_cases()),
+            precision=_precision(row.rate, (row.control_key, row.arm_key)),
         )
-        run_cases = row.base.run_cases()
-        projection = (
-            project_rate(
-                row.rate,
-                cases=run_cases,
-                margin=row.margin,
-                per_case_usd=case_cost_usd(checked[row.aspect], (row.control_key, row.arm_key)),
-            )
-            if reading == "unclear" and within_rate is not None and row.margin is not None and run_cases
-            else None
-        )
-        readings.append(
-            AspectReading(
-                aspect=row.aspect,
-                arm=row.arm_key,
-                arm_label=row.arm_label,
-                change=row.rate.change(),
-                rig=_rig_read(row.rate, row.rigs),
-                gain_interval=_points(gain_rate),
-                gain_confidence=gain_level,
-                drop_interval=_points(drop_rate),
-                drop_confidence=drop_level,
-                within_interval=_points(within_rate),
-                gain_p=gain.p if gain is not None else None,
-                gain_p_holm=gain_holm.get(index),
-                drop_p=drop.p if drop is not None else None,
-                drop_p_holm=drop_holm.get(index),
-                reading=reading,
-                margin=row.margin,
-                control_cases=row.base.control_cases or 0,
-                arm_cases=row.base.candidate_cases or 0,
-                control_passed=row.rate.control_passed,
-                control_trials=row.rate.control_n,
-                arm_passed=row.rate.candidate_passed,
-                arm_trials=row.rate.candidate_n,
-                projection=projection,
-                reason=_row_reason(row, reading, gain_level, drop_level).stored(),
-                confirmatory=row.confirmatory,
-                control_depth=row.depths.get(row.control_key),
-                arm_depth=row.depths.get(row.arm_key),
-                depth_differs=_depth_differs(row.rate),
-                paired_cases=_paired_cases(row.rate, row.base.fewest_cases()),
-                precision=_precision(row.rate, (row.control_key, row.arm_key)),
-            )
-        )
+        if run_cases := row.base.run_cases():
+            both = (row.control_key, row.arm_key)
+            projection = _margin_projection(read, row.rate, checked[row.aspect], arms=both, cases=run_cases)
+            read = read.model_copy(update={"projection": projection})
+        readings.append(read)
     floors = [
         evaluate_floor(floor, base, arm=arm_key, arm_label=arm_label, control_label=control.label)
         for floor in campaign.floors
@@ -1634,8 +1762,10 @@ def campaign_readings(
         CampaignReadings(
             campaign_id=campaign.id,
             alpha=SIGNIFICANCE_ALPHA,
-            look_alpha=look_alpha,
-            planned_looks=plan,
+            family_size=max(
+                (family.family_size for bundle in checked.values() for family in bundle.multiple_comparisons.families),
+                default=0,
+            ),
             control=control.variant_key,
             control_label=control.label,
             aspects=labels,
@@ -1668,53 +1798,79 @@ class _Pair:
     rate: RateReading
     confirmatory: bool
     rigs: list[str]
-    levels: dict[float, RateReading]
     depths: Mapping[str, Depth | None]
+    decides: bool
+    late: bool
+    share: float
 
-    def at(self, confidence: float) -> RateReading:
-        """The pass rate's bounded interval at ``confidence``, computed once per level."""
-        if confidence == self.rate.confidence or self.rate.samples is None:
-            return self.rate
-        if confidence not in self.levels:
-            interval = self.rate.interval_at(confidence)
-            self.levels[confidence] = replace(self.rate, interval=interval, confidence=confidence)
-        return self.levels[confidence]
+    def alone(self, edge: float) -> Alone:
+        """How often luck alone would give its difference, before any other pair is looked at: by the paired sign-flip over
+        the cases both arms ran, or, where they share too few, by the bounded test read at ``edge``. One that waits for a
+        run claims nothing."""
+        rate = self.rate
+        if any(rate.waits_on):
+            return Alone(1.0, "unfinished", None)
+        samples = rate.samples or ((), ())
+        lost_open = _lost_of(rate) is not None
+        called_at = SIGNIFICANCE_ALPHA * self.share
+        ends = None if rate.unknown is None else (rate.unknown.at_worst, rate.unknown.at_best)
+        if rate.paired:
+            trials = rate.trials if rate.unknown is None else rate.unknown.case_trials
+            return by_sign_flip(samples, trials=trials, both_ways=ends, lost_open=lost_open, most=called_at)
+        readings = [
+            (samples, False),
+            *((each, rate.unknown is not None and rate.unknown.paired) for each in ends or ()),
+        ]
+        lucks = [rate_luck(*sides, paired=paired, edge=edge) for sides, paired in readings]
+        return by_its_own_test(
+            max(1.0 if luck is None else luck for luck in lucks),
+            [sides for sides, _ in readings],
+            lost_open=lost_open,
+            most=called_at,
+        )
 
-    def leader(self, confidence: float) -> CampaignArm | None:
-        """The arm shown ahead at ``confidence``, by the rules a candidate's gain is read by, either way round: every
-        arm at the case floor, the interval wholly one side of zero, and still so with every lost trial given its
-        worst outcome for the arm ahead. None where neither is."""
-        rate = self.at(confidence)
-        fewest = self.base.fewest_cases()
-        if rate.interval is None or fewest is None or fewest < _CASE_FLOOR:
+    def interval(self, alone: Alone | None, edge: float) -> tuple[float, float] | None:
+        """The interval on its rate at ``edge``, as a share: the test that read its luck turned around, or a lead's bounded
+        one."""
+        if any(self.rate.waits_on) or (alone is not None and alone.held_back in ("repeats", "lost")):
             return None
-        least, most = rate.drop_bounds()
-        # The rate reads the arm second in key order minus the first.
-        later, earlier = (self.first, self.second) if self.flipped else (self.second, self.first)
-        if rate.interval[0] > 0 and most < 0:
-            return later
-        if rate.interval[1] < 0 and least > 0:
-            return earlier
-        return None
+        if alone is not None and alone.paired is not None:
+            return flip_interval(alone.paired, edge)
+        return self.rate.interval_at(1.0 - edge)
 
 
 def _pair_readings(
     campaign: EvalCampaign,
     bundles: Mapping[str, AnalysisContextBundle],
     arms: Sequence[CampaignArm],
-    alpha: float,
     memo: _Floors,
-) -> list[PairReading]:
+) -> tuple[list[PairReading], int]:
     """Every pair of a choice's arms on every aspect both ran on: the difference, its interval and which arm is shown
-    ahead, by one step-down over every pair × aspect (a pair has no direction, so one family, not two)."""
+    ahead, called together over every pair × aspect by the rule a change's rows are
+    (:func:`~threetears.evals.analysis.shown.call_rows`); and how many pairs that is, those of a version the campaign
+    counts and holds no result of among them (:mod:`~threetears.evals.analysis.bundle.counted`)."""
     pairs: list[_Pair] = []
+    size = 0
     for aspect in campaign.aspects:
         bundle = bundles[aspect.label]
+        counted = bundle.versions_counted
+        decides = decides_a_choice(bundle)
+        if not bundle.scoreboard:
+            # Nothing of it is read yet, and its pairs count all the same, on the one reading a choice is decided on.
+            if counted is not None and decides:
+                size += math.comb(counted.counted or 0, 2)
+            continue
         if not reads_a_rate(bundle):
             # Nothing it grades can fail a trial and every arm answered, so a pass rate there tells no arm ahead.
             continue
         ran = {board.variant_key for board in bundle.scoreboard}
         present = [arm for arm in arms if arm.variant_key in ran]
+        late = set() if counted is None else set(counted.late)
+        if decides:
+            standing = sum(1 for arm in present if arm.variant_key not in late)
+            size += math.comb(max(standing, 0 if counted is None else counted.counted or 0), 2)
+        looks = bundle.reading_scope.looks
+        share = read_share(looks.planned, looks.taken) if looks is not None else read_share(None, 1)
         for index, first in enumerate(present):
             for second in present[index + 1 :]:
                 flipped = first.variant_key > second.variant_key
@@ -1732,25 +1888,35 @@ def _pair_readings(
                         rate=rate,
                         confirmatory=bundle.question_declared,
                         rigs=_shared_rigs(bundle, low.variant_key, high.variant_key),
-                        levels={},
                         depths=_depths(bundle),
+                        decides=decides,
+                        late=bool(late & {first.variant_key, second.variant_key}),
+                        share=share,
                     )
                 )
-    family = [index for index, pair in enumerate(pairs) if pair.rate.interval is not None]
-    decided = _step_down(family, lambda index, level: pairs[index].leader(level) is not None, alpha)
-    adjusted = _snapped(family, holm_adjust([decided[index].p for index in family]), decided, alpha)
+    read_on = [index for index, pair in enumerate(pairs) if pair.decides and pair.rate.interval is not None]
+    alone = {index: pairs[index].alone(tuned_edge(pairs[index].share or 1.0, max(1, size))) for index in read_on}
+    family = [index for index in read_on if not pairs[index].late]
+    rows = [Row(alone[index].luck, pairs[index].share, tuned=not pairs[index].rate.paired) for index in family]
+    absent = [Row(1.0, 1.0)] * (size - len(family))
+    calls: dict[int, Call] = dict(zip(family, call_rows([*rows, *absent])))
     read: list[PairReading] = []
     for index, pair in enumerate(pairs):
-        decision = decided.get(index)
-        rate = pair.at(decision.level) if decision is not None else pair.rate
-        leader = pair.leader(decision.level) if decision is not None and decision.shown else None
+        call, luck, rate = calls.get(index), alone.get(index), pair.rate
+        # A lead is in no family: its interval is read on its own, at the level one look is read at. A pair that came late
+        # is read at none.
+        edge = None if luck is not None and call is None else looks_alpha(rate.looks) if call is None else call.edge
+        waits = luck is not None and luck.held_back == "unfinished"
+        held = None if edge is None or rate.interval is None else pair.interval(luck, edge)
+        level = None if held is None or edge is None else 1.0 - edge
+        # The rate reads the arm second in key order minus the first.
+        later, earlier = (pair.first, pair.second) if pair.flipped else (pair.second, pair.first)
+        # A gap where every case moved alike has no interval, and none is needed: its own test calls it.
+        shown = call is not None and call.shown and interval_permits_separation(held)
+        leader = None if not shown else later if rate.change() > 0 else earlier
         sign = -1.0 if pair.flipped else 1.0
         # The rate reads the arm second in key order minus the first; the pair reads its first arm minus its second.
-        interval = (
-            None
-            if rate.interval is None
-            else tuple(sorted((-sign * 100 * rate.interval[0], -sign * 100 * rate.interval[1])))
-        )
+        interval = None if held is None else tuple(sorted((-sign * 100 * held[0], -sign * 100 * held[1])))
         firsts = (rate.candidate_passed, rate.candidate_n) if pair.flipped else (rate.control_passed, rate.control_n)
         seconds = (rate.control_passed, rate.control_n) if pair.flipped else (rate.candidate_passed, rate.candidate_n)
         cases = (pair.base.control_cases or 0, pair.base.candidate_cases or 0)
@@ -1766,12 +1932,12 @@ def _pair_readings(
                 change=-sign * rate.change(),
                 rig=_rig_read(rate, pair.rigs),
                 interval=None if interval is None else (interval[0], interval[1]),
-                confidence=decision.level if decision is not None else None,
-                p=decision.p if decision is not None else None,
-                p_holm=adjusted.get(index),
+                confidence=level,
+                p=None if luck is None or waits else luck.luck,
+                p_holm=None if call is None or waits else call.figure,
                 ahead=leader.variant_key if leader is not None else None,
                 ahead_label=leader.label if leader is not None else None,
-                reason=_pair_reason(pair, leader, rate),
+                reason=_pair_reason(pair, leader, luck, call, uniform=held is None),
                 confirmatory=pair.confirmatory,
                 first_cases=first_cases,
                 second_cases=second_cases,
@@ -1787,29 +1953,46 @@ def _pair_readings(
                 precision=_precision(pair.rate, tuple(sorted((pair.first.variant_key, pair.second.variant_key)))),
             )
         )
-    return read
+    return read, size
 
 
-def _pair_reason(pair: _Pair, leader: CampaignArm | None, rate: RateReading) -> str:
-    """Why a pair reads as it does, in one sentence naming both arms."""
+def _pair_reason(
+    pair: _Pair, leader: CampaignArm | None, luck: Alone | None, call: Call | None, *, uniform: bool
+) -> str:
+    """Why a pair reads as it does, in one sentence naming both arms. ``uniform`` is whether it was read and has no
+    interval, as where every case moved by the one amount."""
     first, second = pair.first.label, pair.second.label
     if leader is not None:
         behind = second if leader is pair.first else first
-        return f"{leader.label} is ahead of {behind}: the whole interval on the difference is one side of zero"
+        why = (
+            "it did better on every case, by the same amount"
+            if uniform
+            else "the whole interval on the difference is one side of zero"
+        )
+        return f"{leader.label} is ahead of {behind}: {why}"
     fewest = pair.base.fewest_cases()
-    if rate.interval is None:
+    if pair.rate.interval is None:
         return _no_interval(first, second, pair.rigs)
     if fewest is not None and fewest < _CASE_FLOOR:
         return f"{fewest} cases are too few: an interval is read only from {_CASE_FLOOR} independent cases"
-    if rate.interval[0] > 0 or rate.interval[1] < 0:
-        return f"the interval between {first} and {second} clears zero, but the lost trials could still close it"
     # The rate reads the arm second in key order minus the first.
-    if (held_open := rate.held_open(*((second, first) if pair.flipped else (first, second)))) is not None:
-        return held_open
+    named = (second, first) if pair.flipped else (first, second)
+    if any(pair.rate.waits_on):
+        return unfinished_said(*named, waits_on=pair.rate.waits_on)
+    if pair.decides and pair.late:
+        return f"the gap between {first} and {second} is called nothing: {LATE_COMPARISON}"
+    if luck is None or call is None:
+        return _LEAD_SAID.format(what=f"the difference between {first} and {second}", called="ahead either way")
+    if call.edge is None:
+        return "this look is past the last its design planned, which spent all it may on calling a difference"
+    if (held := _held_back(luck.held_back, pair.rate, call.edge, *named)) is not None:
+        return held
+    if uniform:
+        alike = f"every case read the same on {first} and {second}"
+        return f"no separation: {alike if pair.rate.change() == 0 else _MOVED_ALIKE}"
     return f"no separation: the interval between {first} and {second} reaches zero"
 
 
-#: What each bar decision reads as, and why.
 _BAR_STATES: dict[str, tuple[BarState, str]] = {
     "cleared": ("met", "its whole interval is on the good side of the bar"),
     "missed": ("missed", "its whole interval is on the bad side of the bar"),
@@ -2012,25 +2195,6 @@ def measure_interval_withheld(reading: MeasureReading, bundle: AnalysisContextBu
             if summary.name == reading.measure and summary.sem is not None:
                 return interval_withheld(summary.sem)
     return None
-
-
-def _holm(
-    rows: Sequence[_Row], keep: Callable[[_Row], bool], decided: Mapping[int, _Decision], alpha: float
-) -> dict[int, float]:
-    """Each row's p Holm-adjusted within its candidate's family: at most α exactly where the step-down showed it."""
-    adjusted: dict[int, float] = {}
-    for family in _families(rows, keep):
-        adjusted.update(_snapped(family, holm_adjust([decided[index].p for index in family]), decided, alpha))
-    return adjusted
-
-
-def _snapped(
-    family: Sequence[int], adjusted: Sequence[float], decided: Mapping[int, _Decision], alpha: float
-) -> dict[int, float]:
-    """Each row's Holm-adjusted p, a shown row's held to at most α: its p is ``α / k`` on the grid and Holm multiplies
-    it back by ``k``, which in floating point can land a hair above α (``(0.05 / 11) * 11``), so a host filtering on
-    ``p_holm <= α`` would disagree with the reading."""
-    return {index: min(p, alpha) if decided[index].shown else p for index, p in zip(family, adjusted, strict=True)}
 
 
 def _depths(bundle: AnalysisContextBundle) -> dict[str, Depth | None]:

@@ -156,6 +156,7 @@ from threetears.evals.analysis.lenses.cost_estimate import (
 from threetears.evals.analysis.significance import (
     SeparationTest,
 )
+from threetears.evals.analysis.shown import HeldBack
 from threetears.evals.analysis.gate import (
     GateOutcome,
     GateResult,
@@ -344,6 +345,7 @@ from threetears.evals.analysis.bundle.schema import (
     TelemetryRollup,
     TokenRollup,
     VerdictOrder,
+    VersionsCounted,
     WholeSwing,
 )
 from threetears.evals.analysis.campaigns import CampaignStore, OpenAxisFamily
@@ -642,6 +644,7 @@ __all__ = [
     "ComparisonSet",
     "ComparisonSetsResult",
     "ComparisonVerdict",
+    "HeldBack",
     "Confound",
     "ConfusionCount",
     "HeldFixedReading",
@@ -754,6 +757,7 @@ __all__ = [
     "UnrepeatedScore",
     "UnpairedReason",
     "VerdictOrder",
+    "VersionsCounted",
     "WholeSwing",
     "add_runs_to_campaign",
     "build_code_only_report",

@@ -785,3 +785,14 @@ Only works I am sure of are cited.
 3. Should O1 apply (a fixed-n read for runs kept in memory), or one rule everywhere?
 4. The build chunk moves `test_rereadable_bet.py`'s construction and pins and the first-line goldens: is that
    sanctioned as a deliberate design change?
+
+## 12. Note of 2026-12-25: the sign-flip test is back, for another claim
+
+This report turns the paired sign-flip test down because it tests whether two versions behave alike on each case and not
+whether the mean moved (section 6: on skewed nulls it called a gap 0.099 of the time against 0.05). That finding stands,
+and nothing that claims something of the mean reads the test: not a margin, a floor or a guardrail.
+
+What changed is the promise. The owner ruled on 2026-12-24 that "shown better" and "shown worse" say the gap is more than
+luck on the cases tested, so "the versions behave alike" is now the very thing they rule out, and on a pass or fail over
+the same cases that test rules it out exactly. A rare kind of case that loses everything can still hide behind many small
+wins, and the page says so. `packages/evals/docs/design.md`, "What a page may call better or worse", has the reasons.

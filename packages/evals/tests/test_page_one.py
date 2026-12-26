@@ -23,7 +23,7 @@ from typing import Any
 
 import pytest
 
-from packages.evals.tests.report_doc_support import converted_doc, snapshot_of
+from packages.evals.tests.report_doc_support import converted_doc, read_against_no_margin, snapshot_of
 from threetears.evals.analysis.report.doc_page.build import build
 from threetears.evals.analysis.report.doc_page.html import doc_page_html
 from threetears.evals.analysis.report.doc_page.markdown import doc_page_markdown
@@ -34,7 +34,7 @@ from threetears.evals.analysis.report.doc_page.text import above_appendix_text, 
 from threetears.evals.analysis.report.doc_page.words import APPENDIX_TITLE, SURE_SAID
 from threetears.evals.analysis.report.figure_keys import render
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK, LUCK_UNKNOWN
+from threetears.evals.analysis.report.luck_words import LUCK_UNKNOWN, how_to_read_luck, shown_means
 from threetears.evals.analysis.report_input import ReportInput
 from threetears.evals.kernel.report_doc import ReportDoc
 
@@ -101,9 +101,10 @@ def _body(page: DocPage) -> str:
 
 
 def _luck(arm: str, luck: float | None, delta: float) -> _Change:
-    """Kairo's pass-rate contrast for one arm, its luck and change replaced."""
+    """Kairo's pass-rate contrast for one arm, its luck and change replaced, and read against no margin."""
 
     def change(held: dict[str, Any]) -> None:
+        read_against_no_margin(held)
         for contrast in held["contrasts"]:
             if (contrast["arm"], contrast["measure"]) == (arm, "passed"):
                 contrast.pop("luck", None)
@@ -131,10 +132,12 @@ def _check(apart: float) -> dict[str, Any]:
 @pytest.mark.parametrize(
     ("luck", "delta", "said", "so", "strength"),
     [
-        (0.0004, -0.08, "under 0.1% of the time", "1017 clearly worse", "clear"),
-        (0.05, -0.03, "5% of the time", "1017 likely worse", "likely"),
+        (0.0004, -0.08, "under 0.1% of the time", "1017 shown worse", "shown"),
+        (0.05, -0.03, "5% of the time", "1017 shown worse", "shown"),
+        (0.0501, -0.03, "6% of the time", "1017 likely worse, not shown", "likely"),
         (0.2, -0.02, "20% of the time", "no clear difference", "chance"),
-        (1.0, 0.0, "almost always", "no clear difference", "chance"),
+        # Over the campaign's sixteen comparisons a figure past half is a bound that stops at 1, so no share is said.
+        (1.0, 0.0, "often", "no clear difference", "chance"),
     ],
 )
 def test_a_row_says_its_luck_and_what_it_comes_to(luck: float, delta: float, said: str, so: str, strength: str) -> None:
@@ -166,7 +169,7 @@ def test_luck_withheld_for_unequal_repeats_is_explained_once_under_the_table() -
 
     assert [row.luck for row in _rows(page)] == [LUCK_UNKNOWN] * 2
     assert page.compare is not None
-    said = "Luck is not measured on Character adherence (v2): the two ran different numbers of repeats."
+    said = "No luck figure for Character adherence (v2): the two ran different numbers of repeats."
     assert [note for note in page.compare.notes if "repeats" in note] == [said]
 
 
@@ -184,14 +187,19 @@ def test_under_the_table_one_line_says_what_its_drawn_line_and_luck_are_then_the
             contrast["aa"] = _check(apart)
 
     once, scaled = _page(_comparing([_OTHER], ["passed"])), _page(_comparing([_OTHER], ["passed"]), twice)
-    line = f"The magenta line is where the true change likely lies; the upright line is no change. {HOW_TO_READ_LUCK}"
+    line = (
+        "The magenta line is the change's likely range (adjusted for 16 comparisons); the upright line is no change. "
+        f"{how_to_read_luck(16, rereads=True)}"
+    )
+    # Kairo's aspect and control were set after its first results, so how often luck would show a gap is not known.
+    promised = shown_means(None, fewest=299, unknown="chosen")
 
-    assert once.compare is not None and once.compare.notes == [line]
+    assert once.compare is not None and once.compare.notes == [line, promised]
     assert once.compare.groups[0].head == "Passed every check, 299 cases tried 3 times each"
     assert scaled.compare is not None
-    assert scaled.compare.notes == [f"{line} {_CONTROL} run twice differed by 3.0 to 7.0 points."]
+    assert scaled.compare.notes == [f"{line} {_CONTROL} run twice differed by 3.0 to 7.0 points.", promised]
     drawn = doc_page_html(scaled)
-    assert drawn.count('<p class="how">') == 1 and "How to read" not in drawn
+    assert drawn.count('<p class="how">') == 2 and "How to read" not in drawn
 
 
 def test_every_figure_on_page_one_s_table_is_the_appendix_s_for_that_arm_aspect_and_measure() -> None:
@@ -235,6 +243,43 @@ def test_a_row_whose_own_figures_would_mislead_is_over_the_shared_cases_and_says
         assert row.over in form
 
 
+@pytest.mark.parametrize(
+    ("delta", "lost", "said"),
+    [
+        (
+            0.05,
+            (0, 60),
+            "60 of 1017's 897 trials were not graded, and none of September's. If they failed, 1017 passes 82.3%, not "
+            "88.2%.",
+        ),
+        (
+            -0.05,
+            (60, 0),
+            "60 of September's 897 trials were not graded, and none of 1017's. If they failed, September passes 85.3%, "
+            "not 91.4%.",
+        ),
+        (0.05, (60, 60), None),
+        (0.05, (60, 0), None),
+        (-0.05, (0, 60), None),
+    ],
+    ids=["better", "worse", "as many each", "the other lost more", "the one called worse lost more"],
+)
+def test_a_call_that_favours_the_version_that_lost_more_trials_says_what_they_could_have_been(
+    delta: float, lost: tuple[int, int], said: str | None
+) -> None:
+    def losing(held: dict[str, Any]) -> None:
+        _luck(_OTHER, 0.004, delta)(held)
+        for arm, count in zip((_CONTROL, _OTHER), lost, strict=True):
+            row = held["scoreboard"][arm]
+            row.update(usable=row["ran"] - count, lost={"infra": count} if count else {})
+
+    page = _page(_comparing([_OTHER], ["passed"]), losing)
+    (row,) = _rows(page)
+    assert row.shown and row.so == f"1017 shown {'better' if delta > 0 else 'worse'}"
+    for form in (doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)):
+        assert "If they failed, " not in form if said is None else said in html.unescape(form)
+
+
 def test_a_long_table_names_the_rows_luck_gives_at_least_half_the_time_in_one_line() -> None:
     """Five aspects by two arms: past eight rows, the arms on which luck gives the gap half the time or more are named
     by aspect, and one that reads "no clear difference" under that keeps its row and its figure. At eight or fewer every
@@ -242,6 +287,7 @@ def test_a_long_table_names_the_rows_luck_gives_at_least_half_the_time_in_one_li
 
     def aspects(count: int, *, first: float = 0.7) -> _Change:
         def change(held: dict[str, Any]) -> None:
+            read_against_no_margin(held)
             passed = [c for c in held["contrasts"] if c["measure"] == "passed"]
             for at in range(1, count):
                 _another_aspect(held, f"place {at}")
@@ -301,7 +347,7 @@ def test_two_measures_are_two_groups_each_naming_its_unit_once_and_money_spent_s
     assert (passed.measure, cost.measure) == ("Pass rate", "Production cost, per 1,000 replies")
     (row,) = cost.rows
     assert re.fullmatch(r"\$[\d.]+", row.control_value) and re.fullmatch(r"\$[\d.]+", row.value)
-    assert re.fullmatch(r"costs [\d.]+(×|%) (as much|more) \(clear\)", row.so), row.so
+    assert re.fullmatch(r"costs [\d.]+(×|%) (as much|more) \((shown|likely, not shown)\)", row.so), row.so
     drawn = doc_page_html(page).split('data-part="compare"')[1].split("</table>")[0]
     assert drawn.count('scope="colgroup"') == 2 and drawn.count("per 1,000 replies") == 1
 
@@ -606,7 +652,13 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
 
     page = _page(said)
     order = ["Keep September", "What to do", "How sure", "What switching costs", "What would change this"]
-    order += ["Passed every check", "of the time", HOW_TO_READ_LUCK, "Another arm was also tested"]
+    order += [
+        "Passed every check",
+        "of the time",
+        how_to_read_luck(16, rereads=True),
+        shown_means(None, fewest=299, unknown="chosen"),
+        "Another arm was also tested",
+    ]
     # What is lost comes before what explains it, whatever order the document names them in: it is the headline's reason.
     order += [
         "What switching from September would change",
@@ -618,7 +670,9 @@ def test_page_one_reads_in_one_order_in_every_form() -> None:
     ]
     plain = html.unescape(re.sub(r"<[^>]+>", "", doc_page_html(page).split("<body>")[1]))
     for form in (plain, doc_page_markdown(page).replace("**", ""), above_appendix_text(page)):
-        places = [form.index(part) for part in order]
+        # The strip says a figure too: the one here is the table's.
+        table = form.index("Passed every check")
+        places = [form.index(part, table if part == "of the time" else 0) for part in order]
         assert places == sorted(places)
         assert "Why it costs more::" not in form
 
@@ -857,10 +911,10 @@ def test_a_block_is_titled_by_its_caption_above_it_and_what_its_lines_are_for_is
     written, markdown, text = doc_page_html(page), doc_page_markdown(page), above_appendix_text(page)
     for form in (written, markdown, text):
         first, second = form.index("First look."), form.index("Second look.")
-        told = form.index("It assumes nothing about how results vary")
-        assert first < told < second and form.count("It assumes nothing about how results vary") == 1
+        told = form.index("the margin is read by a test of its own")
+        assert first < told < second and form.count("the margin is read by a test of its own") == 1
     drawn = written[written.index("First look.") - 40 :]
-    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("It assumes nothing about")
+    assert drawn.index("First look.") < drawn.index("<figure") < drawn.index("the margin is read by a test of its own")
 
 
 @pytest.mark.parametrize(

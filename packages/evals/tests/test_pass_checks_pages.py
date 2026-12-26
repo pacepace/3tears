@@ -112,12 +112,13 @@ def test_every_reading_of_a_pass_on_a_page_counts_the_same_trials(rule: tuple[st
     (floor,) = [rate for rate in floor_readings(evidence, *keys).rates if rate.measure is None]
     assert (floor.control_passed, floor.control_n) == counts[STEADY]
     assert (floor.candidate_passed, floor.candidate_n) == counts[BRISK]
-    # The contrast, and how often luck gives it: over the cases both arms have a graded trial on.
+    # The contrast, and how often luck gives it, over the cases both arms have a graded trial on: twice its own, since a
+    # first look with no plan may spend half of the 5% (owner ruling, 2026-12-24).
     (contrast,) = [one for one in held.contrasts if one.kind == "trial"]
     shared = [case for case in range(CASES) if rule or case != 2]
     passed = [float(bool(rule) and case != UNFILED) for case in shared]
     assert contrast.delta == pytest.approx(sum(passed) / len(shared) - 1)
-    assert contrast.luck == luck_read(([1.0] * len(shared), passed), None)["luck"]
+    assert contrast.luck == min(1.0, 2 * luck_read(([1.0] * len(shared), passed), None)["luck"])
     assert reading.change == pytest.approx(100 * float(contrast.delta or 0))
     # pass^1 on the frontier.
     for subject in evidence.frontier.subjects:
@@ -230,7 +231,7 @@ def test_an_arm_barely_read_on_a_check_is_never_better_for_it() -> None:
     assert raised["pass_check_unread"] == raised["trials_lost"] == [BRISK]
 
     page = code_page(campaign, bundle)
-    assert "**Pass rate: brisk against steady unclear." in page
+    assert "**Pass rate: brisk is 50 points higher than steady, unclear." in page
     assert "brisk's figures are over its graded trials: 39 of 40 were not graded" in page
     assert "Source cited, 1 of 40 on brisk" in page and "no pass rate counts: brisk, 39 of 40" in page
 

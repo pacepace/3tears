@@ -27,7 +27,12 @@ from packages.evals.tests.run_facts_support import run_of as control_run_of
 from threetears.evals.analysis.analyst.cited import contrast_key
 from threetears.evals.analysis.analyst.facts import contrasts_list
 from threetears.evals.analysis.analyst.snapshot import analyst_input
-from threetears.evals.analysis.bundle.schema import FLOOR_COST_MEASURE, TRIAL_PASS_NAME, evidence_digest
+from threetears.evals.analysis.bundle.schema import (
+    FLOOR_COST_MEASURE,
+    TRIAL_PASS_NAME,
+    VersionsCounted,
+    evidence_digest,
+)
 from threetears.evals.analysis.checks import Check
 from threetears.evals.analysis.report.block_spec import block_look
 from threetears.evals.analysis.report.doc_page.compare import compare_table
@@ -83,12 +88,16 @@ def test_a_campaign_with_a_control_holds_no_arm_s_cases_and_compares_with_the_co
 
 
 def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     assert held.contrasts == [] and held.contrast_families == []
     assert {(one.arm, one.control) for one in held.every_contrast} == {(DEAR, FIRST), (LIKE, FIRST)}
     passed = _held(DEAR, TRIAL_PASS_NAME, held)
-    assert passed.kind == "trial" and passed.delta == pytest.approx(-0.5) and passed.n_cases == 12
-    assert passed.luck == pytest.approx(2.0 ** (1 - 6)) and passed.luck_range is not None and passed.luck_range[1] < 0
+    assert passed.kind == "trial" and passed.delta == pytest.approx(-0.5) and passed.n_cases == 20
+    # A choice is decided on every pair of its three arms, and a first look may spend half of the 5% (owner ruling,
+    # 2026-12-24): six times its own luck.
+    assert (
+        passed.luck == pytest.approx(6 * 2.0 ** (1 - 10)) and passed.luck_range is not None and passed.luck_range[1] < 0
+    )
     assert {(one.verdict, one.p_adjusted, one.interval) for one in held.every_contrast} == {("untested", None, None)}
     assert all("no control" in (one.reason or "") for one in held.every_contrast)
     # A measure with no better direction is described, as with a control.
@@ -96,6 +105,38 @@ def test_each_arm_is_read_against_the_reference_untested_with_its_luck_and_range
     assert FIELD_COUNT_ERROR not in {one.measure for one in held.exploratory}
     cost = held.cost_sources[ASPECT]
     assert cost[DEAR].candidate.change is not None and cost[FIRST].candidate.change is None
+
+
+def test_a_pair_the_choice_is_decided_on_says_so_and_only_the_rest_are_leads() -> None:
+    """A choice is decided on its arms' pass rates, two by two. Such a pair is called, so neither its reason nor its place
+    in the listing may say it is a lead; its cost is one."""
+    held = analyst_input(no_control_bundle(cases=20))
+    passed, cost = _held(DEAR, TRIAL_PASS_NAME, held), _held(DEAR, FLOOR_COST_MEASURE, held)
+    assert passed.luck_over and not passed.lead and cost.lead
+    assert passed.reason == (
+        "The campaign names no control: it is decided on the pass rate of every two arms, and this is one of those."
+    )
+    assert cost.reason == "The campaign names no control and is not decided on this comparison: a lead."
+
+    listing = contrasts_list(held)
+    standings = {(row.measure, row.standing) for row in listing.contrasts if row.arm.value == DEAR}
+    assert {(TRIAL_PASS_NAME, "corrected"), (FLOOR_COST_MEASURE, "exploratory")} <= standings
+    assert (FIELD_COUNT_ERROR, "descriptive") in standings
+
+
+@pytest.mark.parametrize("why", ["unfinished", "late"])
+def test_a_pair_held_back_says_that_nothing_is_claimed_of_it(why: str) -> None:
+    """A version with a run to finish, or one named too late to count: its pair is neither called nor a lead."""
+    bundle = no_control_bundle(cases=20)
+    (aspect,) = bundle.aspects
+    counted = VersionsCounted.model_validate({why: [fixture_variant_key(DEAR)]})
+    waiting = bundle.model_copy(update={"aspects": [aspect.model_copy(update={"versions_counted": counted})]})
+    held = analyst_input(waiting)
+    passed = _held(DEAR, TRIAL_PASS_NAME, held)
+    assert passed.luck_withheld == why and not passed.lead and passed.luck_over is None
+    assert passed.reason == "The campaign names no control, and nothing is claimed of this comparison."
+    (row,) = [one for one in contrasts_list(held, arm_filter=DEAR).contrasts if one.measure == TRIAL_PASS_NAME]
+    assert row.standing == "corrected"
 
 
 def test_the_comparisons_are_the_analyst_s_alone() -> None:
@@ -125,23 +166,23 @@ def test_past_eight_arms_each_is_read_against_the_first_listed(arms: int, pairs:
 
 
 def test_a_key_reads_an_arm_against_the_reference_and_a_pair_names_both() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     key = contrast_key(held, _held(DEAR, TRIAL_PASS_NAME, held))
     assert key == f"aspects.{ASPECT}.contrast.{DEAR}.{TRIAL_PASS_NAME}"
     assert (
-        render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", {}, forms=PageForms.of(held)) == "50 points (likely)"
+        render(f"{{{key}.delta|abs}} points ({{{key}.luck|tag}})", {}, forms=PageForms.of(held)) == "50 points (shown)"
     )
     assert resolve(f"multiples.{DEAR}.{FLOOR_COST_MEASURE}", held).value == pytest.approx(2.0, abs=0.05)
-    pairs = analyst_input(no_control_bundle(reference=False))
+    pairs = analyst_input(no_control_bundle(reference=False, cases=20))
     (one,) = [c for c in pairs.exploratory if (c.arm, c.control, c.measure) == (LIKE, DEAR, TRIAL_PASS_NAME)]
     named = contrast_key(pairs, one)
     assert named == f"aspects.{ASPECT}.contrast.{LIKE}.from.{DEAR}.{TRIAL_PASS_NAME}"
-    assert render(f"{{{named}.verdict}}", {}, forms=PageForms.of(pairs)) == "likely better"
+    assert render(f"{{{named}.verdict}}", {}, forms=PageForms.of(pairs)) == "shown better"
 
 
 def test_the_listing_names_the_arm_each_is_read_against() -> None:
     listing = contrasts_list(analyst_input(no_control_bundle()), arm_filter=DEAR)
-    assert listing.contrasts and {row.standing for row in listing.contrasts} == {"exploratory", "descriptive"}
+    assert {row.standing for row in listing.contrasts} == {"corrected", "exploratory", "descriptive"}
     assert {row.against.value for row in listing.contrasts if row.against is not None} == {FIRST}
     assert all(row.against is not None and row.figures for row in listing.contrasts)
 
@@ -154,43 +195,45 @@ _BEST_OF = "The best of several versions usually looks a little better than it i
 
 
 def test_the_table_reads_against_the_reference_and_says_what_the_rest_came_to() -> None:
-    held = analyst_input(no_control_bundle())
+    held = analyst_input(no_control_bundle(cases=20))
     table = _table(held, arms=[DEAR], measures=[TRIAL_PASS_NAME, FLOOR_COST_MEASURE])
     assert table is not None and (table.control, table.arm) == (FIRST, DEAR)
     passed, cost = table.groups
     (row,) = passed.rows
-    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} likely worse")
+    assert (row.control_value, row.value, row.so) == ("100%", "50%", f"{DEAR} shown worse")
     # A cent or more a reply reads per 1,000 too, the one unit the page's charts draw.
     assert cost.measure.endswith(", per 1,000 replies") and cost.rows[0].control_value.startswith("$2")
     small = " ".join(table.notes)
     assert f"Pass rate of the others against {FIRST}: {LIKE}, no clear difference." in small
-    assert _BEST_OF in small
+    assert _BEST_OF not in small, f"{DEAR} is shown worse, which leaves one other in the running"
 
 
 def test_a_best_is_said_to_be_flattered_only_where_several_versions_are_still_in_the_running() -> None:
-    """The first arm fails a check the reference passes: at a luck past any doubt it is out, and one is left."""
+    """The first arm fails a check the reference passes: once it is shown worse it is out, and one is left."""
 
-    def table(luck: float) -> str:
+    def table(luck: float, verdict: str) -> str:
         held = analyst_input(no_control_bundle())
         behind = [
-            one.model_copy(update={"luck": luck}) if (one.arm, one.measure) == (DEAR, TRIAL_PASS_NAME) else one
+            one.model_copy(update={"luck": luck, "verdict": verdict})
+            if (one.arm, one.measure) == (DEAR, TRIAL_PASS_NAME)
+            else one
             for one in held.exploratory
         ]
         found = _table(held.model_copy(update={"exploratory": behind}), arms=[DEAR], measures=[TRIAL_PASS_NAME])
         assert found is not None
         return " ".join(found.notes)
 
-    assert _BEST_OF in table(0.05) and _BEST_OF not in table(0.001)
+    assert _BEST_OF in table(0.06, "not_separated") and _BEST_OF not in table(0.05, "regressed")
 
 
 def test_a_document_names_the_arm_its_table_reads_against_where_no_reference_is_marked() -> None:
-    held = analyst_input(no_control_bundle(reference=False))
+    held = analyst_input(no_control_bundle(reference=False, cases=20))
     assert _table(held, arms=[LIKE], measures=[TRIAL_PASS_NAME]) is None
     # The pair is held the other way round: read from the named arm's side, its sign and values turn together.
     table = _table(held, arms=[FIRST], measures=[TRIAL_PASS_NAME], against=DEAR)
     assert table is not None and table.control == DEAR
     (row,) = table.groups[0].rows
-    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} likely better")
+    assert (row.control_value, row.value, row.so) == ("50%", "100%", f"{FIRST} shown better")
 
 
 @pytest.mark.parametrize("reference", [True, False])
@@ -328,17 +371,17 @@ def test_the_check_asks_for_the_table_the_pass_rate_and_an_arm_to_read_against()
     [
         (1.0, 5, "only 5 cases, too few to tell"),
         (0.375, 5, "only 5 cases, too few to tell"),
-        (0.0625, 5, "likely worse"),
+        (0.0625, 5, "likely worse, not shown"),
         (0.375, 8, "no clear difference"),
         (1.0, 8, "no clear difference"),
         (1.0, None, "no clear difference"),
     ],
 )
 def test_a_gap_so_few_cases_could_never_have_shown_says_nothing(luck: float, cases: int | None, said: str) -> None:
-    assert luck_verdict(luck, "", better=False, up=False, cases=cases) == said
+    assert luck_verdict(luck, "", called=False, better=False, up=False, cases=cases) == said
 
 
-def test_eight_cases_are_the_fewest_whose_luck_can_be_clear() -> None:
+def test_eight_cases_are_the_fewest_whose_luck_can_be_under_1_percent() -> None:
     assert [too_few_cases(cases) for cases in (1, 7, 8)] == [True, True, False]
 
 

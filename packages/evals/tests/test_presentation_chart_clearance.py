@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+from pydantic import BaseModel
 
 from threetears.evals.analysis import report_html
 from threetears.evals.analysis.report.chart_svg import DRAWERS
@@ -34,7 +35,9 @@ from threetears.evals.analysis.report.charts import (
     DotIntervalChart,
     ForestChart,
     GateScatterChart,
+    LinesChart,
     ScatterChart,
+    drawn_head,
 )
 from threetears.evals.analysis.report.html_parts import table_html
 from threetears.evals.analysis.report.model import TableBlock, TableCell, TableColumn
@@ -152,12 +155,22 @@ def _scorecard() -> TableBlock:
 def _page(*, static: bool) -> str:
     charts = [("forest", "Margin", MARGIN), ("forest", "Grouped", GROUPED), ("dot_interval", "Cost", COST)]
     charts += [("bars", "Dots", DOTS), ("bars", "Noted", NOTED_BARS), ("scatter_frontier", "Scatter", SCATTER)]
+    charts += [("forest", "Headed", HEADED), ("dot_interval", "Headed dots", HEADED)]
     blocks: list[Any] = [
         {"kind": "chart", "section": "memo", "chart": kind, "title": title, "data": data}
         for kind, title, data in charts
     ]
     blocks.append(_scorecard())
     return report_html(report_of(blocks), static=static)
+
+
+def _headed_page() -> str:
+    """A page of the charts a head stands over, each head wider than a phone's chart."""
+    blocks = [
+        {"kind": "chart", "section": "memo", "chart": kind, "title": kind, "data": data}
+        for kind, (_, data) in LONG_HEADS.items()
+    ]
+    return report_html(report_of(blocks))
 
 
 # =============================================================================
@@ -230,6 +243,21 @@ NOTED_BARS: dict[str, Any] = {
     "domain": [0, 30],
     "fmt": "num",
     "reference": {"value": 12, "label": "floor", "kind": "floor"},
+}
+
+#: A forest whose change lines leave the margin's label no room beside a long head: the billing chart of ``prototype2/s1``.
+HEADED: dict[str, Any] = {
+    "rows": [
+        {"label": "v2", "value": -60, "lo": -91, "hi": -13, "note": "-60 pts, shown worse (luck 2%)"},
+        {"label": "v3", "value": -5, "lo": -29, "hi": 24, "note": "-5 pts, no clear difference"},
+    ],
+    "domain": [-92, 39],
+    "fmt": "+pts",
+    "level": "99.84% (adjusted for 18 comparisons)",
+    "range_name": "Range the margin is read on (adjusted for 18 comparisons)",
+    "reference": {"value": -10, "label": "margin -10 pts; shaded: no worse than the margin", "kind": "margin"},
+    "zero_label": "no change vs production (90%, 18 of 20 trials)",
+    "better": "right",
 }
 
 #: A 12 px label's box as the drawing estimates it, in the face a host's frame falls back to.
@@ -309,6 +337,82 @@ def test_a_gate_scatter_s_budget_line_stops_short_of_the_floor_s_label(width: in
     budget = [segment for segment in _floor_segments(drawn) if segment[0] == segment[2]]
     assert budget and box[0] < budget[0][0] < box[2], "the control: the label runs across the budget's x"
     assert not [segment for segment in budget if _crosses(segment, box)], (box, budget)
+
+
+@pytest.mark.parametrize("width", [360, 480, 640, 800, 960, 1072])
+@pytest.mark.parametrize("domain", [[-92, 39], [-40, 80], [-30, 60]], ids=["right", "middle", "left"])
+@pytest.mark.parametrize("kind", ["forest", "dot_interval", "bars"])
+def test_a_margin_s_label_and_the_head_stand_apart_wherever_the_margin_is(
+    kind: str, domain: list[int], width: int
+) -> None:
+    """The two share a row only where they stay apart in the wider face a host's frame falls back to, else the margin's
+    label takes a row of its own above the head, whole wherever one side of its line has the room."""
+    models: dict[str, type[BaseModel]] = {"forest": ForestChart, "dot_interval": DotIntervalChart, "bars": BarsChart}
+    drawn, _ = DRAWERS[kind](models[kind].model_validate(HEADED | {"domain": domain}), width)
+    found = re.findall(
+        r'<text x="([-\d.]+)" y="([-\d.]+)" text-anchor="(\w+)" class="tick">((?:<tspan[^>]*>[^<]*</tspan>)+|[^<]+)<',
+        drawn,
+    )
+    texts = [(float(x), float(y), anchor, re.findall(r">([^<]+)<", f">{text}<")) for x, y, anchor, text in found]
+    (margin,) = [one for one in texts if one[3][0].startswith("margin")]
+    (head,) = [one for one in texts if one[3][0].startswith("Range the margin")]
+    wide = len(HEADED["reference"]["label"]) * _WIDTH_PER_CHAR
+    assert len(margin[3]) == 1 or wide > max(margin[0], width - margin[0]), margin
+    last = margin[1] + 13 * (len(margin[3]) - 1)
+    ours, theirs = _box(margin[0], last, margin[3][-1].strip(), margin[2]), _box(head[0], head[1], head[3][0], head[2])
+    assert last <= head[1] - 13 or ours[2] < theirs[0] or theirs[2] < ours[0], (margin, head)
+
+
+#: The charts a page draws a head over, each with one wider than a phone's chart: a unit, a name and a correction.
+LONG_HEADS: dict[str, tuple[type[BaseModel], dict[str, Any]]] = {
+    "forest": (ForestChart, HEADED | {"unit_head": "per 1,000 replies"}),
+    "dot_interval": (DotIntervalChart, HEADED | {"unit_head": "per 1,000 replies"}),
+    "bars": (BarsChart, HEADED | {"unit_head": "per 1,000 replies"}),
+    "lines": (
+        LinesChart,
+        {
+            "categories": ["low", "medium", "high"],
+            "series": [{"name": "v2", "values": [40, 55, 70], "lo": [30, 45, 60], "hi": [50, 65, 80]}],
+            "domain": [0, 100],
+            "fmt": "pct",
+            "level": "99.84% (adjusted for 18 comparisons)",
+            "level_head": "Likely range of each setting, every one read together (adjusted for 18 comparisons)",
+        },
+    ),
+}
+
+
+def _head_lines(drawn: str) -> tuple[float, float, str, list[str]]:
+    """A drawn chart's head: where it ends, its first baseline, its anchor and its lines."""
+    for x, y, anchor, text in re.findall(
+        r'<text x="([-\d.]+)" y="([-\d.]+)" text-anchor="(\w+)" class="tick">((?:<tspan[^>]*>[^<]*</tspan>)+|[^<]+)<',
+        drawn,
+    ):
+        lines = [line.strip() for line in re.findall(r">([^<]+)<", f">{text}<")]
+        if "adjusted for 18" in " ".join(lines):
+            return float(x), float(y), anchor, lines
+    raise AssertionError("the control: the chart draws its head")
+
+
+@pytest.mark.parametrize("width", [280, 360, 640, 960])
+@pytest.mark.parametrize("kind", sorted(LONG_HEADS))
+def test_a_head_wider_than_its_chart_takes_a_second_row_and_loses_no_word(kind: str, width: int) -> None:
+    """A phone's chart is narrower than a head that names a unit, a range and its correction: it wraps, at a dot or
+    before a bracket where a line so broken fits, so none of it starts left of the chart, where a page cuts it off."""
+    model, data = LONG_HEADS[kind]
+    chart = model.model_validate(data)
+    drawn, _ = DRAWERS[kind](chart, width)
+    right, top, anchor, lines = _head_lines(drawn)
+    assert anchor == "end" and " ".join(lines) == drawn_head(chart)
+    assert min(_box(right, top, line, anchor)[0] for line in lines) > -0.1, (
+        lines,
+        "a tenth of a px is what it is drawn to",
+    )
+    assert top - 9 >= 0, (top, lines)
+    if width == 360 and kind != "lines":
+        assert lines == ["per 1,000 replies · Range the margin is read on", "(adjusted for 18 comparisons)"]
+    whole, _ = DRAWERS[kind](chart, 1200)
+    assert len(_head_lines(whole)[3]) == 1, "a head its chart has room for keeps one row"
 
 
 @pytest.mark.parametrize("width", [360, 640, 960])
@@ -405,6 +509,44 @@ def test_the_kit_s_reference_lines_stop_short_of_a_point_s_label_and_a_bar_s_not
     page.write_text(report_html(report_of(blocks)), encoding="utf-8")
     checked, runs = render_checked(page, tmp_path / "shots")
     assert len(runs) == 8 and "crossed:" not in checked.stdout, checked.stdout
+
+
+#: Every chart text drawn outside its own chart's left edge.
+_CUT = """() => [...document.querySelectorAll('.chart svg')].flatMap(svg => { const left = svg.getBoundingClientRect().left;
+  return [...svg.querySelectorAll('text')].filter(t => t.getBoundingClientRect().left < left - 1).map(t => t.textContent); })"""
+
+#: How many of the page's chart heads take more than one row.
+_WRAPPED_HEADS = """() => [...document.querySelectorAll('.chart svg text')]
+  .filter(t => t.textContent.includes('adjusted for 18') && t.querySelectorAll('tspan').length > 1).length"""
+
+
+@pytest.mark.browser
+@pytest.mark.parametrize(("width", "wraps"), [(390, 4), (688, 1), (1100, 0)])
+def test_the_kit_starts_no_chart_text_left_of_its_chart(tmp_path: Path, width: int, wraps: int) -> None:
+    """The kit's own drawing, at a phone's width and at the two widths a host's frame gives the page."""
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    page = tmp_path / "heads.html"
+    page.write_text(_headed_page(), encoding="utf-8")
+    cut, errors = rendered(page, _CUT, width=width)
+    assert (cut, errors) == ([], [])
+    assert rendered(page, _WRAPPED_HEADS, width=width) == (wraps, [])
+
+
+@pytest.mark.browser
+def test_the_render_check_fails_a_chart_text_that_starts_left_of_its_chart(tmp_path: Path) -> None:
+    reason = chromium_unavailable()
+    if reason is not None:
+        pytest.skip(f"headless Chromium cannot launch: {reason}")
+    good, bad = tmp_path / "heads.html", tmp_path / "cut.html"
+    good.write_text(_headed_page(), encoding="utf-8")
+    checked, runs = render_checked(good, tmp_path / "shots")
+    assert len(runs) == 8 and "cut:" not in checked.stdout, checked.stdout
+    rule = ".chart svg text{text-anchor:end!important}"
+    bad.write_text(_headed_page().replace("</style>", f"{rule}</style>", 1), encoding="utf-8")
+    checked, _ = render_checked(bad, tmp_path / "shots")
+    assert checked.returncode == 1 and "cut: " in checked.stdout, checked.stdout
 
 
 @pytest.mark.browser

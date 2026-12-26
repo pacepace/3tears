@@ -2,20 +2,22 @@
 error each reading states still holds (owner ruling, 2026-11-17; the order and the stops, owner ruling "fixed order +
 drain").
 
-A quick-path comparison (every result of a kind only the quick path launches) reads each paired contrast on a declared
-range by the mixture bet (:func:`~threetears.evals.analysis.stats.bounded_separation_p` and
+A quick-path comparison (every result of a kind only the quick path launches) reads each paired contrast by a bet: a
+yes/no reading by the bet on which way each case falls (:func:`~threetears.evals.analysis.stats.direction_bet`,
+``tests/test_direction_bet.py``; owner ruling, 2026-12-24), and a score on a declared range by the mixture bet
+(:func:`~threetears.evals.analysis.stats.bounded_separation_p` and
 :func:`~threetears.evals.analysis.stats.bounded_difference_interval` with ``mixture``): the mean of ten bets, each
 staking a fixed share ``j / 10`` of the cap on every pair and weighted in proportion to ``j``, hedged over the two
 directions (evenly with no question asked; nine tenths toward the better side a question asks about, its primary
-decided alone, ``tests/test_small_n_read.py``), over the longest complete
+decided alone). Each reads the longest complete
 prefix of an order committed before any answer (each launch's new cases shuffled once and appended,
 :func:`~threetears.evals.analysis.bundle.trials.committed_order`), which each launch plays case by case. No stake
 depends on a declared count, and the quick path continues one comparison by running only the cells no launch recorded
 (:mod:`threetears.evals.quick.continuation`), so every reading is one capital read again. Held here:
 
-- the decisions are the simulated construction's (``looks-bet-simulation-1116.md``, "Mixture stakes"), decision for
-  decision on fixed seeds, and the interval excludes zero exactly where the test separates;
-- the bet alone, over rows appended and kept: re-reading separates at most α under the null;
+- the mixture's decisions are the simulated construction's (``looks-bet-simulation-1116.md``, "Mixture stakes"),
+  decision for decision on fixed seeds, and its interval excludes zero exactly where the test separates;
+- the mixture alone, over rows appended and kept: re-reading separates at most α under the null;
 - the product: a comparison run again runs only the cases appended and reads the rest as they ran; anything else is a
   new comparison that runs every case and says what changed; the case order is append-only;
 - a run stopped by its cost cap, interrupted once (the cells in flight finish), interrupted twice (they are cut), or
@@ -29,8 +31,8 @@ depends on a declared count, and the quick path continues one comparison by runn
 - at one stated alternative, a single read's power against the reading it replaces;
 - the rung 3 comparison prints the one sentence that says so, and reads cost by its t test, once.
 
-The claims those simulations hold over many newcomers (continued, at most α; re-run whole, above it; watched and
-drained, at most α; watched and cut, reported) are the statistics certification's (``stats_certificate.py``),
+How often such a comparison shows a gap by luck, over many newcomers and read after every case, is the statistics
+certification's to count (``stats_certificate.py``), with the watched ones it holds to the bet over their committed path,
 and ``test_stats_guards.py`` holds the fast guards that fail for a wrong formula; ``docs/testing.md`` says when to run
 the simulations.
 """
@@ -291,9 +293,9 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """Rung 3a, replayed offline into its store: the print says the one sentence under its first line; every paired
-    reading on a range is the bet's, and cost is read by its t test, once. Its question is asked, so the family is
-    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's
-    staked toward the better side, at α, and every other reading, the t reading of cost among them, is secondary, with
+    yes/no reading is the direction bet's, and cost is read by its t test, once. Its question is asked, so the family is
+    decided on the question's own reading, the first grader's (the whole invoice), alone: its adjusted p is the bet's,
+    at α, and every other reading, the t reading of cost among them, is secondary, with
     no adjusted p and no verdict, so no t p bears on a decision. Kept in memory, the line under the first says instead
     that running it again is a new comparison (:func:`test_kept_in_memory_a_comparison_says_running_it_again_is_a_new_one`)."""
     offline_copy("3-invoices", tmp_path, monkeypatch)
@@ -306,9 +308,9 @@ async def test_rung_3_s_comparison_is_read_by_the_bet_and_says_so_once(
     (family,) = result.report.bundle.multiple_comparisons.families
     assert read_by_bet(family) and family.disclosure.endswith(REREAD_SENTENCE)
     on_t = [comparison for comparison in family.comparisons if comparison.basis == "t"]
-    on_bet = [comparison for comparison in family.comparisons if comparison.basis == "bounded"]
+    on_bet = [comparison for comparison in family.comparisons if comparison.basis == "direction"]
     assert [comparison.name for comparison in on_t] == ["production_replicating_cost"]
-    assert {comparison.interval_basis for comparison in on_bet} == {"bounded"} and len(on_bet) == 6
+    assert {comparison.interval_basis for comparison in on_bet} == {"direction"} and len(on_bet) == 6
     assert family.primary == "whole_invoice" and family.family_size == 1
     (primary,) = [comparison for comparison in family.comparisons if comparison.name == family.primary]
     assert primary.p_adjusted is not None and primary.evidence_better is not None
@@ -358,7 +360,7 @@ async def test_a_comparison_run_again_runs_only_the_cases_appended_and_reads_eve
     assert set(earlier.run_ids) < set(aspect.run_ids) and len(aspect.run_ids) == 4
     (family,) = second.report.bundle.multiple_comparisons.families
     (paired,) = [comparison for comparison in family.comparisons if comparison.name == "_correct"]
-    assert read_by_bet(family) and paired.basis == "bounded" and paired.case_values is not None
+    assert read_by_bet(family) and paired.basis == "direction" and paired.case_values is not None
     assert len(paired.case_values[0]) == 30
     # Every case the first run ran is read as it ran: its answer on each arm is the first run's.
     for arm in "ab":
@@ -613,8 +615,8 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
     """A host serving quick evals (``as_host``) files its own campaigns over a comparison's runs through the action
     catalogue (``campaign_create``): their origin is the host's caller, not the quick path, so each reads as an engine
     campaign does, and the bet reads neither. One filed over runs already read declares its plan of looks after its
-    first look, which is no plan, so it reads at α; one declaring a plan of two looks before its runs joined
-    (``campaign_runs_add``) reads each look at α/2. Neither says it may be read again; the quick path's own campaign
+    first look, which is no plan, so its first look reads at α/2; one declaring a plan of three looks before its runs
+    joined (``campaign_runs_add``) reads each look at α/3. Neither says it may be read again; the quick path's own campaign
     over the same runs is read by the bet."""
     store = InMemoryDocumentStore()
     calls: Counter[tuple[int, str]] = Counter()
@@ -647,7 +649,7 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         subject_id="warm",
         behavior=aspect.label,
         question=question,
-        aspects=[{"label": aspect.label, "run_ids": list(aspect.run_ids), "design": declared(2)}],
+        aspects=[{"label": aspect.label, "run_ids": list(aspect.run_ids), "design": declared(3)}],
         campaign_arms=[{"label": "a", "role": "control", "from_run_ids": [first.arms["a"].run_id]}],
     )
     planned = await act(
@@ -656,7 +658,7 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         subject_id="later",
         behavior=aspect.label,
         question=question,
-        aspects=[{"label": aspect.label, "template_id": aspect.template_id, "run_ids": [], "design": declared(2)}],
+        aspects=[{"label": aspect.label, "template_id": aspect.template_id, "run_ids": [], "design": declared(3)}],
     )
     second = await later.run(host=host, scope="h")
     await act(
@@ -665,7 +667,8 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         run_ids=[summary.run_id for summary in second.arms.values()],
     )
     await act("campaign_update", campaign_id=planned["id"], control_from_run_id=second.arms["a"].run_id)
-    for campaign_id, alpha in ((over_read["id"], SIGNIFICANCE_ALPHA), (planned["id"], SIGNIFICANCE_ALPHA / 2)):
+    # A plan declared over runs already read is none, and a first look with none may spend half of the 5%.
+    for campaign_id, alpha in ((over_read["id"], SIGNIFICANCE_ALPHA / 2), (planned["id"], SIGNIFICANCE_ALPHA / 3)):
         campaign = off_loop(get_campaign, host.storage, str(campaign_id), "h")
         assert campaign.created_by == "host-operator"
         bundle = off_loop(assemble_context_bundle, campaign, storage=host.storage, profile=host.profile)
@@ -673,9 +676,9 @@ async def test_a_host_s_campaign_over_quick_runs_reads_as_an_engine_campaign_at_
         assert (family.look_alpha if family.look_alpha is not None else family.alpha) == pytest.approx(alpha)
         assert not read_by_bet(family) and REREAD_SENTENCE not in family.disclosure
         (paired,) = [comparison for comparison in family.comparisons if comparison.name == "_correct"]
-        # On 0 to 1 the engine reads it by the bounded test at the count it has, never the bet read again in the
+        # The engine calls a yes/no reading over the same cases by the count of luck, never by the bet read again in the
         # quick path's committed order, whose graded evidence it would carry.
-        assert paired.basis == "bounded" and paired.evidence_better is None and paired.evidence_worse is None
+        assert paired.basis == "sign_flip" and paired.evidence_better is None and paired.evidence_worse is None
 
 
 # --- a run that stopped, run again --------------------------------------------------------------------------------
@@ -718,7 +721,7 @@ async def test_a_comparison_whose_run_stopped_keeps_what_it_recorded_and_runs_on
     and exits 1. Run again with the cap raised, it continues: every cell the stopped run recorded is kept, and only the
     cells no run recorded run, the missing repeats of the cases it reached as well as the cases it never reached, so it
     finishes as a run that completed does. Stopped again partway through a continuation and run again, the same holds.
-    No cell runs twice, and the bet is one capital read four times: each reading's p is the mixture bet's over the
+    No cell runs twice, and the bet is one capital read four times: each reading's p is the direction bet's over the
     longest complete prefix of the committed order."""
     store = InMemoryDocumentStore()
     calls: Counter[tuple[int, str]] = Counter()
@@ -1326,8 +1329,8 @@ async def test_a_few_newcomers_under_the_null_read_through_the_product_as_restat
     """A few newcomers under the null (two arms right half the time, k = 1, 20 cases and up to five runs, each add sized
     from the reading), through ``Eval.run``: run again into one store, so the quick path continues its comparison, or
     each run into a store of its own, so every case runs again. Each reads, read for read, as the restatement over the
-    bet alone reads the same answers (``null_newcomers.same_reads``). The counts the claims are held on (continued: at
-    most α; re-run whole: above it) are the certification's (``stats_certificate.py``), read on that restatement."""
+    bet alone reads the same answers (``null_newcomers.same_reads``). How often a comparison read again shows a gap by luck is
+    the certification's to count (``stats_certificate.py``), on that bet."""
     for index in range(3):
         tag = f"smoke-{'continued' if continued else 'rerun'}-{index}"
         product = await rereadable_product(tag, continued=continued)
@@ -1343,7 +1346,7 @@ async def test_a_few_watched_comparisons_of_arms_alike_and_apart_in_speed_read_t
     bet over the longest complete prefix of the committed order (inside ``null_newcomers.watched``), the product
     separating at most one of each few, which at a rate of α happens with probability above 0.99; and, where every
     interrupt drained, no cell drew twice and the product separated only where the bet over its whole committed path
-    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's horizon claim."""
+    did (``null_newcomers.drained_held``), which is what bounds the drained rate by the certification's count of that bet."""
     for how in (
         {"latency": "alike-slow-wrong", "stop": "lead", "k": 3},
         {"latency": "b-slower-4x", "stop": "blind", "k": 1, "launches": 2},

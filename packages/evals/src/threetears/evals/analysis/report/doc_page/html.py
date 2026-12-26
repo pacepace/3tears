@@ -109,7 +109,7 @@ from threetears.evals.analysis.report.html_parts import (
     one_line,
     page_head,
 )
-from threetears.evals.analysis.report.luck_words import LUCK_TAGS, SO_HEADER
+from threetears.evals.analysis.report.luck_words import LUCK_UNBOUNDED, SO_HEADER
 from threetears.evals.analysis.report.parts.appendix_words import (
     CHECKS_SAID,
     FINDINGS_SAID,
@@ -181,13 +181,10 @@ def _verdict(row: DocCompareRow, *, headed: bool) -> str:
     """What the gap comes to over how often luck alone would give it, in one cell: a verdict and the figure it is read
     from. A cost's drops the word its column's head says where it has one."""
     words = row.so.removeprefix(_COSTS) if headed else row.so
-    if headed and row.strength != "none":
-        # The luck under it and its weight say the band, so the tag is not said twice.
-        words = words.replace(f" ({LUCK_TAGS[row.strength]})", "")
     said = _TOGETHER.sub(lambda aside: aside.group().replace(" ", "\N{NO-BREAK SPACE}"), words)
     # A verdict opening on its arm's name keeps the name as it is written; any other opens as a sentence does.
     said = _said(said if row.arm and row.so.startswith(f"{row.arm} ") else label_case(said))
-    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck else ""
+    luck = f'<span class="luck">luck: {_said(row.luck)}</span>' if row.luck not in ("", LUCK_UNBOUNDED) else ""
     return f'<td class="so" data-luck="{row.strength}">{said}{luck}</td>'
 
 

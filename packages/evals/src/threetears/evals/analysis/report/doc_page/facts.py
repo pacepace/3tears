@@ -89,13 +89,13 @@ already hold:
   one does not cite the multiple without it; whether it says so in words is the editor's. The fact names the tools and states that multiple on each
   aspect holding one: a rate somebody chose moves the headline's number the day they choose another.
 - ``clear_difference_unsaid``: an arm the document compares (on page one, else by a figure key) or recommends differs
-  clearly from the control (luck under 1%) on a measure outside the ones the question is decided on
+  from the control with luck of 1% or less on a measure outside the ones the question is decided on
   (``ReportInput.exploratory``, ``ReportInput.descriptive``), and the document neither cites that measure on that aspect
-  by key nor draws it in a block or in page one's table. The clearest few are named and the rest counted, an asked
+  by key nor draws it in a block or in page one's table. The few luck would give least often are named and the rest counted, an asked
   aspect's first; two measures that moved alike on the same arm and aspect (one the other's complement) are one
-  difference, and so is a measure clear on several aspects. What it cost to measure the arm is no difference of the arm.
+  difference, and so is one measure on several aspects. What it cost to measure the arm is no difference of the arm.
   One fact per arm. A difference the document names only in ``omitted`` is a fact of its own at that entry, carrying the
-  reason written there: whether the reason holds for a clear difference is the editor's.
+  reason written there: whether the reason holds for so large a difference is the editor's.
 - ``aim_not_compared``: the runs recorded measures no arm is compared on (``ReportInput.caveats.not_compared``), and page
   one cites none of them by its key (``not_compared.<measure>``), the only way a document names one. The fact states what
   the campaign set out to learn, its question else its behaviour, and names them, with what page one's table does compare,
@@ -104,7 +104,7 @@ already hold:
 - ``untagged_difference``: the luck of what the prose says, wherever the prose does not print it. The one fact states
   every row page one compares, each with what its luck makes of it, which is what the headline is read against; then each
   field above the appendix whose keys read a comparison's figures (its change, an arm's value on a compared measure, a
-  cost's multiple), one that is not clear, and neither its luck nor its verdict, with that luck; then the fields that
+  cost's multiple), one that is not shown, and neither its luck nor its verdict, with that luck; then the fields that
   read no comparison at all. It reads keys alone, never words, so it holds in any language: whether a sentence claims
   more or less than its luck supports is the editor's. The conditions a caveat is open on claim nothing, and are not read.
 - ``high_over_open``: the confidence's form is ``high_if_immaterial``, so the page's confidence line reads "High",
@@ -137,7 +137,7 @@ from __future__ import annotations
 import re
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Literal
+from typing import Final, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -161,12 +161,13 @@ from threetears.evals.analysis.report.keys.resolve import cost_arms, format_figu
 from threetears.evals.analysis.report.keys.weakest import WEAKEST_PREFIX
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.doc_page.words import PASS_RATE_NAME
-from threetears.evals.analysis.report.luck_words import luck_band
+from threetears.evals.analysis.report.luck_words import could_be_chance
+from threetears.evals.analysis.report.number_forms.fixed import FixedForms
 from threetears.evals.analysis.report.parts.appendix_words import listed
 from threetears.evals.analysis.report.doc_page.caveats import reads_as_condition
 from threetears.evals.analysis.report.doc_page.compare import compared_with
 from threetears.evals.analysis.report.doc_page.words import STRIP_TITLES
-from threetears.evals.analysis.report.keys.luck import read_against, read_from
+from threetears.evals.analysis.report.keys.luck import contrast_luck, read_against, read_from
 from threetears.evals.analysis.report.call import (
     asked_standing,
     control_arm,
@@ -351,7 +352,7 @@ class _Warning:
     """One warning code raises on an arm, named by what it is about in the report input's ids.
 
     - ``floor_broken`` and ``floor_unclear``: ``aspect`` is the floor's aspect, ``name`` its ``floor`` key.
-    - ``behind_on``: ``aspect`` is where another arm is shown ahead, ``name`` that arm's id.
+    - ``behind_on``: ``aspect`` is where another arm is shown better, ``name`` that arm's id.
     - ``bar_missed``: ``aspect`` is the bar's aspect, ``name`` its measure key.
     """
 
@@ -385,10 +386,11 @@ def _names_warning(key: str, warning: _Warning, arm: str) -> bool:
 
 
 def _warning_said(report_input: ReportInput, warning: _Warning) -> list[_Part]:
-    """What a warning says, in a sentence's parts: its floor's key, the arm ahead or the bar's measure as written."""
+    """What a warning says, in a sentence's parts: its floor's key, the arm shown better or the bar's measure as written."""
     aspect = _aspect_name(report_input, warning.aspect)
     if warning.kind == "behind_on":
-        return [f"a pair reading on {aspect} shows ", _arm(warning.name), " ahead of it"]
+        # A pair names an arm ahead only where its luck shows it better, never where it is likely better and not shown.
+        return [_arm(warning.name), f" is shown better than it on {aspect}"]
     if warning.kind == "bar_missed":
         return [f"it misses the bar on {warning.name} on {aspect}"]
     return [f"floor {warning.name} on {aspect} reads {warning.kind.removeprefix('floor_')}"]
@@ -840,7 +842,7 @@ def _cost_apart(report_input: ReportInput, arm: str) -> bool:
     """Whether an arm's cost is apart from the control's by more than luck easily gives, on some aspect or on one where
     the input states no luck."""
     lucks = [c.luck for c in report_input.every_contrast if (c.arm, c.measure) == (arm, FLOOR_COST_MEASURE)]
-    return not lucks or any(luck is None or luck_band(luck) != "chance" for luck in lucks)
+    return not lucks or any(luck is None or not could_be_chance(luck) for luck in lucks)
 
 
 def _made_of(report_input: ReportInput, arm: str) -> list[_Part]:
@@ -960,10 +962,17 @@ def _set_rate_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
         yield _fact("cost_at_set_rate", "", [*parts, "."], report_input)
 
 
-# --- a clear difference the document says nothing of ---------------------------------------------------------------
+# --- a difference beyond luck the document says nothing of ----------------------------------------------------------
+
+#: The luck at or under which a gap on what decides nothing is worth telling the editor of: a lead counts every measure read,
+#: so at the 5% a gap is shown at some would come up on any campaign.
+_RARELY: Final = 0.01
+_RARELY_SAID: Final = FixedForms().share(_RARELY).text
 
 #: The most differences one fact names; the rest are counted.
 _UNSAID_NAMED = 3
+#: What such differences are where a campaign is decided on others: worth citing, by the number, and as leads.
+_LEADS_SAID = " Each is a lead: the campaign is not decided on it, and its luck is its own."
 
 
 def _queries(doc: ReportDoc) -> list[ChartQuery]:
@@ -1001,22 +1010,23 @@ def _left_out(doc: ReportDoc, report_input: ReportInput, contrast: Contrast) -> 
 def _unsaid(
     doc: ReportDoc, report_input: ReportInput, keys: Sequence[str], arm: str, base: str, asked: Collection[str]
 ) -> list[Contrast]:
-    """An arm's clear differences from ``base`` the document says nothing of, an asked aspect's first, then the least likely by luck.
+    """An arm's differences from ``base`` that luck would rarely give (:data:`_RARELY`) and the document says nothing of, an
+    asked aspect's first, then the least likely by luck.
     A difference said under one measure is said under every measure that moved exactly as it did."""
     decided = read_from(report_input, report_input.contrasts, base)
     leads = read_from(report_input, [*report_input.exploratory, *report_input.descriptive], base)
     held = [contrast for contrast in (*decided, *leads) if contrast.arm == arm]
     said = [contrast for contrast in held if _says(doc, report_input, keys, contrast)]
-    clear = [
+    rare = [
         contrast
         for contrast in leads
         if contrast.arm == arm
         and contrast.luck is not None
-        and luck_band(contrast.luck) == "clear"
+        and contrast.luck <= _RARELY
         and contrast.measure not in MEASURING_SPEND_MEASURES
         and not any(contrast is one or _same_move(contrast, one) for one in said)
     ]
-    return sorted(clear, key=lambda contrast: (contrast.aspect not in asked, contrast.luck))
+    return sorted(rare, key=lambda contrast: (contrast.aspect not in asked, contrast.luck))
 
 
 def _alike(contrasts: Sequence[Contrast]) -> list[list[Contrast]]:
@@ -1041,10 +1051,16 @@ def _alike(contrasts: Sequence[Contrast]) -> list[list[Contrast]]:
 
 def _same_move(one: Contrast, other: Contrast) -> bool:
     """Whether two measures show one difference: on one aspect, exactly as far either way and exactly as unlikely by
-    luck, as a check and its complement are."""
-    if one.aspect != other.aspect or one.luck != other.luck or one.delta is None or other.delta is None:
+    luck, as a check and its complement are. A lead's luck is its own and a decided row's covers every row decided with
+    it, so between those two it is the cases they were read on that match, and how closely the arms moved together."""
+    if one.aspect != other.aspect or one.delta is None or other.delta is None:
         return False
-    return abs(abs(one.delta) - abs(other.delta)) <= 1e-9
+    if one.lead == other.lead:
+        alike = one.luck == other.luck
+    else:
+        apart = [0.0 if held.pairing_r is None else held.pairing_r for held in (one, other)]
+        alike = one.n_cases == other.n_cases and abs(apart[0] - apart[1]) <= 1e-9
+    return alike and abs(abs(one.delta) - abs(other.delta)) <= 1e-9
 
 
 def _way(report_input: ReportInput, contrast: Contrast) -> str:
@@ -1058,7 +1074,7 @@ def _way(report_input: ReportInput, contrast: Contrast) -> str:
 
 
 def _unsaid_said(report_input: ReportInput, contrast: Contrast) -> list[_Part]:
-    """One clear difference, in a sentence: its measure and aspect, its change where the grammar can name it, which way
+    """One difference, in a sentence: its measure and aspect, its change where the grammar can name it, which way
     that is and its luck."""
     on = "" if contrast.aspect is None else f" on {_aspect_name(report_input, contrast.aspect)}"
     name = "pass rate" if contrast.kind == "trial" else _measure_said(report_input, contrast.measure)
@@ -1099,20 +1115,21 @@ def _unsaid_facts(doc: ReportDoc, report_input: ReportInput, keys: Sequence[str]
             at = _left_out(doc, report_input, contrast)
             (silent if at is None else left_out.setdefault(at, [])).append(contrast)
         if silent:
-            head = " on what the document does not mention: "
-            parts = [_arm(arm), " differs clearly from ", *against, head, *_named(silent, report_input), "."]
+            head = f", with luck of {_RARELY_SAID} or less, on what the document does not mention: "
+            named_as = _LEADS_SAID if any(one.lead for one in silent) else ""
+            parts = [_arm(arm), " differs from ", *against, head, *_named(silent, report_input), f".{named_as}"]
             yield _fact("clear_difference_unsaid", "", parts, report_input)
         for at, contrasts in sorted(left_out.items()):
-            head = " on what the document only lists as left out: "
+            head = f", with luck of {_RARELY_SAID} or less, on what the document only lists as left out: "
             # prose-canary: allow — takes the typed figure keys out of a quoted reason; it judges none of its words
             reason = _KEY.sub("{…}", doc.omitted[at].why)
             parts = [
                 _arm(arm),
-                " differs clearly from ",
+                " differs from ",
                 *against,
                 head,
                 *_named(contrasts, report_input),
-                f'. The reason given: "{reason}"',
+                f'.{_LEADS_SAID if any(one.lead for one in contrasts) else ""} The reason given: "{reason}"',
             ]
             yield _fact("clear_difference_unsaid", f"omitted[{at}]", parts, report_input)
 
@@ -1188,9 +1205,11 @@ def _luck_said(report_input: ReportInput, contrast: Contrast) -> list[_Part]:
     name = "pass rate" if contrast.kind == "trial" else _measure_said(report_input, contrast.measure)
     on = "" if contrast.aspect is None else f" on {_aspect_name(report_input, contrast.aspect)}"
     stem = contrast_key(report_input, contrast)
-    if not _resolves(f"{stem}.luck", report_input):
+    if contrast.luck is None:
         return [_arm(contrast.arm), f", {name}{on}: {_way(report_input, contrast)}, no luck figure held"]
-    return [_arm(contrast.arm), f", {name}{on}: ", _Key(f"{stem}.verdict"), ", luck ", _Key(f"{stem}.luck")]
+    said: list[_Part] = [_arm(contrast.arm), f", {name}{on}: ", _Key(f"{stem}.verdict")]
+    # A ceiling that rules nothing out is held and never printed.
+    return [*said, ", luck ", _Key(f"{stem}.luck")] if _resolves(f"{stem}.luck", report_input) else said
 
 
 def _joined(lines: Sequence[list[_Part]]) -> list[_Part]:
@@ -1220,12 +1239,13 @@ def _untagged_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
         if not read and not path.endswith((".caption", ".title")):
             silent.append(path)
         stems = {id(one): contrast_key(report_input, one) for one in read}
-        # A clear difference is stated flatly: untagged, it claims no more than its luck supports.
+        # One that is shown is stated flatly: untagged, it claims no more than its luck supports. A lead is called nothing,
+        # however small its luck, so a field says it with its luck or its verdict.
         bare = [
             one
             for one in read
             if not {f"{stems[id(one)]}.luck", f"{stems[id(one)]}.verdict"} & set(keys)
-            and (one.luck is None or luck_band(one.luck) != "clear")
+            and ((luck := contrast_luck(report_input, one)) is None or not luck.shown)
         ]
         if bare:
             more = len(bare) - _LUCKS_NAMED
@@ -1236,7 +1256,12 @@ def _untagged_facts(doc: ReportDoc, report_input: ReportInput) -> Iterator[Edito
         parts += ["What page one's rows come to, for the headline: "]
         parts += [*_joined([_luck_said(report_input, one) for one in rows]), ". "]
     if cited:
-        parts += ["Fields that cite a difference that is not clear, and not its luck: ", *_joined(cited), ". "]
+        named = (
+            "a difference that is not shown, or a lead"
+            if any(one.lead for one in held)
+            else "a difference that is not shown"
+        )
+        parts += [f"Fields that cite {named}, and not its luck: ", *_joined(cited), ". "]
     if silent and rows:
         parts += [
             f"Fields that cite no comparison, so the page shows no luck for what they say: {', '.join(silent)}",

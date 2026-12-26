@@ -22,8 +22,8 @@ arm's page of the same case, it shows. This pass asks that question
 - **Priced before it is paid for.** Every call, parse retries included, is admitted against the host's out-of-run cap
   under purpose ``judge`` before the first is sent; a pass the cap cannot cover is refused with nothing spent.
 - **The verdict.** Each case's candidate share (:func:`~threetears.evals.ops.report_writer.preference.case_preference`)
-  is read against the control's, one minus it, paired on the range 0 to 1, by the bounded test and interval every rate
-  contrast reads (:func:`~threetears.evals.analysis.stats.bounded_separation_p`,
+  is read against the control's, one minus it, paired on the range 0 to 1, by the bounded test and interval a score
+  with a declared range reads (:func:`~threetears.evals.analysis.stats.bounded_separation_p`,
   :func:`~threetears.evals.analysis.stats.bounded_difference_interval`). Its family is this one reading, so its
   adjusted p is its p. The same reading over the pairs whose two pages were both stored finished is reported beside
   it, since a draft's page carries its open editor findings and a judge may simply prefer the page without them.
@@ -956,8 +956,9 @@ async def _run(prepared: _Prepared, *, out_of_run_cap_usd: float | None) -> Writ
     """Ask the admitted pairs in both orders, case by case in the plan's order and up to the rule's stop, then read
     the shares; the report.
 
-    The stop reads the primary alone. Every arm has run every case launched before the pass starts, so the gated
-    readings and guardrails are read once, on every case launched, by the promotion read: one fixed-n read at the stop.
+    The stop reads the primary alone. Every arm has run every case launched before the pass starts, so the promotion
+    read finds the gated readings and guardrails on every case launched, at the share of the 5% the campaign's planned
+    looks leave that read.
     A pair an earlier pass answered keeps its answers and is not asked again.
     """
     collected = prepared.collected

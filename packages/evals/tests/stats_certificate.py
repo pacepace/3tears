@@ -1,22 +1,28 @@
-"""The statistics certification: every large error-rate claim the evals reading makes under the null, and the
-simulation that counts it.
+"""The statistics certification: what the pages and guides of ``3tears-evals`` promise a reader about error rates, each
+beside the sentence that promises it, and the simulation that counts it.
 
-A claim such as "a comparison continued to five reads separates at most α" needs tens of thousands of simulated
-newcomers to bound, some 25 minutes of the pool, so no build counts them. What every build runs instead is the fast
-guards (``test_stats_guards.py`` and those ``docs/testing.md`` names), which fail for a wrong formula in seconds. The
-simulations are run by choice, when a statistical method changes or a claim is added, by the certification command
+**A claim is here because a sentence is.** Each names the words it holds (:class:`Said`), in a guide or on a type a host
+reads, and ``test_stats_certificate.py`` fails when those words are no longer there. So a claim whose sentence goes is
+dropped, and a figure that moves takes its text along. Two kinds of sentence are held: a promise ("at most 1 campaign in
+20"), which the count must keep, and a figure the text states ("in 95% of campaigns"), which the count must agree with to
+the digits printed. The limits of the method are stated figures, not promises.
+
+A promise such as "read as often as you like" needs thousands of simulated comparisons to bound, minutes of the pool, so no
+build counts them. What every build runs instead is the fast guards (``test_stats_guards.py`` and those ``docs/testing.md``
+names), which fail for a wrong formula in seconds and pin the first draws of each count here. The simulations are run by
+choice, when a statistical method changes or a claim is added, by the certification command
 (``packages/evals/scripts/certify_stats.py``), which prints each claim, its count, its Clopper-Pearson 95% bounds and
 whether it holds, and exits 1 if one does not.
 
-- **Restated claims** count their newcomers on the reading restated over the bet alone (``null_newcomers.py``: the
-  package's own statistics functions over the same seeded answers, no ``Eval.run``), which reads tens of thousands of
-  them in a minute or two. The restatement is held to the product by the ``restated-as-product`` claims: a few hundred
-  of the same seeded newcomers run through ``Eval.run`` and every reading's p and decision must be the restatement's.
-- **Product claims** run through the product, because what they claim depends on time: which cells a stop finds in
-  flight, and so which a cut draws afresh. A drained stop draws nothing afresh, so its claims are exact rather than
+- **Restated claims** are counted on the package's own statistics functions over seeded values, with no run. Whether a gap
+  is shown, on a campaign or a quick comparison, is ``shown_nulls.py``; the advice is ``advice_nulls.py``, the luck beside a
+  lead ``luck_nulls.py``, and the on-ramp's comparison ``null_newcomers.py``, which the ``restated-as-product`` claims hold
+  to ``Eval.run`` read for read.
+- **Product claims** run through the product, because what they claim depends on time (which cells a stop finds in flight)
+  or on what the engine does with a whole campaign. A drained stop draws nothing afresh, so its claims are exact, not
   counted: every drained engine comparison reads as the uninterrupted one on its first draws
-  (``engine_take_up.drained_as_uninterrupted``), and every drained quick-path watcher separates only where the bet over
-  its whole committed path does (``null_newcomers.drained_held``), whose rate the ``horizon`` claims bound.
+  (``engine_take_up.drained_as_uninterrupted``), and every drained quick-path watcher separates only where the bet over its
+  whole committed path does (``null_newcomers.drained_held``), whose rate the ``quick.alike`` claims bound.
 
 Every shard, restated or through the product, runs on the testament pool as one request
 (``test_certified_simulations.py``, the ``simulation`` suite), each recording its counts as metrics named by the run's
@@ -28,10 +34,10 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, cast
+from typing import Any, Final, Literal, NamedTuple, cast
 
 from threetears.evals.analysis.stats import ADVICE_BARS, EVIDENCE_STEPS, SIGNIFICANCE_ALPHA, exact_rate_interval
 
@@ -41,23 +47,23 @@ from packages.evals.tests import claim_read_nulls as claim_read
 from packages.evals.tests import engine_take_up as engine
 from packages.evals.tests import luck_nulls as luck
 from packages.evals.tests import null_newcomers as quick
+from packages.evals.tests import shown_nulls as shown
 
 #: Where a certification run's key is written while it runs, so the pool's shards name their metrics by it.
 RUN_KEY = Path(__file__).resolve().parent / "fixtures" / "stats_certification_run.txt"
 
 # --- the shards ------------------------------------------------------------------------------------------------------
 
-#: How a shard counts: ``restated`` over the bet alone (:func:`run_restated`), or ``product`` through ``Eval.run`` or the
+#: How a shard counts: ``restated`` over seeded values (:func:`run_restated`), or ``product`` through ``Eval.run`` or the
 #: engine's operator path (:func:`run_product`). Both run on the pool.
 Through = Literal["restated", "product"]
 
-#: The counts a shard returns (an advice shard and a luck shard count fields of their own, ``advice_nulls.advised`` and
-#: ``luck_nulls``), of which it records
-#: as metrics those its claims read (:func:`recorded_fields`): ``n`` newcomers or comparisons read; ``hits`` the
-#: claim's event (separated, missed, crossed); ``better`` and ``worse`` the strong evidence each way; ``held`` how many
-#: held what an exact claim asserts of each; ``low`` and ``high`` the intervals whose lower end passed the true
-#: difference, and whose upper end fell short of it; ``arm_low`` and ``arm_high`` the same of one arm's figure.
-FIELDS = ("n", "hits", "better", "worse", "held", "low", "high", "arm_low", "arm_high")
+#: The counts a shard through the product returns, of which it records as metrics those its claims read
+#: (:func:`recorded_fields`): ``n`` newcomers or comparisons read; ``hits`` the claim's event (separated, missed);
+#: ``held`` how many held what an exact claim asserts of each; ``low`` and ``high`` the intervals whose lower end passed the
+#: truth, and whose upper end fell short of it; ``arm_low`` and ``arm_high`` the same of one arm's figure. A restated shard
+#: counts fields of its own (``shown_nulls``, ``advice_nulls``, ``luck_nulls``).
+FIELDS = ("n", "hits", "held", "low", "high", "arm_low", "arm_high")
 
 
 @dataclass(frozen=True)
@@ -72,448 +78,176 @@ class Shard:
     args: Mapping[str, Any] = field(default_factory=dict)
 
 
-def _blocks(total: int, size: int) -> list[range]:
-    return [range(start, min(total, start + size)) for start in range(0, total, size)]
+def _split(group: str, through: Through, job: str, draws: int, each: int, **args: Any) -> list[Shard]:
+    """``draws`` draws of one group, ``each`` to a shard."""
+    return [
+        Shard(f"{group}-{start}", group, through, job, {**args, "start": start, "count": min(each, draws - start)})
+        for start in range(0, draws, each)
+    ]
+
+
+class Counted(NamedTuple):
+    """One design of ``shown_nulls.py`` as the certification counts it.
+
+    :ivar job: The job its shards run: ``campaign``, ``quick-bet``, or ``limit`` for what the rule does not cover.
+    :ivar kind: How it is counted (``shown_nulls.COUNTS``).
+    :ivar name: The design.
+    :ivar draws: How many of its draws are counted.
+    :ivar each: How many a shard makes: a few minutes of them at most.
+    """
+
+    job: str
+    kind: str
+    name: str
+    draws: int
+    each: int
+
+    @property
+    def group(self) -> str:
+        return f"{self.kind}-{self.name}"
+
+
+#: Every design counted, each at the draws its claims need: enough that a promise's 95% upper bound clears its level at the
+#: rate the design runs at, and that a stated figure is placed to about its last digit.
+COUNTED: Final[tuple[Counted, ...]] = (
+    *(Counted("campaign", "campaign", f"alike.{size}", 20_000, 10_000) for size in ("10x1", "20x6", "40x3", "mixed")),
+    Counted("campaign", "campaign", "alike.100x10", 20_000, 5_000),
+    Counted("campaign", "campaign", "choice.20x6", 20_000, 10_000),
+    Counted("campaign", "campaign", "choice.7x1", 20_000, 20_000),
+    Counted("campaign", "campaign", "read.pass", 4_000, 2_000),
+    Counted("campaign", "campaign", "read.score", 10_000, 10_000),
+    Counted("campaign", "campaign", "read.cost", 20_000, 20_000),
+    *(Counted("campaign", "campaign", f"drop.{rows}", 20_000, 20_000) for rows in (1, 5, 9)),
+    Counted("campaign", "campaign", "added.20", 40_000, 10_000),
+    Counted("campaign", "campaign", "added.60", 40_000, 5_000),
+    Counted("campaign", "interval", "drop.5", 2_000, 2_000),
+    *(Counted("limit", "rare", name, 20_000, 20_000) for name in shown.RARE),
+    *(Counted("limit", "drift", name, 20_000, 20_000) for name in shown.DRIFTS),
+    Counted("limit", "picked", "picked", 40_000, 40_000),
+    Counted("limit", "foreseen", "foreseen", 40_000, 20_000),
+    *(Counted("limit", "lost", name, 10_000, 5_000) for name in shown.LOST),
+    Counted("limit", "margin", "margin", 20_000, 5_000),
+    Counted("quick-bet", "quick", "alike.once", 40_000, 10_000),
+    *(Counted("quick-bet", "quick", f"alike.{name}", 20_000, 20_000) for name in ("three", "six", "of-three")),
+    *(Counted("quick-bet", "quick", f"drop.{runs}", 40_000, 40_000) for runs in (6, 3, 1)),
+    *(Counted("quick-bet", "quick", f"small.{rate}", 20_000, 10_000) for rate in (90, 60)),
+    *(Counted("quick-bet", "quick-interval", f"interval.{name}", 4_000, 4_000) for name in (36, 85, 90)),
+    Counted("quick-bet", "quick-interval", "interval.of-three", 2_000, 1_000),
+    *(Counted("quick-bet", "gate", name, 100_000, 100_000) for name in shown.GATES),
+    Counted("quick-bet", "score-interval", "score-interval", 4_000, 2_000),
+)
+
+#: The luck a page prints beside a lead, counted at twelve cases, where every pattern is, and at forty for a cost, whose
+#: smaller differences the figure then reads as one normal sum; and the range beside it.
+LUCK_ROWS: Final[tuple[tuple[luck.Family, int], ...]] = (
+    ("passfail", 12),
+    ("shares", 12),
+    ("scores", 12),
+    ("costs", 12),
+    ("costs", 40),
+    ("shares-lost", 12),
+    ("costs-lost", 12),
+)
+LUCK_RANGES: Final[tuple[tuple[luck.Family, int], ...]] = (
+    ("passfail", 12),
+    ("shares", 12),
+    ("scores", 12),
+    ("costs", 40),
+)
+
+#: Which comparisons are read through ``Eval.run`` and restated, each with who they are, their null and how many: a drawn
+#: read of a question with a margin takes some five seconds.
+EQUIVALENT: Final[Mapping[str, tuple[str, quick.Null, int, int]]] = {
+    "small-continued": ("a question continued from eight cases to five reads", "binary", 60, 30),
+    "small-gate": ("a question with a margin, continued to five reads", "binary", 60, 15),
+    "small-late": ("a question set after each read, pointed at the leader", "binary", 60, 20),
+    "small-planned": ("the on-ramp's planned comparison, twenty-four apps then eight more", "onramp", 60, 30),
+}
+
+#: The quick path's watchers whose every stop drains: arms alike in speed but slow when wrong, stopped when one leads, and
+#: one arm twenty times slower when wrong, stopped blind; each with its tag, its stop, its trials a case, its runs and how
+#: many are watched.
+WATCHED: Final[Mapping[str, tuple[str, str, int, int, int]]] = {
+    "alike-slow-wrong": ("alike-alike-slow-wrong", "lead", 3, 5, 300),
+    "b-slower-20x": ("drained-b-slower-20x", "blind", 1, 2, 500),
+}
+
+#: How many comparisons of each drained engine simulation are held, and how many are counted of each cut one.
+DRAINED, CUT = 400, 1_500
 
 
 def _shards() -> list[Shard]:
-    shards: list[Shard] = []
-    nulls: tuple[quick.Null, ...] = ("binary", "onramp", "skewed")
-    for null in nulls:
-        # Single reads at twelve cases: 20 shards of 200 (tags once-<null>-<shard>-<index>).
-        for block in _blocks(20, 5):
-            shards.append(
-                Shard(
-                    f"small-once-{null}-{block.start}",
-                    f"small-once-{null}",
-                    "restated",
-                    "small-once",
-                    {"null": null, "shards": list(block), "per": 200},
-                )
-            )
-        # Continued to five reads: 40 shards of 150.
-        for block in _blocks(40, 5):
-            shards.append(
-                Shard(
-                    f"small-continued-{null}-{block.start}",
-                    f"small-continued-{null}",
-                    "restated",
-                    "small-continued",
-                    {"null": null, "shards": list(block), "per": 150},
-                )
-            )
-    # The on-ramp's held-out plans under its null: read at twenty-four cases, then continued once with eight more: 40
-    # shards of 150 (tags planned-onramp-<shard>-<index>).
-    for block in _blocks(40, 5):
-        shards.append(
-            Shard(
-                f"small-planned-onramp-{block.start}",
-                "small-planned-onramp",
-                "restated",
-                "small-planned",
-                {"null": "onramp", "shards": list(block), "per": 150},
-            )
-        )
-    for asks in ("gate", "late"):
-        # A gate, and a question pointed at the leader after the read: continued from eight cases to five reads (tags
-        # <asks>-<index>), and read once at sixteen cases (tags <asks>-once-<index>); 6,000 newcomers each.
-        for plan in ("", "-once"):
-            for block in _blocks(6000, 750):
-                shards.append(
-                    Shard(
-                        f"small-{asks}{plan}-{block.start}",
-                        f"small-{asks}{plan}",
-                        "restated",
-                        "small-asks",
-                        {"asks": asks, "plan": plan, "start": block.start, "count": len(block)},
-                    )
-                )
-    for block in _blocks(20, 5):
-        shards.append(
-            Shard(
-                f"small-cover-{block.start}",
-                "small-cover",
-                "restated",
-                "small-cover",
-                {"shards": list(block), "per": 200},
-            )
-        )
-    for block in _blocks(200, 10):
-        shards.append(
-            Shard(
-                f"rereadable-continued-{block.start}",
-                "rereadable-continued",
-                "restated",
-                "rereadable",
-                {"continued": True, "shards": list(block), "per": 50},
-            )
-        )
-    for block in _blocks(40, 5):
-        shards.append(
-            Shard(
-                f"rereadable-rerun-{block.start}",
-                "rereadable-rerun",
-                "restated",
-                "rereadable",
-                {"continued": False, "shards": list(block), "per": 50},
-            )
-        )
-    for k, launches in ((3, 5), (1, 2)):
-        horizon = quick.watched_horizon(launches)
-        for block in _blocks(10_000, 1000):
-            shards.append(
-                Shard(
-                    f"horizon-k{k}-n{horizon}-{block.start}",
-                    f"horizon-k{k}",
-                    "restated",
-                    "horizon",
-                    {"k": k, "horizon": horizon, "start": block.start, "count": len(block)},
-                )
-            )
-    # The engine's bounded test on pass/fail pairs under the null, at a fixed count and over three looks: 10,000 a cell.
-    for cases, plus, looks in engine.NULL_READS:
-        for block in _blocks(10_000, 2_500):
-            shards.append(
-                Shard(
-                    f"engine-null-{looks}-{cases}-{plus}-{block.start}",
-                    f"engine-null-{looks}-{cases}-{plus}",
-                    "restated",
-                    "engine-null",
-                    {"cases": cases, "plus": plus, "looks": looks, "start": block.start, "count": len(block)},
-                )
-            )
-    # The engine's unpaired bounded test on pass/fail arms under the null, at a fixed count and over three looks: 4,000 a
-    # cell.
-    for control, contrast, rate, looks in engine.NULL_UNPAIRED:
-        for block in _blocks(4_000, 1_000):
-            shards.append(
-                Shard(
-                    f"engine-unpaired-{looks}-{control}-{contrast}-{rate}-{block.start}",
-                    f"engine-unpaired-{looks}-{control}-{contrast}-{rate}",
-                    "restated",
-                    "engine-unpaired",
-                    {
-                        "cases": (control, contrast),
-                        "rate": rate,
-                        "looks": looks,
-                        "start": block.start,
-                        "count": len(block),
-                    },
-                )
-            )
-    # The advice on a candidate no better than the control, read after every case to a hundred: 4,000 a family, read
-    # here on the package's own advice_path. Its shards count fields of their own (advice_nulls.advised), which no pool
-    # shard records.
+    shards = [
+        shard
+        for one in COUNTED
+        for shard in _split(one.group, "restated", one.job, one.draws, one.each, kind=one.kind, name=one.name)
+    ]
+    # The on-ramp's held-out plans under its null, read at twenty-four apps and continued once with eight more.
+    shards += _split("small-planned-onramp", "restated", "small-planned", 6_000, 1_500)
     for family in advice.FAMILIES:
-        for block in _blocks(4_000, 500):
-            shards.append(
-                Shard(
-                    f"advice-{family}-{block.start}",
-                    f"advice-{family}",
-                    "restated",
-                    "advice",
-                    {"family": family, "start": block.start, "count": len(block)},
-                )
-            )
-    # A question with a margin on a candidate exactly the margin worse, and three arms none better: 4,000 a family.
-    for job, families in (("advice-margin", advice.MARGIN_FAMILIES), ("advice-arms", advice.ARMS_FAMILIES)):
-        for drawn_from in families:
-            for block in _blocks(4_000, 500):
-                shards.append(
-                    Shard(
-                        f"{job}-{drawn_from}-{block.start}",
-                        f"{job}-{drawn_from}",
-                        "restated",
-                        job,
-                        {"family": drawn_from, "start": block.start, "count": len(block)},
-                    )
-                )
-    # Several arms with a standing decision leading the advice, at three and five arms: 4,000 a family.
-    for arms in advice.DECIDED_ARMS:
-        for family in advice.ARMS_FAMILIES:
-            for block in _blocks(4_000, 500):
-                shards.append(
-                    Shard(
-                        f"advice-decided-{arms}-{family}-{block.start}",
-                        f"advice-decided-{arms}-{family}",
-                        "restated",
-                        "advice-decided",
-                        {"family": family, "arms": arms, "start": block.start, "count": len(block)},
-                    )
-                )
-    # Three arms, one truly better and the rest null, Holm stepping down past the better one: 4,000.
-    for block in _blocks(4_000, 500):
-        shards.append(
-            Shard(
-                f"advice-mixed-{block.start}",
-                "advice-mixed",
-                "restated",
-                "advice-mixed",
-                {"start": block.start, "count": len(block)},
-            )
+        shards += _split(f"advice-{family}", "restated", "advice", 4_000, 1_000, family=family)
+    for drawn in advice.MARGIN_FAMILIES:
+        shards += _split(f"advice-margin-{drawn}", "restated", "advice-margin", 4_000, 1_000, family=drawn)
+    for several in advice.ARMS_FAMILIES:
+        shards += _split(f"advice-arms-{several}", "restated", "advice-arms", 4_000, 1_000, family=several)
+    # Some comparisons that lost trials are withheld and not counted, so more are drawn. A cost over forty cases takes some
+    # 25 ms, the rest a tenth of that.
+    for row, cases in LUCK_ROWS:
+        total, each = 64_000 if row in luck.LOST else 40_000, 4_000 if cases > 12 else 32_000
+        shards += _split(f"luck-{row}-{cases}", "restated", "luck", total, each, family=row, cases=cases)
+    for row, cases in LUCK_RANGES:
+        each = 500 if cases > 12 else 2_000
+        shards += _split(f"luck-range-{row}-{cases}", "restated", "luck-range", 2_000, each, family=row, cases=cases)
+    for row in luck.SHIFTS:
+        shards += _split(f"luck-shift-{row}-12", "restated", "luck-shift", 40_000, 20_000, family=row, cases=12)
+    for cases, plus, looks in engine.NULL_READS:
+        group = f"engine-null-{looks}-{cases}-{plus}"
+        shards += _split(group, "restated", "engine-null", 10_000, 5_000, cases=cases, plus=plus, looks=looks)
+    for control, contrast, rate, looks in engine.NULL_UNPAIRED:
+        shards += _split(
+            f"engine-unpaired-{looks}-{control}-{contrast}-{rate}",
+            "restated",
+            "engine-unpaired",
+            4_000,
+            1_000,
+            cases=(control, contrast),
+            rate=rate,
+            looks=looks,
         )
-    # The luck figure on identical arms: 40,000 comparisons a row, 64,000 where trials are lost and some are withheld. Past
-    # sixteen cases a cost takes some 25 ms, so those rows are in smaller shards. Then the range beside it, 4,000 a row,
-    # and the range on arms a known shift apart, 40,000.
-    for luck_family in luck.FAMILIES:
-        for cases in luck.CASES:
-            slow = luck_family in luck.UNTIED and cases > 16
-            lost = luck_family in luck.LOST
-            total = 64_000 if lost else 40_000
-            for block in _blocks(total, (8_000 if lost else 4_000) if slow else total):
-                shards.append(
-                    Shard(
-                        f"luck-{luck_family}-{cases}-{block.start}",
-                        f"luck-{luck_family}-{cases}",
-                        "restated",
-                        "luck",
-                        {"family": luck_family, "cases": cases, "start": block.start, "count": len(block)},
-                    )
-                )
-    for luck_family in luck.RANGED:
-        for cases in luck.CASES:
-            slow = luck_family in luck.UNTIED and cases > 16
-            for block in _blocks(4_000, 1_000 if slow else 4_000):
-                shards.append(
-                    Shard(
-                        f"luck-range-{luck_family}-{cases}-{block.start}",
-                        f"luck-range-{luck_family}-{cases}",
-                        "restated",
-                        "luck-range",
-                        {"family": luck_family, "cases": cases, "start": block.start, "count": len(block)},
-                    )
-                )
-    for luck_family in luck.SHIFTS:
-        for block in _blocks(40_000, 20_000):
-            shards.append(
-                Shard(
-                    f"luck-shift-{luck_family}-{luck.CASES[0]}-{block.start}",
-                    f"luck-shift-{luck_family}-{luck.CASES[0]}",
-                    "restated",
-                    "luck-shift",
-                    {"family": luck_family, "cases": luck.CASES[0], "start": block.start, "count": len(block)},
-                )
-            )
-    # Through the product, on the pool: the restatement held to it, read for read, on the certified claims' own seeds.
-    for null in nulls:
-        shards.append(
-            Shard(
-                f"eq-small-once-{null}",
-                "eq-small-once",
-                "product",
-                "equivalence",
-                {"flow": "small-once", "null": null, "tags": [f"once-{null}-0-{i}" for i in range(40)]},
-            )
-        )
-        shards.append(
-            Shard(
-                f"eq-small-continued-{null}",
-                "eq-small-continued",
-                "product",
-                "equivalence",
-                {"flow": "small-continued", "null": null, "tags": [f"continued-{null}-0-{i}" for i in range(30)]},
-            )
-        )
-    shards.append(
-        Shard(
-            "eq-small-planned-onramp",
-            "eq-small-planned",
+    for flow, (_, null, total, each) in EQUIVALENT.items():
+        shards += _split(f"eq-{flow}", "product", "equivalence", total, each, flow=flow, null=null)
+    for latency, (tag, stop, k, launches, total) in WATCHED.items():
+        shards += _split(
+            f"quick-drained-{latency}",
             "product",
-            "equivalence",
-            {"flow": "small-planned", "null": "onramp", "tags": [f"planned-onramp-0-{i}" for i in range(30)]},
+            "quick-watched",
+            total,
+            25,
+            tag=tag,
+            latency=latency,
+            stop=stop,
+            k=k,
+            launches=launches,
         )
-    )
-    # A gate's page reads its margin on every read, about five seconds a continued newcomer: 15 to a shard.
-    for asks, plan, count, size in (
-        ("gate", "", 210, 15),
-        ("gate", "-once", 120, 40),
-        ("late", "", 120, 20),
-        ("late", "-once", 120, 40),
-    ):
-        for part, block in enumerate(_blocks(count, size)):
-            shards.append(
-                Shard(
-                    f"eq-small-{asks}{plan}-{part}",
-                    f"eq-small-{asks}{plan}",
-                    "product",
-                    "equivalence",
-                    {"flow": f"small-{asks}{plan}", "null": "binary", "tags": [f"{asks}{plan}-{i}" for i in block]},
-                )
-            )
-    shards.append(
-        Shard(
-            "eq-small-cover",
-            "eq-small-cover",
+    for reading, law, grader, stop in engine.SIMULATED:
+        drains = stop == "drain"
+        shards += _split(
+            f"engine-{stop}-{reading}-{law}-{grader}",
             "product",
-            "equivalence",
-            {"flow": "small-cover", "tags": [f"cover-0-{i}" for i in range(60)]},
+            "engine-drained" if drains else "engine-counted",
+            DRAINED if drains else CUT,
+            50,
+            reading=reading,
+            law=law,
+            grader=grader,
+            stop=stop,
         )
-    )
-    for part, block in enumerate(_blocks(60, 20)):
-        shards.append(
-            Shard(
-                f"eq-rereadable-continued-{part}",
-                "eq-rereadable-continued",
-                "product",
-                "equivalence",
-                {"flow": "rereadable-continued", "tags": [f"continued-{i // 50}-{i % 50}" for i in block]},
-            )
-        )
-    for part, block in enumerate(_blocks(30, 15)):
-        shards.append(
-            Shard(
-                f"eq-rereadable-rerun-{part}",
-                "eq-rereadable-rerun",
-                "product",
-                "equivalence",
-                {"flow": "rereadable-rerun", "tags": [f"rerun-0-{i}" for i in block]},
-            )
-        )
-    # Watchers who drain: each reading the bet over a prefix, no cell drawn twice, separated only where the path did.
-    for latency, k, launches, stop, count, size in (
-        ("alike-apart", 3, 5, "lead", 300, 25),
-        ("alike-slow-wrong", 3, 5, "lead", 300, 25),
-        ("b-slower-4x", 1, 2, "blind", 1000, 125),
-        ("b-slower-20x", 1, 2, "blind", 1000, 125),
-    ):
-        tag = f"alike-{latency}" if stop == "lead" else f"drained-{latency}"
-        for block in _blocks(count, size):
-            shards.append(
-                Shard(
-                    f"quick-drained-{latency}-{block.start}",
-                    f"quick-drained-{latency}",
-                    "product",
-                    "quick-watched",
-                    {
-                        "tag": tag,
-                        "latency": latency,
-                        "stop": stop,
-                        "k": k,
-                        "launches": launches,
-                        "cut_share": 0.0,
-                        "start": block.start,
-                        "count": len(block),
-                    },
-                )
-            )
-    # Watchers who cut a second time in three of ten stops: counted.
-    for latency in ("b-slower-4x", "b-slower-20x"):
-        for block in _blocks(1000, 125):
-            shards.append(
-                Shard(
-                    f"quick-cut-{latency}-{block.start}",
-                    f"quick-cut-{latency}",
-                    "product",
-                    "quick-watched",
-                    {
-                        "tag": f"cut-{latency}",
-                        "latency": latency,
-                        "stop": "blind",
-                        "k": 1,
-                        "launches": 2,
-                        "cut_share": 0.3,
-                        "start": block.start,
-                        "count": len(block),
-                    },
-                )
-            )
-    # The engine: drained comparisons held exactly; those whose interrupts cut, counted at the simulation's size.
-    for reading, law, grader, stop in sorted(engine.SHOWN):
-        if stop == "drain":
-            # Every comparison of the simulation's full size, each held exactly: 50 to a shard.
-            total = engine.FIXED_REPLICATES if reading == "fixed" else engine.LOOKS_REPLICATES
-            for block in _blocks(total, 50):
-                shards.append(
-                    Shard(
-                        f"engine-drain-{reading}-{law}-{grader}-{block.start}",
-                        f"engine-drain-{reading}-{law}-{grader}",
-                        "product",
-                        "engine-drained",
-                        {"reading": reading, "law": law, "grader": grader, "start": block.start, "count": len(block)},
-                    )
-                )
-            continue
-        total = engine.FIXED_REPLICATES if reading == "fixed" else engine.LOOKS_REPLICATES
-        size = 100 if reading == "fixed" else 50
-        for block in _blocks(total, size):
-            shards.append(
-                Shard(
-                    f"engine-{stop}-{reading}-{law}-{grader}-{block.start}",
-                    f"engine-{stop}-{reading}-{law}-{grader}",
-                    "product",
-                    "engine-counted",
-                    {
-                        "reading": reading,
-                        "law": law,
-                        "grader": grader,
-                        "stop": stop,
-                        "start": block.start,
-                        "count": len(block),
-                    },
-                )
-            )
-    # Identical arms under a declared pass of one check of two, read through the engine's bundle.
-    for block in _blocks(engine.PASS_REPLICATES, 200):
-        shards.append(
-            Shard(
-                f"engine-declared-pass-{block.start}",
-                "engine-declared-pass",
-                "product",
-                "engine-declared-pass",
-                {"start": block.start, "count": len(block)},
-            )
-        )
-    # The claim-loss test across arms, read through the bundle's judged measures: each row its draws, in shards of a
-    # hundred (draws claim-loss-<row>-<index>).
-    for row, held in claim_loss.ROWS.items():
-        for block in _blocks(held.draws, 100):
-            shards.append(
-                Shard(
-                    f"claim-loss-{row}-{block.start}",
-                    f"claim-loss-{row}",
-                    "product",
-                    "claim-loss",
-                    {"row": row, "start": block.start, "count": len(block)},
-                )
-            )
-    # A claim instrument's calibration read off a claim read under known truth: each row its draws, in shards of a
-    # hundred (draws claim-read-<row>-<index>).
-    for row, read in claim_read.ROWS.items():
-        for block in _blocks(read.draws, 100):
-            shards.append(
-                Shard(
-                    f"claim-read-{row}-{block.start}",
-                    f"claim-read-{row}",
-                    "product",
-                    "claim-read",
-                    {"row": row, "start": block.start, "count": len(block)},
-                )
-            )
+    shards += _split("engine-declared-pass", "product", "engine-declared-pass", engine.PASS_REPLICATES, 200)
+    for held in claim_loss.ROWS:
+        shards += _split(f"claim-loss-{held}", "product", "claim-loss", claim_loss.NULL_DRAWS, 200, row=held)
+    for read in claim_read.COUNTED:
+        shards += _split(f"claim-read-{read}", "product", "claim-read", claim_read.ROWS[read].draws, 100, row=read)
     return shards
-
-
-#: The power the lopsided claim-loss row floors: one arm losing nothing against one losing 30% of its cells, over
-#: twelve cases at two repeats, is withheld at least this often (about 80% at 200 draws; the claim reads the 95% lower
-#: bound over a thousand).
-CLAIM_LOSS_POWER_FLOOR = 0.75
-
-#: The power the lopsided claim-read row floors: an instrument catching 80% of one arm's false claims and 45% of the
-#: other's, read on 400 labels, is read as leaning at least this often (about 68% over a thousand draws).
-CLAIM_READ_POWER_FLOOR = 0.6
-
-#: How far above α a claim-loss null row's 95% upper bound may sit. The permutation test's size is α by construction,
-#: and where ties are few it reaches it, so no draw count could put the bound under α itself. A row instead certifies
-#: the implementation is not anti-conservative: at its draws (``claim_loss_nulls.NULL_DRAWS``) a true rate of 5% clears
-#: this margin and a true 7% does not.
-CLAIM_LOSS_TOLERANCE = 0.01
-
-#: How far above the level it states (10%, then 1%) the luck figure's 95% upper bound may sit where the values never tie,
-#: as :data:`CLAIM_LOSS_TOLERANCE` for the same reason: a sign-flip's size is its level by construction and is reached
-#: where nothing ties, so no draw count could put the bound under it. At 40,000 draws a true 10% clears 11% and a true 1%
-#: clears 1.5% almost surely; a true 12%, or 2%, almost never. Where the values tie (a share, a score) the rate falls
-#: short of the level, and is held to the level itself.
-LUCK_TOLERANCE = 0.01
-LUCK_CLEAR_TOLERANCE = 0.005
 
 
 #: Every shard of every claim group.
@@ -524,115 +258,50 @@ def _counts(n: int, hits: int = 0, **more: int) -> dict[str, int]:
     return {"n": n, "hits": hits, **more}
 
 
+def _planned(tag: str) -> list[quick.Read]:
+    """One on-ramp newcomer's planned comparison, restated."""
+    return quick.small_continued(
+        "onramp", tag, start=quick.PLANNED_START, reads=quick.PLANNED_READS, add=quick.PLANNED_ADD
+    )
+
+
+def _planned_tag(index: int) -> str:
+    """The on-ramp's newcomers are named by the blocks of 150 their claim was first counted in."""
+    return f"planned-onramp-{index // 150}-{index % 150}"
+
+
 def run_restated(shard: Shard) -> dict[str, int]:
-    """Run one restated shard: pure arithmetic over seeded answers, no ``Eval.run``."""
+    """Run one restated shard: pure arithmetic over seeded values, no ``Eval.run``."""
     args = shard.args
-    if shard.job == "small-once":
-        reads = [
-            quick.small_once(args["null"], f"once-{args['null']}-{s}-{i}")
-            for s in args["shards"]
-            for i in range(args["per"])
-        ]
-        return _counts(len(reads), sum(read[0].decided for read in reads))
-    if shard.job == "small-continued":
-        came = [
-            quick.came_to(quick.small_continued(args["null"], f"continued-{args['null']}-{s}-{i}"))
-            for s in args["shards"]
-            for i in range(args["per"])
-        ]
-        return _counts(
-            len(came),
-            sum(c.separated for c in came),
-            better=sum(c.strong_better for c in came),
-            worse=sum(c.strong_worse for c in came),
-        )
+    indices = range(args["start"], args["start"] + args["count"])
+    if shard.job in ("campaign", "limit", "quick-bet"):
+        return shown.count(args["kind"], args["name"], indices)
     if shard.job == "small-planned":
-        planned: dict[str, Any] = {"start": quick.PLANNED_START, "reads": quick.PLANNED_READS, "add": quick.PLANNED_ADD}
-        came = [
-            quick.came_to(quick.small_continued(args["null"], f"planned-{args['null']}-{s}-{i}", **planned))
-            for s in args["shards"]
-            for i in range(args["per"])
-        ]
-        return _counts(len(came), sum(c.separated for c in came))
-    if shard.job == "small-asks":
-        plan = {"start": 16, "reads": 1} if args["plan"] == "-once" else {}
-        reads = [
-            quick.small_continued("binary", f"{args['asks']}{args['plan']}-{i}", args["asks"], **plan)
-            for i in range(args["start"], args["start"] + args["count"])
-        ]
-        return _counts(len(reads), sum(read[-1].decided for read in reads))
+        return _counts(len(indices), sum(quick.came_to(_planned(_planned_tag(index))).separated for index in indices))
     if shard.job == "advice":
-        return advice.count(args["family"], range(args["start"], args["start"] + args["count"]))
-    if shard.job == "advice-decided":
-        arms = int(args["arms"])
-        return advice.count_of(
-            lambda family, index: advice.decided_arms_advised(family, index, arms),  # type: ignore[arg-type]
-            args["family"],
-            range(args["start"], args["start"] + args["count"]),
-        )
-    if shard.job == "advice-mixed":
-        return advice.count_of(
-            lambda _, index: advice.mixed_arms_advised(index),
-            "passfail",
-            range(args["start"], args["start"] + args["count"]),
-        )
-    if shard.job in ("advice-margin", "advice-arms"):
-        advised_of = advice.margin_advised if shard.job == "advice-margin" else advice.arms_advised
-        return advice.count_of(
-            cast("Callable[[str, int], dict[str, bool]]", advised_of),
-            args["family"],
-            range(args["start"], args["start"] + args["count"]),
-        )
+        return advice.count(args["family"], indices)
+    if shard.job == "advice-margin":
+        return advice.count_of(advice.margin_advised, args["family"], indices)
+    if shard.job == "advice-arms":
+        return advice.count_of(advice.arms_advised, args["family"], indices)
     if shard.job in ("luck", "luck-range", "luck-shift"):
         counted = {"luck": luck.count, "luck-range": luck.count_ranges, "luck-shift": luck.count_shifted}[shard.job]
-        return counted(args["family"], args["cases"], range(args["start"], args["start"] + args["count"]))
-    if shard.job == "small-cover":
-        sides = [
-            quick.missed_side(quick.small_covers(f"cover-{s}-{i}")) for s in args["shards"] for i in range(args["per"])
-        ]
-        return _counts(
-            len(sides),
-            sum(side is not None for side in sides),
-            low=sum(side == "low" for side in sides),
-            high=sum(side == "high" for side in sides),
-        )
-    if shard.job == "rereadable":
-        kind = "continued" if args["continued"] else "rerun"
-        reads = [
-            quick.rereadable(f"{kind}-{s}-{i}", continued=args["continued"])
-            for s in args["shards"]
-            for i in range(args["per"])
-        ]
-        return _counts(len(reads), sum(read[-1].decided for read in reads))
-    if shard.job == "horizon":
-        crossed = [
-            quick.horizon_crossed(f"horizon-k{args['k']}-{i}", args["k"], args["horizon"])
-            for i in range(args["start"], args["start"] + args["count"])
-        ]
-        return _counts(len(crossed), sum(crossed))
+        return counted(args["family"], args["cases"], indices)
     if shard.job == "engine-null":
-        separated = [
-            engine.null_reads_separate(
-                f"engine-null-{args['looks']}-{args['cases']}-{args['plus']}-{i}",
-                args["cases"],
-                args["plus"],
-                args["looks"],
-            )
-            for i in range(args["start"], args["start"] + args["count"])
-        ]
-        return _counts(len(separated), sum(separated))
+        cases, plus, looks = args["cases"], args["plus"], args["looks"]
+        tag = f"engine-null-{looks}-{cases}-{plus}"
+        return _counts(
+            len(indices), sum(engine.null_reads_separate(f"{tag}-{index}", cases, plus, looks) for index in indices)
+        )
     if shard.job == "engine-unpaired":
-        control, contrast = args["cases"]
-        separated = [
-            engine.unpaired_null_separates(
-                f"engine-unpaired-{args['looks']}-{control}-{contrast}-{args['rate']}-{i}",
-                (control, contrast),
-                args["rate"],
-                args["looks"],
-            )
-            for i in range(args["start"], args["start"] + args["count"])
-        ]
-        return _counts(len(separated), sum(separated))
+        (control, contrast), rate, looks = args["cases"], args["rate"], args["looks"]
+        tag = f"engine-unpaired-{looks}-{control}-{contrast}-{rate}"
+        return _counts(
+            len(indices),
+            sum(
+                engine.unpaired_null_separates(f"{tag}-{index}", (control, contrast), rate, looks) for index in indices
+            ),
+        )
     raise ValueError(f"shard {shard.id} runs through the product, not restated")
 
 
@@ -640,58 +309,44 @@ async def run_product(shard: Shard) -> dict[str, int]:
     """Run one product shard: through ``Eval.run`` or the engine's operator path. A shard holding an exact claim fails
     at the first newcomer or comparison that breaks it, saying where."""
     args = shard.args
+    indices = range(args["start"], args["start"] + args["count"])
     if shard.job == "equivalence":
-        return await _equivalence(args["flow"], args.get("null"), args["tags"])
+        return await _equivalence(args["flow"], args["null"], indices)
     if shard.job == "quick-watched":
-        tally = _counts(0, 0, held=0, crossed=0)
-        drained = args["cut_share"] == 0.0
-        for index in range(args["start"], args["start"] + args["count"]):
+        for index in indices:
             seen = await quick.watched(
                 f"{args['tag']}-{index}",
                 latency=args["latency"],
                 stop=args["stop"],
                 k=args["k"],
-                cut_share=args["cut_share"],
+                cut_share=0.0,
                 launches=args["launches"],
             )
-            broke = quick.drained_held(seen) if drained else None
+            broke = quick.drained_held(seen)
             assert broke is None, f"{shard.id} newcomer {index}: {broke}"
-            tally["n"] += 1
-            tally["hits"] += seen.product
-            tally["held"] += drained
-        return {key: value for key, value in tally.items() if key in FIELDS}
+        return _counts(len(indices), held=len(indices))
     if shard.job == "engine-drained":
-        tally = _counts(0, 0, held=0)
-        for index in range(args["start"], args["start"] + args["count"]):
+        for index in indices:
             tag = engine.comparison_tag("engine", args["reading"], args["law"], args["grader"], "drain", index)
             outcome = await engine.one_comparison(tag, args["reading"], args["law"], args["grader"], "drain")
             broke = engine.drained_as_uninterrupted(outcome)
             assert broke is None, f"{shard.id} comparison {index}: {broke}"
-            tally["n"] += 1
-            tally["hits"] += outcome.separated
-            tally["held"] += 1
-        return tally
+        return _counts(len(indices), held=len(indices))
+    if shard.job == "engine-counted":
+        separated, _ = await engine.simulate(
+            args["reading"], args["law"], args["grader"], args["stop"], len(indices), "engine", start=indices.start
+        )
+        return _counts(len(indices), separated)
     if shard.job == "engine-declared-pass":
-        separated_arms = await asyncio.to_thread(
-            lambda: [
-                engine.declared_pass_separates(f"engine-declared-pass-{index}")
-                for index in range(args["start"], args["start"] + args["count"])
-            ]
+        parted = await asyncio.to_thread(
+            lambda: [engine.declared_pass_separates(f"engine-declared-pass-{index}") for index in indices]
         )
-        return _counts(len(separated_arms), sum(separated_arms))
+        return _counts(len(indices), sum(parted))
     if shard.job == "claim-loss":
-        withheld = await asyncio.to_thread(
-            lambda: [
-                claim_loss.withheld(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
-            ]
-        )
-        return _counts(len(withheld), sum(withheld))
+        withheld = await asyncio.to_thread(lambda: [claim_loss.withheld(args["row"], index) for index in indices])
+        return _counts(len(indices), sum(withheld))
     if shard.job == "claim-read":
-        outcomes = await asyncio.to_thread(
-            lambda: [
-                claim_read.one(args["row"], index) for index in range(args["start"], args["start"] + args["count"])
-            ]
-        )
+        outcomes = await asyncio.to_thread(lambda: [claim_read.one(args["row"], index) for index in indices])
         return _counts(
             len(outcomes),
             sum(outcome.leaned for outcome in outcomes),
@@ -700,49 +355,26 @@ async def run_product(shard: Shard) -> dict[str, int]:
             arm_low=sum(outcome.arm_low_missed for outcome in outcomes),
             arm_high=sum(outcome.arm_high_missed for outcome in outcomes),
         )
-    if shard.job == "engine-counted":
-        separated, _ = await engine.simulate(
-            args["reading"], args["law"], args["grader"], args["stop"], args["count"], "engine", start=args["start"]
-        )
-        return _counts(args["count"], separated)
     raise ValueError(f"shard {shard.id} is restated, not run through the product")
 
 
-async def _equivalence(flow: str, null: quick.Null | None, tags: Sequence[str]) -> dict[str, int]:
-    """Run each tagged newcomer of ``flow`` through ``Eval.run`` and restated; fail at the first whose reads part."""
-    held = decided = 0
-    for tag in tags:
-        if flow == "small-once":
-            assert null is not None
-            product, restated = await quick.small_once_product(null, tag), quick.small_once(null, tag)
-        elif flow == "small-continued":
-            assert null is not None
-            product, restated = await quick.small_continued_product(null, tag), quick.small_continued(null, tag)
-        elif flow == "small-planned":
-            assert null is not None
-            planned: dict[str, Any] = {
-                "start": quick.PLANNED_START,
-                "reads": quick.PLANNED_READS,
-                "add": quick.PLANNED_ADD,
-            }
-            product = await quick.small_continued_product(null, tag, **planned)
-            restated = quick.small_continued(null, tag, **planned)
-        elif flow in ("small-gate", "small-late", "small-gate-once", "small-late-once"):
-            asks = cast("quick.Asks", flow.removeprefix("small-").removesuffix("-once"))
-            plan = {"start": 16, "reads": 1} if flow.endswith("-once") else {}
-            product = await quick.small_continued_product("binary", tag, asks, **plan)
-            restated = quick.small_continued("binary", tag, asks, **plan)
-        elif flow == "small-cover":
-            product, restated = await quick.small_covers_product(tag), quick.small_covers(tag)
+async def _equivalence(flow: str, null: quick.Null, indices: Sequence[int]) -> dict[str, int]:
+    """Read each newcomer of ``flow`` through ``Eval.run`` and restated; fail at the first whose reads part."""
+    asks = cast("quick.Asks", {"small-gate": "gate", "small-late": "late"}.get(flow, "question"))
+    for index in indices:
+        if flow == "small-planned":
+            tag = _planned_tag(index)
+            product = await quick.small_continued_product(
+                null, tag, start=quick.PLANNED_START, reads=quick.PLANNED_READS, add=quick.PLANNED_ADD
+            )
+            restated = _planned(tag)
         else:
-            continued = flow == "rereadable-continued"
-            product = await quick.rereadable_product(tag, continued=continued)
-            restated = quick.rereadable(tag, continued=continued)
+            tag = f"{asks}-{index}"
+            product = await quick.small_continued_product(null, tag, asks)
+            restated = quick.small_continued(null, tag, asks)
         parted = quick.same_reads(product, restated)
         assert parted is None, f"{flow} {tag}: {parted}"
-        held += 1
-        decided += product[-1].decided
-    return _counts(len(tags), decided, held=held)
+    return _counts(len(indices), held=len(indices))
 
 
 async def run(shard: Shard) -> dict[str, int]:
@@ -761,17 +393,29 @@ def run_shard(shard: Shard) -> dict[str, int]:
 
 #: How a claim's count is held to its target:
 #:
-#: - ``at_most``: the Clopper-Pearson 95% upper bound on the rate is at most the target;
-#: - ``above``: the 95% lower bound is above the target;
-#: - ``share_below``: the share itself is below the target (a rate reported, failing only far past it);
+#: - ``at_most``: a promise. The Clopper-Pearson 95% upper bound on the rate is at most the target;
+#: - ``states``: a figure the text gives. The 95% bounds reach a rate that prints as it does (:func:`printing_as`);
 #: - ``every``: every newcomer or comparison held the exact property (``held`` equals ``n``).
-Test = Literal["at_most", "above", "share_below", "every"]
+Test = Literal["at_most", "states", "every"]
+
+
+class Said(NamedTuple):
+    """The words of a sentence a claim holds.
+
+    :ivar where: The file they stand in, under ``packages/evals``.
+    :ivar words: Enough of the sentence to find it by, as the file prints it but for where its lines break, with the figure a
+        claim that ``states`` one holds.
+    """
+
+    where: str
+    words: str
 
 
 @dataclass(frozen=True)
 class Claim:
     """One certified claim: its id, what it says, the shard group that counts it and the field it counts, how the
-    count is held to the target, and its seeds."""
+    count is held to the target, its seeds, the sentences it is here for, and, where it ``states`` a figure, that figure as
+    they print it."""
 
     id: str
     says: str
@@ -780,51 +424,494 @@ class Claim:
     test: Test
     target: float
     seeds: str
+    said: tuple[Said, ...]
+    prints: str = ""
 
 
-def _claims() -> list[Claim]:
-    alpha, strong = SIGNIFICANCE_ALPHA, 1.0 / EVIDENCE_STEPS[1]
+def printing_as(figure: str) -> tuple[float, float]:
+    """The lowest and the highest rate a percentage as printed stands for: ``7.1%`` is 0.0705 to 0.0715."""
+    digits = figure.removesuffix("%")
+    half = 0.5 * 10.0 ** -len(digits.partition(".")[2])
+    return (float(digits) - half) / 100, (float(digits) + half) / 100
+
+
+_MEASURING = "docs/measuring-soundly.md"
+_READING = "docs/reading-reports.md"
+_PROBLEMS = "docs/open-problems.md"
+_SERVING = "docs/serving.md"
+_CONCEPTS = "docs/concepts.md"
+
+_PROMISE = Said(_MEASURING, "if the versions behave alike, at most 1 campaign in 20 shows any gap.")
+_EVER = Said(_READING, "Chance alone brings it to 10 at most one time in ten and to 20 at most one time in twenty")
+_GATE = Said(_SERVING, "On a pass or fail question, at most 2.5% of the time over all the candidates, however often")
+_ADVICE = Said(_CONCEPTS, "the advice says switch at most one time in three, or one time in ten for a switch declared")
+_FAIRLY = Said(_READING, "reads fairly at any size, a handful of cases included, and may be read after every case")
+
+_BY_GROUP: Final[Mapping[str, Counted]] = {one.group: one for one in COUNTED}
+
+
+def _of(one: Counted) -> str:
+    """Where a design's draws come from."""
+    return f"shown_nulls, {one.kind} {one.name}, draws 0-{one.draws - 1}"
+
+
+def _promised(name: str, says: str, group: str, field_name: str, most: float, *said: Said) -> Claim:
+    """A claim on a promise, counted on a design of ``shown_nulls.py``."""
+    return Claim(name, says, group, field_name, "at_most", most, _of(_BY_GROUP[group]), said)
+
+
+def _stated(name: str, says: str, group: str, field_name: str, prints: str, *said: Said) -> Claim:
+    """A claim on a figure the text states, counted on a design of ``shown_nulls.py``."""
+    target = float(prints.removesuffix("%")) / 100
+    return Claim(name, says, group, field_name, "states", target, _of(_BY_GROUP[group]), said, prints)
+
+
+def _campaign_claims() -> list[Claim]:
+    """Whether a gap is shown on a campaign."""
+    claims = [
+        _promised(
+            f"shown.alike.{size}",
+            f"Of campaigns whose versions behave alike ({shown.CAMPAIGNS[f'alike.{size}'].says}), read once under a plan of "
+            "one look, at most 5% call anything.",
+            f"campaign-alike.{size}",
+            "called",
+            SIGNIFICANCE_ALPHA,
+            _PROMISE,
+        )
+        for size in ("10x1", "20x6", "40x3", "100x10", "mixed")
+    ]
+    claims += [
+        _promised(
+            f"shown.choice.{size}",
+            "Of campaigns that name no control and whose three versions behave alike "
+            f"({shown.CAMPAIGNS[f'choice.{size}'].says}), read once under a plan of one look, at most 5% put any version "
+            "ahead.",
+            f"campaign-choice.{size}",
+            "called",
+            SIGNIFICANCE_ALPHA,
+            _PROMISE,
+        )
+        for size in ("20x6", "7x1")
+    ]
+    claims += [
+        _promised(
+            f"shown.no-plan.{value}",
+            f"Of campaigns whose versions behave alike, decided on {shown.CAMPAIGNS[f'read.{value}'].says}, with no plan and "
+            "read after every five cases to a hundred and twenty, at most 5% call anything at any of the 24 reads.",
+            f"campaign-read.{value}",
+            "called",
+            SIGNIFICANCE_ALPHA,
+            Said(_MEASURING, "With none declared, read as often as you like"),
+        )
+        for value in ("pass", "score", "cost")
+    ]
+    for rows, prints, words in (
+        (1, "95%", "in 95% of campaigns that decide on one comparison"),
+        (5, "80%", "80% on five"),
+        (9, "73%", "73% on nine"),
+    ):
+        claims.append(
+            _stated(
+                f"shown.finds.{rows}",
+                "Twenty cases run six times each find a fall from 60% to 36% this often in a campaign decided on "
+                f"{shown.CAMPAIGNS[f'drop.{rows}'].says}, where the rest behave alike and a case's own rate sits 15 points "
+                "either side of its version's.",
+                f"campaign-drop.{rows}",
+                "found",
+                prints,
+                Said(_MEASURING, words),
+                *([Said("docs/design.md", "from 95% to 80% at five comparisons")] if rows < 9 else []),
+            )
+        )
+    claims.append(
+        Claim(
+            "shown.interval",
+            "The interval beside a call leaves zero out exactly where the row is called, on every row of a campaign decided "
+            "on five comparisons, one of them a true fall.",
+            "interval-drop.5",
+            "held",
+            "every",
+            1.0,
+            _of(_BY_GROUP["interval-drop.5"]),
+            (Said(_MEASURING, "so it leaves out zero exactly where the row is called"),),
+        )
+    )
+    for size, prints, words in (
+        ("20", "4.3%", "in 4.3% of campaigns whose versions behave alike at twenty cases run six times"),
+        ("60", "5.5%", "in 5.5%"),
+    ):
+        claims.append(
+            _stated(
+                f"shown.added.{size}",
+                f"Nine aspects added one at a time with no plan, {shown.CAMPAIGNS[f'added.{size}'].says} on each and the "
+                "campaign read after each, call something this often where the versions behave alike.",
+                f"campaign-added.{size}",
+                "called",
+                prints,
+                Said(_PROBLEMS, words),
+            )
+        )
+    claims.append(
+        _promised(
+            "shown.added.at-most",
+            "Those campaigns call something no more often than the page says they may.",
+            "campaign-added.60",
+            "called",
+            shown.NINE_ADDED_AT_MOST,
+            Said(_PROBLEMS, "7.1% after nine added one at a time and read once each"),
+        )
+    )
+    for brought in shown.BROUGHT:
+        claims.append(
+            _promised(
+                f"shown.later-aspect.{brought}",
+                "A campaign of two aspects whose versions behave alike, two deciding readings counted on each until the second "
+                f"brings {brought}, calls something no more often than its page says it may.",
+                "foreseen-foreseen",
+                f"brought{brought}",
+                shown.foreseen_at_most(brought),
+                Said(_PROBLEMS, "The page states the most it can be: 6% where two were counted on each of two aspects"),
+            )
+        )
+    return claims
+
+
+def _limit_claims() -> list[Claim]:
+    """What the rule does not cover, as the text states it: figures, never promises."""
     claims: list[Claim] = []
-    for null in ("binary", "onramp", "skewed"):
-        claims.append(
-            Claim(
-                f"small-n.once.{null}",
-                f"Under the {null} null a question's primary read once at twelve cases separates at most α.",
-                f"small-once-{null}",
-                "hits",
-                "at_most",
-                alpha,
-                f"once-{null}-<shard>-<index>, shards 0-19 of 200, restated",
-            )
-        )
-        group = f"small-continued-{null}"
-        seeds = f"continued-{null}-<shard>-<index>, shards 0-39 of 150, restated"
-        claims.append(
-            Claim(
-                f"small-n.continued.{null}.separates",
-                f"Under the {null} null a question's primary continued from eight cases to five reads, each add sized "
-                "from the reading, separates at most α.",
-                group,
-                "hits",
-                "at_most",
-                alpha,
-                seeds,
-            )
-        )
-        for side, said in (("better", "for v2"), ("worse", "against v2")):
+    for name, alone, among in (("rare.six", "16%", "2%"), ("rare.ten", "31%", "15%")):
+        design = shown.RARE[name]
+        for field_name, prints, how in (
+            ("alone", alone, "read alone"),
+            ("among", among, f"in a campaign decided on it and {design.others} others that behave alike"),
+        ):
             claims.append(
-                Claim(
-                    f"small-n.continued.{null}.strong-{side}",
-                    f"Under the {null} null, over those reads, the evidence {said} ever reaches 10 at most one time in "
-                    "ten (Ville).",
-                    group,
-                    side,
-                    "at_most",
-                    strong,
-                    seeds,
+                _stated(
+                    f"limit.{name}.{field_name}",
+                    f"A version that passes as often as the control ({design.rate:.0%}) but fails one kind of case, 1 in 20 "
+                    f"of them, outright is shown better this often on {design.cases} cases run {design.repeats} times, "
+                    f"{how}.",
+                    f"rare-{name}",
+                    field_name,
+                    prints,
+                    Said(_PROBLEMS, f"in {alone} of comparisons read alone and {among} in a campaign decided on nine"),
+                )
+            )
+    for cases, low, high in ((20, "8%", "13%"), (100, "26%", "44%")):
+        for end, prints in (("low", low), ("high", high)):
+            design_name = f"drift.{cases}.{end}"
+            claims.append(
+                _stated(
+                    f"limit.{design_name}",
+                    f"Two copies of a version that scores 3 points apart from one run to the next, passing "
+                    f"{shown.DRIFTS[design_name].rate:.0%}, are called apart this often on {cases} cases run six times.",
+                    f"drift-{design_name}",
+                    "called",
+                    prints,
+                    Said(
+                        _PROBLEMS,
+                        f"in {low} to {high} of comparisons at 20 cases" if cases == 20 else f"{low} to {high} at 100",
+                    ),
                 )
             )
     claims.append(
+        _stated(
+            "limit.size-from-control",
+            "Two versions that behave alike, each case run once, are called apart this often where the candidate runs the "
+            "number of cases, from ten to a hundred by tens, at which the control stood furthest from its usual rate.",
+            "picked-picked",
+            "called",
+            "7.7%",
+            Said(_PROBLEMS, "In simulation that called two identical versions apart 7.7% of the time"),
+        )
+    )
+    first = "in up to 43% of quick comparisons, where the page promises 5%"
+    nineties = "| 90% | all | 12% to 43% | 0% to 5% | 0% to 6% |"
+    high_nineties = "| 95% | all | 8% to 27% | 0% to 22% | 0% to 23% |"
+    for name, field_name, prints, words in (
+        ("lost.90.100x1", "any", "43%", (first, nineties)),
+        ("lost.90.100x1", "last", "5%", (nineties,)),
+        ("lost.90.100x1", "campaign", "6%", (nineties,)),
+        ("lost.95.100x1", "any", "27%", (high_nineties,)),
+        ("lost.95.100x1", "last", "22%", (high_nineties,)),
+        ("lost.95.40x3", "campaign", "23%", (high_nineties,)),
+        ("lost.80.30x1", "campaign", "19%", ("in 19% at 30 cases where both pass 80%",)),
+        ("lost.90.60x1", "campaign", "22%", ("in 22% at 60 cases where both pass 90%",)),
+    ):
+        lost = shown.LOST[name]
+        how = {
+            "any": "a quick comparison read after every case, at some read",
+            "last": "a quick comparison, at its last read",
+            "campaign": "a campaign of that one comparison, read once",
+        }[field_name]
+        claims.append(
+            _stated(
+                f"limit.{name}.{field_name}",
+                f"Two versions that both pass {lost.rate:.0%}, one losing every trial it fails, are called apart this often on "
+                f"{lost.cases} cases of {lost.repeats} by {how}.",
+                f"lost-{name}",
+                field_name,
+                prints,
+                *(Said(_PROBLEMS, each) for each in words),
+            )
+        )
+    for reads, prints, often in zip(
+        shown.FLOOR_READS, ("1.5%", "7.3%", "10.5%"), ("once", "five times", "eight times"), strict=True
+    ):
+        claims.append(
+            _stated(
+                f"limit.floor.{reads}",
+                f"A version that truly loses exactly a floor's {shown.MARGIN_POINTS:g} points is held by it at some look this "
+                f"often, read {often} with no plan, {shown.MARGIN_CASES} cases a look.",
+                "margin-margin",
+                f"floor{reads}",
+                prints,
+                Said(_PROBLEMS, f"{prints} of campaigns read {often}"),
+                *([Said(_MEASURING, "in 10.5% of simulated campaigns after eight reads")] if reads == 8 else []),
+            )
+        )
+    claims.append(
+        _promised(
+            "shown.margin.pays-for-its-looks",
+            f"A version that truly loses exactly its margin of {shown.MARGIN_POINTS:g} points is shown no worse than it at "
+            f"some look in at most 2.5% of campaigns read {shown.MARGIN_LOOKS} times with no plan.",
+            "margin-margin",
+            "inside",
+            SIGNIFICANCE_ALPHA / 2,
+            Said(_MEASURING, "It does pay for its reads"),
+        )
+    )
+    return claims
+
+
+def _quick_claims() -> list[Claim]:
+    """Whether a gap is shown on a quick comparison, and how often its gate fails a build."""
+    claims: list[Claim] = []
+    for name in ("once", "three", "six", "of-three"):
+        group, who = f"quick-alike.{name}", shown.QUICK[f"alike.{name}"].says
+        for field_name, what, most, said in (
+            ("called", "shown apart from the control after some case", SIGNIFICANCE_ALPHA, _EVER),
+            ("strong", "ever given strong evidence either way", 1.0 / EVIDENCE_STEPS[1], _EVER),
+            ("worse", "shown worse, which fails a build, after some case", SIGNIFICANCE_ALPHA / 2, _GATE),
+        ):
+            claims.append(
+                _promised(
+                    f"quick.alike.{name}.{field_name}",
+                    f"On a pass or fail question whose versions behave alike ({who}), any version is {what} at most "
+                    f"{100 * most:g}% of the time.",
+                    group,
+                    field_name,
+                    most,
+                    said,
+                )
+            )
+    for runs, prints, words in (
+        (6, "73%", "73% of the time when each ran six times"),
+        (3, "38%", "38% at three"),
+        (1, "18%", "18% at one"),
+    ):
+        claims.append(
+            _stated(
+                f"quick.finds.{runs}",
+                f"A fall from 60% to 36% is shown this often by twenty cases, {shown.QUICK[f'drop.{runs}'].says}, where a "
+                "case's own rate sits 15 points either side of its version's.",
+                f"quick-drop.{runs}",
+                "found",
+                prints,
+                Said(_READING, words),
+            )
+        )
+    for rate, prints, words in (
+        (90, "64%", "in 64% of comparisons where v1 passes 90%"),
+        (60, "20%", "in 20% where it passes 60%"),
+    ):
+        claims.append(
+            _stated(
+                f"quick.small.{rate}",
+                f"On cases run once, {shown.QUICK[f'small.{rate}'].says} is shown this often by 1,000 cases.",
+                f"quick-small.{rate}",
+                "found",
+                prints,
+                Said(_READING, words),
+            )
+        )
+    for name in ("36", "85", "90", "of-three"):
+        claims.append(
+            _promised(
+                f"quick.interval.{name}",
+                f"Read after every case to a hundred ({shown.QUICK[f'interval.{name}'].says}), the interval leaves some true "
+                "gap out at any read at most 5% of the time.",
+                f"quick-interval-interval.{name}",
+                "missed",
+                SIGNIFICANCE_ALPHA,
+                Said(_READING, "The interval holds every gap no read so far has ruled out"),
+            )
+        )
+    low, high = shown.GATE_CASES
+    table = (
+        "| once | up to 1.3% | up to 1.2% | up to 1.0% |",
+        "| again after every 4 cases | up to 5.5% | up to 5.1% | up to 4.4% |",
+        "| again after every case | up to 6.7% | up to 6.5% | up to 5.6% |",
+    )
+    for name, cells in (("gate.2", ("1.2%", "5.1%", "6.5%")), ("gate.3", ("1.0%", "4.4%", "5.6%"))):
+        rows = (("once", "once"), ("every4", "again after every 4 cases"), ("every1", "again after every case"))
+        for (field_name, often), row, prints in zip(rows, table, cells, strict=True):
+            claims.append(
+                _stated(
+                    f"quick.{name}.{field_name}",
+                    f"A build of {shown.GATES[name].candidates} candidates no different from the control, on a score at one end "
+                    f"of its range or the other over {low} to {high} cases run once, fails on strong evidence that one is "
+                    f"worse this often, read {often}"
+                    + (
+                        f" (at {shown.GATES[name].once} cases, where it fails most often)."
+                        if field_name == "once"
+                        else "."
+                    ),
+                    f"gate-{name}",
+                    field_name,
+                    prints,
+                    Said(_SERVING, row),
+                )
+            )
+    for side, end in (("low", "its lower end above the true gap"), ("high", "its upper end below it")):
+        claims.append(
+            _promised(
+                f"quick.score-interval.{side}",
+                f"A score's interval, read at {', '.join(map(str, shown.SCORE_READS))} cases of skewed changes, misses with "
+                f"{end} at some read at most 5% of the time.",
+                "score-interval-score-interval",
+                side,
+                SIGNIFICANCE_ALPHA,
+                Said(_READING, "is read at 90%, each end a 95% bound on its own side"),
+            )
+        )
+    return claims
+
+
+def _advice_claims() -> list[Claim]:
+    """How often the advice says switch to a candidate that is not better."""
+    claims: list[Claim] = []
+    counted = [
+        *(
+            (f"advice.no-better.{family}", f"advice-{family}", f"no better than the control ({family})", ())
+            for family in advice.FAMILIES
+        ),
+        *(
+            (
+                f"advice.margin.{drawn}",
+                f"advice-margin-{drawn}",
+                f"worse by exactly the question's margin, {advice.MARGIN:g} of the reading's range ({drawn})",
+                (),
+            )
+            for drawn in advice.MARGIN_FAMILIES
+        ),
+        *(
+            (
+                f"advice.arms.{several}",
+                f"advice-arms-{several}",
+                f"one of {advice.ARMS} no better than the control ({several}), each bar times the candidates",
+                (Said(_CONCEPTS, "With several candidates every bar is multiplied by their number"),),
+            )
+            for several in advice.ARMS_FAMILIES
+        ),
+    ]
+    for name, group, who, more in counted:
+        for undo, bar in ADVICE_BARS.items():
+            claims.append(
+                Claim(
+                    f"{name}.{undo}.every-look",
+                    f"Where the candidate is {who} and the switch {undo} to undo, the advice, read after every case from the "
+                    f"second to {advice.HORIZON}, ever says switch at most one time in {bar:g}.",
+                    group,
+                    f"ever{bar:g}",
+                    "at_most",
+                    1.0 / bar,
+                    f"{group}-<index>, 0-3999",
+                    (_ADVICE, *more),
+                )
+            )
+    return claims
+
+
+#: How far above the level it states (10%, then 5%) the luck figure's 95% upper bound may sit where the values never tie:
+#: a sign-flip's size is its level by construction and is reached where nothing ties, so no draw count could put the bound
+#: under it. At 40,000 draws a true 10% clears 11% and a true 5% clears 5.5% almost surely; a true 12%, or 6%, almost never.
+#: Where the values tie (a share, a score) the rate falls short of the level, and is held to the level itself.
+LUCK_TOLERANCE = 0.01
+LUCK_SHOWN_TOLERANCE = 0.005
+
+
+def _luck_claims() -> list[Claim]:
+    """The luck beside a lead: its rate at each edge a page's word turns on, and the range beside it."""
+    claims: list[Claim] = []
+    for row, cases in LUCK_ROWS:
+        untied, lost = row in luck.UNTIED, row in luck.LOST
+        shown_at = "A pass/fail gap is shown better or worse at 5% or less."
+        likely_at = "From 5 to 10% it is `likely better, not shown`, over 10% it could be chance."
+        for field_name, edge, tolerance, told, words in (
+            ("shown", luck.SHOWN_EDGE, LUCK_SHOWN_TOLERANCE, "half a point", shown_at),
+            ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point", likely_at),
+        ):
+            claims.append(
+                Claim(
+                    f"luck.{row}.{cases}.{field_name}",
+                    f"Between two identical arms paired over {cases} cases ({luck.FAMILIES[row]})"
+                    + (", counted only where the figure is shown" if lost else "")
+                    + f", the luck figure reads {edge:.0%} or less at most {edge:.0%} of the time"
+                    + (f", within a tolerance of {told}." if untied else "."),
+                    f"luck-{row}-{cases}",
+                    field_name,
+                    "at_most",
+                    edge + tolerance if untied else edge,
+                    f"luck-{row}-{cases}-<index>, 0-{63_999 if lost else 39_999}, on luck.luck_p"
+                    + (", those luck.luck_misled withholds left out" if lost else ""),
+                    (
+                        Said(_READING, "Two identical versions would differ this much 2% of the time."),
+                        Said(_READING, words),
+                    ),
+                )
+            )
+    size = Said(
+        _READING, "beside it is how big the change could be, and leaves out zero exactly where the change is shown"
+    )
+    for row, cases in LUCK_RANGES:
+        claims.append(
+            Claim(
+                f"luck.range.{row}.{cases}.agrees",
+                f"Between two identical arms paired over {cases} cases ({luck.FAMILIES[row]}), the likely range at 95% and "
+                "at 90% leaves zero out exactly where the luck beside it is 5% or less, and 10% or less.",
+                f"luck-range-{row}-{cases}",
+                "held",
+                "every",
+                1.0,
+                f"luck-{row}-{cases}-<index>, 0-1999, on luck.luck_p and luck.luck_range",
+                (size,),
+            )
+        )
+    for row, shift in luck.SHIFTS.items():
+        untied = row in luck.UNTIED
+        claims.append(
+            Claim(
+                f"luck.range.{row}.12.misses-a-shift",
+                f"Where two arms paired over 12 cases ({luck.FAMILIES[row]}) are identical but for one amount added to every "
+                f"case's value ({shift:.3g}), the likely range at 90% leaves that amount out at most "
+                f"{luck.LIKELY_EDGE:.0%} of the time"
+                + (", within a tolerance of one point." if untied else ".")
+                + " A change that differs by case is not claimed.",
+                f"luck-shift-{row}-12",
+                "missed",
+                "at_most",
+                luck.LIKELY_EDGE + LUCK_TOLERANCE if untied else luck.LIKELY_EDGE,
+                f"luck-{row}-12-<index>, 0-39999, on luck.luck_range",
+                (size,),
+            )
+        )
+    return claims
+
+
+def _eval_claims() -> list[Claim]:
+    """What holds the quick path itself to the counts above."""
+    claims = [
         Claim(
             "small-n.planned.onramp.separates",
             "Under the onramp null a question's primary read at twenty-four cases and, where it does not separate, "
@@ -833,535 +920,208 @@ def _claims() -> list[Claim]:
             "small-planned-onramp",
             "hits",
             "at_most",
-            alpha,
-            "planned-onramp-<shard>-<index>, shards 0-39 of 150, restated",
+            SIGNIFICANCE_ALPHA,
+            "planned-onramp-<block>-<index>, blocks 0-39 of 150, restated",
+            (
+                Said(
+                    "onramp/README.md",
+                    "Its error rate for the held-out plans' shape (24 apps, then 8) is the certified claim",
+                ),
+            ),
         )
-    )
-    for asks, said in (
-        (
-            "gate",
-            "a gate (is v2 no worse within five points?), its bet leaning toward worse beside its equivalence test,",
-        ),
-        ("late", "a question set after the results and pointed at whichever arm leads, which leans no way,"),
-    ):
-        claims.append(
-            Claim(
-                f"small-n.{asks}.once",
-                f"Under the binary null {said} read once at sixteen cases, separates at most α.",
-                f"small-{asks}-once",
-                "hits",
-                "at_most",
-                alpha,
-                f"{asks}-once-<index>, 0-5999, restated",
-            )
-        )
-        claims.append(
-            Claim(
-                f"small-n.{asks}.separates",
-                f"Under the binary null {said} continued from eight cases to five reads, each add sized from the "
-                "reading, separates at most α.",
-                f"small-{asks}",
-                "hits",
-                "at_most",
-                alpha,
-                f"{asks}-<index>, 0-5999, restated",
-            )
-        )
-    claims.append(
+    ]
+    claims += [
         Claim(
-            "small-n.interval.misses",
-            "The primary's interval (the even hedge's confidence sequence at 90%, read on the capital now), read once "
-            "at sixteen cases at a true difference of 0.3, misses it at most the 10% its 90% states.",
-            "small-cover",
-            "hits",
-            "at_most",
-            1.0 - 0.90,
-            "cover-<shard>-<index>, shards 0-19 of 200, restated",
+            f"restated-as-product.{flow}",
+            f"Through Eval.run, {said} reads exactly as the bet alone reads the same seeded answers: every reading's luck "
+            "and evidence to float rounding, its decision and its interval.",
+            f"eq-{flow}",
+            "held",
+            "every",
+            1.0,
+            f"the first {total} of its newcomers",
+            (_FAIRLY,),
         )
-    )
-    for side, said in (("low", "its lower end above the true difference"), ("high", "its upper end below it")):
-        claims.append(
-            Claim(
-                f"small-n.interval.misses-{side}",
-                f"Each end of that interval is a 95% one-sided bound: it misses with {said} at most α.",
-                "small-cover",
-                side,
-                "at_most",
-                alpha,
-                "cover-<shard>-<index>, shards 0-19 of 200, restated",
-            )
-        )
-    claims.append(
+        for flow, (said, _, total, _) in EQUIVALENT.items()
+    ]
+    claims += [
         Claim(
-            "rereadable.continued",
-            "With no question, a comparison of arms passing half the time continued from 20 cases to five runs, each add "
-            "sized from the reading, separates at most α.",
-            "rereadable-continued",
-            "hits",
-            "at_most",
-            alpha,
-            "continued-<shard>-<index>, shards 0-199 of 50, restated",
+            f"watched.drained.{latency}",
+            f"Watchers whose arms are {latency}, every stop drained, through Eval.run: every reading is the bet over the "
+            "longest complete prefix of the committed order, no cell draws twice, and a gap is shown only where the bet over "
+            "the whole committed path shows it.",
+            f"quick-drained-{latency}",
+            "held",
+            "every",
+            1.0,
+            f"{tag}-<index>, 0-{total - 1}, through the product",
+            (Said(_SERVING, "The first Ctrl+C lets the cases in flight finish"),),
         )
+        for latency, (tag, _, _, _, total) in WATCHED.items()
+    ]
+    return claims
+
+
+def _engine_claims() -> list[Claim]:
+    """The engine's own readings: the bounded test at a size no table enumerates, and a campaign that was interrupted."""
+    claims: list[Claim] = []
+    by_simulation = Said(
+        _READING, "from 10 to 100 pairs (6 to 96 a side unpaired) the rate is certified by seeded simulation"
     )
-    claims.append(
-        Claim(
-            "rereadable.rerun",
-            "Re-running every case on each run instead, read by the same bet, separates more often than α: it is not one "
-            "bet and loses the bound.",
-            "rereadable-rerun",
-            "hits",
-            "above",
-            alpha,
-            "rerun-<shard>-<index>, shards 0-39 of 50, restated",
-        )
-    )
-    for family in advice.FAMILIES:
-        for undo, bar in ADVICE_BARS.items():
-            tag = f"{bar:g}"
-            group, seeds = f"advice-{family}", f"advice-{family}-<index>, 0-3999, on stats.advice_path"
-            said = f"a candidate no better than the control ({family}), the switch {undo} to undo"
-            claims.append(
-                Claim(
-                    f"advice.no-better.{family}.{undo}.every-look",
-                    f"For {said}, read after every case from the second to {advice.HORIZON}, the advice ever says "
-                    f"switch at most one time in {tag} (Ville, on the running maximum of its evidence).",
-                    group,
-                    f"ever{tag}",
-                    "at_most",
-                    1.0 / bar,
-                    seeds,
-                )
-            )
-            for n in advice.ONCE_AT:
-                claims.append(
-                    Claim(
-                        f"advice.no-better.{family}.{undo}.once-{n}",
-                        f"For {said}, read once at {n} cases, the advice says switch at most one time in {tag}.",
-                        group,
-                        f"once{n}_{tag}",
-                        "at_most",
-                        1.0 / bar,
-                        seeds,
-                    )
-                )
-    for undo, bar in ADVICE_BARS.items():
-        tag = f"{bar:g}"
-        for drawn_from in advice.MARGIN_FAMILIES:
-            claims.append(
-                Claim(
-                    f"advice.margin.{drawn_from}.{undo}.every-look",
-                    f"On a question with a margin of {advice.MARGIN:g} of the reading's range, a candidate exactly the "
-                    f"margin worse than the control ({drawn_from}), the switch {undo} to undo, read after every case "
-                    f"from the second to {advice.HORIZON}: the advice ever says switch at most one time in {tag}.",
-                    f"advice-margin-{drawn_from}",
-                    f"ever{tag}",
-                    "at_most",
-                    1.0 / bar,
-                    f"advice-margin-{drawn_from}-<index>, 0-3999, on stats.advice_path",
-                )
-            )
-        for family in advice.ARMS_FAMILIES:
-            claims.append(
-                Claim(
-                    f"advice.arms.{family}.{undo}.every-look",
-                    f"{advice.ARMS} arms against one control, none better ({family}), the switch {undo} to undo, its "
-                    f"bar times the arms read, read after every case from the second to {advice.HORIZON}: the advice "
-                    f"says switch to any of them at most one time in {tag}.",
-                    f"advice-arms-{family}",
-                    f"ever{tag}",
-                    "at_most",
-                    1.0 / bar,
-                    f"advice-arms-{family}-<index>, 0-3999, on stats.advice_path",
-                )
-            )
-    for arms in advice.DECIDED_ARMS:
-        for family in advice.ARMS_FAMILIES:
-            for undo, bar in ADVICE_BARS.items():
-                tag = f"{bar:g}"
-                claims.append(
-                    Claim(
-                        f"advice.decided-arms.{arms}.{family}.{undo}.every-look",
-                        f"{arms} arms against one control, none better ({family}), the switch {undo} to undo, its bar "
-                        "times the arms read, a decision of better leading the advice whatever its evidence (Holm "
-                        f"across the arms at α), read after every case from the second to {advice.HORIZON}: the advice "
-                        f"says switch to any of them at most one time in {tag}.",
-                        f"advice-decided-{arms}-{family}",
-                        f"ever{tag}",
-                        "at_most",
-                        1.0 / bar,
-                        f"advice-decided-{arms}-{family}-<index>, 0-3999, on stats.advice_path and the question's bet",
-                    )
-                )
-    for undo, bar in ADVICE_BARS.items():
-        tag = f"{bar:g}"
-        claims.append(
-            Claim(
-                f"advice.decided-arms.mixed.{undo}.every-look",
-                f"{advice.ARMS} pass/fail arms against one control, the first {advice.MIXED_BETTER:g} better and the rest "
-                f"none better, the switch {undo} to undo, its bar times the arms read, a decision of better leading the "
-                "advice whatever its evidence (Holm across the arms at α, stepping down past the better arm), read "
-                f"after every case from the second to {advice.HORIZON}: the advice says switch to any of the arms no "
-                f"better at most one time in {tag}.",
-                "advice-mixed",
-                f"ever{tag}",
-                "at_most",
-                1.0 / bar,
-                "advice-mixed-<index>, 0-3999, on stats.advice_path and the question's bet",
-            )
-        )
-    claims.extend(_luck_claims())
-    for flow, said in (
-        ("small-once", "a question's single read at twelve cases, under each null"),
-        ("small-continued", "a question's comparison continued to five reads, under each null"),
-        ("small-planned", "the on-ramp's planned comparison, twenty-four cases then eight more, under its null"),
-        ("small-gate", "a gate continued to five reads"),
-        ("small-gate-once", "a gate read once at sixteen cases"),
-        ("small-late", "a question set after each read, pointed at the leader"),
-        ("small-late-once", "a question set after one read at sixteen cases, pointed at the leader"),
-        ("small-cover", "a question's interval at a true difference of 0.3"),
-        ("rereadable-continued", "a comparison continued with no question"),
-        ("rereadable-rerun", "a comparison re-run whole with no question"),
-    ):
-        claims.append(
-            Claim(
-                f"restated-as-product.{flow}",
-                f"Through Eval.run, {said} reads exactly as the restatement over the bet alone reads the same seeded "
-                "answers: every reading's p and evidence to float rounding, its decision and its interval.",
-                f"eq-{flow}",
-                "held",
-                "every",
-                1.0,
-                "the first newcomers of the restated claim's own seeds, through the product on the pool",
-            )
-        )
-    for k, launches, who in (
-        (3, 5, "arms alike in speed, k = 3, stopped when an arm leads, up to five runs"),
-        (1, 2, "arms of different speed, k = 1, stopped blind, two runs"),
-    ):
-        horizon = quick.watched_horizon(launches)
-        claims.append(
-            Claim(
-                f"watched.drained.horizon-k{k}",
-                f"A drained watcher ({who}) separates at most α: the bet over any {horizon} pairs of the null, each case "
-                f"the mean of {k} fair coins, ever reaches 1/α at most α, and each drained reading is a prefix of such a "
-                "path (the watched.drained mechanism claims).",
-                f"horizon-k{k}",
-                "hits",
-                "at_most",
-                alpha,
-                f"horizon-k{k}-<index>, 0-9999, restated",
-            )
-        )
-    for latency in ("alike-apart", "alike-slow-wrong", "b-slower-4x", "b-slower-20x"):
-        claims.append(
-            Claim(
-                f"watched.drained.{latency}",
-                f"Watchers whose arms are {latency}, every stop drained, through Eval.run: every reading is the bet over "
-                "the longest complete prefix of the committed order, no cell draws twice, and the product separates only "
-                "where the bet over its whole committed path does: every newcomer of the simulation's full size held "
-                "exactly.",
-                f"quick-drained-{latency}",
-                "held",
-                "every",
-                1.0,
-                ("alike-" if latency.startswith("alike") else "drained-") + f"{latency}-<index>, through the product",
-            )
-        )
-    for latency in ("b-slower-4x", "b-slower-20x"):
-        claims.append(
-            Claim(
-                f"watched.cut.{latency}",
-                f"Watchers whose arms are {latency}, three stops in ten cut by a second interrupt, separate below 2α: a "
-                "continuation draws each cut cell afresh, which can lean the reading, and the print counts them.",
-                f"quick-cut-{latency}",
-                "hits",
-                "share_below",
-                2 * alpha,
-                f"cut-{latency}-<index>, 0-999, through the product",
-            )
-        )
+    ties = {0.05: "rarely discordant", 0.25: "two fair coins", 0.5: "never tied"}
     for cases, plus, looks in engine.NULL_READS:
-        read = (
-            "at a fixed count, at α" if looks == 1 else f"over {looks} looks, each at α/{looks}, stopping at the first"
-        )
-        ties = {0.05: "rarely discordant", 0.25: "two fair coins", 0.5: "never tied"}[plus]
         claims.append(
             Claim(
                 f"engine.null.{looks}.{cases}.{plus}",
-                f"Under the null, {cases} pass/fail pairs ({ties}: each arm alone right {plus:.0%} of the time) read "
-                f"{read} by the engine's bounded test, the fixed-n plug-in bet tuned to the level read, separate at "
-                "most α.",
+                f"{cases} pass/fail pairs of two versions that pass alike ({ties[plus]}: each alone right {plus:.0%} of the "
+                f"time), read {_looks(looks)} by the bounded test, separate at most α.",
                 f"engine-null-{looks}-{cases}-{plus}",
                 "hits",
                 "at_most",
-                alpha,
-                f"engine-null-{looks}-{cases}-{plus}-<index>, 0-9999, restated over the product's p",
+                SIGNIFICANCE_ALPHA,
+                f"engine-null-{looks}-{cases}-{plus}-<index>, 0-9999, over the product's p",
+                (by_simulation,),
             )
         )
-        if (cases, plus, looks) == (engine.LOOK_CASES * engine.PLANNED, 0.25, engine.PLANNED):
-            claims.append(
-                Claim(
-                    f"engine.null.{looks}.{cases}.{plus}.baseline",
-                    f"The same reading is the uninterrupted engine watcher's over its plan (looks at {engine.LOOK_CASES}, "
-                    f"{2 * engine.LOOK_CASES} and {cases} coin pairs): it separates at most "
-                    f"{engine.UNINTERRUPTED_LOOKS:.0%}, the line a comparison whose interrupts cut is shown to lean past.",
-                    f"engine-null-{looks}-{cases}-{plus}",
-                    "hits",
-                    "at_most",
-                    engine.UNINTERRUPTED_LOOKS,
-                    f"engine-null-{looks}-{cases}-{plus}-<index>, 0-9999, restated over the product's p",
-                )
-            )
     for control, contrast, rate, looks in engine.NULL_UNPAIRED:
-        read = (
-            "at a fixed count, at α" if looks == 1 else f"over {looks} looks, each at α/{looks}, stopping at the first"
-        )
         claims.append(
             Claim(
                 f"engine.null.unpaired.{looks}.{control}-{contrast}.{rate}",
-                f"Under the null, two unpaired arms of {control} and {contrast} pass/fail cases, each passing "
-                f"{rate:.0%} of the time, read {read} by the engine's unpaired bounded test (the inversion of its "
-                "interval: each arm's mean bounded by the plug-in bet), separate at most α.",
+                f"Two unpaired arms of {control} and {contrast} pass/fail cases, each passing {rate:.0%} of the time, read "
+                f"{_looks(looks)} by the unpaired bounded test, separate at most α.",
                 f"engine-unpaired-{looks}-{control}-{contrast}-{rate}",
                 "hits",
                 "at_most",
-                alpha,
-                f"engine-unpaired-{looks}-{control}-{contrast}-{rate}-<index>, 0-3999, restated over the product's p",
+                SIGNIFICANCE_ALPHA,
+                f"engine-unpaired-{looks}-{control}-{contrast}-{rate}-<index>, 0-3999, over the product's p",
+                (by_simulation,),
             )
         )
     claims.append(
         Claim(
             "engine.declared-pass.separates",
-            f"Under the null, two identical arms of {engine.FIXED_CASES} cases whose aspect declares a pass of one check, "
-            "of the two each trial is graded on, and is decided on that pass alone, separate at most α.",
+            f"Through the engine's bundle, two identical arms of {engine.FIXED_CASES} cases whose aspect declares a pass of "
+            "one check, of the two each trial is graded on, and is decided on that pass alone, separate at most α.",
             "engine-declared-pass",
             "hits",
             "at_most",
-            alpha,
+            SIGNIFICANCE_ALPHA,
             f"engine-declared-pass-<index>, 0-{engine.PASS_REPLICATES - 1}, through the bundle",
+            (_PROMISE,),
         )
     )
-    for reading, law, grader, stop in sorted(engine.SHOWN):
-        read = "at a fixed count of 40 at α" if reading == "fixed" else "over a plan of three looks, each at α/3"
-        group = (
-            f"engine-drain-{reading}-{law}-{grader}" if stop == "drain" else f"engine-{stop}-{reading}-{law}-{grader}"
-        )
-        seeds = f"engine-{reading}-{law}-{grader}-{stop}-<index>, through the engine"
-        shown = engine.SHOWN[reading, law, grader, stop]
+    for reading, law, grader, stop in engine.SIMULATED:
+        how = "at a fixed count of 40" if reading == "fixed" else "over a plan of three looks"
+        group, seeds = f"engine-{stop}-{reading}-{law}-{grader}", f"engine-{reading}-{law}-{grader}-{stop}-<index>"
         if stop == "drain":
             claims.append(
                 Claim(
                     f"engine.drain.{reading}.{law}.{grader}",
-                    f"An engine comparison ({reading}, {law}, {grader}) whose interrupts drain draws every cell once and "
-                    "separates exactly where the uninterrupted reading of its first draws does, its family read as the "
-                    "product builds it. Each comparison held exactly, at the simulation's full size.",
+                    f"An engine comparison of two versions that pass alike ({law}, {grader}), read {how}, whose interrupts "
+                    "drain draws every cell once and separates exactly where the uninterrupted reading of its first draws "
+                    "does.",
                     group,
                     "held",
                     "every",
                     1.0,
-                    seeds,
-                )
-            )
-        claims.append(
-            Claim(
-                f"engine.{stop}.{reading}.{law}.{grader}.separates",
-                f"Under the null, an engine comparison of coin pairs ({law}, {grader}) read {read} by the bounded test, "
-                + {
-                    "drain": "its interrupts draining,",
-                    "second": "three of ten interrupts cut by a second,",
-                    "cut": "every interrupt cutting,",
-                }[stop]
-                + (
-                    " separates at most α."
-                    if shown == "at_most"
-                    else f" separates more often than the uninterrupted watcher can ({engine.UNINTERRUPTED_LOOKS:.0%}, "
-                    "engine.null.3.60.0.25.baseline): the cells the cuts draw afresh lean it."
-                ),
-                group,
-                "hits",
-                shown,
-                alpha if shown == "at_most" else engine.UNINTERRUPTED_LOOKS,
-                seeds,
-            )
-        )
-    for row, held in claim_loss.ROWS.items():
-        arms, lopsided = len(held.losses), row.startswith("lopsided")
-        claims.append(
-            Claim(
-                f"claim-loss.{row}",
-                (
-                    f"A claim reading whose arms lose cells unevenly (none against 30%, {held.cases} cases of "
-                    f"{held.repeats} repeats) is withheld at least {CLAIM_LOSS_POWER_FLOOR:.0%} of the time."
-                    if lopsided
-                    else f"Under equal claim loss ({_claim_loss_words(row)}) at {arms} arms, {held.cases} cases of "
-                    f"{held.repeats} repeat{'s' if held.repeats > 1 else ''}, one test across every arm withholds a "
-                    f"claim reading not more than {CLAIM_LOSS_TOLERANCE:.0%} above α: the implementation is not "
-                    "anti-conservative. The 5% itself is held by the test's construction, a conditional permutation "
-                    "whose size is its level."
-                ),
-                f"claim-loss-{row}",
-                "hits",
-                "above" if lopsided else "at_most",
-                CLAIM_LOSS_POWER_FLOOR if lopsided else alpha + CLAIM_LOSS_TOLERANCE,
-                f"claim-loss-{row}-<index>, 0-{held.draws - 1} in shards of 100, through the bundle's judged measures",
-            )
-        )
-    for row, drawn in claim_read.ROWS.items():
-        group = f"claim-read-{row}"
-        seeds = (
-            f"claim-read-{row}-<index>, 0-{drawn.draws - 1} in shards of 100, through draw_claim_read and its reading"
-        )
-        arms = len(drawn.arms)
-        if row.startswith("lopsided"):
-            claims.append(
-                Claim(
-                    f"claim-read.{row}.lean",
-                    f"A claim read of {drawn.planned} labels over two arms whose instrument catches 80% and 45% of their "
-                    f"false claims reads a lean at least {CLAIM_READ_POWER_FLOOR:.0%} of the time. Power is certified "
-                    "for two arms of one verdict mix only; on truth the test is conservative.",
-                    group,
-                    "hits",
-                    "above",
-                    CLAIM_READ_POWER_FLOOR,
-                    seeds,
+                    f"{seeds}, 0-{DRAINED - 1}, through the engine",
+                    (Said(_SERVING, "it ends as an uninterrupted run would have"),),
                 )
             )
             continue
-        arms_read = (
+        claims.append(
+            Claim(
+                f"engine.{stop}.{reading}.{law}.{grader}.separates",
+                f"An engine comparison of two versions that pass alike ({law}, {grader}), read {how}, three of ten interrupts "
+                "cut by a second, separates at most α, though the cells cut run again.",
+                group,
+                "hits",
+                "at_most",
+                SIGNIFICANCE_ALPHA,
+                f"{seeds}, 0-{CUT - 1}, through the engine",
+                (Said(_SERVING, "a cell a cancel cut short"), _PROMISE),
+            )
+        )
+    return claims
+
+
+def _looks(looks: int) -> str:
+    return "at a fixed count, at α" if looks == 1 else f"over {looks} looks, each at α/{looks}, stopping at the first"
+
+
+#: How far above the level it states the rate of a claim instrument's own reading may sit, on the 95% upper bound. Each
+#: test's size is its level by construction and is reached, or nearly, so no draw count could put the bound under it. A row
+#: certifies instead that the implementation errs no further: at four thousand draws a true 5% clears this margin and a true
+#: 7% does not.
+CLAIM_TOLERANCE = 0.01
+
+
+def _instrument_claims() -> list[Claim]:
+    """What a claims judge's readings promise: when they are withheld, and how they stand to people's."""
+    claims: list[Claim] = []
+    for row, held in claim_loss.ROWS.items():
+        claims.append(
+            Claim(
+                f"claim-loss.{row}",
+                f"Under equal claim loss ({_claim_loss_words(row)}) at {len(held.losses)} arms, {held.cases} cases of "
+                f"{held.repeats} repeat{'s' if held.repeats > 1 else ''}, one test across every arm withholds a claim "
+                f"reading not more than {CLAIM_TOLERANCE:.0%} above α.",
+                f"claim-loss-{row}",
+                "hits",
+                "at_most",
+                SIGNIFICANCE_ALPHA + CLAIM_TOLERANCE,
+                f"claim-loss-{row}-<index>, 0-{claim_loss.NULL_DRAWS - 1}, through the bundle's judged measures",
+                (
+                    Said(
+                        "docs/judges-and-calibration.md",
+                        "arms losing cells at shares that differ beyond chance withhold the rate, as a claim reading is",
+                    ),
+                ),
+            )
+        )
+    schema = "src/threetears/evals/schema/claim_read.py"
+    ends = Said(schema, "the lower end one-sided 95%, the upper one-sided 97.5%")
+    for row in claim_read.COUNTED:
+        drawn = claim_read.ROWS[row]
+        arms = len(drawn.arms)
+        who = (
             f"{arms} arms alike"
             if row.startswith("equal")
             else f"{arms} arms whose verdict mixes, base rates and cell sizes differ sharply, the instrument fair, on "
             f"{'groundedness under the draw by truth verdict' if drawn.question == 'grounded' else 'truth'}"
         )
-        common = f"At {arms_read}, {drawn.planned} labels and at most two claims a cell"
-        claims.extend(
-            [
-                Claim(
-                    f"claim-read.{row}.lower",
-                    f"{common}, kappa's one-sided 95% lower end sits above the campaign's own kappa at most 6% of the "
-                    "time: its nominal 5%, within a tolerance of one point.",
-                    group,
-                    "low",
-                    "at_most",
-                    0.06,
-                    seeds,
-                ),
-                Claim(
-                    f"claim-read.{row}.upper",
-                    f"{common}, kappa's one-sided 97.5% upper end falls short of the campaign's own kappa at most 3.5% "
-                    "of the time: its nominal 2.5%, within a tolerance of one point.",
-                    group,
-                    "high",
-                    "at_most",
-                    0.035,
-                    seeds,
-                ),
-                Claim(
-                    f"claim-read.{row}.lean",
-                    f"{common}, the one lean test across every arm reads a lean at most 6% of the time: its nominal α "
-                    "of 5%, within a tolerance of one point.",
-                    group,
-                    "hits",
-                    "at_most",
-                    alpha + 0.01,
-                    seeds,
-                ),
-            ]
-        )
+        read: list[tuple[str, str, float, str, Said]] = [
+            ("lower", "low", 0.05, "kappa's one-sided 95% lower end sits above the campaign's own kappa", ends),
+            ("upper", "high", 0.025, "kappa's one-sided 97.5% upper end falls short of the campaign's own kappa", ends),
+            (
+                "lean",
+                "hits",
+                SIGNIFICANCE_ALPHA,
+                "the one lean test across every arm reads a lean",
+                Said(schema, "The test across arms of a lean on recall and the false-fail rate"),
+            ),
+        ]
         if row.startswith("equal"):
-            claims.extend(
-                [
-                    Claim(
-                        f"claim-read.{row}.arm-lower",
-                        f"{common}, an arm's recall's one-sided 95% lower end sits above the instrument's recall on "
-                        "that arm at most 6% of the time: its nominal 5%, within a tolerance of one point.",
-                        group,
-                        "arm_low",
-                        "at_most",
-                        0.06,
-                        seeds,
-                    ),
-                    Claim(
-                        f"claim-read.{row}.arm-upper",
-                        f"{common}, an arm's recall's one-sided 97.5% upper end falls short of the instrument's recall "
-                        "on that arm at most 3.5% of the time: its nominal 2.5%, within a tolerance of one point.",
-                        group,
-                        "arm_high",
-                        "at_most",
-                        0.035,
-                        seeds,
-                    ),
-                ]
-            )
-    return claims
-
-
-def _luck_claims() -> list[Claim]:
-    """The luck figure's claims: its rate at each of a page's two edges, the range beside it, and the range's cover."""
-    claims: list[Claim] = []
-    for family, data in luck.FAMILIES.items():
-        untied, lost = family in luck.UNTIED, family in luck.LOST
-        for cases in luck.CASES:
-            for field_name, edge, tolerance, told in (
-                ("likely", luck.LIKELY_EDGE, LUCK_TOLERANCE, "one point"),
-                ("clear", luck.CLEAR_EDGE, LUCK_CLEAR_TOLERANCE, "half a point"),
-            ):
-                claims.append(
-                    Claim(
-                        f"luck.{family}.{cases}.{field_name}",
-                        f"Between two identical arms paired over {cases} cases ({data})"
-                        + (
-                            ", counted only where the arms' trials are near enough in number for the figure to be shown"
-                            if lost
-                            else ""
-                        )
-                        + f", the luck figure reads {edge:.0%} or less at most {edge:.0%} of the time"
-                        + (f", within a tolerance of {told}." if untied else ".")
-                        + (
-                            " An arm run fewer times on every case and still shown, five trials against four say, is not claimed."
-                            if lost
-                            else ""
-                        ),
-                        f"luck-{family}-{cases}",
-                        field_name,
-                        "at_most",
-                        edge + tolerance if untied else edge,
-                        f"luck-{family}-{cases}-<index>, 0-{63_999 if lost else 39_999}, on luck.luck_p"
-                        + (", those luck.luck_misled withholds left out" if lost else ""),
-                    )
-                )
-    for family in luck.RANGED:
-        for cases in luck.CASES:
+            recall = "the instrument's recall on that arm"
+            read += [
+                ("arm-lower", "arm_low", 0.05, f"an arm's recall's lower end sits above {recall}", ends),
+                ("arm-upper", "arm_high", 0.025, f"an arm's recall's upper end falls short of {recall}", ends),
+            ]
+        for name, field_name, level, what, said in read:
             claims.append(
                 Claim(
-                    f"luck.range.{family}.{cases}.agrees",
-                    f"Between two identical arms paired over {cases} cases ({luck.FAMILIES[family]}), the likely range "
-                    f"holds zero exactly where the luck beside it is over {luck.LIKELY_EDGE:.0%}, and is left out only where "
-                    "every case moved alike. Each comparison held exactly.",
-                    f"luck-range-{family}-{cases}",
-                    "held",
-                    "every",
-                    1.0,
-                    f"luck-{family}-{cases}-<index>, 0-3999, on luck.luck_p and luck.luck_range",
+                    f"claim-read.{row}.{name}",
+                    f"At {who}, {drawn.planned} labels and at most two claims a cell, {what} at most "
+                    f"{100 * (level + CLAIM_TOLERANCE):g}% of the time: its nominal {100 * level:g}%, within a tolerance of one "
+                    "point.",
+                    f"claim-read-{row}",
+                    field_name,
+                    "at_most",
+                    level + CLAIM_TOLERANCE,
+                    f"claim-read-{row}-<index>, 0-{drawn.draws - 1}, through draw_claim_read and its reading",
+                    (said,),
                 )
             )
-    for family, shift in luck.SHIFTS.items():
-        cases, untied = luck.CASES[0], family in luck.UNTIED
-        claims.append(
-            Claim(
-                f"luck.range.{family}.{cases}.misses-a-shift",
-                f"Where two arms paired over {cases} cases ({luck.FAMILIES[family]}) are identical but for one amount "
-                f"added to every case's value ({shift:.3g}), the likely range leaves that amount out at most "
-                f"{luck.LIKELY_EDGE:.0%} of the time"
-                + (", within a tolerance of one point." if untied else ".")
-                + " A change that differs by case is not claimed.",
-                f"luck-shift-{family}-{cases}",
-                "missed",
-                "at_most",
-                luck.LIKELY_EDGE + LUCK_TOLERANCE if untied else luck.LIKELY_EDGE,
-                f"luck-{family}-{cases}-<index>, 0-39999, on luck.luck_range",
-            )
-        )
     return claims
 
 
@@ -1371,12 +1131,21 @@ def _claim_loss_words(row: str) -> str:
     if row.startswith("many-20"):
         return "20% of cells, about 64 lost a draw, in strata of eight"
     if row.startswith("sparse-clustered"):
-        return "two fifths of the cases carrying most of it, about 49 to 65 lost a draw, in strata of one cell an arm"
+        return "two fifths of the cases carrying most of it, about 65 lost a draw, in strata of one cell an arm"
     return row.split(".")[0]
 
 
 #: Every certified claim.
-CLAIMS: tuple[Claim, ...] = tuple(_claims())
+CLAIMS: tuple[Claim, ...] = (
+    *_campaign_claims(),
+    *_limit_claims(),
+    *_quick_claims(),
+    *_advice_claims(),
+    *_luck_claims(),
+    *_eval_claims(),
+    *_engine_claims(),
+    *_instrument_claims(),
+)
 
 
 @dataclass(frozen=True)
@@ -1396,12 +1165,11 @@ def judge(claim: Claim, count: int, replicates: int) -> Verdict:
     low, high = interval
     if claim.test == "at_most":
         return Verdict(interval, high, high <= claim.target)
-    if claim.test == "above":
-        return Verdict(interval, low, low > claim.target)
-    if claim.test == "share_below":
-        share = count / replicates
-        return Verdict(interval, share, share < claim.target)
-    return Verdict(interval, count / replicates, count == replicates)
+    share = count / replicates
+    if claim.test == "states":
+        least, most = printing_as(claim.prints)
+        return Verdict(interval, share, low <= most and high >= least)
+    return Verdict(interval, share, count == replicates)
 
 
 def chosen(jobs: Sequence[str]) -> tuple[tuple[Shard, ...], tuple[Claim, ...]]:
@@ -1445,8 +1213,8 @@ def tally(results: Mapping[str, Mapping[str, int]], claims: Sequence[Claim] = CL
 
 
 def verdicts(results: Mapping[str, Mapping[str, int]], claims: Sequence[Claim] = CLAIMS) -> list[dict[str, Any]]:
-    """Each of ``claims`` read against its target: its count over ``results``, its bounds, whether it holds, and its
-    seeds."""
+    """Each of ``claims`` read against its target: its count over ``results``, its bounds, whether it holds, its
+    seeds and the sentences it holds."""
     counted = tally(results, claims)
     entries = []
     for claim in claims:
@@ -1464,6 +1232,7 @@ def verdicts(results: Mapping[str, Mapping[str, int]], claims: Sequence[Claim] =
                 "figure": verdict.figure,
                 "holds": verdict.holds,
                 "seeds": claim.seeds,
+                "said": [f"{said.where}: {said.words}" for said in claim.said],
             }
         )
     return entries
@@ -1519,12 +1288,14 @@ __all__ = [
     "FIELDS",
     "SHARDS",
     "Claim",
+    "Said",
     "Shard",
     "judge",
     "METRIC_BUCKET",
     "METRICS_PER_CALL",
     "metric_bucket",
     "metric_name",
+    "printing_as",
     "recorded_fields",
     "run_key",
     "run",

@@ -15,7 +15,8 @@ chance for a test with no true difference behind it to separate (judges design �
   as ``late_plan`` and no plan.
 - **What a plan changes**, through the bundle: the aspect's family reads each look at α/L and states α; a floor's
   ``held`` (rate and cost), a guardrail's ``held`` and a campaign row's ``within_margin`` read on the interval at
-  ``1 − (1 − level)/L``, and the cases an unclear row projects are sized at that level. With no plan nothing moves.
+  ``1 − (1 − level)/L``, and the cases an unclear row projects are sized at that level. With no plan a call and a row's
+  ``within_margin`` are read at the part of the 5% this look may spend, and a floor and a guardrail do not move.
 - **What a reader of a campaign that took an undeclared second look is told**, as typed values: the aspect's looks
   ``{planned: None, taken: 2}`` and one caveat of kind ``looks``, class D, naming the aspect's claims and carrying the
   looks and the false-separation rate measured for them; at method reach where the aspect claims nothing or the
@@ -45,24 +46,31 @@ from threetears.evals.analysis import (
 )
 from threetears.evals.analysis.report.campaign.page import build_campaign_report
 from threetears.evals.analysis.report.serialize_md import campaign_report_markdown
+from threetears.evals.analysis.bundle.assemble import assemble_aspects
 from threetears.evals.analysis.campaign_bundle import build_campaign_bundle
 from threetears.evals.analysis.campaign_readings import CampaignReadings, campaign_readings
-from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, unkept_plan
+from threetears.evals.analysis.caveats import UnkeptPlan, caveat_list, plan_unshown, unkept_plan
 from threetears.evals.analysis.checks import Looks
-from threetears.evals.analysis.floors import floor_projection, floor_readings, project_sample, read_floor
+from threetears.evals.analysis.floors import (
+    floor_projection,
+    floor_readings,
+    margin_held,
+    project_sample,
+    read_floor,
+)
 from threetears.evals.analysis.analyst.facts import contrasts_list, readings_list
 from threetears.evals.analysis.report.block_spec import block_look, complete_chart
 from threetears.evals.analysis.report.charts import drawn_head
 from threetears.evals.analysis.report.fact_arms import fact_arms
 from threetears.evals.analysis.report.figure_keys import format_figure, resolve
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of, plan_unshown
+from threetears.evals.analysis.report.keys.vocabulary import joint_level, looks_of
 from threetears.evals.analysis.report.model import DisclosureBlock, TableBlock
-from threetears.evals.analysis.report.number_forms.intervals import interval_level
+from threetears.evals.analysis.report.number_forms.intervals import interval_level, level_text
 from threetears.evals.analysis.report.parts.full_results import every_table
 from threetears.evals.analysis.report.blocks import ChartBlock
 from threetears.evals.analysis.report.parts.resolve import resolve_chart
-from threetears.evals.analysis.report.parts.appendix_words import STRICTER_LEAD
+from threetears.evals.analysis.report.parts.appendix_words import CALLED_LEAD_DECIDED
 from threetears.evals.analysis.report.parts.words import UNSHOWN_LOOKS_LEVEL, UNSHOWN_PLAN_LEVEL
 from threetears.evals.analysis.report_input import (
     Aspect,
@@ -83,6 +91,7 @@ from threetears.evals.analysis.significance import (
     looks_taken,
     measured_upper_bound,
     plan_kept,
+    read_share,
 )
 from threetears.evals.analysis.stats import (
     INTERVAL_LEVEL,
@@ -113,6 +122,8 @@ from threetears.evals.schema.models import (
     RunLifetime,
 )
 from threetears.evals.schema.job_lease import JobLoss
+from packages.evals.tests.campaign_moment_support import CONTROL as NAMED_CONTROL
+from packages.evals.tests.campaign_moment_support import Launch, campaign_at, raised
 from packages.evals.tests.factories import (
     fixture_variant_key,
     make_aspect_campaign,
@@ -256,7 +267,8 @@ def _bundle(
     amend_run: Callable[[EvalRun], EvalRun] = lambda run: run,
     amend_result: Callable[[EvalResult], EvalResult] = lambda result: result,
     label: str = _ASPECT,
-    ranged: bool = False,
+    decided_on: Sequence[str] | None = None,
+    beside: tuple[list[EvalRun], dict[str, list[EvalResult]]] | None = None,
 ) -> tuple[AnalysisContextBundle, EvalCampaign, dict[str, dict[str, float]]]:
     """A two-arm campaign asked a question, its runs launched as ``launches`` says: each a launch group (None: each
     arm launched alone, the candidate five minutes after the control), when it started in minutes, the cases it ran,
@@ -267,9 +279,11 @@ def _bundle(
     appended, and ``record`` replaces it whole. The design, its plan and the question are declared at ``declared``. The candidate makes up to one
     destructive call a case, read as a guardrail on its declared range at ``guardrail_margin``. With ``second_check``
     every trial is graded on a second check too, which it always passes: its pass rate is then no one check's, so the
-    family holds it beside the checks. ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
-    fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``ranged`` leaves accuracy its
-    declared range, so every reading is on the bounded test. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
+    family holds it beside the checks. Where the arms pass a check, the design declares every reading they carry primary,
+    so each is in the family (owner ruling, 2026-12-24: undeclared, the pass rate decides alone). ``amend_run`` and ``amend_result`` rewrite each run and result as stored, for a
+    fact no launch says (a take-up, a re-measure, a time). ``label`` names the aspect. ``decided_on`` is
+    what its design declares primary, in place of every reading it carries. ``beside`` takes the runs and results stored
+    here too, for a campaign that asks several aspects. Returns the bundle, the campaign and each arm's per-case accuracy as written."""
     rng = random.Random(seed)
     # Each other draw on a stream of its own, so the accuracy a seed was chosen for is drawn as it always was.
     passes, spend, calls = (random.Random(f"{seed}:{stream}") for stream in ("passes", "spend", "calls"))
@@ -286,7 +300,7 @@ def _bundle(
                 continue
             began = _at(start + (0 if group is not None else side * 5))
             run = make_eval_run(
-                id=f"run-{index}-{model}",
+                id=f"run-{index}-{model}" if label == _ASPECT else f"{label}-{index}-{model}",
                 status="completed",
                 candidate_model=model,
                 launch_group_id=group,
@@ -378,10 +392,12 @@ def _bundle(
                     )
                 )
             results[run.id] = members
+    carried = ["field_accuracy", *(["fields_stripped"] if stripped else []), "ok", *(["filed"] if second_check else [])]
+    primary = list(decided_on) if decided_on is not None else [] if pass_rates is None else [*carried, "passed"]
     campaign = make_aspect_campaign(
         label=label,
         run_ids=[run.id for run in runs],
-        design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned),
+        design=minimal_aspect_design(merit_axes=["quality"], planned_looks=planned, primary_readings=primary),
         question="is the candidate better?",
         asked_at=_stamp(declared),
         control=CampaignArm(
@@ -389,6 +405,7 @@ def _bundle(
             role="control",
             variant_key=fixture_variant_key(_CONTROL),
             identity_version=IDENTITY_VERSION,
+            named_at=_stamp(declared),
         ),
         margin=margin,
         floors=floors,
@@ -403,11 +420,12 @@ def _bundle(
     held = campaign.aspects[0].model_copy(update={"membership": changes if record is None else list(record)})
     campaign = campaign.model_copy(update={"id": "looks-campaign", "aspects": [held]})
     profile = _unranged_accuracy() if guardrail_margin is None else _with_guardrail(guardrail_margin)
-    if ranged:
-        profile = toyhost_profile()
     runs = [amend_run(run) for run in runs]
     results = {run_id: [amend_result(result) for result in members] for run_id, members in results.items()}
     bundle = assemble_context_bundle(campaign, storage=ToyhostStorage(runs, results), profile=profile)
+    if beside is not None:
+        beside[0].extend(runs)
+        beside[1].update(results)
     return bundle, campaign, written
 
 
@@ -683,16 +701,14 @@ def _half_after_the_take_up(result: EvalResult) -> EvalResult:
     return result.model_copy(update={"scored_at": _stamp(120 + case)}) if case >= 10 else result
 
 
-def test_a_run_taken_up_again_after_it_was_stopped_is_a_look_and_one_after_its_process_died_is_none() -> None:
-    """#1218: what a stopped run had was there to read before the rest came, so both arms' take-up is one more look. A
-    run whose process died was ended by nobody: finishing it is the launch it was, and an honest single reading takes
-    no caveat for a restart."""
-    stopped, _, _ = _bundle(
-        [("g1", 0, range(20))], amend_run=_taken_up(lost=False), amend_result=_half_after_the_take_up
-    )
-    assert _counted(stopped) == Looks(planned=None, taken=2)
-    lost, _, _ = _bundle([("g1", 0, range(20))], amend_run=_taken_up(lost=True), amend_result=_half_after_the_take_up)
-    assert lost.reading_scope.looks is None
+@pytest.mark.parametrize("ordered", [True, False], ids=["dated", "at a time that cannot be ordered"])
+@pytest.mark.parametrize("lost", [False, True], ids=["stopped", "its process died"])
+def test_a_run_taken_up_again_is_the_launch_it_was(lost: bool, ordered: bool) -> None:
+    """#1218: nothing a run feeds is called while it has trials to come, so what it had when it stopped was never
+    called, and finishing it is no further look, whoever stopped it."""
+    amend = _taken_up(lost=lost) if ordered else _unordered_take_up
+    bundle, _, _ = _bundle([("g1", 0, range(20))], amend_run=amend, amend_result=_half_after_the_take_up)
+    assert bundle.reading_scope.looks is None
 
 
 @pytest.mark.parametrize(("reread", "looks"), [(["field_accuracy"], Looks(planned=None, taken=2)), ([], None)])
@@ -745,7 +761,6 @@ def _unordered_take_up(run: EvalRun) -> EvalRun:
         {"amend_result": _unordered_score},
         {"rescores": 1, "amend_result": _unordered_rejudge},
         {"amend_run": _unordered_remeasure},
-        {"amend_run": _unordered_take_up},
         {"left": [MembershipChange(run_id="gone", change="left", at=_UNORDERED, first_result_at=_stamp(-60))]},
         {
             "left": [
@@ -754,7 +769,7 @@ def _unordered_take_up(run: EvalRun) -> EvalRun:
             ]
         },
     ],
-    ids=["scored", "rejudged", "remeasured", "taken-up", "left", "rejoined"],
+    ids=["scored", "rejudged", "remeasured", "left", "rejoined"],
 )
 def test_a_time_that_cannot_be_ordered_makes_the_count_a_lower_bound(stored: dict[str, Any]) -> None:
     """#1218: a look whose time cannot be ordered may be missing from the count, which then says so."""
@@ -763,9 +778,10 @@ def test_a_time_that_cannot_be_ordered_makes_the_count_a_lower_bound(stored: dic
     assert looks is not None and looks.lower_bound
 
 
-def test_when_a_re_judge_was_made_moves_the_looks_and_nothing_else() -> None:
-    """#1218: ``rejudged_at`` dates a look. Two campaigns that differ in it alone differ in their looks, and read every
-    verdict and interval alike, under one fingerprint and one input digest."""
+def test_when_a_re_judge_was_made_moves_the_looks_and_what_a_call_pays_for_them_alone() -> None:
+    """#1218: ``rejudged_at`` dates a look. Two campaigns that differ in it alone differ in their looks, and in what a call
+    of better or worse pays for them (owner ruling, 2026-12-24: the second look spends a sixth of the 5%, the first a
+    half), and read every test, guardrail and margin alike, over one evidence and so under one fingerprint."""
 
     def before_the_first_look(result: EvalResult) -> EvalResult:
         moved = [rescore.model_copy(update={"rejudged_at": _stamp(-30)}) for rescore in result.judge_rescores]
@@ -777,11 +793,16 @@ def test_when_a_re_judge_was_made_moves_the_looks_and_nothing_else() -> None:
     )
     assert _counted(after) == Looks(planned=None, taken=2, lower_bound=True)
     assert before.reading_scope.looks is None
-    assert after.multiple_comparisons == before.multiple_comparisons
+    (paid,), (first,) = after.multiple_comparisons.families, before.multiple_comparisons.families
+    assert [one.p_raw for one in paid.comparisons] == [one.p_raw for one in first.comparisons]
+    assert [one.paired_values for one in paid.comparisons] == [one.paired_values for one in first.comparisons]
+    gained, held = (next(one for one in family.comparisons if one.name == "field_accuracy") for family in (paid, first))
+    assert gained.p_adjusted is not None and held.p_adjusted is not None
+    assert gained.p_adjusted == pytest.approx(3 * held.p_adjusted), "a sixth of the 5% against a half"
     assert (after.guardrails, after.floor_contrasts) == (before.guardrails, before.floor_contrasts)
     assert after.fingerprint() == before.fingerprint()
-    assert after.fingerprint(like="v2:") == before.fingerprint(like="v2:")
-    assert report_input_digest(_built(after, campaign)) == report_input_digest(_built(before, campaign))
+    # A document is written on the figures it quotes, so the input it is bound to moves with them.
+    assert report_input_digest(_built(after, campaign)) != report_input_digest(_built(before, campaign))
 
 
 def test_an_aspect_whose_members_joining_was_never_recorded_states_its_looks_were_not_recorded() -> None:
@@ -833,9 +854,10 @@ def test_unrecorded_looks_carry_no_count_and_recorded_looks_no_evidence_changes(
 
 
 def test_the_tests_an_aspect_s_readings_use_ride_with_its_looks() -> None:
-    """Accuracy on the t test, the pass rate on the bounded one; a cost per reply on the t test."""
+    """Accuracy on the t test, a pass rate on the sign-flip where it is called better or worse and on the bounded test where
+    it is read against a margin (owner ruling, 2026-12-24)."""
     rated, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], pass_rates=(0.8, 0.8))
-    assert rated.reading_scope.looks is not None and rated.reading_scope.looks.tests == ["bounded", "t"]
+    assert rated.reading_scope.looks is not None and rated.reading_scope.looks.tests == ["bounded", "sign_flip", "t"]
     families = rated.multiple_comparisons.families
     bases = {comparison.interval_basis for family in families for comparison in family.comparisons}
     assert "t" in bases, "the accuracy comparison reads the t test"
@@ -852,7 +874,7 @@ def test_a_plan_declared_after_the_first_look_is_no_plan_and_is_disclosed() -> N
     bundle, _, _ = _bundle([("g1", 0, range(30))], planned=_PLAN, declared=60, joined={0: 90}, shift=0.03)
     assert _counted(bundle) == Looks(planned=None, taken=1, late_plan=_PLAN)
     (family,) = bundle.multiple_comparisons.families
-    assert family.look_alpha is None, "a late plan tightens nothing: the family reads at alpha"
+    assert family.look_alpha == SIGNIFICANCE_ALPHA / 2, "a late plan is none: a first look spends half of the 5%"
 
 
 def test_a_campaign_created_before_looks_were_counted_says_its_looks_could_not_have_been_planned() -> None:
@@ -927,12 +949,13 @@ def _accuracy_family(bundle: AnalysisContextBundle):  # type: ignore[no-untyped-
 
 
 @pytest.mark.parametrize("planned", [None, 1, 3])
-def test_the_family_reads_each_look_at_alpha_over_the_plan_and_states_alpha(planned: int | None) -> None:
+def test_the_family_reads_each_look_at_its_share_of_alpha_and_states_alpha(planned: int | None) -> None:
+    """A plan's looks share the 5% equally; with none planned the first spends half (owner ruling, 2026-12-24)."""
     bundle, _, written = _bundle([("g1", 0, range(30))], planned=planned, shift=0.02, seed="family-0")
     family = _accuracy_family(bundle)
-    look = looks_alpha(planned)
+    look = SIGNIFICANCE_ALPHA * read_share(planned, 1)
     assert family.alpha == SIGNIFICANCE_ALPHA, "what a reader is told: the error held over every planned look"
-    assert family.look_alpha == (pytest.approx(look) if planned and planned > 1 else None)
+    assert family.look_alpha == (None if planned == 1 else pytest.approx(look))
     assert family.interval_level == pytest.approx(1 - look / family.family_size)
     accuracy = next(
         comparison
@@ -947,23 +970,27 @@ def test_the_family_reads_each_look_at_alpha_over_the_plan_and_states_alpha(plan
     assert accuracy.p_raw == pytest.approx(expected.p_raw)
 
 
-def test_a_p_between_alpha_over_three_and_alpha_separates_with_no_plan_and_not_under_a_plan_of_three() -> None:
-    """The branch the plan exists for: one seeded contrast whose adjusted p falls between α/3 and α."""
-    unplanned, _, _ = _bundle([("g1", 0, range(30))], shift=0.03, seed="between-0")
-    planned, _, _ = _bundle([("g1", 0, range(30))], planned=3, shift=0.03, seed="between-0")
+def test_a_p_between_alpha_over_three_and_alpha_over_two_separates_with_no_plan_and_not_under_a_plan_of_three() -> None:
+    """The branch the plan exists for: one seeded contrast whose p, corrected over its family, falls between the α/3 a
+    look of three may spend and the α/2 a first look with none planned may."""
+    unplanned, _, _ = _bundle([("g1", 0, range(30))], shift=0.035, seed="between-5")
+    planned, _, _ = _bundle([("g1", 0, range(30))], planned=3, shift=0.035, seed="between-5")
 
     def accuracy(bundle: AnalysisContextBundle):  # type: ignore[no-untyped-def]  # a family comparison
         return next(
             comparison for comparison in _accuracy_family(bundle).comparisons if comparison.name == "field_accuracy"
         )
 
-    p = accuracy(unplanned).p_adjusted
-    assert p is not None and SIGNIFICANCE_ALPHA / 3 < p < SIGNIFICANCE_ALPHA, f"the seed drifted off its branch: p={p}"
+    corrected = accuracy(unplanned).p_adjusted
+    assert corrected is not None
+    p = corrected / 2
+    assert SIGNIFICANCE_ALPHA / 3 < p < SIGNIFICANCE_ALPHA / 2, f"the seed drifted off its branch: p={p}"
+    assert accuracy(planned).p_adjusted == pytest.approx(3 * p)
     assert accuracy(unplanned).verdict == "improved"
     assert accuracy(planned).verdict == "not_separated"
-    assert "over the 3 looks its design plans, where each look's cases were fixed before its data" in (
+    assert "This is look 1 of the 3 its design planned, each of which may spend an even share of that 5%." in (
         _accuracy_family(planned).disclosure
-    ), "a plan's level is stated with its condition"
+    )
 
 
 def _candidate_arm() -> CampaignArm:
@@ -1007,11 +1034,12 @@ def _between_margin() -> float:
     return _margins()[0]
 
 
-@pytest.mark.parametrize("planned", [None, _PLAN])
-def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_no_plan_and_unclear_under_one(
+@pytest.mark.parametrize("planned", [1, None, _PLAN])
+def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_one_look_planned_and_unclear_under_more(
     planned: int | None,
 ) -> None:
-    """Through the bundle: the plan reaches the floor's held and the row's within_margin."""
+    """Through the bundle: the plan reaches the floor's held and the row's within_margin. With none a floor is read at 95%
+    at every look, and the margin pays for this one as a call does."""
     margin = _between_margin()
     bundle, campaign, _ = _bundle(
         [("g1", 0, range(60))],
@@ -1023,18 +1051,20 @@ def test_a_rate_floor_and_a_row_within_the_margin_read_held_with_no_plan_and_unc
     readings = _readings(bundle, campaign)
     (row,) = readings.readings
     statuses = {status.status for status in readings.floors}
+    if planned == 1:
+        assert statuses == {"held"} and row.reading == "within_margin" and row.within_level == INTERVAL_LEVEL
+        return
     if planned is None:
-        assert statuses == {"held"} and row.reading == "within_margin"
-        assert readings.look_alpha is None
+        assert statuses == {"held"} and row.reading == "unclear" and row.within_level == pytest.approx(0.975)
         return
     assert statuses == {"unclear"} and row.reading == "unclear"
-    assert readings.alpha == SIGNIFICANCE_ALPHA and readings.look_alpha == pytest.approx(SIGNIFICANCE_ALPHA / _PLAN)
+    assert readings.alpha == SIGNIFICANCE_ALPHA
     assert row.within_interval is not None and -row.within_interval[0] > margin, "the interval held is read on"
 
 
 def test_the_cases_an_unclear_row_projects_are_sized_at_the_level_its_held_is_read_at() -> None:
-    """At one margin both rows are unclear; under a plan of three looks the row's held is read on a wider interval, so
-    the cases that would lift it are more."""
+    """At one margin every row is unclear; under a plan of three looks the row's held is read on a wider interval, so
+    the cases that would lift it are more. With none, the next look may spend less than a third: they are more again."""
     low = _margins()[1]
 
     def projected(planned: int | None) -> int:
@@ -1050,7 +1080,7 @@ def test_the_cases_an_unclear_row_projects_are_sized_at_the_level_its_held_is_re
         assert row.projection.if_none.cases is not None
         return row.projection.if_none.cases
 
-    assert projected(_PLAN) > projected(None), "sized at the tighter level"
+    assert projected(None) > projected(_PLAN) > projected(1), "sized at the tighter level"
 
 
 #: Forty cases, the candidate cheaper by a little against noisy costs: cheaper shown at the nominal level, not at the
@@ -1138,12 +1168,17 @@ def test_a_late_plan_moves_no_floor() -> None:
     assert {status.status for status in _readings(bundle, campaign).floors} == {"held"}
 
 
-def test_a_campaign_s_gains_read_at_alpha_over_the_largest_plan_among_its_aspects() -> None:
-    for planned in (None, 4):
-        bundle, campaign, _ = _bundle([("g1", 0, range(20))], planned=planned)
+def test_a_first_look_s_call_spends_an_equal_share_of_alpha_under_a_plan_and_half_with_none() -> None:
+    """Owner ruling, 2026-12-24: every look a call may be made at is paid for, planned or not. A row's figure is its
+    luck over the share its look spends, so it is held to the one 5% whatever the plan."""
+    for planned, share in ((None, 1 / 2), (4, 1 / 4)):
+        bundle, campaign, _ = _bundle([("g1", 0, range(20))], planned=planned, pass_rates=(0.1, 1.0))
         readings = _readings(bundle, campaign)
-        assert readings.alpha == SIGNIFICANCE_ALPHA
-        assert readings.look_alpha == (None if planned is None else pytest.approx(looks_alpha(planned)))
+        (row,) = readings.readings
+        # The pass rate and the two accuracies the design declares: it is called, and they are not.
+        assert readings.alpha == SIGNIFICANCE_ALPHA and readings.family_size == 3
+        assert row.p is not None and row.p_holm == pytest.approx(3 * row.p / share)
+        assert row.reading == "better" and row.confidence == pytest.approx(1 - SIGNIFICANCE_ALPHA * share / 2)
 
 
 # --- what a reader is told, and what moves no digest -------------------------------------------------------------------
@@ -1182,6 +1217,8 @@ def _quoted(test: SeparationTest, planned: int | None, taken: int, *, launched: 
 def test_a_reader_of_a_campaign_that_took_an_undeclared_second_look_is_told_two_looks_none_planned_and_one_caveat() -> (
     None
 ):
+    """A gain called at a second look nobody planned paid for it (owner ruling, 2026-12-24), so the caveat names no claim
+    the look loosened: it says how strictly the look was judged, with the method."""
     built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])
     (aspect,) = built.aspects
     assert aspect.looks is not None
@@ -1189,18 +1226,44 @@ def test_a_reader_of_a_campaign_that_took_an_undeclared_second_look_is_told_two_
         planned=None, taken=2
     )
     (looks,) = _looks_caveats(built)
-    assert (looks.id, looks.cls, looks.reach) == (f"looks:{_ASPECT}", "D", "report")
-    assert f"{_ASPECT}/field_accuracy" in looks.readings, "it names the claim the second look loosened"
+    assert (looks.id, looks.cls, looks.reach) == (f"looks:{_ASPECT}", "D", "method")
+    assert any(one.verdict == "improved" for one in built.contrasts), "the control: a gain is called at that look"
     assert looks.looks == aspect.looks
-    assert looks.false_separation == [_quoted(test, None, 2) for test in aspect.looks.tests]
-    assert "t" in aspect.looks.tests and all(quote.rate is not None for quote in looks.false_separation)
+    assert looks.call_alpha == pytest.approx(SIGNIFICANCE_ALPHA / 6)
+    assert looks.false_separation == []
+
+
+def test_a_floor_pays_for_no_look_so_a_second_one_nobody_planned_names_it_with_its_rate_and_never_the_margin() -> None:
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    paid = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0)[:2])
+    (row,) = [reading for reading in paid.aspects[0].readings]
+    assert row.within_margin, "the control: the aspect shows the candidate no worse than its margin"
+    (looks,) = _looks_caveats(paid)
+    assert (looks.reach, looks.false_separation) == ("method", []), "that claim paid for its look, as a call does"
+    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), margin=60.0, floors=[RateDrop(max_points=60.0)])[:2])
+    (looks,) = _looks_caveats(built)
+    assert [floor.status for floor in built.floors] == ["held"]
+    assert (looks.reach, looks.readings) == ("report", [f"{_ASPECT}/passed"])
+    # A pass rate is read against a margin by the bounded test, never by the sign-flip that calls it better or worse.
+    assert {quote.test for quote in looks.false_separation} == {"bounded", "t"}
+    assert _quoted("bounded", None, 2) in looks.false_separation
 
 
 def _restated(built: ReportInput, **looks: object) -> ReportInput:
-    """``built`` with its aspect's looks set as ``looks`` says, and its caveat list raised again on read."""
+    """``built`` with its aspect's looks set as ``looks`` says, what its calls then promise restated as a build would (a
+    plan read past is no reason, since it calls nothing), and its caveat list raised again on read."""
+    restated = Looks(**looks)  # type: ignore[arg-type]
+    unshown = plan_unshown(restated)
+    kept = unshown is None or unshown.why == "past"
+    decided = built.meta.called_at_most is not None or built.meta.called_unknown is not None
+    promised = {
+        "called_at_most": SIGNIFICANCE_ALPHA if kept else None,
+        "called_unknown": None if kept or unshown is None else unshown.why,
+    }
     return built.model_copy(
         update={
-            "aspects": [aspect.model_copy(update={"looks": Looks(**looks)}) for aspect in built.aspects],  # type: ignore[arg-type]
+            "meta": built.meta.model_copy(update=promised if decided else {}),
+            "aspects": [aspect.model_copy(update={"looks": restated}) for aspect in built.aspects],
             "caveat_list": None,
         }
     )
@@ -1210,6 +1273,13 @@ def _restated(built: ReportInput, **looks: object) -> ReportInput:
 def gained() -> ReportInput:
     """A campaign whose aspect claims a gain, read once."""
     return _built(*_bundle([("g1", 0, range(20))], **_TWO_LOOKS_AND_A_GAIN)[:2])  # type: ignore[no-any-return]
+
+
+@pytest.fixture(scope="module")
+def kept() -> ReportInput:
+    """A campaign whose aspect holds the candidate to a floor it keeps, and claims no gain."""
+    held = _bundle([("g1", 0, range(40))], pass_rates=(0.9, 0.95), floors=[RateDrop(max_points=60.0)])
+    return _built(*held[:2])  # type: ignore[no-any-return]
 
 
 #: Each situation a caveat on looks quotes for, and the row it quotes (None: not measured for it, no rate stated).
@@ -1235,9 +1305,10 @@ _SITUATIONS: list[tuple[SeparationTest, int | None, int, str | None]] = [
 
 @pytest.mark.parametrize(("test", "planned", "taken", "row"), _SITUATIONS)
 def test_the_caveat_quotes_the_row_measured_for_its_situation(
-    gained: ReportInput, test: SeparationTest, planned: int | None, taken: int, row: str | None
+    kept: ReportInput, test: SeparationTest, planned: int | None, taken: int, row: str | None
 ) -> None:
-    (looks,) = _looks_caveats(_restated(gained, planned=planned, taken=taken, tests=[test]))
+    """A floor read held, which a plan alone pays for: each look past it is read at the level."""
+    (looks,) = _looks_caveats(_restated(kept, planned=planned, taken=taken, tests=[test]))
     (quote,) = looks.false_separation
     assert (quote.test, quote.row, quote.looks) == (test, row, taken)
     if row is None:
@@ -1257,8 +1328,28 @@ def test_the_caveat_quotes_the_row_measured_for_its_situation(
     assert quote.rate == max(others), "the procedure that errs more: how the looks were added is not stored"
 
 
-def test_an_aspect_read_by_both_tests_quotes_each_its_own_row(gained: ReportInput) -> None:
-    (looks,) = _looks_caveats(_restated(gained, planned=None, taken=3, tests=["bounded", "t"]))
+@pytest.mark.parametrize(
+    ("planned", "taken", "row"),
+    [
+        # A plan's t test looked at after a planner-sized extend is measured past the level.
+        (2, 2, "t, planner-sized, plan of 2"),
+        (2, 3, "t, planner-sized, plan of 2"),
+        # Each look with none planned pays for itself, measured to four of them.
+        (None, 5, None),
+    ],
+)
+def test_a_call_is_named_only_where_its_level_is_not_shown_over_the_looks(
+    gained: ReportInput, planned: int | None, taken: int, row: str | None
+) -> None:
+    (looks,) = _looks_caveats(_restated(gained, planned=planned, taken=taken, tests=["t"]))
+    assert f"{_ASPECT}/field_accuracy" in looks.readings
+    assert [quote.row for quote in looks.false_separation] == [row]
+    (paid,) = _looks_caveats(_restated(gained, planned=None, taken=4, tests=["t"]))
+    assert f"{_ASPECT}/field_accuracy" not in paid.readings and not paid.false_separation
+
+
+def test_an_aspect_read_by_both_tests_quotes_each_its_own_row(kept: ReportInput) -> None:
+    (looks,) = _looks_caveats(_restated(kept, planned=None, taken=3, tests=["bounded", "t"]))
     assert looks.false_separation == [_quoted("bounded", None, 3), _quoted("t", None, 3)]
     assert looks.false_separation[0].rate != looks.false_separation[1].rate
 
@@ -1309,6 +1400,18 @@ def _page_lines(bundle: AnalysisContextBundle) -> tuple[str, list[str], list[dic
     return head, [block.text for block in report.blocks if isinstance(block, DisclosureBlock)], rows
 
 
+#: The head over a family's likely ranges, and the line that states the level each is read at.
+_ADJUSTED = "Likely range (adjusted for {size} comparisons)"
+_READ_AT = (
+    "The {size} comparisons the campaign is decided on are adjusted together, so each likely range of theirs is read at "
+    "{level}."
+)
+
+
+def _levels(lines: list[str]) -> list[str]:
+    return [line for line in lines if "likely range" in line and " is read " in line]
+
+
 def _conditions(lines: list[str]) -> list[str]:
     return [line for line in lines if "looks the design plans" in line]
 
@@ -1327,32 +1430,37 @@ _GAIN_TWICE = dict(shift=0.08, seed="gain-0", pass_rates=(0.6, 0.8))
 
 def test_a_page_prints_a_plan_s_level_only_where_keeping_it_is_shown_and_otherwise_states_its_condition() -> None:
     """Within a plan of two looks, field accuracy is read by the t test, whose planner-sized extends are not shown to
-    hold the plan's level (``plan_kept``); the pass rates, on the bounded test, are. Read once, the plan is kept on
-    every test, and the head prints the joint level. Read twice, no head or cell prints it: one line states it with its
-    condition, which says the family's level is not shown and names the t-test reading behind that."""
+    hold the plan's level (``plan_kept``); the pass rates, on the sign-flip, are. Read once, the plan is kept on
+    every test, and the method states the level each likely range is read at. Read twice, no line states it: one states the
+    joint level with its condition, which says the family's level is not shown and names the t-test reading behind that. The
+    head says how many comparisons a range is adjusted for either way, and no level (owner ruling, 2026-12-25)."""
     once, _, _ = _bundle([("g1", 0, range(40))], planned=2, **_GAIN_TWICE)  # type: ignore[arg-type]
     twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], planned=2, **_GAIN_TWICE)  # type: ignore[arg-type]
     for bundle, taken in ((once, 1), (twice, 2)):
         looks = bundle.reading_scope.looks
-        assert looks is not None and (looks.planned, looks.taken, looks.tests) == (2, taken, ["bounded", "t"])
-    assert plan_kept("t", 2, 1) and plan_kept("bounded", 2, 2) and not plan_kept("t", 2, 2)
+        assert looks is not None and (looks.planned, looks.taken, looks.tests) == (
+            2,
+            taken,
+            ["bounded", "sign_flip", "t"],
+        )
+    assert plan_kept("t", 2, 1) and plan_kept("sign_flip", 2, 2) and not plan_kept("t", 2, 2)
 
     (family,) = once.multiple_comparisons.families
     head, lines, _ = _page_lines(once)
-    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)", (
-        "kept: the level is printed"
-    )
+    assert head == _ADJUSTED.format(size=family.family_size)
+    # Each range's own: the 95% the calls are held to together is no range's (owner ruling, 2026-12-24).
+    assert _levels(lines) == [_READ_AT.format(size=family.family_size, level="98.8%")], "kept: the level is stated"
     assert not _conditions(lines)
 
     (family,) = twice.multiple_comparisons.families
     bases = {comparison.name: comparison.interval_basis for comparison in family.comparisons}
     # An eval of one check: its pass rate is that check case for case, and the family holds it once, as the check.
-    assert bases["field_accuracy"] == "t" and bases["goal_state:ok"] == "bounded" and "passed" not in bases
+    assert bases["field_accuracy"] == "t" and bases["goal_state:ok"] == "sign_flip" and "passed" not in bases
     head, lines, rows = _page_lines(twice)
-    assert head == "Stricter interval", "not kept: the head prints no level"
-    assert not [row for row in rows if "adjusted for" in row["interval"]], "nor does any cell"
+    assert head == _ADJUSTED.format(size=family.family_size) and not _levels(lines), "not kept: no line states a level"
+    assert not [row for row in rows if "%" in row["interval"]], "nor does any cell"
     assert _conditions(lines) == [
-        f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together "
+        f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together "
         "over the 2 looks the design plans; it holds where each look's cases were fixed before its results, and is "
         "not shown where a look's cases were sized from an earlier reading, which is not shown to keep it for Field "
         "accuracy."
@@ -1365,33 +1473,33 @@ def test_looks_past_a_plan_or_short_counted_say_what_the_count_is_and_name_every
     name every reading of the family, whatever its test."""
     twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], planned=2, **_GAIN_TWICE)  # type: ignore[arg-type]
     (family,) = twice.multiple_comparisons.families
-    level = f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together"
+    level = f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together"
     head, lines, _ = _page_lines(_with_looks(twice, taken=3))
-    assert head == "Stricter interval"
+    assert head == _ADJUSTED.format(size=family.family_size) and not _levels(lines)
     assert _conditions(lines) == [
         f"{level} over the 2 looks the design plans; the most looks any contrast behind Field accuracy and Ok check "
         "had is 3, past the plan, so it is not shown."
     ]
     head, lines, _ = _page_lines(_with_looks(twice, lower_bound=True))
-    assert head == "Stricter interval"
+    assert head == _ADJUSTED.format(size=family.family_size) and not _levels(lines)
     assert _conditions(lines) == [
         f"{level} over the 2 looks the design plans; not every look behind Field accuracy and Ok check was counted, so "
         "more than planned may have been taken, and it is not shown."
     ]
 
 
-def test_a_page_of_families_kept_and_not_prints_each_kept_family_s_level_in_its_cells_and_none_in_the_others() -> None:
+def test_a_page_of_families_kept_and_not_states_the_kept_family_s_level_and_a_condition_for_the_other() -> None:
     """Two families on one aspect under a plan of two looks taken: the t test's (a family of one) is not shown to keep
-    the plan, the bounded test's is. Each cell of the kept family says its family's joint level; no cell of the other
-    says any, and its one condition line states the plan's level, a family of one's 95%, never its interval's 97.5% at
-    each look."""
+    the plan, the sign-flip's is. The method states the level the kept family's ranges are read at and nothing of the
+    other's, whose one condition line states the plan's level, a family of one's 95%, never its interval's 97.5% at each
+    look. No head or cell says any."""
     twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], planned=2, **_GAIN_TWICE)  # type: ignore[arg-type]
     (family,) = twice.multiple_comparisons.families
     look_alpha = family.look_alpha
     assert look_alpha is not None
     halves = [
-        [comparison for comparison in family.comparisons if comparison.interval_basis == "t"],
         [comparison for comparison in family.comparisons if comparison.interval_basis != "t"],
+        [comparison for comparison in family.comparisons if comparison.interval_basis == "t"],
     ]
     families = [
         family.model_copy(
@@ -1401,21 +1509,19 @@ def test_a_page_of_families_kept_and_not_prints_each_kept_family_s_level_in_its_
     ]
     comparisons = twice.multiple_comparisons.model_copy(update={"families": families})
     head, lines, rows = _page_lines(twice.model_copy(update={"multiple_comparisons": comparisons}))
-    assert head == "Stricter interval"
-    cells = {row["reading"]: row["interval"] for row in rows}
-    assert "adjusted for" not in cells["Field accuracy"] and "%" not in cells["Field accuracy"]
-    assert cells["Ok check"].endswith(" at 95% (adjusted for 2 comparisons)")
+    assert "%" not in head and not [row for row in rows if "%" in row["interval"]]
+    assert _levels(lines) == [_READ_AT.format(size=2, level="98.8%")]
     assert _conditions(lines) == [
-        "95% is the level the intervals are read to hold together over the 2 looks the design plans; it holds where "
+        "95% is the level the calls of better and worse are held to together over the 2 looks the design plans; it holds where "
         "each look's cases were fixed before its results, and is not shown where a look's cases were sized from an "
         "earlier reading, which is not shown to keep it for Field accuracy."
     ]
 
 
 def test_a_written_page_prints_no_level_where_its_plan_is_not_shown_kept() -> None:
-    """The written page's heads and level cells (``interval_level``) and ``{weakest.interval}`` print the family's
-    joint level where the plan is shown kept, and no level where it is not: never each interval's own level, which
-    holds no better over several looks (owner ruling, level in headings)."""
+    """The written page's heads and level cells (``interval_level``) print the level each interval is read at, and
+    ``{weakest.interval}`` the joint level a margin holds at, where the plan is shown kept, and no level where it is not:
+    neither holds any better over looks it did not pay for."""
     # Two checks, so the pass rate, which a margin's worst case is read on, is in the family and no one check's.
     bundle, campaign, _ = _bundle(
         [("g1", 0, range(20)), ("g2", 120, range(20, 40))],
@@ -1431,11 +1537,9 @@ def test_a_written_page_prints_no_level_where_its_plan_is_not_shown_kept() -> No
     assert written.aspect is not None and level is not None
 
     assert interval_level(level, written, looks_of(kept, written.aspect)) == (
-        f"95% (adjusted for {written.family_size} comparisons)"
+        f"{level_text(level)} (adjusted for {written.family_size} comparisons)"
     )
     assert joint_level(written, looks_of(kept, written.aspect)) == (0.95, written.family_size)
-    # Corrected from the first round, which pinned each interval's own level here (`level_text(level)`, 99.4%): that
-    # level holds no better over several looks than the joint one, and a head never prints it.
     assert interval_level(level, written, looks_of(unkept, written.aspect)) == UNSHOWN_PLAN_LEVEL
     assert not any(character.isdigit() for character in UNSHOWN_PLAN_LEVEL)
     assert joint_level(written, looks_of(unkept, written.aspect)) is None
@@ -1444,7 +1548,12 @@ def test_a_written_page_prints_no_level_where_its_plan_is_not_shown_kept() -> No
         return format_figure(resolve("weakest.interval", held), forms=PageForms.of(held))
 
     assert weakest(kept) == f"the 95% interval, adjusted for {written.family_size} comparisons"
-    assert weakest(unkept) == "the multiplicity-corrected interval"
+    # A margin is read by the bounded test, whose plan is shown kept whatever the calls' own test is; past the plan
+    # nothing is.
+    assert weakest(unkept) == weakest(kept)
+    assert weakest(_restated(unkept, planned=2, taken=3, tests=["bounded", "t"])) == (
+        "the multiplicity-corrected interval"
+    )
 
 
 #: The candidate arm's id on a written page built from :func:`_bundle` (:func:`_candidate_arm`).
@@ -1484,8 +1593,9 @@ def _written_level(held: ReportInput) -> dict[str, str]:
 def test_a_written_page_prints_no_level_for_a_family_of_one_where_its_plan_is_not_shown_kept(where: str) -> None:
     """A family of one states no joint level (``joint_guarantee``); under a plan of two looks its stated level, 97.5%,
     is the one each look reads at. Read twice on the t test, the plan is not shown kept, so the written page's level
-    cell and a chart's head print no level, as the aspect page's head prints none for the same family; kept, both
-    print its level. The plan's decision comes first for a family of any size."""
+    cell prints no level, as the aspect page's method states none for the same family; kept, it prints its level. The
+    plan's decision comes first for a family of any size. A chart's head names its range and no level either way (owner
+    ruling, 2026-12-25)."""
     bundle, campaign, _ = _bundle(
         [("g1", 0, range(20)), ("g2", 120, range(20, 40))],
         planned=2,
@@ -1494,19 +1604,21 @@ def test_a_written_page_prints_no_level_for_a_family_of_one_where_its_plan_is_no
     )
     (family,) = bundle.multiple_comparisons.families
     assert (family.family_size, family.interval_level) == (1, 0.975)
-    assert _page_lines(bundle)[0] == "Stricter interval", "the aspect page prints no level for this family"
+    head, lines, _ = _page_lines(bundle)
+    assert head == "Likely range" and not _levels(lines), "the aspect page prints no level for this family"
     unkept = _built(bundle, campaign)
     (written,) = unkept.contrast_families
     assert (written.family_size, written.level) == (1, "97.5%")
     assert plan_unshown(looks_of(unkept, written.aspect)) is not None
 
-    after = " intervals" if where == "chart head" else ""
-    assert _written_level(unkept)[where] == f"{UNSHOWN_PLAN_LEVEL}{after}"
-    assert _written_level(_restated(unkept, planned=2, taken=2, tests=["bounded"]))[where] == f"97.5%{after}"
+    kept = _restated(unkept, planned=2, taken=2, tests=["bounded"])
+    said = ("Likely range", "Likely range") if where == "chart head" else (UNSHOWN_PLAN_LEVEL, "97.5%")
+    assert (_written_level(unkept)[where], _written_level(kept)[where]) == said
 
 
 def test_the_one_decision_of_a_plan_s_keeping_reads_past_short_unrecorded_and_sized_looks() -> None:
-    """``caveats.unkept_plan`` decides for the caveat on looks and every page alike, planned or not (#1245). A page
+    """``caveats.unkept_plan`` decides for the caveat on looks and every page alike, planned or not (#1245). With none
+    planned each look pays for itself (owner ruling, 2026-12-24), so the level is shown as far as it was measured. A page
     (``plan_unshown``) parts from it only where looks were never recorded and none were planned: how the evidence was
     stored is no sign it was read twice, so the level stands and the caveat says, at method reach, what is not known."""
     assert unkept_plan(Looks(planned=2, taken=2, tests=["bounded"])) is None
@@ -1516,9 +1628,12 @@ def test_the_one_decision_of_a_plan_s_keeping_reads_past_short_unrecorded_and_si
     )
     assert unkept_plan(Looks(planned=2, taken=2, tests=["bounded", "t"])) == UnkeptPlan(2, 2, "sized", ("t",))
     assert unkept_plan(Looks(planned=2, recorded=False, evidence_changes=3)) == UnkeptPlan(2, None, "uncounted", ())
-    assert unkept_plan(Looks(planned=None, taken=2, tests=["t"])) == UnkeptPlan(None, 2, "past", ("t",))
-    # Corrected for #1245, from pins that a page qualified nothing with no plan, or with a plan of one look.
-    assert plan_unshown(Looks(planned=None, taken=2, tests=["t"])) == UnkeptPlan(None, 2, "past", ("t",))
+    assert unkept_plan(Looks(planned=None, taken=2, tests=["t"])) is None
+    assert unkept_plan(Looks(planned=None, taken=5, tests=["t"])) == UnkeptPlan(None, 5, "sized", ("t",))
+    assert plan_unshown(Looks(planned=None, taken=5, tests=["t"])) == UnkeptPlan(None, 5, "sized", ("t",))
+    assert plan_unshown(Looks(planned=None, taken=2, lower_bound=True, tests=["t"])) == UnkeptPlan(
+        None, 2, "uncounted", ("t",)
+    )
     assert plan_unshown(Looks(planned=1, taken=2, tests=["t"])) == UnkeptPlan(1, 2, "past", ("t",))
     assert plan_unshown(Looks(planned=None, taken=1, lower_bound=True, tests=["t"])) is None, "read once"
     assert plan_unshown(Looks(planned=None, recorded=False, evidence_changes=3, tests=["t"])) is None
@@ -1526,52 +1641,65 @@ def test_the_one_decision_of_a_plan_s_keeping_reads_past_short_unrecorded_and_si
     assert plan_unshown(Looks(planned=2, taken=3, tests=["t"])) == UnkeptPlan(2, 3, "past", ("t",))
 
 
-def test_a_family_read_again_with_no_plan_prints_no_level_and_one_sentence_says_why() -> None:
-    """#1245: read twice with no plan, a family is held to no less than one under a plan. No head or cell prints its
-    joint level, the disclosure says it of each look, and one sentence says why; read once, the page is unhedged."""
+def test_a_family_read_again_with_no_plan_states_its_level_while_the_looks_it_paid_for_are_all_there_were() -> None:
+    """#1245, by the owner's ruling of 2026-12-24: read twice with no plan, a family's second look spends its part of the
+    5%, so the method states its level. Where more looks may have been taken than were counted, no line states it, and one
+    sentence says why. No head or cell prints a level (owner ruling, 2026-12-25)."""
     once, _, _ = _bundle([("g1", 0, range(40))], **_GAIN_TWICE)  # type: ignore[arg-type]
     twice, _, _ = _bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_GAIN_TWICE)  # type: ignore[arg-type]
     (family,) = twice.multiple_comparisons.families
-    assert family.look_alpha is None and family.family_size > 1
+    assert family.look_alpha == pytest.approx(SIGNIFICANCE_ALPHA / 6) and family.family_size > 1
 
     head, lines, _ = _page_lines(once)
     assert once.reading_scope.looks is None
-    assert head == f"Stricter 95% interval (adjusted for {family.family_size} comparisons)"
-    assert not [line for line in lines if "each look" in line]
-    assert any(line.endswith("The family's intervals hold together at 95%.") for line in lines)
-
-    head, lines, rows = _page_lines(twice)
-    assert head == "Stricter interval"
-    assert not [row for row in rows if "adjusted for" in row["interval"]]
-    said = (
-        f"95% (adjusted for {family.family_size} comparisons) is the level the intervals are read to hold together at "
-        "each look; the most looks any contrast behind Field accuracy and Ok check had is {taken}, and the design "
-        "plans no second one, so it is not shown to hold over them."
+    # Each at its own level: half of the 5% over the rows Holm leaves standing, then a sixth of it.
+    assert head == _ADJUSTED.format(size=family.family_size)
+    assert _levels(lines) == [_READ_AT.format(size=family.family_size, level="98.8%")]
+    assert any(
+        "so this one, look 1, may spend half of that 5% and leaves the rest to later ones" in one for one in lines
     )
-    assert [line for line in lines if "is the level" in line] == [said.format(taken=2)]
-    assert any(line.endswith("The family's intervals hold together at 95% at each look.") for line in lines)
-    _, lines, _ = _page_lines(_with_looks(twice, lower_bound=True))
-    assert [line for line in lines if "is the level" in line] == [said.format(taken="at least 2")]
+
+    head, lines, _ = _page_lines(twice)
+    assert head == _ADJUSTED.format(size=family.family_size)
+    assert _levels(lines) == [_READ_AT.format(size=family.family_size, level="99.58%")]
+    assert any("this one, look 2, may spend one part in 6 of that 5% and leaves the rest" in one for one in lines)
+    assert not [line for line in lines if "is the level" in line or "not shown to hold" in line]
+
+    head, lines, rows = _page_lines(_with_looks(twice, lower_bound=True))
+    assert head == _ADJUSTED.format(size=family.family_size) and not _levels(lines)
+    assert not [row for row in rows if "%" in row["interval"]]
+    assert [line for line in lines if "is the level" in line] == [
+        f"95% (adjusted for {family.family_size} comparisons) is the level the calls of better and worse are held to together over "
+        "every look taken; not every look behind Field accuracy and Ok check was counted, so more may have been taken "
+        "than were paid for, and it is not shown."
+    ]
+    assert any("behave alike, which is not shown to hold over the looks taken." in one for one in lines)
 
 
-def test_a_written_page_read_again_with_no_plan_prints_no_level_for_a_family_of_any_size() -> None:
-    """#1245, on the written page: no head or cell prints a level for a family read twice unplanned, of several
-    comparisons or of one. A family of one corrects nothing, so its interval is each look's own, never "corrected"."""
+def test_a_written_page_read_again_with_no_plan_prints_the_level_its_looks_paid_for_and_none_past_what_is_shown() -> (
+    None
+):
+    """#1245, on the written page, by the owner's ruling of 2026-12-24: a look nobody planned pays for itself, so a cell
+    prints the level its intervals are read at; past the looks measured none does, for a family of several or of one. A
+    chart of them is headed by what they are and no level (owner ruling, 2026-12-25)."""
     launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
     several = _built(*_bundle(launches, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     (family,) = several.contrast_families
     assert family.level is not None
     looks = looks_of(several, family.aspect)
-    assert interval_level(family.level, family, looks) == UNSHOWN_PLAN_LEVEL
-    assert joint_level(family, looks) is None and joint_level(family) == (0.95, family.family_size)
+    assert interval_level(family.level, family, looks) == f"99.58% (adjusted for {family.family_size} comparisons)"
+    assert joint_level(family, looks) == joint_level(family) == (0.95, family.family_size)
+    fifth = looks_of(_restated(several, planned=None, taken=5, tests=["t"]), family.aspect)
+    assert interval_level(family.level, family, fifth) == UNSHOWN_PLAN_LEVEL and joint_level(family, fifth) is None
 
     one = _built(*_bundle(launches, stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
-    assert _written_level(one) == {
+    assert _written_level(one) == {"level cell": "99.17%", "chart head": "Likely range"}
+    assert _written_level(_restated(one, planned=None, taken=5, tests=["t"])) == {
         "level cell": UNSHOWN_LOOKS_LEVEL,
-        "chart head": f"{UNSHOWN_LOOKS_LEVEL} intervals",
+        "chart head": "Likely range",
     }
     read_once = _built(*_bundle([("g1", 0, range(40))], stripped=False, **_TWO_LOOKS_AND_A_GAIN)[:2])
-    assert _written_level(read_once) == {"level cell": "95%", "chart head": "95% intervals"}
+    assert _written_level(read_once) == {"level cell": "97.5%", "chart head": "Likely range"}
 
 
 def _cited(held: ReportInput, *keys: str) -> list[str]:
@@ -1590,25 +1718,34 @@ _LEVEL_KEYS = (
 
 
 def test_a_key_states_a_level_plainly_only_where_the_looks_taken_keep_it() -> None:
-    """#1244: a writer citing the family's alpha, its level or a contrast's gets it plainly where the comparison was
-    read once or its plan is shown kept, and otherwise said of what it does hold for."""
+    """#1244: a writer citing the family's alpha, its level or a contrast's gets it plainly where the looks taken are
+    shown to have paid for themselves, planned or not (owner ruling, 2026-12-24), and otherwise said of what it does hold
+    for."""
     launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
     unkept = _built(*_bundle(launches, planned=2, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     kept = _restated(unkept, planned=2, taken=2, tests=["bounded"])
     (family,) = unkept.contrast_families
-    (level,) = set(_cited(kept, *_LEVEL_KEYS))
-    assert level == family.level
+    assert family.level is not None
+    levels = [family.level] * 3 + [level_text(family.level)]
+    assert _cited(kept, *_LEVEL_KEYS) == levels
     assert _cited(kept, "family.alpha") == ["0.05"]
-    assert set(_cited(unkept, *_LEVEL_KEYS)) == {f"{level} at each look"}
+    assert _cited(unkept, *_LEVEL_KEYS) == [f"{level} at each look" for level in levels]
     assert _cited(unkept, "family.alpha") == ["0.05 over the 2 looks planned, which is not shown to hold"]
-    assert _cited(unkept, "family.disclosure") == [family.disclosure], "its own words already say what it rests on"
+    unshown = "whose versions behave alike, which is not shown to hold over the looks taken."
+    assert unshown in _cited(unkept, "family.disclosure")[0] and unshown not in (family.disclosure or "")
 
     unplanned = _built(*_bundle(launches, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     (family,) = unplanned.contrast_families
-    assert _cited(unplanned, "family.level") == [f"{family.level} at each look"]
-    assert all(said.endswith("% at each look") for said in _cited(unplanned, *_LEVEL_KEYS))
-    assert _cited(unplanned, "family.alpha") == ["0.05 at each look"]
-    assert "hold together at 95% at each look." in _cited(unplanned, "family.disclosure")[0]
+    assert _cited(unplanned, "family.level", "family.alpha", "family.disclosure") == [
+        family.level,
+        "0.05",
+        family.disclosure,
+    ]
+    fifth = _restated(unplanned, planned=None, taken=5, tests=["t"])
+    assert _cited(fifth, "family.level") == [f"{family.level} at each look"]
+    assert all(said.endswith("% at each look") for said in _cited(fifth, *_LEVEL_KEYS))
+    assert _cited(fifth, "family.alpha") == ["0.05 at each look"]
+    assert unshown in _cited(fifth, "family.disclosure")[0]
     once = _built(*_bundle([("g1", 0, range(40))], **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     assert not [said for said in _cited(once, *_LEVEL_KEYS) if "look" in said]
     assert _cited(once, "family.alpha", "family.disclosure") == ["0.05", once.contrast_families[0].disclosure]
@@ -1621,9 +1758,9 @@ def test_a_pass_rate_reading_s_level_is_the_one_its_interval_is_read_at() -> Non
     planned = _built(*_bundle(launches, planned=2, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
     assert _cited(_restated(planned, planned=2, taken=2, tests=["bounded"]), key) == ["97.5%"]
     unplanned = _built(*_bundle(launches, margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
-    assert _cited(unplanned, key) == ["95% at each look"]
+    assert _cited(unplanned, key) == ["99.17%"], "the second look may spend a sixth"
     once = _built(*_bundle([("g1", 0, range(40))], margin=0.05, second_check=True, **_GAIN_TWICE)[:2])  # type: ignore[arg-type]
-    assert _cited(once, key) == ["95%"]
+    assert _cited(once, key) == ["97.5%"], "and a first one half"
 
 
 def test_the_analyst_reads_a_family_s_level_as_a_writer_cites_it() -> None:
@@ -1671,6 +1808,59 @@ def test_a_family_naming_no_aspect_is_read_by_the_looks_of_every_aspect_it_cover
     assert _cited(beside, "families.0.level", "families.1.level") == [level, f"{level} at each look"]
 
 
+# --- a pass rate inside its margin, read again and again with no plan -------------------------------------------------
+
+
+def _read_after(looks: int) -> AnalysisContextBundle:
+    """Twenty cases an arm at each look, with no plan, held to a margin of 20 points."""
+    launches = [
+        Launch(arm, [1] * 20, at=60.0 * at, starts=20 * at) for at in range(looks) for arm in (NAMED_CONTROL, "v2")
+    ]
+    return campaign_at(launches, margin=20.0).bundles["billing"]
+
+
+def _where_v2_failed(read: AnalysisContextBundle, failed: Sequence[bool]) -> AnalysisContextBundle:
+    """The same evidence with v2 failing those cases, in their order, and the control none."""
+    control, v2 = read.scoreboard
+    kept = [float(not one) for one in failed]
+    passed = int(sum(kept))
+    return read.model_copy(
+        update={
+            "scoreboard": [control, v2.model_copy(update={"passed": passed, "failed": len(kept) - passed})],
+            "floor_contrasts": [
+                one.model_copy(update={"case_values": ([1.0] * len(kept), kept), "case_passed": None})
+                if one.reading == "trial"
+                else one
+                for one in read.floor_contrasts
+            ],
+        }
+    )
+
+
+def test_a_drop_as_big_as_the_margin_is_rarely_shown_inside_it_however_often_it_is_read() -> None:
+    """v2 truly loses exactly the margin, one case in five, the lost ones anywhere among the cases: the test bets on them in
+    their order, so a run of good ones comes to say what sorted cases never would. Read five times with no plan, the margin
+    is shown kept at some look in at most 1 campaign in 40, one side of the 1 in 20. A floor declared at the same points is
+    read at 95% at every look and is held in more of them, and wherever the margin is shown kept so is the floor."""
+    read = {looks: _read_after(looks) for looks in range(1, 6)}
+    floor = Floor(aspect="billing", clause=RateDrop(max_points=20.0))
+    draws, campaigns = SeededDraws(20261225), 200
+    margin_kept = floor_held = 0
+    for _ in range(campaigns):
+        failed = [draws.random() < 0.2 for _ in range(100)]
+        seen = []
+        for looks, scheduled in read.items():
+            evidence = _where_v2_failed(scheduled, failed[: 20 * looks])
+            arms = [board.variant_key for board in evidence.scoreboard]
+            status = read_floor(floor, floor_readings(evidence, *arms), control=NAMED_CONTROL, candidate="v2")
+            seen.append((margin_held(evidence, *arms), status.outcome == "held"))
+        assert all(held for inside, held in seen if inside)
+        margin_kept += any(inside for inside, _ in seen)
+        floor_held += any(held for _, held in seen)
+    assert margin_kept / campaigns <= 0.025, margin_kept
+    assert floor_held / campaigns > 0.04, "the control: these draws do pass a test that pays for no look"
+
+
 # --- the pages of campaigns looked at twice, pinned (#1246) -----------------------------------------------------------
 
 #: The pinned pages. ``python -m packages.evals.tests.test_looks`` writes them again; read the diff before keeping it.
@@ -1680,20 +1870,23 @@ _PAGES = Path(__file__).parent / "fixtures" / "looks_pages"
 def _pinned_page(planned: int | None) -> str:
     """What a campaign of two aspects prints of its levels: the scorecard, each aspect's contrasts and what is said
     under them, and the Methods paragraph. Under a plan of two looks both aspects are read twice, and the plan is shown
-    kept on the one the bounded test reads and not on the one the t test does. With no plan one is read once and the
-    other twice."""
+    kept on the one decided on its pass rate and not on the one the t test decides too, by its accuracy. With no plan one
+    is read once and the other twice, each paying for the looks it had. Every row is called with the other aspect's."""
     twice = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
     kept, unkept = ("kept", "not shown kept") if planned else ("read once", "read twice")
-    first, campaign, _ = _bundle(
+    stored: tuple[list[EvalRun], dict[str, list[EvalResult]]] = ([], {})
+    _, campaign, _ = _bundle(
         twice if planned else [("g1", 0, range(40))],
         planned=planned,
         label=kept,
-        ranged=True,
+        decided_on=["passed"],
+        beside=stored,
         **_GAIN_TWICE,  # type: ignore[arg-type]
     )
-    second, other, _ = _bundle(twice, planned=planned, label=unkept, **_GAIN_TWICE)  # type: ignore[arg-type]
+    _, other, _ = _bundle(twice, planned=planned, label=unkept, beside=stored, **_GAIN_TWICE)  # type: ignore[arg-type]
     campaign = campaign.model_copy(update={"aspects": [*campaign.aspects, *other.aspects]})
-    bundles = {kept: first, unkept: second}
+    assembled = assemble_aspects(campaign, storage=ToyhostStorage(*stored), profile=_unranged_accuracy())
+    bundles = {bundle.aspect: bundle for bundle in assembled}
     read = campaign_readings(campaign, bundles, arms=[*campaign.arms, _candidate_arm()])
     reports = {
         label: build_code_only_report(bundle, assembled_at=_stamp(0), arm_labels=read.arm_labels())
@@ -1708,8 +1901,8 @@ def _pinned_page(planned: int | None) -> str:
     said: list[str] = []
     for title, lines in sections:
         if title == "### Aspect methods":
-            # The table of the evidence and the test setup say nothing of a level; the stricter test's notes do.
-            lines = lines[lines.index(STRICTER_LEAD) :]
+            # The table of the evidence and the test setup say nothing of a level; the notes on what is called do.
+            lines = lines[lines.index(CALLED_LEAD_DECIDED) :]
         elif title not in ("## Scorecard", f"## {kept}", f"## {unkept}", "### Contrasts", "## Methods"):
             continue
         said += [title, *lines]
@@ -1722,33 +1915,39 @@ def test_the_page_of_a_campaign_looked_at_twice_is_the_one_pinned(name: str, pla
 
 
 def test_a_campaign_s_scorecard_states_its_plan_s_error_rate_only_where_keeping_it_is_shown() -> None:
-    """The scorecard's pass rates are read on the bounded test. Two looks within a plan of two are shown kept, and the
-    Methods paragraph states the error rate; within a plan of four no planner-sized row measured it, so the rate is not
-    stated and one line states the level with its condition, naming the aspect's pass rate."""
-    for planned, kept in ((2, True), (4, False)):
+    """Pass rates are called by the count of luck. Two looks within a plan of two are shown kept on it, and the Methods
+    paragraph states the error rate. Within a plan of four no planner-sized row measured it, and a campaign decided on
+    accuracy too is read by the t test, which is not shown to keep either: the rate is not stated, and one line states
+    the level with its condition, naming each reading behind that."""
+    for planned, decided_on, unshown in (
+        (2, ["passed"], None),
+        (4, ["passed"], "the pass rate on b"),
+        (2, None, "Field accuracy on b"),
+    ):
         bundle, campaign, _ = _bundle(
             [("g1", 0, range(20)), ("g2", 120, range(20, 40))],
             planned=planned,
             shift=0.08,
             seed="gain-0",
             pass_rates=(0.6, 0.85),
+            decided_on=decided_on,
         )
         arms = [*campaign.arms, _candidate_arm()]
         read = campaign_readings(campaign, {_ASPECT: bundle}, arms=arms)
-        assert read.planned_looks == planned
         reports = {_ASPECT: build_code_only_report(bundle, assembled_at=_stamp(0), arm_labels=read.arm_labels())}
         page = build_campaign_report(campaign, read, reports)
         (methods,) = [
             block.text
             for block in page.blocks
-            if isinstance(block, DisclosureBlock) and block.section == "methods" and "is read at" in block.text
+            if isinstance(block, DisclosureBlock) and block.section == "methods" and " is read " in block.text
         ]
-        assert ("the chance of being wrongly shown better" in methods) is kept, planned
-        if not kept:
+        assert ("wrongly shown better or worse is at most 5%" in methods) is (unshown is None), planned
+        if unshown is not None:
+            level = "95%" if read.family_size == 1 else f"95% (adjusted for {read.family_size} comparisons)"
             assert (
-                "95% is the level the intervals are read to hold together over the 4 looks the design plans; it holds "
-                "where each look's cases were fixed before its results, and is not shown where a look's cases were "
-                "sized from an earlier reading, which is not shown to keep it for the pass rate on b."
+                f"{level} is the level the calls of better and worse are held to together over the {planned} looks the "
+                "design plans; it holds where each look's cases were fixed before its results, and is not shown where "
+                f"a look's cases were sized from an earlier reading, which is not shown to keep it for {unshown}."
             ) in methods
 
 
@@ -1766,9 +1965,7 @@ def _read_past(shape: Shape, planned: int | None) -> CampaignReport:
         )
         for label, report in shape.reports.items()
     }
-    under = {"look_alpha": looks_alpha(planned), "planned_looks": planned} if planned else {}
-    readings = shape.readings.model_copy(update=under)
-    return build_campaign_report(shape.campaign, readings, reports)
+    return build_campaign_report(shape.campaign, shape.readings, reports)
 
 
 def _glyph_key(page: CampaignReport) -> str:
@@ -1776,52 +1973,38 @@ def _glyph_key(page: CampaignReport) -> str:
     return key
 
 
-def test_a_change_of_several_candidates_past_its_plan_states_each_arm_s_level_and_that_none_runs_across_arms() -> None:
-    """s1 reads three candidates on three aspects, each candidate's rows corrected across its own aspects only. Past
-    its plan, the Methods paragraph states no error rate, says the level is each arm's intervals' (never that the
-    intervals hold together), and keeps the sentence that the correction does not run across the arms, with no rate;
-    the glyph key prints no level."""
+def test_the_line_under_a_matrix_names_what_its_marks_draw_and_what_a_declared_margin_s_band_is() -> None:
+    """Each mark draws the change's likely range, as the next table heads it; where a margin is declared the band beside it
+    is that margin, and only there does the line say so."""
+    launched = [Launch(NAMED_CONTROL, raised(0)), Launch("v2", raised(9))]
+    plain, declared = (_glyph_key(campaign_at(launched, planned=1, margin=margin).report) for margin in (None, 80.0))
+    drawn = f"Each mark is v2's change from {NAMED_CONTROL} (the tick) with its likely range;"
+    assert plain.endswith(f"{drawn} right is better.")
+    assert declared.endswith(f"{drawn} the band is the margin; right is better.")
+
+
+def test_a_change_of_several_candidates_states_the_chance_of_any_wrong_call_however_often_it_is_read() -> None:
+    """Owner ruling, 2026-12-24: every row a campaign is decided on is corrected together, across its candidates, its
+    aspects and its looks. So the Methods paragraph states one chance, that anything is wrongly called: read once, read again
+    with no plan, since each look pays for its calls, and past a plan, since nothing is left to call with. The glyph key
+    prints none on any (owner ruling, 2026-12-25)."""
     shape = s1_change()
-    assert _glyph_key(shape.page()).endswith("with its 95% interval (adjusted for 3 comparisons); right is better."), (
-        "no plan: the key states the joint level"
-    )
-    unplanned = _read_past(shape, None)
-    assert _glyph_key(unplanned).endswith("with its interval; right is better.")
-    assert (
-        "95% (adjusted for 3 comparisons) is the level each arm's intervals are read to hold together at each look; "
-        "the most looks any contrast behind the pass rate on billing, the pass rate on tone and the pass rate on "
-        "refunds had is 3, and the design plans no second one, so it is not shown to hold over them."
-    ) in campaign_report_markdown(unplanned)
-    assert "at most 2.5%" not in campaign_report_markdown(unplanned)
-    page = _read_past(shape, 2)
-    methods = campaign_report_markdown(page)
-    assert (
-        "95% (adjusted for 3 comparisons) is the level each arm's intervals are read to hold together over the 2 looks "
-        "the design plans; the most looks any contrast behind the pass rate on billing, the pass rate on tone and the "
-        "pass rate on refunds had is 3, past the plan, so it is not shown."
-    ) in methods
-    assert "the intervals are read to hold together" not in methods
-    assert (
-        "The correction does not run across the 3 arms, so some arm is wrongly shown better more often than any one "
-        "arm is, and likewise for worse."
-    ) in methods
-    assert "up to 7.5%" not in methods and "at most 2.5%" not in methods
-    assert _glyph_key(page).endswith("with its interval; right is better.")
+    for page in (shape.page(), _read_past(shape, None), _read_past(shape, 2)):
+        assert _glyph_key(page).endswith("with its interval; the band is the margin; right is better.")
+        said = campaign_report_markdown(page)
+        assert "the chance that anything is wrongly shown better or worse is at most 5%" in said
+        assert "past the plan, so it is not shown" not in said
 
 
-def test_a_choice_past_its_plan_states_its_pairs_level_with_its_condition() -> None:
-    """s2's pairs are one step-down over every pair, so the level is the intervals' together; past the plan, the note
-    under the pairs states it with its condition, in place of saying they hold together at it."""
+def test_a_choice_past_its_plan_states_no_level_its_pairs_are_called_at() -> None:
+    """s2's pairs are one step-down over every pair, so the level is the intervals' together; past the plan none is judged,
+    so no line says what a call is read at, and the first says which read this is."""
     shape = s2_choice()
-    held = "The intervals hold together at 95% (adjusted for 3 comparisons)."
+    held = "Which arm is shown better is read at 95% (adjusted for 3 comparisons)."
     assert held in campaign_report_markdown(shape.page()).splitlines()
     said = campaign_report_markdown(_read_past(shape, 2))
-    assert held not in said.splitlines()
-    assert (
-        "95% (adjusted for 3 comparisons) is the level the intervals are read to hold together over the 2 looks the "
-        "design plans; the most looks any contrast behind the pass rate on answers had is 3, past the plan, so it is "
-        "not shown."
-    ) in said.splitlines()
+    assert held not in said.splitlines() and "past the plan, so it is" not in said
+    assert "**No pair is judged, since this is read 3 of a plan of 2. " in said
 
 
 def test_a_second_look_at_an_aspect_that_claims_nothing_qualifies_the_method_only() -> None:
@@ -1890,22 +2073,24 @@ def test_a_campaign_extended_after_the_record_raises_at_report_reach_with_the_lo
 
 
 def test_a_campaign_whose_looks_were_recorded_gets_a_count_and_a_rate() -> None:
-    """The same two launches, recorded: a count of looks, and the rate measured for it."""
-    built = _built(*_bundle([("g1", 0, range(20)), ("g2", 120, range(20, 40))], **_TWO_LOOKS_AND_A_GAIN)[:2])
+    """The same two launches, recorded, on an aspect that holds the candidate to a floor it keeps: a count of looks,
+    and the rate measured for that claim, which no look pays for."""
+    launches = [("g1", 0, range(20)), ("g2", 120, range(20, 40))]
+    built = _built(*_bundle(launches, pass_rates=(0.9, 0.95), floors=[RateDrop(max_points=60.0)])[:2])
     (looks,) = _looks_caveats(built)
     assert looks.looks is not None and looks.looks.taken == 2
     assert looks.false_separation and all(quote.rate is not None for quote in looks.false_separation)
 
 
-def test_a_reference_outside_the_campaign_s_own_sizes_quotes_no_rate(gained: ReportInput) -> None:
+def test_a_reference_outside_the_campaign_s_own_sizes_quotes_no_rate(kept: ReportInput) -> None:
     """A launch smaller than any simulated, or a step larger than the simulated cap: the reference does not cover the
     campaign, so it is named with its setting and no rate is quoted. Within the setting, the rate is quoted."""
     for sizes in ({"launched": 10}, {"launched": 60}, {"launched": 20, "largest_step": 150}):
-        (looks,) = _looks_caveats(_restated(gained, planned=None, taken=3, tests=["t"], **sizes))
+        (looks,) = _looks_caveats(_restated(kept, planned=None, taken=3, tests=["t"], **sizes))
         (quote,) = looks.false_separation
         assert (quote.rate, quote.upper, quote.unquoted) == (None, None, "outside_setting"), sizes
         assert quote.setting is not None and quote.launched == [20, 40] and quote.largest_step == 100
-    (looks,) = _looks_caveats(_restated(gained, planned=None, taken=3, tests=["t"], launched=30, largest_step=100))
+    (looks,) = _looks_caveats(_restated(kept, planned=None, taken=3, tests=["t"], launched=30, largest_step=100))
     (quote,) = looks.false_separation
     assert quote.rate is not None and quote.unquoted is None
 

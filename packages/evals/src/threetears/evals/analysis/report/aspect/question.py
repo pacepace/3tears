@@ -268,7 +268,7 @@ def _contrast_blocks(
     leads_read: Sequence[Verdict] = (),
 ) -> list[ReportBlock]:
     """The contrasts against the control, their charts, the guardrails, and the readings by stratum and label, in the
-    page's ``forms``; the leads beside declared primary readings (``leads_read``) in a table of their own.
+    page's ``forms``; the leads (``leads_read``) in a table of their own.
 
     Engine text that explains how they were tested goes to the methods' closed ``Disclosures`` fold.
     """

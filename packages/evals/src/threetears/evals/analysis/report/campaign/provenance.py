@@ -32,7 +32,7 @@ found by the marks those carry, never by their words.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from typing import Final, Literal
 
 from threetears.evals.analysis.arms import arm_names, short_digest
@@ -48,11 +48,15 @@ from threetears.evals.analysis.report.campaign.aa_words import (
 )
 from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
+from threetears.evals.analysis.report.aspect.contrasts import RANGE_LEVEL_ANCHOR
 from threetears.evals.analysis.report.campaign.warnings import listed, where
 from threetears.evals.analysis.floors import floor_statement
+from threetears.evals.analysis.promise import is_whole_campaign, promise
 from threetears.evals.analysis.report.forms import PageForms
-from threetears.evals.analysis.report.keys.luck import comparison_change
-from threetears.evals.analysis.report.luck_words import HOW_TO_READ_LUCK
+from threetears.evals.analysis.comparison_luck import decided_family
+from threetears.evals.analysis.report.keys.luck import ChangeLuck, comparison_change, luck_explained
+from threetears.evals.analysis.report.luck_words import says_luck, shown_means
+from threetears.evals.analysis.significance import read_share
 from threetears.evals.analysis.report.model import (
     DisclosureBlock,
     DisclosureSource,
@@ -82,7 +86,7 @@ __all__ = [
 ]
 
 #: The line in the question's place where a campaign that compares arms asks none: what the page is, said once, so
-#: no reading under it says it again. The glossary's ``exploratory`` says what that makes its readings.
+#: no reading under it says it again. The glossary's ``exploratory`` says what then decides it.
 _EXPLORATORY = "Exploratory comparison."
 
 #: A report-wide disclosure's kind, each with a line on the first screen.
@@ -149,25 +153,97 @@ _PROVENANCE_TABLES = frozenset({"criteria_set", "test_setup"})
 
 #: The mark of the line that explains luck, which a campaign's page or the written report it sits in says once.
 LUCK_ANCHOR = "how-to-read-luck"
+#: The mark of the line under it, on what "shown" promises.
+_SHOWN_ANCHOR = "what-shown-means"
 
 
-def luck_blocks(bundles: Sequence[AnalysisContextBundle], *, section: Literal["header", "answer"]) -> list[ReportBlock]:
-    """The one line that explains the luck figure and its bands, near the top of the page; nothing where no comparison
-    the page lays out holds one (one under the case floor states no change).
+def luck_blocks(
+    bundles: Sequence[AnalysisContextBundle],
+    *,
+    names: AspectNames,
+    section: Literal["header", "answer"],
+    pairs: Mapping[str, Sequence[ChangeLuck]] | None = None,
+    rowed: bool = True,
+    led: str = "",
+    whole: bool = True,
+    in_parts: Collection[str] = (),
+) -> list[ReportBlock]:
+    """The line that explains the luck figure and its bands, near the top of the page, then what "shown" promises where a
+    campaign is decided on what it lays out. It stands wherever a comparison that is judged holds a figure, in a row of the
+    page's own table or not (a quick comparison whose graders all give numbers has no such row), and wherever the page's first
+    line speaks of luck (:func:`~threetears.evals.analysis.report.luck_words.says_luck`), over a lead too. Nothing where the
+    page prints none: no comparison there holds one (one under the case floor states no change), only leads do and no row or
+    first line gives theirs, or an arm is read in parts (one per answering model), which only a fold lays out.
 
     :param bundles: The evidence the page reads.
-    :param section: Where the page's lead is, which the line follows.
-    :return: The line, or nothing.
+    :param names: What the page calls each aspect.
+    :param section: Where the page's lead is, which the lines follow.
+    :param pairs: The luck of each pair of versions compared, by aspect, where the campaign names no control
+        (:func:`~threetears.evals.analysis.report.campaign.scorecard.pair_lucks`).
+    :param rowed: Whether a row of the page's own table prints a figure, a lead's among them.
+    :param led: The page's first line, as printed.
+    :param whole: Whether ``bundles`` are every aspect of the campaign, as its own page's are. An aspect's own page holds one,
+        and says how often the campaign would call anything only where no other aspect could change it
+        (:func:`~threetears.evals.analysis.promise.is_whole_campaign`).
+    :param in_parts: The aspects where an arm is read in parts (``CampaignReadings.answer_splits``), whose other arms have
+        their figures in the page's table.
+    :return: The lines, or nothing.
     """
-    held = any(
-        PageForms.small_n(comparison) is None and comparison_change(bundle, comparison) is not None
+    on = {
+        bundle.aspect: [
+            change
+            for family in bundle.multiple_comparisons.stated_families()
+            for comparison in family.comparisons
+            if PageForms.small_n(comparison) is None and (change := comparison_change(bundle, comparison)) is not None
+        ]
         for bundle in bundles
-        for family in bundle.multiple_comparisons.stated_families()
-        for comparison in family.comparisons
+    }
+    paired = bool(pairs) and not any(on.values())
+    if paired:
+        on = {aspect: list(changes) for aspect, changes in (pairs or {}).items()}
+    held = [change for changes in on.values() for change in changes]
+    judged = any(
+        not change.lead and not change.silent
+        for bundle in bundles
+        if bundle.aspect not in in_parts
+        for change in on[bundle.aspect]
     )
-    if not held:
+    if not held or not (rowed or paired or judged or says_luck(led)):
         return []
-    return [DisclosureBlock(section=section, source="comparisons", text=HOW_TO_READ_LUCK, anchor=LUCK_ANCHOR)]
+    over = next((change.over for change in held if change.over is not None), None)
+    decided = [family for bundle in bundles if (family := decided_family(bundle)) is not None]
+    said = luck_explained(
+        {names(aspect): changes for aspect, changes in on.items()},
+        rereads=_read_again(bundles) if paired else any(family.look_alpha is not None for family in decided),
+    )
+    means = _shown_said(bundles, pairs=paired, whole=whole) if over is not None else ""
+    return [
+        DisclosureBlock(section=section, source="comparisons", text=said, anchor=LUCK_ANCHOR),
+        *([DisclosureBlock(section=section, source="comparisons", text=means, anchor=_SHOWN_ANCHOR)] if means else []),
+    ]
+
+
+def _read_again(bundles: Sequence[AnalysisContextBundle]) -> bool:
+    """Whether a campaign may be read more than once, so that a read spends only a part of its 1 in 20."""
+    looks = [one.reading_scope.looks for one in bundles]
+    return any(one is None or read_share(one.planned, one.taken) < 1 for one in looks)
+
+
+def _shown_said(bundles: Sequence[AnalysisContextBundle], *, pairs: bool, whole: bool) -> str:
+    """What "shown" promises over a campaign's aspects (:func:`~threetears.evals.analysis.report.luck_words.shown_means`);
+    empty where an aspect does not count its cases. Without the campaign's other aspects a rate is left out, though why there
+    is none to give is said whichever aspect it is of."""
+    cases = [
+        board.depth.cases
+        for bundle in bundles
+        for board in bundle.scoreboard
+        if board.depth is not None and board.depth.cases
+    ]
+    if not cases:
+        return ""
+    promised = promise(bundles, pairs=pairs)
+    rate = whole or promised.at_most is None or all(map(is_whole_campaign, bundles))
+    return shown_means(promised.at_most, fewest=min(cases), unknown=promised.unknown, apart=promised.apart, rate=rate)
 
 
 def question_blocks(campaign: EvalCampaign, *, compares: bool) -> list[ReportBlock]:
@@ -193,21 +269,7 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
     named = names if names is not None else AspectNames.of(bundles)
     lines: list[tuple[_Kind, str]] = []
     if late := [bundle for bundle in bundles if bundle.reading_scope.late_criteria]:
-        on = where([named(bundle.aspect) for bundle in late], total)
-        unrecorded = any(
-            criterion.set_at is None for bundle in late for criterion in bundle.reading_scope.late_criteria
-        )
-        held = {criterion.criterion for bundle in late for criterion in bundle.reading_scope.late_criteria}
-        # In the order a design declares them: the aspect, the control, the margin, then its bars, guardrails, floors.
-        kinds = [kind for kind in _LATE_NOUNS if kind in held]
-        # Past three kinds the line says criteria, and the table one step down names each.
-        what = f"The {listed([_LATE_NOUNS[kind] for kind in kinds])}" if len(kinds) <= 3 else "Criteria"
-        several = len(kinds) > 1 or any(
-            sum(criterion.criterion == kinds[0] for criterion in bundle.reading_scope.late_criteria) > 1
-            for bundle in late
-        )
-        line = _LATE_LINE[unrecorded]["other" if several else "one"]
-        lines.append(("late", line.format(what=what, where=on)))
+        lines.append(("late", _late_line(late, [named(bundle.aspect) for bundle in late], total)))
     if untimed := [bundle for bundle in bundles if bundle.reading_scope.untimed_results]:
         count = sum(bundle.reading_scope.untimed_results for bundle in untimed)
         on = where([named(bundle.aspect) for bundle in untimed], total)
@@ -228,6 +290,34 @@ def _lines(bundles: Sequence[AnalysisContextBundle], names: AspectNames | None =
     if short:
         lines.append(("pass", _PASS_LINE.format(where=where(short, total))))
     return lines
+
+
+def _late_line(late: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
+    """The first screen's one line on the criteria set after the results, naming what was: an aspect as what was chosen, by
+    its name, with its own criteria beside it, and with no aspect among them each criterion by the aspects it is on."""
+    criteria = [criterion for bundle in late for criterion in bundle.reading_scope.late_criteria]
+    held = {criterion.criterion for criterion in criteria}
+    # In the order a design declares them: the aspect, the control, the margin, then its bars, guardrails, floors.
+    kinds = [kind for kind in _LATE_NOUNS if kind in held]
+    nouns = [_LATE_NOUNS[kind] for kind in kinds]
+    unrecorded = any(criterion.set_at is None for criterion in criteria)
+    # Past three kinds the line says criteria, and the table one step down names each. So it does where some of the aspects
+    # were themselves chosen late and others hold another criterion that was: no one sentence is true of both.
+    chosen_late = [any(one.criterion == "aspect" for one in bundle.reading_scope.late_criteria) for bundle in late]
+    named = len(kinds) <= 3 and (all(chosen_late) or not any(chosen_late))
+    if named and any(chosen_late):
+        some = 1 < len(names) < total
+        whose = "their" if some else "its"
+        which = f"The aspect {names[0]}" if len(names) == 1 else where(names, total) if some else "Each aspect"
+        what = listed([which, *(f"{whose} {noun}" for noun in nouns[1:])])
+        return _LATE_ASPECT_LINE[unrecorded]["other" if some or len(kinds) > 1 else "one"].format(
+            what=what, whose=whose
+        )
+    several = len(kinds) > 1 or any(
+        sum(criterion.criterion == kinds[0] for criterion in bundle.reading_scope.late_criteria) > 1 for bundle in late
+    )
+    what = f"The {listed(nouns)}" if named else "Criteria"
+    return _LATE_LINE[unrecorded]["other" if several else "one"].format(what=what, where=where(names, total))
 
 
 def _aa_line(opened: Sequence[AnalysisContextBundle], names: Sequence[str], total: int) -> str:
@@ -283,6 +373,20 @@ _LATE_LINE = {
         "fixed in advance.",
         "other": "{what} on {where} were set after its results existed or have no recorded time, so they are not "
         "shown fixed in advance.",
+    },
+}
+#: The same line where an aspect is among them. What is recorded of an aspect is when it was put to the campaign's question,
+#: so it is said to be chosen, never set on itself.
+_LATE_ASPECT_LINE = {
+    False: {
+        "one": "{what} was chosen after {whose} results existed, so it was not fixed in advance.",
+        "other": "{what} were chosen after {whose} results existed, so they were not fixed in advance.",
+    },
+    True: {
+        "one": "{what} was chosen after {whose} results existed or has no recorded time, so it is not shown fixed in "
+        "advance.",
+        "other": "{what} were chosen after {whose} results existed or have no recorded time, so they are not shown "
+        "fixed in advance.",
     },
 }
 #: The line for results with no time that can be ordered, by count form.
@@ -796,7 +900,7 @@ def for_the_campaign(report: Report, *, alone: bool = False) -> Report:
     :param alone: Whether the fold is laid out without the campaign's own blocks.
     :return: The page without them.
     """
-    marks = {LUCK_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
+    marks = {LUCK_ANCHOR, _SHOWN_ANCHOR, RANGE_LEVEL_ANCHOR, *_CAVEAT_ANCHORS.values(), *_SETUP_ANCHORS.values()} - (
         {_SETUP_ANCHORS["judge"]} if alone else set()
     )
     kept = [

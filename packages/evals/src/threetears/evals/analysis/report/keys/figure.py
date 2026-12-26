@@ -10,6 +10,7 @@ from dataclasses import dataclass, field
 from typing import Literal, get_args
 
 from threetears.evals.analysis.report.figures import PER_MILLION_REPLIES, PER_THOUSAND_LABEL, PER_THOUSAND_REPLIES
+from threetears.evals.analysis.report.luck_words import LEAD, LUCK_TAGS
 from threetears.evals.analysis.report.number_forms.kinds import Role
 
 
@@ -66,8 +67,9 @@ _FILTER_MEANS: dict[str, str] = {
     "usd_whole": "the same as `usd`, which writes whole dollars from $100",
     "words": "a count spelled as a word up to twenty, in grouped digits above",
     "said": "on a luck figure alone, the figure as it completes `luck alone would do this`",
-    "tag": "on a luck figure alone, its band as the short tag a finding carries in parentheses: `clear` (under 1%), "
-    "`likely` (1% to 10%) or `could be chance` (over 10%)",
+    "tag": "on a luck figure alone, what its gap comes to, as the short tag a finding carries in parentheses: "
+    f"`{LUCK_TAGS['shown']}`, `{LUCK_TAGS['likely']}`, `{LUCK_TAGS['chance']}`, or `{LEAD}` where the campaign is not "
+    "decided on it",
 }
 
 #: The unit a cost read as a multiple of another is written in.
@@ -193,7 +195,8 @@ class Figure:
 
     ``luck`` marks how often luck alone would give a contrast's delta, a share read in the words
     :mod:`~threetears.evals.analysis.report.luck_words` holds and no other: a percent of one decimal would print a tiny
-    one as ``0%``, or as a string of zeros, and one near a band's edge as the next band's.
+    one as ``0%``, or as a string of zeros, and one near a band's edge as the next band's. ``luck_tag`` is what its gap
+    comes to, as a finding tags it; empty for a figure no comparison's words go with.
     """
 
     path: str
@@ -221,6 +224,8 @@ class Figure:
     distance: bool = field(default=False, compare=False, repr=False)
     joint: tuple[float, int] | None = field(default=None, compare=False, repr=False)
     luck: bool = field(default=False, compare=False, repr=False)
+    luck_over: int | None = field(default=None, compare=False, repr=False)
+    luck_tag: str = field(default="", compare=False, repr=False)
 
 
 def _count(path: str, value: int) -> Figure:

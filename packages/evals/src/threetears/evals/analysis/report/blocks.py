@@ -232,7 +232,7 @@ VERDICT_OUTCOMES: dict[str, frozenset[str]] = {
 
 #: Why a verdict came out as it did, as a code a program branches on (``reason_detail`` says it in words where
 #: there is more to say). A contrast: ``separated`` (its Holm-adjusted p is below α and its interval excludes 0),
-#: ``inside_margin`` (the equivalence test shows the difference inside the margin), ``no_margin`` (not separated,
+#: ``inside_margin`` (the difference is shown inside the margin, whether or not it is also shown worse), ``no_margin`` (not separated,
 #: and with no margin it could not be shown equivalent), ``margin_untested`` (not separated, a margin is declared
 #: and no equivalence test could run), ``not_inside_margin`` (not separated, and the equivalence test did not show
 #: it inside the margin), ``untestable`` (no test could run), ``too_few_cases`` (an arm had fewer cases than a rate
@@ -265,13 +265,14 @@ class Verdict(EvalDocumentModel):
 
     The source of truth for every verdict the report prints: the contrasts table's ``verdict`` cell and the
     guardrails table's ``decision`` cell are each a verdict's :attr:`words`, rendered from it, never the reverse; an
-    contrast's cell in its short form (``likely worse``), since its row names both arms and has a column for its luck.
+    contrast's cell in its short form (``shown worse``), since its row names both arms and has a column for its luck.
     """
 
     kind: VerdictKind = Field(description="A contrast against the control, a bar on one cell, or a guardrail.")
     outcome: ContrastOutcome | BarOutcome | GuardrailOutcome = Field(
         description=(
-            "What it came to. A contrast: improved, regressed, equivalent, not_separated (says nothing about whether "
+            "What it came to. A contrast: improved, regressed, equivalent (its difference is shown inside the margin, "
+            "one shown worse included, which `words` then says), not_separated (says nothing about whether "
             "the arms differ) or untested. A bar: cleared, missed, undecided, no_interval or no_data. A guardrail: "
             "held, breached or undecided. `undecided`, `no_interval`, `no_data`, `not_separated` and `untested` "
             "are never a pass."
@@ -296,7 +297,7 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "The aspect whose question's family tested a contrast; None for the family of an aspect asked no question, "
-            "and for a bar or guardrail."
+            "and for a bar or guardrail. A campaign's verdicts each name the aspect they were read on."
         ),
     )
     delta: float | None = Field(default=None, description="Arm mean minus control mean; None for a bar.")
@@ -321,8 +322,10 @@ class Verdict(EvalDocumentModel):
         exclude_if=lambda value: not value,
         description=(
             "Whether an undecided contrast on the reading the advice is read on holds strong evidence that the arm is "
-            "worse than the control (10 or more), while its advice is to keep the control. "
-            "Never a decision: `outcome` is. An arm identical to the control reads so at most one time in ten."
+            "worse than the control (10 or more for each comparison tested together, 20 on a score with no question or "
+            "one set after the results), while its advice is to keep the control. "
+            "Never a decision: `outcome` is. With every arm identical to the control, any reads so at most one time in "
+            "ten."
         ),
     )
     value: float | None = Field(default=None, description="A bar's cell value; None otherwise.")
@@ -338,8 +341,10 @@ class Verdict(EvalDocumentModel):
         default=None,
         description=(
             "Where the margin came from: `measure` = the measure's declared materiality threshold; `run` = a margin "
-            "every run declared at launch on a core rate measure; `campaign` = a judged guardrail's margin its "
-            "campaign declares (`guardrail_margins`). None when no margin was declared."
+            "every run declared at launch on a core rate measure; `campaign` = one its campaign declares: a judged "
+            "guardrail's (`guardrail_margins`), or the drop its aspect accepts on the pass rate or on the reading "
+            "a quick comparison's question is asked of. None when no margin "
+            "was declared."
         ),
     )
     materiality: Literal["material", "immaterial"] | None = Field(
@@ -348,6 +353,43 @@ class Verdict(EvalDocumentModel):
     )
     guardrail: bool = Field(
         default=False, description="Whether the reading is a guardrail — true exactly for a guardrail verdict."
+    )
+    shown_worse: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description=(
+            "Whether an `equivalent` contrast is also shown worse than the control: both hold, and the drop is inside the "
+            "margin accepted. A gate passes it, and says so."
+        ),
+    )
+    past_plan: tuple[int, int] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The looks its aspect has had and the looks its design planned, where it has had more. The plan is then "
+            "spent: nothing is called better or worse, whatever the figures, and no gate passes on it. None otherwise."
+        ),
+    )
+    looks_at_least: int | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "The fewest looks its aspect can have had, where not every one could be counted (a run deleted before a delete "
+            "recorded when it was read). More may then have been taken than its level allows for. None otherwise."
+        ),
+    )
+    margin_after_results: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether the margin it read was set after the aspect's first result, or carries no time.",
+    )
+    breaks_floor: float | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "On a version inside the margin accepted, shown worse or not, the floor in points its aspect declares that the "
+            "arm breaks all the same, the tightest where it breaks several. None for none."
+        ),
     )
     words: str = Field(min_length=1, description="The verdict as the report prints it, rendered from these fields.")
 
@@ -533,6 +575,20 @@ class TableCell(EvalDocumentModel):
             "1: what a page orders its rows by, never printed from here. None for the control, and where no comparison "
             "paired the arms."
         ),
+    )
+    read_as: Literal["decides", "lead"] | None = Field(
+        default=None,
+        exclude_if=lambda value: value is None,
+        description=(
+            "What that gap is to its campaign: one it is decided on, whose luck allows for every other, or a lead, whose "
+            "luck is its own and which is called neither better nor worse. On a quick comparison, None on every gap but "
+            "a lead."
+        ),
+    )
+    called: bool = Field(
+        default=False,
+        exclude_if=lambda value: not value,
+        description="Whether that gap is shown: called better or worse by the test that decides it.",
     )
     status: ChartStatus | None = Field(
         default=None,
