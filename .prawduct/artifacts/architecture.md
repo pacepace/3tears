@@ -253,6 +253,12 @@ behind it.
   Why: a consumer may have special deals, BYOK, subscriptions or local models; a rate table in the
   engine would be wrong for them. Owner 2026-10-28 (`.prawduct/owner-rulings.md`).
 
+- **An eval cell measures one subject, which may be a group of agents, and the engine names no host's concept.**
+  Why: a score belongs to what was varied. With a partner held fixed, the subject is one agent and the partner is an
+  actor; with a group measured together, the group is one variant and each member's settings are its levers. What a host
+  needs is added as a feature any host could use, in the engine's own terms. Owner 2026-12-26
+  (`.prawduct/owner-rulings.md`).
+
 ## Candidate norms (unratified)
 
 - Every NATS KV bucket is memory-backed — `packages/core/tests/enforcement/test_kv_buckets_are_memory_only.py`
