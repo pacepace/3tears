@@ -617,40 +617,69 @@ def guardrail_words(decision: GuardrailDecision, arm: str, control: str) -> str:
 _STORED_SIDE = re.compile(r"\bthe (arm|control)\b")
 
 
+def guardrail_reason_words(check: GuardrailCheck, *, arm: str, control: str) -> str:
+    """Why a guardrail is undecided, as the bundle stores it, each arm by its label.
+
+    :param check: The guardrail.
+    :param arm: The arm checked, by its label.
+    :param control: The control, by its label.
+    :return: The reason, with no closing stop.
+    """
+    named = {"arm": arm, "control": control}
+    return _STORED_SIDE.sub(lambda side: named[side[1]], reason_words(check.undecided_reason) or "")
+
+
 def guardrail_count_words(
     check: GuardrailCheck, *, arm: str, control: str, case_name: Callable[[str], str], forms: FixedForms
-) -> tuple[str, str | None]:
+) -> str:
     """What a guardrail that must never get worse came to, in words for beside its decision: ``worse on 3 of 60 cases,
-    double-charge among them``, and what a reader must know of a breach where luck alone could make one.
+    double-charge among them``. After it, what a reader must know of the count: how often each arm was tried where that
+    differs, and that luck alone could make the breach where the control fell short itself.
 
     :param check: The guardrail, decided on a count (:attr:`~threetears.evals.kernel.surface.GuardrailCheck.count`).
     :param arm: The arm checked, by its label.
     :param control: The control, by its label.
     :param case_name: Names a case as the page does.
     :param forms: The page's forms, which hand out its figures.
-    :return: The words, and the disclosure; None where the guardrail is not breached, or the control was at the reading's
-        best on every case. Neither carries its closing stop.
+    :return: The words, with no closing stop.
     :raises ValueError: The guardrail was not decided on a count.
     """
     count = check.count
     if count is None:
         raise ValueError(f"the guardrail {check.name!r} was decided on its interval, not on a count of cases")
+    said = []
     if check.decision == "held" and count.could_be_worse is not None:
-        share = forms.banded_share(count.could_be_worse, under=(), over=()).text
-        cases = forms.count(count.cases).text
-        return f"worse on none of {cases} cases, though up to {share} of cases like these could still be worse", None
-    if count.worse_case is None:
-        reason = _STORED_SIDE.sub(lambda side: {"arm": arm, "control": control}[side[1]], check.undecided_reason or "")
-        return f"worse on no case read, but {reason}", None
-    said = f"worse on {forms.count(count.worse).text} of {forms.count(count.cases).text} cases, "
-    said += case_name(count.worse_case) + ("" if count.worse == 1 else " among them")
-    alike = "so two versions exactly alike could breach it by luck: give it an allowance"
-    if count.control_short is None:
-        return said, f"its score has no declared best, {alike}"
-    if not count.control_short:
-        return said, None
-    short, of = forms.count(count.control_short).text, forms.count(count.cases).text
-    return said, f"{control} itself fell short on {short} of the {of}, {alike}"
+        said.append(
+            f"worse on none of {forms.count(count.cases).text} cases, though up to "
+            f"{forms.bound_share(count.could_be_worse).text} of cases like these could still be"
+        )
+    elif count.worse_case is not None:
+        among = "" if count.worse == 1 else " among them"
+        said.append(
+            f"worse on {forms.count(count.worse).text} of {forms.count(count.cases).text} cases, "
+            f"{case_name(count.worse_case)}{among}"
+        )
+    else:
+        reason = guardrail_reason_words(check, arm=arm, control=control)
+        if count.in_doubt_case is None:
+            return f"worse on no case read, but {reason}"
+        several = "" if count.in_doubt == 1 else "s"
+        among = " among them" if several else ""
+        return (
+            f"worse on {forms.count(count.in_doubt).text} case{several} read, {case_name(count.in_doubt_case)}{among}, "
+            f"which the trials not read could undo: {reason}"
+        )
+    if count.tries is not None:
+        ours, theirs = count.tries
+        times = "time" if theirs == 1 else "times"
+        said.append(f"{arm} was tried {forms.count(theirs).text} {times} and {control} {forms.count(ours).text}")
+    if count.worse:
+        short = count.control_short
+        cases = "" if short is None else f"{forms.count(short).text} case{'' if short == 1 else 's'}"
+        why = "its score has no declared best" if short is None else f"{control} itself fell short on {cases}"
+        if short != 0:
+            said.append(f"{why}, so luck alone could breach this: give it an allowance")
+    return "; ".join(said)
 
 
 #: What a bar came to on one arm, as a reader says it.

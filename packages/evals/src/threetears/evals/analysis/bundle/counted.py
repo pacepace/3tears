@@ -40,6 +40,7 @@ from datetime import datetime
 from itertools import combinations
 from typing import NamedTuple
 
+from threetears.evals.analysis.bundle.cell_reads import CellKey
 from threetears.evals.analysis.bundle.observations import variant_key_of_run
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.declaration import MembershipChange, resolve_control_arm
@@ -57,6 +58,7 @@ __all__ = [
     "count_versions",
     "ordered",
     "ran_apart",
+    "trials_unrun",
     "version_runs",
 ]
 
@@ -187,6 +189,46 @@ def run_elsewhere(run: EvalRun, ran: Mapping[str, int]) -> bool:
     it the aspect reads."""
     stopped = run.status not in ("pending", "running")
     return stopped and all(ran.get(case, 0) >= run.k_runs for case in run.test_case_ids)
+
+
+def trials_unrun(
+    runs: Iterable[EvalRun],
+    launched: Iterable[VersionRun],
+    results_by_cell: Mapping[CellKey, Sequence[ResultView]],
+    *,
+    continued: bool,
+) -> dict[CellKey, Counter[str]]:
+    """The trials a cell's runs planned and hold no result of, by case: a run still going, or stopped short, has not run
+    them, and a finished one lost them. What a stopped run left is none where other runs of its version ran it
+    (:func:`run_elsewhere`).
+
+    :param runs: The aspect's runs.
+    :param launched: The same runs as the counting reads them.
+    :param results_by_cell: Each cell's results.
+    :param continued: Whether each launch ran only what the ones before it left, as a quick comparison's does: a version's
+        runs then planned each case's repeats once between them, and otherwise each run planned its own.
+    :return: How many of each case, for each cell short of some; a run's are counted on every cell that holds a result of it.
+    """
+    counted = {one.id: one for one in launched if one.read}
+    together: defaultdict[str, list[EvalRun]] = defaultdict(list)
+    for run in runs:
+        one = counted.get(run.id)
+        if one is not None and (continued or run.status == "completed" or one.unfinished):
+            together[one.version if continued else run.id].append(run)
+    short: defaultdict[CellKey, Counter[str]] = defaultdict(Counter)
+    for members in together.values():
+        ids = {run.id for run in members}
+        rows = {key: [row for row in held if row.eval_run_id in ids] for key, held in results_by_cell.items()}
+        ran = Counter(
+            case for case, _ in {(row.test_case_id, row.k_iteration) for held in rows.values() for row in held}
+        )
+        planned: Counter[str] = Counter()
+        for run in members:
+            planned |= Counter(dict.fromkeys(run.test_case_ids, run.k_runs))
+        version = counted[members[0].id].version
+        for key in [key for key, held in rows.items() if held] or [key for key in rows if key[0] == version]:
+            short[key] += planned - ran
+    return {key: cases for key, cases in short.items() if cases}
 
 
 def ran_apart(runs: Sequence[VersionRun], control: str | None, versions: Collection[str]) -> bool:

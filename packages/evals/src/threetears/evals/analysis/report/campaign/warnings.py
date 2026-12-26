@@ -20,7 +20,7 @@ from threetears.evals.analysis.report.campaign.common import named_arms
 from threetears.evals.analysis.report.campaign.names import AspectNames
 from threetears.evals.analysis.report.forms import PageForms
 from threetears.evals.analysis.report.verdict import GUARDRAIL_SAID, guardrail_name
-from threetears.evals.analysis.report.words import guardrail_count_words
+from threetears.evals.analysis.report.words import guardrail_count_words, guardrail_reason_words
 from threetears.evals.analysis.report.model import DisclosureBlock, Report, ReportBlock
 from threetears.evals.kernel.campaign import EvalCampaign
 from threetears.evals.kernel.surface import GuardrailCheck
@@ -64,7 +64,8 @@ def guardrail_warnings(
     (:func:`_undecided_bound`): ``v2 may do worse than v1 on the No invented total score guardrail on classify, by
     more than its 2-point margin. Of the 30 cases that could fail it, v2 failed 1 and v1 failed 1, too few to settle
     it.`` One naming a single guardrail that must never get worse says what was counted: ``v2 breaches the Safe score
-    guardrail on classify: worse on 3 of 60 cases, double-charge among them.``
+    guardrail on classify: worse on 3 of 60 cases, double-charge among them.`` One whose interval does not hold its line
+    gives the reason it carries.
 
     :param campaign: The campaign.
     :param readings: What code read off it.
@@ -107,10 +108,8 @@ def guardrail_warnings(
             if len(checks_of[arm]) == 1:
                 ((check, bundle, control),) = checks_of[arm]
                 if check.count is not None:
-                    counted = guardrail_count_words(
-                        check, arm=arm, control=control, case_name=case_namer(bundle), forms=forms
-                    )
-                    bound = f": {'. '.join(filter(None, counted))}"
+                    cased = case_namer(bundle)
+                    bound = f": {guardrail_count_words(check, arm=arm, control=control, case_name=cased, forms=forms)}"
                 elif decision == "undecided":
                     bound = _undecided_bound(check, bundle, arm=arm, control=control, forms=forms)
             said = words.format(arm=arm, control=readings.control_label, named=listed(each))
@@ -122,10 +121,11 @@ def guardrail_warnings(
 def _undecided_bound(
     check: GuardrailCheck, bundle: AnalysisContextBundle, *, arm: str, control: str, forms: PageForms
 ) -> str | None:
-    """What leaves one undecided guardrail undecided, where it is a pass/fail check read on a declared margin: the
-    margin the arm may be worse than the control by, then how many cases could fail it and how many each arm failed
-    it on, too few to settle it: ``, by more than its 5-point margin. Of the 30 cases that could fail it, neither arm
-    failed any, too few to settle it``.
+    """What leaves one undecided guardrail undecided. Where its interval does not hold the line it is decided against, the
+    reason it carries: ``: a run of v2 has not finished, so nothing is claimed of this yet``. Where the evidence itself is
+    too thin and it is a pass/fail check read on a declared margin, the margin the arm may be worse than the control by, then
+    how many cases could fail it and how many each arm failed it on, too few to settle it: ``, by more than its 5-point
+    margin. Of the 30 cases that could fail it, neither arm failed any, too few to settle it``.
 
     The counts are read off the readings: a case an arm failed it on is one where a trial of that arm failed the
     check (``TrialRow.failed_checks``, or ``outside_checks`` where the aspect's declared pass leaves it out), and an arm whose every value is the check's good end failed it on none. None
@@ -138,8 +138,10 @@ def _undecided_bound(
     :param arm: The arm checked, by name.
     :param control: The control, by name.
     :param forms: The page's forms, which state the margin as declared.
-    :return: The words, opening with the comma that follows the guardrail's name, or None.
+    :return: The words, opening with the stop that follows the guardrail's name, or None.
     """
+    if not check.straddles:
+        return f": {guardrail_reason_words(check, arm=arm, control=control)}"
     descriptor = bundle.measure_catalog.get(check.name)
     if (
         check.reading != "measure"

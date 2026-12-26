@@ -10,11 +10,12 @@ packages (bumped in lock-step).
 
 **Added.** Owner ruling, 2026-12-26. `grader(guard=0)`, which was refused, means the version must never do worse, and is a
 count of cases with no allowance for luck. One case it did worse on than the control breaches it, and the page says how many
-and names one. It is held where every case was read on both sides, with no trial lost or unread, and none was worse; beside
-that stands how many cases like these could still be worse, at 95% confidence: up to 5% after 60 clear cases. Anything not
-read leaves it undecided, which fails the default gate. Where the control fell short itself, a breach says that two versions
-exactly alike could make one by luck. The print, every page, the gate and `Result.guardrails()` (`count`) all carry it. A
-judged dimension keeps a margin above 0, and the refusal says why.
+and names one. It is held where every trial the runs planned was read, on every case of both sides, and none was worse; beside
+that stands how many cases like these could still be worse, at 95% confidence: up to 5% after 60 clear cases. A trial that
+was lost, failed or never run leaves it undecided, which fails the default gate, and a case that read worse is named even
+where such a trial could undo it. Where the control fell short itself, a breach says that luck alone could make one, and
+where the two were tried a different number of times the decision says how often. The print, every page, the gate and
+`Result.guardrails()` (`count`) all carry it. A judged dimension keeps a margin above 0, and the refusal says why.
 
 **Changed for a host.** A guardrail measure that declares `materiality_threshold` as 0 now reads the same way. It was read at
 zero change, by its interval, as one that declares none still is.
@@ -23,7 +24,15 @@ zero change, by its interval, as one that declares none still is.
 line opens on the breach and says what the advice rests on: "v2 breaches the Safe score guardrail. Advice on Right score
 alone: switch to v2. At worst it is 47 points ahead of v1." It said "Advice: switch to v2." and named the breach after the
 figures of the next line. The print, the aspect's page and the campaign page all say it, once in their opening. An advice
-to keep the control, an undecided guardrail, every verdict, the gate and every stored value are as they were.
+to keep the control, every verdict, the gate and every stored value are as they were. Under five cases, where no difference is
+called, a breach of any guardrail comes first there too.
+
+**Fixed.** A guardrail with an allowance that was left undecided for another reason than its interval (a run still going, a
+version that came late, a score with no declared range) was said to have an interval that "reaches both sides" of its margin,
+where it did not. The page now gives the reason itself, and the campaign page no longer asks for more cases there.
+
+**Upgrading.** An earlier build refuses an analysis that holds a guardrail's `count`, so rolling back leaves those, and only
+those, unreadable.
 
 ### evals: better or worse means more than luck, over the whole campaign
 

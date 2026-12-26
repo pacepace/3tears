@@ -8,7 +8,7 @@ family by Holm's method (:func:`_corrected_family`) and decides every guardrail 
 from __future__ import annotations
 
 import math
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Hashable, Iterable, Mapping, Sequence
 from datetime import UTC, datetime
 from functools import cache, partial
@@ -3475,6 +3475,7 @@ def multiple_comparisons(
     first_result_at: str | None = None,
     deciding: DecidedOn,
     unfinished: Collection[str] = frozenset(),
+    unrun: Mapping[CellKey, Mapping[str, int]] | None = None,
 ) -> tuple[MultipleComparisons, GuardrailReadings, list[FloorContrast], Undecided | None]:
     """Test each contrast against the control on the readings the aspect is decided on, show every other as a lead,
     decide every guardrail, and carry what the floors read.
@@ -3546,7 +3547,11 @@ def multiple_comparisons(
         says where any did (:func:`redrawn_sentence`).
     :param first_result_at: The aspect's first stored result's time, which a quick comparison's lean is set before.
     :param deciding: What the aspect is decided on, where it is no quick comparison.
-    :param unfinished: The arms a run of which has trials to come: no guardrail is held on one, nor against one.
+    :param unfinished: The arms a run of which has trials to come: no guardrail is held on one, nor against one. On a quick
+        comparison, whose bets hold at every read, only a guardrail that must never get worse waits for them.
+    :param unrun: The trials each cell's runs planned and hold no result of, by case
+        (:func:`~threetears.evals.analysis.bundle.counted.trials_unrun`), which such a guardrail counts as unread; None
+        where they are not known.
     :return: The family the aspect is decided on, with its leads in ``exploratory``; or none, with the
         reason, when no control resolved. Beside it, every guardrail decided for each arm
         against the control, and the floors' per-case values; with no control, each pair of arms' pass rate per case
@@ -3830,7 +3835,13 @@ def multiple_comparisons(
         contended_sides = _contended_sides(reading, (control_key, contrast_key), catalog, contended)
         if guardrail.margin == 0:
             missing = [
-                _missing_on(reading, results_by_cell[key], standard.case_readings, answered_cases())
+                _missing_on(
+                    reading,
+                    _last_answers(results_by_cell[key]) if reread_order is not None else results_by_cell[key],
+                    (unrun or {}).get(key, {}),
+                    applying=standard.case_readings,
+                    answered=answered_cases(),
+                )
                 for key in (control_key, contrast_key)
             ]
             return _never_check(
@@ -3852,7 +3863,7 @@ def multiple_comparisons(
             failed=(sides[0].failed_left_out.get(reading, 0), sides[1].failed_left_out.get(reading, 0)),
             contended=contended_sides,
             looks=planned_looks,
-            waits_on=waits_on,
+            waits_on=waits_on if reread_order is None else (False, False),
         )
 
     checks = [
@@ -4963,65 +4974,105 @@ def _guardrail_decided(
     return GuardrailVerdict("held" if cleared else "undecided", tighter, verdict.basis)
 
 
-def _cases_read(read: _CellReads, reading: tuple[ReadingKind, str]) -> CasesRead:
-    """One cell's cases on a reading, with its unread trials at each end of the range (:class:`ReadingCounts`); where none
-    is declared nothing bounds them, so a case holding one has neither end."""
-    values = read.values.get(reading, {})
-    counts = read.counts.get(reading)
-    if counts is not None:
-        return CasesRead(values, counts.shares(unknown=False), counts.shares(unknown=True))
-    bounded = {case: value for case, value in values.items() if case not in read.left_out.get(reading, {})}
-    return CasesRead(values, bounded, bounded)
-
-
 class _Missing(NamedTuple):
-    """One cell's trials a guardrail that must never get worse has no word of, beside those its counts hold as unread."""
+    """One cell's trials a guardrail that must never get worse has no reading of, by case, beside those its counts hold as
+    unread."""
 
-    #: The trials the test setup lost on a case the reading applies to, or on one no arm answered.
-    lost: int
+    #: The trials the test setup lost.
+    lost: Counter[str]
     #: The trials the arm failed on a case no arm answered: nothing says the reading does not apply to it.
-    failed: int
+    failed: Counter[str]
+    #: The trials the cell's runs planned and hold no result of.
+    unrun: Counter[str]
 
 
 def _missing_on(
     reading: tuple[ReadingKind, str],
     members: Iterable[ResultView],
+    unrun: Mapping[str, int],
+    *,
     applying: Mapping[str, frozenset[tuple[ReadingKind, str]]],
     answered: Collection[str],
 ) -> _Missing:
-    """The trials of ``members`` a reading was not read on that no count of it holds.
+    """The trials of a cell a reading was not read on that no count of it holds, on the cases it applies to and those no arm
+    answered.
 
     :param reading: The reading.
     :param members: The cell's results.
+    :param unrun: The trials its runs planned and hold no result of, by case.
     :param applying: What each case was read on, over every arm.
     :param answered: The cases some arm answered: one the reading is absent from there does not carry it.
     """
-    lost = failed = 0
+
+    lost: Counter[str] = Counter()
+    failed: Counter[str] = Counter()
+
+    def carried(case: str) -> bool:
+        return reading in applying.get(case, frozenset())
+
     for one in members:
-        outcome = classify_result(one)
-        applies = reading in applying.get(one.test_case_id, frozenset())
-        if outcome is ResultOutcome.OK or not (applies or one.test_case_id not in answered):
+        case, outcome = one.test_case_id, classify_result(one)
+        if outcome is ResultOutcome.OK or not (carried(case) or case not in answered):
             continue
         if outcome is ResultOutcome.INFRA_EXCLUDE:
-            lost += 1
-        elif not applies:
-            failed += 1
-    return _Missing(lost, failed)
+            lost[case] += 1
+        elif not carried(case):
+            failed[case] += 1
+    return _Missing(
+        lost, failed, Counter({case: count for case, count in unrun.items() if carried(case) or case not in answered})
+    )
+
+
+def _last_answers(members: Iterable[ResultView]) -> list[ResultView]:
+    """A quick comparison's results without each row that ran again and was answered since: the two are one trial."""
+    rows = list(members)
+    answered = {(row.test_case_id, row.k_iteration) for row in rows if not runs_again(row)}
+    return [row for row in rows if not runs_again(row) or (row.test_case_id, row.k_iteration) not in answered]
+
+
+def _cases_read(
+    read: _CellReads, reading: tuple[ReadingKind, str], unread: Mapping[str, int], ends: tuple[float, float] | None
+) -> CasesRead:
+    """One cell's cases on a reading, with each trial that gave none (``unread``, by case) at the reading's worst and at its
+    best (``ends``); where no range is declared nothing bounds them, so a case with one has neither."""
+    values, observed = read.values.get(reading, {}), read.observed.get(reading, {})
+
+    def counting(end: float | None) -> dict[str, float]:
+        return {
+            case: (value * observed[case] + (end or 0.0) * unread[case]) / (observed[case] + unread[case])
+            if unread.get(case)
+            else value
+            for case, value in values.items()
+            if end is not None or not unread.get(case)
+        }
+
+    worst, best = (None, None) if ends is None else ends
+    return CasesRead(values, counting(worst), counting(best))
+
+
+def _withheld_time_said(contended: Sequence[str]) -> str:
+    """Why a guardrail on elapsed time was not read: the time was withheld from the sides named."""
+    return (
+        f"the {' and the '.join(contended)}'s latency was read while other cells or runs executed beside it, "
+        "so it is withheld and the guardrail could not be checked on it (`latency_contended`)"
+    )
 
 
 def _absent_side_said(control: Collection[float], contrast: Collection[float], contended: Sequence[str]) -> str | None:
     """Why a guardrail was not read at all: a side with no value of it, its latency withheld among them. None where both
     hold one, and none was withheld from a side with fewer than two."""
     if contended and (len(control) < 2 or len(contrast) < 2):
-        return (
-            f"the {' and the '.join(contended)}'s latency was read while other cells or runs executed beside it, "
-            "so it is withheld and the guardrail could not be checked on it (`latency_contended`)"
-        )
+        return _withheld_time_said(contended)
     if not contrast:
         return "the arm carries no value of it, so it was not checked against the control"
     if not control:
         return "the control carries no value of it, so the arm could not be checked against one"
     return None
+
+
+def _each_total(control: Counter[str], contrast: Counter[str]) -> tuple[int, int]:
+    """How many of the control's trials, and of the arm's."""
+    return control.total(), contrast.total()
 
 
 def _never_check(
@@ -5037,37 +5088,54 @@ def _never_check(
     """Decide one guardrail the arm must never do worse on, its margin declared as 0, by counting cases
     (:class:`~threetears.evals.kernel.surface.GuardrailCount`): owner ruling, 2026-12-26.
 
-    One case it did worse on breaches it, with no allowance for luck. It is held only where every case was read on both
-    arms with no trial lost or unread; otherwise it is undecided, and says what was not read. No plan of looks moves it: a
-    count makes no test at each look, and the bound beside a hold is right at every one of them
-    (:func:`~threetears.evals.analysis.stats.unseen_share`).
+    One case it did worse on breaches it, with no allowance for luck, unless a trial with no reading there could undo that:
+    one lost, failed or never run. It is held only where every trial the runs planned was read, on every case of both arms;
+    otherwise it is undecided, and says what was not read. No plan of looks moves it: a count makes no test at each look, and
+    the bound beside a hold is right at every one of them (:func:`~threetears.evals.analysis.stats.unseen_share`).
     """
     (control_key, ours), (contrast_key, theirs) = control, contrast
-    read = _cases_read(ours, reading), _cases_read(theirs, reading)
-    a, b, paired = _test_samples(dict(read[0].values), dict(read[1].values))
-    shared = read[0].values.keys() & read[1].values.keys()
-    worse = cases_worse(*read, higher_is_better=guardrail.higher_is_better)
+    ends = guardrail.value_range
+    if ends is not None and not guardrail.higher_is_better:
+        ends = ends[1], ends[0]
     held_unread = [
-        sum((counts.unknown if (counts := side.counts.get(reading)) else side.left_out.get(reading, {})).values())
+        Counter(counts.unknown if (counts := side.counts.get(reading)) else side.left_out.get(reading, {}))
         for side in (ours, theirs)
     ]
-    unread = held_unread[0] + missing[0].failed, held_unread[1] + missing[1].failed
-    lost = missing[0].lost, missing[1].lost
-    apart = len(read[0].values.keys() ^ read[1].values.keys())
+    ran = [
+        Counter(side.observed.get(reading, {})) + unread + gone.failed + gone.lost
+        for side, unread, gone in zip((ours, theirs), held_unread, missing, strict=True)
+    ]
+    read = [
+        _cases_read(side, reading, unread + gone.lost + gone.unrun, ends)
+        for side, unread, gone in zip((ours, theirs), held_unread, missing, strict=True)
+    ]
+    a, b, paired = _test_samples(dict(read[0].values), dict(read[1].values))
+    shared = read[0].values.keys() & read[1].values.keys()
+    apart = read[0].values.keys() ^ read[1].values.keys()
+    worse = cases_worse(*read, higher_is_better=guardrail.higher_is_better)
     reason = None
-    if not worse:
-        if len(shared) < 2:
-            reason = _absent_side_said(a, b, contended) or (
+    if not worse.shown:
+        if contended:
+            reason = _withheld_time_said(contended)
+        elif len(shared) < 2 and not worse.in_doubt:
+            reason = _absent_side_said(a, b, ()) or (
                 f"the two were read on {'only one case' if shared else 'no case'} in common, too few to say"
+            )
+        elif apart or any(any(gone) for gone in missing) or any(held_unread):
+            reason = cases_unread_said(
+                "the control",
+                "the arm",
+                unread=_each_total(held_unread[0] + missing[0].failed, held_unread[1] + missing[1].failed),
+                lost=_each_total(missing[0].lost, missing[1].lost),
+                unrun=_each_total(missing[0].unrun, missing[1].unrun),
+                planned=_each_total(ran[0] + missing[0].unrun, ran[1] + missing[1].unrun),
+                waits_on=waits_on,
+                apart=len(apart),
             )
         elif any(waits_on):
             reason = unfinished_said("the control", "the arm", waits_on=waits_on)
-        elif any((*unread, *lost, apart)):
-            graded = [sum(side.observed.get(reading, {}).values()) for side in (ours, theirs)]
-            ran = graded[0] + unread[0] + lost[0], graded[1] + unread[1] + lost[1]
-            reason = cases_unread_said("the control", "the arm", unread=unread, lost=lost, ran=ran, apart=apart)
-    decision: GuardrailDecision = "breached" if worse else "held" if reason is None else "undecided"
-    best = None if guardrail.value_range is None else guardrail.value_range[1 if guardrail.higher_is_better else 0]
+    decision: GuardrailDecision = "breached" if worse.shown else "held" if reason is None else "undecided"
+    tries = _each_total(*(Counter({case: side[case] for case in shared}) for side in ran))
 
     def cell(key: CellKey, side: _CellReads, values: list[float], count: int) -> GuardrailCell:
         bounded = side.counts.get(reading) is not None
@@ -5080,7 +5148,7 @@ def _never_check(
             n_unread_left_out=0 if bounded else count,
         )
 
-    cells = cell(control_key, ours, a, held_unread[0]), cell(contrast_key, theirs, b, held_unread[1])
+    cells = cell(control_key, ours, a, held_unread[0].total()), cell(contrast_key, theirs, b, held_unread[1].total())
     return GuardrailCheck(
         reading=reading[0],
         name=reading[1],
@@ -5095,14 +5163,17 @@ def _never_check(
         undecided_reason=reason,
         count=GuardrailCount(
             cases=len(shared),
-            worse=len(worse),
-            worse_case=worse[0] if worse else None,
+            worse=len(worse.shown),
+            worse_case=next(iter(worse.shown), None),
+            in_doubt=len(worse.in_doubt),
+            in_doubt_case=next(iter(worse.in_doubt), None),
             could_be_worse=unseen_share(len(shared)) if decision == "held" else None,
             control_short=None
-            if best is None
+            if ends is None
             else cases_short(
-                (read[0].values[case] for case in shared), best, higher_is_better=guardrail.higher_is_better
+                (read[0].values[case] for case in shared), ends[1], higher_is_better=guardrail.higher_is_better
             ),
+            tries=tries if tries[0] != tries[1] else None,
         ),
     )
 

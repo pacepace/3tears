@@ -393,11 +393,11 @@ takes 41 cases, 5 points takes 83 and 2 points takes 211. Do not widen the margi
 **Where never means never, declare `guard=0`.** It is a count and no test: one case v2 did worse on than v1 breaches it, and
 the line names it, `guardrail breached against v1: worse on 1 of 60 cases, freight-credit`. With every case read on both and
 none worse it is held, and the line says what so many clear cases cannot rule out: `worse on none of 60 cases, though up to 5%
-of cases like these could still be worse`.
+of cases like these could still be`.
 
-A case that was not read on both leaves it undecided, which fails the build, so nothing is held on answers nobody saw. Use
-it on a check v1 never fails. Where v1 fails now and then, two prompts exactly alike could breach it by luck, and the page
-says so: give that one an allowance. A judge's dimension takes no 0, since its scores move between two readings of one
+A trial that was lost, failed or never run leaves it undecided, which fails the build, so nothing is held on answers nobody
+saw. Use it on a check v1 never fails. Where v1 fails now and then, two prompts exactly alike could breach it by luck, and
+the page says so: give that one an allowance. A judge's dimension takes no 0, since its scores move between two readings of one
 answer.
 
 ## Rung 3d: the gate in CI

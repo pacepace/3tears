@@ -53,7 +53,7 @@ exactly as good would read undecided and fail every build. "Never" is a count, n
 
 - **breached:** on at least one case the version did worse than the control did. No allowance for luck: that is what 0 says.
   The words name how many cases, and one of them.
-- **held:** every case was read on both sides, with no trial lost or unread, and on none did the version do worse.
+- **held:** every trial the runs planned was read, on every case of both sides, and on none did the version do worse.
 - **undecided:** none was seen to be worse, and something was not read: lost or unread trials, a run still going, or two
   arms with too few cases in common to say. The reason says which.
 
@@ -92,7 +92,7 @@ it in the reader's words.
   statistics), kept on the check as `GuardrailCount` and worded by one function for the print, the pages, the gate and the
   exit line. Settled while building:
   - A case counts as worse only where its unread trials, at whichever end of the range, leave it worse, as every other
-    guardrail is decided. A trial the setup lost is out of the case's figure, as it is everywhere, and keeps a hold back.
+    guardrail is decided. A trial the setup lost was first left out of the case's figure; the fix round below replaces that.
   - The case named is the one the version fell furthest on, ties by id.
   - "Too few cases in common" is under two, the floor a guardrail already had.
   - The bound pays nothing for looks: it is wrong only where every case up to one fixed count came out clear, so a plan of
@@ -104,3 +104,20 @@ it in the reader's words.
 - 2026-12-26, tests, all on the pool. Chunk 01: 20,590 passed, 20 skipped. Chunk 02: the first run found one fault, a guide
   showing prints no replay makes, which was reworded; the run after it passed 19,823, with 20 skipped. No golden moved, and
   no claim of the statistics certificate reads a guardrail.
+- 2026-12-26, the fix round on the independent review (G1 to G14, the coordinating session's decisions):
+  - **A trial the setup lost, or that never ran, counts as unread.** This replaces the choice above to leave a lost trial out
+    of the case's figure. A case is worse only where no reading of such a trial could undo it, and one that could be undone
+    is named beside the reason (`in_doubt`, `in_doubt_case`), so a page never says "worse on no case read" where one was.
+  - **Held asks for every trial planned**, on the quick path and a campaign's alike: a planned trial with no row counts as
+    lost, and the reason says how many have not run, or left no result where their run is over. A run's trials that another
+    run of its version ran, and a trial run again when a comparison continues, are not missing.
+  - The bound is rounded up at every size. A different number of tries is said beside the decision, on trials over the cases
+    both ran, and refuses nothing.
+  - Under five cases a breach of any guardrail opens the line, ahead of "too few cases to call a difference".
+  - "Reaches both sides" is said only where the interval holds the line (`GuardrailCheck.straddles`), on the aspect's page and
+    the campaign's; otherwise the check's own reason is printed.
+  - Left as it was: a case an arm answered with no value of the reading is one it does not apply to. The guide says so.
+  - The history lens names no equivalence test beside a margin declared as 0.
+  - Tests, on the pool: 28,770 passed and 27 skipped over every test file that reads a guardrail, a bundle, a page or a
+    guide, with the guards. One failed, a guard against a mutable default argument, which was fixed; the run after it passed
+    20,036, with 20 skipped. No golden moved. Each test of the round was seen to fail against the fault it names.

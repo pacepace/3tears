@@ -209,6 +209,7 @@ from threetears.evals.analysis.bundle.counted import (
     count_versions,
     ordered,
     ran_apart,
+    trials_unrun,
     version_runs,
 )
 from threetears.evals.analysis.bundle.deciding import decides_a_choice, what_decides
@@ -1097,12 +1098,10 @@ def _assembled(
         looks.planned if looks is not None else declared_design.planned_looks if declared_design is not None else None
     )
     reread_order = bet_places(campaign.created_by, runs, results, planned_looks=planned_looks)
-    # A quick comparison's bets hold at every read, so nothing of one waits for a run to finish.
-    unfinished = (
-        frozenset(run.version for run in launched if run.read and run.unfinished)
-        if reread_order is None
-        else frozenset()
-    )
+    waiting = frozenset(run.version for run in launched if run.read and run.unfinished)
+    # A quick comparison's bets hold at every read, so nothing of one waits for a run to finish but a guardrail that is a
+    # count: a case nobody has run yet could be the one that breaches it.
+    unfinished = waiting if reread_order is None else frozenset()
     bundle = AnalysisContextBundle(
         campaign_id=view.campaign_id,
         aspect=view.aspect,
@@ -1413,7 +1412,8 @@ def _assembled(
         redrawn=redrawn_cells(results),
         first_result_at=first_result_at,
         deciding=deciding,
-        unfinished=unfinished,
+        unfinished=waiting,
+        unrun=trials_unrun(runs, launched, results_by_cell, continued=reread_order is not None),
     )
     pairs: list[AaPair] = []
     if again:

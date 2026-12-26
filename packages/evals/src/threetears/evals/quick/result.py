@@ -65,6 +65,7 @@ from threetears.evals.kernel import (
     CONFUSION_CELL_MEASURE,
     MATCH_MEASURE,
     ArmGuardrails,
+    GuardrailCheck,
     GuardrailMargin,
     GuardrailReadings,
     confusion_cell,
@@ -1217,7 +1218,8 @@ class Result:
             ``delta`` (arm minus control), ``interval`` (on the delta), ``margin`` and ``decision`` (the outcome in
             words, with why when undecided). ``count`` is what a guardrail declared at 0 is decided on, as
             :class:`~threetears.evals.kernel.surface.GuardrailCount` holds it (``cases``, ``worse``, ``worse_case``,
-            ``could_be_worse``, ``control_short``), and None on every other. Empty when no reading is a guardrail or no
+            ``in_doubt``, ``in_doubt_case``, ``could_be_worse``, ``control_short``, ``tries``), each case by the id its
+            author gave it, else its place, and None on every other. Empty when no reading is a guardrail or no
             control resolved.
         :raises ValueError: ``arm`` names no arm.
         """
@@ -1233,6 +1235,15 @@ class Result:
         if len(checks) != len(rows):
             return []
         arm_of_variant = {variant: key for key, variant in self.arm_variants.items()}
+        # Each case as its author wrote it, never the id it is stored under.
+        written = {one.case_id: one.case for summary in self.arms.values() for one in summary.case_results or ()}
+
+        def counted(check: GuardrailCheck) -> dict[str, Any] | None:
+            if check.count is None:
+                return None
+            held = check.count.model_dump()
+            return held | {key: written.get(held[key], held[key]) for key in ("worse_case", "in_doubt_case")}
+
         return [
             {
                 "arm": arm_of_variant.get(check.contrast.variant_key),
@@ -1240,7 +1251,7 @@ class Result:
                 "outcome": check.decision,
                 "contrast": row["arm"],
                 **{key: value for key, value in row.items() if key != "arm"},
-                "count": None if check.count is None else check.count.model_dump(),
+                "count": counted(check),
             }
             for check, row in zip(checks, rows, strict=True)
             if arm is None or arm_of_variant.get(check.contrast.variant_key) == arm

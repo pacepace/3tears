@@ -725,14 +725,23 @@ class GuardrailCount(EvalDocumentModel):
     """What a guardrail declared at 0 is decided on: the arm must never do worse than the control, which is a count of cases
     and no test (owner ruling, 2026-12-26).
 
-    ``breached``: on at least one case the arm did worse, whatever its unread trials would have read, with no allowance for
-    luck. ``held``: every case was read on both arms with no trial lost or unread, and on none did it do worse.
-    ``undecided``: none was seen to be worse, and something was not read.
+    ``breached``: on at least one case the arm did worse, whatever a trial with no reading would have read, with no
+    allowance for luck. ``held``: every trial the runs planned was read, on every case of both arms, and on none did the arm
+    do worse. ``undecided``: neither, since something was not read.
     """
 
     cases: int = Field(ge=0, description="The cases read on both arms.")
     worse: int = Field(ge=0, description="Of those, the cases the arm did worse on than the control.")
     worse_case: str | None = Field(
+        default=None, description="One of them, by id: the one it did worst on against the control. None when none."
+    )
+    in_doubt: int = Field(
+        default=0,
+        ge=0,
+        description="How many more it did worse on as read, where a trial with no reading could undo that: one the test "
+        "setup lost, one the arm failed, or one its run planned and holds no result of.",
+    )
+    in_doubt_case: str | None = Field(
         default=None, description="One of them, by id: the one it did worst on against the control. None when none."
     )
     could_be_worse: float | None = Field(
@@ -746,6 +755,11 @@ class GuardrailCount(EvalDocumentModel):
         description="Of the cases read on both arms, those the control itself fell short of the reading's best on (failed a "
         "check at least once). Over 0, two versions exactly alike could breach the guardrail by luck. None where the reading "
         "declares no range, so it has no best.",
+    )
+    tries: tuple[int, int] | None = Field(
+        default=None,
+        description="How many trials of the cases read on both arms the control ran, then the arm, where the two differ: "
+        "more tries are more chances to fail a case. None where they ran as many.",
     )
 
 
@@ -834,6 +848,18 @@ class GuardrailCheck(EvalDocumentModel):
         if (self.decision == "undecided") != (self.undecided_reason is not None):
             raise ValueError("a guardrail check carries an undecided_reason exactly when its decision is undecided")
         return self
+
+    @property
+    def line(self) -> float:
+        """The change it is decided against: its margin, on the worse side."""
+        return -self.margin if self.higher_is_better else self.margin
+
+    @property
+    def straddles(self) -> bool:
+        """Whether its interval holds :attr:`line`, so the evidence itself leaves it undecided. One undecided with its whole
+        interval on one side is so for its ``undecided_reason`` alone: a run still going, a version that came late, a
+        reading with no declared range."""
+        return self.interval is not None and self.interval[0] <= self.line <= self.interval[1]
 
 
 class ArmGuardrails(NamedTuple):

@@ -97,6 +97,7 @@ from threetears.evals.schema.models import (
 )
 from threetears.evals.schema.values import SweepableValue
 
+from packages.evals.tests.campaign_moment_support import profile_accepting
 from packages.evals.tests.factories import make_eval_result, make_eval_run, make_subject
 from packages.evals.tests.fixtures.toyhost.contract import TOY_EXTRACTOR_CONTRACT
 from packages.evals.tests.fixtures.toyhost.corpus import toyhost_batch, toyhost_measurements
@@ -7086,6 +7087,22 @@ class TestHistory:
         from threetears.evals.analysis.stats import PAIRED_TEST_NAME
 
         assert flag.test == PAIRED_TEST_NAME
+
+    def test_a_measure_whose_margin_is_declared_0_names_no_equivalence_test(self) -> None:
+        """0 says never worse (owner ruling, 2026-12-26), and leaves nothing to be alike within."""
+        from threetears.evals.analysis.stats import EQUIVALENCE_TEST_NAME, PAIRED_TEST_NAME
+
+        cases = [f"c{index}" for index in range(1, 7)]
+        runs, results = [], []
+        for day in (1, 2):
+            run, rows = _hist_run(cases=cases, created_at=f"2026-07-0{day}T00:00:00Z")
+            runs.append(run)
+            results += [row.model_copy(update={"host_measures": {"field_accuracy": 0.5 + day / 10}}) for row in rows]
+        for margin, test in ((0.0, PAIRED_TEST_NAME), (0.2, f"{PAIRED_TEST_NAME}; {EQUIVALENCE_TEST_NAME}")):
+            profile = profile_accepting(margin)
+            out = compute_history(runs, results, metric="field_accuracy", profile=profile, archived_run_ids=None)
+            flag = out.series[0].points[1].regression
+            assert flag is not None and flag.test == test
 
     def test_a_uniform_move_on_a_measure_with_no_range_is_not_separated_and_says_why(self) -> None:
         """Every case $0.05 dearer: cost declares no range, so no test of the mean can call it, at any n (#597).

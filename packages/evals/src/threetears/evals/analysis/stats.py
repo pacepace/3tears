@@ -2396,8 +2396,8 @@ class CasesRead(NamedTuple):
     """One arm's cases on a reading that must never get worse, each case's value a mean over its trials.
 
     :ivar values: Each case's value over the trials read on it.
-    :ivar worst: The same with each unread trial at the reading's worst; a case whose unread trials nothing bounds is left
-        out.
+    :ivar worst: The same with each trial that gave no reading at the reading's worst; a case with one is left out where
+        nothing bounds what it would have read.
     :ivar best: The same at its best.
     """
 
@@ -2413,24 +2413,42 @@ def _falls_short(value: float, against: float, *, higher_is_better: bool) -> boo
     return value < against if higher_is_better else value > against
 
 
-def cases_worse(control: CasesRead, contrast: CasesRead, *, higher_is_better: bool) -> list[str]:
-    """The cases an arm did worse on than the control, read on both, the one it fell furthest on first and ties in the
-    cases' order: what a guardrail that must never get worse counts, with no allowance for luck. One is counted only where
-    its unread trials, at whichever end, leave it so.
+class CasesWorse(NamedTuple):
+    """The cases an arm did worse on than the control, read on both, by id, the one it fell furthest on first and ties in
+    the cases' order.
+
+    :ivar shown: Those it did worse on whatever the trials with no reading would have read.
+    :ivar in_doubt: Those it did worse on as read, where such a trial could undo it.
+    """
+
+    shown: list[str]
+    in_doubt: list[str]
+
+
+def cases_worse(control: CasesRead, contrast: CasesRead, *, higher_is_better: bool) -> CasesWorse:
+    """The cases an arm did worse on than the control: what a guardrail that must never get worse counts, with no allowance
+    for luck.
 
     :param control: The control's cases.
     :param contrast: The arm's.
     :param higher_is_better: Which way is better on the reading.
-    :return: The cases, by id.
+    :return: The cases it is shown worse on, and those in doubt.
     """
     worse = [
         case
         for case in sorted(control.values.keys() & contrast.values.keys())
+        if _falls_short(contrast.values[case], control.values[case], higher_is_better=higher_is_better)
+    ]
+    worse.sort(key=lambda case: -abs(contrast.values[case] - control.values[case]))
+    shown = [
+        case
+        for case in worse
         if case in control.worst
         and case in contrast.best
         and _falls_short(contrast.best[case], control.worst[case], higher_is_better=higher_is_better)
     ]
-    return sorted(worse, key=lambda case: -abs(contrast.values[case] - control.values[case]))
+    settled = set(shown)
+    return CasesWorse(shown, [case for case in worse if case not in settled])
 
 
 def cases_short(values: Iterable[float], best: float, *, higher_is_better: bool) -> int:

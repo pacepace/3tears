@@ -281,6 +281,24 @@ class TestAScorerGuardrail:
         assert check.interval_basis == "t" and check.interval is not None and check.interval[0] > -0.2
         assert check.decision == "undecided" and check.undecided_reason is not None
         assert "grader(..., range=) beside the guard" in check.undecided_reason
+        # The row says what keeps it undecided, never that its interval reaches a line it is clear of.
+        (row,) = comparison.guardrails()
+        assert f"({check.undecided_reason})" in row["decision"] and "reaches both sides" not in row["decision"]
+
+    async def test_a_breach_on_too_few_cases_to_call_a_difference_comes_first(self) -> None:
+        """Four cases call no difference in what they passed, and a fall this steady past the margin breaches."""
+
+        def kind(case: Mapping[str, Any], answer: str) -> float:
+            """How kind the answer is."""
+            curt = answer.endswith("curt")
+            return (2.0 if curt else 5.0) - (0.1 if case["n"] % 2 == curt else 0.0)
+
+        arms = {"current": _answers(misses=1, leaks=0), "curt": _answers(misses=0, leaks=0, tail=" curt")}
+        few = await Eval(CASES[:4], arms, [correct, grader(kind, guard=0.5)], k=1, name="billing").run(store=":memory:")
+        assert [row["outcome"] for row in few.guardrails()] == ["breached"]
+        first = few.render().splitlines()[0]
+        assert first.startswith("billing: curt breaches the Kind score guardrail. ")
+        assert first.endswith("curt passed more often than current; too few cases to call a difference.")
 
 
 class TestARefusedGuardrail:
